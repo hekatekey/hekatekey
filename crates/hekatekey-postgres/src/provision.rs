@@ -16,20 +16,12 @@ use hekatekey_core::Error;
 use hekatekey_identity::invitation::Invitation;
 use hekatekey_identity::org_store::{Membership, Organization, User};
 use hekatekey_identity::role::Role;
+pub use hekatekey_identity::storage::NewAccount;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::invitation_store::MARK_ACCEPTED;
 use crate::store::membership_from_row;
-
-/// The profile and already-hashed password of an account being created.
-pub struct NewAccount<'a> {
-    pub email: &'a str,
-    pub display_name: Option<&'a str>,
-    /// Output of `hekatekey_identity::credential::hash_password` — never a
-    /// plaintext password.
-    pub password_hash: &'a str,
-}
 
 pub struct PgProvisioner {
     pool: PgPool,
@@ -38,6 +30,14 @@ pub struct PgProvisioner {
 impl PgProvisioner {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Whether any account exists.
+    pub async fn any_account_exists(&self) -> Result<bool, Error> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM hekatekey_users)")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| Error::Database(e.to_string()))
     }
 
     /// Create a user with a password, a new organization named

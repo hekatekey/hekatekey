@@ -22,6 +22,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
+pub use hekatekey_identity::storage::{BackchannelLogout, EndedGrant, LogoutRequestRow};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -87,38 +88,6 @@ CREATE INDEX IF NOT EXISTS hekatekey_logout_requests_expires_idx
 
 fn db_err(e: sqlx::Error) -> Error {
     Error::Database(e.to_string())
-}
-
-/// An RP's grant in a session that has ended and was not handled yet.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EndedGrant {
-    pub session_id: Uuid,
-    pub client_id: String,
-    pub user_id: Uuid,
-    pub org_id: Uuid,
-}
-
-/// A back-channel logout request to send.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BackchannelLogout {
-    pub logout_id: Uuid,
-    pub client_id: String,
-    pub user_id: Uuid,
-    pub org_id: Uuid,
-    pub session_id: Uuid,
-    pub uri: String,
-    pub attempts: i32,
-    pub status: String,
-    pub last_error: Option<String>,
-}
-
-/// A stored end-session request.
-#[derive(Clone, Debug)]
-pub struct LogoutRequestRow {
-    pub request_id: Uuid,
-    pub browser_hash: Option<String>,
-    pub state: Value,
-    pub expires_at: DateTime<Utc>,
 }
 
 const BACKCHANNEL_COLUMNS: &str = "logout_id, client_id, user_id, org_id, session_id, uri, \

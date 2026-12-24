@@ -4,8 +4,8 @@
 //! contract) is the server's job before it calls in here; this store keeps
 //! versions and the one active version per scope (and page).
 
-use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
+pub use hekatekey_identity::storage::{UiAsset, UiVersion};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
@@ -15,28 +15,6 @@ pub struct PgUiStore {
 
 fn db_err(e: sqlx::Error) -> Error {
     Error::Database(e.to_string())
-}
-
-/// An uploaded asset's metadata (without its bytes).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UiAsset {
-    pub asset_id: Uuid,
-    pub scope: String,
-    pub kind: String,
-    pub content_type: String,
-    pub sha256: String,
-    pub size: i64,
-    pub created_at: DateTime<Utc>,
-}
-
-/// One stored version of a stylesheet or template.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UiVersion {
-    pub version: i32,
-    pub source: String,
-    pub active: bool,
-    pub created_at: DateTime<Utc>,
-    pub created_by: Option<Uuid>,
 }
 
 fn version_from_row(row: &sqlx::postgres::PgRow, column: &str) -> Result<UiVersion, Error> {

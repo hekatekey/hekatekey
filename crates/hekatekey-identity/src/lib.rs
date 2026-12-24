@@ -178,5 +178,6 @@ pub mod signing_key;
 pub mod software_statement;
 pub mod ssf;
 pub mod ssrf;
+pub mod storage;
 pub mod subject;
 pub mod token;

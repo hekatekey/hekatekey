@@ -25,6 +25,7 @@ use hekatekey_identity::refresh::{
     NewRefreshFamily, RefreshDecision, RefreshExchange, RefreshFamily, RefreshTokenRecord,
     RefreshTokenStore,
 };
+pub use hekatekey_identity::storage::InspectedRefreshToken;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
@@ -99,19 +100,6 @@ const TOKEN_WITH_FAMILY: &str = "SELECT t.generation, t.created_at AS token_crea
      JOIN hekatekey_refresh_families f ON f.family_id = t.family_id \
      LEFT JOIN hekatekey_sessions s ON s.session_id = f.session_id \
      WHERE t.token_hash = $1";
-
-/// What [`PgRefreshTokenStore::inspect_bound`] reads: the token, its
-/// family's status, and the family's sender-constraint bindings.
-#[derive(Debug, Clone)]
-pub struct InspectedRefreshToken {
-    pub status: FamilyStatus,
-    pub token: RefreshTokenRecord,
-    /// The DPoP key thumbprint the family is bound to (RFC 9449 §5).
-    pub dpop_jkt: Option<String>,
-    /// The TLS client certificate thumbprint (`x5t#S256`) the family is
-    /// bound to (RFC 8705 §4).
-    pub tls_x5t_s256: Option<String>,
-}
 
 fn family_from_row(row: &sqlx::postgres::PgRow) -> Result<RefreshFamily, Error> {
     let scopes: Vec<String> = row.try_get("scopes").map_err(db_err)?;
