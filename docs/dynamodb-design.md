@@ -184,12 +184,17 @@ still names this owner) and puts the new one, in one transaction.
 | Organization slug | lowercased slug |
 | SCIM `userName` per organization | organization and PRECIS key |
 | SCIM group name per organization | organization and lowercased name |
+| Custom domain | host name |
 | Device user code | user code; may be replaced once expired |
 
-Two corrections to the issue's list. Email is unique across the deployment,
-not per organization: an account is global and may belong to many
-organizations. And there is no `custom_domain` in the current schema, so there
-is nothing to constrain; if one is added, it follows the same pattern.
+One correction to the issue's list: email is unique across the deployment, not
+per organization. An account is global and may belong to many organizations.
+
+`customDomain` lives in the organization's settings document, not in a column.
+Today the settings route checks it against the cached settings, so two
+concurrent writes can both take one domain, on PostgreSQL too. Here the
+settings write carries the sentinel in the same transaction, which closes that
+race. Fixing it for PostgreSQL is a separate change.
 
 `client_id`, token hashes and `kid` need no sentinel. They are the primary key.
 
