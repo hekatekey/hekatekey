@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://hekatekey.dev/">
-    <img src="assets/banner.png" alt="HekateKey — Auth, delegation, and a kill switch for AI agents" width="100%" />
+    <img src="https://raw.githubusercontent.com/hekatekey/hekatekey/main/assets/banner.png" alt="HekateKey — Auth, delegation, and a kill switch for AI agents" width="100%" />
   </a>
 </p>
 
@@ -49,7 +49,7 @@
 
 ## Status
 
-HekateKey **`v0.2.0`** is published on [crates.io](https://crates.io/crates/hekatekey)
+HekateKey **`v0.2.1`** is published on [crates.io](https://crates.io/crates/hekatekey)
 (pre-1.0). Keycloak parity is tracked honestly, feature by feature, in
 [docs/keycloak-parity.md](docs/keycloak-parity.md): read it before planning a
 migration. Report security issues privately (see [SECURITY.md](SECURITY.md)).

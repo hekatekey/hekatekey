@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 authors = ["The Hekatekey Authors"]
 license = "Apache-2.0"
@@ -28,11 +28,11 @@ opt-level = 3
 opt-level = 3
 
 [workspace.dependencies]
-hekatekey-core = { path = "crates/hekatekey-core", version = "0.2.0" }
-hekatekey-identity = { path = "crates/hekatekey-identity", version = "0.2.0" }
-hekatekey-postgres = { path = "crates/hekatekey-postgres", version = "0.2.0" }
-hekatekey-server = { path = "crates/hekatekey-server", version = "0.2.0" }
-hekatekey-resource = { path = "crates/hekatekey-resource", version = "0.2.0" }
+hekatekey-core = { path = "crates/hekatekey-core", version = "0.2.1" }
+hekatekey-identity = { path = "crates/hekatekey-identity", version = "0.2.1" }
+hekatekey-postgres = { path = "crates/hekatekey-postgres", version = "0.2.1" }
+hekatekey-server = { path = "crates/hekatekey-server", version = "0.2.1" }
+hekatekey-resource = { path = "crates/hekatekey-resource", version = "0.2.1" }
 
 axum = "0.8"
 tower-http = { version = "0.6", features = ["trace"] }
