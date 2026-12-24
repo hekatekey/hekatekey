@@ -30,17 +30,14 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration, Utc};
-use hekatekey_identity::credential::{hash_password, CredentialStore};
+use hekatekey_identity::credential::hash_password;
 use hekatekey_identity::mailer::{password_reset_email, public_link, redact_email};
-use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::password_reset::{
     generate_password_reset_token, hash_password_reset_token, is_well_formed_password_reset_token,
     may_request_password_reset, password_reset_path, password_reset_state,
-    password_reset_token_matches, PasswordResetState, PasswordResetStore,
-    DEFAULT_MAX_PASSWORD_RESETS_PER_WINDOW, DEFAULT_PASSWORD_RESET_TTL_MINUTES,
-    PASSWORD_RESET_WINDOW_MINUTES,
+    password_reset_token_matches, PasswordResetState, DEFAULT_MAX_PASSWORD_RESETS_PER_WINDOW,
+    DEFAULT_PASSWORD_RESET_TTL_MINUTES, PASSWORD_RESET_WINDOW_MINUTES,
 };
-use hekatekey_identity::session::SessionStore;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 

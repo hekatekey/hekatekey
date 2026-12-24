@@ -13,11 +13,8 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
-use hekatekey_identity::group::GroupStore;
 use hekatekey_identity::oauth_client::OAuthClient;
-use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::Role;
-use hekatekey_postgres::PgGroupStore;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -151,7 +148,7 @@ async fn stored_roles(
     ))
     .bind(org_id)
     .bind(container.client_id())
-    .fetch_all(&state.pool)
+    .fetch_all(state.pool())
     .await
     .map_err(db("listing roles"))
     .map(rows)
@@ -162,7 +159,7 @@ async fn all_stored(state: &HekatekeyState, org_id: Uuid) -> KcResult<Vec<RoleRo
         "SELECT {COLUMNS} FROM hekatekey_keycloak_roles WHERE org_id = $1"
     ))
     .bind(org_id)
-    .fetch_all(&state.pool)
+    .fetch_all(state.pool())
     .await
     .map_err(db("listing roles"))
     .map(rows)
@@ -174,7 +171,7 @@ async fn composites_among(state: &HekatekeyState, ids: &[Uuid]) -> KcResult<Hash
         "SELECT DISTINCT parent_id FROM hekatekey_keycloak_role_composites WHERE parent_id = ANY($1)",
     )
     .bind(ids)
-    .fetch_all(&state.pool)
+    .fetch_all(state.pool())
     .await
     .map_err(db("reading composites"))?;
     Ok(rows.into_iter().map(|(id,)| id).collect())
@@ -334,7 +331,7 @@ async fn create_role(
     .bind(&name)
     .bind(&description)
     .bind(attributes.unwrap_or_else(|| json!({})))
-    .execute(&state.pool)
+    .execute(state.pool())
     .await;
     match result {
         Ok(_) => {}
@@ -402,7 +399,7 @@ async fn update_role(
         row.description.clone()
     })
     .bind(attributes.unwrap_or_else(|| row.attributes.clone()))
-    .execute(&state.pool)
+    .execute(state.pool())
     .await;
     match result {
         Ok(_) => Ok(()),
@@ -420,7 +417,7 @@ async fn delete_role(state: &HekatekeyState, realm: &Realm, role: &AnyRole) -> K
     sqlx::query("DELETE FROM hekatekey_keycloak_roles WHERE org_id = $1 AND role_id = $2")
         .bind(realm.org_id)
         .bind(row.role_id)
-        .execute(&state.pool)
+        .execute(state.pool())
         .await
         .map_err(db("deleting a role"))?;
     Ok(())
@@ -443,7 +440,7 @@ async fn children(state: &HekatekeyState, parent: Uuid) -> KcResult<Vec<RoleRow>
             .join(", ")
     ))
     .bind(parent)
-    .fetch_all(&state.pool)
+    .fetch_all(state.pool())
     .await
     .map_err(db("reading composites"))
     .map(rows)
@@ -475,7 +472,7 @@ async fn add_composites(
         )
         .bind(parent)
         .bind(row.role_id)
-        .execute(&state.pool)
+        .execute(state.pool())
         .await
         .map_err(db("adding a composite"))?;
     }
@@ -494,7 +491,7 @@ async fn remove_composites(
             )
             .bind(parent)
             .bind(row.role_id)
-            .execute(&state.pool)
+            .execute(state.pool())
             .await
             .map_err(db("removing a composite"))?;
         }
@@ -509,7 +506,7 @@ async fn closure(state: &HekatekeyState, realm: &Realm, ids: &[Uuid]) -> KcResul
          JOIN hekatekey_keycloak_roles r ON r.role_id = c.parent_id WHERE r.org_id = $1",
     )
     .bind(realm.org_id)
-    .fetch_all(&state.pool)
+    .fetch_all(state.pool())
     .await
     .map_err(db("reading composites"))?;
     let mut seen: HashSet<Uuid> = ids.iter().copied().collect();
@@ -554,7 +551,7 @@ async fn direct(state: &HekatekeyState, holder: Holder) -> KcResult<Vec<RoleRow>
          WHERE m.{column} = $1 ORDER BY r.name"
     ))
     .bind(id)
-    .fetch_all(&state.pool)
+    .fetch_all(state.pool())
     .await
     .map_err(db("reading role mappings"))
     .map(rows)
@@ -593,7 +590,7 @@ async fn map_roles(
             .bind(realm.org_id)
             .bind(id)
             .bind(role.role_id)
-            .execute(&state.pool)
+            .execute(state.pool())
             .await
             .map_err(db("changing role mappings"))?;
     }
@@ -646,7 +643,9 @@ fn split(roles: Vec<AnyRole>) -> (Vec<Role>, Vec<RoleRow>) {
 
 /// The group and its ancestors.
 async fn group_chain(state: &HekatekeyState, realm: &Realm, group_id: Uuid) -> KcResult<Vec<Uuid>> {
-    let groups = PgGroupStore::new(state.pool.clone())
+    let groups = state
+        .storage
+        .groups
         .list_groups_for_org(realm.org_id)
         .await?;
     let mut chain = vec![group_id];
@@ -679,7 +678,9 @@ async fn effective_stored(
         .into_iter()
         .map(|r| r.role_id)
         .collect();
-    let groups = PgGroupStore::new(state.pool.clone())
+    let groups = state
+        .storage
+        .groups
         .list_groups_for_user(realm.org_id, user_id)
         .await?;
     for group in groups {
@@ -702,7 +703,9 @@ async fn user_id(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<U
 async fn group_id(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<Uuid> {
     let not_found = || KcError::not_found("Could not find group by id");
     let id = Uuid::parse_str(raw).map_err(|_| not_found())?;
-    PgGroupStore::new(state.pool.clone())
+    state
+        .storage
+        .groups
         .get_group(realm.org_id, id)
         .await
         .map_err(|e| {
@@ -1594,7 +1597,7 @@ async fn role_users(
             )
             .bind(realm.org_id)
             .bind(row.role_id)
-            .fetch_all(&state.pool)
+            .fetch_all(state.pool())
             .await
             .map_err(db("reading role holders"))?;
             records

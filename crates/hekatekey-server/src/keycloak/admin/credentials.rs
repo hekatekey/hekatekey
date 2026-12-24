@@ -13,8 +13,6 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
-use hekatekey_identity::credential::CredentialStore;
-use hekatekey_identity::mfa::MfaStore;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -52,13 +50,13 @@ async fn stored(state: &HekatekeyState, user_id: Uuid) -> KcResult<Stored> {
         "SELECT password_hash, updated_at FROM hekatekey_credentials WHERE user_id = $1",
     )
     .bind(user_id)
-    .fetch_optional(&state.pool)
+    .fetch_optional(state.pool())
     .await
     .map_err(db("reading a password credential"))?;
     let otp: Option<(Option<DateTime<Utc>>,)> =
         sqlx::query_as("SELECT confirmed_at FROM hekatekey_mfa WHERE user_id = $1")
             .bind(user_id)
-            .fetch_optional(&state.pool)
+            .fetch_optional(state.pool())
             .await
             .map_err(db("reading a TOTP credential"))?;
     Ok(Stored {
@@ -120,7 +118,7 @@ async fn owns(state: &HekatekeyState, realm: &Realm, user_id: Uuid) -> KcResult<
     )
     .bind(realm.org_id)
     .bind(user_id)
-    .fetch_optional(&state.pool)
+    .fetch_optional(state.pool())
     .await
     .map_err(db("checking who owns an account"))?;
     Ok(row.is_some_and(|(owns,)| owns))

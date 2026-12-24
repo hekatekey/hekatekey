@@ -188,7 +188,7 @@ pub async fn put_theme(
     Json(theme): Json<serde_json::Value>,
 ) -> Result<Json<ThemeSettings>, ApiError> {
     let org = scope_access(&state, &user, &scope).await?;
-    let store = state.settings.store();
+    let store = &state.settings.store;
     let settings_scope = match org {
         Some(org) => SettingsScope::Organization(org),
         None => SettingsScope::Global,

@@ -44,7 +44,7 @@ pub(super) async fn resolve_pushed(
     client: &OAuthClient,
     request_uri: &str,
 ) -> Result<(Params, PushedSource), Rejection> {
-    use hekatekey_identity::par::{hash_request_uri, PushedRequestStore as _};
+    use hekatekey_identity::par::hash_request_uri;
     let hash = hash_request_uri(request_uri);
     let stored = state
         .provider

@@ -779,7 +779,6 @@ pub(super) async fn issue_code(
     }
     // RFC 9126 §4, §7.3: a pushed request authorizes once.
     if let Some(hash) = &flow.request.pushed_request {
-        use hekatekey_identity::par::PushedRequestStore as _;
         let first = state
             .provider
             .pushed

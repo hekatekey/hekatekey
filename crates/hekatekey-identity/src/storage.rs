@@ -6,6 +6,8 @@
 //! misses one does not compile. Where a method documents a write as atomic,
 //! that is part of its contract, not a property of one database.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
@@ -13,16 +15,36 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::admin::{AccessState, SessionAdminStore, UserAdminStore};
+use crate::agent::AgentStore;
+use crate::audit::AuditStore;
 use crate::audit::NewAuditEvent;
+use crate::authorization::{AuthorizationCodeStore, ConsentStore, ResourceStore};
+use crate::backchannel::BackchannelStore;
+use crate::client::ClientStore;
+use crate::credential::CredentialStore;
+use crate::device::DeviceAuthorizationStore;
+use crate::group::GroupStore;
 use crate::invitation::Invitation;
+use crate::invitation::InvitationStore;
+use crate::lockout::LockoutStore;
+use crate::mfa::MfaStore;
 use crate::mfa_challenge::MfaChallengeStore;
 use crate::oauth_client::{OAuthClient, OAuthClientStore};
 use crate::oidc::UserProfile;
+use crate::org_store::OrganizationStore;
 use crate::org_store::{Membership, Organization, User};
+use crate::par::PushedRequestStore;
+use crate::password_reset::PasswordResetStore;
+use crate::rate_limit::RateLimitStore;
 use crate::refresh::{
     AccessTokenDenylist, FamilyStatus, RefreshExchange, RefreshTokenRecord, RefreshTokenStore,
 };
+use crate::scim::store::{ScimStore, ScimTokenStore};
 use crate::seal::SealedRootKey;
+use crate::security_event::SecurityEventSink;
+use crate::session::SessionStore;
+use crate::signing_key::SigningKeyStore;
+use crate::ssf::store::SsfStore;
 
 /// How a session was authenticated.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -762,4 +784,90 @@ pub trait AdminStorage: UserAdminStore + SessionAdminStore + Send + Sync {
         org_id: Uuid,
         user_id: Uuid,
     ) -> Result<(Option<Membership>, AccessState), Error>;
+}
+
+/// Codes, consent and resource servers: one store implements the three.
+pub trait AuthorizationStorage: AuthorizationCodeStore + ConsentStore + ResourceStore {}
+
+impl<T: AuthorizationCodeStore + ConsentStore + ResourceStore> AuthorizationStorage for T {}
+
+/// SCIM resources and the tokens that reach them.
+pub trait ScimStorage: ScimStore + ScimTokenStore {}
+
+impl<T: ScimStore + ScimTokenStore> ScimStorage for T {}
+
+/// One backend: every store a server needs. Each backend crate builds its
+/// own (`hekatekey_postgres::storage`). Cheap to clone.
+#[derive(Clone)]
+pub struct Storage {
+    /// Organizations, users and memberships.
+    pub orgs: Arc<dyn OrganizationStore>,
+    /// Sessions.
+    pub sessions: Arc<dyn SessionStore>,
+    /// Password hashes.
+    pub credentials: Arc<dyn CredentialStore>,
+    /// API keys (service accounts).
+    pub clients: Arc<dyn ClientStore>,
+    /// Invitations.
+    pub invitations: Arc<dyn InvitationStore>,
+    /// All-or-nothing account creation.
+    pub provisioner: Arc<dyn Provisioner>,
+    /// Password reset tokens.
+    pub password_resets: Arc<dyn PasswordResetStore>,
+    /// Agents.
+    pub agents: Arc<dyn AgentStore>,
+    /// Groups.
+    pub groups: Arc<dyn GroupStore>,
+    /// User and session administration.
+    pub admin: Arc<dyn AdminStorage>,
+    /// Account lockout.
+    pub lockouts: Arc<dyn LockoutStore>,
+    /// Rate-limit counters.
+    pub rate_limits: Arc<dyn RateLimitStore>,
+    /// The audit trail.
+    pub audit: Arc<dyn AuditStore>,
+    /// Second factors.
+    pub mfa: Arc<dyn MfaStore>,
+    /// Sign-ins waiting for a second factor.
+    pub mfa_challenges: Arc<dyn MfaChallengeStorage>,
+    /// Token signing keys.
+    pub signing_keys: Arc<dyn SigningKeyStore>,
+    /// Refresh families and the access-token denylist.
+    pub refresh_tokens: Arc<dyn RefreshTokenStorage>,
+    /// Sender constraints, replay and token lineage.
+    pub token_bindings: Arc<dyn TokenBindingStore>,
+    /// Codes, consent and resource servers.
+    pub authorization: Arc<dyn AuthorizationStorage>,
+    /// Profiles, slugs, client policies, interactions.
+    pub oidc: Arc<dyn OidcStore>,
+    /// Pushed authorization requests (RFC 9126).
+    pub pushed_requests: Arc<dyn PushedRequestStore>,
+    /// Device authorizations (RFC 8628).
+    pub device: Arc<dyn DeviceAuthorizationStore>,
+    /// Backchannel authentication requests (CIBA).
+    pub backchannel: Arc<dyn BackchannelStore>,
+    /// Hosted-UI customization.
+    pub ui: Arc<dyn UiStore>,
+    /// OAuth clients.
+    pub oauth_clients: Arc<dyn OAuthClientStorage>,
+    /// Initial access tokens (RFC 7591).
+    pub initial_access_tokens: Arc<dyn InitialAccessTokenStore>,
+    /// `jti`s of client assertions already accepted.
+    pub jwt_replay: Arc<dyn JwtReplayStore>,
+    /// Accounts linked to an external issuer.
+    pub federated_identities: Arc<dyn FederatedIdentityStore>,
+    /// The pairwise subject salt.
+    pub subject_salt: Arc<dyn SubjectSaltStore>,
+    /// SCIM resources and tokens.
+    pub scim: Arc<dyn ScimStorage>,
+    /// Shared Signals streams and their delivery queue.
+    pub ssf: Arc<dyn SsfStore>,
+    /// The security event outbox.
+    pub security_events: Arc<dyn SecurityEventSink>,
+    /// OpenID Connect logout.
+    pub logout: Arc<dyn LogoutStore>,
+    /// Settings documents.
+    pub settings: Arc<dyn SettingsStore>,
+    /// The sealed root key.
+    pub seal: Arc<dyn SealStore>,
 }

@@ -52,8 +52,8 @@ use hekatekey_identity::authorization::validate_resource_indicator;
 use hekatekey_identity::client::is_valid_scope_name;
 use hekatekey_identity::device::{
     format_user_code, generate_device_code, generate_user_code, hash_device_code,
-    normalize_user_code, ApprovedGrant, DeviceAuthorizationStore, DevicePoll, DeviceRequest,
-    DeviceStatus, NewDeviceAuthorization, PollDecision, GRANT_DEVICE_CODE,
+    normalize_user_code, ApprovedGrant, DevicePoll, DeviceRequest, DeviceStatus,
+    NewDeviceAuthorization, PollDecision, GRANT_DEVICE_CODE,
 };
 use hekatekey_identity::oauth_client::{OAuthClient, GRANT_REFRESH_TOKEN};
 use hekatekey_identity::oidc::OPENID_SCOPES;
@@ -726,7 +726,6 @@ pub(crate) async fn approve(
         .await
         .map_err(|e| crate::internal_error("approving a device", e))?;
     if !approved {
-        use hekatekey_identity::session::SessionStore as _;
         let _ = state.sessions.revoke_session(session.session_id).await;
         let response = outcome_page(state, Some(org_id), locale, "device", "expired", None).await;
         return Ok(interaction::with_cookies(

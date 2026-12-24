@@ -52,10 +52,8 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Json;
-use hekatekey_identity::admin::UserAdminStore;
 use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
 use hekatekey_identity::scim::ScimError;
-use hekatekey_postgres::{PgAdminStore, PgOidcStore};
 use serde_json::{json, Value};
 use utoipa_axum::router::OpenApiRouter;
 use uuid::Uuid;
@@ -508,7 +506,9 @@ impl FromRequestParts<HekatekeyState> for Admin {
             ));
         };
         let operator = match &principal {
-            Principal::User { user_id, .. } => PgAdminStore::new(state.pool.clone())
+            Principal::User { user_id, .. } => state
+                .storage
+                .admin
                 .is_platform_admin(*user_id)
                 .await
                 .map_err(|e| KcError::internal("checking platform operator", e))?,
@@ -538,7 +538,7 @@ pub(crate) fn realm_name(org_id: Uuid, slug: Option<String>) -> String {
 
 /// The organization a realm name names, if any.
 pub(crate) async fn find_realm(state: &HekatekeyState, name: &str) -> KcResult<Option<Realm>> {
-    let oidc = PgOidcStore::new(state.pool.clone());
+    let oidc = &state.storage.oidc;
     if let Some(org_id) = oidc.organization_by_slug(name).await? {
         let slug = oidc.organization_slug(org_id).await?;
         return Ok(Some(Realm {
@@ -552,7 +552,7 @@ pub(crate) async fn find_realm(state: &HekatekeyState, name: &str) -> KcResult<O
     let exists: Option<(Option<String>,)> =
         sqlx::query_as("SELECT slug FROM hekatekey_organizations WHERE org_id = $1")
             .bind(org_id)
-            .fetch_optional(&state.pool)
+            .fetch_optional(state.pool())
             .await
             .map_err(db("looking up a realm"))?;
     Ok(exists.map(|(slug,)| Realm {

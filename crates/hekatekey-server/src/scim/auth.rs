@@ -21,12 +21,10 @@
 use axum::http::{header, HeaderMap, Method, Request};
 use chrono::Utc;
 use hekatekey_identity::audit::NewAuditEvent;
-use hekatekey_identity::scim::store::ScimTokenStore;
 use hekatekey_identity::scim::token::{
     hash_scim_token, looks_like_scim_token, DEFAULT_PROVISIONING_DOMAIN,
 };
 use hekatekey_identity::scim::ScimError;
-use hekatekey_postgres::PgScimStore;
 use uuid::Uuid;
 
 use super::http::{internal, Failure};
@@ -112,7 +110,7 @@ pub(crate) async fn authenticate(
         return Err(Failure::unauthenticated());
     };
     let caller = if looks_like_scim_token(token) {
-        let store = PgScimStore::new(state.pool.clone());
+        let store = &state.storage.scim;
         let found = store
             .find_token(&hash_scim_token(token))
             .await

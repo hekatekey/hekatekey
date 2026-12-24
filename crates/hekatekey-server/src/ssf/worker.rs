@@ -25,7 +25,7 @@ use hekatekey_core::Error;
 use hekatekey_identity::ssf::delivery::{retry_delay, PushOutcome};
 use hekatekey_identity::ssf::plan_delivery;
 use hekatekey_identity::ssf::set::sign_set;
-use hekatekey_identity::ssf::store::{Delivery, SsfStore, Stream};
+use hekatekey_identity::ssf::store::{Delivery, Stream};
 use hekatekey_identity::ssf::subject::StreamSubject;
 
 use super::{push_authorization_label, transmitter};

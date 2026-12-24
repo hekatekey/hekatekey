@@ -37,12 +37,11 @@ use chrono::{Duration, Utc};
 use hekatekey_identity::audit::{AuditEventType, AuditStore, NewAuditEvent};
 use hekatekey_identity::credential::{Authenticator, PasswordAuthenticator};
 use hekatekey_identity::lockout::{is_locked, LockoutPolicy, LockoutStore};
+use hekatekey_identity::mfa::MfaStore;
 use hekatekey_identity::mfa_challenge::DEFAULT_MFA_CHALLENGE_TTL_SECS;
-use hekatekey_identity::org_store::{OrganizationStore, User};
+use hekatekey_identity::org_store::User;
 use hekatekey_identity::rate_limit::{check_rate_limit, RateLimitPolicy, RateLimitStore};
-use hekatekey_postgres::{
-    PgAuditStore, PgLockoutStore, PgMfaChallengeStore, PgMfaStore, PgRateLimitStore,
-};
+use hekatekey_identity::storage::{MfaChallengeStorage, Storage};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -93,22 +92,27 @@ impl Default for LoginHardeningConfig {
 
 /// The stores this module and the MFA routes use.
 pub struct LoginHardening {
-    pub(crate) lockouts: PgLockoutStore,
-    pub(crate) rate_limits: Arc<PgRateLimitStore>,
-    pub(crate) audit: PgAuditStore,
-    pub(crate) mfa: PgMfaStore,
-    pub(crate) challenges: Arc<PgMfaChallengeStore>,
+    pub(crate) lockouts: Arc<dyn LockoutStore>,
+    pub(crate) rate_limits: Arc<dyn RateLimitStore>,
+    pub(crate) audit: Arc<dyn AuditStore>,
+    pub(crate) mfa: Arc<dyn MfaStore>,
+    pub(crate) challenges: Arc<dyn MfaChallengeStorage>,
     hits: AtomicU64,
 }
 
 impl LoginHardening {
     pub fn new(pool: PgPool) -> Self {
+        Self::with_storage(&hekatekey_postgres::storage(pool))
+    }
+
+    /// The same over any backend.
+    pub fn with_storage(storage: &Storage) -> Self {
         LoginHardening {
-            lockouts: PgLockoutStore::new(pool.clone()),
-            rate_limits: Arc::new(PgRateLimitStore::new(pool.clone())),
-            audit: PgAuditStore::new(pool.clone()),
-            mfa: PgMfaStore::new(pool.clone()),
-            challenges: Arc::new(PgMfaChallengeStore::new(pool)),
+            lockouts: storage.lockouts.clone(),
+            rate_limits: storage.rate_limits.clone(),
+            audit: storage.audit.clone(),
+            mfa: storage.mfa.clone(),
+            challenges: storage.mfa_challenges.clone(),
             hits: AtomicU64::new(0),
         }
     }

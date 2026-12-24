@@ -15,8 +15,7 @@ use std::collections::BTreeMap;
 use axum::extract::{Path, State};
 use axum::Json;
 use chrono::Utc;
-use hekatekey_identity::signing_key::{is_publishable, SigningKeyState, SigningKeyStore};
-use hekatekey_postgres::PgSigningKeyStore;
+use hekatekey_identity::signing_key::{is_publishable, SigningKeyState};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -35,9 +34,7 @@ pub(super) async fn list(
         admin.realm(&state, &realm).await?;
     }
     let now = Utc::now();
-    let keys = PgSigningKeyStore::new(state.pool.clone())
-        .list_keys()
-        .await?;
+    let keys = state.storage.signing_keys.list_keys().await?;
     let mut active = BTreeMap::new();
     let mut listed = Vec::new();
     for key in keys.iter().filter(|k| is_publishable(k, now)) {

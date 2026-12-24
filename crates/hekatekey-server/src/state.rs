@@ -3,14 +3,18 @@
 
 use std::sync::Arc;
 
+use hekatekey_identity::agent::AgentStore;
+use hekatekey_identity::client::ClientStore;
+use hekatekey_identity::credential::CredentialStore;
+use hekatekey_identity::invitation::InvitationStore;
 use hekatekey_identity::mailer::Mailer;
+use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::seal::{KeyProvider, RootKey, SealError};
 use hekatekey_identity::security_event::{SecurityEvent, SecurityEventSink};
+use hekatekey_identity::session::SessionStore;
 use hekatekey_identity::signing_key::KeyEncryptionKeyRing;
-use hekatekey_postgres::{
-    PgAgentStore, PgClientStore, PgCredentialStore, PgInvitationStore, PgOrganizationStore,
-    PgPasswordResetStore, PgProvisioner, PgSealStore, PgSessionStore,
-};
+use hekatekey_identity::storage::{Provisioner, Storage};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -28,14 +32,17 @@ use crate::{internal_error, ApiError};
 /// clone (every field is shared).
 #[derive(Clone)]
 pub struct HekatekeyState {
-    pub(crate) pool: PgPool,
-    pub(crate) orgs: Arc<PgOrganizationStore>,
-    pub(crate) sessions: Arc<PgSessionStore>,
-    pub(crate) credentials: Arc<PgCredentialStore>,
-    pub(crate) clients: Arc<PgClientStore>,
-    pub(crate) invitations: Arc<PgInvitationStore>,
-    pub(crate) provisioner: Arc<PgProvisioner>,
-    pub(crate) password_resets: Arc<PgPasswordResetStore>,
+    /// Present when the backend is PostgreSQL.
+    postgres: Option<PgPool>,
+    /// The backend's stores; the fields below are the most used of them.
+    pub(crate) storage: Arc<Storage>,
+    pub(crate) orgs: Arc<dyn OrganizationStore>,
+    pub(crate) sessions: Arc<dyn SessionStore>,
+    pub(crate) credentials: Arc<dyn CredentialStore>,
+    pub(crate) clients: Arc<dyn ClientStore>,
+    pub(crate) invitations: Arc<dyn InvitationStore>,
+    pub(crate) provisioner: Arc<dyn Provisioner>,
+    pub(crate) password_resets: Arc<dyn PasswordResetStore>,
     /// Replaces the mailer the `mailer` setting selects (tests, or a
     /// deployment with its own delivery provider).
     pub(crate) mailer_override: Option<Arc<dyn Mailer>>,
@@ -44,7 +51,7 @@ pub struct HekatekeyState {
     /// DPoP proofs: replay cache, server nonces, per-client settings.
     pub(crate) dpop: Arc<DpopService>,
     /// Agents (see `hekatekey_identity::agent`).
-    pub(crate) agents: Arc<PgAgentStore>,
+    pub(crate) agents: Arc<dyn AgentStore>,
     /// Lockout, per-source rate limit, MFA and audit stores.
     pub(crate) hardening: Arc<LoginHardening>,
     pub(crate) settings: Arc<SettingsCache>,
@@ -89,31 +96,57 @@ pub enum UnsealError {
     Storage(hekatekey_core::Error),
 }
 
+fn settings_cache(storage: &Storage, postgres: Option<&PgPool>) -> SettingsCache {
+    match postgres {
+        Some(pool) => SettingsCache::new(pool.clone()),
+        None => SettingsCache::with_storage(storage),
+    }
+}
+
+fn oauth_clients(storage: &Storage, postgres: Option<&PgPool>) -> OAuthClients {
+    match postgres {
+        Some(pool) => OAuthClients::new(pool.clone()),
+        None => OAuthClients::with_storage(storage),
+    }
+}
+
 impl HekatekeyState {
     /// State over `pool`, sealed, with settings read from the database.
     pub fn new(pool: PgPool) -> Self {
+        Self::build(hekatekey_postgres::storage(pool.clone()), Some(pool))
+    }
+
+    /// State over any backend's stores, sealed, with settings read from
+    /// them. [`Self::postgres_pool`] is `None` on such a state, even when
+    /// the stores are PostgreSQL's; use [`Self::new`] for those.
+    pub fn with_storage(storage: Storage) -> Self {
+        Self::build(storage, None)
+    }
+
+    fn build(storage: Storage, postgres: Option<PgPool>) -> Self {
         HekatekeyState {
-            orgs: Arc::new(PgOrganizationStore::new(pool.clone())),
-            sessions: Arc::new(PgSessionStore::new(pool.clone())),
-            credentials: Arc::new(PgCredentialStore::new(pool.clone())),
-            clients: Arc::new(PgClientStore::new(pool.clone())),
-            invitations: Arc::new(PgInvitationStore::new(pool.clone())),
-            provisioner: Arc::new(PgProvisioner::new(pool.clone())),
-            password_resets: Arc::new(PgPasswordResetStore::new(pool.clone())),
+            orgs: storage.orgs.clone(),
+            sessions: storage.sessions.clone(),
+            credentials: storage.credentials.clone(),
+            clients: storage.clients.clone(),
+            invitations: storage.invitations.clone(),
+            provisioner: storage.provisioner.clone(),
+            password_resets: storage.password_resets.clone(),
             mailer_override: None,
-            tokens: Arc::new(TokenService::new(pool.clone())),
-            dpop: Arc::new(DpopService::new(pool.clone())),
-            agents: Arc::new(PgAgentStore::new(pool.clone())),
-            hardening: Arc::new(LoginHardening::new(pool.clone())),
-            settings: Arc::new(SettingsCache::new(pool.clone())),
-            provider: Arc::new(OAuthService::new(pool.clone())),
-            oauth: Arc::new(OAuthClients::new(pool.clone())),
-            ssf: Arc::new(crate::ssf::SsfService::new(pool.clone())),
-            logout: Arc::new(crate::logout::LogoutService::new(pool.clone())),
+            tokens: Arc::new(TokenService::with_storage(&storage)),
+            dpop: Arc::new(DpopService::with_storage(&storage)),
+            agents: storage.agents.clone(),
+            hardening: Arc::new(LoginHardening::with_storage(&storage)),
+            settings: Arc::new(settings_cache(&storage, postgres.as_ref())),
+            provider: Arc::new(OAuthService::with_storage(&storage)),
+            oauth: Arc::new(oauth_clients(&storage, postgres.as_ref())),
+            ssf: Arc::new(crate::ssf::SsfService::with_storage(&storage)),
+            logout: Arc::new(crate::logout::LogoutService::with_storage(&storage)),
             event_sink: None,
             client_cas: Arc::new(hekatekey_identity::mtls::TrustAnchors::default()),
             root_key_consumers: Arc::new(Vec::new()),
-            pool,
+            storage: Arc::new(storage),
+            postgres,
         }
     }
 
@@ -147,7 +180,8 @@ impl HekatekeyState {
     /// SSRF-safe default (`clients::fetch::SafeFetcher`). For tests, or a
     /// deployment that routes egress through its own proxy.
     pub fn with_fetcher(mut self, fetcher: Arc<dyn Fetcher>) -> Self {
-        self.oauth = Arc::new(OAuthClients::new(self.pool.clone()).with_fetcher(fetcher));
+        self.oauth =
+            Arc::new(oauth_clients(&self.storage, self.postgres.as_ref()).with_fetcher(fetcher));
         self
     }
 
@@ -253,17 +287,29 @@ impl HekatekeyState {
     /// Re-read settings at most this often (default
     /// [`crate::settings::SETTINGS_REFRESH`]).
     pub fn with_settings_refresh(mut self, refresh: std::time::Duration) -> Self {
-        self.settings = Arc::new(SettingsCache::new(self.pool.clone()).with_refresh(refresh));
+        self.settings =
+            Arc::new(settings_cache(&self.storage, self.postgres.as_ref()).with_refresh(refresh));
         self
     }
 
+    /// The PostgreSQL pool.
+    ///
+    /// # Panics
+    ///
+    /// On a state built with [`Self::with_storage`], which has none; see
+    /// [`Self::postgres_pool`].
     pub fn pool(&self) -> &PgPool {
-        &self.pool
+        self.postgres_pool()
+            .expect("this HekatekeyState was built with `with_storage`: it has no PostgreSQL pool")
+    }
+
+    /// The PostgreSQL pool, when the state was built from one.
+    pub fn postgres_pool(&self) -> Option<&PgPool> {
+        self.postgres.as_ref()
     }
 
     /// Whether organization `org_id` exists.
     pub(crate) async fn orgs_exists(&self, org_id: Uuid) -> Result<bool, ApiError> {
-        use hekatekey_identity::org_store::OrganizationStore as _;
         match self.orgs.get_organization(org_id).await {
             Ok(_) => Ok(true),
             Err(e) if e.status_code() == 404 => Ok(false),
@@ -347,7 +393,9 @@ impl HekatekeyState {
     /// derive the key-encryption key and start signing. Unsealing an
     /// unsealed process again with the right input is harmless.
     pub async fn unseal(&self, provider: &dyn KeyProvider) -> Result<(), UnsealError> {
-        let sealed = PgSealStore::new(self.pool.clone())
+        let sealed = self
+            .storage
+            .seal
             .get()
             .await
             .map_err(UnsealError::Storage)?

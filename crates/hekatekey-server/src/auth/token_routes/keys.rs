@@ -7,7 +7,9 @@ pub(super) async fn require_key_admin(
     config: &TokenConfig,
     user: &CurrentUser,
 ) -> Result<(), ApiError> {
-    let operator = PgAdminStore::new(auth.pool.clone())
+    let operator = auth
+        .storage
+        .admin
         .is_platform_admin(user.user_id)
         .await
         .map_err(|e| internal_error("checking platform operator", e))?;

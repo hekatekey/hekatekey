@@ -39,14 +39,14 @@ use hekatekey_core::Error;
 use hekatekey_identity::cimd::{is_metadata_document_client_id, CimdError};
 use hekatekey_identity::jose::{JwkSet, JwsAlgorithm};
 use hekatekey_identity::oauth_client::{
-    looks_like_client_id, OAuthClient, OAuthClientStore, RegistrationPolicy, SubjectType,
-    GRANT_AUTHORIZATION_CODE, GRANT_CLIENT_CREDENTIALS, GRANT_JWT_BEARER, GRANT_REFRESH_TOKEN,
+    looks_like_client_id, OAuthClient, RegistrationPolicy, SubjectType, GRANT_AUTHORIZATION_CODE,
+    GRANT_CLIENT_CREDENTIALS, GRANT_JWT_BEARER, GRANT_REFRESH_TOKEN,
+};
+use hekatekey_identity::storage::{
+    FederatedIdentityStore, InitialAccessTokenStore, JwtReplayStore, OAuthClientStorage, Storage,
+    SubjectSaltStore,
 };
 use hekatekey_identity::subject::SubjectResolver;
-use hekatekey_postgres::{
-    PgFederatedIdentityStore, PgInitialAccessTokenStore, PgJwtReplayStore, PgOAuthClientStore,
-    PgSubjectSaltStore,
-};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -80,11 +80,13 @@ pub const OIDC_SCOPES: [&str; 7] = hekatekey_identity::oidc::OPENID_SCOPES;
 /// Clients: stores, the fetcher, caches and the subject resolver. One per
 /// process, on [`HekatekeyState`].
 pub struct OAuthClients {
-    pub(crate) store: PgOAuthClientStore,
-    pub(crate) initial_tokens: PgInitialAccessTokenStore,
-    pub(crate) replay: PgJwtReplayStore,
-    pub(crate) federation: PgFederatedIdentityStore,
-    salts: PgSubjectSaltStore,
+    pub(crate) store: Arc<dyn OAuthClientStorage>,
+    /// What [`Self::store`] returns, when built from a PostgreSQL pool.
+    postgres: Option<hekatekey_postgres::PgOAuthClientStore>,
+    pub(crate) initial_tokens: Arc<dyn InitialAccessTokenStore>,
+    pub(crate) replay: Arc<dyn JwtReplayStore>,
+    pub(crate) federation: Arc<dyn FederatedIdentityStore>,
+    salts: Arc<dyn SubjectSaltStore>,
     pub(crate) fetcher: Arc<dyn Fetcher>,
     pub(crate) documents: cimd::CimdResolver,
     pub(crate) remote_keys: RemoteKeySets,
@@ -97,12 +99,21 @@ pub struct OAuthClients {
 
 impl OAuthClients {
     pub fn new(pool: PgPool) -> Self {
+        Self {
+            postgres: Some(hekatekey_postgres::PgOAuthClientStore::new(pool.clone())),
+            ..Self::with_storage(&hekatekey_postgres::storage(pool))
+        }
+    }
+
+    /// The same over any backend.
+    pub fn with_storage(storage: &Storage) -> Self {
         OAuthClients {
-            store: PgOAuthClientStore::new(pool.clone()),
-            initial_tokens: PgInitialAccessTokenStore::new(pool.clone()),
-            replay: PgJwtReplayStore::new(pool.clone()),
-            federation: PgFederatedIdentityStore::new(pool.clone()),
-            salts: PgSubjectSaltStore::new(pool),
+            store: storage.oauth_clients.clone(),
+            postgres: None,
+            initial_tokens: storage.initial_access_tokens.clone(),
+            replay: storage.jwt_replay.clone(),
+            federation: storage.federated_identities.clone(),
+            salts: storage.subject_salt.clone(),
             fetcher: Arc::new(SafeFetcher::new()),
             documents: cimd::CimdResolver::default(),
             remote_keys: RemoteKeySets::default(),
@@ -118,9 +129,15 @@ impl OAuthClients {
         self
     }
 
-    /// The store.
-    pub fn store(&self) -> &PgOAuthClientStore {
-        &self.store
+    /// The PostgreSQL store.
+    ///
+    /// # Panics
+    ///
+    /// When built with [`Self::with_storage`].
+    pub fn store(&self) -> &hekatekey_postgres::PgOAuthClientStore {
+        self.postgres
+            .as_ref()
+            .expect("built with `with_storage`: there is no PostgreSQL store")
     }
 
     /// The subject resolver, with the deployment's pairwise salt (created

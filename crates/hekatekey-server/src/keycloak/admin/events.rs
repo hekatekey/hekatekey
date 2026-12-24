@@ -14,9 +14,7 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Days, NaiveDate, TimeZone, Utc};
-use hekatekey_identity::audit::{
-    AuditEvent, AuditEventType, AuditQuery, AuditStore, MAX_AUDIT_PAGE_SIZE,
-};
+use hekatekey_identity::audit::{AuditEvent, AuditEventType, AuditQuery, MAX_AUDIT_PAGE_SIZE};
 use hekatekey_postgres::keycloak_admin_store as store;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -423,7 +421,7 @@ pub(super) async fn get_config(
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
     Ok(Json(config(
-        &store::realm_document(&state.pool, realm.org_id).await?,
+        &store::realm_document(state.pool(), realm.org_id).await?,
     )))
 }
 
@@ -436,12 +434,12 @@ pub(super) async fn put_config(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let body = object(body)?;
-    let mut document = store::realm_document(&state.pool, realm.org_id).await?;
+    let mut document = store::realm_document(state.pool(), realm.org_id).await?;
     for key in CONFIG_FIELDS {
         if let Some(value) = body.get(key).filter(|v| !v.is_null()) {
             document[key] = value.clone();
         }
     }
-    store::set_realm_document(&state.pool, realm.org_id, &document).await?;
+    store::set_realm_document(state.pool(), realm.org_id, &document).await?;
     Ok(StatusCode::NO_CONTENT)
 }

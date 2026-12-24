@@ -149,8 +149,8 @@ fn builtins() -> Vec<BuiltinScope> {
 
 /// The realm's client scopes (seeding the built-in ones the first time).
 async fn all(state: &HekatekeyState, realm: &Realm) -> KcResult<Vec<ClientScopeRow>> {
-    store::seed_client_scopes(&state.pool, realm.org_id, &builtins()).await?;
-    Ok(store::client_scopes(&state.pool, realm.org_id).await?)
+    store::seed_client_scopes(state.pool(), realm.org_id, &builtins()).await?;
+    Ok(store::client_scopes(state.pool(), realm.org_id).await?)
 }
 
 async fn find(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<ClientScopeRow> {
@@ -248,7 +248,7 @@ pub(super) async fn create(
         name,
         representation,
     };
-    if !store::create_client_scope(&state.pool, realm.org_id, &scope).await? {
+    if !store::create_client_scope(state.pool(), realm.org_id, &scope).await? {
         return Err(KcError::conflict(format!(
             "Client Scope {} already exists",
             scope.name
@@ -287,7 +287,7 @@ pub(super) async fn update(
         name,
         representation,
     };
-    if !store::update_client_scope(&state.pool, realm.org_id, &scope).await? {
+    if !store::update_client_scope(state.pool(), realm.org_id, &scope).await? {
         return Err(KcError::conflict(format!(
             "Client Scope {} already exists",
             scope.name
@@ -312,12 +312,12 @@ pub(super) async fn delete(
             "You are not allowed to delete all the client scopes.",
         ));
     }
-    if store::client_scope_in_use(&state.pool, scope.scope_id).await? {
+    if store::client_scope_in_use(state.pool(), scope.scope_id).await? {
         return Err(KcError::bad_request(
             "Cannot remove client scope, it is currently in use",
         ));
     }
-    store::delete_client_scope(&state.pool, realm.org_id, scope.scope_id).await?;
+    store::delete_client_scope(state.pool(), realm.org_id, scope.scope_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -325,7 +325,7 @@ pub(super) async fn delete(
 
 async fn realm_defaults(state: &HekatekeyState, realm: &Realm, optional: bool) -> KcResult<Value> {
     let scopes = all(state, realm).await?;
-    let defaults = store::realm_default_scopes(&state.pool, realm.org_id).await?;
+    let defaults = store::realm_default_scopes(state.pool(), realm.org_id).await?;
     Ok(Value::Array(
         scopes
             .iter()
@@ -345,7 +345,7 @@ async fn set_realm_default(
     let realm = admin.realm(state, realm).await?;
     let scope = find_or_404(state, &realm, id).await?;
     settle_clients(state, &realm).await?;
-    store::set_realm_default_scope(&state.pool, realm.org_id, scope.scope_id, optional).await?;
+    store::set_realm_default_scope(state.pool(), realm.org_id, scope.scope_id, optional).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -359,7 +359,7 @@ async fn remove_realm_default(
     let realm = admin.realm(state, realm).await?;
     let scope = find_or_404(state, &realm, id).await?;
     settle_clients(state, &realm).await?;
-    store::remove_realm_default_scope(&state.pool, realm.org_id, scope.scope_id, optional).await?;
+    store::remove_realm_default_scope(state.pool(), realm.org_id, scope.scope_id, optional).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -368,7 +368,7 @@ async fn remove_realm_default(
 /// client's scopes are only written the first time they are read.
 async fn settle_clients(state: &HekatekeyState, realm: &Realm) -> KcResult<()> {
     for client in org_clients(state, realm).await? {
-        store::client_scope_links(&state.pool, realm.org_id, &client.client_id).await?;
+        store::client_scope_links(state.pool(), realm.org_id, &client.client_id).await?;
     }
     Ok(())
 }
@@ -442,7 +442,7 @@ async fn client_scopes(
     let realm = admin.realm(state, realm).await?;
     let client = client_by_uuid(state, &realm, client).await?;
     let scopes = all(state, &realm).await?;
-    let links = store::client_scope_links(&state.pool, realm.org_id, &client.client_id).await?;
+    let links = store::client_scope_links(state.pool(), realm.org_id, &client.client_id).await?;
     Ok(Value::Array(
         scopes
             .iter()
@@ -463,12 +463,12 @@ async fn link(
     let client = client_by_uuid(state, &realm, &client).await?;
     let scope = find_or_404(state, &realm, &scope).await?;
     // The client's current scopes (the realm's, the first time).
-    store::client_scope_links(&state.pool, realm.org_id, &client.client_id).await?;
+    store::client_scope_links(state.pool(), realm.org_id, &client.client_id).await?;
     if add {
-        store::set_client_scope_link(&state.pool, &client.client_id, scope.scope_id, optional)
+        store::set_client_scope_link(state.pool(), &client.client_id, scope.scope_id, optional)
             .await?;
     } else {
-        store::remove_client_scope_link(&state.pool, &client.client_id, scope.scope_id, optional)
+        store::remove_client_scope_link(state.pool(), &client.client_id, scope.scope_id, optional)
             .await?;
     }
     Ok(StatusCode::NO_CONTENT)

@@ -59,7 +59,7 @@ use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
 use hekatekey_identity::oauth_client::{
     check_sector_identifier, generate_client_id, generate_client_secret,
     generate_registration_access_token, validate_metadata, ClientMetadata, ClientSource,
-    NewOAuthClient, OAuthClient, OAuthClientStore, RegistrationError, TokenEndpointAuthMethod,
+    NewOAuthClient, OAuthClient, RegistrationError, TokenEndpointAuthMethod,
 };
 use hekatekey_identity::rate_limit::check_rate_limit;
 use hekatekey_identity::signing_key::SealedPrivateKey;

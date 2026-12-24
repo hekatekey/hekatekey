@@ -40,9 +40,7 @@ use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::Utc;
-use hekatekey_identity::par::{
-    generate_request_uri, hash_request_uri, PushedRequest, PushedRequestStore,
-};
+use hekatekey_identity::par::{generate_request_uri, hash_request_uri, PushedRequest};
 use serde::Serialize;
 use utoipa::ToSchema;
 

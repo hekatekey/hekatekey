@@ -3,6 +3,8 @@
 //! Each method names the inherent method by its type. Inherent methods stay
 //! public, so callers that use a store directly need no trait in scope.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
@@ -19,6 +21,47 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::*;
+
+/// Every store of this crate over one pool.
+pub fn storage(pool: PgPool) -> Storage {
+    Storage {
+        orgs: Arc::new(PgOrganizationStore::new(pool.clone())),
+        sessions: Arc::new(PgSessionStore::new(pool.clone())),
+        credentials: Arc::new(PgCredentialStore::new(pool.clone())),
+        clients: Arc::new(PgClientStore::new(pool.clone())),
+        invitations: Arc::new(PgInvitationStore::new(pool.clone())),
+        provisioner: Arc::new(PgProvisioner::new(pool.clone())),
+        password_resets: Arc::new(PgPasswordResetStore::new(pool.clone())),
+        agents: Arc::new(PgAgentStore::new(pool.clone())),
+        groups: Arc::new(PgGroupStore::new(pool.clone())),
+        admin: Arc::new(PgAdminStore::new(pool.clone())),
+        lockouts: Arc::new(PgLockoutStore::new(pool.clone())),
+        rate_limits: Arc::new(PgRateLimitStore::new(pool.clone())),
+        audit: Arc::new(PgAuditStore::new(pool.clone())),
+        mfa: Arc::new(PgMfaStore::new(pool.clone())),
+        mfa_challenges: Arc::new(PgMfaChallengeStore::new(pool.clone())),
+        signing_keys: Arc::new(PgSigningKeyStore::new(pool.clone())),
+        refresh_tokens: Arc::new(PgRefreshTokenStore::new(pool.clone())),
+        token_bindings: Arc::new(PgTokenBindingStore::new(pool.clone())),
+        authorization: Arc::new(PgAuthorizationStore::new(pool.clone())),
+        oidc: Arc::new(PgOidcStore::new(pool.clone())),
+        pushed_requests: Arc::new(PgPushedRequestStore::new(pool.clone())),
+        device: Arc::new(PgDeviceAuthorizationStore::new(pool.clone())),
+        backchannel: Arc::new(PgBackchannelStore::new(pool.clone())),
+        ui: Arc::new(PgUiStore::new(pool.clone())),
+        oauth_clients: Arc::new(PgOAuthClientStore::new(pool.clone())),
+        initial_access_tokens: Arc::new(PgInitialAccessTokenStore::new(pool.clone())),
+        jwt_replay: Arc::new(PgJwtReplayStore::new(pool.clone())),
+        federated_identities: Arc::new(PgFederatedIdentityStore::new(pool.clone())),
+        subject_salt: Arc::new(PgSubjectSaltStore::new(pool.clone())),
+        scim: Arc::new(PgScimStore::new(pool.clone())),
+        ssf: Arc::new(PgSsfStore::new(pool.clone())),
+        security_events: Arc::new(PgSecurityEventSink::new(pool.clone())),
+        logout: Arc::new(PgLogoutStore::new(pool.clone())),
+        settings: Arc::new(PgSettingsStore::new(pool.clone())),
+        seal: Arc::new(PgSealStore::new(pool.clone())),
+    }
+}
 
 #[async_trait]
 impl OidcStore for PgOidcStore {

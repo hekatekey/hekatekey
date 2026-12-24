@@ -18,7 +18,6 @@ use hekatekey_identity::invitation::DEFAULT_INVITATION_TTL_DAYS;
 use hekatekey_identity::mailer::{
     invitation_email, public_link, redact_email, LogMailer, Mailer, NoopMailer,
 };
-use hekatekey_identity::org_store::OrganizationStore;
 use uuid::Uuid;
 
 use super::HekatekeyState;

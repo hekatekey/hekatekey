@@ -100,6 +100,7 @@ pub use oidc_store::{InteractionRow, PgOidcStore, SessionAuthentication, StoredC
 pub use par_store::PgPushedRequestStore;
 pub use password_reset_store::PgPasswordResetStore;
 pub use permission::PgPermissionCatalog;
+pub use ports::storage;
 pub use provision::{NewAccount, PgProvisioner};
 pub use rate_limit_store::PgRateLimitStore;
 pub use refresh_token_store::{InspectedRefreshToken, PgRefreshTokenStore};

@@ -18,7 +18,7 @@ use crate::HekatekeyState;
 const DEFAULT: &str = include_str!("default-user-profile.json");
 
 async fn current(state: &HekatekeyState, realm: &Realm) -> KcResult<Value> {
-    match store::user_profile(&state.pool, realm.org_id).await? {
+    match store::user_profile(state.pool(), realm.org_id).await? {
         Some(config) => Ok(config),
         None => {
             serde_json::from_str(DEFAULT).map_err(|e| KcError::internal("default user profile", e))
@@ -82,7 +82,7 @@ pub(super) async fn put(
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
     validate(&config)?;
-    store::set_user_profile(&state.pool, realm.org_id, &config).await?;
+    store::set_user_profile(state.pool(), realm.org_id, &config).await?;
     Ok(Json(config))
 }
 

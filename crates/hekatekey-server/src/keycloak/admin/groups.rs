@@ -5,8 +5,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
-use hekatekey_identity::group::{Group, GroupStore};
-use hekatekey_postgres::PgGroupStore;
+use hekatekey_identity::group::Group;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -22,9 +21,7 @@ pub(super) async fn group_paths(
     state: &HekatekeyState,
     org_id: Uuid,
 ) -> KcResult<Vec<(String, Group)>> {
-    let groups = PgGroupStore::new(state.pool.clone())
-        .list_groups_for_org(org_id)
-        .await?;
+    let groups = state.storage.groups.list_groups_for_org(org_id).await?;
     let path_of = |group: &Group| {
         let mut names = vec![group.name.clone()];
         let mut parent = group.parent_group_id;
@@ -234,7 +231,9 @@ async fn create_in(
             Some(_) => format!("Sibling group named '{name}' already exists."),
         }));
     }
-    let group = PgGroupStore::new(state.pool.clone())
+    let group = state
+        .storage
+        .groups
         .create_group(realm.org_id, &name, parent)
         .await?;
     Ok(group.group_id)
@@ -321,7 +320,7 @@ pub(super) async fn update(
             .bind(realm.org_id)
             .bind(group.group_id)
             .bind(&name)
-            .execute(&state.pool)
+            .execute(state.pool())
             .await
             .map_err(db("renaming a group"))?;
             // SCIM readers see a new version of the group.
@@ -330,7 +329,7 @@ pub(super) async fn update(
                  WHERE group_id = $1",
             )
             .bind(group.group_id)
-            .execute(&state.pool)
+            .execute(state.pool())
             .await
             .map_err(db("renaming a group"))?;
         }
@@ -346,7 +345,9 @@ pub(super) async fn delete(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let (_, group) = find(&state, &realm, &id).await?;
-    PgGroupStore::new(state.pool.clone())
+    state
+        .storage
+        .groups
         .delete_group(realm.org_id, group.group_id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -366,7 +367,9 @@ pub(super) async fn members(
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
     let (_, group) = find(&state, &realm, &id).await?;
-    let ids = PgGroupStore::new(state.pool.clone())
+    let ids = state
+        .storage
+        .groups
         .list_group_members(realm.org_id, group.group_id)
         .await?;
     let records: Vec<_> = all_records(&state, realm.org_id)

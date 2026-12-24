@@ -7,11 +7,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
-use hekatekey_identity::admin::{session_ref, SessionAdminStore};
-use hekatekey_identity::group::GroupStore;
-use hekatekey_identity::scim::store::{ScimStore, ScimUserRecord};
+use hekatekey_identity::admin::session_ref;
+use hekatekey_identity::scim::store::ScimUserRecord;
 use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
-use hekatekey_postgres::{PgAdminStore, PgGroupStore, PgOidcStore, PgScimStore};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -39,7 +37,7 @@ pub(super) async fn extras(state: &HekatekeyState, org_id: Uuid, ids: &[Uuid]) -
         "SELECT user_id, email_verified FROM hekatekey_users WHERE user_id = ANY($1)",
     )
     .bind(ids)
-    .fetch_all(&state.pool)
+    .fetch_all(state.pool())
     .await
     .map_err(db("reading users"))?;
     let attributes: Vec<(Uuid, Value)> = sqlx::query_as(
@@ -48,7 +46,7 @@ pub(super) async fn extras(state: &HekatekeyState, org_id: Uuid, ids: &[Uuid]) -
     )
     .bind(org_id)
     .bind(ids)
-    .fetch_all(&state.pool)
+    .fetch_all(state.pool())
     .await
     .map_err(db("reading user attributes"))?;
     Ok(Extras {
@@ -140,7 +138,9 @@ pub(super) async fn all_records(
     state: &HekatekeyState,
     org_id: Uuid,
 ) -> KcResult<Vec<ScimUserRecord>> {
-    let mut records = PgScimStore::new(state.pool.clone())
+    let mut records = state
+        .storage
+        .scim
         .list_users(org_id, DEFAULT_PROVISIONING_DOMAIN)
         .await?;
     records.sort_by_key(|r| username(r).to_lowercase());
@@ -154,7 +154,9 @@ pub(super) async fn record(
 ) -> KcResult<ScimUserRecord> {
     let not_found = || KcError::not_found("User not found");
     let id = Uuid::parse_str(raw_id).map_err(|_| not_found())?;
-    PgScimStore::new(state.pool.clone())
+    state
+        .storage
+        .scim
         .get_user(org_id, DEFAULT_PROVISIONING_DOMAIN, id)
         .await?
         .ok_or_else(not_found)
@@ -350,7 +352,9 @@ fn conflict(e: KcError) -> KcError {
 async fn set_email_verified(state: &HekatekeyState, user_id: Uuid, verified: bool) -> KcResult<()> {
     // Only the account's own flag: a member whose account another
     // organization shares keeps what that account has.
-    PgOidcStore::new(state.pool.clone())
+    state
+        .storage
+        .oidc
         .set_email_verified(user_id, verified)
         .await?;
     Ok(())
@@ -391,7 +395,7 @@ async fn set_attributes(
     .bind(org_id)
     .bind(user_id)
     .bind(Value::Object(normalized))
-    .execute(&state.pool)
+    .execute(state.pool())
     .await
     .map_err(db("storing user attributes"))?;
     Ok(())
@@ -468,7 +472,7 @@ pub(super) async fn create(
     if let Some(paths) = body.get("groups").and_then(Value::as_array) {
         let wanted: Vec<&str> = paths.iter().filter_map(Value::as_str).collect();
         let by_path = group_paths(&state, realm.org_id).await?;
-        let store = PgGroupStore::new(state.pool.clone());
+        let store = &state.storage.groups;
         for path in wanted {
             let group = by_path
                 .iter()
@@ -640,7 +644,9 @@ pub(super) async fn sessions(
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
     let current = record(&state, realm.org_id, &id).await?;
-    let sessions = PgAdminStore::new(state.pool.clone())
+    let sessions = state
+        .storage
+        .admin
         .list_active_sessions_for_org(realm.org_id, Some(current.user_id))
         .await?;
     let name = username(&current);
@@ -693,7 +699,9 @@ pub(super) async fn groups(
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
     let current = record(&state, realm.org_id, &id).await?;
-    let mine = PgGroupStore::new(state.pool.clone())
+    let mine = state
+        .storage
+        .groups
         .list_groups_for_user(realm.org_id, current.user_id)
         .await?;
     let paths = group_paths(&state, realm.org_id).await?;
@@ -718,7 +726,9 @@ pub(super) async fn groups_count(
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
     let current = record(&state, realm.org_id, &id).await?;
-    let mine = PgGroupStore::new(state.pool.clone())
+    let mine = state
+        .storage
+        .groups
         .list_groups_for_user(realm.org_id, current.user_id)
         .await?;
     Ok(Json(json!({ "count": mine.len() })))
@@ -727,7 +737,9 @@ pub(super) async fn groups_count(
 async fn group_in_realm(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<Uuid> {
     let not_found = || KcError::not_found("Could not find group by id");
     let id = Uuid::parse_str(raw).map_err(|_| not_found())?;
-    PgGroupStore::new(state.pool.clone())
+    state
+        .storage
+        .groups
         .get_group(realm.org_id, id)
         .await
         .map_err(|e| {
@@ -748,7 +760,9 @@ pub(super) async fn join_group(
     let realm = admin.realm(&state, &realm).await?;
     let current = record(&state, realm.org_id, &id).await?;
     let group = group_in_realm(&state, &realm, &group_id).await?;
-    PgGroupStore::new(state.pool.clone())
+    state
+        .storage
+        .groups
         .add_group_member(realm.org_id, group, current.user_id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -762,7 +776,9 @@ pub(super) async fn leave_group(
     let realm = admin.realm(&state, &realm).await?;
     let current = record(&state, realm.org_id, &id).await?;
     let group = group_in_realm(&state, &realm, &group_id).await?;
-    PgGroupStore::new(state.pool.clone())
+    state
+        .storage
+        .groups
         .remove_group_member(realm.org_id, group, current.user_id)
         .await?;
     Ok(StatusCode::NO_CONTENT)

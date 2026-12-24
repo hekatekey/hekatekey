@@ -20,22 +20,18 @@ use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::client::{hash_client_secret, ClientStore, ScopeCatalog, ScopeSet};
-use hekatekey_identity::credential::{
-    hash_password, Authenticator, CredentialStore, PasswordAuthenticator,
-};
+use hekatekey_identity::client::{hash_client_secret, ScopeCatalog, ScopeSet};
+use hekatekey_identity::credential::{hash_password, Authenticator, PasswordAuthenticator};
 use hekatekey_identity::invitation::{
     generate_invitation_token, hash_invitation_token, invitation_state, validate_invitation_role,
-    Invitation, InvitationState, InvitationStore, DEFAULT_INVITATION_TTL_DAYS,
+    Invitation, InvitationState, DEFAULT_INVITATION_TTL_DAYS,
 };
-use hekatekey_identity::org_store::{Membership, OrganizationStore};
+use hekatekey_identity::org_store::Membership;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules;
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
-use hekatekey_identity::session::SessionStore;
 use hekatekey_postgres::NewAccount;
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -629,10 +625,10 @@ async fn signup_allowed(auth: &HekatekeyState) -> Result<bool, ApiError> {
 }
 
 async fn any_account_exists(auth: &HekatekeyState) -> Result<bool, ApiError> {
-    let row = sqlx::query("SELECT EXISTS (SELECT 1 FROM hekatekey_users) AS any")
-        .fetch_one(&auth.pool)
-        .await?;
-    Ok(row.try_get::<bool, _>("any")?)
+    auth.provisioner
+        .any_account_exists()
+        .await
+        .map_err(|e| internal_error("checking for accounts", e))
 }
 
 /// Create an account and its organization, and sign in.

@@ -56,12 +56,9 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use chrono::{Duration, Utc};
-use hekatekey_identity::client::{
-    hash_client_secret, verify_client_secret_hash, ClientStore, ScopeSet,
-};
-use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash, ScopeSet};
 use hekatekey_identity::role::{MemberStatus, Role};
-use hekatekey_identity::session::{is_session_active, SessionStore};
+use hekatekey_identity::session::is_session_active;
 use hekatekey_identity::token::AccessTokenClaims;
 use uuid::Uuid;
 

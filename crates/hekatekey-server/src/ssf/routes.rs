@@ -25,11 +25,9 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
-use hekatekey_identity::admin::{authorize_admin_read, effective_admin_role, UserAdminStore};
+use hekatekey_identity::admin::{authorize_admin_read, effective_admin_role};
 use hekatekey_identity::ssf::delivery::{poll_response, PollRequest};
-use hekatekey_identity::ssf::store::{
-    DeliveryMethod, NewStream, SsfStore, Stream, StreamProperties,
-};
+use hekatekey_identity::ssf::store::{DeliveryMethod, NewStream, Stream, StreamProperties};
 use hekatekey_identity::ssf::stream::{
     apply_update, check_transmitter_supplied, events_delivered, generate_stream_id, parse_create,
     parse_object, parse_replace, parse_status_update, parse_subject_request, parse_verification,
@@ -39,7 +37,6 @@ use hekatekey_identity::ssf::{
     stream_configuration, stream_subject, stream_updated_delivery, transmitter_metadata,
     verification_delivery, Transmitter, SCOPE_MANAGE, SCOPE_READ,
 };
-use hekatekey_postgres::PgAdminStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use utoipa::ToSchema;
@@ -929,7 +926,9 @@ async fn require_org_admin(
     user: &CurrentUser,
     org_id: Uuid,
 ) -> Result<(), ApiError> {
-    let operator = PgAdminStore::new(state.pool.clone())
+    let operator = state
+        .storage
+        .admin
         .is_platform_admin(user.user_id)
         .await
         .map_err(|e| internal_error("checking platform operator", e))?;
@@ -1051,7 +1050,9 @@ pub struct SetKeyView {
 }
 
 async fn require_operator(state: &HekatekeyState, user: &CurrentUser) -> Result<(), ApiError> {
-    let operator = PgAdminStore::new(state.pool.clone())
+    let operator = state
+        .storage
+        .admin
         .is_platform_admin(user.user_id)
         .await
         .map_err(|e| internal_error("checking platform operator", e))?;

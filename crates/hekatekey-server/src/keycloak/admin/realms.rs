@@ -14,11 +14,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
-use hekatekey_identity::admin::{SessionAdminStore, UserAdminStore};
-use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_postgres::keycloak_admin_store as store;
 use hekatekey_postgres::settings_store::SettingsScope;
-use hekatekey_postgres::{PgAdminStore, PgOidcStore};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -51,7 +48,7 @@ async fn load(state: &HekatekeyState, org_id: Uuid) -> KcResult<OrgRow> {
         "SELECT org_id, name, slug, suspended_at FROM hekatekey_organizations WHERE org_id = $1",
     )
     .bind(org_id)
-    .fetch_optional(&state.pool)
+    .fetch_optional(state.pool())
     .await
     .map_err(db("loading a realm"))?;
     found
@@ -68,7 +65,7 @@ async fn representation(state: &HekatekeyState, org: &OrgRow) -> KcResult<Value>
         &org.name,
         !org.suspended,
     );
-    if let Value::Object(stored) = store::realm_document(&state.pool, org.org_id).await? {
+    if let Value::Object(stored) = store::realm_document(state.pool(), org.org_id).await? {
         for (key, value) in stored {
             realm[key] = value;
         }
@@ -180,7 +177,7 @@ async fn apply_lifetimes(
     }
     let mut settings: crate::settings::OrganizationSettings = match state
         .settings
-        .store()
+        .store
         .get(SettingsScope::Organization(org_id))
         .await?
     {
@@ -201,7 +198,7 @@ async fn apply_lifetimes(
         .map_err(|e| KcError::internal("writing organization settings", e))?;
     state
         .settings
-        .store()
+        .store
         .put(
             SettingsScope::Organization(org_id),
             &document,
@@ -227,7 +224,7 @@ async fn keep_fields(
     org_id: Uuid,
     body: &serde_json::Map<String, Value>,
 ) -> KcResult<()> {
-    let mut document = store::realm_document(&state.pool, org_id).await?;
+    let mut document = store::realm_document(state.pool(), org_id).await?;
     for (key, value) in body {
         let key = key.as_str();
         if value.is_null()
@@ -239,7 +236,7 @@ async fn keep_fields(
         }
         document[key] = value.clone();
     }
-    store::set_realm_document(&state.pool, org_id, &document).await?;
+    store::set_realm_document(state.pool(), org_id, &document).await?;
     Ok(())
 }
 
@@ -295,7 +292,7 @@ pub(super) async fn list(
     let rows: Vec<OrgTuple> = sqlx::query_as(
         "SELECT org_id, name, slug, suspended_at FROM hekatekey_organizations ORDER BY created_at",
     )
-    .fetch_all(&state.pool)
+    .fetch_all(state.pool())
     .await
     .map_err(db("listing realms"))?;
     let mut realms = Vec::new();
@@ -372,7 +369,9 @@ pub(super) async fn create(
         .unwrap_or(&name)
         .to_string();
     let org = state.orgs.create_organization(&display).await?;
-    if let Err(e) = PgOidcStore::new(state.pool.clone())
+    if let Err(e) = state
+        .storage
+        .oidc
         .set_organization_slug(org.org_id, Some(&name))
         .await
     {
@@ -402,7 +401,7 @@ async fn set_enabled(
     if !admin.operator {
         return Err(KcError::forbidden());
     }
-    let store = PgAdminStore::new(state.pool.clone());
+    let store = &state.storage.admin;
     store.set_organization_suspended(org_id, !enabled).await?;
     if !enabled {
         store.revoke_all_sessions_for_org(org_id).await?;
@@ -440,7 +439,9 @@ pub(super) async fn update(
     if let Some(name) = body.get("realm").and_then(Value::as_str) {
         if name != realm.name {
             let name = checked_name(name)?;
-            PgOidcStore::new(state.pool.clone())
+            state
+                .storage
+                .oidc
                 .set_organization_slug(realm.org_id, Some(&name))
                 .await
                 .map_err(|e| match e.status_code() {
@@ -480,7 +481,7 @@ pub(super) async fn delete(
         "SELECT user_id FROM hekatekey_scim_users WHERE org_id = $1 AND owns_account",
     )
     .bind(realm.org_id)
-    .fetch_all(&state.pool)
+    .fetch_all(state.pool())
     .await
     .map_err(db("listing a realm's accounts"))?;
     state.orgs.delete_organization(realm.org_id).await?;
@@ -491,7 +492,7 @@ pub(super) async fn delete(
          AND NOT EXISTS (SELECT 1 FROM hekatekey_platform_admins p WHERE p.user_id = u.user_id)",
     )
     .bind(&owned)
-    .execute(&state.pool)
+    .execute(state.pool())
     .await
     .map_err(db("deleting a realm's accounts"))?;
     tracing::warn!(org_id = %realm.org_id, actor = %admin.principal.audit_id(), "keycloak admin: realm deleted");
