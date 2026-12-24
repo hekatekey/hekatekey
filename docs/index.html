@@ -430,6 +430,35 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
 .bench-table code { font-family: var(--ty-font-mono); font-size: 12px; color: var(--ty-ink); font-weight: 600; }
 .bench-callout { margin-top: 14px; padding: 14px 16px; border: 1px solid var(--ty-line); border-left: 3px solid var(--ty-tessera); border-radius: var(--ty-radius); background: var(--ty-surface-raised); font-size: 13px; line-height: 1.55; color: var(--ty-ink-2); }
 .bench-callout strong { color: var(--ty-ink); }
+.bench-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 18px; }
+.bchart { border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface-raised); padding: 18px 20px; display: grid; gap: 14px; align-content: start; }
+.bchart-hd { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; }
+.bchart-hd h3 { margin: 0; font-size: 14.5px; font-weight: 700; color: var(--ty-ink); letter-spacing: -0.01em; }
+.bchart-sub { font-family: var(--ty-font-mono); font-size: 11px; color: var(--ty-ink-3); text-transform: uppercase; letter-spacing: .04em; }
+.bchart-legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11.8px; color: var(--ty-ink-2); font-family: var(--ty-font-mono); }
+.bchart-leg { display: inline-flex; align-items: center; gap: 6px; }
+.bchart-dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+.bchart-dot.hk { background: var(--ty-ok); }
+.bchart-dot.pqc { background: var(--ty-tessera); }
+.bchart-dot.kc { background: var(--ty-ink-3); opacity: 0.55; }
+.bchart-dot.web { background: var(--ty-accent); }
+.bchart-group { display: grid; gap: 6px; }
+.bchart-glabel { display: flex; justify-content: space-between; align-items: baseline; font-size: 12.2px; font-weight: 600; color: var(--ty-ink); }
+.bchart-glabel code { font-family: var(--ty-font-mono); font-size: 12px; font-weight: 600; }
+.bchart-gbadge { font-family: var(--ty-font-mono); font-size: 11px; font-weight: 700; color: var(--ty-ok); }
+.bchart-gbadge.gold { color: var(--ty-tessera); }
+.bchart-row { display: grid; grid-template-columns: 116px minmax(0, 1fr) 86px; align-items: center; gap: 10px; font-size: 11.6px; }
+.bchart-name { color: var(--ty-ink-2); font-family: var(--ty-font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bchart-track { height: 10px; border-radius: 999px; background: var(--ty-surface-subtle); overflow: hidden; position: relative; }
+.bchart-fill { height: 100%; border-radius: 999px; min-width: 4px; transition: width .45s cubic-bezier(.22,1,.36,1); }
+.bchart-fill.hk { background: var(--ty-ok); }
+.bchart-fill.pqc { background: var(--ty-tessera); }
+.bchart-fill.kc { background: var(--ty-ink-3); opacity: 0.52; }
+.bchart-fill.web { background: var(--ty-accent); }
+.bchart-val { text-align: right; font-family: var(--ty-font-mono); font-variant-numeric: tabular-nums; font-weight: 600; color: var(--ty-ink); white-space: nowrap; }
+.bchart-val.muted { color: var(--ty-ink-2); font-weight: 500; }
+@media (max-width: 900px) { .bench-charts { grid-template-columns: 1fr; } }
+@media (max-width: 520px) { .bchart-row { grid-template-columns: 92px minmax(0, 1fr) 74px; gap: 7px; font-size: 11px; } }
 .bench-foot { margin-top: 18px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; font-size: 13.5px; color: var(--ty-ink-2); }
 
 /* Section 7: Verified Numbers Strip */
@@ -1011,6 +1040,74 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
           </div>
         </div>
 
+        <div class="bench-charts" aria-label="AWS Lambda MicroVMs plus Aurora Serverless v2 comparison charts">
+          <div class="bchart">
+            <div class="bchart-hd">
+              <h3>Startup &amp; Memory Footprint</h3>
+              <span class="bchart-sub">Lower is better</span>
+            </div>
+            <div class="bchart-legend">
+              <span class="bchart-leg"><i class="bchart-dot hk"></i>HekateKey ES256</span>
+              <span class="bchart-leg"><i class="bchart-dot pqc"></i>HekateKey ML-DSA-65</span>
+              <span class="bchart-leg"><i class="bchart-dot kc"></i>Keycloak 26</span>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><span>Process cold start (Aurora v2)</span><span class="bchart-gbadge">20× faster</span></div>
+              <div class="bchart-row"><span class="bchart-name">HK ML-DSA-65</span><div class="bchart-track"><div class="bchart-fill pqc" style="width:5.0%"></div></div><span class="bchart-val">0.40 s</span></div>
+              <div class="bchart-row"><span class="bchart-name">HK ES256</span><div class="bchart-track"><div class="bchart-fill hk" style="width:7.3%"></div></div><span class="bchart-val">0.59 s</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26</span><div class="bchart-track"><div class="bchart-fill kc" style="width:100%"></div></div><span class="bchart-val muted">8.06 s</span></div>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><span>Initial boot + DB migrations</span><span class="bchart-gbadge">16× faster</span></div>
+              <div class="bchart-row"><span class="bchart-name">HK ML-DSA-65</span><div class="bchart-track"><div class="bchart-fill pqc" style="width:6.2%"></div></div><span class="bchart-val">1.27 s</span></div>
+              <div class="bchart-row"><span class="bchart-name">HK ES256</span><div class="bchart-track"><div class="bchart-fill hk" style="width:6.5%"></div></div><span class="bchart-val">1.32 s</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26</span><div class="bchart-track"><div class="bchart-fill kc" style="width:100%"></div></div><span class="bchart-val muted">20.32 s</span></div>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><span>Steady / Peak RAM (RSS · 64 VUs)</span><span class="bchart-gbadge">12–15× less</span></div>
+              <div class="bchart-row"><span class="bchart-name">HK steady</span><div class="bchart-track"><div class="bchart-fill hk" style="width:6.2%"></div></div><span class="bchart-val">45 MiB</span></div>
+              <div class="bchart-row"><span class="bchart-name">HK peak</span><div class="bchart-track"><div class="bchart-fill pqc" style="width:14.8%"></div></div><span class="bchart-val">108 MiB</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak peak</span><div class="bchart-track"><div class="bchart-fill kc" style="width:100%"></div></div><span class="bchart-val muted">730 MiB</span></div>
+            </div>
+          </div>
+
+          <div class="bchart">
+            <div class="bchart-hd">
+              <h3>Throughput @ 64 VUs (2 vCPUs ARM64)</h3>
+              <span class="bchart-sub">Higher is better · req/s</span>
+            </div>
+            <div class="bchart-legend">
+              <span class="bchart-leg"><i class="bchart-dot hk"></i>HekateKey ES256</span>
+              <span class="bchart-leg"><i class="bchart-dot pqc"></i>HekateKey ML-DSA-65</span>
+              <span class="bchart-leg"><i class="bchart-dot kc"></i>Keycloak 26</span>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><code>jwks</code><span class="bchart-gbadge">8.1× faster</span></div>
+              <div class="bchart-row"><span class="bchart-name">HK ES256</span><div class="bchart-track"><div class="bchart-fill hk" style="width:100%"></div></div><span class="bchart-val">64,170 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">HK ML-DSA-65</span><div class="bchart-track"><div class="bchart-fill pqc" style="width:82.2%"></div></div><span class="bchart-val">52,739 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26</span><div class="bchart-track"><div class="bchart-fill kc" style="width:12.3%"></div></div><span class="bchart-val muted">7,898 /s</span></div>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><code>discovery</code><span class="bchart-gbadge gold">+46% on Aurora</span></div>
+              <div class="bchart-row"><span class="bchart-name">HK ML-DSA-65</span><div class="bchart-track"><div class="bchart-fill pqc" style="width:100%"></div></div><span class="bchart-val">12,191 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26</span><div class="bchart-track"><div class="bchart-fill kc" style="width:68.5%"></div></div><span class="bchart-val muted">8,352 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">HK ES256</span><div class="bchart-track"><div class="bchart-fill hk" style="width:63.4%"></div></div><span class="bchart-val">7,732 /s</span></div>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><code>client_credentials</code><span class="bchart-gbadge gold">PQC +28% vs KC</span></div>
+              <div class="bchart-row"><span class="bchart-name">HK ML-DSA-65</span><div class="bchart-track"><div class="bchart-fill pqc" style="width:100%"></div></div><span class="bchart-val">2,322 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26</span><div class="bchart-track"><div class="bchart-fill kc" style="width:78.3%"></div></div><span class="bchart-val muted">1,817 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">HK ES256</span><div class="bchart-track"><div class="bchart-fill hk" style="width:66.4%"></div></div><span class="bchart-val">1,541 /s</span></div>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><code>authcode</code> (full PKCE)<span class="bchart-gbadge gold">+18% vs KC</span></div>
+              <div class="bchart-row"><span class="bchart-name">HK ML-DSA-65</span><div class="bchart-track"><div class="bchart-fill pqc" style="width:100%"></div></div><span class="bchart-val">222 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26</span><div class="bchart-track"><div class="bchart-fill kc" style="width:84.7%"></div></div><span class="bchart-val muted">188 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">HK ES256</span><div class="bchart-track"><div class="bchart-fill hk" style="width:71.6%"></div></div><span class="bchart-val">159 /s</span></div>
+            </div>
+          </div>
+        </div>
+
         <div class="bench-table-wrap">
           <table class="bench-table" aria-label="AWS Lambda MicroVM plus Aurora Serverless v2 benchmark at 64 virtual users">
             <thead>
@@ -1113,6 +1210,41 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
           </div>
         </div>
 
+        <div class="bench-charts" aria-label="AWS Lambda Web Functions public HTTPS and auto-scaling charts">
+          <div class="bchart">
+            <div class="bchart-hd">
+              <h3>Public HTTPS Throughput @ 16 VUs</h3>
+              <span class="bchart-sub">100% OK · Zero API Gateway</span>
+            </div>
+            <div class="bchart-legend">
+              <span class="bchart-leg"><i class="bchart-dot web"></i>aws lambda-web (us-east-1)</span>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-row"><span class="bchart-name">jwks</span><div class="bchart-track"><div class="bchart-fill web" style="width:100%"></div></div><span class="bchart-val">5,466 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">discovery</span><div class="bchart-track"><div class="bchart-fill web" style="width:61.3%"></div></div><span class="bchart-val">3,353 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">client_creds</span><div class="bchart-track"><div class="bchart-fill hk" style="width:23.3%"></div></div><span class="bchart-val">1,274 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">bad_secret</span><div class="bchart-track"><div class="bchart-fill pqc" style="width:9.9%"></div></div><span class="bchart-val">540 /s</span></div>
+            </div>
+          </div>
+
+          <div class="bchart">
+            <div class="bchart-hd">
+              <h3>Horizontal Auto-Scaling (Argon2id)</h3>
+              <span class="bchart-sub">bad_secret · 100% OK · CPU-bound</span>
+            </div>
+            <div class="bchart-legend">
+              <span class="bchart-leg"><i class="bchart-dot kc"></i>1 MicroVM (2 vCPUs)</span>
+              <span class="bchart-leg"><i class="bchart-dot pqc"></i>Lambda Web Functions (up to 10 envs)</span>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><span>Automatic scale-out with zero ops</span><span class="bchart-gbadge gold">8.0× burst</span></div>
+              <div class="bchart-row"><span class="bchart-name">1 MicroVM</span><div class="bchart-track"><div class="bchart-fill kc" style="width:12.6%"></div></div><span class="bchart-val muted">119 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">WebFn 16 VUs</span><div class="bchart-track"><div class="bchart-fill hk" style="width:57.0%"></div></div><span class="bchart-val">540 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">WebFn 64 VUs</span><div class="bchart-track"><div class="bchart-fill pqc" style="width:100%"></div></div><span class="bchart-val">948 /s</span></div>
+            </div>
+          </div>
+        </div>
+
         <div class="bench-table-wrap">
           <table class="bench-table" aria-label="HekateKey v0.2.1 on AWS Lambda Web Functions public HTTPS benchmark">
             <thead>
@@ -1179,6 +1311,52 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
             <div class="bench-num gold">3,156 req/s</div>
             <div class="bench-k" data-i18n="bench.k4">ML-DSA-65 (FIPS 204)</div>
             <div class="bench-v" data-i18n="bench.v4">2 CPUs · post-quantum signing</div>
+          </div>
+        </div>
+
+        <div class="bench-charts" aria-label="Local Docker 2 vCPUs plus PostgreSQL 17 comparison charts">
+          <div class="bchart">
+            <div class="bchart-hd">
+              <h3>Cold Start &amp; Steady RAM (Docker)</h3>
+              <span class="bchart-sub">Lower is better</span>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><span>Cold start to 200 OK (median of 5)</span><span class="bchart-gbadge">119× faster</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey</span><div class="bchart-track"><div class="bchart-fill hk" style="width:1.5%"></div></div><span class="bchart-val">0.34 s</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26.8</span><div class="bchart-track"><div class="bchart-fill kc" style="width:100%"></div></div><span class="bchart-val muted">40.4 s</span></div>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><span>Steady RSS after full load</span><span class="bchart-gbadge">27× less RAM</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey</span><div class="bchart-track"><div class="bchart-fill hk" style="width:3.7%"></div></div><span class="bchart-val">37 MiB</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26.8</span><div class="bchart-track"><div class="bchart-fill kc" style="width:100%"></div></div><span class="bchart-val muted">1,006 MiB</span></div>
+            </div>
+          </div>
+
+          <div class="bchart">
+            <div class="bchart-hd">
+              <h3>Throughput @ 64 VUs (2 CPUs / 2 GiB)</h3>
+              <span class="bchart-sub">Higher is better · req/s</span>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><code>jwks</code><span class="bchart-gbadge">3.9× faster</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey</span><div class="bchart-track"><div class="bchart-fill hk" style="width:100%"></div></div><span class="bchart-val">67,183 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26.8</span><div class="bchart-track"><div class="bchart-fill kc" style="width:25.5%"></div></div><span class="bchart-val muted">17,133 /s</span></div>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><code>discovery</code><span class="bchart-gbadge">+49%</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey</span><div class="bchart-track"><div class="bchart-fill hk" style="width:100%"></div></div><span class="bchart-val">28,945 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26.8</span><div class="bchart-track"><div class="bchart-fill kc" style="width:67.3%"></div></div><span class="bchart-val muted">19,478 /s</span></div>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><code>userinfo</code><span class="bchart-gbadge">+71%</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey</span><div class="bchart-track"><div class="bchart-fill hk" style="width:100%"></div></div><span class="bchart-val">4,651 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26.8</span><div class="bchart-track"><div class="bchart-fill kc" style="width:58.4%"></div></div><span class="bchart-val muted">2,717 /s</span></div>
+            </div>
+            <div class="bchart-group">
+              <div class="bchart-glabel"><code>introspection</code><span class="bchart-gbadge">+46%</span></div>
+              <div class="bchart-row"><span class="bchart-name">HekateKey</span><div class="bchart-track"><div class="bchart-fill hk" style="width:100%"></div></div><span class="bchart-val">3,404 /s</span></div>
+              <div class="bchart-row"><span class="bchart-name">Keycloak 26.8</span><div class="bchart-track"><div class="bchart-fill kc" style="width:68.4%"></div></div><span class="bchart-val muted">2,330 /s</span></div>
+            </div>
           </div>
         </div>
 
