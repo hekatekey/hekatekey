@@ -405,3 +405,68 @@ RESULTS=results/pqc SCENARIOS="jwks client_credentials introspection refresh use
 bench/run.sh down
 python3 bench/report.py bench/out/results/final
 ```
+
+
+---
+
+## AWS Serverless Benchmark: Lambda MicroVMs, Lambda Web Functions & Amazon Aurora Serverless v2
+
+Measured on **2026-12-24** in **AWS `us-east-1`** against a private **Amazon Aurora Serverless v2 (`aurora-postgresql 17.12`, `0.5–8.0 ACU`, `sslmode=require`)** cluster connected over AWS Lambda Core **VPC Egress Network Connectors** (zero public DB exposure).
+
+### 1. AWS Lambda MicroVMs (`aws lambda-microvms`) + Aurora Serverless v2
+
+Each target ran inside an ARM64 Graviton Firecracker MicroVM (`8 vCPUs`, `16 GiB RAM` provisioned), with the identity server strictly pinned to **2 vCPUs (`taskset -c 0-1`)** (Keycloak also configured with `-XX:ActiveProcessorCount=2 -Xms256m -Xmx1536m`) and `k6 v2.4.0` pinned to the other **6 vCPUs (`taskset -c 2-7`)**. One target ran at a time against its own fresh Aurora database (`hekatekey_es256`, `hekatekey_mldsa`, `keycloak`). All 72 runs (`3 targets × 8 scenarios × 3 VU levels`) passed with **`100.0%` checks OK**.
+
+#### Startup, Firecracker Suspend/Resume, RAM & Aurora ACU
+
+| Metric | HekateKey `ES256` | HekateKey `ML-DSA-65` (PQC) | Keycloak 26 `ES256` |
+|---|---:|---:|---:|
+| Firecracker MicroVM boot (`run-microvm`) | `3.00 s` | `3.28 s` | `3.30 s` |
+| Initial server start (+ DB migrations) | **`1.32 s`** | **`1.27 s`** | `20.32 s` |
+| Process cold start (3 restarts, median) | **`0.59 s`** (`588–608 ms`) | **`0.40 s`** (`354–407 ms`) | `8.06 s` (`7.95–8.14 s`) |
+| Firecracker Suspend → Resume (`HTTP 200`) | `2.32–2.69 s` | `2.19–2.20 s` | `2.21–2.64 s` |
+| Idle / Steady RAM (RSS) | **`41–52 MiB`** | **`39–52 MiB`** | `501–720 MiB` |
+| Peak RAM under load (RSS) | **`106.3 MiB`** | **`107.9 MiB`** | `730.3 MiB` |
+| Aurora Serverless v2 ACU (`min / avg / max`) | `1.5 / 5.67 / 8.0` | `7.0 / 7.44 / 8.0` | `1.5 / 2.14 / 5.0` |
+
+> `hekatekey_es256` ran first while Aurora Serverless v2 was ramping from `0.5 → 8.0 ACU`, which explains why `hekatekey_mldsa` (running second on warmed `7–8 ACU` Aurora) achieved higher DB-bound throughput than `hekatekey_es256` despite Post-Quantum signing.
+
+#### Throughput & Latency @ 16 and 64 VUs (100% OK across all runs)
+
+| Scenario | VUs | HekateKey `ES256` (req/s · p50 / p95) | HekateKey `ML-DSA-65` (req/s · p50 / p95) | Keycloak 26 `ES256` (req/s · p50 / p95) |
+|---|---:|---:|---:|---:|
+| `jwks` | 16 | **`64,430`** · `0.21 / 0.34 ms` | **`53,217`** · `0.24 / 0.41 ms` | `6,860` · `2.13 / 3.76 ms` |
+| `jwks` | 64 | **`64,170`** · `0.91 / 1.51 ms` | **`52,739`** · `1.05 / 2.15 ms` | `7,898` · `7.76 / 14.39 ms` |
+| `discovery` | 16 | `7,677` · `2.00 / 2.51 ms` | **`12,270`** · `1.21 / 1.61 ms` | `7,601` · `1.95 / 3.34 ms` |
+| `discovery` | 64 | `7,732` · `8.13 / 9.16 ms` | **`12,191`** · `5.10 / 5.83 ms` | `8,352` · `7.30 / 13.77 ms` |
+| `client_credentials` | 16 | `1,512` · `10.26 / 12.33 ms` | **`2,238`** · `6.73 / 9.21 ms` | `1,614` · `9.32 / 15.23 ms` |
+| `client_credentials` | 64 | `1,541` · `41.07 / 44.97 ms` | **`2,322`** · `27.00 / 31.17 ms` | `1,817` · `33.59 / 55.88 ms` |
+| `introspection` | 16 | `1,078` · `14.32 / 16.80 ms` | **`1,442`** · `9.25 / 20.08 ms` | `1,322` · `11.52 / 19.95 ms` |
+| `introspection` | 64 | `1,092` · `57.75 / 63.41 ms` | `1,180` · `52.71 / 67.32 ms` | `1,368` · `45.83 / 74.06 ms` |
+| `userinfo` | 16 | `1,032` · `14.27 / 22.13 ms` | `1,811` · `7.96 / 14.73 ms` | `1,888` · `8.30 / 12.00 ms` |
+| `userinfo` | 64 | `1,041` · `58.77 / 76.64 ms` | `1,888` · `32.20 / 41.88 ms` | `1,930` · `25.64 / 106.51 ms` |
+| `authcode` (flows) | 16 | `155` · `411 / 472 ms` | **`236`** · `269 / 322 ms` | `181` · `274 / 347 ms` |
+| `authcode` (flows) | 64 | `159` · `1,611 / 1,729 ms` | **`222`** · `1,150 / 1,234 ms` | `188` · `1,080 / 1,239 ms` |
+| `refresh` | 16 | `370` · `35.9 / 64.7 ms` | `469` · `27.5 / 50.3 ms` | `1,284` · `11.6 / 18.5 ms` |
+| `refresh` | 64 | `232` · `179 / 240 ms` | `410` · `115 / 149 ms` | `1,124` · `49.1 / 77.4 ms` |
+| `bad_secret` (401) | 16 | `120` · `130 / 242 ms` | `104` · `151 / 301 ms` | `7,949` · `1.90 / 3.11 ms` |
+| `bad_secret` (401) | 64 | `119` · `531 / 1,439 ms` | `104` · `614 / 1,686 ms` | `8,524` · `6.65 / 15.07 ms` |
+
+### 2. AWS Lambda Web Functions (`aws lambda-web`) + Aurora Serverless v2
+
+HekateKey v0.2.1's published Linux ARM64 binary (`GLIBC_2.34` compatible on Amazon Linux 2023) was deployed directly to **AWS Lambda Web Functions** (`nodejs24.x` thin launcher binding `hekatekey serve` directly to `AWS_LAMBDA_HTTP_ENDPOINT`, zero JS HTTP proxy in the hot path, `maxEnvironments=10`, `maxConcurrencyPerEnvironment=64`, `rateLimit=10,000 req/s`, zero API Gateway, connected to Aurora Serverless v2 over a `WebFunction` VPC Egress Connector):
+
+- **First scale-to-zero public HTTPS cold start (Brazil → `us-east-1` → VPC → Aurora):** **`2.12 s`** (`HTTP 200` on `/readyz`).
+- **Measured from a dedicated `us-east-1` k6 load generator against the public HTTPS endpoint:**
+
+| Scenario | 16 VUs (Public HTTPS) | 64 VUs (Public HTTPS) | Notes |
+|---|---:|---:|---|
+| `jwks` | **`5,466 req/s`** (`p50 2.83 ms`, `100% OK`) | `10,392 req/s` total (`~5,880/s` OK) | Real public TLS + AWS edge `< 3 ms` |
+| `discovery` | **`3,353 req/s`** (`p50 4.59 ms`, `100% OK`) | `10,215 req/s` total (`~4,000/s` OK) | Over private VPC to Aurora Serverless v2 |
+| `client_credentials` | **`1,274 req/s`** (`p50 12.40 ms`, `100% OK`) | `4,825 req/s` total (`~1,964/s` OK) | Auto-scaled past single 2-vCPU MicroVM (`1,541/s`) |
+| `bad_secret` (Argon2id) | **`540 req/s`** (`p50 28.60 ms`, `100% OK`) | **`948 req/s`** (`p50 67.67 ms`, `100% OK`) | **`8.0×` horizontal auto-scaling** vs 1 MicroVM (`119/s`) |
+
+### AWS Serverless Architecture Finding (`HTTP_INGRESS` vs `lambda-web`)
+
+- **AWS Lambda MicroVMs (`HTTP_INGRESS`):** AWS enforces a hard **~41 req/s per-MicroVM rate limit** (`HTTP 429: Rate limit exceeded`) on `HTTP_INGRESS` because Lambda MicroVMs are designed for isolated stateful per-session sandboxes (with Firecracker suspend/resume in `~2.2 s`).
+- **AWS Lambda Web Functions (`aws lambda-web`):** Built for high-throughput public HTTP APIs (`10,000 req/s` per endpoint, up to `200 ARM64 vCPUs`, true scale-to-zero, zero API Gateway). HekateKey's `~0.4 s` startup and `~40–50 MiB` RAM make serverless scale-to-zero genuinely viable, whereas Keycloak's `8–20 s` startup and `500–730 MiB` JVM + Infinispan footprint make scale-to-zero impractical.
