@@ -15,7 +15,7 @@ edition = "2021"
 authors = ["The Hekatekey Authors"]
 license = "Apache-2.0"
 repository = "https://github.com/hekatekey/hekatekey"
-homepage = "https://github.com/hekatekey/hekatekey"
+homepage = "https://hekatekey.dev"
 
 [profile.dev.package.sha2]
 opt-level = 3
