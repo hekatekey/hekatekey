@@ -23,7 +23,7 @@ step 1 of section 13.
   new home), `HekatekeyState::new(pool)`, `pool()`, each service's
   `new(pool)`, `OAuthClients::store()`, `SettingsCache::store()`.
 - Existing tests pass unmodified, compared with the run at `58afb59`.
-- Keycloak routes keep using the `PgPool`.
+- No SQL and no `PgPool` in request handlers, Keycloak included.
 - No `unsafe`; clippy with `-D warnings`, `cargo fmt --check`.
 
 ## Review focus
@@ -79,5 +79,21 @@ step 1 of section 13.
       the concrete fields into trait objects.
 - [ ] Replace the SQL in `auth/routes.rs` and `ui/required_action.rs` with
       port methods.
-- [ ] Mount the Keycloak routes only when there is a pool.
 - [ ] Full suite against the baseline; clippy; fmt; `openapi --check`; commit.
+
+### 4. The Keycloak port
+
+**Files:** create `crates/hekatekey-identity/src/keycloak_storage.rs`; modify
+`keycloak_store.rs` and `keycloak_admin_store.rs` in `hekatekey-postgres`, and
+`crates/hekatekey-server/src/keycloak/`.
+
+- [ ] Define `KeycloakStore` from the 24 existing functions, plus one method
+      for each operation now written as SQL in the server (roles, composites,
+      realms, attributes, client extras, credentials).
+- [ ] Move that SQL, unchanged, into `PgKeycloakStore`. The existing public
+      functions stay.
+- [ ] `Storage::keycloak` is an `Option`; mount the Keycloak routes only when
+      it is present. Test that without it they answer 404.
+- [ ] `grep -rn sqlx crates/hekatekey-server/src` finds only constructors,
+      `pool()`, setup, the public error conversion and test support.
+- [ ] Full suite against the baseline; clippy; fmt; commit.

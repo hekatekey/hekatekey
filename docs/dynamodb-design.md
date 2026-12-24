@@ -46,16 +46,22 @@ wiring criterion needs **storage ports** first:
 2. A `Storage` bundle of `Arc<dyn ...>` in `hekatekey-server`.
    `HekatekeyState::new(pool)` remains and builds the PostgreSQL bundle;
    `HekatekeyState::with_storage(storage)` takes any other.
-3. `hekatekey-postgres` implements the new traits by moving its inherent
-   methods. No SQL changes, and the existing tests must pass unmodified.
+3. `hekatekey-postgres` implements the new traits by delegating to its
+   inherent methods, which stay public: moving them would break callers that
+   do not import the trait. No SQL changes, and the existing tests must pass
+   unmodified.
 
 ### Keycloak compatibility
 
 The Keycloak-compatible Admin API is relational in nature (composite roles,
-client-scope links, realm documents) and holds most of the direct SQL. The
-first release does **not** serve it on DynamoDB: its routes are not mounted,
-and `hekatekey import-keycloak` refuses a DynamoDB target with an explicit
-error. Everything else in the API is served.
+client-scope links, realm documents) and holds most of the direct SQL. It gets
+a port of its own, `KeycloakStore`: the 24 functions and the 31 statements move
+behind it, and `hekatekey-server` is left with no SQL at all.
+
+In `Storage` this port is optional. PostgreSQL always provides it. The DynamoDB
+backend implements it as its last step (section 13); until then its Keycloak
+routes are not mounted, and `hekatekey import-keycloak` refuses a DynamoDB
+target with an explicit error. Everything else in the API is served.
 
 ## 2. Table layout
 
@@ -492,5 +498,7 @@ Each step is a pull request that leaves `main` working.
 5. **SCIM and Shared Signals.**
 6. **Server and command line:** `Storage` for DynamoDB, `init`, `serve`,
    `work --once`, end-to-end tests on both backends, operator documentation.
+7. **Keycloak on DynamoDB:** its item types (roles, composites, scopes, realm
+   documents), `KeycloakStore`, and `import-keycloak`.
 
 Steps 2 to 5 do not depend on step 1 for the 27 existing traits.
