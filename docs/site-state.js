@@ -1,4 +1,4 @@
-// Shared cross-page theme & language synchronization for windsock.psefia.com
+// Shared cross-page theme & language synchronization for hekatekey.dev
 // Keeps dark/light theme and active 7-language locale unified across:
 //   index.html (including <windsock-architecture>), docs.html, token-check.html
 (function (global) {

@@ -1,6 +1,6 @@
-// Shared UI primitives for windsock.psefia.com:
+// Shared UI primitives for hekatekey.dev:
 // - Lightweight zero-dependency syntax highlighter (JSON, Bash, TOML, Rust)
-// - Official Psefia 2-column 7-language popover component
+// - Official HekateKey 2-column 7-language popover component
 // - Floating copy/anchor toast notification
 // - Auto copy-button & syntax enhancer for <pre><code> blocks
 (function (global) {
@@ -173,7 +173,7 @@
     return Promise.resolve();
   }
 
-  // Mount official Psefia 2-column 7-language popover
+  // Mount official HekateKey 2-column 7-language popover
   function mountLangPopover(container) {
     if (!container) return;
     var uid = 'wsLang_' + Math.random().toString(36).slice(2, 7);

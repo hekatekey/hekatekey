@@ -1,4 +1,4 @@
-// Interactive <windsock-architecture> Web Component for windsock.psefia.com
+// Interactive <windsock-architecture> Web Component for hekatekey.dev
 // 7-stage AI Agent Authentication, Delegation, Kill Switch & Post-Quantum Lifecycle.
 // Full 7-language support (en, pt, es, fr, de, ja, zh) + light/dark sync via WindsockState.
 (function () {
@@ -307,7 +307,7 @@
       var sr = this.shadowRoot;
       sr.innerHTML = [
         '<style>',
-        ':host { display: block; width: 100%; height: 100%; font-family: "Psefia Sans", system-ui, sans-serif; outline: none;',
+        ':host { display: block; width: 100%; height: 100%; font-family: "Inter", system-ui, sans-serif; outline: none;',
         '  --bg: #f7f4ee; --surface: #fbfaf6; --raised: #ffffff; --tint: #efebe3; --code: #f1ede4;',
         '  --ink: #1c1a17; --ink2: #3d3933; --ink3: #635c53; --brand: #1f3f8f; --brand-soft: rgba(31,63,143,0.12);',
         '  --ok: #155e38; --gold: #a57722; --line: rgba(28,26,23,0.15); --line2: rgba(28,26,23,0.34); }',
@@ -319,7 +319,7 @@
         '.wrap { display: flex; flex-direction: column; height: 100%; background: var(--bg); color: var(--ink); }',
         '.bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--surface); }',
         '.pills { display: flex; flex-wrap: wrap; gap: 6px; }',
-        '.pill { border: 1px solid var(--line); background: transparent; color: var(--ink3); border-radius: 6px; padding: 5px 10px; font-family: "Psefia Mono", monospace; font-size: 11.5px; font-weight: 600; cursor: pointer; transition: all 0.14s ease; }',
+        '.pill { border: 1px solid var(--line); background: transparent; color: var(--ink3); border-radius: 6px; padding: 5px 10px; font-family: "JetBrains Mono", monospace; font-size: 11.5px; font-weight: 600; cursor: pointer; transition: all 0.14s ease; }',
         '.pill:hover { color: var(--ink); border-color: var(--line2); }',
         '.pill.active { background: var(--brand); border-color: var(--brand); color: #ffffff; }',
         ':host([data-mode="dark"]) .pill.active { color: #111111; }',
@@ -334,18 +334,18 @@
         '.node rect { fill: var(--raised); stroke: var(--line2); stroke-width: 1.5; rx: 10; transition: all 0.2s ease; }',
         '.node.active rect { stroke: var(--brand); stroke-width: 2.4; fill: var(--surface); }',
         '.node.dim { opacity: 0.42; }',
-        '.node-t { fill: var(--ink); font-size: 13px; font-weight: 700; font-family: "Psefia Sans", sans-serif; }',
-        '.node-s { fill: var(--ink3); font-size: 10.5px; font-family: "Psefia Mono", monospace; }',
+        '.node-t { fill: var(--ink); font-size: 13px; font-weight: 700; font-family: "Inter", sans-serif; }',
+        '.node-s { fill: var(--ink3); font-size: 10.5px; font-family: "JetBrains Mono", monospace; }',
         '.edge { fill: none; stroke: var(--line2); stroke-width: 1.6; stroke-dasharray: 4 4; opacity: 0.45; transition: all 0.22s ease; }',
         '.edge.active { stroke: var(--brand); stroke-width: 2.6; stroke-dasharray: none; opacity: 1; }',
-        '.elbl { fill: var(--ink3); font-size: 9.8px; font-family: "Psefia Mono", monospace; text-anchor: middle; opacity: 0.65; }',
+        '.elbl { fill: var(--ink3); font-size: 9.8px; font-family: "JetBrains Mono", monospace; text-anchor: middle; opacity: 0.65; }',
         '.elbl.active { fill: var(--brand); font-weight: 700; opacity: 1; }',
         '.inspector { padding: 22px 24px; display: flex; flex-direction: column; gap: 14px; background: var(--surface); overflow: auto; }',
-        '.tag { display: inline-block; align-self: flex-start; font-family: "Psefia Mono", monospace; font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; background: var(--brand-soft); color: var(--brand); }',
+        '.tag { display: inline-block; align-self: flex-start; font-family: "JetBrains Mono", monospace; font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; background: var(--brand-soft); color: var(--brand); }',
         '.title { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -0.02em; color: var(--ink); line-height: 1.2; }',
         '.desc { margin: 0; font-size: 14.5px; line-height: 1.6; color: var(--ink2); }',
-        '.code { margin: 0; padding: 14px 16px; border-radius: 8px; border: 1px solid var(--line); background: var(--code); font-family: "Psefia Mono", monospace; font-size: 12px; line-height: 1.62; color: var(--ink); overflow-x: auto; white-space: pre; max-width: 100%; }',
-        '.src { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-family: "Psefia Mono", monospace; font-size: 11.5px; color: var(--ink3); word-break: break-word; }',
+        '.code { margin: 0; padding: 14px 16px; border-radius: 8px; border: 1px solid var(--line); background: var(--code); font-family: "JetBrains Mono", monospace; font-size: 12px; line-height: 1.62; color: var(--ink); overflow-x: auto; white-space: pre; max-width: 100%; }',
+        '.src { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-family: "JetBrains Mono", monospace; font-size: 11.5px; color: var(--ink3); word-break: break-word; }',
         '.src a { color: var(--brand); text-decoration: none; font-weight: 600; }',
         '.src a:hover { text-decoration: underline; }',
         '@media (max-width: 860px) { .grid { grid-template-columns: 1fr; } .stage { border-right: 0; border-bottom: 1px solid var(--line); padding: 12px; } .inspector { padding: 16px; } .bar { padding: 10px 12px; } }',
