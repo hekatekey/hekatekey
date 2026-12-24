@@ -408,8 +408,8 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
 .bench-section { background: var(--ty-paper-tint); }
 .bench-tabs { display: inline-flex; flex-wrap: wrap; gap: 6px; margin-top: 22px; padding: 5px; border: 1px solid var(--ty-line); border-radius: calc(var(--ty-radius) + 2px); background: var(--ty-surface-raised); }
 .bench-tab { appearance: none; border: 0; background: transparent; color: var(--ty-ink-2); font-family: var(--ty-font-sans); font-size: 13px; font-weight: 600; padding: 8px 14px; border-radius: calc(var(--ty-radius) - 2px); cursor: pointer; transition: background .15s ease, color .15s ease; }
-.bench-tab:hover { color: var(--ty-ink); background: var(--ty-surface-subtle); }
-.bench-tab[aria-selected="true"] { background: var(--ty-accent); color: #fff; }
+.bench-tab:hover { color: var(--ty-ink); background: var(--ty-paper-tint); }
+.bench-tab[aria-selected="true"] { background: var(--ty-brand); color: var(--ty-on-brand); }
 .bench-panel[hidden] { display: none; }
 .bench-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-top: 20px; }
 .bench-card { border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface-raised); padding: 20px 20px 18px; display: grid; gap: 6px; }
@@ -422,8 +422,8 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
 .bench-table { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 680px; }
 .bench-table th, .bench-table td { padding: 11px 14px; text-align: left; border-bottom: 1px solid var(--ty-line); vertical-align: middle; }
 .bench-table tr:last-child td { border-bottom: 0; }
-.bench-table th { font-family: var(--ty-font-mono); font-size: 11px; letter-spacing: .04em; text-transform: uppercase; color: var(--ty-ink-3); background: var(--ty-surface-subtle); font-weight: 600; }
-.bench-table td.num, .bench-table th.num { text-align: right; font-family: var(--ty-font-mono); font-variant-numeric: tabular-nums; }
+.bench-table th { font-family: var(--ty-font-mono); font-size: 11px; letter-spacing: .04em; text-transform: uppercase; color: var(--ty-ink-3); background: var(--ty-paper-tint); font-weight: 600; }
+.bench-table td.num, .bench-table th.num { text-align: right; font-family: var(--ty-font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .bench-table td.win { color: var(--ty-ok); font-weight: 700; }
 .bench-table td.pqc { color: var(--ty-tessera); font-weight: 700; }
 .bench-table td.note { color: var(--ty-ink-2); font-size: 12.2px; }
@@ -441,7 +441,7 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
 .bchart-dot.hk { background: var(--ty-ok); }
 .bchart-dot.pqc { background: var(--ty-tessera); }
 .bchart-dot.kc { background: var(--ty-ink-3); opacity: 0.55; }
-.bchart-dot.web { background: var(--ty-accent); }
+.bchart-dot.web { background: var(--ty-brand); }
 .bchart-group { display: grid; gap: 6px; }
 .bchart-glabel { display: flex; justify-content: space-between; align-items: baseline; font-size: 12.2px; font-weight: 600; color: var(--ty-ink); }
 .bchart-glabel code { font-family: var(--ty-font-mono); font-size: 12px; font-weight: 600; }
@@ -449,12 +449,12 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
 .bchart-gbadge.gold { color: var(--ty-tessera); }
 .bchart-row { display: grid; grid-template-columns: 116px minmax(0, 1fr) 86px; align-items: center; gap: 10px; font-size: 11.6px; }
 .bchart-name { color: var(--ty-ink-2); font-family: var(--ty-font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.bchart-track { height: 10px; border-radius: 999px; background: var(--ty-surface-subtle); overflow: hidden; position: relative; }
+.bchart-track { height: 10px; border-radius: 999px; background: var(--ty-paper-tint); overflow: hidden; position: relative; }
 .bchart-fill { height: 100%; border-radius: 999px; min-width: 4px; transition: width .45s cubic-bezier(.22,1,.36,1); }
 .bchart-fill.hk { background: var(--ty-ok); }
 .bchart-fill.pqc { background: var(--ty-tessera); }
 .bchart-fill.kc { background: var(--ty-ink-3); opacity: 0.52; }
-.bchart-fill.web { background: var(--ty-accent); }
+.bchart-fill.web { background: var(--ty-brand); }
 .bchart-val { text-align: right; font-family: var(--ty-font-mono); font-variant-numeric: tabular-nums; font-weight: 600; color: var(--ty-ink); white-space: nowrap; }
 .bchart-val.muted { color: var(--ty-ink-2); font-weight: 500; }
 @media (max-width: 900px) { .bench-charts { grid-template-columns: 1fr; } }
