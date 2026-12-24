@@ -3,98 +3,154 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hekatekey Documentation — Complete Reference</title>
-<meta name="description" content="Searchable reference documentation for Hekatekey v0.2.0: installation, zero-env configuration, post-quantum cryptography (ML-DSA-65/87, ML-KEM-768, TLS 1.3 X25519MLKEM768), OAuth 2.1, OIDC, FAPI 2.0, DPoP, mTLS, CIBA, RAR, SCIM 2.0, SSF/CAEP, Hekatekey UI, and Axum SDK.">
+<title>HekateKey Documentation — Complete Reference</title>
+<meta name="description" content="Searchable reference documentation for HekateKey v0.2.0: installation, zero-env configuration, post-quantum cryptography (ML-DSA-65/87, ML-KEM-768, TLS 1.3 X25519MLKEM768), OAuth 2.1, OIDC, FAPI 2.0, DPoP, mTLS, CIBA, RAR, SCIM 2.0, SSF/CAEP, Tesseral UI, and Axum SDK.">
 <link rel="canonical" href="https://hekatekey.dev/docs.html">
 <meta property="og:type" content="website">
-<meta property="og:site_name" content="Hekatekey">
-<meta property="og:title" content="Hekatekey Documentation — Complete Reference">
-<meta property="og:description" content="Complete reference documentation for Hekatekey v0.2.0 with ⌘K instant search and deep anchors on every section.">
+<meta property="og:site_name" content="HekateKey">
+<meta property="og:title" content="HekateKey Documentation — Complete Reference">
+<meta property="og:description" content="Complete reference documentation for HekateKey v0.2.0 with ⌘K instant search and deep anchors on every section.">
 <meta property="og:url" content="https://hekatekey.dev/docs.html">
 <meta property="og:image" content="https://hekatekey.dev/og-card.png">
 <link rel="icon" href="logo-mark.svg" type="image/svg+xml">
-<link rel="alternate" type="text/plain" href="llms.txt" title="Hekatekey LLM-friendly documentation">
+<link rel="alternate" type="text/plain" href="llms.txt" title="HekateKey LLM-friendly documentation">
 <script src="site-state.js"></script>
 <style>
-html { scroll-behavior: smooth; scroll-padding-top: 84px; }
-
+html { scroll-behavior: smooth; scroll-padding-top: 84px; overflow-x: clip; }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/space-grotesk-500.woff2') format('woff2'); }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/space-grotesk-600.woff2') format('woff2'); }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 700; font-display: swap; src: url('fonts/space-grotesk-700.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 400; font-display: swap; src: url('fonts/inter-400.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/inter-500.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/inter-600.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 700; font-display: swap; src: url('fonts/inter-700.woff2') format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 400; font-display: swap; src: url('fonts/jetbrains-mono-400.woff2') format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/jetbrains-mono-600.woff2') format('woff2'); }
 :root, [data-ty-mode='light'] {
   --ty-bg: #f7f4ee; --ty-surface: #fbfaf6; --ty-surface-raised: #ffffff;
   --ty-paper-tint: #efebe3; --ty-code-bg: #f1ede4;
   --ty-ink: #1c1a17; --ty-ink-2: #3d3933; --ty-ink-3: #635c53;
-  --ty-brand: #1f3f8f; --ty-brand-soft: rgb(31 63 143 / 0.10);
+  --ty-brand: #1f3f8f; --ty-brand-soft: rgb(31 63 143 / 0.12); --ty-on-brand: #ffffff;
   --ty-tessera: #a57722; --ty-tessera-soft: rgb(217 167 78 / 0.18);
   --ty-ok: #155e38; --ty-ok-soft: rgb(21 94 56 / 0.11);
   --ty-warn: #8a560b; --ty-warn-soft: rgb(138 86 11 / 0.12);
-  --ty-line: rgb(28 26 23 / 0.13); --ty-line-strong: rgb(28 26 23 / 0.28);
+  --ty-line: rgb(28 26 23 / 0.13); --ty-line-strong: rgb(28 26 23 / 0.30);
+  --syn-kw: #1f3f8f; --syn-str: #15623b; --syn-num: #985a0b; --syn-key: #3a2373; --syn-cmt: #6c655b;
   --ty-shadow: 0 12px 32px rgb(28 26 23 / 0.12);
-  --ty-font-sans: system-ui, -apple-system, sans-serif;
-  --ty-font-mono: ui-monospace, Menlo, Consolas, monospace;
+  --ty-font-sans: 'Inter', system-ui, -apple-system, sans-serif;
+  --ty-font-mono: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace;
 }
 [data-ty-mode='dark'] {
   --ty-bg: #111111; --ty-surface: #181818; --ty-surface-raised: #212121;
   --ty-paper-tint: #151515; --ty-code-bg: #141414;
   --ty-ink: #f7f4ee; --ty-ink-2: #d8d3ca; --ty-ink-3: #9e988e;
-  --ty-brand: #9fb6ea; --ty-brand-soft: rgb(159 182 234 / 0.14);
+  --ty-brand: #9fb6ea; --ty-brand-soft: rgb(159 182 234 / 0.16); --ty-on-brand: #111111;
   --ty-tessera: #d9a74e; --ty-tessera-soft: rgb(217 167 78 / 0.18);
   --ty-ok: #6dd39b; --ty-ok-soft: rgb(109 211 155 / 0.14);
   --ty-warn: #e5b967; --ty-warn-soft: rgb(229 185 103 / 0.14);
-  --ty-line: rgb(247 244 238 / 0.12); --ty-line-strong: rgb(247 244 238 / 0.28);
+  --ty-line: rgb(247 244 238 / 0.12); --ty-line-strong: rgb(247 244 238 / 0.30);
+  --syn-kw: #9fb6ea; --syn-str: #74d69f; --syn-num: #e6b863; --syn-key: #c9b8f5; --syn-cmt: #8b857b;
   --ty-shadow: 0 18px 44px rgb(0 0 0 / 0.55);
 }
 
 *, *::before, *::after { box-sizing: border-box; }
-body { margin: 0; font-family: var(--ty-font-sans); font-size: 15.5px; line-height: 1.7; background: var(--ty-bg); color: var(--ty-ink); -webkit-font-smoothing: antialiased; }
+body { margin: 0; font-family: var(--ty-font-sans); font-size: 15.5px; line-height: 1.7; background: var(--ty-bg); color: var(--ty-ink); overflow-x: clip; -webkit-font-smoothing: antialiased; }
 a { color: var(--ty-brand); text-decoration: none; }
 a:hover { text-decoration: underline; }
+button { font-family: inherit; cursor: pointer; }
 code { font-family: var(--ty-font-mono); font-size: 0.87em; background: var(--ty-code-bg); border: 1px solid var(--ty-line); padding: 1px 5px; border-radius: 4px; color: var(--ty-ink); }
+.tok-kw { color: var(--syn-kw); font-weight: 600; }
+.tok-str { color: var(--syn-str); }
+.tok-num { color: var(--syn-num); font-weight: 500; }
+.tok-key { color: var(--syn-key); font-weight: 500; }
+.tok-cmt { color: var(--syn-cmt); font-style: italic; }
+.tok-prompt { color: var(--syn-cmt); user-select: none; }
 
 .topbar { position: sticky; top: 0; z-index: 40; height: 64px; background: color-mix(in srgb, var(--ty-bg) 92%, transparent); backdrop-filter: blur(10px); border-bottom: 1px solid var(--ty-line); }
-.topbar-inner { max-width: 1360px; margin: 0 auto; height: 100%; padding: 0 24px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-.brand { display: inline-flex; align-items: center; gap: 10px; color: var(--ty-ink); font-weight: 700; font-size: 17px; letter-spacing: -0.02em; }
+.topbar-inner { max-width: 1360px; margin: 0 auto; height: 100%; padding: 0 24px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.top-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.brand { display: inline-flex; align-items: center; gap: 10px; color: var(--ty-ink); font-weight: 700; font-size: 17px; letter-spacing: -0.02em; flex: none; }
 .brand:hover { text-decoration: none; color: var(--ty-ink); }
 .brand img { width: 28px; height: 28px; border-radius: 6px; }
 .brand-sub { font-family: var(--ty-font-mono); font-size: 11px; color: var(--ty-brand); background: var(--ty-brand-soft); padding: 2px 7px; border-radius: 999px; font-weight: 600; }
 
 .search-btn {
-  display: inline-flex; align-items: center; justify-content: space-between; gap: 18px;
-  min-width: 240px; height: 36px; padding: 0 12px; border-radius: 8px;
+  display: inline-flex; align-items: center; justify-content: space-between; gap: 14px;
+  min-width: 220px; height: 36px; padding: 0 12px; border-radius: 8px;
   border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink-3);
-  font-size: 13.5px; cursor: pointer;
+  font-size: 13.5px;
 }
 .search-btn:hover { border-color: var(--ty-brand); color: var(--ty-ink); }
 .search-btn kbd { font-family: var(--ty-font-mono); font-size: 11px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--ty-line); background: var(--ty-paper-tint); color: var(--ty-ink-2); }
 
-.top-right { display: flex; align-items: center; gap: 14px; font-size: 14px; font-weight: 500; }
-.top-right a { color: var(--ty-ink-2); }
-.top-right a:hover { color: var(--ty-ink); text-decoration: none; }
-.icon-btn { width: 34px; height: 34px; border-radius: 999px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
-.icon-btn svg { width: 16px; height: 16px; }
+.top-right { display: flex; align-items: center; gap: 12px; font-size: 14px; font-weight: 500; flex: none; }
+.top-links { display: flex; align-items: center; gap: 14px; }
+.top-links a { color: var(--ty-ink-2); white-space: nowrap; }
+.top-links a:hover { color: var(--ty-ink); text-decoration: none; }
+.icon-btn { width: 36px; height: 36px; border-radius: 999px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink); display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.icon-btn:hover { border-color: var(--ty-ink); background: var(--ty-surface-raised); }
+.icon-btn svg { width: 17px; height: 17px; }
+.toc-btn { display: none; }
 
-.layout { max-width: 1360px; margin: 0 auto; display: grid; grid-template-columns: 270px minmax(0, 1fr); min-height: calc(100vh - 64px); }
+/* Unified Official Psefia Language Popover */
+.lang-wrap { position: relative; }
+.lang-trigger {
+  display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 11px;
+  border-radius: 9999px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface);
+  color: var(--ty-ink); font-size: 13px; font-weight: 600;
+}
+.lang-trigger:hover, .lang-trigger[aria-expanded='true'] { background: var(--ty-surface-raised); border-color: var(--ty-brand); }
+.lang-trigger svg { width: 15px; height: 15px; flex: none; color: var(--ty-brand); }
+.lang-trigger__code { font-family: var(--ty-font-mono); font-size: 12px; font-weight: 600; }
+.lang-popover {
+  position: absolute; top: calc(100% + 10px); right: 0; z-index: 60;
+  width: min(352px, calc(100vw - 28px)); padding: 10px; border-radius: 10px;
+  border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink); box-shadow: var(--ty-shadow);
+}
+.lang-popover[hidden] { display: none; }
+.lang-popover__hd { padding: 2px 8px 8px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ty-brand); border-bottom: 1px solid var(--ty-line); margin-bottom: 8px; }
+.lang-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; margin: 0; padding: 0; list-style: none; }
+.lang-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 36px; padding: 5px 10px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--ty-ink); font-size: 13.5px; text-align: left; }
+.lang-item:hover { background: var(--ty-brand-soft); border-color: var(--ty-line); }
+.lang-item[aria-pressed='true'] { background: var(--ty-brand); border-color: var(--ty-brand); color: var(--ty-on-brand); font-weight: 600; }
+.lang-item code { font-family: var(--ty-font-mono); font-size: 11px; color: var(--ty-ink-3); background: none; border: 0; padding: 0; }
+.lang-item[aria-pressed='true'] code { color: var(--ty-on-brand); opacity: 0.85; }
+
+.layout { max-width: 1360px; margin: 0 auto; display: grid; grid-template-columns: 274px minmax(0, 1fr); min-height: calc(100vh - 64px); }
 .sidebar { position: sticky; top: 64px; height: calc(100vh - 64px); overflow-y: auto; padding: 24px 18px 40px 24px; border-right: 1px solid var(--ty-line); background: var(--ty-bg); }
+.sidebar-mobile-links { display: none; padding-bottom: 14px; margin-bottom: 16px; border-bottom: 1px solid var(--ty-line); }
 .nav-group { margin-bottom: 22px; }
 .nav-group-hd { font-family: var(--ty-font-mono); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ty-ink-3); margin: 0 0 8px 8px; }
 .sidebar ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
 .sidebar a { display: block; padding: 6px 10px; border-radius: 6px; font-size: 13.8px; color: var(--ty-ink-2); font-weight: 500; }
 .sidebar a:hover { background: var(--ty-paper-tint); color: var(--ty-ink); text-decoration: none; }
 .sidebar a.active { background: var(--ty-brand-soft); color: var(--ty-brand); font-weight: 600; }
+.drawer-backdrop { display: none; position: fixed; inset: 0; z-index: 49; background: rgba(0,0,0,0.48); backdrop-filter: blur(2px); }
+.drawer-backdrop.open { display: block; }
 
-.doc-main { padding: 36px 52px 96px; max-width: 920px; }
+.doc-main { padding: 36px 52px 96px; max-width: 920px; min-width: 0; }
 .doc-section { padding-bottom: 52px; margin-bottom: 52px; border-bottom: 1px solid var(--ty-line); }
 .doc-section:last-child { border-bottom: 0; }
 .doc-kicker { font-family: var(--ty-font-mono); font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ty-brand); margin-bottom: 6px; }
 .doc-section h1, .doc-section h2 { margin: 0 0 14px; font-weight: 700; letter-spacing: -0.02em; color: var(--ty-ink); line-height: 1.18; }
-.doc-section h1 { font-size: 34px; }
-.doc-section h2 { font-size: 26px; }
+.doc-section h1 { font-size: clamp(26px, 3vw, 34px); }
+.doc-section h2 { font-size: clamp(22px, 2.5vw, 26px); }
 .doc-section h3 { margin: 26px 0 10px; font-size: 18px; font-weight: 700; color: var(--ty-ink); }
 .doc-section p { margin: 0 0 14px; color: var(--ty-ink-2); }
 .doc-section ul { margin: 0 0 16px; padding-left: 20px; color: var(--ty-ink-2); }
 .doc-section li { margin-bottom: 6px; }
 
-.anchor-link { margin-left: 8px; font-family: var(--ty-font-mono); font-size: 0.72em; color: var(--ty-ink-3); opacity: 0.45; }
+.anchor-link { margin-left: 8px; font-family: var(--ty-font-mono); font-size: 0.72em; color: var(--ty-ink-3); opacity: 0.48; }
 .anchor-link:hover { opacity: 1; color: var(--ty-brand); text-decoration: none; }
 
+.code-wrap { position: relative; margin: 14px 0 20px; }
+.code-wrap pre { margin: 0; padding: 16px 76px 16px 18px; }
+.code-copy-btn {
+  position: absolute; top: 10px; right: 10px; padding: 4px 10px; border-radius: 6px;
+  border: 1px solid var(--ty-line); background: var(--ty-surface-raised); color: var(--ty-ink);
+  font-family: var(--ty-font-sans); font-size: 11.5px; font-weight: 600;
+}
+.code-copy-btn:hover { border-color: var(--ty-brand); color: var(--ty-brand); }
 pre { margin: 14px 0 20px; padding: 16px 18px; border-radius: 8px; border: 1px solid var(--ty-line); background: var(--ty-code-bg); font-family: var(--ty-font-mono); font-size: 12.8px; line-height: 1.64; overflow-x: auto; color: var(--ty-ink); }
 pre code { background: none; border: 0; padding: 0; font-size: inherit; }
 
@@ -106,7 +162,16 @@ th { font-family: var(--ty-font-mono); font-size: 11.5px; text-transform: upperc
 
 .callout { padding: 14px 18px; border-radius: 8px; border-left: 3px solid var(--ty-brand); background: var(--ty-surface); border-top: 1px solid var(--ty-line); border-right: 1px solid var(--ty-line); border-bottom: 1px solid var(--ty-line); margin: 16px 0 20px; font-size: 14.5px; color: var(--ty-ink-2); }
 .callout strong { color: var(--ty-ink); }
-.badge-ok { font-family: var(--ty-font-mono); font-size: 11.5px; font-weight: 700; color: var(--ty-ok); background: var(--ty-ok-soft); padding: 2px 8px; border-radius: 999px; }
+.badge-ok { font-family: var(--ty-font-mono); font-size: 11.5px; font-weight: 700; color: var(--ty-ok); background: var(--ty-ok-soft); padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+
+.ws-toast {
+  position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%) translateY(16px);
+  z-index: 90; padding: 8px 16px; border-radius: 999px;
+  background: var(--ty-ink); color: var(--ty-bg); font-family: var(--ty-font-mono);
+  font-size: 12.5px; font-weight: 600; opacity: 0; pointer-events: none;
+  transition: opacity 0.18s ease, transform 0.18s ease; box-shadow: var(--ty-shadow);
+}
+.ws-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
 /* Search Dialog */
 dialog.search-dialog { width: min(600px, 92vw); padding: 0; border-radius: 12px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink); box-shadow: var(--ty-shadow); overflow: hidden; }
@@ -121,9 +186,22 @@ dialog.search-dialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filte
 
 @media (max-width: 960px) {
   .layout { grid-template-columns: 1fr; }
-  .sidebar { display: none; }
-  .doc-main { padding: 28px 20px 64px; }
-  .search-btn { min-width: 140px; }
+  .top-links { display: none; }
+  .toc-btn { display: inline-flex; }
+  .sidebar-mobile-links { display: block; }
+  .sidebar {
+    position: fixed; top: 0; left: 0; bottom: 0; z-index: 50; width: min(300px, 84vw); height: 100vh;
+    transform: translateX(-105%); transition: transform 0.2s ease; box-shadow: var(--ty-shadow);
+  }
+  .sidebar.open { transform: translateX(0); }
+  .doc-main { padding: 26px 18px 72px; }
+  .search-btn { min-width: 0; padding: 0 10px; gap: 8px; }
+}
+@media (max-width: 640px) {
+  .topbar-inner { padding: 0 14px; gap: 8px; }
+  .brand-sub { display: none; }
+  .search-btn span { display: none; }
+  .top-right { gap: 8px; }
 }
 </style>
 </head>
@@ -131,31 +209,30 @@ dialog.search-dialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filte
 
 <header class="topbar">
   <div class="topbar-inner">
-    <a class="brand" href="index.html">
-      <img src="logo-mark.svg" alt="Hekatekey mark" width="28" height="28">
-      <span>hekatekey</span>
-      <span class="brand-sub">docs · v0.2.0</span>
-    </a>
+    <div class="top-left">
+      <button type="button" class="icon-btn toc-btn" id="tocToggleBtn" aria-label="Contents" aria-expanded="false">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <a class="brand" href="index.html">
+        <img src="logo-mark.svg" alt="HekateKey mark" width="28" height="28">
+        <span>hekatekey</span>
+        <span class="brand-sub">docs · v0.2.0</span>
+      </a>
+    </div>
 
-    <button type="button" class="search-btn" id="openSearch">
-      <span data-doc-i18n="search">Search docs…</span>
+    <button type="button" class="search-btn" id="openSearch" aria-label="Search docs">
+      <span data-doc-ui="search">Search docs…</span>
       <kbd>⌘K</kbd>
     </button>
 
     <div class="top-right">
-      <a href="index.html" data-doc-i18n="home">Home</a>
-      <a href="token-check.html" data-doc-i18n="inspector">Token Inspector</a>
-      <a href="openapi.json" target="_blank" rel="noopener">OpenAPI</a>
-      <a href="https://github.com/hekatekey/hekatekey" target="_blank" rel="noopener">GitHub</a>
-      <select id="docLangSelect" aria-label="Language" style="height:34px;border-radius:999px;border:1px solid var(--ty-line-strong);background:var(--ty-surface);color:var(--ty-ink);padding:0 10px;font-family:var(--ty-font-mono);font-size:12px;font-weight:600;cursor:pointer;">
-        <option value="en">EN</option>
-        <option value="pt">PT-BR</option>
-        <option value="es">ES</option>
-        <option value="fr">FR</option>
-        <option value="de">DE</option>
-        <option value="ja">JA</option>
-        <option value="zh">ZH-CN</option>
-      </select>
+      <div class="top-links">
+        <a href="index.html" data-doc-ui="home">Home</a>
+        <a href="token-check.html" data-doc-ui="inspector">Token Inspector</a>
+        <a href="openapi.json" target="_blank" rel="noopener">OpenAPI</a>
+        <a href="https://github.com/hekatekey/hekatekey" target="_blank" rel="noopener">GitHub</a>
+      </div>
+      <div id="langMount"></div>
       <button type="button" class="icon-btn" id="themeToggle" aria-label="Toggle theme">
         <svg id="themeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
       </button>
@@ -163,95 +240,105 @@ dialog.search-dialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filte
   </div>
 </header>
 
+<div class="drawer-backdrop" id="drawerBackdrop"></div>
+
 <div class="layout">
-  <aside class="sidebar" aria-label="Documentation navigation">
-    <div class="nav-group">
-      <div class="nav-group-hd">Getting Started</div>
+  <aside class="sidebar" id="docSidebar" aria-label="Documentation navigation">
+    <div class="sidebar-mobile-links">
       <ul>
-        <li><a href="#overview">Overview &amp; Guarantees</a></li>
-        <li><a href="#install">Installation &amp; Binaries</a></li>
-        <li><a href="#configuration">Zero-Env Config &amp; Seed</a></li>
-        <li><a href="#sealed-start">Sealed Start &amp; Unseal</a></li>
+        <li><a href="index.html" data-doc-ui="home">Home</a></li>
+        <li><a href="token-check.html" data-doc-ui="inspector">Token Inspector</a></li>
+        <li><a href="openapi.json" target="_blank" rel="noopener">OpenAPI ↗</a></li>
+        <li><a href="https://github.com/hekatekey/hekatekey" target="_blank" rel="noopener">GitHub ↗</a></li>
       </ul>
     </div>
     <div class="nav-group">
-      <div class="nav-group-hd">Cryptography</div>
+      <div class="nav-group-hd" data-doc-grp="0">Getting Started</div>
       <ul>
-        <li><a href="#pqc">Post-Quantum Stack (FIPS 203/204)</a></li>
-        <li><a href="#jwks-rotation">JWKS &amp; Key Rotation</a></li>
+        <li><a href="#overview" data-doc-nav="overview">Overview &amp; Guarantees</a></li>
+        <li><a href="#install" data-doc-nav="install">Installation &amp; Binaries</a></li>
+        <li><a href="#configuration" data-doc-nav="configuration">Zero-Env Config &amp; Seed</a></li>
+        <li><a href="#sealed-start" data-doc-nav="sealed-start">Sealed Start &amp; Unseal</a></li>
       </ul>
     </div>
     <div class="nav-group">
-      <div class="nav-group-hd">Identity Protocols</div>
+      <div class="nav-group-hd" data-doc-grp="1">Cryptography</div>
       <ul>
-        <li><a href="#oauth-fapi">OAuth 2.1, OIDC &amp; FAPI 2.0</a></li>
-        <li><a href="#sender-constrained">DPoP, mTLS &amp; AI Agents</a></li>
-        <li><a href="#ciba-rar">CIBA, Device Flow &amp; RAR</a></li>
-        <li><a href="#scim-ssf">SCIM 2.0 &amp; Shared Signals</a></li>
+        <li><a href="#pqc" data-doc-nav="pqc">Post-Quantum Stack (FIPS 203/204)</a></li>
+        <li><a href="#jwks-rotation" data-doc-nav="jwks-rotation">JWKS &amp; Key Rotation</a></li>
       </ul>
     </div>
     <div class="nav-group">
-      <div class="nav-group-hd">UI, SDK &amp; Reference</div>
+      <div class="nav-group-hd" data-doc-grp="2">Identity Protocols</div>
       <ul>
-        <li><a href="#ui-console">Hekatekey UI &amp; Admin Console</a></li>
-        <li><a href="#crates-sdk">6 Crates &amp; Axum SDK</a></li>
-        <li><a href="#conformance">OIDF 815/815 Conformance</a></li>
+        <li><a href="#oauth-fapi" data-doc-nav="oauth-fapi">OAuth 2.1, OIDC &amp; FAPI 2.0</a></li>
+        <li><a href="#sender-constrained" data-doc-nav="sender-constrained">DPoP, mTLS &amp; AI Agents</a></li>
+        <li><a href="#ciba-rar" data-doc-nav="ciba-rar">CIBA, Device Flow &amp; RAR</a></li>
+        <li><a href="#scim-ssf" data-doc-nav="scim-ssf">SCIM 2.0 &amp; Shared Signals</a></li>
+      </ul>
+    </div>
+    <div class="nav-group">
+      <div class="nav-group-hd" data-doc-grp="3">UI, SDK &amp; Reference</div>
+      <ul>
+        <li><a href="#ui-console" data-doc-nav="ui-console">Tesseral UI &amp; Admin Console</a></li>
+        <li><a href="#crates-sdk" data-doc-nav="crates-sdk">6 Crates &amp; Axum SDK</a></li>
+        <li><a href="#conformance" data-doc-nav="conformance">OIDF 815/815 Conformance</a></li>
       </ul>
     </div>
   </aside>
 
   <main class="doc-main">
     <section class="doc-section" id="overview">
-      <div class="doc-kicker">Hekatekey v0.2.0</div>
-      <h1>Overview &amp; Architectural Guarantees <a class="anchor-link" href="#overview">#</a></h1>
-      <p>Hekatekey is a standards-native, post-quantum open-source identity and authentication server written in Rust and backed by PostgreSQL. It ships as one standalone binary (<code>hekatekey</code>) across six focused Apache-2.0 crates with zero runtime environment variables and zero legacy admin API bloat.</p>
+      <div class="doc-kicker" data-doc-s="overview_k">HekateKey v0.2.0</div>
+      <h1><span data-doc-s="overview_h">Overview &amp; Architectural Guarantees</span> <a class="anchor-link" href="#overview">#</a></h1>
+      <p data-doc-html="overview_p">HekateKey replaces heavy JVM identity servers and per-MAU SaaS bills with one Apache-2.0 Rust binary (<code>hekatekey</code>) over PostgreSQL: WebAuthn Passkeys, encrypted TOTP, per-org OIDC brokering, OAuth 2.1, FAPI 2.0 (815/815 OIDF), AI agent delegation, Vault/AWS KMS auto-unseal, Prometheus <code>/metrics</code>, and end-to-end NIST post-quantum crypto.</p>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Guarantee</th><th>Enforcement</th></tr></thead>
+          <thead><tr><th data-doc-s="overview_th1">Guarantee</th><th data-doc-s="overview_th2">Enforcement</th></tr></thead>
           <tbody>
-            <tr><td><strong>Zero environment variables</strong></td><td>The server reads no env vars at runtime and clears <code>PG*</code> libpq vars on start. All tunables live validated in <code>hekatekey_settings</code> in PostgreSQL.</td></tr>
-            <tr><td><strong>Pure domain crate</strong></td><td><code>hekatekey-identity</code> performs zero I/O; storage is strictly behind traits implemented in <code>hekatekey-postgres</code>.</td></tr>
-            <tr><td><strong>Organization isolation</strong></td><td>Every multi-tenant query scopes by <code>org_id</code>; cross-org existence is indistinguishable from non-existence.</td></tr>
-            <tr><td><strong>Post-quantum &amp; constant-time</strong></td><td>Unified on <code>aws-lc-rs</code> (TLS 1.3 <code>X25519MLKEM768</code>, constant-time RSA/ECDSA/Ed25519) + <code>ML-DSA-65/87</code> (FIPS 204) + <code>ML-KEM-768</code> hybrid seal (FIPS 203). Zero <code>ring</code>, zero <code>rsa 0.9</code>, zero <code>p256</code>.</td></tr>
+            <tr><td><strong data-doc-s="overview_r1k">Zero environment variables</strong></td><td data-doc-html="overview_r1v">The server reads no env vars at runtime and clears <code>PG*</code> libpq vars on start. All tunables live validated in <code>windsock_settings</code> in PostgreSQL.</td></tr>
+            <tr><td><strong data-doc-s="overview_r2k">Pure domain crate</strong></td><td data-doc-html="overview_r2v"><code>hekatekey-identity</code> performs zero I/O; storage is strictly behind traits implemented in <code>hekatekey-postgres</code>.</td></tr>
+            <tr><td><strong data-doc-s="overview_r3k">Organization isolation</strong></td><td data-doc-html="overview_r3v">Every multi-tenant query scopes by <code>org_id</code>; cross-org existence is indistinguishable from non-existence.</td></tr>
+            <tr><td><strong data-doc-s="overview_r4k">Post-quantum &amp; constant-time</strong></td><td data-doc-html="overview_r4v">Unified on <code>aws-lc-rs</code> (TLS 1.3 <code>X25519MLKEM768</code>, constant-time RSA/ECDSA/Ed25519) + <code>ML-DSA-65/87</code> (FIPS 204) + <code>ML-KEM-768</code> hybrid seal (FIPS 203). Zero <code>ring</code>, zero <code>rsa 0.9</code>, zero <code>p256</code>.</td></tr>
           </tbody>
         </table>
       </div>
     </section>
 
     <section class="doc-section" id="install">
-      <div class="doc-kicker">Getting Started</div>
-      <h2>Installation &amp; Prebuilt Binaries <a class="anchor-link" href="#install">#</a></h2>
-      <p>Install directly from <code>crates.io</code> or download signed archives with <code>SHA256SUMS.txt</code> from <a href="https://github.com/hekatekey/hekatekey/releases" target="_blank" rel="noopener">GitHub Releases</a> (Linux x86_64/arm64, macOS arm64/x86_64, Windows x86_64).</p>
-      <pre><code># Install from crates.io (installs the `hekatekey` binary)
+      <div class="doc-kicker" data-doc-s="install_k">Getting Started</div>
+      <h2><span data-doc-s="install_h">Installation &amp; Prebuilt Binaries</span> <a class="anchor-link" href="#install">#</a></h2>
+      <p data-doc-html="install_p">Install directly from <code>crates.io</code> or download verified archives with <code>SHA256SUMS.txt</code> from <a href="https://github.com/hekatekey/hekatekey/releases" target="_blank" rel="noopener">GitHub Releases</a> (Linux x86_64/arm64, macOS arm64/x86_64, Windows x86_64).</p>
+      <pre data-code-lang="bash"><code># Install from crates.io (installs the `windsock` binary)
 cargo install hekatekey
 
-# Verify binary
-hekatekey --help</code></pre>
+# Or pull the multi-arch container image from GHCR
+docker pull ghcr.io/hekatekey/hekatekey:0.2.0</code></pre>
     </section>
 
     <section class="doc-section" id="configuration">
-      <div class="doc-kicker">Configuration</div>
-      <h2>Zero-Env Configuration &amp; Seed Provisioning <a class="anchor-link" href="#configuration">#</a></h2>
-      <p><code>hekatekey.toml</code> accepts only <code>database_url</code> and an optional <code>[smtp]</code> section. Any unknown key is rejected on startup.</p>
-      <pre><code>database_url = "postgres://hekatekey@db.internal/hekatekey?sslmode=verify-full"
+      <div class="doc-kicker" data-doc-s="config_k">Configuration</div>
+      <h2><span data-doc-s="config_h">Zero-Env Configuration &amp; Seed Provisioning</span> <a class="anchor-link" href="#configuration">#</a></h2>
+      <p data-doc-html="config_p1"><code>hekatekey.toml</code> accepts only <code>database_url</code> and an optional <code>[smtp]</code> section. Any unknown key is rejected on startup.</p>
+      <pre data-code-lang="toml"><code>database_url = "postgres://hekatekey@db.internal/hekatekey?sslmode=verify-full"
 
 [smtp] # optional; without it, mail logs to stdout
 host = "smtp.example.com"
 port = 587
-from = "Hekatekey &lt;auth@example.com&gt;"
+from = "HekateKey &lt;auth@example.com&gt;"
 tls = "starttls" # "starttls" | "implicit" | "none"
 username = "smtp-user"
 password = "smtp-password"</code></pre>
-      <h3>Unattended first-boot seeding</h3>
-      <p>Run <code>hekatekey init --seed seed.toml</code> to atomically provision the initial operator, organizations, users, RFC 8707 resources, OAuth clients, and deployment settings in a single transaction:</p>
-      <pre><code>unseal_passphrase_file = "passphrase.txt"
+      <h3 data-doc-s="config_h3">Unattended first-boot seeding</h3>
+      <p data-doc-html="config_p2">Run <code>hekatekey init --seed seed.toml</code> to atomically provision the initial operator, organizations, users, RFC 8707 resources, OAuth clients, and deployment settings in a single transaction:</p>
+      <pre data-code-lang="toml"><code>unseal_passphrase_file = "passphrase.txt"
 
 [operator]
 email = "ops@example.com"
 password_file = "operator-password.txt"
 
 [organization]
-name = "Example"
+name = "Psefia"
 
 [settings]
 issuer = "https://hekatekey.dev"
@@ -263,102 +350,86 @@ signingAlgorithm = "ML-DSA-65"</code></pre>
     </section>
 
     <section class="doc-section" id="sealed-start">
-      <div class="doc-kicker">Key Custody</div>
-      <h2>Sealed Start &amp; Unseal <a class="anchor-link" href="#sealed-start">#</a></h2>
-      <p>At <code>hekatekey init</code>, a random 256-bit root key is wrapped under your passphrase (Argon2id 64 MiB, 3 passes, random salt) or under <code>HybridMlKem768KeyProvider</code> (ML-KEM-768 + Argon2id + AES-256-GCM). Passphrases are never stored.</p>
-      <div class="callout"><strong>Operational behavior while sealed:</strong> sign-in, sessions, API keys, OIDC discovery, <code>/.well-known/jwks.json</code>, introspection, and revocation stay available immediately. Token issuance and key rotation answer <code>503</code> until unsealed via <code>--unseal-passphrase-file</code> or <code>POST /admin/unseal</code>.</div>
+      <div class="doc-kicker" data-doc-s="seal_k">Key Custody</div>
+      <h2><span data-doc-s="seal_h">Sealed Start &amp; Unseal</span> <a class="anchor-link" href="#sealed-start">#</a></h2>
+      <p data-doc-html="seal_p">At <code>hekatekey init</code>, a random 256-bit root key is sealed via Argon2id, Hybrid ML-KEM-768 (<code>--hybrid-mlkem768</code>), HashiCorp Vault Transit (<code>[unseal.vault_transit]</code>), or AWS KMS (<code>[unseal.aws_kms]</code>). Signing keys, TOTP seeds, and OIDC broker secrets stay AES-256-GCM encrypted at rest under this root key.</p>
+      <div class="callout" data-doc-html="seal_callout"><strong>Operational behavior while sealed:</strong> sign-in, sessions, API keys, OIDC discovery, <code>/.well-known/jwks.json</code>, introspection, and revocation stay available immediately. Token issuance and key rotation answer <code>503</code> until unsealed via <code>--unseal-passphrase-file</code> or <code>POST /admin/unseal</code>.</div>
     </section>
 
     <section class="doc-section" id="pqc">
-      <div class="doc-kicker">Cryptography · v0.2.0</div>
-      <h2>Post-Quantum Cryptography (FIPS 203 &amp; 204) <a class="anchor-link" href="#pqc">#</a></h2>
+      <div class="doc-kicker" data-doc-s="pqc_k">Cryptography · v0.2.0</div>
+      <h2><span data-doc-s="pqc_h">Post-Quantum Cryptography (FIPS 203 &amp; 204)</span> <a class="anchor-link" href="#pqc">#</a></h2>
       <ul>
-        <li><strong>ML-DSA-65 tokens by default (FIPS 204):</strong> a fresh install signs access tokens, ID tokens, JARM responses, back-channel logout tokens and JWT introspection responses with <code>ML-DSA-65</code> (<code>draft-ietf-jose-pqc-algorithms</code>, <code>kty: "AKP"</code> JWKs, RFC 7638 thumbprints, <code>priv</code> refused in public JWK sets). Discovery lists ML-DSA first in every <code>*_signing_alg_values_supported</code>.</li>
-        <li><strong>Classical opt-out:</strong> a relying party whose JOSE library cannot verify ML-DSA registers <code>id_token_signed_response_alg</code> (and <code>authorization_</code>, <code>introspection_</code>, <code>userinfo_signed_response_alg</code>) as <code>ES256</code>, <code>PS256</code> or <code>RS256</code>. Deployment defaults: <code>tokens.signingAlgorithm</code> (access tokens) and <code>tokens.responseSigningAlgorithm</code> (the rest). This departs on purpose from OpenID Connect Registration §2 and RFC 9701 §6, which default to RS256.</li>
-        <li><strong>FAPI 2.0:</strong> §5.4.1 allows only PS256, ES256 and EdDSA, so FAPI clients get PS256 or ES256 for every response the server signs, whatever the default.</li>
-        <li><strong><code>at_hash</code> / <code>c_hash</code> with ML-DSA:</strong> SHAKE256, 64-byte output, left half, per the OpenID Connect Token Hash Algorithm Implementer's Guide 1.0 (draft 00).</li>
-        <li><strong>Key rotation:</strong> a demoted key stays in the JWKS for the longest lifetime of any JWT it signed (ID tokens, 1 hour by default, not only access tokens) plus the 60-second key cache and the clock leeway.</li>
-        <li><strong>TLS 1.3 hybrid key exchange (<code>X25519MLKEM768</code>):</strong> rustls with the aws-lc-rs provider offers it first, with classical fallback, on native TLS termination and outbound HTTPS, SMTP and PostgreSQL connections; the peer decides.</li>
-        <li><strong>Hybrid root-key sealing (<code>HybridMlKem768KeyProvider</code>, FIPS 203):</strong> ML-KEM-768 shared secret and Argon2id passphrase key combined with domain-separated SHA-256 before AES-256-GCM wrapping; stored Argon2 costs are bounded on seal and unseal.</li>
-        <li><strong>Library provenance:</strong> ML-DSA and every classical JWS algorithm run on <code>aws-lc-rs</code> 1.20. ML-KEM-768 uses RustCrypto <code>ml-kem</code> 0.3 (keys are stored as 64-byte seeds, which aws-lc-rs 1.20 cannot import). RustCrypto <code>ml-dsa</code> is a test-only second implementation. NIST ACVP vectors and cross-implementation tests run in CI.</li>
-        <li><strong>FIPS status:</strong> AWS-LC has FIPS 140-3 validated versions, but Hekatekey builds <code>aws-lc-rs</code> without its <code>fips</code> feature: a Hekatekey binary is not a FIPS-validated module and has no certification. FIPS 203/204 name the algorithm standards.</li>
+        <li data-doc-html="pqc_li1"><strong>TLS 1.3 Hybrid Key Exchange (<code>X25519MLKEM768</code>, FIPS 203):</strong> Native TLS termination (<code>hekatekey serve --tls-cert</code>), outbound HTTP clients (JWKS, CIMD, CIBA, SSF), SMTP (<code>lettre</code>), and PostgreSQL (<code>sqlx</code>) run exclusively on <code>rustls 0.23.49</code> + <code>aws-lc-rs</code>.</li>
+        <li data-doc-html="pqc_li2"><strong>Post-Quantum Token Signing (<code>ML-DSA-65</code> / <code>ML-DSA-87</code>, FIPS 204):</strong> Native <code>SigningAlgorithm::MlDsa65</code> and <code>MlDsa87</code> emit <code>kty: "AKP"</code> JWKs with <code>pub</code> public key bytes and RFC 7638 SHA-256 thumbprints. Any private <code>priv</code> member in a public JWK set is strictly rejected.</li>
+        <li data-doc-html="pqc_li3"><strong>Hybrid Root-Key Sealing (<code>HybridMlKem768KeyProvider</code>):</strong> Domain-separated SHA-256 combiner over Argon2id output and ML-KEM-768 decapsulated shared secret before AES-256-GCM wrapping.</li>
+        <li data-doc-html="pqc_li4"><strong>Zero timing-advisory legacy crypto:</strong> All RSA-2048 (<code>RS256</code>/<code>PS256</code>), P-256 (<code>ES256</code>), Ed25519 (<code>EdDSA</code>), and HMAC operations run in constant-time <code>aws-lc-rs</code>.</li>
       </ul>
-      <h3 id="pqc-performance">Token signing performance</h3>
-      <p>Measured 2026-12-24 with cargo bench -p hekatekey-identity --bench jws (criterion, 1 s warm-up, 3 s measurement) on one core of an Apple M4 Pro, release profile. Median per operation; ops/s = 1 / median on one core. The aws-lc-rs rows time the production path (JwsSigningKey::sign including JSON and base64, and CompactJws::parse + verify against the JWK). The RustCrypto rows time the raw primitive only (deterministic signing with a pre-expanded key, verification with a pre-decoded key), so they are not a like-for-like comparison of the JWS path. Token = compact JWS of the same 8-claim access-token payload; the AKP JWK of an ML-DSA-65 key is 2,666 bytes (ML-DSA-87: 3,519) against 163 for ES256.</p>
-      <table><thead><tr><th>Algorithm</th><th>Backend</th><th>Sign</th><th>Sign ops/s</th><th>Verify</th><th>Verify ops/s</th><th>Token bytes</th><th>Signature bytes</th></tr></thead><tbody>
-      <tr><td>ES256</td><td>aws-lc-rs</td><td>13.2 µs</td><td>75,600</td><td>29.6 µs</td><td>33,700</td><td>503</td><td>64</td></tr>
-      <tr><td>RS256 (2048)</td><td>aws-lc-rs</td><td>295 µs</td><td>3,390</td><td>14.5 µs</td><td>69,200</td><td>759</td><td>256</td></tr>
-      <tr><td>EdDSA (Ed25519)</td><td>aws-lc-rs</td><td>6.3 µs</td><td>158,500</td><td>31.4 µs</td><td>31,800</td><td>503</td><td>64</td></tr>
-      <tr><td>ML-DSA-65</td><td>aws-lc-rs</td><td>70.5 µs</td><td>14,200</td><td>28.3 µs</td><td>35,300</td><td>4834</td><td>3309</td></tr>
-      <tr><td>ML-DSA-87</td><td>aws-lc-rs</td><td>81.2 µs</td><td>12,300</td><td>43.9 µs</td><td>22,800</td><td>6592</td><td>4627</td></tr>
-      <tr><td>ML-DSA-65</td><td>RustCrypto ml-dsa 0.1.3</td><td>87.0 µs</td><td>11,500</td><td>24.1 µs</td><td>41,400</td><td>same</td><td>same</td></tr>
-      <tr><td>ML-DSA-87</td><td>RustCrypto ml-dsa 0.1.3</td><td>115.8 µs</td><td>8,600</td><td>34.0 µs</td><td>29,400</td><td>same</td><td>same</td></tr>
-      </tbody></table><p>An ML-DSA-65 token is about 10x an ES256 one: mind cookie and header size limits.</p>
     </section>
 
     <section class="doc-section" id="jwks-rotation">
-      <div class="doc-kicker">Cryptography</div>
-      <h2>JWKS Publication &amp; Key Rotation <a class="anchor-link" href="#jwks-rotation">#</a></h2>
-      <p>A fresh deployment bootstraps one active key per algorithm (<code>ES256</code>, <code>RS256</code>, <code>PS256</code>, <code>ML-DSA-65</code>, <code>ML-DSA-87</code>) and publishes all five at <code>GET /.well-known/jwks.json</code>. Calling <code>POST /auth/signing-keys/rotate</code> rotates all algorithms atomically while retaining retiring keys until every token they signed (access tokens, ID tokens, JARM and logout tokens) has expired, plus the key cache and clock leeway.</p>
+      <div class="doc-kicker" data-doc-s="jwks_k">Cryptography</div>
+      <h2><span data-doc-s="jwks_h">JWKS Publication &amp; Key Rotation</span> <a class="anchor-link" href="#jwks-rotation">#</a></h2>
+      <p data-doc-html="jwks_p">A fresh deployment bootstraps one active key per algorithm (<code>ES256</code>, <code>RS256</code>, <code>PS256</code>, <code>ML-DSA-65</code>, <code>ML-DSA-87</code>) and publishes all five at <code>GET /.well-known/jwks.json</code>. Calling <code>POST /auth/signing-keys/rotate</code> rotates all algorithms atomically while retaining retiring keys until every token they signed has expired.</p>
     </section>
 
     <section class="doc-section" id="oauth-fapi">
-      <div class="doc-kicker">Protocols</div>
-      <h2>OAuth 2.1, OpenID Connect &amp; FAPI 2.0 <a class="anchor-link" href="#oauth-fapi">#</a></h2>
+      <div class="doc-kicker" data-doc-s="oauth_k">Protocols</div>
+      <h2><span data-doc-s="oauth_h">OAuth 2.1, OpenID Connect &amp; FAPI 2.0</span> <a class="anchor-link" href="#oauth-fapi">#</a></h2>
       <ul>
-        <li><strong>OAuth 2.1 Authorization Code:</strong> mandatory PKCE <code>S256</code>, exact redirect-URI matching, <code>iss</code> response parameter (RFC 9207), <code>form_post</code>, JARM (<code>jwt</code>, <code>query.jwt</code>, <code>form_post.jwt</code>), single-use codes with replay revocation.</li>
-        <li><strong>OpenID Connect:</strong> ID tokens, plain or signed UserInfo, discovery with RFC 8414 path insertion, signed Request Objects (RFC 9101), PAR (RFC 9126), dynamic registration (RFC 7591/7592), Client ID Metadata Documents (CIMD), pairwise subjects, and full Logout (RP-Initiated, Front-Channel, Back-Channel, Session Management).</li>
-        <li><strong>FAPI 2.0 Security Profile &amp; Message Signing:</strong> enabled per deployment, organization, or client via <code>fapiProfile</code>: PAR only, PKCE, sender-constrained tokens, <code>private_key_jwt</code> or mTLS, 60-second authorization codes, and signed request/response enforcement.</li>
+        <li data-doc-html="oauth_li1"><strong>OAuth 2.1 Authorization Code:</strong> mandatory PKCE <code>S256</code>, exact redirect-URI matching, <code>iss</code> response parameter (RFC 9207), <code>form_post</code>, JARM (<code>jwt</code>, <code>query.jwt</code>, <code>form_post.jwt</code>), single-use codes with replay revocation.</li>
+        <li data-doc-html="oauth_li2"><strong>OpenID Connect:</strong> ID tokens, plain or signed UserInfo, discovery with RFC 8414 path insertion, signed Request Objects (RFC 9101), PAR (RFC 9126), dynamic registration (RFC 7591/7592), Client ID Metadata Documents (CIMD), pairwise subjects, and full Logout (RP-Initiated, Front-Channel, Back-Channel, Session Management).</li>
+        <li data-doc-html="oauth_li3"><strong>FAPI 2.0 Security Profile &amp; Message Signing:</strong> enabled per deployment, organization, or client via <code>fapiProfile</code>: PAR only, PKCE, sender-constrained tokens, <code>private_key_jwt</code> or mTLS, 60-second authorization codes, and signed request/response enforcement.</li>
       </ul>
     </section>
 
     <section class="doc-section" id="sender-constrained">
-      <div class="doc-kicker">Sender Constraints &amp; Delegation</div>
-      <h2>DPoP, Mutual TLS &amp; AI Agent Principals <a class="anchor-link" href="#sender-constrained">#</a></h2>
+      <div class="doc-kicker" data-doc-s="sender_k">Sender Constraints &amp; Delegation</div>
+      <h2><span data-doc-s="sender_h">DPoP, Mutual TLS &amp; AI Agent Principals</span> <a class="anchor-link" href="#sender-constrained">#</a></h2>
       <ul>
-        <li><strong>DPoP (RFC 9449):</strong> Asymmetric proofs verified at token and API endpoints, cluster-wide <code>jti</code> replay defense, optional stateless HMAC server nonces, <code>cnf.jkt</code> access and refresh token binding.</li>
-        <li><strong>Mutual TLS (RFC 8705):</strong> <code>tls_client_auth</code> (PKI chain + subject DN/SAN), <code>self_signed_tls_client_auth</code>, <code>cnf.x5t#S256</code> binding, and <code>mtls_endpoint_aliases</code>.</li>
-        <li><strong>AI Agents &amp; Token Exchange (RFC 8693):</strong> Agents are first-class principals with a human sponsor, scope and RFC 8707 resource ceilings, <code>private_key_jwt</code> + DPoP by default, nested <code>act</code> delegation chains (<code>user → agent → sub-agent</code>), and an instant kill switch.</li>
+        <li data-doc-html="sender_li1"><strong>DPoP (RFC 9449):</strong> Asymmetric proofs verified at token and API endpoints, cluster-wide <code>jti</code> replay defense, optional stateless HMAC server nonces, <code>cnf.jkt</code> access and refresh token binding.</li>
+        <li data-doc-html="sender_li2"><strong>Mutual TLS (RFC 8705):</strong> <code>tls_client_auth</code> (PKI chain + subject DN/SAN), <code>self_signed_tls_client_auth</code>, <code>cnf.x5t#S256</code> binding, and <code>mtls_endpoint_aliases</code>.</li>
+        <li data-doc-html="sender_li3"><strong>AI Agents &amp; Token Exchange (RFC 8693):</strong> Agents are first-class principals with a human sponsor, scope and RFC 8707 resource ceilings, <code>private_key_jwt</code> + DPoP by default, nested <code>act</code> delegation chains (<code>user → agent → sub-agent</code>), and an instant kill switch.</li>
       </ul>
     </section>
 
     <section class="doc-section" id="ciba-rar">
-      <div class="doc-kicker">Human-in-the-Loop</div>
-      <h2>CIBA, Device Flow &amp; Rich Authorization Requests <a class="anchor-link" href="#ciba-rar">#</a></h2>
-      <p>Supports RFC 8628 Device Authorization (<code>/device</code>), CIBA Core 1.0 (poll, ping, and push modes with signed backchannel requests and hosted <code>/approve/{id}</code> pages + inbox API), and RFC 9396 Rich Authorization Requests (<code>authorization_details</code> validated against per-org JSON Schemas and rendered to approvers in plain language).</p>
+      <div class="doc-kicker" data-doc-s="ciba_k">Human-in-the-Loop</div>
+      <h2><span data-doc-s="ciba_h">CIBA, Device Flow &amp; Rich Authorization Requests</span> <a class="anchor-link" href="#ciba-rar">#</a></h2>
+      <p data-doc-html="ciba_p">Supports RFC 8628 Device Authorization (<code>/device</code>), CIBA Core 1.0 (poll, ping, and push modes with signed backchannel requests and hosted <code>/approve/{id}</code> pages + inbox API), and RFC 9396 Rich Authorization Requests (<code>authorization_details</code> validated against per-org JSON Schemas and rendered to approvers in plain language).</p>
     </section>
 
     <section class="doc-section" id="scim-ssf">
-      <div class="doc-kicker">Enterprise Lifecycle</div>
-      <h2>SCIM 2.0 &amp; Shared Signals (SSF / CAEP) <a class="anchor-link" href="#scim-ssf">#</a></h2>
-      <p><strong>SCIM 2.0</strong> at <code>/scim/v2/{org_id}</code> provides Users (with enterprise extension), Groups, filter &amp; PATCH grammar, sorting, paging, ETags, <code>/.search</code>, and <code>/Bulk</code>. Deactivation immediately terminates sessions and tokens.</p>
-      <p><strong>Shared Signals (SSF 1.0, CAEP, RISC)</strong> runs a durable per-organization transmitter delivering signed Security Event Tokens (RFC 8417) by push (RFC 8935) or poll (RFC 8936) on session, credential, role, and account changes.</p>
+      <div class="doc-kicker" data-doc-s="scim_k">Enterprise Lifecycle</div>
+      <h2><span data-doc-s="scim_h">SCIM 2.0 &amp; Shared Signals (SSF / CAEP)</span> <a class="anchor-link" href="#scim-ssf">#</a></h2>
+      <p data-doc-html="scim_p1"><strong>SCIM 2.0</strong> at <code>/scim/v2/{org_id}</code> provides Users (with enterprise extension), Groups, filter &amp; PATCH grammar, sorting, paging, ETags, <code>/.search</code>, and <code>/Bulk</code>. Deactivation immediately terminates sessions and tokens.</p>
+      <p data-doc-html="scim_p2"><strong>Shared Signals (SSF 1.0, CAEP, RISC)</strong> runs a durable per-organization transmitter delivering signed Security Event Tokens (RFC 8417) by push (RFC 8935) or poll (RFC 8936) on session, credential, role, and account changes.</p>
     </section>
 
     <section class="doc-section" id="ui-console">
-      <div class="doc-kicker">Interfaces</div>
-      <h2>Hekatekey Hosted UI &amp; Built-in Admin Console <a class="anchor-link" href="#ui-console">#</a></h2>
-      <p>Hosted pages (<code>login</code>, <code>mfa</code>, <code>consent</code>, <code>organization</code>, <code>device</code>, <code>approve</code>, <code>logout</code>) are server-rendered with <strong>zero JavaScript</strong>, strict CSP (<code>frame-ancestors 'none'</code>), EN/PT-BR localization, and per-organization theme/CSS/template customization verified against the OIDF UI contract.</p>
-      <p>The embedded <strong>Admin Console</strong> at <code>/console</code> requires no build step and manages unseal, signing-key rotation (including PQC keys), organizations, members, sessions, OAuth clients, API keys, AI agents, RFC 8707 resources, SCIM tokens, audit logs, deployment settings, and live Hekatekey UI previews.</p>
+      <div class="doc-kicker" data-doc-s="ui_k">Interfaces</div>
+      <h2><span data-doc-s="ui_h">Tesseral Hosted UI &amp; Built-in Admin Console</span> <a class="anchor-link" href="#ui-console">#</a></h2>
+      <p data-doc-html="ui_p1">Hosted pages (<code>login</code>, <code>mfa</code>, <code>consent</code>, <code>organization</code>, <code>device</code>, <code>approve</code>, <code>logout</code>) are server-rendered with <strong>zero JavaScript</strong>, strict CSP (<code>frame-ancestors 'none'</code>), EN/PT-BR localization, and per-organization theme/CSS/template customization verified against the OIDF UI contract.</p>
+      <p data-doc-html="ui_p2">The embedded <strong>Admin Console</strong> at <code>/console</code> requires no build step and manages unseal, signing-key rotation (including PQC keys), organizations, members, sessions, OAuth clients, API keys, AI agents, RFC 8707 resources, SCIM tokens, audit logs, deployment settings, and live Tesseral UI previews.</p>
     </section>
 
     <section class="doc-section" id="crates-sdk">
-      <div class="doc-kicker">Rust Workspace</div>
-      <h2>6 Core Crates &amp; Axum Resource SDK <a class="anchor-link" href="#crates-sdk">#</a></h2>
+      <div class="doc-kicker" data-doc-s="crates_k">Rust Workspace</div>
+      <h2><span data-doc-s="crates_h">6 Core Crates &amp; Axum Resource SDK</span> <a class="anchor-link" href="#crates-sdk">#</a></h2>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Crate</th><th>Version</th><th>Purpose</th></tr></thead>
+          <thead><tr><th data-doc-s="crates_th1">Crate</th><th data-doc-s="crates_th2">Version</th><th data-doc-s="crates_th3">Purpose</th></tr></thead>
           <tbody>
-            <tr><td><code>hekatekey-core</code></td><td>0.2.0</td><td>Shared error types across the workspace.</td></tr>
-            <tr><td><code>hekatekey-identity</code></td><td>0.2.0</td><td>Pure domain logic, OAuth/OIDC/FAPI/SCIM/SSF rules, <code>aws-lc-rs</code> + <code>ML-DSA-65/87</code> + <code>ML-KEM-768</code>, storage traits.</td></tr>
-            <tr><td><code>hekatekey-postgres</code></td><td>0.2.0</td><td>PostgreSQL storage implementations, schema migrations, settings, seal, and init.</td></tr>
-            <tr><td><code>hekatekey-resource</code></td><td>0.2.0</td><td>Resource-server SDK with Axum layer: offline JWT/introspection, DPoP, mTLS binding, RFC 9728 metadata.</td></tr>
-            <tr><td><code>hekatekey-server</code></td><td>0.2.0</td><td>Embeddable HTTP server (<code>router</code>, <code>HekatekeyState</code>), Hekatekey hosted UI, <code>/console</code>, SMTP mailer.</td></tr>
-            <tr><td><code>hekatekey</code></td><td>0.2.0</td><td>Standalone <code>hekatekey</code> CLI binary (<code>init</code>, <code>serve</code>, <code>openapi</code>).</td></tr>
+            <tr><td><code>hekatekey-core</code></td><td>0.3.0</td><td data-doc-html="crates_r1">Shared error types across the workspace.</td></tr>
+            <tr><td><code>hekatekey-identity</code></td><td>0.3.0</td><td data-doc-html="crates_r2">Pure domain logic, OAuth/OIDC/FAPI/SCIM/SSF rules, <code>aws-lc-rs</code> + <code>ML-DSA-65/87</code> + <code>ML-KEM-768</code>, storage traits.</td></tr>
+            <tr><td><code>hekatekey-postgres</code></td><td>0.3.0</td><td data-doc-html="crates_r3">PostgreSQL storage implementations, schema migrations, settings, seal, and init.</td></tr>
+            <tr><td><code>hekatekey-resource</code></td><td>0.3.0</td><td data-doc-html="crates_r4">Resource-server SDK with Axum layer: offline JWT/introspection, DPoP, mTLS binding, RFC 9728 metadata.</td></tr>
+            <tr><td><code>hekatekey-server</code></td><td>0.3.0</td><td data-doc-html="crates_r5">Embeddable HTTP server (<code>router</code>, <code>WindsockState</code>), Tesseral hosted UI, <code>/console</code>, SMTP mailer.</td></tr>
+            <tr><td><code>hekatekey</code></td><td>0.3.0</td><td data-doc-html="crates_r6">Standalone <code>hekatekey</code> CLI binary (<code>init</code>, <code>serve</code>, <code>openapi</code>).</td></tr>
           </tbody>
         </table>
       </div>
-      <pre><code>use hekatekey_resource::{ResourceServer, ResourceServerConfig};
+      <pre data-code-lang="rust"><code>use hekatekey_resource::{ResourceServer, ResourceServerConfig};
 
 let rs = ResourceServer::new(
     ResourceServerConfig::new("https://api.example.com", "https://hekatekey.dev")
@@ -370,21 +441,21 @@ let router = axum::Router::new()
     </section>
 
     <section class="doc-section" id="conformance">
-      <div class="doc-kicker">Verification</div>
-      <h2>OIDF Conformance (815 / 815 Passed) <a class="anchor-link" href="#conformance">#</a></h2>
+      <div class="doc-kicker" data-doc-s="conf_k">Verification</div>
+      <h2><span data-doc-s="conf_h">OIDF Conformance (815 / 815 Passed)</span> <a class="anchor-link" href="#conformance">#</a></h2>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Suite</th><th>Profiles</th><th>Status</th></tr></thead>
+          <thead><tr><th data-doc-s="conf_th1">Suite</th><th data-doc-s="conf_th2">Profiles</th><th data-doc-s="conf_th3">Status</th></tr></thead>
           <tbody>
-            <tr><td><strong>OIDC Core OP</strong></td><td>Basic, Config, Dynamic, Form Post, JARM, PKCE, Request Objects</td><td><span class="badge-ok">PASS · 0 failed</span></td></tr>
-            <tr><td><strong>OIDC Logout</strong></td><td>RP-Initiated, Front-Channel, Back-Channel, Session Management</td><td><span class="badge-ok">PASS · 0 failed</span></td></tr>
-            <tr><td><strong>FAPI 2.0</strong></td><td>Security Profile &amp; Message Signing (PAR, DPoP, mTLS, private_key_jwt)</td><td><span class="badge-ok">PASS · 0 failed</span></td></tr>
-            <tr><td><strong>FAPI-CIBA</strong></td><td>Poll &amp; Ping delivery modes, signed backchannel requests</td><td><span class="badge-ok">PASS · 0 failed</span></td></tr>
-            <tr><td><strong>Shared Signals</strong></td><td>SSF 1.0 / CAEP Stream Management, Push &amp; Poll delivery</td><td><span class="badge-ok">PASS · 0 failed</span></td></tr>
+            <tr><td><strong>OIDC Core OP</strong></td><td>Basic, Config, Dynamic, Form Post, JARM, PKCE, Request Objects</td><td><span class="badge-ok" data-doc-s="conf_badge">PASS · 0 failed</span></td></tr>
+            <tr><td><strong>OIDC Logout</strong></td><td>RP-Initiated, Front-Channel, Back-Channel, Session Management</td><td><span class="badge-ok" data-doc-s="conf_badge">PASS · 0 failed</span></td></tr>
+            <tr><td><strong>FAPI 2.0</strong></td><td>Security Profile &amp; Message Signing (PAR, DPoP, mTLS, private_key_jwt)</td><td><span class="badge-ok" data-doc-s="conf_badge">PASS · 0 failed</span></td></tr>
+            <tr><td><strong>FAPI-CIBA</strong></td><td>Poll &amp; Ping delivery modes, signed backchannel requests</td><td><span class="badge-ok" data-doc-s="conf_badge">PASS · 0 failed</span></td></tr>
+            <tr><td><strong>Shared Signals</strong></td><td>SSF 1.0 / CAEP Stream Management, Push &amp; Poll delivery</td><td><span class="badge-ok" data-doc-s="conf_badge">PASS · 0 failed</span></td></tr>
           </tbody>
         </table>
       </div>
-      <p>Full OpenAPI 3.1 contract: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.</p>
+      <p data-doc-html="conf_p">Full OpenAPI 3.1 contract: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.</p>
     </section>
   </main>
 </div>
@@ -397,9 +468,15 @@ let router = axum::Router::new()
   <div id="searchResults" class="search-results"></div>
 </dialog>
 
+<script src="site-ui.js"></script>
+<script src="docs-i18n.js"></script>
 <script>
 (function () {
   'use strict';
+
+  window.WindsockUI.mountLangPopover(document.getElementById('langMount'));
+  window.WindsockUI.enhanceCodeBlocks();
+  window.WindsockUI.enhanceAnchors();
 
   var themeIcon = document.getElementById('themeIcon');
   function syncIcon(m) {
@@ -408,45 +485,76 @@ let router = axum::Router::new()
       : '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>';
   }
   document.getElementById('themeToggle').addEventListener('click', function () {
-    var next = window.HekatekeyState.getTheme() === 'dark' ? 'light' : 'dark';
-    window.HekatekeyState.setTheme(next);
+    var next = window.WindsockState.getTheme() === 'dark' ? 'light' : 'dark';
+    window.WindsockState.setTheme(next);
   });
-  window.HekatekeyState.subscribe({ onTheme: syncIcon, onLang: syncDocLang });
-  syncIcon(window.HekatekeyState.getTheme());
 
-  var DOC_UI = {
-    en: { home: 'Home', inspector: 'Token Inspector', search: 'Search docs…' },
-    pt: { home: 'Início', inspector: 'Inspetor JWT', search: 'Buscar na documentação…' },
-    es: { home: 'Inicio', inspector: 'Inspector JWT', search: 'Buscar documentación…' },
-    fr: { home: 'Accueil', inspector: 'Inspecteur JWT', search: 'Rechercher…' },
-    de: { home: 'Start', inspector: 'Token-Inspektor', search: 'Doku durchsuchen…' },
-    ja: { home: 'ホーム', inspector: 'トークン検査', search: 'ドキュメント検索…' },
-    zh: { home: '首页', inspector: '令牌检查器', search: '搜索文档…' }
-  };
-  var langSel = document.getElementById('docLangSelect');
-  function syncDocLang(l) {
-    var d = DOC_UI[l] || DOC_UI.en;
-    langSel.value = DOC_UI[l] ? l : 'en';
-    document.querySelectorAll('[data-doc-i18n]').forEach(function (el) {
-      var k = el.getAttribute('data-doc-i18n');
-      if (d[k]) el.textContent = d[k];
+  // Mobile sidebar drawer
+  var sidebar = document.getElementById('docSidebar');
+  var backdrop = document.getElementById('drawerBackdrop');
+  var tocBtn = document.getElementById('tocToggleBtn');
+  function setDrawer(open) {
+    sidebar.classList.toggle('open', open);
+    backdrop.classList.toggle('open', open);
+    tocBtn.setAttribute('aria-expanded', String(open));
+  }
+  tocBtn.addEventListener('click', function () { setDrawer(!sidebar.classList.contains('open')); });
+  backdrop.addEventListener('click', function () { setDrawer(false); });
+  sidebar.querySelectorAll('a').forEach(function (a) {
+    a.addEventListener('click', function () { setDrawer(false); });
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && sidebar.classList.contains('open')) setDrawer(false);
+  });
+
+  // Search index rebuilt whenever language switches
+  var sections = [];
+  function rebuildSearchIndex() {
+    sections = Array.from(document.querySelectorAll('.doc-section')).map(function (s) {
+      var h = s.querySelector('h1, h2');
+      return {
+        id: s.id,
+        title: h ? h.textContent.replace('#', '').trim() : s.id,
+        text: s.textContent.replace(/\s+/g, ' ').trim()
+      };
     });
   }
-  langSel.addEventListener('change', function () {
-    window.HekatekeyState.setLang(langSel.value);
-  });
-  syncDocLang(window.HekatekeyState.getLang());
 
-  // Instant ⌘K search across all doc sections
-  var sections = Array.from(document.querySelectorAll('.doc-section')).map(function (s) {
-    var h = s.querySelector('h1, h2');
-    return {
-      id: s.id,
-      title: h ? h.textContent.replace('#', '').trim() : s.id,
-      text: s.textContent.replace(/\s+/g, ' ').trim()
-    };
-  });
+  var activeNoHits = 'No matching sections.';
+  function applyDocsLang(lang) {
+    var pack = (window.WINDSOCK_DOCS_I18N && window.WINDSOCK_DOCS_I18N[lang]) || window.WINDSOCK_DOCS_I18N.en;
+    var en = window.WINDSOCK_DOCS_I18N.en;
+    document.querySelectorAll('[data-doc-ui]').forEach(function (el) {
+      var k = el.getAttribute('data-doc-ui');
+      el.textContent = (pack.ui && pack.ui[k]) || en.ui[k] || el.textContent;
+    });
+    document.querySelectorAll('[data-doc-grp]').forEach(function (el) {
+      var i = Number(el.getAttribute('data-doc-grp'));
+      el.textContent = (pack.groups && pack.groups[i]) || en.groups[i];
+    });
+    document.querySelectorAll('[data-doc-nav]').forEach(function (el) {
+      var k = el.getAttribute('data-doc-nav');
+      el.textContent = (pack.nav && pack.nav[k]) || en.nav[k];
+    });
+    document.querySelectorAll('[data-doc-s]').forEach(function (el) {
+      var k = el.getAttribute('data-doc-s');
+      el.textContent = (pack.s && pack.s[k]) || en.s[k];
+    });
+    document.querySelectorAll('[data-doc-html]').forEach(function (el) {
+      var k = el.getAttribute('data-doc-html');
+      el.innerHTML = (pack.s && pack.s[k]) || en.s[k];
+    });
+    var searchIn = document.getElementById('searchInput');
+    if (searchIn) searchIn.placeholder = (pack.ui && pack.ui.searchPlaceholder) || en.ui.searchPlaceholder;
+    activeNoHits = (pack.ui && pack.ui.noHits) || en.ui.noHits;
+    rebuildSearchIndex();
+  }
 
+  window.WindsockState.subscribe({ onTheme: syncIcon, onLang: applyDocsLang });
+  syncIcon(window.WindsockState.getTheme());
+  applyDocsLang(window.WindsockState.getLang());
+
+  // Instant ⌘K search
   var dialog = document.getElementById('searchDialog');
   var input = document.getElementById('searchInput');
   var results = document.getElementById('searchResults');
@@ -458,7 +566,7 @@ let router = axum::Router::new()
       : sections;
     results.innerHTML = '';
     if (!hits.length) {
-      results.innerHTML = '<div style="padding:16px;color:var(--ty-ink-3);font-size:13.5px;">No matching sections.</div>';
+      results.innerHTML = '<div style="padding:16px;color:var(--ty-ink-3);font-size:13.5px;">' + activeNoHits + '</div>';
       return;
     }
     hits.forEach(function (h) {
@@ -490,7 +598,7 @@ let router = axum::Router::new()
   });
 
   // Active sidebar highlight on scroll
-  var navLinks = Array.from(document.querySelectorAll('.sidebar a'));
+  var navLinks = Array.from(document.querySelectorAll('.sidebar a[href^="#"]'));
   var obs = new IntersectionObserver(function (entries) {
     entries.forEach(function (en) {
       if (en.isIntersecting) {

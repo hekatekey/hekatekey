@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HekateKey — Brand &amp; Press Kit</title>
+<meta name="description" content="Official HekateKey press kit, unmodified SVG/PNG logos, color tokens, typography specification, and trademark usage policy.">
+<meta property="og:title" content="HekateKey — Brand &amp; Press Kit">
+<meta property="og:description" content="Official HekateKey SVG/PNG logos, color system, typography, and Trademark Policy. All Rights Reserved.">
+<meta property="og:image" content="https://hekatekey.dev/og-card.png">
+<link rel="icon" href="logo-mark.svg" type="image/svg+xml">
+<script src="site-state.js"></script>
+<style>
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/space-grotesk-500.woff2') format('woff2'); }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/space-grotesk-600.woff2') format('woff2'); }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 700; font-display: swap; src: url('fonts/space-grotesk-700.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 400; font-display: swap; src: url('fonts/inter-400.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/inter-500.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/inter-600.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 700; font-display: swap; src: url('fonts/inter-700.woff2') format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 400; font-display: swap; src: url('fonts/jetbrains-mono-400.woff2') format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/jetbrains-mono-600.woff2') format('woff2'); }
+
+:root {
+  --ty-bg: #f7f4ee; --ty-surface: #ffffff; --ty-surface-2: #f1ece2;
+  --ty-ink: #1c1a17; --ty-ink-2: #4b463f; --ty-ink-3: #767067;
+  --ty-line: rgba(28, 26, 23, 0.12); --ty-line-strong: rgba(28, 26, 23, 0.22);
+  --ty-brand: #1f3f8f; --ty-on-brand: #ffffff; --ty-gold: #b88424;
+  --ty-ok: #155e38; --ty-err: #9c2b21;
+  --ty-font-display: 'Space Grotesk', system-ui, sans-serif;
+  --ty-font-sans: 'Inter', system-ui, sans-serif;
+  --ty-font-mono: 'JetBrains Mono', ui-monospace, monospace;
+}
+html[data-theme='dark'] {
+  --ty-bg: #0d0d0f; --ty-surface: #15161a; --ty-surface-2: #1c1d22;
+  --ty-ink: #f7f4ee; --ty-ink-2: #b9b3a8; --ty-ink-3: #8a857c;
+  --ty-line: rgba(247, 244, 238, 0.12); --ty-line-strong: rgba(247, 244, 238, 0.22);
+  --ty-brand: #9fb6ea; --ty-on-brand: #0d0d0f; --ty-gold: #d9a74e;
+  --ty-ok: #6dd39b; --ty-err: #f08b82;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ty-bg); color: var(--ty-ink); font-family: var(--ty-font-sans); line-height: 1.6; }
+a { color: var(--ty-brand); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.container { width: min(1120px, calc(100% - 40px)); margin: 0 auto; }
+.topbar { position: sticky; top: 0; z-index: 20; border-bottom: 1px solid var(--ty-line); background: color-mix(in srgb, var(--ty-bg) 90%, transparent); backdrop-filter: blur(12px); }
+.topbar-inner { display: flex; align-items: center; justify-content: space-between; height: 64px; gap: 16px; }
+.brand { display: inline-flex; align-items: center; gap: 10px; font-family: var(--ty-font-display); font-weight: 700; font-size: 18px; color: var(--ty-ink); text-decoration: none; }
+.brand img { border-radius: 7px; }
+.nav { display: flex; align-items: center; gap: 18px; font-size: 14px; font-weight: 600; }
+.nav a { color: var(--ty-ink-2); }
+.btn { display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 14px; border-radius: 7px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink); font-family: var(--ty-font-sans); font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; }
+.btn:hover { text-decoration: none; border-color: var(--ty-ink-3); }
+.btn-primary { background: var(--ty-brand); color: var(--ty-on-brand); border-color: var(--ty-brand); }
+
+.hero { padding: 60px 0 40px; border-bottom: 1px solid var(--ty-line); }
+.eyebrow { display: inline-block; font-family: var(--ty-font-mono); font-size: 11.5px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ty-gold); margin-bottom: 12px; }
+h1 { margin: 0 0 14px; font-family: var(--ty-font-display); font-size: clamp(34px, 4.2vw, 48px); line-height: 1.06; letter-spacing: -0.03em; }
+.lead { margin: 0; max-width: 720px; font-size: 17px; color: var(--ty-ink-2); }
+.notice { margin-top: 22px; padding: 14px 18px; border-radius: 9px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); font-size: 13.8px; color: var(--ty-ink-2); }
+.notice strong { color: var(--ty-ink); }
+
+section { padding: 48px 0; border-bottom: 1px solid var(--ty-line); }
+h2 { margin: 0 0 10px; font-family: var(--ty-font-display); font-size: clamp(23px, 2.5vw, 30px); letter-spacing: -0.02em; }
+.sub { margin: 0 0 24px; color: var(--ty-ink-2); max-width: 700px; font-size: 15px; }
+
+.logo-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; margin-bottom: 20px; }
+.logo-plate { border: 1px solid var(--ty-line); border-radius: 12px; padding: 44px 24px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; }
+.logo-plate.dark { background: #0d0d0f; color: #f7f4ee; }
+.logo-plate.light { background: #f7f4ee; color: #1c1a17; }
+.logo-lockup { display: inline-flex; align-items: center; gap: 15px; font-family: var(--ty-font-display); font-size: 32px; font-weight: 700; letter-spacing: -0.025em; }
+.dl-row { display: flex; flex-wrap: wrap; gap: 10px; }
+
+.swatches { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 14px; }
+.swatch { border: 1px solid var(--ty-line); border-radius: 10px; overflow: hidden; background: var(--ty-surface); cursor: pointer; text-align: left; padding: 0; color: inherit; }
+.swatch-chip { height: 78px; width: 100%; display: block; border-bottom: 1px solid var(--ty-line); }
+.swatch-meta { padding: 10px 12px; display: grid; gap: 2px; }
+.swatch-name { font-size: 12.5px; font-weight: 700; }
+.swatch-hex { font-family: var(--ty-font-mono); font-size: 11.5px; color: var(--ty-ink-3); }
+
+.type-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.type-card { border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface); padding: 20px; display: grid; gap: 8px; }
+.type-sample { font-size: 36px; line-height: 1.1; font-weight: 700; }
+.type-meta { font-family: var(--ty-font-mono); font-size: 11.5px; color: var(--ty-ink-3); }
+
+.policy-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+.policy-card { border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface); padding: 22px; }
+.policy-card h3 { margin: 0 0 10px; font-family: var(--ty-font-display); font-size: 17px; }
+.policy-card.ok h3 { color: var(--ty-ok); }
+.policy-card.no h3 { color: var(--ty-err); }
+.policy-card ul { margin: 0; padding-left: 18px; display: grid; gap: 8px; font-size: 14px; color: var(--ty-ink-2); }
+
+footer { padding: 32px 0; font-size: 13px; color: var(--ty-ink-3); }
+.ft-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
+
+@media (max-width: 860px) {
+  .logo-grid, .type-grid, .policy-grid { grid-template-columns: 1fr; }
+  .swatches { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="container topbar-inner">
+    <a class="brand" href="index.html">
+      <img src="logo-mark.svg" alt="HekateKey" width="30" height="30">
+      <span>hekatekey</span>
+    </a>
+    <nav class="nav">
+      <a href="index.html">Home</a>
+      <a href="docs.html">Docs</a>
+      <a href="token-check.html">Token Verifier</a>
+      <button type="button" class="btn" id="themeBtn">Dark / Light</button>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <section class="hero">
+    <div class="container">
+      <span class="eyebrow">HekateKey · hekatekey.dev · Press &amp; Media Kit</span>
+      <h1>Brand &amp; Trademark Guidelines</h1>
+      <p class="lead">Official, unmodified press assets for referencing <strong>HekateKey</strong> in articles, talks, benchmarks, and ecosystem integrations. Inspired by <em>Hecate Kleidoukhos</em> (Keeper of the Keys &amp; Three-Way Crossroads): Human Sponsor → AI Agent → MCP Target.</p>
+      <div class="notice">
+        <strong>Trademark Notice (All Rights Reserved):</strong> While the HekateKey source code is open source under the <strong>Apache-2.0 License</strong>, the <strong>HekateKey</strong> name, domain (<code>hekatekey.dev</code>), and all logos below are <strong>proprietary trademarks of HekateKey — All Rights Reserved</strong> (Apache-2.0 §6).
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="container">
+      <h2>Official Press Logos</h2>
+      <p class="sub">Maintain at least 16% clear space around the rounded obsidian plate. Do not stretch, recolor, or alter the tapered Keystone Gold pivot.</p>
+      <div class="logo-grid">
+        <div class="logo-plate dark">
+          <div class="logo-lockup"><img src="brand/hekatekey-mark.svg" alt="HekateKey mark" width="64" height="64"><span>hekatekey</span></div>
+          <span style="font-family:var(--ty-font-mono);font-size:11.5px;opacity:0.65;">Primary Dark · #0D0D0F</span>
+        </div>
+        <div class="logo-plate light">
+          <div class="logo-lockup"><img src="brand/hekatekey-mark.svg" alt="HekateKey mark" width="64" height="64"><span>hekatekey</span></div>
+          <span style="font-family:var(--ty-font-mono);font-size:11.5px;opacity:0.65;">Editorial Light · #F7F4EE</span>
+        </div>
+      </div>
+      <div class="dl-row">
+        <a class="btn btn-primary" href="brand/hekatekey-mark.svg" download>Primary Mark (SVG)</a>
+        <a class="btn" href="brand/hekatekey-lockup.svg" download>Horizontal Lockup (SVG)</a>
+        <a class="btn" href="brand/hekatekey-icon-1024.png" download>App Icon (1024×1024 PNG)</a>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="container">
+      <h2>Color System</h2>
+      <p class="sub">Click any swatch to copy its hex token. Kill-Switch Crimson is reserved strictly for revocation and policy-refusal states.</p>
+      <div class="swatches">
+        <button type="button" class="swatch" data-hex="#0D0D0F"><span class="swatch-chip" style="background:#0D0D0F"></span><span class="swatch-meta"><span class="swatch-name">Obsidian Vault</span><span class="swatch-hex">#0D0D0F</span></span></button>
+        <button type="button" class="swatch" data-hex="#F7F4EE"><span class="swatch-chip" style="background:#F7F4EE"></span><span class="swatch-meta"><span class="swatch-name">Warm Limestone</span><span class="swatch-hex">#F7F4EE</span></span></button>
+        <button type="button" class="swatch" data-hex="#D9A74E"><span class="swatch-chip" style="background:#D9A74E"></span><span class="swatch-meta"><span class="swatch-name">Keystone Gold</span><span class="swatch-hex">#D9A74E</span></span></button>
+        <button type="button" class="swatch" data-hex="#1F3F8F"><span class="swatch-chip" style="background:#1F3F8F"></span><span class="swatch-meta"><span class="swatch-name">Cobalt Trust</span><span class="swatch-hex">#1F3F8F</span></span></button>
+        <button type="button" class="swatch" data-hex="#155E38"><span class="swatch-chip" style="background:#155E38"></span><span class="swatch-meta"><span class="swatch-name">Verified Emerald</span><span class="swatch-hex">#155E38</span></span></button>
+        <button type="button" class="swatch" data-hex="#9C2B21"><span class="swatch-chip" style="background:#9C2B21"></span><span class="swatch-meta"><span class="swatch-name">Kill-Switch Crimson</span><span class="swatch-hex">#9C2B21</span></span></button>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="container">
+      <h2>Typography</h2>
+      <p class="sub">Self-hosted SIL OFL 1.1 typefaces pairing architectural geometric display headings with ultra-legible UI sans and cryptographic monospace.</p>
+      <div class="type-grid">
+        <div class="type-card">
+          <div class="type-sample" style="font-family:var(--ty-font-display);letter-spacing:-0.03em;">Aa Bb 03</div>
+          <strong>Space Grotesk</strong>
+          <span class="type-meta">Display &amp; Headings · 500–700 · OFL 1.1</span>
+        </div>
+        <div class="type-card">
+          <div class="type-sample" style="font-family:var(--ty-font-sans);font-weight:600;">Aa Bb 03</div>
+          <strong>Inter</strong>
+          <span class="type-meta">UI, Tables &amp; Docs · 400–700 · OFL 1.1</span>
+        </div>
+        <div class="type-card">
+          <div class="type-sample" style="font-family:var(--ty-font-mono);font-size:28px;">ML-DSA-65</div>
+          <strong>JetBrains Mono</strong>
+          <span class="type-meta">JWTs, CLI &amp; RFC Claims · 400–600 · OFL 1.1</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="container">
+      <h2>Trademark &amp; Usage Policy</h2>
+      <p class="sub">Full policy in <code>TRADEMARK.md</code>. For written permission, co-marketing, or press inquiries, email <a href="mailto:admin@hekatekey.dev">admin@hekatekey.dev</a>.</p>
+      <div class="policy-grid">
+        <div class="policy-card ok">
+          <h3>✓ Permitted without prior approval</h3>
+          <ul>
+            <li>Link to <code>hekatekey.dev</code> or official HekateKey repositories using the unmodified logo.</li>
+            <li>Reference HekateKey in press coverage, talks, benchmarks, and technical articles.</li>
+            <li>State truthful compatibility (e.g., <em>"Built with HekateKey"</em> or <em>"MCP server verified by HekateKey"</em>) with your own brand clearly primary.</li>
+          </ul>
+        </div>
+        <div class="policy-card no">
+          <h3>✕ Prohibited without written permission</h3>
+          <ul>
+            <li>Naming any third-party hosted cloud, SaaS, or commercial product <em>"HekateKey"</em> or confusingly similar (e.g., <em>"HekateKey Cloud"</em>).</li>
+            <li>Modifying, recoloring, distorting, or embedding the HekateKey emblem inside another logo.</li>
+            <li>Distributing modified forks under the HekateKey name or logos — forks must replace branding.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="container ft-row">
+    <span>© 2026 HekateKey (hekatekey.dev). Brand &amp; Trademarks: All Rights Reserved. Code: Apache-2.0.</span>
+    <span>Trademark &amp; Press: <a href="mailto:admin@hekatekey.dev">admin@hekatekey.dev</a></span>
+  </div>
+</footer>
+
+<script>
+document.getElementById('themeBtn').addEventListener('click', function () {
+  var next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+  if (window.WindsockState) window.WindsockState.setTheme(next);
+  else document.documentElement.setAttribute('data-theme', next);
+});
+document.querySelectorAll('.swatch').forEach(function (btn) {
+  btn.addEventListener('click', function () {
+    var hex = btn.getAttribute('data-hex');
+    if (navigator.clipboard) navigator.clipboard.writeText(hex);
+    var label = btn.querySelector('.swatch-hex');
+    var orig = label.textContent;
+    label.textContent = 'Copied ' + hex;
+    setTimeout(function () { label.textContent = orig; }, 1200);
+  });
+});
+</script>
+</body>
+</html>

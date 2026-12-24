@@ -1,41 +1,27 @@
-# Hekatekey (`hekatekey` v0.2.0)
+# HekateKey (`hekatekey.dev` · currently `hekatekey` v0.2.0 on crates.io)
 
-> Standards-native, post-quantum open-source identity and authentication server written in Rust and backed by PostgreSQL. Single standalone binary (`hekatekey`) across 6 core crates covering OAuth 2.1, OpenID Connect, FAPI 2.0 Security Profile & Message Signing, PAR, JARM, DPoP, mTLS, CIBA, Device Flow, Rich Authorization Requests, Token Exchange, SCIM 2.0, Shared Signals (SSF/CAEP/RISC), Hekatekey hosted auth UI, built-in Admin Console (`/console`), and native post-quantum cryptography (`ML-DSA-65/87` FIPS 204, `ML-KEM-768` FIPS 203 hybrid root-key sealing, and TLS 1.3 `X25519MLKEM768` via `aws-lc-rs`).
+> Open-source identity, delegation, and kill-switch server for AI agents, MCP clients, and regulated APIs — one Apache-2.0 Rust binary over PostgreSQL, post-quantum by default.
 
-- Website & Interactive Workbench: https://hekatekey.dev/
-- Complete Searchable Documentation (12 sections, `#anchors`, `⌘K` search): https://hekatekey.dev/docs.html
-- Offline JWT, JWKS (AKP/EC/RSA) & RFC 7638 Inspector: https://hekatekey.dev/token-check.html
-- OpenAPI 3.1 Specification: https://hekatekey.dev/openapi.json
-- Source Code (Apache-2.0): https://github.com/hekatekey/hekatekey
-- Crates.io Binary: https://crates.io/crates/hekatekey
-- Releases & Prebuilt Binaries: https://github.com/hekatekey/hekatekey/releases
+- Website: https://hekatekey.dev/ 
+- Brand & Media Kit: https://hekatekey.dev/brand.html
+- Benchmarks vs Keycloak 26.8.4: https://hekatekey.dev/performance.md
+- Documentation: https://hekatekey.dev/docs.html
+- Live WebCrypto Verifier: https://hekatekey.dev/token-check.html
+- OpenAPI 3.1: https://hekatekey.dev/openapi.json
+- Repository: https://github.com/hekatekey/hekatekey
+- Crates.io: https://crates.io/crates/hekatekey
+- Container Image (multi-arch): `ghcr.io/hekatekey/hekatekey:0.2.0`
 
-## Installation
+## AI Agent Authentication & Governance (First-Class Principals)
+- **Human sponsor accountability (`sponsor_user_id`):** Every agent belongs to an active organization member. Disabling or offboarding the sponsor (including via SCIM 2.0) immediately causes agent token requests to fail with `401 invalid_client`.
+- **No shared secrets:** Agents register public keys only (`private_key_jwt`, RFC 7523) with `dpop_bound_access_tokens: true` by default so stolen bearer tokens are useless.
+- **Monotonic delegation chains (RFC 8693):** Token exchange narrows scopes and RFC 8707 target resources against `allowed_scopes` and `allowed_resources`, refuses silent impersonation by default, and nests every hop (`user -> agent -> sub-agent`) in the JWT `act` claim.
+- **Human-in-the-loop step-up approvals (CIBA + RFC 9396 RAR):** High-risk autonomous actions pause for out-of-band human confirmation on Zero-JS `/approve/{id}` pages.
+- **One-way instant kill switch (`POST /organizations/current/agents/{id}/disable`):** Returns `200 OK` (`status: "disabled"`), immediately refuses the agent's own and delegated tokens at the issuer and RFC 7662 introspection endpoints, and emits Shared Signals **CAEP `session-revoked` + RISC `account-disabled`** to subscribed MCP/API receivers (stateless offline JWTs are bounded by short `exp` TTL).
 
-- **Rust CLI / Server (`crates.io`):** `cargo install hekatekey`
-- **Resource-server SDK (`crates.io`):** `hekatekey-resource` (axum middleware, offline JWT / introspection verification, DPoP, mTLS binding, RFC 9728 metadata)
-- **Workspace crates (6):** `hekatekey-core`, `hekatekey-identity`, `hekatekey-postgres`, `hekatekey-resource`, `hekatekey-server`, `hekatekey`
-
-## Post-Quantum Cryptography (v0.2.0)
-
-1. **TLS 1.3 Hybrid Key Exchange (`X25519MLKEM768`, FIPS 203):** Native TLS termination (`--tls-cert`), outbound HTTP/JWKS/CIBA/SSF clients, SMTP (`lettre`), and PostgreSQL (`sqlx`) all run exclusively on `aws-lc-rs` + `rustls 0.23.49` (zero `ring`).
-2. **Post-Quantum JWS/JWT Signing (`ML-DSA-65` default, `ML-DSA-87`, FIPS 204, via `aws-lc-rs`):** A fresh install signs access tokens, ID tokens, JARM, logout and JWT introspection responses with `ML-DSA-65` (`kty: "AKP"`, RFC 7638 thumbprints, `priv` rejected in public JWKS); discovery lists ML-DSA first. Clients whose library cannot verify ML-DSA register `id_token_signed_response_alg` (etc.) as `ES256`/`PS256`/`RS256`; deployment defaults `tokens.signingAlgorithm` and `tokens.responseSigningAlgorithm`. FAPI 2.0 clients always get PS256 or ES256. `at_hash` for ML-DSA = SHAKE256/64 bytes, left half (OpenID token hash guide).
-3. **Hybrid Root-Key Sealing (`HybridMlKem768KeyProvider`, FIPS 203, RustCrypto `ml-kem` 0.3):** Combines ML-KEM-768 decapsulation with Argon2id passphrase derivation via SHA-256 domain separation before AES-256-GCM wrapping; Argon2 costs bounded.
-4. **Constant-Time Classical Core:** All RSA-2048 (`RS256`/`PS256`), ECDSA (`ES256`/`ES384`), Ed25519 (`EdDSA`), and HMAC operations execute via `aws-lc-rs` — zero `rsa 0.9` (`RUSTSEC-2023-0071`), zero `p256`/`crypto-bigint` (`RUSTSEC-2026-0387`), zero `ring`.
-5. **FIPS status:** `aws-lc-rs` is built without its `fips` feature; Hekatekey is not a FIPS-validated module. Tested against NIST ACVP vectors (ML-DSA-65/87, ML-KEM-768) and across implementations (aws-lc-rs vs RustCrypto).
-
-## Documentation Deep Anchors (`docs.html`)
-
-- Overview & Guarantees: https://hekatekey.dev/docs.html#overview
-- Installation & Binaries: https://hekatekey.dev/docs.html#install
-- Zero-Env Config & Seed: https://hekatekey.dev/docs.html#configuration
-- Sealed Start & Unseal: https://hekatekey.dev/docs.html#sealed-start
-- Post-Quantum Stack (FIPS 203/204): https://hekatekey.dev/docs.html#pqc
-- JWKS & Key Rotation: https://hekatekey.dev/docs.html#jwks-rotation
-- OAuth 2.1, OIDC & FAPI 2.0: https://hekatekey.dev/docs.html#oauth-fapi
-- DPoP, mTLS & AI Agents: https://hekatekey.dev/docs.html#sender-constrained
-- CIBA, Device Flow & RAR: https://hekatekey.dev/docs.html#ciba-rar
-- SCIM 2.0 & Shared Signals: https://hekatekey.dev/docs.html#scim-ssf
-- Hekatekey UI & Admin Console: https://hekatekey.dev/docs.html#ui-console
-- 6 Crates & Axum SDK: https://hekatekey.dev/docs.html#crates-sdk
-- OIDF 815/815 Conformance: https://hekatekey.dev/docs.html#conformance
+## Full Identity & Post-Quantum Stack
+- **815/815 OIDF conformance runs passing (0 failures):** OIDC Core, Logout, FAPI 2.0 Security Profile & Message Signing, CIBA, and Shared Signals (SSF 1.0 / CAEP / RISC).
+- **Modern human auth included:** WebAuthn Passkeys (on `aws-lc-rs`), encrypted TOTP at rest, per-org OIDC identity brokering (Google, Entra ID, Okta), SCIM 2.0, Zero-JS hosted UI, embedded `/console`, Prometheus `/metrics`, Helm chart.
+- **Post-quantum by default (NIST FIPS 203 & 204):** TLS 1.3 `X25519MLKEM768`, native `ML-DSA-65`/`ML-DSA-87` (`kty: "AKP"`) JWTs, and Hybrid `ML-KEM-768` / Vault Transit / AWS KMS root-key sealing — unified on constant-time `aws-lc-rs` with CI-enforced zero `ring`, `rsa 0.9`, or `p256`.
+- **Offline Resource SDKs:** `hekatekey-resource` (Rust / Axum: offline `ES256`, `ML-DSA-65`, `ML-DSA-87`, DPoP, mTLS, `act` chains, RFC 9728 metadata, and optional RFC 7662 introspection) and `@hekatekey/resource` (zero-dependency TypeScript / WebCrypto: `ES256`/`ES384`/`RS256`/`PS256`/`EdDSA`, DPoP, mTLS, `act` chains, and RFC 7638 AKP thumbprints).
+- **Enterprise & Design Partners:** Private direct founder contact at `admin@hekatekey.dev`.

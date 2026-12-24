@@ -3,78 +3,140 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hekatekey — Live JWT, JWKS (AKP/EC/RSA) &amp; RFC 7638 Inspector</title>
-<meta name="description" content="Client-side offline inspector for Hekatekey JWT access tokens, DPoP proofs, post-quantum ML-DSA-65/87 (kty: AKP), EC, and RSA JWKs with real WebCrypto RFC 7638 SHA-256 thumbprints and private-key leak detection.">
+<title>HekateKey — Live JWT, JWKS (AKP/EC/RSA) &amp; WebCrypto Verifier</title>
+<meta name="description" content="Client-side offline inspector and WebCrypto signature verifier for HekateKey JWT access tokens, DPoP proofs, post-quantum ML-DSA-65/87 (kty: AKP), EC, and RSA JWKs with RFC 7638 SHA-256 thumbprints and private-key leak detection.">
 <link rel="canonical" href="https://hekatekey.dev/token-check.html">
 <meta property="og:type" content="website">
-<meta property="og:site_name" content="Hekatekey">
-<meta property="og:title" content="Hekatekey — Offline JWT, JWKS &amp; RFC 7638 Inspector">
-<meta property="og:description" content="Inspect JWT headers/claims, DPoP proofs, and compute RFC 7638 SHA-256 JWK thumbprints for AKP (ML-DSA-65/87), EC, and RSA offline in your browser.">
+<meta property="og:site_name" content="HekateKey">
+<meta property="og:title" content="HekateKey — Offline JWT, JWKS &amp; WebCrypto Verifier">
+<meta property="og:description" content="Inspect JWT headers/claims, verify real ES256/RS256 signatures via WebCrypto, and compute RFC 7638 SHA-256 thumbprints for AKP (ML-DSA-65/87), EC, and RSA offline.">
 <meta property="og:url" content="https://hekatekey.dev/token-check.html">
 <meta property="og:image" content="https://hekatekey.dev/og-card.png">
 <link rel="icon" type="image/svg+xml" href="logo-mark.svg">
 <script src="site-state.js"></script>
 <style>
-
+html { overflow-x: clip; }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/space-grotesk-500.woff2') format('woff2'); }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/space-grotesk-600.woff2') format('woff2'); }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 700; font-display: swap; src: url('fonts/space-grotesk-700.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 400; font-display: swap; src: url('fonts/inter-400.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/inter-500.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/inter-600.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 700; font-display: swap; src: url('fonts/inter-700.woff2') format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 400; font-display: swap; src: url('fonts/jetbrains-mono-400.woff2') format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/jetbrains-mono-600.woff2') format('woff2'); }
 :root, [data-ty-mode='light'] {
   --bg: #f7f4ee; --surface: #fbfaf6; --raised: #ffffff; --code: #f1ede4;
   --ink: #1c1a17; --ink2: #5d574f; --line: rgba(28,26,23,0.14); --line2: rgba(28,26,23,0.30);
-  --brand: #1f3f8f; --brand-soft: rgba(31,63,143,0.10);
+  --brand: #1f3f8f; --brand-soft: rgba(31,63,143,0.12); --on-brand: #ffffff;
   --ok: #155e38; --ok-soft: rgba(21,94,56,0.11);
   --err: #9c2b21; --err-soft: rgba(156,43,33,0.11);
   --warn: #8a560b; --warn-soft: rgba(138,86,11,0.12);
+  --syn-kw: #1f3f8f; --syn-str: #15623b; --syn-num: #985a0b; --syn-key: #3a2373; --syn-cmt: #6c655b;
+  --shadow: 0 12px 32px rgba(28,26,23,0.12);
 }
 [data-ty-mode='dark'] {
   --bg: #111111; --surface: #181818; --raised: #212121; --code: #141414;
   --ink: #f7f4ee; --ink2: #aaa49a; --line: rgba(247,244,238,0.13); --line2: rgba(247,244,238,0.30);
-  --brand: #9fb6ea; --brand-soft: rgba(159,182,234,0.14);
+  --brand: #9fb6ea; --brand-soft: rgba(159,182,234,0.16); --on-brand: #111111;
   --ok: #6dd39b; --ok-soft: rgba(109,211,155,0.14);
   --err: #f08b82; --err-soft: rgba(240,139,130,0.14);
   --warn: #e5b967; --warn-soft: rgba(229,185,103,0.14);
+  --syn-kw: #9fb6ea; --syn-str: #74d69f; --syn-num: #e6b863; --syn-key: #c9b8f5; --syn-cmt: #8b857b;
+  --shadow: 0 18px 44px rgba(0,0,0,0.55);
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--ink); font-family: system-ui, sans-serif; line-height: 1.58; -webkit-font-smoothing: antialiased; }
+body { margin: 0; background: var(--bg); color: var(--ink); font-family: 'Inter', system-ui, sans-serif; line-height: 1.58; overflow-x: clip; -webkit-font-smoothing: antialiased; }
 a { color: var(--brand); text-decoration: none; }
 a:hover { text-decoration: underline; }
-code { font-family: monospace; font-size: 0.9em; }
+button { font-family: inherit; cursor: pointer; }
+code { font-family: 'JetBrains Mono', monospace; font-size: 0.9em; }
+.tok-kw { color: var(--syn-kw); font-weight: 600; }
+.tok-str { color: var(--syn-str); }
+.tok-num { color: var(--syn-num); font-weight: 500; }
+.tok-key { color: var(--syn-key); font-weight: 500; }
+.tok-cmt { color: var(--syn-cmt); font-style: italic; }
 
 .topbar { position: sticky; top: 0; z-index: 40; height: 64px; background: color-mix(in srgb, var(--bg) 92%, transparent); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
-.topbar-inner { max-width: 1200px; margin: 0 auto; height: 100%; padding: 0 24px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-.brand { display: inline-flex; align-items: center; gap: 10px; color: var(--ink); font-weight: 700; font-size: 17px; }
+.topbar-inner { max-width: 1200px; margin: 0 auto; height: 100%; padding: 0 24px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.brand { display: inline-flex; align-items: center; gap: 10px; color: var(--ink); font-weight: 700; font-size: 17px; flex: none; }
 .brand:hover { text-decoration: none; }
-.nav { display: flex; align-items: center; gap: 18px; font-size: 14px; font-weight: 600; }
-.nav a { color: var(--ink2); }
-.nav a:hover, .nav a.active { color: var(--ink); text-decoration: none; }
-.icon-btn { width: 34px; height: 34px; border-radius: 999px; border: 1px solid var(--line2); background: var(--surface); color: var(--ink); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
-.icon-btn svg { width: 16px; height: 16px; }
+.nav { display: flex; align-items: center; gap: 14px; font-size: 14px; font-weight: 600; }
+.nav-links { display: flex; align-items: center; gap: 16px; }
+.nav-links a { color: var(--ink2); white-space: nowrap; }
+.nav-links a:hover, .nav-links a.active { color: var(--ink); text-decoration: none; }
+.icon-btn { width: 36px; height: 36px; border-radius: 999px; border: 1px solid var(--line2); background: var(--surface); color: var(--ink); display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.icon-btn svg { width: 17px; height: 17px; }
+.mobile-menu-btn { display: none; }
+.mobile-drawer { border-top: 1px solid var(--line); background: var(--surface); padding: 12px 16px 16px; box-shadow: var(--shadow); }
+.mobile-drawer[hidden] { display: none; }
+.mobile-drawer a { display: block; padding: 9px 10px; border-radius: 7px; color: var(--ink); font-weight: 600; font-size: 15px; }
+.mobile-drawer a:hover { background: var(--brand-soft); text-decoration: none; }
+
+/* Unified Official Psefia Language Popover */
+.lang-wrap { position: relative; }
+.lang-trigger { display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 11px; border-radius: 9999px; border: 1px solid var(--line2); background: var(--surface); color: var(--ink); font-size: 13px; font-weight: 600; }
+.lang-trigger:hover, .lang-trigger[aria-expanded='true'] { background: var(--raised); border-color: var(--brand); }
+.lang-trigger svg { width: 15px; height: 15px; flex: none; color: var(--brand); }
+.lang-trigger__code { font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 600; }
+.lang-popover { position: absolute; top: calc(100% + 10px); right: 0; z-index: 60; width: min(352px, calc(100vw - 28px)); padding: 10px; border-radius: 10px; border: 1px solid var(--line2); background: var(--surface); color: var(--ink); box-shadow: var(--shadow); }
+.lang-popover[hidden] { display: none; }
+.lang-popover__hd { padding: 2px 8px 8px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--brand); border-bottom: 1px solid var(--line); margin-bottom: 8px; }
+.lang-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; margin: 0; padding: 0; list-style: none; }
+.lang-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 36px; padding: 5px 10px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--ink); font-size: 13.5px; text-align: left; }
+.lang-item:hover { background: var(--brand-soft); border-color: var(--line); }
+.lang-item[aria-pressed='true'] { background: var(--brand); border-color: var(--brand); color: var(--on-brand); font-weight: 600; }
+.lang-item code { font-family: 'JetBrains Mono', monospace; font-size: 11px; color: var(--ink2); }
+.lang-item[aria-pressed='true'] code { color: var(--on-brand); opacity: 0.85; }
 
 .wrap { max-width: 1200px; margin: 0 auto; padding: 36px 24px 72px; }
-.eyebrow { font-family: monospace; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--brand); margin-bottom: 8px; }
-h1 { margin: 0 0 10px; font-size: clamp(26px, 3vw, 34px); letter-spacing: -0.02em; }
+.eyebrow { font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--brand); margin-bottom: 8px; }
+h1 { margin: 0 0 10px; font-size: clamp(24px, 3vw, 34px); letter-spacing: -0.02em; }
 .lead { margin: 0 0 24px; color: var(--ink2); max-width: 72ch; }
 
 .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
-.tab { padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line2); background: var(--surface); color: var(--ink2); font-weight: 600; font-size: 13.5px; cursor: pointer; }
-.tab.active { background: var(--brand); border-color: var(--brand); color: #fff; }
-[data-ty-mode='dark'] .tab.active { color: #111; }
+.tab { padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line2); background: var(--surface); color: var(--ink2); font-weight: 600; font-size: 13.5px; }
+.tab.active { background: var(--brand); border-color: var(--brand); color: var(--on-brand); }
 
-.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
-.panel { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); overflow: hidden; display: flex; flex-direction: column; }
-.panel-hd { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--raised); font-family: monospace; font-size: 12px; font-weight: 600; color: var(--ink2); }
+.grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; }
+.panel { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); overflow: hidden; display: flex; flex-direction: column; min-width: 0; }
+.panel-hd { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--raised); font-family: 'JetBrains Mono', monospace; font-size: 12px; font-weight: 600; color: var(--ink2); }
 .presets { display: flex; flex-wrap: wrap; gap: 6px; }
-.preset-btn { padding: 4px 9px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); font-family: monospace; font-size: 11px; font-weight: 600; cursor: pointer; }
+.preset-btn { padding: 4px 9px; border-radius: 6px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 600; }
 .preset-btn:hover { border-color: var(--brand); color: var(--brand); }
-textarea { width: 100%; min-height: 320px; border: 0; padding: 14px 16px; background: var(--code); color: var(--ink); font-family: monospace; font-size: 12.5px; line-height: 1.62; resize: vertical; outline: none; }
-.out { padding: 16px; display: grid; gap: 12px; font-size: 13.5px; }
-.status { display: inline-flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 7px; font-family: monospace; font-size: 12.5px; font-weight: 700; }
+.preset-btn.primary { background: var(--brand); border-color: var(--brand); color: var(--on-brand); }
+.preset-btn.danger { border-color: color-mix(in srgb, var(--err) 45%, transparent); color: var(--err); }
+textarea { width: 100%; min-height: 220px; border: 0; padding: 14px 16px; background: var(--code); color: var(--ink); font-family: 'JetBrains Mono', monospace; font-size: 12.5px; line-height: 1.62; resize: vertical; outline: none; }
+.key-box { border-top: 1px solid var(--line); display: flex; flex-direction: column; }
+.key-box[hidden] { display: none; }
+.key-box textarea { min-height: 150px; }
+
+.out { padding: 16px; display: grid; gap: 12px; font-size: 13.5px; min-width: 0; }
+.status { display: flex; align-items: center; gap: 8px; padding: 9px 12px; border-radius: 7px; font-family: 'JetBrains Mono', monospace; font-size: 12.2px; font-weight: 700; word-break: break-word; }
 .status.ok { background: var(--ok-soft); color: var(--ok); }
 .status.err { background: var(--err-soft); color: var(--err); }
 .status.warn { background: var(--warn-soft); color: var(--warn); }
-.kv { border: 1px solid var(--line); border-radius: 7px; background: var(--raised); padding: 12px 14px; }
-.kv-lbl { font-family: monospace; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink2); margin-bottom: 6px; }
-pre.json { margin: 0; padding: 12px; border-radius: 6px; background: var(--code); border: 1px solid var(--line); font-family: monospace; font-size: 12px; line-height: 1.58; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+.kv { border: 1px solid var(--line); border-radius: 7px; background: var(--raised); padding: 12px 14px; min-width: 0; }
+.kv-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.kv-lbl { font-family: 'JetBrains Mono', monospace; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink2); }
+pre.json { margin: 0; padding: 12px; border-radius: 6px; background: var(--code); border: 1px solid var(--line); font-family: 'JetBrains Mono', monospace; font-size: 12px; line-height: 1.58; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+
+.ws-toast {
+  position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%) translateY(16px);
+  z-index: 90; padding: 8px 16px; border-radius: 999px;
+  background: var(--ink); color: var(--bg); font-family: 'JetBrains Mono', monospace;
+  font-size: 12.5px; font-weight: 600; opacity: 0; pointer-events: none;
+  transition: opacity 0.18s ease, transform 0.18s ease; box-shadow: var(--shadow);
+}
+.ws-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
 @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+@media (max-width: 720px) {
+  .topbar-inner { padding: 0 16px; }
+  .wrap { padding: 26px 16px 60px; }
+  .nav-links { display: none; }
+  .mobile-menu-btn { display: inline-flex; }
+}
 </style>
 </head>
 <body>
@@ -86,34 +148,38 @@ pre.json { margin: 0; padding: 12px; border-radius: 6px; background: var(--code)
       <span>hekatekey</span>
     </a>
     <nav class="nav">
-      <a href="index.html" data-ti="home">Home</a>
-      <a href="docs.html" data-ti="docs">Docs</a>
-      <a href="token-check.html" class="active" data-ti="inspector">Token Inspector</a>
-      <a href="openapi.json" target="_blank" rel="noopener">OpenAPI</a>
-      <select id="tiLangSelect" aria-label="Language" style="height:34px;border-radius:999px;border:1px solid var(--line2);background:var(--surface);color:var(--ink);padding:0 10px;font-family:monospace;font-size:12px;font-weight:600;cursor:pointer;">
-        <option value="en">EN</option>
-        <option value="pt">PT-BR</option>
-        <option value="es">ES</option>
-        <option value="fr">FR</option>
-        <option value="de">DE</option>
-        <option value="ja">JA</option>
-        <option value="zh">ZH-CN</option>
-      </select>
+      <div class="nav-links">
+        <a href="index.html" data-ti="home">Home</a>
+        <a href="docs.html" data-ti="docs">Docs</a>
+        <a href="token-check.html" class="active" data-ti="inspector">Token Inspector</a>
+        <a href="openapi.json" target="_blank" rel="noopener">OpenAPI</a>
+      </div>
+      <div id="langMount"></div>
       <button type="button" class="icon-btn" id="themeToggle" aria-label="Toggle theme">
         <svg id="themeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
       </button>
+      <button type="button" class="icon-btn mobile-menu-btn" id="mobileMenuBtn" aria-label="Open menu" aria-expanded="false">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
     </nav>
+  </div>
+  <div class="mobile-drawer" id="mobileDrawer" hidden>
+    <a href="index.html" data-ti="home">Home</a>
+    <a href="docs.html" data-ti="docs">Docs</a>
+    <a href="token-check.html" data-ti="inspector">Token Inspector</a>
+    <a href="openapi.json" target="_blank" rel="noopener">OpenAPI ↗</a>
+    <a href="https://github.com/hekatekey/hekatekey" target="_blank" rel="noopener">GitHub ↗</a>
   </div>
 </header>
 
 <main class="wrap">
-  <div class="eyebrow">100% Client-Side · WebCrypto SHA-256 · Zero Network Calls</div>
-  <h1 data-ti="title">Offline JWT, JWKS &amp; RFC 7638 Inspector</h1>
-  <p class="lead" data-ti="lead">Inspect compact JWS/JWT headers and claims, validate Hekatekey public JWK/JWKS documents (including post-quantum <code>kty: "AKP"</code> for <code>ML-DSA-65</code>/<code>ML-DSA-87</code>), compute canonical RFC 7638 SHA-256 thumbprints, and detect leaked private members (<code>d</code>, <code>priv</code>, <code>k</code>).</p>
+  <div class="eyebrow">100% Client-Side · WebCrypto Sign &amp; Verify · Zero Network Calls</div>
+  <h1 data-ti="title">Offline JWT, JWKS &amp; WebCrypto Verifier</h1>
+  <p class="lead" data-ti="lead">Decode JWT and DPoP proofs, verify real ES256/RS256 signatures via WebCrypto, compute RFC 7638 thumbprints for AKP/EC/RSA keys, and catch leaked private keys — 100% offline.</p>
 
   <div class="tabs" role="tablist">
-    <button type="button" class="tab active" data-mode="jwk">JWK / JWKS &amp; RFC 7638 Thumbprint</button>
-    <button type="button" class="tab" data-mode="jwt">Compact JWT / DPoP Proof Decoder</button>
+    <button type="button" class="tab active" data-mode="jwk" data-ti="tabJwk">JWK / JWKS &amp; RFC 7638 Thumbprint</button>
+    <button type="button" class="tab" data-mode="jwt" data-ti="tabJwt">JWT / DPoP Decoder &amp; WebCrypto Signature Verify</button>
   </div>
 
   <div class="grid">
@@ -123,21 +189,31 @@ pre.json { margin: 0; padding: 12px; border-radius: 6px; background: var(--code)
         <div class="presets" id="presets"></div>
       </div>
       <textarea id="inputArea" spellcheck="false"></textarea>
+      <div class="key-box" id="verifyKeyBox" hidden>
+        <div class="panel-hd">
+          <span data-ti="pubKeyLbl">Public JWK / JWKS for WebCrypto Signature Verify (optional)</span>
+          <button type="button" class="preset-btn danger" id="tamperBtn" data-ti="tamperBtn">Tamper Claim</button>
+        </div>
+        <textarea id="verifyKeyArea" spellcheck="false" placeholder='Paste a public EC (P-256) or RSA JWK/JWKS here, or click "Sign live ES256 / RS256" above...'></textarea>
+      </div>
     </div>
 
     <div class="panel">
       <div class="panel-hd">
-        <span>Live Verification &amp; Output</span>
-        <span id="metaTag">WebCrypto SHA-256</span>
+        <span data-ti="outHd">Live Verification &amp; Output</span>
+        <span id="metaTag">WebCrypto SHA-256 / Verify</span>
       </div>
       <div class="out" id="outputArea"></div>
     </div>
   </div>
 </main>
 
+<script src="site-ui.js"></script>
 <script>
 (function () {
   'use strict';
+
+  window.WindsockUI.mountLangPopover(document.getElementById('langMount'));
 
   var themeIcon = document.getElementById('themeIcon');
   function syncIcon(m) {
@@ -146,33 +222,100 @@ pre.json { margin: 0; padding: 12px; border-radius: 6px; background: var(--code)
       : '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>';
   }
   document.getElementById('themeToggle').addEventListener('click', function () {
-    window.HekatekeyState.setTheme(window.HekatekeyState.getTheme() === 'dark' ? 'light' : 'dark');
+    window.WindsockState.setTheme(window.WindsockState.getTheme() === 'dark' ? 'light' : 'dark');
   });
-  window.HekatekeyState.subscribe({ onTheme: syncIcon, onLang: syncTiLang });
-  syncIcon(window.HekatekeyState.getTheme());
+
+  // Mobile nav drawer
+  var mobileBtn = document.getElementById('mobileMenuBtn');
+  var mobileDrawer = document.getElementById('mobileDrawer');
+  mobileBtn.addEventListener('click', function () {
+    var open = mobileDrawer.hidden;
+    mobileDrawer.hidden = !open;
+    mobileBtn.setAttribute('aria-expanded', String(open));
+  });
 
   var TI_UI = {
-    en: { home: 'Home', docs: 'Docs', inspector: 'Token Inspector', title: 'Offline JWT, JWKS & RFC 7638 Inspector', lead: 'Inspect compact JWS/JWT headers and claims, validate public JWK/JWKS (including post-quantum kty: "AKP" for ML-DSA-65/87), compute RFC 7638 SHA-256 thumbprints, and detect leaked private members.' },
-    pt: { home: 'Início', docs: 'Documentação', inspector: 'Inspetor JWT', title: 'Inspetor Offline de JWT, JWKS e RFC 7638', lead: 'Inspecione headers e claims de JWT/DPoP, valide JWKs públicos (incluindo pós-quânticos kty: "AKP" para ML-DSA-65/87), calcule thumbprints RFC 7638 SHA-256 e detecte vazamento de chaves privadas.' },
-    es: { home: 'Inicio', docs: 'Documentación', inspector: 'Inspector JWT', title: 'Inspector Offline de JWT, JWKS y RFC 7638', lead: 'Inspecciona headers y claims de JWT/DPoP, valida JWKs públicos (incluyendo poscuánticos kty: "AKP" para ML-DSA-65/87), calcula huellas RFC 7638 SHA-256 y detecta fugas de claves privadas.' },
-    fr: { home: 'Accueil', docs: 'Documentation', inspector: 'Inspecteur JWT', title: 'Inspecteur Hors Ligne JWT, JWKS & RFC 7638', lead: 'Inspectez les en-têtes/claims JWT et DPoP, validez les JWK publics (y compris post-quantiques kty: "AKP" ML-DSA-65/87), calculez les empreintes RFC 7638 SHA-256 et détectez les fuites privées.' },
-    de: { home: 'Start', docs: 'Dokumentation', inspector: 'Token-Inspektor', title: 'Offline JWT-, JWKS- & RFC-7638-Inspektor', lead: 'Prüfen Sie JWT/DPoP-Header und Claims, validieren Sie öffentliche JWKs (inkl. Post-Quanten kty: "AKP" für ML-DSA-65/87), berechnen Sie RFC-7638-Thumbprints und erkennen Sie private Leaks.' },
-    ja: { home: 'ホーム', docs: 'ドキュメント', inspector: 'トークン検査', title: 'オフライン JWT・JWKS・RFC 7638 インスペクタ', lead: 'JWT/DPoPのヘッダーとクレームを解析し、耐量子kty: "AKP" (ML-DSA-65/87) を含む公開JWKを検証。WebCryptoでRFC 7638 SHA-256サムプリントを計算し秘密鍵漏洩を検出します。' },
-    zh: { home: '首页', docs: '文档', inspector: '令牌检查器', title: '离线 JWT、JWKS 与 RFC 7638 检查器', lead: '离线解析 JWT/DPoP 头部与声明，校验公开 JWK/JWKS（含后量子 ML-DSA-65/87 的 kty: "AKP"），实时计算 RFC 7638 SHA-256 指纹并拦截私钥字段泄漏。' }
+    en: {
+      home: 'Home', docs: 'Docs', inspector: 'Token Inspector',
+      title: 'Offline JWT, JWKS & WebCrypto Verifier',
+      lead: 'Decode JWT and DPoP proofs, verify real ES256/RS256 signatures via WebCrypto, compute RFC 7638 thumbprints (AKP/EC/RSA), and catch leaked private keys — 100% offline.',
+      tabJwk: 'JWK / JWKS & RFC 7638 Thumbprint',
+      tabJwt: 'JWT / DPoP Decoder & WebCrypto Verify',
+      pubKeyLbl: 'Public JWK / JWKS for WebCrypto Signature Verify (optional)',
+      tamperBtn: 'Tamper Claim',
+      outHd: 'Live Verification & Output'
+    },
+    pt: {
+      home: 'Início', docs: 'Documentação', inspector: 'Inspetor JWT',
+      title: 'Verificador Offline de JWT, JWKS e WebCrypto',
+      lead: 'Decodifique JWTs e provas DPoP, valide assinaturas reais ES256/RS256 via WebCrypto, calcule thumbprints RFC 7638 (AKP/EC/RSA) e bloqueie chaves privadas vazadas — 100% offline.',
+      tabJwk: 'JWK / JWKS e Thumbprint RFC 7638',
+      tabJwt: 'Decodificador JWT / DPoP e Verificação WebCrypto',
+      pubKeyLbl: 'JWK / JWKS Público para Verificação WebCrypto (opcional)',
+      tamperBtn: 'Adulterar Claim',
+      outHd: 'Verificação ao Vivo'
+    },
+    es: {
+      home: 'Inicio', docs: 'Documentación', inspector: 'Inspector JWT',
+      title: 'Verificador Offline de JWT, JWKS y WebCrypto',
+      lead: 'Inspecciona headers y claims JWT/DPoP, firma y verifica firmas reales ES256/RS256 con WebCrypto, valida JWKs públicos (incluyendo kty: "AKP" ML-DSA-65/87) y calcula huellas RFC 7638 SHA-256.',
+      tabJwk: 'JWK / JWKS y Huella RFC 7638',
+      tabJwt: 'Decodificador JWT / DPoP y Firma WebCrypto',
+      pubKeyLbl: 'JWK / JWKS Público para Verificación WebCrypto (opcional)',
+      tamperBtn: 'Alterar Claim',
+      outHd: 'Verificación en Vivo'
+    },
+    fr: {
+      home: 'Accueil', docs: 'Documentation', inspector: 'Inspecteur JWT',
+      title: 'Vérificateur Hors Ligne JWT, JWKS & WebCrypto',
+      lead: 'Inspectez les JWT/DPoP, signez et vérifiez de vraies signatures ES256/RS256 via WebCrypto, validez les JWK publics (dont kty: "AKP" ML-DSA-65/87) et calculez les empreintes RFC 7638 SHA-256.',
+      tabJwk: 'JWK / JWKS & Empreinte RFC 7638',
+      tabJwt: 'Décodeur JWT / DPoP & Vérification WebCrypto',
+      pubKeyLbl: 'JWK / JWKS Public pour Vérification WebCrypto (optionnel)',
+      tamperBtn: 'Altérer un Claim',
+      outHd: 'Vérification en Direct'
+    },
+    de: {
+      home: 'Start', docs: 'Dokumentation', inspector: 'Token-Inspektor',
+      title: 'Offline JWT-, JWKS- & WebCrypto-Prüfer',
+      lead: 'Prüfen Sie JWT/DPoP-Header und Claims, signieren und verifizieren Sie echte ES256/RS256-Signaturen per WebCrypto, validieren Sie öffentliche JWKs (inkl. kty: "AKP" ML-DSA-65/87) und berechnen Sie RFC-7638-Thumbprints.',
+      tabJwk: 'JWK / JWKS & RFC-7638-Thumbprint',
+      tabJwt: 'JWT / DPoP Decoder & WebCrypto-Signaturprüfung',
+      pubKeyLbl: 'Öffentlicher JWK / JWKS für WebCrypto-Prüfung (optional)',
+      tamperBtn: 'Claim manipulieren',
+      outHd: 'Live-Verifikation & Ausgabe'
+    },
+    ja: {
+      home: 'ホーム', docs: 'ドキュメント', inspector: 'トークン検査',
+      title: 'オフライン JWT・JWKS・WebCrypto 検証ツール',
+      lead: 'JWT/DPoPを解析し、ブラウザWebCryptoでES256/RS256署名を実際に生成・検証。耐量子kty: "AKP" (ML-DSA-65/87) を含む公開JWKとRFC 7638 SHA-256サムプリントをオフライン検証します。',
+      tabJwk: 'JWK / JWKS & RFC 7638 サムプリント',
+      tabJwt: 'JWT / DPoP デコード & WebCrypto署名検証',
+      pubKeyLbl: 'WebCrypto署名検証用の公開JWK / JWKS（任意）',
+      tamperBtn: 'クレーム改ざんテスト',
+      outHd: 'ライブ検証結果'
+    },
+    zh: {
+      home: '首页', docs: '文档', inspector: '令牌检查器',
+      title: '离线 JWT、JWKS 与 WebCrypto 验签工具',
+      lead: '离线解析 JWT/DPoP 头部与声明，使用浏览器 WebCrypto 真实签发并验证 ES256/RS256 签名，校验公开 JWK/JWKS（含后量子 ML-DSA-65/87 kty: "AKP"）并计算 RFC 7638 SHA-256 指纹。',
+      tabJwk: 'JWK / JWKS 与 RFC 7638 指纹',
+      tabJwt: 'JWT / DPoP 解析与 WebCrypto 实时验签',
+      pubKeyLbl: '用于 WebCrypto 验签的公钥 JWK / JWKS（可选）',
+      tamperBtn: '篡改声明测试',
+      outHd: '实时验证与输出'
+    }
   };
-  var tiSel = document.getElementById('tiLangSelect');
   function syncTiLang(l) {
     var d = TI_UI[l] || TI_UI.en;
-    tiSel.value = TI_UI[l] ? l : 'en';
     document.querySelectorAll('[data-ti]').forEach(function (el) {
       var k = el.getAttribute('data-ti');
       if (d[k]) el.textContent = d[k];
     });
   }
-  tiSel.addEventListener('change', function () {
-    window.HekatekeyState.setLang(tiSel.value);
-  });
-  syncTiLang(window.HekatekeyState.getLang());
+  window.WindsockState.subscribe({ onTheme: syncIcon, onLang: syncTiLang });
+  syncIcon(window.WindsockState.getTheme());
+  syncTiLang(window.WindsockState.getLang());
 
   var JWK_PRESETS = {
     'ML-DSA-65 (AKP)': JSON.stringify({
@@ -195,18 +338,24 @@ pre.json { margin: 0; padding: 12px; border-radius: 6px; background: var(--code)
     }, null, 2)
   };
 
-  function b64urlEncode(str) {
-    return btoa(unescape(encodeURIComponent(str))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  }
   function b64urlBytes(bytes) {
     var bin = '';
     for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
     return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   }
-  function b64urlDecode(seg) {
+  function b64urlEncode(str) {
+    return b64urlBytes(new TextEncoder().encode(str));
+  }
+  function b64urlToBytes(seg) {
     var pad = seg.replace(/-/g, '+').replace(/_/g, '/');
     while (pad.length % 4) pad += '=';
-    return decodeURIComponent(escape(atob(pad)));
+    var bin = atob(pad);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function b64urlDecode(seg) {
+    return new TextDecoder().decode(b64urlToBytes(seg));
   }
 
   var SAMPLE_JWT =
@@ -223,26 +372,10 @@ pre.json { margin: 0; padding: 12px; border-radius: 6px; background: var(--code)
       exp: 1798070400
     })) + '.bWwtZHNhLTY1LXNpZ25hdHVyZS1ieXRlcw';
 
-  var SAMPLE_DPOP =
-    b64urlEncode(JSON.stringify({
-      typ: 'dpop+jwt',
-      alg: 'ES256',
-      jwk: { kty: 'EC', crv: 'P-256', x: 'f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU', y: 'x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0' }
-    })) + '.' +
-    b64urlEncode(JSON.stringify({
-      jti: '9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d',
-      htm: 'POST',
-      htu: 'https://hekatekey.dev/oauth/token',
-      iat: 1798066800
-    })) + '.ZWNkc2EtNjQtYnl0ZS1yLXMtc2lnbmF0dXJl';
-
-  var JWT_PRESETS = {
-    'ML-DSA-65 Access Token': SAMPLE_JWT,
-    'DPoP Proof (RFC 9449)': SAMPLE_DPOP
-  };
-
   var mode = 'jwk';
   var inputArea = document.getElementById('inputArea');
+  var verifyKeyArea = document.getElementById('verifyKeyArea');
+  var verifyKeyBox = document.getElementById('verifyKeyBox');
   var outputArea = document.getElementById('outputArea');
   var presetsEl = document.getElementById('presets');
 
@@ -250,7 +383,7 @@ pre.json { margin: 0; padding: 12px; border-radius: 6px; background: var(--code)
     var privs = ['d', 'p', 'q', 'dp', 'dq', 'qi', 'k', 'priv'];
     for (var i = 0; i < privs.length; i++) {
       if (Object.prototype.hasOwnProperty.call(jwk, privs[i])) {
-        return { ok: false, error: 'SECURITY REJECT: private key member "' + privs[i] + '" is forbidden in public JWKs (RFC 7517 / Hekatekey strict parser).' };
+        return { ok: false, error: 'SECURITY REJECT: private key member "' + privs[i] + '" is forbidden in public JWKs (RFC 7517 / HekateKey strict parser).' };
       }
     }
     var canonical;
@@ -269,6 +402,121 @@ pre.json { margin: 0; padding: 12px; border-radius: 6px; background: var(--code)
     return { ok: true, kid: b64urlBytes(new Uint8Array(digest)), canonical: canonical };
   }
 
+  async function generateAndSign(alg) {
+    var keyPair, signAlg;
+    if (alg === 'ES256') {
+      keyPair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+      signAlg = { name: 'ECDSA', hash: 'SHA-256' };
+    } else {
+      keyPair = await crypto.subtle.generateKey(
+        { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+        true, ['sign', 'verify']
+      );
+      signAlg = { name: 'RSASSA-PKCS1-v1_5' };
+    }
+    var pubJwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
+    delete pubJwk.key_ops;
+    delete pubJwk.ext;
+    pubJwk.alg = alg;
+    pubJwk.use = 'sig';
+    var tp = await thumbprint(pubJwk);
+    pubJwk.kid = tp.kid;
+
+    var now = Math.floor(Date.now() / 1000);
+    var header = { alg: alg, typ: 'at+jwt', kid: tp.kid };
+    var payload = {
+      iss: 'https://hekatekey.dev',
+      sub: '0192f000-7000-8000-ada',
+      aud: 'https://api.example.com',
+      org_id: '0192f000-7000-8000-org',
+      scope: 'reports:read',
+      iat: now,
+      exp: now + 3600
+    };
+    var signingInput = b64urlEncode(JSON.stringify(header)) + '.' + b64urlEncode(JSON.stringify(payload));
+    var sigBuf = await crypto.subtle.sign(signAlg, keyPair.privateKey, new TextEncoder().encode(signingInput));
+    inputArea.value = signingInput + '.' + b64urlBytes(new Uint8Array(sigBuf));
+    verifyKeyArea.value = JSON.stringify(pubJwk, null, 2);
+    await run();
+  }
+
+  async function verifySignature(parts, header, pubJwkCandidate) {
+    var alg = header.alg;
+    if (!alg || alg === 'none' || /^HS/i.test(alg)) return null;
+    if (/^ML-DSA/i.test(alg)) {
+      return { state: 'warn', msg: 'ML-DSA (FIPS 204): header/claims validated structurally. Browsers do not yet expose native ML-DSA in WebCrypto; verify with hekatekey-resource or windsock CLI.' };
+    }
+    if (!pubJwkCandidate) return null;
+    var checkPriv = await thumbprint(pubJwkCandidate);
+    if (!checkPriv.ok) return { state: 'err', msg: checkPriv.error };
+
+    var importParams, verifyParams;
+    if (alg === 'ES256' && pubJwkCandidate.kty === 'EC') {
+      importParams = { name: 'ECDSA', namedCurve: pubJwkCandidate.crv || 'P-256' };
+      verifyParams = { name: 'ECDSA', hash: 'SHA-256' };
+    } else if (alg === 'RS256' && pubJwkCandidate.kty === 'RSA') {
+      importParams = { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' };
+      verifyParams = { name: 'RSASSA-PKCS1-v1_5' };
+    } else if (alg === 'PS256' && pubJwkCandidate.kty === 'RSA') {
+      importParams = { name: 'RSA-PSS', hash: 'SHA-256' };
+      verifyParams = { name: 'RSA-PSS', saltLength: 32 };
+    } else {
+      return { state: 'warn', msg: 'Key type ' + pubJwkCandidate.kty + ' does not match alg=' + alg + '.' };
+    }
+
+    try {
+      var cleanJwk = Object.assign({}, pubJwkCandidate);
+      delete cleanJwk.key_ops;
+      var cryptoKey = await crypto.subtle.importKey('jwk', cleanJwk, importParams, false, ['verify']);
+      var ok = await crypto.subtle.verify(
+        verifyParams,
+        cryptoKey,
+        b64urlToBytes(parts[2]),
+        new TextEncoder().encode(parts[0] + '.' + parts[1])
+      );
+      return ok
+        ? { state: 'ok', msg: 'CRYPTOGRAPHIC SIGNATURE VERIFIED (WebCrypto ' + alg + ' · kid=' + checkPriv.kid.slice(0, 14) + '…)' }
+        : { state: 'err', msg: 'SIGNATURE INVALID (WebCrypto ' + alg + ' rejected — tampered payload or wrong public key!)' };
+    } catch (e) {
+      return { state: 'err', msg: 'WebCrypto verification error: ' + e.message };
+    }
+  }
+
+  function makeKv(label, rawText, isJson, copyable) {
+    var box = document.createElement('div');
+    box.className = 'kv';
+    var hd = document.createElement('div');
+    hd.className = 'kv-hd';
+    var lbl = document.createElement('div');
+    lbl.className = 'kv-lbl';
+    lbl.textContent = label;
+    hd.appendChild(lbl);
+    if (copyable) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'preset-btn';
+      btn.textContent = 'Copy';
+      btn.addEventListener('click', function () {
+        window.WindsockUI.copyText(rawText);
+        window.WindsockUI.toast('Copied');
+      });
+      hd.appendChild(btn);
+    }
+    var pre = document.createElement('pre');
+    pre.className = 'json';
+    pre.innerHTML = isJson ? window.WindsockUI.highlight(rawText, 'json') : rawText.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    box.appendChild(hd);
+    box.appendChild(pre);
+    return box;
+  }
+
+  function addStatus(cls, text) {
+    var d = document.createElement('div');
+    d.className = 'status ' + cls;
+    d.textContent = text;
+    outputArea.appendChild(d);
+  }
+
   async function run() {
     outputArea.innerHTML = '';
     var raw = inputArea.value.trim();
@@ -277,52 +525,82 @@ pre.json { margin: 0; padding: 12px; border-radius: 6px; background: var(--code)
     if (mode === 'jwk') {
       var parsed;
       try { parsed = JSON.parse(raw); } catch (e) {
-        outputArea.innerHTML = '<div class="status err">Invalid JSON: ' + e.message + '</div>';
+        addStatus('err', 'Invalid JSON: ' + e.message);
         return;
       }
       var keys = Array.isArray(parsed.keys) ? parsed.keys : [parsed];
       for (var i = 0; i < keys.length; i++) {
         var r = await thumbprint(keys[i]);
         if (!r.ok) {
-          outputArea.innerHTML += '<div class="status err">Key #' + i + ': ' + r.error + '</div>';
+          addStatus('err', 'Key #' + i + ': ' + r.error);
         } else {
-          outputArea.innerHTML +=
-            '<div class="status ok">Valid public ' + keys[i].kty + (keys[i].alg ? ' (' + keys[i].alg + ')' : '') + '</div>' +
-            '<div class="kv"><div class="kv-lbl">RFC 7638 SHA-256 Thumbprint (kid / jkt)</div><pre class="json">' + r.kid + '</pre></div>' +
-            '<div class="kv"><div class="kv-lbl">Canonical Preimage</div><pre class="json">' + r.canonical + '</pre></div>';
+          addStatus('ok', 'Valid public ' + keys[i].kty + (keys[i].alg ? ' (' + keys[i].alg + ')' : ''));
+          outputArea.appendChild(makeKv('RFC 7638 SHA-256 Thumbprint (kid / jkt)', r.kid, false, true));
+          outputArea.appendChild(makeKv('Canonical Preimage', r.canonical, true, false));
         }
       }
     } else {
       var parts = raw.split('.');
       if (parts.length !== 3) {
-        outputArea.innerHTML = '<div class="status err">Expected 3 dot-separated compact JWS parts (got ' + parts.length + ').</div>';
+        addStatus('err', 'Expected 3 dot-separated compact JWS parts (got ' + parts.length + ').');
         return;
       }
       try {
         var header = JSON.parse(b64urlDecode(parts[0]));
         var claims = JSON.parse(b64urlDecode(parts[1]));
         var badAlg = !header.alg || header.alg === 'none' || /^HS/i.test(header.alg);
-        var cls = badAlg ? 'err' : 'ok';
-        var msg = badAlg
-          ? 'Refused algorithm: "' + (header.alg || 'missing') + '" (Hekatekey rejects none and HMAC on asymmetric tokens)'
-          : 'Parsed ' + (header.typ || 'JWT') + ' · alg=' + header.alg + (header.alg.startsWith('ML-DSA') ? ' (Post-Quantum FIPS 204)' : '');
-        var extra = '';
+        addStatus(
+          badAlg ? 'err' : 'ok',
+          badAlg
+            ? 'Refused algorithm: "' + (header.alg || 'missing') + '" (HekateKey rejects none and HMAC on asymmetric tokens)'
+            : 'Parsed ' + (header.typ || 'JWT') + ' · alg=' + header.alg + (header.alg.startsWith('ML-DSA') ? ' (Post-Quantum FIPS 204)' : '')
+        );
+
+        // Pick public JWK from verifyKeyArea (single JWK or JWKS matching kid) or embedded DPoP header.jwk
+        var candidateJwk = null;
+        var keyRaw = verifyKeyArea.value.trim();
+        if (keyRaw) {
+          try {
+            var kp = JSON.parse(keyRaw);
+            if (Array.isArray(kp.keys)) {
+              candidateJwk = kp.keys.find(function (k) { return header.kid && k.kid === header.kid; }) || kp.keys[0];
+            } else {
+              candidateJwk = kp;
+            }
+          } catch (ke) {
+            addStatus('err', 'Public JWK JSON parse error: ' + ke.message);
+          }
+        } else if (header.jwk) {
+          candidateJwk = header.jwk;
+        }
+
+        var sigResult = await verifySignature(parts, header, candidateJwk);
+        if (sigResult) addStatus(sigResult.state, sigResult.msg);
+
         if (header.jwk) {
           var jkt = await thumbprint(header.jwk);
-          extra = jkt.ok
-            ? '<div class="kv"><div class="kv-lbl">Embedded DPoP JWK Thumbprint (cnf.jkt)</div><pre class="json">' + jkt.kid + '</pre></div>'
-            : '<div class="status err">' + jkt.error + '</div>';
+          if (jkt.ok) outputArea.appendChild(makeKv('Embedded DPoP JWK Thumbprint (cnf.jkt)', jkt.kid, false, true));
+          else addStatus('err', jkt.error);
         }
-        outputArea.innerHTML =
-          '<div class="status ' + cls + '">' + msg + '</div>' +
-          extra +
-          '<div class="kv"><div class="kv-lbl">Decoded Header</div><pre class="json">' + JSON.stringify(header, null, 2) + '</pre></div>' +
-          '<div class="kv"><div class="kv-lbl">Decoded Claims</div><pre class="json">' + JSON.stringify(claims, null, 2) + '</pre></div>';
+
+        outputArea.appendChild(makeKv('Decoded Header', JSON.stringify(header, null, 2), true, false));
+        outputArea.appendChild(makeKv('Decoded Claims', JSON.stringify(claims, null, 2), true, false));
       } catch (e) {
-        outputArea.innerHTML = '<div class="status err">Failed to decode Base64url JSON: ' + e.message + '</div>';
+        addStatus('err', 'Failed to decode Base64url JSON: ' + e.message);
       }
     }
   }
+
+  document.getElementById('tamperBtn').addEventListener('click', function () {
+    var parts = inputArea.value.trim().split('.');
+    if (parts.length !== 3) return;
+    try {
+      var claims = JSON.parse(b64urlDecode(parts[1]));
+      claims.role = 'superadmin_tampered';
+      inputArea.value = parts[0] + '.' + b64urlEncode(JSON.stringify(claims)) + '.' + parts[2];
+      run();
+    } catch (_) {}
+  });
 
   function loadMode(m) {
     mode = m;
@@ -330,29 +608,60 @@ pre.json { margin: 0; padding: 12px; border-radius: 6px; background: var(--code)
       t.classList.toggle('active', t.getAttribute('data-mode') === m);
     });
     document.getElementById('inputLabel').textContent = m === 'jwk' ? 'JWK or JWKS JSON' : 'Compact JWS / JWT / DPoP Proof';
+    verifyKeyBox.hidden = m !== 'jwt';
     presetsEl.innerHTML = '';
-    var map = m === 'jwk' ? JWK_PRESETS : JWT_PRESETS;
-    var firstKey = null;
-    Object.keys(map).forEach(function (label) {
-      if (!firstKey) firstKey = label;
-      var b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'preset-btn';
-      b.textContent = label;
-      b.addEventListener('click', function () {
-        inputArea.value = map[label];
+
+    if (m === 'jwk') {
+      var firstKey = null;
+      Object.keys(JWK_PRESETS).forEach(function (label) {
+        if (!firstKey) firstKey = label;
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'preset-btn';
+        b.textContent = label;
+        b.addEventListener('click', function () {
+          inputArea.value = JWK_PRESETS[label];
+          run();
+        });
+        presetsEl.appendChild(b);
+      });
+      inputArea.value = JWK_PRESETS[firstKey];
+      run();
+    } else {
+      var bEs = document.createElement('button');
+      bEs.type = 'button';
+      bEs.className = 'preset-btn primary';
+      bEs.textContent = 'Sign live ES256';
+      bEs.addEventListener('click', function () { generateAndSign('ES256'); });
+      presetsEl.appendChild(bEs);
+
+      var bRs = document.createElement('button');
+      bRs.type = 'button';
+      bRs.className = 'preset-btn primary';
+      bRs.textContent = 'Sign live RS256';
+      bRs.addEventListener('click', function () { generateAndSign('RS256'); });
+      presetsEl.appendChild(bRs);
+
+      var bPqc = document.createElement('button');
+      bPqc.type = 'button';
+      bPqc.className = 'preset-btn';
+      bPqc.textContent = 'ML-DSA-65 Sample';
+      bPqc.addEventListener('click', function () {
+        inputArea.value = SAMPLE_JWT;
+        verifyKeyArea.value = '';
         run();
       });
-      presetsEl.appendChild(b);
-    });
-    inputArea.value = map[firstKey];
-    run();
+      presetsEl.appendChild(bPqc);
+
+      generateAndSign('ES256');
+    }
   }
 
   document.querySelectorAll('.tab').forEach(function (t) {
     t.addEventListener('click', function () { loadMode(t.getAttribute('data-mode')); });
   });
   inputArea.addEventListener('input', run);
+  verifyKeyArea.addEventListener('input', run);
   loadMode('jwk');
 })();
 </script>

@@ -1,4 +1,4 @@
-# Hekatekey (https://hekatekey.dev) — Search engines and AI agents are explicitly welcome.
+# Windsock (https://hekatekey.dev) — Search engines and AI agents are explicitly welcome.
 # Machine-readable LLM index: https://hekatekey.dev/llms.txt
 
 User-agent: *

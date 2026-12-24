@@ -3,45 +3,45 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hekatekey — Post-Quantum Identity Server in Rust</title>
-<meta name="description" content="Hekatekey is a single-binary, standards-native post-quantum identity and authentication server written in Rust and backed by PostgreSQL: OAuth 2.1, OIDC, FAPI 2.0, SCIM 2.0, SSF/CAEP, DPoP, mTLS, ML-DSA-65/87 (FIPS 204), ML-KEM-768 (FIPS 203), and AWS-LC TLS 1.3 PQC.">
+<title>HekateKey — Authentication, Delegation &amp; Kill Switch for AI Agents</title>
+<meta name="description" content="Give every AI agent and MCP client a cryptographic identity tied to a human sponsor — with hard scope ceilings, RFC 8693 nested act delegation chains, CIBA/RAR human approvals, and an instant kill switch. One Apache-2.0 Rust binary over PostgreSQL, post-quantum by default.">
 <link rel="canonical" href="https://hekatekey.dev/">
 <meta property="og:type" content="website">
-<meta property="og:site_name" content="Hekatekey">
-<meta property="og:title" content="Hekatekey — Post-Quantum Identity Server in Rust">
-<meta property="og:description" content="Single-binary standards-native auth backed by PostgreSQL: OAuth 2.1, OIDC, FAPI 2.0, SCIM 2.0, SSF/CAEP, DPoP, mTLS, ML-DSA-65/87, ML-KEM-768, and TLS 1.3 PQC via AWS-LC. 815/815 OIDF runs passing.">
+<meta property="og:site_name" content="HekateKey">
+<meta property="og:title" content="HekateKey — Auth, Delegation &amp; Kill Switch for AI Agents">
+<meta property="og:description" content="Stop giving AI agents God-mode API keys. Sponsor-bound cryptographic agent identities, RFC 8693 nested delegation chains, blast-radius ceilings, human RAR approvals, instant kill switch, 0.34s cold start, 815/815 OIDF conformance, and NIST post-quantum crypto in one Rust binary.">
 <meta property="og:url" content="https://hekatekey.dev/">
 <meta property="og:image" content="https://hekatekey.dev/og-card.png">
-<meta property="og:image:width" content="1280">
-<meta property="og:image:height" content="640">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Hekatekey — Post-Quantum Identity Server in Rust">
-<meta name="twitter:description" content="Single-binary post-quantum identity server in Rust: OAuth 2.1, OIDC, FAPI 2.0, SCIM 2.0, SSF/CAEP, ML-DSA-65/87, ML-KEM-768, AWS-LC TLS 1.3 PQC.">
+<meta name="twitter:title" content="HekateKey — Auth, Delegation &amp; Kill Switch for AI Agents">
+<meta name="twitter:description" content="Cryptographic identities for AI agents &amp; MCP servers: human sponsor accountability, RFC 8693 act chains, scope ceilings, CIBA/RAR approvals, instant kill switch, 0.34s cold start, and NIST PQC in one Rust binary.">
 <meta name="twitter:image" content="https://hekatekey.dev/og-card.png">
 <link rel="icon" href="logo-mark.svg" type="image/svg+xml">
-<link rel="alternate" type="text/plain" href="llms.txt" title="Hekatekey LLM-friendly documentation">
+<link rel="alternate" type="text/plain" href="llms.txt" title="HekateKey LLM-friendly documentation">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
-  "name": "Hekatekey",
-  "applicationCategory": "DeveloperApplication",
+  "name": "HekateKey",
+    "applicationCategory": "DeveloperApplication",
   "operatingSystem": "Linux, macOS, Windows",
   "softwareVersion": "0.2.0",
   "license": "https://www.apache.org/licenses/LICENSE-2.0",
   "url": "https://hekatekey.dev/",
   "downloadUrl": "https://crates.io/crates/hekatekey",
   "codeRepository": "https://github.com/hekatekey/hekatekey",
-  "description": "Single-binary, standards-native post-quantum identity and authentication server written in Rust and backed by PostgreSQL: OAuth 2.1, OpenID Connect, FAPI 2.0, SCIM 2.0, Shared Signals, DPoP, mTLS, ML-DSA-65/87 (FIPS 204), ML-KEM-768 (FIPS 203), and AWS-LC TLS 1.3 PQC.",
+  "description": "Open-source identity, delegation, and kill-switch server for AI agents, MCP clients, and regulated APIs in one Apache-2.0 Rust binary over PostgreSQL — with human sponsor binding, RFC 8693 nested act chains, CIBA/RAR approvals, 0.34s cold start, 815/815 OIDF conformance, and NIST post-quantum cryptography.",
   "author": {
     "@type": "Organization",
-    "name": "Hekatekey",
+    "name": "HekateKey",
     "url": "https://github.com/hekatekey"
   },
   "offers": [
     {
       "@type": "Offer",
-      "name": "Hekatekey (Apache-2.0)",
+      "name": "HekateKey Open Source (Apache-2.0)",
       "price": "0",
       "priceCurrency": "USD"
     }
@@ -50,8 +50,17 @@
 </script>
 <script src="site-state.js"></script>
 <style>
-html { scroll-behavior: smooth; scroll-padding-top: 80px; }
-
+html { scroll-behavior: smooth; scroll-padding-top: 80px; overflow-x: clip; }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/space-grotesk-500.woff2') format('woff2'); }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/space-grotesk-600.woff2') format('woff2'); }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 700; font-display: swap; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; src: url('fonts/space-grotesk-700.woff2') format('woff2'); }
+@font-face { font-family: 'Space Grotesk'; font-style: normal; font-weight: 700; font-display: swap; unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF; src: url('fonts/space-grotesk-latin-ext-700.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 400; font-display: swap; src: url('fonts/inter-400.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 500; font-display: swap; src: url('fonts/inter-500.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/inter-600.woff2') format('woff2'); }
+@font-face { font-family: 'Inter'; font-style: normal; font-weight: 700; font-display: swap; src: url('fonts/inter-700.woff2') format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 400; font-display: swap; src: url('fonts/jetbrains-mono-400.woff2') format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-style: normal; font-weight: 600; font-display: swap; src: url('fonts/jetbrains-mono-600.woff2') format('woff2'); }
 :root, [data-ty-mode='light'] {
   --ty-bg: #f7f4ee;
   --ty-surface: #fbfaf6;
@@ -82,9 +91,10 @@ html { scroll-behavior: smooth; scroll-padding-top: 80px; }
   --syn-cmt: #6c655b;
   --ty-shadow: 0 1px 2px rgb(28 26 23 / 0.05), 0 10px 26px rgb(28 26 23 / 0.05);
   --ty-radius: 8px;
-  --ty-font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif;
-  --ty-font-serif: Georgia, 'Times New Roman', serif;
-  --ty-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --ty-font-display: 'Space Grotesk', system-ui, -apple-system, sans-serif;
+  --ty-font-sans: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif;
+  --ty-font-serif: 'Space Grotesk', system-ui, sans-serif;
+  --ty-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 [data-ty-mode='dark'] {
@@ -126,6 +136,7 @@ body {
   font-family: var(--ty-font-sans);
   font-size: 16px;
   line-height: 1.6;
+  overflow-x: clip;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -142,25 +153,25 @@ button { font-family: inherit; cursor: pointer; }
 .tok-cmt { color: var(--syn-cmt); font-style: italic; }
 .tok-prompt { color: var(--syn-cmt); user-select: none; }
 
-/* Sticky 64px topbar */
+/* Sticky 64px HekateKey Topbar */
 .topbar {
   position: sticky; top: 0; z-index: 40; height: 64px;
   background: color-mix(in srgb, var(--ty-bg) 92%, transparent);
   backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--ty-line);
 }
-.topbar-inner { height: 100%; display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+.topbar-inner { height: 100%; display: flex; align-items: center; justify-content: space-between; gap: 18px; }
 .brand { display: inline-flex; align-items: center; gap: 10px; color: var(--ty-ink); font-weight: 700; font-size: 18px; letter-spacing: -0.02em; flex: none; }
 .brand:hover { color: var(--ty-ink); }
 .brand img { width: 30px; height: 30px; display: block; border-radius: 6px; }
 .brand-ver { font-family: var(--ty-font-mono); font-size: 11px; font-weight: 600; color: var(--ty-tessera); background: var(--ty-tessera-soft); padding: 2px 7px; border-radius: 999px; }
 
-.nav-links { display: flex; align-items: center; gap: 26px; }
+.nav-links { display: flex; align-items: center; gap: 22px; }
 .nav-links a { color: var(--ty-ink-2); font-size: 14px; font-weight: 500; white-space: nowrap; transition: color 0.15s ease; }
 .nav-links a:hover { color: var(--ty-ink); }
 .nav-actions { display: flex; align-items: center; gap: 8px; flex: none; }
 
-/* Language Popover & Circular Theme Switcher */
+/* Official HekateKey Language Popover & Circular Theme Switcher */
 .lang-wrap { position: relative; }
 .lang-trigger {
   display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 12px;
@@ -176,16 +187,9 @@ button { font-family: inherit; cursor: pointer; }
   border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink); box-shadow: var(--ty-shadow);
 }
 .lang-popover[hidden] { display: none; }
-.lang-popover__hd {
-  padding: 2px 8px 8px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
-  color: var(--ty-brand); border-bottom: 1px solid var(--ty-line); margin-bottom: 8px;
-}
+.lang-popover__hd { padding: 2px 8px 8px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ty-brand); border-bottom: 1px solid var(--ty-line); margin-bottom: 8px; }
 .lang-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; margin: 0; padding: 0; list-style: none; }
-.lang-item {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 36px;
-  padding: 5px 10px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--ty-ink);
-  font-size: 13.5px; text-align: left; transition: all 0.14s ease;
-}
+.lang-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 36px; padding: 5px 10px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--ty-ink); font-size: 13.5px; text-align: left; }
 .lang-item:hover { background: var(--ty-brand-soft); border-color: var(--ty-line); }
 .lang-item[aria-pressed='true'] { background: var(--ty-brand); border-color: var(--ty-brand); color: var(--ty-on-brand); font-weight: 600; }
 .lang-item code { font-family: var(--ty-font-mono); font-size: 11px; color: var(--ty-ink-3); }
@@ -194,7 +198,6 @@ button { font-family: inherit; cursor: pointer; }
 .theme-compact {
   display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0;
   border-radius: 9999px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink);
-  transition: all 0.15s ease;
 }
 .theme-compact:hover { border-color: var(--ty-ink); background: var(--ty-surface-raised); }
 .theme-compact svg { width: 17px; height: 17px; display: block; }
@@ -213,70 +216,156 @@ button { font-family: inherit; cursor: pointer; }
 .btn-secondary:hover { background: var(--ty-surface-raised); border-color: var(--ty-ink); color: var(--ty-ink); }
 .btn-sm { height: 34px; padding: 0 13px; font-size: 13px; }
 
-/* Split Hero (5.2fr / 6.8fr — fits cleanly in viewport) */
-.hero { padding: 48px 0 56px; border-bottom: 1px solid var(--ty-line); }
-.hero-grid { display: grid; grid-template-columns: minmax(0, 5.1fr) minmax(0, 6.9fr); gap: 44px; align-items: center; }
-.eyebrow { display: inline-block; font-size: 12.5px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ty-brand); margin-bottom: 14px; }
-.hero h1 { margin: 0 0 18px; font-family: var(--ty-font-sans); font-size: clamp(32px, 3.6vw, 46px); font-weight: 700; line-height: 1.08; letter-spacing: -0.025em; color: var(--ty-ink); }
-.hero-sub { margin: 0 0 26px; font-family: var(--ty-font-serif); font-size: 17.5px; line-height: 1.56; color: var(--ty-ink-2); max-width: 48ch; }
-.hero-ctas { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 22px; }
+/* Split Hero */
+.hero { padding: 46px 0 56px; border-bottom: 1px solid var(--ty-line); }
+.hero-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 42px; align-items: center; }
+.eyebrow { display: inline-block; font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ty-brand); margin-bottom: 12px; }
+h1, h2, h3, .brand { font-family: var(--ty-font-display); }
+.hero h1 { margin: 0 0 16px; font-family: var(--ty-font-display); font-size: clamp(34px, 3.7vw, 48px); font-weight: 700; line-height: 1.05; letter-spacing: -0.03em; color: var(--ty-ink); }
+.hero-sub { margin: 0 0 24px; font-family: var(--ty-font-sans); font-size: 16.5px; line-height: 1.62; color: var(--ty-ink-2); max-width: 50ch; }
+.hero-ctas { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 20px; }
 .install-bar {
   display: inline-flex; align-items: center; gap: 12px; padding: 8px 10px 8px 14px;
+  max-width: 100%; overflow-x: auto;
   border-radius: var(--ty-radius); border: 1px solid var(--ty-line); background: var(--ty-surface);
   font-family: var(--ty-font-mono); font-size: 13px; color: var(--ty-ink);
 }
+.install-bar > span { white-space: nowrap; min-width: 0; }
 .copy-btn {
   padding: 4px 10px; border-radius: 6px; border: 1px solid var(--ty-line); background: var(--ty-surface-raised);
   color: var(--ty-ink); font-family: var(--ty-font-sans); font-size: 12px; font-weight: 600; transition: all 0.15s ease;
 }
 .copy-btn:hover { border-color: var(--ty-brand); color: var(--ty-brand); }
 
-/* Interactive Auth & PQC Workbench */
+/* Interactive AI Agent Auth Workbench */
 .workbench, .wb-body, .wb-pane, .paper-card, .cli-box, .flow-stage-frame,
-.hero-grid > *, .idea-grid > *, .bento-row-a > *, .bento-row-b > *, .spec-grid > * { min-width: 0; }
+.hero-grid > *, .idea-grid > *, .pqc-grid > *, .spec-grid > *, .gtm-grid > * { min-width: 0; }
 .workbench { border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface); box-shadow: var(--ty-shadow); overflow: hidden; }
 .wb-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 10px 12px; border-bottom: 1px solid var(--ty-line); background: var(--ty-paper-tint); }
-.wb-tab { padding: 6px 11px; border-radius: 6px; border: 1px solid transparent; background: transparent; color: var(--ty-ink-3); font-size: 12.5px; font-weight: 600; transition: all 0.14s ease; }
+.wb-tab { padding: 6px 11px; border-radius: 6px; border: 1px solid transparent; background: transparent; color: var(--ty-ink-3); font-size: 12.2px; font-weight: 600; transition: all 0.14s ease; }
 .wb-tab:hover { color: var(--ty-ink); }
 .wb-tab[aria-selected='true'] { background: var(--ty-surface-raised); border-color: var(--ty-line); color: var(--ty-ink); }
-.wb-body { padding: 16px 18px 18px; display: grid; gap: 12px; }
+.wb-body { padding: 16px 18px 18px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 .wb-controls { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-.wb-sentence { font-family: var(--ty-font-serif); font-style: italic; font-size: 15px; line-height: 1.48; color: var(--ty-ink); padding-left: 12px; border-left: 2px solid var(--ty-brand); flex: 1; min-width: 200px; }
+.wb-sentence { font-family: var(--ty-font-sans); font-size: 13.8px; line-height: 1.5; color: var(--ty-ink-2); padding-left: 12px; border-left: 2px solid var(--ty-brand); flex: 1 1 220px; min-width: 0; }
 .wb-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
-.wb-pill { font-family: var(--ty-font-mono); font-size: 11px; font-weight: 600; color: var(--ty-ok); background: var(--ty-ok-soft); border: 1px solid color-mix(in srgb, var(--ty-ok) 30%, transparent); padding: 3px 8px; border-radius: 999px; }
-.wb-btn { padding: 4px 10px; border-radius: 6px; border: 1px solid var(--ty-line); background: var(--ty-surface-raised); color: var(--ty-ink); font-family: var(--ty-font-mono); font-size: 11.5px; font-weight: 600; }
+.wb-btn { padding: 5px 10px; border-radius: 6px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface-raised); color: var(--ty-ink); font-family: var(--ty-font-mono); font-size: 11.2px; font-weight: 600; transition: all 0.14s ease; }
 .wb-btn:hover { border-color: var(--ty-brand); color: var(--ty-brand); }
 .wb-btn.primary { background: var(--ty-brand); border-color: var(--ty-brand); color: var(--ty-on-brand); }
+.wb-btn.danger { border-color: color-mix(in srgb, var(--ty-err) 55%, transparent); color: var(--ty-err); background: var(--ty-err-soft); }
+.wb-btn.danger:hover { border-color: var(--ty-err); }
+.wb-btn.ok { border-color: color-mix(in srgb, var(--ty-ok) 50%, transparent); color: var(--ty-ok); background: var(--ty-ok-soft); }
+
 .wb-code-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
 .wb-pane { border: 1px solid var(--ty-line); border-radius: 6px; background: var(--ty-code-bg); overflow: hidden; }
-.wb-pane-hd { display: flex; justify-content: space-between; align-items: center; padding: 6px 10px; border-bottom: 1px solid var(--ty-line); font-family: var(--ty-font-mono); font-size: 11px; font-weight: 600; color: var(--ty-ink-3); text-transform: uppercase; letter-spacing: 0.04em; }
-.wb-pane pre { margin: 0; padding: 10px 12px; font-family: var(--ty-font-mono); font-size: 11.8px; line-height: 1.56; color: var(--ty-ink); overflow-x: auto; white-space: pre; }
-.wb-textarea { width: 100%; min-height: 158px; border: 0; padding: 10px 12px; background: var(--ty-code-bg); color: var(--ty-ink); font-family: var(--ty-font-mono); font-size: 11.8px; line-height: 1.56; white-space: pre; overflow: auto; resize: vertical; outline: none; }
-.wb-verdict { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-radius: 6px; border: 1px solid var(--ty-line); background: var(--ty-surface-raised); }
-.verdict-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.v-badge { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 5px; font-family: var(--ty-font-mono); font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; flex: none; }
+.wb-pane-hd { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--ty-line); font-family: var(--ty-font-mono); font-size: 10.8px; font-weight: 600; color: var(--ty-ink-3); text-transform: uppercase; letter-spacing: 0.04em; }
+.wb-pane pre { margin: 0; padding: 10px 12px; font-family: var(--ty-font-mono); font-size: 11.5px; line-height: 1.54; color: var(--ty-ink); overflow-x: auto; white-space: pre; }
+.wb-textarea { width: 100%; min-height: 162px; border: 0; padding: 10px 12px; background: var(--ty-code-bg); color: var(--ty-ink); font-family: var(--ty-font-mono); font-size: 11.5px; line-height: 1.54; white-space: pre; overflow: auto; resize: vertical; outline: none; }
+.wb-verdict { display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border-radius: 6px; border: 1px solid var(--ty-line); background: var(--ty-surface-raised); }
+.verdict-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+.v-badge { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 5px; font-family: var(--ty-font-mono); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; flex: none; }
 .v-badge.ok { background: var(--ty-ok-soft); color: var(--ty-ok); }
 .v-badge.warn { background: var(--ty-warn-soft); color: var(--ty-warn); }
 .v-badge.err { background: var(--ty-err-soft); color: var(--ty-err); }
-.v-detail { font-size: 12.8px; color: var(--ty-ink); font-weight: 500; }
-.v-print { font-family: var(--ty-font-mono); font-size: 11.5px; color: var(--ty-ink-3); }
+.v-detail { font-family: var(--ty-font-mono); font-size: 11.8px; color: var(--ty-ink); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.v-print { font-family: var(--ty-font-mono); font-size: 11.5px; color: var(--ty-brand); font-weight: 600; flex: none; white-space: nowrap; }
 
 /* Sections */
-.section { padding: 76px 0; border-bottom: 1px solid var(--ty-line); }
-.section-hd { max-width: 68ch; margin-bottom: 36px; }
+.section { padding: 74px 0; border-bottom: 1px solid var(--ty-line); }
+.section-hd { max-width: 68ch; margin-bottom: 34px; }
 .section-hd h2 { margin: 0 0 12px; font-size: clamp(26px, 3vw, 36px); font-weight: 700; line-height: 1.14; letter-spacing: -0.02em; color: var(--ty-ink); }
 .section-hd p { margin: 0; font-size: 16.5px; color: var(--ty-ink-2); line-height: 1.6; }
 
-/* Section 2: Editorial Manifesto */
+/* Section 2: Problem & Moat */
 .idea-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 56px; align-items: start; }
-.idea-statement { font-family: var(--ty-font-serif); font-size: clamp(21px, 2.2vw, 26px); line-height: 1.44; color: var(--ty-ink); margin: 0 0 20px; font-weight: 400; }
+.idea-statement { font-family: var(--ty-font-display); font-size: clamp(22px, 2.4vw, 28px); line-height: 1.28; letter-spacing: -0.02em; color: var(--ty-ink); margin: 0 0 20px; font-weight: 600; }
 .idea-note { margin: 0; font-size: 15.5px; line-height: 1.68; color: var(--ty-ink-2); }
 .contrast-list { border-top: 1px solid var(--ty-line-strong); }
 .contrast-row { display: grid; grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.38fr); gap: 24px; padding: 20px 0; border-bottom: 1px solid var(--ty-line); align-items: baseline; }
 .contrast-k { font-size: 14.5px; font-weight: 700; color: var(--ty-ink); }
-.contrast-v { font-size: 15px; color: var(--ty-ink-2); line-height: 1.58; }
+.contrast-v { font-size: 14.8px; color: var(--ty-ink-2); line-height: 1.58; }
 
-/* Section 3: Architecture Flow */
+/* Section 3: Comparison Matrix */
+.cmp-section { background: var(--ty-paper-tint); }
+.cmp-wrap {
+  overflow-x: auto; border: 1px solid var(--ty-line-strong); border-radius: 10px;
+  background: var(--ty-surface-raised); box-shadow: var(--ty-shadow);
+}
+.cmp-table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 720px; }
+.cmp-table th, .cmp-table td { text-align: left; padding: 13px 16px; border-bottom: 1px solid var(--ty-line); vertical-align: top; }
+.cmp-table tr:last-child td { border-bottom: 0; }
+.cmp-table th { font-family: var(--ty-font-mono); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.04em; background: var(--ty-surface); color: var(--ty-ink-3); }
+.cmp-table th.ws-col { color: var(--ty-brand); background: var(--ty-brand-soft); }
+.cmp-table td.ws-col { background: color-mix(in srgb, var(--ty-brand-soft) 28%, var(--ty-surface-raised)); color: var(--ty-ink); font-weight: 600; }
+.cmp-cap { font-weight: 700; color: var(--ty-ink); }
+.cmp-no { color: var(--ty-ink-3); }
+.cmp-ok { color: var(--ty-ok); font-weight: 700; margin-right: 4px; }
+
+/* Section 4: Live Product Preview (#preview) */
+.pv-frame { border: 1px solid var(--ty-line-strong); border-radius: 10px; background: var(--ty-surface); box-shadow: var(--ty-shadow); overflow: hidden; }
+.pv-chrome { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--ty-line); background: var(--ty-paper-tint); }
+.pv-tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+.pv-tab { padding: 6px 12px; border-radius: 6px; border: 1px solid transparent; background: transparent; color: var(--ty-ink-3); font-size: 12.5px; font-weight: 600; transition: all 0.14s ease; }
+.pv-tab:hover { color: var(--ty-ink); }
+.pv-tab[aria-selected='true'] { background: var(--ty-surface-raised); border-color: var(--ty-line); color: var(--ty-ink); }
+.pv-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pv-csp { font-family: var(--ty-font-mono); font-size: 11px; font-weight: 600; color: var(--ty-ok); background: var(--ty-ok-soft); padding: 3px 8px; border-radius: 999px; }
+
+.pv-viewport {
+  padding: 28px 24px; transition: background 0.18s ease, color 0.18s ease;
+  --pv-bg: #f4f1ea; --pv-card: #ffffff; --pv-ink: #1c1a17; --pv-muted: #5d574f;
+  --pv-line: rgba(28, 26, 23, 0.14); --pv-brand: #1f3f8f; --pv-on-brand: #ffffff;
+  --pv-soft: rgba(31, 63, 143, 0.10); --pv-ok: #155e38; --pv-ok-bg: rgba(21, 94, 56, 0.12);
+  --pv-err: #9c2b21; --pv-err-bg: rgba(156, 43, 33, 0.12);
+  background: var(--pv-bg); color: var(--pv-ink);
+}
+.pv-viewport[data-pv-mode='dark'] {
+  --pv-bg: #121212; --pv-card: #1b1b1b; --pv-ink: #f7f4ee; --pv-muted: #a6a095;
+  --pv-line: rgba(247, 244, 238, 0.14); --pv-brand: #9fb6ea; --pv-on-brand: #111111;
+  --pv-soft: rgba(159, 182, 234, 0.14); --pv-ok: #6dd39b; --pv-ok-bg: rgba(109, 211, 155, 0.15);
+  --pv-err: #f08b82; --pv-err-bg: rgba(240, 139, 130, 0.15);
+}
+.pv-panel[hidden] { display: none; }
+.pv-auth-card {
+  max-width: 440px; margin: 0 auto; border: 1px solid var(--pv-line); border-radius: 10px;
+  background: var(--pv-card); padding: 24px; box-shadow: 0 12px 30px rgba(0,0,0,0.08);
+  display: grid; gap: 14px;
+}
+.pv-auth-hd { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.pv-auth-brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; color: var(--pv-ink); }
+.pv-org-pill { font-family: var(--ty-font-mono); font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--pv-soft); color: var(--pv-brand); }
+.pv-field { display: grid; gap: 5px; }
+.pv-field label { font-size: 12px; font-weight: 600; color: var(--pv-muted); }
+.pv-input { height: 38px; padding: 0 12px; border-radius: 7px; border: 1px solid var(--pv-line); background: var(--pv-bg); color: var(--pv-ink); font-family: var(--ty-font-mono); font-size: 12.5px; display: flex; align-items: center; }
+.pv-submit { height: 40px; border-radius: 7px; border: 0; background: var(--pv-brand); color: var(--pv-on-brand); font-weight: 700; font-size: 13.5px; display: flex; align-items: center; justify-content: center; width: 100%; transition: opacity 0.14s ease, transform 0.12s ease; }
+.pv-submit:hover { opacity: 0.92; }
+.pv-ghost { height: 38px; border-radius: 7px; border: 1px solid var(--pv-line); background: transparent; color: var(--pv-ink); font-weight: 600; font-size: 13px; display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; transition: background 0.14s ease; }
+.pv-ghost:hover { background: var(--pv-soft); }
+.pv-rar-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.pv-rar-actions[hidden] { display: none; }
+.pv-rar-status { padding: 9px 12px; border-radius: 7px; font-family: var(--ty-font-mono); font-size: 11.8px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.pv-rar-status[hidden] { display: none; }
+.pv-rar-status.ok { background: var(--pv-ok-bg); color: var(--pv-ok); }
+.pv-rar-status.err { background: var(--pv-err-bg); color: var(--pv-err); }
+.pv-rar-reset { border: 1px solid currentColor; background: transparent; color: inherit; border-radius: 5px; padding: 2px 8px; font-family: inherit; font-size: 11px; font-weight: 700; }
+.pv-rar-box { border: 1px solid var(--pv-line); border-radius: 8px; background: var(--pv-bg); padding: 12px 14px; display: grid; gap: 6px; font-size: 13px; }
+.pv-rar-row { display: flex; justify-content: space-between; gap: 12px; font-family: var(--ty-font-mono); font-size: 12px; }
+.pv-console { border: 1px solid var(--pv-line); border-radius: 10px; background: var(--pv-card); overflow: hidden; display: grid; grid-template-columns: 200px minmax(0, 1fr); }
+.pv-c-side { border-right: 1px solid var(--pv-line); padding: 16px 12px; background: var(--pv-bg); display: grid; gap: 4px; align-content: start; }
+.pv-c-item { padding: 7px 10px; border-radius: 6px; font-size: 12.5px; font-weight: 600; color: var(--pv-muted); }
+.pv-c-item.active { background: var(--pv-soft); color: var(--pv-brand); }
+.pv-c-main { padding: 18px 20px; display: grid; gap: 14px; min-width: 0; }
+.pv-c-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.pv-c-badge { font-family: var(--ty-font-mono); font-size: 11px; font-weight: 700; color: var(--pv-ok); background: var(--pv-ok-bg); padding: 3px 9px; border-radius: 999px; }
+.pv-c-badge.dead { color: var(--pv-err); background: var(--pv-err-bg); }
+.pv-kill-btn { padding: 4px 10px; border-radius: 6px; border: 1px solid color-mix(in srgb, var(--pv-err) 50%, transparent); background: var(--pv-err-bg); color: var(--pv-err); font-family: var(--ty-font-mono); font-size: 11px; font-weight: 700; }
+.pv-c-table-wrap { overflow-x: auto; border: 1px solid var(--pv-line); border-radius: 8px; }
+.pv-c-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.pv-c-table th, .pv-c-table td { text-align: left; padding: 9px 11px; border-bottom: 1px solid var(--pv-line); white-space: nowrap; }
+.pv-c-table tr:last-child td { border-bottom: 0; }
+.pv-c-table th { font-family: var(--ty-font-mono); font-size: 10.5px; text-transform: uppercase; color: var(--pv-muted); background: var(--pv-bg); }
+
+/* Section 5: Architecture Flow */
 .flow-section { background: var(--ty-paper-tint); }
 .flow-stage-frame { border: 1px solid var(--ty-line-strong); border-radius: var(--ty-radius); background: var(--ty-surface-raised); box-shadow: var(--ty-shadow); overflow: hidden; }
 .flow-chrome { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--ty-line); background: var(--ty-surface); font-size: 13px; color: var(--ty-ink-3); }
@@ -290,38 +379,12 @@ button { font-family: inherit; cursor: pointer; }
 .flow-hint-title { font-size: 13.5px; font-weight: 700; color: var(--ty-ink); margin-bottom: 5px; }
 .flow-hint-desc { font-size: 12.8px; color: var(--ty-ink-2); line-height: 1.5; }
 
-/* Fullscreen Dialog */
 dialog.arch-modal { width: min(1200px, 95vw); height: min(760px, 90vh); padding: 0; border: 1px solid var(--ty-line-strong); border-radius: 12px; background: var(--ty-bg); color: var(--ty-ink); box-shadow: var(--ty-shadow); overflow: hidden; }
 dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: blur(4px); }
 .modal-hd { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; border-bottom: 1px solid var(--ty-line); background: var(--ty-surface); font-size: 13.5px; font-weight: 600; }
 .modal-body { height: calc(100% - 49px); }
 
-/* Section 4: Asymmetric 4-Cell Bento */
-.bento-stack { display: grid; gap: 20px; }
-.bento-row-a { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); gap: 20px; }
-.bento-row-b { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 20px; }
-.paper-card { border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface); padding: 26px 28px; display: flex; flex-direction: column; gap: 16px; }
-.paper-card h3 { margin: 0 0 8px; font-size: 20px; font-weight: 700; letter-spacing: -0.015em; color: var(--ty-ink); }
-.paper-card p { margin: 0; font-size: 15px; line-height: 1.6; color: var(--ty-ink-2); }
-.code-sample { margin: 0; padding: 14px 16px; border-radius: 6px; border: 1px solid var(--ty-line); background: var(--ty-code-bg); font-family: var(--ty-font-mono); font-size: 12.2px; line-height: 1.6; color: var(--ty-ink); overflow-x: auto; }
-.alg-strip { display: flex; flex-wrap: wrap; gap: 8px; }
-.alg-pill { font-family: var(--ty-font-mono); font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--ty-line); background: var(--ty-surface-raised); color: var(--ty-ink); }
-.alg-pill.pqc { border-color: color-mix(in srgb, var(--ty-ok) 40%, transparent); background: var(--ty-ok-soft); color: var(--ty-ok); }
-.diag-list { display: grid; gap: 8px; }
-.diag-item { display: grid; grid-template-columns: 78px minmax(0, 1fr); gap: 10px; padding: 9px 11px; border-radius: 6px; border: 1px solid var(--ty-line); background: var(--ty-surface-raised); align-items: baseline; }
-.diag-code { font-family: var(--ty-font-mono); font-size: 11.5px; font-weight: 700; color: var(--ty-ok); }
-.diag-text { font-size: 13px; color: var(--ty-ink-2); line-height: 1.45; }
-.kleene-trio { display: grid; gap: 10px; }
-.kleene-row { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 12px; align-items: center; padding: 10px 12px; border-radius: 6px; border: 1px solid var(--ty-line); background: var(--ty-surface-raised); }
-.kleene-row span:last-child { font-size: 13.5px; color: var(--ty-ink-2); line-height: 1.45; }
-.layers-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-.layer-chip { padding: 12px 13px; border-radius: 6px; border: 1px solid var(--ty-line); background: var(--ty-surface-raised); }
-.layer-chip strong { display: block; font-size: 13px; color: var(--ty-brand); margin-bottom: 4px; }
-.layer-chip span { font-size: 12.5px; color: var(--ty-ink-2); line-height: 1.45; }
-.neural-cmd { margin: 0; padding: 11px 14px; border-radius: 6px; border: 1px solid var(--ty-line); background: var(--ty-code-bg); font-family: var(--ty-font-mono); font-size: 12px; line-height: 1.55; color: var(--ty-ink); overflow-x: auto; }
-
-/* Section 5: Dedicated Post-Quantum Stack */
-.pqc-section { background: var(--ty-paper-tint); }
+/* Section 6: Standards & PQC Moat */
 .pqc-grid { display: grid; grid-template-columns: minmax(0, 5.4fr) minmax(0, 6.6fr); gap: 44px; align-items: start; }
 .reward-card { border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface); padding: 20px 22px; margin-top: 24px; display: grid; gap: 14px; }
 .reward-card h3 { margin: 0; font-size: 15px; font-weight: 700; color: var(--ty-ink); }
@@ -332,41 +395,56 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
 .reward-seg.ok strong { color: var(--ty-ok); }
 .reward-seg.gold strong { color: var(--ty-tessera); }
 .reward-note { margin: 0; font-size: 13px; color: var(--ty-ink-3); line-height: 1.5; }
+.neural-cmd { margin: 0; padding: 11px 14px; border-radius: 6px; border: 1px solid var(--ty-line); background: var(--ty-code-bg); font-family: var(--ty-font-mono); font-size: 12px; line-height: 1.55; color: var(--ty-ink); overflow-x: auto; }
 .layer-stack { display: grid; gap: 14px; }
-.layer-card { border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface); padding: 22px 24px; display: grid; gap: 8px; }
+.layer-card { border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface); padding: 20px 22px; display: grid; gap: 8px; }
 .layer-card-top { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 10px; }
-.layer-card h3 { margin: 0; font-size: 17px; font-weight: 700; color: var(--ty-ink); }
+.layer-card h3 { margin: 0; font-size: 16.5px; font-weight: 700; color: var(--ty-ink); }
 .layer-mod { font-family: var(--ty-font-mono); font-size: 11.5px; font-weight: 600; color: var(--ty-brand); background: var(--ty-brand-soft); padding: 2px 8px; border-radius: 5px; }
 .layer-card p { margin: 0; font-size: 14.5px; color: var(--ty-ink-2); line-height: 1.58; }
 
-/* Section 6: Verified Numbers Strip */
+/* Section 6.5: Verified Benchmark Strip */
+.bench-section { background: var(--ty-paper-tint); }
+.bench-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-top: 26px; }
+.bench-card { border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface-raised); padding: 20px 20px 18px; display: grid; gap: 6px; }
+.bench-num { font-family: var(--ty-font-mono); font-size: clamp(24px, 2.3vw, 32px); font-weight: 700; color: var(--ty-ink); line-height: 1.1; }
+.bench-num.gold { color: var(--ty-tessera); }
+.bench-num.ok { color: var(--ty-ok); }
+.bench-k { font-size: 13.5px; font-weight: 700; color: var(--ty-ink); }
+.bench-v { font-family: var(--ty-font-mono); font-size: 11.8px; color: var(--ty-ink-3); }
+.bench-foot { margin-top: 18px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; font-size: 13.5px; color: var(--ty-ink-2); }
+
+/* Section 7: Verified Numbers Strip */
 .metrics-band { padding: 46px 0; border-bottom: 1px solid var(--ty-line); background: var(--ty-surface); }
 .metrics-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 24px; }
 .metric-item { padding-left: 18px; border-left: 2px solid var(--ty-line-strong); }
 .metric-num { font-family: var(--ty-font-mono); font-size: clamp(26px, 2.5vw, 34px); font-weight: 700; color: var(--ty-ink); line-height: 1.1; margin-bottom: 6px; }
 .metric-label { font-size: 14px; font-weight: 600; color: var(--ty-ink); }
-.metric-sub { font-size: 12.5px; color: var(--ty-ink-3); margin-top: 2px; font-family: var(--ty-font-mono); }
+.metric-sub { font-size: 12.2px; color: var(--ty-ink-3); margin-top: 2px; font-family: var(--ty-font-mono); }
 
-/* Section 7: Docs Hub */
-.docs-hub-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
-.docs-hub-card { display: flex; flex-direction: column; gap: 8px; padding: 20px 22px; border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface-raised); transition: all 0.15s ease; }
-.docs-hub-card:hover { border-color: var(--ty-brand); transform: translateY(-2px); box-shadow: var(--ty-shadow); text-decoration: none; }
-.docs-hub-tag { font-family: var(--ty-font-mono); font-size: 11px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--ty-brand); }
-.docs-hub-card h3 { margin: 0; font-size: 16.5px; font-weight: 700; color: var(--ty-ink); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.docs-hub-card p { margin: 0; font-size: 13.5px; line-height: 1.55; color: var(--ty-ink-3); }
-.docs-hub-cta { margin-top: 24px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
-
-/* Section 8: Quickstart & Self-Contained Links */
-.spec-grid { display: grid; grid-template-columns: minmax(0, 6.4fr) minmax(0, 5.6fr); gap: 44px; align-items: start; }
+/* Section 8: Quickstart & GTM */
+.spec-grid { display: grid; grid-template-columns: minmax(0, 6.8fr) minmax(0, 5.2fr); gap: 40px; align-items: start; }
 .cli-box { border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface); overflow: hidden; }
 .cli-tabs { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; border-bottom: 1px solid var(--ty-line); background: var(--ty-paper-tint); gap: 8px; }
 .cli-tab-group { display: flex; gap: 4px; flex-wrap: wrap; }
-.cli-pre { margin: 0; padding: 18px 20px; background: var(--ty-code-bg); font-family: var(--ty-font-mono); font-size: 12.8px; line-height: 1.7; color: var(--ty-ink); overflow-x: auto; }
+.cli-pre { margin: 0; padding: 18px 20px; background: var(--ty-code-bg); font-family: var(--ty-font-mono); font-size: 12.4px; line-height: 1.66; color: var(--ty-ink); overflow-x: auto; }
+
+.gtm-grid { display: grid; gap: 14px; margin-bottom: 22px; }
+.gtm-card {
+  border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface-raised);
+  padding: 20px 22px; display: grid; gap: 8px;
+}
+.gtm-card.ent { border-color: color-mix(in srgb, var(--ty-brand) 50%, var(--ty-line)); background: var(--ty-surface); }
+.gtm-tag { font-family: var(--ty-font-mono); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ty-brand); }
+.gtm-card h3 { margin: 0; font-size: 17.5px; font-weight: 700; color: var(--ty-ink); }
+.gtm-card p { margin: 0; font-size: 14px; line-height: 1.56; color: var(--ty-ink-2); }
+.gtm-cta { font-size: 13.5px; font-weight: 700; color: var(--ty-brand); margin-top: 4px; display: inline-flex; align-items: center; gap: 4px; }
+
 .spec-links { border-top: 1px solid var(--ty-line-strong); }
-.spec-link-row { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; padding: 13px 4px; border-bottom: 1px solid var(--ty-line); transition: background 0.14s ease; }
-.spec-link-row:hover { background: var(--ty-surface); text-decoration: none; }
-.spec-path { font-family: var(--ty-font-mono); font-size: 13px; font-weight: 600; color: var(--ty-ink); }
-.spec-desc { font-size: 13px; color: var(--ty-ink-3); text-align: right; }
+.spec-link-row { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; padding: 11px 4px; border-bottom: 1px solid var(--ty-line); }
+.spec-link-row:hover { background: var(--ty-surface); }
+.spec-path { font-family: var(--ty-font-mono); font-size: 12.8px; font-weight: 600; color: var(--ty-ink); }
+.spec-desc { font-size: 12.8px; color: var(--ty-ink-3); text-align: right; }
 
 /* Footer */
 .footer { padding: 40px 0 52px; font-size: 14px; color: var(--ty-ink-3); }
@@ -376,14 +454,42 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
 .footer-links a { color: var(--ty-ink-2); font-size: 13.5px; }
 .footer-links a:hover { color: var(--ty-ink); }
 
-@media (max-width: 1020px) {
-  .hero-grid, .idea-grid, .bento-row-a, .bento-row-b, .pqc-grid, .spec-grid { grid-template-columns: 1fr; }
-  .flow-hint-bar, .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .docs-hub-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+/* Mobile menu & toast */
+.mobile-menu-btn { display: none; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; border-radius: 9999px; border: 1px solid var(--ty-line-strong); background: var(--ty-surface); color: var(--ty-ink); }
+.mobile-menu-btn svg { width: 18px; height: 18px; display: block; }
+.mobile-drawer { border-top: 1px solid var(--ty-line); background: var(--ty-surface); padding: 12px 18px 18px; box-shadow: var(--ty-shadow); }
+.mobile-drawer[hidden] { display: none; }
+.mobile-drawer-links { display: grid; gap: 4px; }
+.mobile-drawer-links a { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-radius: 7px; color: var(--ty-ink); font-size: 15px; font-weight: 600; }
+.mobile-drawer-links a:hover { background: var(--ty-brand-soft); color: var(--ty-brand); }
+.ws-toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%) translateY(16px); z-index: 90; padding: 8px 16px; border-radius: 999px; background: var(--ty-ink); color: var(--ty-bg); font-family: var(--ty-font-mono); font-size: 12.5px; font-weight: 600; opacity: 0; pointer-events: none; transition: opacity 0.18s ease, transform 0.18s ease; box-shadow: var(--ty-shadow); }
+.ws-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+@media (max-width: 1060px) {
+  .hero-grid, .idea-grid, .pqc-grid, .spec-grid { grid-template-columns: 1fr; }
+  .flow-hint-bar, .metrics-grid, .bench-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .nav-links { display: none; }
+  .mobile-menu-btn { display: inline-flex; }
+}
+@media (max-width: 720px) {
+  .pv-console { grid-template-columns: 1fr; }
+  .pv-c-side { border-right: 0; border-bottom: 1px solid var(--pv-line); grid-auto-flow: column; overflow-x: auto; }
 }
 @media (max-width: 640px) {
-  .wb-code-grid, .layers-grid, .reward-bar, .flow-hint-bar, .metrics-grid, .docs-hub-grid, .contrast-row { grid-template-columns: 1fr; }
+  .container { padding: 0 16px; }
+  .topbar-inner { gap: 10px; }
+  .brand { gap: 8px; font-size: 16.5px; }
+  .brand-ver, .topbar-github { display: none; }
+  .hero { padding: 30px 0 42px; }
+  .section { padding: 52px 0; }
+  .install-bar { font-size: 12px; padding: 7px 8px 7px 11px; gap: 8px; }
+  .wb-body { padding: 14px; }
+  .wb-verdict { flex-wrap: wrap; }
+  .v-detail { white-space: normal; word-break: break-word; }
+  .wb-code-grid, .reward-bar, .flow-hint-bar, .metrics-grid, .contrast-row { grid-template-columns: 1fr; }
+  .spec-link-row { flex-direction: column; gap: 2px; }
+  .spec-desc { text-align: left; }
+  .pv-viewport { padding: 16px 12px; }
 }
 </style>
 </head>
@@ -392,18 +498,20 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
 <header class="topbar">
   <div class="container topbar-inner">
     <a class="brand" href="#">
-      <img src="logo-mark.svg" alt="Hekatekey mark" width="30" height="30">
+      <img src="logo-mark.svg" alt="HekateKey mark" width="30" height="30">
       <span>hekatekey</span>
       <span class="brand-ver">v0.2.0</span>
     </a>
 
     <nav class="nav-links" aria-label="Primary">
-      <a href="#idea" data-i18n="nav.idea">The idea</a>
+      <a href="#problem" data-i18n="nav.problem">Why Agents Break IAM</a>
+      <a href="#compare" data-i18n="nav.compare">Compare</a>
+      <a href="#preview" data-i18n="nav.preview">Product</a>
       <a href="#architecture" data-i18n="nav.arch">Architecture</a>
       <a href="#pqc" data-i18n="nav.pqc">Post-Quantum</a>
       <a href="docs.html" data-i18n="nav.docs">Docs</a>
-      <a href="token-check.html" data-i18n="nav.inspector">Token Inspector</a>
       <a href="#quickstart" data-i18n="nav.quickstart">Quickstart</a>
+      <a href="#enterprise" data-i18n="nav.enterprise">Enterprise</a>
     </nav>
 
     <div class="nav-actions">
@@ -435,22 +543,42 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
         </svg>
       </button>
 
-      <a class="btn-primary btn-sm" href="https://github.com/hekatekey/hekatekey" target="_blank" rel="noopener">GitHub</a>
+      <a class="btn-primary btn-sm topbar-github" href="https://github.com/hekatekey/hekatekey" target="_blank" rel="noopener">GitHub</a>
+
+      <button type="button" class="mobile-menu-btn" id="mobileMenuBtn" aria-expanded="false" aria-controls="mobileDrawer" aria-label="Open menu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M4 7h16M4 12h16M4 17h16"/>
+        </svg>
+      </button>
     </div>
   </div>
+  <nav class="mobile-drawer" id="mobileDrawer" aria-label="Mobile navigation" hidden>
+    <div class="mobile-drawer-links">
+      <a href="#problem" data-i18n="nav.problem">Why Agents Break IAM</a>
+      <a href="#compare" data-i18n="nav.compare">Compare</a>
+      <a href="#preview" data-i18n="nav.preview">Product</a>
+      <a href="#architecture" data-i18n="nav.arch">Architecture</a>
+      <a href="#pqc" data-i18n="nav.pqc">Post-Quantum</a>
+      <a href="docs.html" data-i18n="nav.docs">Docs</a>
+      <a href="token-check.html">Token Verifier</a>
+      <a href="#quickstart" data-i18n="nav.quickstart">Quickstart</a>
+      <a href="#enterprise" data-i18n="nav.enterprise">Enterprise</a>
+      <a href="https://github.com/hekatekey/hekatekey" target="_blank" rel="noopener">GitHub ↗</a>
+    </div>
+  </nav>
 </header>
 
 <main>
-  <!-- Split Hero with Live Interactive Auth & PQC Workbench -->
+  <!-- Section 1: Split Hero + Interactive AI Agent Auth Workbench -->
   <section class="hero" id="workbench">
     <div class="container hero-grid">
       <div>
-        <span class="eyebrow" data-i18n="hero.eyebrow">Post-quantum identity server in Rust</span>
-        <h1 data-i18n="hero.title">Identity without legacy baggage.</h1>
-        <p class="hero-sub" data-i18n="hero.sub">Hekatekey is a single-binary, standards-native identity and authentication server backed by PostgreSQL — built on AWS-LC TLS 1.3 PQC, ML-DSA-65/87 (FIPS 204), ML-KEM-768 hybrid root sealing (FIPS 203), OAuth 2.1, FAPI 2.0, SCIM 2.0, and Shared Signals.</p>
+        <span class="eyebrow" data-i18n="hero.eyebrow">Open-source identity &amp; delegation server for AI agents</span>
+        <h1 data-i18n="hero.title">Auth, delegation, and a kill switch for AI agents.</h1>
+        <p class="hero-sub" data-i18n="hero.sub">Give every AI agent and MCP client a cryptographic identity tied to a human sponsor — with hard scope ceilings, nested delegation audit trails, human-in-the-loop approvals, and an instant kill switch. One Apache-2.0 Rust binary over PostgreSQL, post-quantum by default.</p>
         <div class="hero-ctas">
-          <a class="btn-primary" href="#architecture" data-i18n="hero.ctaPrimary">Explore interactive flow</a>
-          <a class="btn-secondary" href="docs.html" data-i18n="hero.ctaSecondary">Read documentation</a>
+          <a class="btn-primary" href="#quickstart" data-i18n="hero.ctaPrimary">Start in 2 minutes</a>
+          <a class="btn-secondary" href="docs.html#sender-constrained" data-i18n="hero.ctaSecondary">Read Agent Auth Docs</a>
         </div>
         <div class="install-bar">
           <span><span class="tok-prompt">$ </span><span class="tok-kw">cargo</span> install <span class="tok-str">hekatekey</span></span>
@@ -458,358 +586,449 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
         </div>
       </div>
 
-      <div class="workbench" aria-label="Interactive Hekatekey PQC and OAuth workbench">
+      <div class="workbench" aria-label="Interactive AI Agent Authentication and Delegation Workbench">
         <div class="wb-tabs" role="tablist">
-          <button type="button" class="wb-tab" role="tab" aria-selected="true" data-case="mldsa" data-i18n="wb.tab1">ML-DSA-65 JWT</button>
-          <button type="button" class="wb-tab" role="tab" aria-selected="false" data-case="dpop" data-i18n="wb.tab2">FAPI 2.0 + DPoP</button>
-          <button type="button" class="wb-tab" role="tab" aria-selected="false" data-case="seal" data-i18n="wb.tab3">ML-KEM-768 Seal</button>
-          <button type="button" class="wb-tab" role="tab" aria-selected="false" data-case="mtls" data-i18n="wb.tab4">mTLS Binding</button>
+          <button type="button" class="wb-tab" role="tab" aria-selected="true" data-case="delegation" data-i18n="wb.tab1">Delegation (RFC 8693)</button>
+          <button type="button" class="wb-tab" role="tab" aria-selected="false" data-case="killswitch" data-i18n="wb.tab2">Sponsor &amp; Kill Switch</button>
+          <button type="button" class="wb-tab" role="tab" aria-selected="false" data-case="rar" data-i18n="wb.tab3">Human Approval (RAR)</button>
+          <button type="button" class="wb-tab" role="tab" aria-selected="false" data-case="pqc" data-i18n="wb.tab4">PQC + DPoP (AKP)</button>
         </div>
         <div class="wb-body">
           <div class="wb-controls">
             <div class="wb-sentence" id="wbSentence"></div>
-            <div class="wb-actions">
-              <span class="wb-pill" data-i18n="wb.pill">Live WebCrypto SHA-256</span>
-              <button type="button" class="wb-btn" id="wbEditBtn" data-i18n="wb.edit">Edit JWK</button>
-              <button type="button" class="wb-btn primary" id="wbRunBtn" data-i18n="wb.compute" hidden>Compute thumbprint</button>
-            </div>
+            <div class="wb-actions" id="wbActions"></div>
           </div>
           <div class="wb-code-grid">
             <div class="wb-pane">
-              <div class="wb-pane-hd"><span id="wbLeftTitle">access_token</span><span id="wbLeftMeta">RFC 9068</span></div>
+              <div class="wb-pane-hd"><span id="wbLeftTitle"></span><span id="wbLeftMeta"></span></div>
               <pre id="wbLeft"></pre>
             </div>
             <div class="wb-pane">
-              <div class="wb-pane-hd"><span id="wbRightTitle">jwk.json</span><span id="wbRightMeta">kty: AKP</span></div>
+              <div class="wb-pane-hd"><span id="wbRightTitle"></span><span id="wbRightMeta"></span></div>
               <pre id="wbRight"></pre>
               <textarea id="wbRightEdit" class="wb-textarea" wrap="off" spellcheck="false" hidden aria-label="Edit JWK JSON"></textarea>
             </div>
           </div>
           <div class="wb-verdict">
             <div class="verdict-left">
-              <span class="v-badge ok" id="wbBadge">valid</span>
+              <span class="v-badge ok" id="wbBadge">issued</span>
               <span class="v-detail" id="wbDetail"></span>
             </div>
-            <a class="v-print" href="token-check.html" data-i18n="wb.openInspector">Open full inspector →</a>
+            <a class="v-print" href="token-check.html" data-i18n="wb.openInspector">Open full verifier →</a>
           </div>
         </div>
       </div>
     </div>
   </section>
 
-  <!-- Section 2: Editorial Manifesto (#idea) -->
-  <section class="section" id="idea">
+  <!-- Section 2: Why Legacy IAM Breaks for AI Agents (#problem) -->
+  <section class="section" id="problem">
     <div class="container idea-grid">
       <div>
-        <span class="eyebrow" data-i18n="idea.eyebrow">Why Hekatekey</span>
-        <p class="idea-statement" data-i18n="idea.statement">Modern identity servers carry decades of JVM weight, sprawling environment variables, and classical-only cryptography that silently breaks under harvest-now-decrypt-later.</p>
-        <p class="idea-note" data-i18n="idea.note">Hekatekey compiles to one native Rust binary over PostgreSQL across six clean crates. Every runtime setting is validated and stored in Postgres, signing keys stay encrypted under a sealed root key, and every transport and token boundary speaks NIST post-quantum standards out of the box.</p>
+        <span class="eyebrow" data-i18n="prob.eyebrow">Why legacy auth breaks for agents</span>
+        <p class="idea-statement" data-i18n="prob.statement">Human IAM was built for browsers and passwords — not autonomous agents calling MCP servers at 3 AM.</p>
+        <p class="idea-note" data-i18n="prob.note">Teams shipping AI agents today either paste God-mode static API keys into prompts or pay punitive per-MAU/M2M fees to legacy IAM vendors that still cannot track delegation chains. HekateKey treats every AI agent as a first-class cryptographic principal.</p>
       </div>
 
       <div class="contrast-list">
         <div class="contrast-row">
-          <div class="contrast-k" data-i18n="idea.c1k">Zero environment variables</div>
-          <div class="contrast-v" data-i18n="idea.c1v">Hekatekey reads no env vars at runtime and clears libpq PG* variables on boot. Every setting lives in PostgreSQL, validated on write with per-organization overrides.</div>
+          <div class="contrast-k" data-i18n="prob.c1k">Human sponsor, zero orphan bots</div>
+          <div class="contrast-v" data-i18n="prob.c1v">Every agent belongs to an active org member (sponsor_user_id). Suspend or offboard the employee via SCIM or OIDC and every agent they sponsor stops working immediately.</div>
         </div>
         <div class="contrast-row">
-          <div class="contrast-k" data-i18n="idea.c2k">Sealed root key at rest</div>
-          <div class="contrast-v" data-i18n="idea.c2v">Servers boot sealed. Signing keys stay AES-256-GCM envelope-encrypted under a root key wrapped by Argon2id or Hybrid ML-KEM-768 + Argon2id until unsealed.</div>
+          <div class="contrast-k" data-i18n="prob.c2k">Delegation, never silent impersonation</div>
+          <div class="contrast-v" data-i18n="prob.c2v">RFC 8693 token exchange records every hop (human → agent → sub-agent) in the nested act claim. Impersonation is refused by default, so MCP servers and APIs always know who authorized and who acted.</div>
         </div>
         <div class="contrast-row">
-          <div class="contrast-k" data-i18n="idea.c3k">Pure domain, zero I/O leakage</div>
-          <div class="contrast-v" data-i18n="idea.c3v">hekatekey-identity holds every OAuth 2.1, OIDC, FAPI 2.0, SCIM, SSF, and PQC rule with zero I/O; PostgreSQL and HTTP live in separate, auditable layers.</div>
+          <div class="contrast-k" data-i18n="prob.c3k">Hard blast-radius ceilings against prompt injection</div>
+          <div class="contrast-v" data-i18n="prob.c3v">Scopes and target resources (allowed_scopes, allowed_resources) can only narrow, never widen. Even a prompt-injected agent cannot escalate scopes or pivot to an unauthorized MCP server.</div>
         </div>
         <div class="contrast-row">
-          <div class="contrast-k" data-i18n="idea.c4k">Standards-native, zero legacy API</div>
-          <div class="contrast-v" data-i18n="idea.c4v">Full IETF and OpenID Foundation specs verified across 815 OIDF conformance runs with 0 failures — paired with a clean OpenAPI 3.1 contract and zero legacy admin compatibility bloat.</div>
+          <div class="contrast-k" data-i18n="prob.c4k">Zero static secrets + instant cascade kill switch</div>
+          <div class="contrast-v" data-i18n="prob.c4v">Agents authenticate with private_key_jwt + DPoP proof-of-possession by default (copied tokens are useless), expire on schedule, and die across every delegated chain in one call (disable_agent).</div>
         </div>
       </div>
     </div>
   </section>
 
-  <!-- Section 3: Interactive Architecture Flow -->
+  <!-- Section 3: Comparison Matrix (#compare) -->
+  <section class="section cmp-section" id="compare">
+    <div class="container">
+      <div class="section-hd">
+        <span class="eyebrow" data-i18n="cmp.eyebrow">Category comparison</span>
+        <h2 data-i18n="cmp.title">Why teams replace static API keys and legacy IAM.</h2>
+        <p data-i18n="cmp.sub">Built from the ground up for autonomous agents, MCP servers, and regulated APIs — without per-agent or per-MAU taxes.</p>
+      </div>
+
+      <div class="cmp-wrap">
+        <table class="cmp-table">
+          <thead>
+            <tr>
+              <th data-i18n="cmp.th_cap">Capability</th>
+              <th data-i18n="cmp.th_keys">Static API Keys</th>
+              <th data-i18n="cmp.th_iam">Legacy IAM (Auth0 / Okta / Keycloak)</th>
+              <th class="ws-col">HekateKey v0.2.0</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="cmp-cap" data-i18n="cmp.r1c">First-class Agent Principal + Human Sponsor</td>
+              <td class="cmp-no" data-i18n="cmp.r1k">No (orphan keys outlive staff)</td>
+              <td class="cmp-no" data-i18n="cmp.r1i">Bolt-on M2M service accounts</td>
+              <td class="ws-col"><span class="cmp-ok">✓</span> <span data-i18n="cmp.r1w">Native sponsor_user_id auto-cutoff (401 invalid_client)</span></td>
+            </tr>
+            <tr>
+              <td class="cmp-cap" data-i18n="cmp.r2c">Nested act Delegation Chains (RFC 8693)</td>
+              <td class="cmp-no" data-i18n="cmp.r2k">No audit trail</td>
+              <td class="cmp-no" data-i18n="cmp.r2i">Partial / silent impersonation</td>
+              <td class="ws-col"><span class="cmp-ok">✓</span> <span data-i18n="cmp.r2w">Nested user → agent → sub-agent, anti-impersonation default</span></td>
+            </tr>
+            <tr>
+              <td class="cmp-cap" data-i18n="cmp.r3c">Hard Scope &amp; MCP Resource Ceilings (RFC 8707)</td>
+              <td class="cmp-no" data-i18n="cmp.r3k">God-mode bearer access</td>
+              <td class="cmp-no" data-i18n="cmp.r3i">Fragile custom hooks / scripts</td>
+              <td class="ws-col"><span class="cmp-ok">✓</span> <span data-i18n="cmp.r3w">Pure-domain monotonic narrowing</span></td>
+            </tr>
+            <tr>
+              <td class="cmp-cap" data-i18n="cmp.r4c">Prompt-Injection Token Theft Defense</td>
+              <td class="cmp-no" data-i18n="cmp.r4k">Bearer leaks work anywhere</td>
+              <td class="cmp-no" data-i18n="cmp.r4i">Enterprise add-on / complex setup</td>
+              <td class="ws-col"><span class="cmp-ok">✓</span> <span data-i18n="cmp.r4w">private_key_jwt + DPoP by default</span></td>
+            </tr>
+            <tr>
+              <td class="cmp-cap" data-i18n="cmp.r5c">High-Risk Human Approval (CIBA + RAR)</td>
+              <td class="cmp-no" data-i18n="cmp.r5k">None</td>
+              <td class="cmp-no" data-i18n="cmp.r5i">Rare / paid enterprise tier</td>
+              <td class="ws-col"><span class="cmp-ok">✓</span> <span data-i18n="cmp.r5w">Built-in Zero-JS /approve/{id} UI</span></td>
+            </tr>
+            <tr>
+              <td class="cmp-cap" data-i18n="cmp.r6c">One-Way Cascade Kill Switch</td>
+              <td class="cmp-no" data-i18n="cmp.r6k">Manual key rotation</td>
+              <td class="cmp-no" data-i18n="cmp.r6i">Delayed until token expiry</td>
+              <td class="ws-col"><span class="cmp-ok">✓</span> <span data-i18n="cmp.r6w">Instant disable_agent + introspection + CAEP/RISC SSF (offline JWTs bounded by short exp)</span></td>
+            </tr>
+            <tr>
+              <td class="cmp-cap" data-i18n="cmp.r7c">Cost at 10,000+ Agents &amp; Sub-Agents</td>
+              <td class="cmp-no" data-i18n="cmp.r7k">Free (catastrophically unsafe)</td>
+              <td class="cmp-no" data-i18n="cmp.r7i">Punitive M2M / MAU pricing</td>
+              <td class="ws-col"><span class="cmp-ok">✓</span> <span data-i18n="cmp.r7w">$0 per-agent tax · 1 Rust binary (~25 MB RAM)</span></td>
+            </tr>
+            <tr>
+              <td class="cmp-cap" data-i18n="cmp.r8c">Standards Conformance &amp; Post-Quantum Crypto</td>
+              <td class="cmp-no" data-i18n="cmp.r8k">None</td>
+              <td class="cmp-no" data-i18n="cmp.r8i">Classical-only · JVM / cloud lock-in</td>
+              <td class="ws-col"><span class="cmp-ok">✓</span> <span data-i18n="cmp.r8w">815/815 OIDF · NIST FIPS 203 &amp; 204</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 4: Live Product Surfaces (#preview — Agent RAR Approval + AI Agents Console + Login) -->
+  <section class="section" id="preview">
+    <div class="container">
+      <div class="section-hd">
+        <span class="eyebrow" data-i18n="pv.eyebrow">Live product surfaces</span>
+        <h2 data-i18n="pv.title">Human approvals and an agent kill switch — built into the binary.</h2>
+        <p data-i18n="pv.sub">Approve high-risk agent tool calls on strict-CSP Zero-JS pages and manage every agent, sponsor, ceiling, and PQC key in /console.</p>
+      </div>
+
+      <div class="pv-frame">
+        <div class="pv-chrome">
+          <div class="pv-tabs" role="tablist">
+            <button type="button" class="pv-tab" role="tab" aria-selected="true" data-pv="consent" data-i18n="pv.tConsent">Agent RAR Approval</button>
+            <button type="button" class="pv-tab" role="tab" aria-selected="false" data-pv="console" data-i18n="pv.tConsole">AI Agents Console</button>
+            <button type="button" class="pv-tab" role="tab" aria-selected="false" data-pv="login" data-i18n="pv.tLogin">Zero-JS Hosted Login</button>
+          </div>
+          <div class="pv-right">
+            <span class="pv-csp" data-i18n="pv.cspBadge">Zero-JS · script-src none · frame-ancestors none</span>
+            <button type="button" class="copy-btn" id="pvThemeToggle" data-i18n="pv.themeBtn">Preview Dark / Light</button>
+          </div>
+        </div>
+
+        <div class="pv-viewport" id="pvViewport" data-pv-mode="light">
+          <!-- Tab 1 (DEFAULT): Agent RAR / CIBA Human-in-the-Loop Approval -->
+          <div class="pv-panel" data-pv-panel="consent">
+            <div class="pv-auth-card">
+              <div class="pv-auth-hd">
+                <span class="pv-auth-brand"><img src="logo-mark.svg" alt="" width="22" height="22" style="border-radius:4px;"> Approve Agent Action</span>
+                <span class="pv-org-pill">CIBA · RFC 9396 RAR</span>
+              </div>
+              <div style="font-size:13px;color:var(--pv-muted);"><strong>refund-subagent</strong> (sponsored by <code>ada@acme.com</code> · DPoP + <code>private_key_jwt</code>) requests one-time authorization:</div>
+              <div class="pv-rar-box">
+                <div class="pv-rar-row"><span>type</span><strong>payment_initiation</strong></div>
+                <div class="pv-rar-row"><span>amount</span><strong>EUR 250.00</strong></div>
+                <div class="pv-rar-row"><span>target_mcp</span><strong>mcp.acme.com/billing</strong></div>
+                <div class="pv-rar-row"><span>act_chain</span><strong>ada → triage → refund</strong></div>
+                <div class="pv-rar-row"><span>binding_code</span><strong>4829 · verified</strong></div>
+              </div>
+              <div class="pv-rar-actions" id="pvRarActions">
+                <button type="button" class="pv-ghost" id="pvDenyBtn" data-i18n="pv.btnDeny">Deny Request</button>
+                <button type="button" class="pv-submit" id="pvApproveBtn" data-i18n="pv.btnApprove">Approve (ML-DSA-65)</button>
+              </div>
+              <div class="pv-rar-status" id="pvRarStatus" hidden>
+                <span id="pvRarStatusText"></span>
+                <button type="button" class="pv-rar-reset" id="pvRarResetBtn" data-i18n="pv.btnReset">Reset demo</button>
+              </div>
+              <div style="font-family:var(--ty-font-mono);font-size:11px;color:var(--pv-muted);">POST /approve/0192f000 · Zero-JS · Strict CSP</div>
+            </div>
+          </div>
+
+          <!-- Tab 2: Built-in AI Agents Console (/console) with interactive Kill Switch -->
+          <div class="pv-panel" data-pv-panel="console" hidden>
+            <div class="pv-console">
+              <div class="pv-c-side">
+                <div class="pv-c-item active">AI Agents</div>
+                <div class="pv-c-item">Signing Keys (PQC)</div>
+                <div class="pv-c-item">Organizations</div>
+                <div class="pv-c-item">OAuth / MCP Clients</div>
+                <div class="pv-c-item">OIDC Brokering</div>
+                <div class="pv-c-item">Audit &amp; SSF</div>
+              </div>
+              <div class="pv-c-main">
+                <div class="pv-c-top">
+                  <div>
+                    <div style="font-weight:700;font-size:15px;">Registered AI Agents · Acme Corp</div>
+                    <div style="font-size:12px;color:var(--pv-muted);">Public keys only (private_key_jwt + DPoP) · Auto-killed if sponsor leaves</div>
+                  </div>
+                  <span class="pv-c-badge">UNSEALED · ML-KEM-768</span>
+                </div>
+                <div class="pv-c-table-wrap">
+                  <table class="pv-c-table">
+                    <thead><tr><th>Agent</th><th>Sponsor</th><th>Target Ceiling</th><th>Status</th><th>Action</th></tr></thead>
+                    <tbody>
+                      <tr>
+                        <td><strong>refund-subagent</strong></td>
+                        <td><code>ada@acme.com</code></td>
+                        <td><code>mcp.acme.com/billing</code></td>
+                        <td><span class="pv-c-badge" id="pvAgentStatus">ACTIVE · DPoP</span></td>
+                        <td><button type="button" class="pv-kill-btn" id="pvKillBtn" data-i18n="pv.btnKill">Kill Switch</button></td>
+                      </tr>
+                      <tr>
+                        <td><strong>triage-agent</strong></td>
+                        <td><code>ada@acme.com</code></td>
+                        <td><code>mcp.acme.com/tickets</code></td>
+                        <td><span class="pv-c-badge">ACTIVE · DPoP</span></td>
+                        <td><span style="font-family:var(--ty-font-mono);font-size:11px;color:var(--pv-muted);">exp 90d</span></td>
+                      </tr>
+                      <tr>
+                        <td><strong>sql-analyst</strong></td>
+                        <td><code>ops@acme.com</code></td>
+                        <td><code>mcp.acme.com/readonly</code></td>
+                        <td><span class="pv-c-badge">ACTIVE · ML-DSA-65</span></td>
+                        <td><span style="font-family:var(--ty-font-mono);font-size:11px;color:var(--pv-muted);">exp 30d</span></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 3: Zero-JS Hosted Login (Passkeys + OIDC Brokering) -->
+          <div class="pv-panel" data-pv-panel="login" hidden>
+            <div class="pv-auth-card">
+              <div class="pv-auth-hd">
+                <span class="pv-auth-brand"><img src="logo-mark.svg" alt="" width="22" height="22" style="border-radius:4px;"> Acme Workspace</span>
+                <span class="pv-org-pill">Passkeys · OIDC SSO</span>
+              </div>
+              <div style="font-size:13px;color:var(--pv-muted);">Sign in as a human sponsor to authorize agents and manage ceilings.</div>
+              <div class="pv-field">
+                <label>Work email</label>
+                <div class="pv-input">ada@acme.com</div>
+              </div>
+              <div class="pv-submit">Sign in with Passkey (WebAuthn)</div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                <div class="pv-ghost">Google OIDC</div>
+                <div class="pv-ghost">Microsoft Entra</div>
+              </div>
+              <div style="display:flex;justify-content:space-between;font-family:var(--ty-font-mono);font-size:11px;color:var(--pv-muted);">
+                <span>POST /auth/passkeys/login/finish</span>
+                <span>Zero-JS · Strict CSP</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 5: Interactive 7-Step AI Agent Auth Architecture -->
   <section class="section flow-section" id="architecture">
     <div class="container">
       <div class="section-hd">
         <span class="eyebrow" data-i18n="arch.eyebrow">Interactive architecture</span>
-        <h2 data-i18n="arch.title">Walk through a post-quantum authentication lifecycle.</h2>
-        <p data-i18n="arch.sub">Step through all 7 stages with the controls or arrow keys to inspect TLS 1.3 X25519MLKEM768 termination, FAPI 2.0 PAR/PKCE, ML-DSA-65 signing, hybrid root sealing, and offline resource verification.</p>
+        <h2 data-i18n="arch.title">Walk through an AI agent authentication &amp; kill-switch lifecycle.</h2>
+        <p data-i18n="arch.sub">Step through all 7 stages with the controls or arrow keys and jump straight into the pure-Rust source files.</p>
       </div>
 
       <div class="flow-stage-frame">
         <div class="flow-chrome">
-          <span><strong data-i18n="arch.chromeTitle">Dynamic auth &amp; PQC dataflow player</strong> — <span data-i18n="arch.chromeHint">Use Next/Prev or arrow keys to step through 7 guided beats.</span></span>
+          <span><strong data-i18n="arch.chromeTitle">Live AI agent auth, delegation &amp; PQC dataflow</strong> — <span data-i18n="arch.chromeHint">Use Next/Prev or arrow keys across all 7 stages.</span></span>
           <button type="button" class="chrome-link" id="openFlowModal">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3m13-5v3a2 2 0 0 1-2 2h-3"/>
             </svg>
-            <span data-i18n="arch.fullscreen">Open fullscreen</span>
+            <span data-i18n="arch.fullscreen">Fullscreen</span>
           </button>
         </div>
-        <hekatekey-architecture id="archPlayer" class="flow-player"></hekatekey-architecture>
+        <windsock-architecture id="archPlayer" class="flow-player"></windsock-architecture>
       </div>
 
       <div class="flow-hint-bar">
         <div class="flow-hint">
-          <div class="flow-hint-title" data-i18n="arch.h1t">1. Transport (TLS 1.3 PQC)</div>
-          <div class="flow-hint-desc" data-i18n="arch.h1d">Native rustls + aws-lc-rs termination with X25519MLKEM768 hybrid key exchange and optional mTLS client certs.</div>
+          <div class="flow-hint-title" data-i18n="arch.h1t">1. Sponsor-bound agents</div>
+          <div class="flow-hint-desc" data-i18n="arch.h1d">Registered with public keys only (private_key_jwt + DPoP), hard scope/resource ceilings, and an active human sponsor.</div>
         </div>
         <div class="flow-hint">
-          <div class="flow-hint-title" data-i18n="arch.h2t">2. Pure Domain &amp; Signing</div>
-          <div class="flow-hint-desc" data-i18n="arch.h2d">hekatekey-identity enforces OAuth 2.1, FAPI 2.0, and signs ES256, RS256, PS256, ML-DSA-65, and ML-DSA-87 tokens.</div>
+          <div class="flow-hint-title" data-i18n="arch.h2t">2. Monotonic RFC 8693 exchange</div>
+          <div class="flow-hint-desc" data-i18n="arch.h2d">Nested act delegation chains where scopes and RFC 8707 audiences only narrow — impersonation refused by default.</div>
         </div>
         <div class="flow-hint">
-          <div class="flow-hint-title" data-i18n="arch.h3t">3. Sealed Storage</div>
-          <div class="flow-hint-desc" data-i18n="arch.h3d">Postgres holds Argon2id hashes, single-use tokens, and DEK-wrapped signing keys under the sealed root key.</div>
+          <div class="flow-hint-title" data-i18n="arch.h3t">3. Human gate &amp; kill switch</div>
+          <div class="flow-hint-desc" data-i18n="arch.h3d">CIBA + RAR step-up approval for high-risk actions, plus one-way disable_agent + CAEP/SSF revocation signals.</div>
         </div>
         <div class="flow-hint">
-          <div class="flow-hint-title" data-i18n="arch.h4t">4. Offline Resource SDK</div>
-          <div class="flow-hint-desc" data-i18n="arch.h4d">APIs link hekatekey-resource to verify JWTs, DPoP proofs, and cnf.x5t#S256 bindings locally against JWKS.</div>
+          <div class="flow-hint-title" data-i18n="arch.h4t">4. Offline MCP/API SDKs</div>
+          <div class="flow-hint-desc" data-i18n="arch.h4d">Rust (hekatekey-resource) verifies ES256, ML-DSA-65/87, DPoP, act chains, and RFC 9728 offline; zero-dep TS SDK verifies ES256/RS256/PS256/EdDSA, DPoP, mTLS, and act via WebCrypto.</div>
         </div>
       </div>
     </div>
   </section>
 
-  <!-- Section 4: Asymmetric 4-Cell Bento -->
-  <section class="section" id="protocols">
-    <div class="container">
-      <div class="section-hd">
-        <span class="eyebrow" data-i18n="proto.eyebrow">Protocol &amp; conformance guarantees</span>
-        <h2 data-i18n="proto.title">Built for regulated APIs, multi-tenant SaaS, and AI agents.</h2>
-        <p data-i18n="proto.sub">Six focused Rust crates covering the complete OpenID Foundation and IETF authentication surface — with zero timing advisories.</p>
-      </div>
-
-      <div class="bento-stack">
-        <div class="bento-row-a">
-          <article class="paper-card">
-            <div>
-              <h3 data-i18n="b1.title">Post-quantum + classical JWKS published together</h3>
-              <p data-i18n="b1.desc">GET /.well-known/jwks.json automatically publishes active and retiring ES256, RS256, PS256, ML-DSA-65, and ML-DSA-87 (kty: "AKP") keys with RFC 7638 thumbprints and strict private-member rejection.</p>
-            </div>
-            <pre class="code-sample">{
-  "keys": [
-    { "kty": "EC",  "crv": "P-256", "alg": "ES256",     "use": "sig", "kid": "jkt_es256..." },
-    { "kty": "RSA", "e": "AQAB",    "alg": "RS256",     "use": "sig", "kid": "jkt_rs256..." },
-    { "kty": "RSA", "e": "AQAB",    "alg": "PS256",     "use": "sig", "kid": "jkt_ps256..." },
-    { "kty": "AKP", "pub": "...",   "alg": "ML-DSA-65", "use": "sig", "kid": "jkt_mldsa65..." },
-    { "kty": "AKP", "pub": "...",   "alg": "ML-DSA-87", "use": "sig", "kid": "jkt_mldsa87..." }
-  ]
-}</pre>
-            <div class="alg-strip">
-              <span class="alg-pill pqc">ML-DSA-65 · FIPS 204</span>
-              <span class="alg-pill pqc">ML-DSA-87 · FIPS 204</span>
-              <span class="alg-pill">ES256</span>
-              <span class="alg-pill">PS256</span>
-              <span class="alg-pill">RS256</span>
-            </div>
-          </article>
-
-          <article class="paper-card">
-            <div>
-              <h3 data-i18n="b2.title">815 OIDF conformance runs · 0 failures</h3>
-              <p data-i18n="b2.desc">Continuously verified against official OpenID Foundation suites across Core, Logout, FAPI 2.0, CIBA, and Shared Signals.</p>
-            </div>
-            <div class="diag-list">
-              <div class="diag-item"><span class="diag-code">OIDC OP</span><span class="diag-text">Basic, Config, Dynamic, Form Post, JARM, PKCE, Request Objects.</span></div>
-              <div class="diag-item"><span class="diag-code">LOGOUT</span><span class="diag-text">RP-Initiated, Front-Channel, Back-Channel &amp; Session Management.</span></div>
-              <div class="diag-item"><span class="diag-code">FAPI 2.0</span><span class="diag-text">Security Profile &amp; Message Signing: PAR, DPoP, mTLS, private_key_jwt.</span></div>
-              <div class="diag-item"><span class="diag-code">CIBA</span><span class="diag-text">Poll, Ping &amp; Push delivery with signed backchannel requests &amp; RAR.</span></div>
-              <div class="diag-item"><span class="diag-code">SSF/CAEP</span><span class="diag-text">Stream Management API, Push (RFC 8935), Poll (RFC 8936) &amp; SETs.</span></div>
-              <div class="diag-item"><span class="diag-code">SCIM 2.0</span><span class="diag-text">Users, Groups, filters, PATCH, ETags, /.search &amp; /Bulk per org.</span></div>
-            </div>
-          </article>
-        </div>
-
-        <div class="bento-row-b">
-          <article class="paper-card">
-            <div>
-              <h3 data-i18n="b3.title">Sender-constrained tokens by default</h3>
-              <p data-i18n="b3.desc">Bind tokens to cryptographic proof of possession so stolen bearer strings are useless.</p>
-            </div>
-            <div class="kleene-trio">
-              <div class="kleene-row">
-                <span class="v-badge ok">DPoP</span>
-                <span>RFC 9449 proof-of-possession with cluster-wide <code>jti</code> replay defense &amp; server nonces.</span>
-              </div>
-              <div class="kleene-row">
-                <span class="v-badge ok">mTLS</span>
-                <span>RFC 8705 <code>tls_client_auth</code>, self-signed certs, <code>cnf.x5t#S256</code> &amp; endpoint aliases.</span>
-              </div>
-              <div class="kleene-row">
-                <span class="v-badge warn">Agents</span>
-                <span>RFC 8693 nested <code>act</code> chains (user → agent → sub-agent), ceilings &amp; instant kill switch.</span>
-              </div>
-            </div>
-          </article>
-
-          <article class="paper-card">
-            <div>
-              <h3 data-i18n="b4.title">One binary: CLI, Zero-JS UI &amp; Admin Console</h3>
-              <p data-i18n="b4.desc">No Node.js build pipeline, no separate frontend container. Strict CSP hosted auth pages and an embedded /console ship inside the executable.</p>
-            </div>
-            <div class="layers-grid">
-              <div class="layer-chip">
-                <strong>CLI</strong>
-                <span><code>hekatekey init</code>, <code>serve</code>, <code>openapi</code> — single Rust executable.</span>
-              </div>
-              <div class="layer-chip">
-                <strong>Hosted Auth</strong>
-                <span>Zero-JS, strict CSP, EN/PT-BR Hekatekey pages customizable per org.</span>
-              </div>
-              <div class="layer-chip">
-                <strong>/console</strong>
-                <span>Built-in Admin Console: orgs, clients, agents, PQC keys &amp; UI studio.</span>
-              </div>
-            </div>
-            <pre class="neural-cmd">hekatekey init &amp;&amp; hekatekey serve --tls-cert fullchain.pem --tls-key privkey.pem</pre>
-          </article>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <!-- Section 5: Dedicated Post-Quantum Stack (#pqc) -->
-  <section class="section pqc-section" id="pqc">
+  <!-- Section 6: Standards & Post-Quantum Moat (#pqc) -->
+  <section class="section" id="pqc">
     <div class="container pqc-grid">
       <div>
-        <span class="eyebrow" data-i18n="pqc.eyebrow">Post-quantum cryptography · v0.2.0</span>
-        <h2 style="margin:0 0 14px;font-size:clamp(26px,3vw,36px);line-height:1.14;letter-spacing:-0.02em;color:var(--ty-ink);" data-i18n="pqc.title">Quantum-resistant across transport, tokens, and root sealing.</h2>
-        <p style="margin:0;font-size:16px;line-height:1.65;color:var(--ty-ink-2);" data-i18n="pqc.lead">Hekatekey signs tokens with ML-DSA-65 by default and runs every signature on constant-time aws-lc-rs; ML-KEM-768 sealing uses RustCrypto ml-kem. No ring, rsa 0.9 or p256/crypto-bigint in the build.</p>
+        <span class="eyebrow" data-i18n="pqc.eyebrow">Standards &amp; cryptographic moat · v0.2.0</span>
+        <h2 style="margin:0 0 14px;font-size:clamp(26px,3vw,36px);line-height:1.14;letter-spacing:-0.02em;color:var(--ty-ink);" data-i18n="pqc.title">815/815 OIDF conformance and post-quantum crypto — zero legacy baggage.</h2>
+        <p style="margin:0;font-size:16px;line-height:1.65;color:var(--ty-ink-2);" data-i18n="pqc.lead">Unlike bolt-on agent wrappers, HekateKey is a complete, standards-verified identity server in one ~25 MB Rust binary over PostgreSQL — with Passkeys, OIDC brokering, SCIM 2.0, Vault/AWS KMS auto-unseal, and NIST FIPS 203/204 out of the box.</p>
 
         <div class="reward-card">
-          <h3 data-i18n="pqc.barTitle">End-to-end cryptographic hardening coverage</h3>
+          <h3 data-i18n="pqc.barTitle">CI-enforced cryptographic &amp; standards guarantees</h3>
           <div class="reward-bar">
-            <div class="reward-seg"><strong>TLS 1.3</strong><span>X25519MLKEM768</span></div>
+            <div class="reward-seg"><strong>815/815</strong><span>OIDF Suites</span></div>
             <div class="reward-seg ok"><strong>FIPS 204</strong><span>ML-DSA-65/87</span></div>
-            <div class="reward-seg gold"><strong>FIPS 203</strong><span>ML-KEM-768 seal</span></div>
+            <div class="reward-seg gold"><strong>FIPS 203</strong><span>ML-KEM + TLS</span></div>
             <div class="reward-seg"><strong>AWS-LC</strong><span>Constant-time</span></div>
           </div>
-          <p class="reward-note" data-i18n="pqc.barNote">Zero RUSTSEC-2023-0071 (rsa 0.9), zero RUSTSEC-2026-0387 (crypto-bigint), zero RUSTSEC-2026-0349 (rustls PQC downgrade), and zero ring dependencies.</p>
-          <pre class="neural-cmd">cargo tree -i ring          # empty
+          <p class="reward-note" data-i18n="pqc.barNote">cargo-deny blocks ring, rsa 0.9, p256, and crypto-bigint. Zero runtime env vars; signing keys, TOTP seeds, and broker secrets stay AES-256-GCM encrypted at rest.</p>
+          <pre class="neural-cmd" data-hl="bash">cargo tree -i ring          # empty
 cargo tree -i rsa           # empty
-cargo tree -i crypto-bigint # not in Cargo.lock</pre>
+cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
         </div>
       </div>
 
       <div class="layer-stack">
         <article class="layer-card">
           <div class="layer-card-top">
-            <h3 data-i18n="pqc.l1t">Layer 1: Hybrid TLS 1.3 transport (FIPS 203)</h3>
-            <span class="layer-mod" data-i18n="pqc.l1m">rustls 0.23.49 · aws-lc-rs</span>
+            <h3 data-i18n="pqc.l1t">Transport: Hybrid TLS 1.3 (FIPS 203)</h3>
+            <span class="layer-mod" data-i18n="pqc.l1m">X25519MLKEM768 · aws-lc-rs</span>
           </div>
-          <p data-i18n="pqc.l1d">Native HTTPS/mTLS termination (--tls-cert), outbound HTTP/JWKS/CIBA/SSF clients, SMTP (lettre), and PostgreSQL (sqlx) all run on aws-lc-rs, offering X25519MLKEM768 first with classical fallback for peers without ML-KEM.</p>
+          <p data-i18n="pqc.l1d">Inbound HTTPS/mTLS, outbound OIDC/JWKS/CIBA/SSF calls, SMTP, and PostgreSQL all negotiate post-quantum hybrid key exchange.</p>
         </article>
 
         <article class="layer-card">
           <div class="layer-card-top">
-            <h3 data-i18n="pqc.l2t">Layer 2: Native ML-DSA-65 &amp; ML-DSA-87 JWS (FIPS 204)</h3>
-            <span class="layer-mod" data-i18n="pqc.l2m">aws-lc-rs · hekatekey_identity::pqc</span>
+            <h3 data-i18n="pqc.l2t">Tokens: Native ML-DSA-65 &amp; ML-DSA-87 (FIPS 204)</h3>
+            <span class="layer-mod" data-i18n="pqc.l2m">kty: "AKP" · RFC 7638</span>
           </div>
-          <p data-i18n="pqc.l2d">ML-DSA-65 is the default signature of access tokens, ID tokens, JARM, logout and introspection JWTs (kty: "AKP", RFC 7638 thumbprints, priv blocked in public JWKS). Clients whose library cannot verify ML-DSA register ES256, PS256 or RS256; FAPI 2.0 clients always get PS256 or ES256.</p>
+          <p data-i18n="pqc.l2d">Sign agent and user tokens with ML-DSA-65/87 alongside ES256/RS256/PS256 in the same JWKS for zero-downtime PQC migration.</p>
         </article>
 
         <article class="layer-card">
           <div class="layer-card-top">
-            <h3 data-i18n="pqc.l3t">Layer 3: ML-KEM-768 hybrid root-key seal &amp; constant-time core</h3>
-            <span class="layer-mod" data-i18n="pqc.l3m">HybridMlKem768KeyProvider · RustCrypto ml-kem</span>
+            <h3 data-i18n="pqc.l3t">Custody: ML-KEM-768, Vault Transit &amp; AWS KMS</h3>
+            <span class="layer-mod" data-i18n="pqc.l3m">Sealed root key · Prometheus /metrics</span>
           </div>
-          <p data-i18n="pqc.l3d">Combines ML-KEM-768 key encapsulation (RustCrypto ml-kem) with Argon2id passphrase derivation via SHA-256 domain separation before AES-256-GCM wrapping. RSA-2048, P-256, Ed25519, ML-DSA and HMAC run in AWS-LC (built without its FIPS module).</p>
+          <p data-i18n="pqc.l3d">Unseal via passphrase, Hybrid ML-KEM-768, Vault Transit, or AWS KMS. Native /metrics and Helm chart ready for Kubernetes.</p>
         </article>
       </div>
     </div>
   </section>
 
-  <!-- Section 6: Verified Numbers Strip -->
+  <!-- Section 6.5: Verified Benchmark vs Keycloak 26.8.4 -->
+  <section class="section bench-section" id="benchmark">
+    <div class="container">
+      <div class="section-hd">
+        <span class="eyebrow" data-i18n="bench.eyebrow">Measured benchmark · k6 on 2 CPUs / 2 GiB + PostgreSQL 17</span>
+        <h2 data-i18n="bench.title">119× faster cold start and 10–27× less RAM than Keycloak 26.8.4.</h2>
+        <p data-i18n="bench.sub">Measured head-to-head on identical Docker limits. Every scenario, raw k6 output, and where Keycloak is faster (in-memory refresh grant &amp; single-client p50) is published verbatim.</p>
+      </div>
+
+      <div class="bench-grid">
+        <div class="bench-card">
+          <div class="bench-num ok">0.34 s</div>
+          <div class="bench-k" data-i18n="bench.k1">Cold start to 200 OK</div>
+          <div class="bench-v" data-i18n="bench.v1">vs 40.4 s Keycloak</div>
+        </div>
+        <div class="bench-card">
+          <div class="bench-num">26–98 MiB</div>
+          <div class="bench-k" data-i18n="bench.k2">Peak RAM under 64 VUs</div>
+          <div class="bench-v" data-i18n="bench.v2">vs 650–1,009 MiB Keycloak</div>
+        </div>
+        <div class="bench-card">
+          <div class="bench-num ok">67,183 req/s</div>
+          <div class="bench-k" data-i18n="bench.k3">JWKS @ 64 VUs (3.9×)</div>
+          <div class="bench-v" data-i18n="bench.v3">p99 3.92 ms vs 72.93 ms</div>
+        </div>
+        <div class="bench-card">
+          <div class="bench-num gold">3,156 req/s</div>
+          <div class="bench-k" data-i18n="bench.k4">ML-DSA-65 (FIPS 204)</div>
+          <div class="bench-v" data-i18n="bench.v4">2 CPUs · post-quantum signing</div>
+        </div>
+      </div>
+
+      <div class="bench-foot">
+        <span>Introspection @ 64 VUs: <strong>3,404 req/s (+46%)</strong> · Discovery @ 64 VUs: <strong>28,945 req/s (+49%)</strong> · Steady RSS: <strong>37 MiB</strong> vs <strong>1,006 MiB</strong></span>
+        <a class="gtm-cta" href="performance.md" target="_blank" rel="noopener" data-i18n="bench.cta">Read full benchmark &amp; raw numbers →</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 7: Verified Numbers Strip -->
   <section class="metrics-band" id="metrics" aria-label="Conformance and verification metrics">
     <div class="container metrics-grid">
       <div class="metric-item">
         <div class="metric-num">815 / 815</div>
-        <div class="metric-label" data-i18n="m.c1">OIDF conformance runs</div>
-        <div class="metric-sub">0 failed · Core, FAPI, CIBA, SSF</div>
+        <div class="metric-label" data-i18n="m.c1">OIDF conformance runs (0 failed)</div>
+        <div class="metric-sub">OIDC, FAPI 2.0, CIBA, SSF</div>
       </div>
       <div class="metric-item">
-        <div class="metric-num">987 / 987</div>
+        <div class="metric-num">993 / 993</div>
         <div class="metric-label" data-i18n="m.c2">Automated workspace tests</div>
         <div class="metric-sub">Real PostgreSQL + E2E suites</div>
       </div>
       <div class="metric-item">
-        <div class="metric-num">6 crates</div>
-        <div class="metric-label" data-i18n="m.c3">Core Rust crates</div>
-        <div class="metric-sub">Pure domain · Apache-2.0</div>
+        <div class="metric-num">$0</div>
+        <div class="metric-label" data-i18n="m.c3">Per-agent / MAU tax (Apache-2.0)</div>
+        <div class="metric-sub">6 Rust crates + TS SDK</div>
       </div>
       <div class="metric-item">
         <div class="metric-num">0</div>
-        <div class="metric-label" data-i18n="m.c4">Env vars &amp; timing CVEs</div>
-        <div class="metric-sub">Zero ring · rsa 0.9 · p256</div>
+        <div class="metric-label" data-i18n="m.c4">Shared agent secrets &amp; timing CVEs</div>
+        <div class="metric-sub">private_key_jwt + DPoP default</div>
       </div>
     </div>
   </section>
 
-  <!-- Section 7: Documentation Hub -->
-  <section class="section" id="docs-hub">
-    <div class="container">
-      <div class="section-hd">
-        <span class="eyebrow" data-i18n="hub.eyebrow">Documentation &amp; tools</span>
-        <h2 data-i18n="hub.title">Complete reference for protocols, PQC, configuration, and SDKs.</h2>
-        <p data-i18n="hub.sub">Browse the searchable documentation portal with ⌘K instant search and deep anchors, or inspect JWTs, JWKS, and RFC 7638 thumbprints offline in your browser.</p>
-      </div>
-
-      <div class="docs-hub-grid">
-        <a class="docs-hub-card" href="docs.html#configuration">
-          <span class="docs-hub-tag" data-i18n="hub.c1Tag">Getting Started</span>
-          <h3><span data-i18n="hub.c1Title">Install, Init &amp; Zero-Env Config</span> <span>→</span></h3>
-          <p data-i18n="hub.c1Desc">PostgreSQL setup, hekatekey.toml, unattended seed.toml provisioning, sealed start, and SMTP.</p>
-        </a>
-        <a class="docs-hub-card" href="docs.html#pqc">
-          <span class="docs-hub-tag" data-i18n="hub.c2Tag">NIST FIPS 203 &amp; 204</span>
-          <h3><span data-i18n="hub.c2Title">Post-Quantum Cryptography</span> <span>→</span></h3>
-          <p data-i18n="hub.c2Desc">X25519MLKEM768 TLS 1.3, ML-DSA-65/87 AKP keys, ML-KEM-768 hybrid root sealing, and AWS-LC.</p>
-        </a>
-        <a class="docs-hub-card" href="docs.html#oauth-fapi">
-          <span class="docs-hub-tag" data-i18n="hub.c3Tag">OAuth 2.1 · OIDC · FAPI 2.0</span>
-          <h3><span data-i18n="hub.c3Title">Federation &amp; High-Assurance Flows</span> <span>→</span></h3>
-          <p data-i18n="hub.c3Desc">PKCE S256, PAR, JARM, Request Objects, CIMD, pairwise subjects, and full RP/Front/Back Logout.</p>
-        </a>
-        <a class="docs-hub-card" href="docs.html#sender-constrained">
-          <span class="docs-hub-tag" data-i18n="hub.c4Tag">Sender Constraints &amp; Agents</span>
-          <h3><span data-i18n="hub.c4Title">DPoP, mTLS, CIBA, RAR &amp; Agents</span> <span>→</span></h3>
-          <p data-i18n="hub.c4Desc">RFC 9449 DPoP nonces, RFC 8705 mTLS, Device Flow, CIBA approval pages, and AI agent act chains.</p>
-        </a>
-        <a class="docs-hub-card" href="docs.html#scim-ssf">
-          <span class="docs-hub-tag" data-i18n="hub.c5Tag">Enterprise Lifecycle</span>
-          <h3><span data-i18n="hub.c5Title">SCIM 2.0 &amp; Shared Signals (SSF)</span> <span>→</span></h3>
-          <p data-i18n="hub.c5Desc">Per-org SCIM 2.0 Users/Groups/Bulk and durable SSF 1.0 / CAEP / RISC push &amp; poll transmitter.</p>
-        </a>
-        <a class="docs-hub-card" href="docs.html#ui-console">
-          <span class="docs-hub-tag" data-i18n="hub.c6Tag">Hekatekey UI &amp; Crates</span>
-          <h3><span data-i18n="hub.c6Title">Hosted UI, Console &amp; Axum SDK</span> <span>→</span></h3>
-          <p data-i18n="hub.c6Desc">Zero-JS strict-CSP auth theming, /console studio, OpenAPI 3.1, and hekatekey-resource integration.</p>
-        </a>
-      </div>
-
-      <div class="docs-hub-cta">
-        <a class="btn-primary" href="docs.html" data-i18n="hub.ctaDocs">Open Full Documentation →</a>
-        <a class="btn-secondary" href="token-check.html" data-i18n="hub.ctaInspector">Live Token &amp; JWKS Inspector</a>
-      </div>
-    </div>
-  </section>
-
-  <!-- Section 8: Quickstart & Self-Contained Directory -->
+  <!-- Section 8: 2-Minute Agent Auth Quickstart + Open-Source & Enterprise GTM -->
   <section class="section" id="quickstart">
     <div class="container spec-grid">
       <div>
-        <span class="eyebrow" data-i18n="qs.eyebrow">Quickstart</span>
-        <h2 style="margin:0 0 14px;font-size:clamp(24px,2.6vw,32px);color:var(--ty-ink);letter-spacing:-0.02em;" data-i18n="qs.title">Running on PostgreSQL in under two minutes.</h2>
-        <p style="margin:0 0 22px;color:var(--ty-ink-2);" data-i18n="qs.sub">Install via cargo, grab a prebuilt release archive, or embed hekatekey-resource into any Axum API.</p>
+        <span class="eyebrow" data-i18n="qs.eyebrow">2-Minute Agent Auth Quickstart</span>
+        <h2 style="margin:0 0 14px;font-size:clamp(24px,2.6vw,32px);color:var(--ty-ink);letter-spacing:-0.02em;" data-i18n="qs.title">Register your first agent, delegate, and verify offline.</h2>
+        <p style="margin:0 0 22px;color:var(--ty-ink-2);" data-i18n="qs.sub">Copy real curl, TypeScript/MCP, Axum, or Kubernetes commands — running against PostgreSQL in under two minutes.</p>
 
         <div class="cli-box">
           <div class="cli-tabs">
             <div class="cli-tab-group" role="tablist">
-              <button type="button" class="wb-tab" role="tab" aria-selected="true" data-cli="cargo">Cargo</button>
-              <button type="button" class="wb-tab" role="tab" aria-selected="false" data-cli="tls">TLS + PQC</button>
-              <button type="button" class="wb-tab" role="tab" aria-selected="false" data-cli="seed">Seed TOML</button>
-              <button type="button" class="wb-tab" role="tab" aria-selected="false" data-cli="axum">Axum SDK</button>
-              <button type="button" class="wb-tab" role="tab" aria-selected="false" data-cli="docker">Docker</button>
+              <button type="button" class="wb-tab" role="tab" aria-selected="true" data-cli="agent">Register, Exchange &amp; Kill</button>
+              <button type="button" class="wb-tab" role="tab" aria-selected="false" data-cli="ts">TS / MCP SDK</button>
+              <button type="button" class="wb-tab" role="tab" aria-selected="false" data-cli="axum">Rust (Axum)</button>
+              <button type="button" class="wb-tab" role="tab" aria-selected="false" data-cli="deploy">Deploy / Helm</button>
+              <button type="button" class="wb-tab" role="tab" aria-selected="false" data-cli="kms">KMS &amp; PQC</button>
             </div>
             <button type="button" class="copy-btn" id="cliCopy" data-i18n="ui.copy">Copy</button>
           </div>
@@ -817,47 +1036,46 @@ cargo tree -i crypto-bigint # not in Cargo.lock</pre>
         </div>
       </div>
 
-      <div>
-        <span class="eyebrow" data-i18n="qs.toolsEyebrow">Crates, OpenAPI &amp; live tools</span>
-        <h2 style="margin:0 0 14px;font-size:clamp(24px,2.6vw,32px);color:var(--ty-ink);letter-spacing:-0.02em;" data-i18n="qs.docsTitle">Self-contained docs, spec &amp; packages.</h2>
-        <p style="margin:0 0 22px;color:var(--ty-ink-2);" data-i18n="qs.docsSub">Everything ships as six independent Apache-2.0 crates on crates.io with an up-to-date OpenAPI 3.1 contract.</p>
+      <div id="enterprise">
+        <span class="eyebrow" data-i18n="qs.toolsEyebrow">Open-source &amp; Enterprise</span>
+        <h2 style="margin:0 0 14px;font-size:clamp(24px,2.6vw,32px);color:var(--ty-ink);letter-spacing:-0.02em;" data-i18n="qs.docsTitle">Self-host free forever, or partner with us for scale.</h2>
+        <p style="margin:0 0 18px;color:var(--ty-ink-2);" data-i18n="qs.docsSub">Full Apache-2.0 engine on crates.io and GHCR, backed by enterprise design-partner support for regulated AI deployments.</p>
+
+        <div class="gtm-grid">
+          <div class="gtm-card">
+            <span class="gtm-tag" data-i18n="gtm.ossTag">Open Source · Apache-2.0</span>
+            <h3 data-i18n="gtm.ossTitle">Self-host the full engine</h3>
+            <p data-i18n="gtm.ossDesc">Unlimited AI agents, Passkeys, OIDC brokering, FAPI 2.0, SCIM 2.0, CIBA/RAR, and post-quantum crypto in one Rust binary over your PostgreSQL.</p>
+            <a class="gtm-cta" href="docs.html" data-i18n="gtm.ossCta">Read full documentation →</a>
+          </div>
+          <div class="gtm-card ent">
+            <span class="gtm-tag" data-i18n="gtm.entTag">Enterprise &amp; Design Partners</span>
+            <h3 data-i18n="gtm.entTitle">Dedicated PQC Cloud &amp; Governance SLA</h3>
+            <p data-i18n="gtm.entDesc">For teams deploying production agent fleets: dedicated managed clusters, FAPI/AI-governance architecture review, custom KMS/SIEM pipelines, and 24/7 engineering SLA.</p>
+            <a class="gtm-cta" href="mailto:admin@hekatekey.dev?subject=HekateKey%20Enterprise%20%2F%20Design%20Partner" data-i18n="gtm.entCta">Talk to the founders →</a>
+          </div>
+        </div>
 
         <div class="spec-links">
           <a class="spec-link-row" href="docs.html">
             <span class="spec-path">Full Documentation</span>
-            <span class="spec-desc">12 sections · ⌘K search &amp; # anchors</span>
+            <span class="spec-desc">13 sections · 7 languages · ⌘K</span>
+          </a>
+          <a class="spec-link-row" href="performance.md" target="_blank" rel="noopener">
+            <span class="spec-path">Benchmarks vs Keycloak 26.8.4</span>
+            <span class="spec-desc">0.34s start · raw k6 methodology</span>
+          </a>
+          <a class="spec-link-row" href="brand.html">
+            <span class="spec-path">Brand &amp; Press Kit (hekatekey.dev)</span>
+            <span class="spec-desc">Official SVG/PNG &amp; Trademark Policy</span>
           </a>
           <a class="spec-link-row" href="token-check.html">
-            <span class="spec-path">Token &amp; JWKS Inspector</span>
-            <span class="spec-desc">Offline JWT, AKP/EC/RSA &amp; RFC 7638</span>
+            <span class="spec-path">WebCrypto Token Verifier</span>
+            <span class="spec-desc">Sign/Verify ES256/RS256 &amp; AKP</span>
           </a>
           <a class="spec-link-row" href="openapi.json" target="_blank" rel="noopener">
-            <span class="spec-path">openapi.json</span>
-            <span class="spec-desc">OpenAPI 3.1 specification (live)</span>
-          </a>
-          <a class="spec-link-row" href="https://crates.io/crates/hekatekey" target="_blank" rel="noopener">
-            <span class="spec-path">hekatekey · 0.2.0</span>
-            <span class="spec-desc">crates.io · Standalone CLI binary</span>
-          </a>
-          <a class="spec-link-row" href="https://crates.io/crates/hekatekey-server" target="_blank" rel="noopener">
-            <span class="spec-path">hekatekey-server · 0.2.0</span>
-            <span class="spec-desc">crates.io · Embeddable HTTP &amp; Console</span>
-          </a>
-          <a class="spec-link-row" href="https://crates.io/crates/hekatekey-resource" target="_blank" rel="noopener">
-            <span class="spec-path">hekatekey-resource · 0.2.0</span>
-            <span class="spec-desc">crates.io · Axum JWT, DPoP &amp; mTLS SDK</span>
-          </a>
-          <a class="spec-link-row" href="https://crates.io/crates/hekatekey-identity" target="_blank" rel="noopener">
-            <span class="spec-path">hekatekey-identity · 0.2.0</span>
-            <span class="spec-desc">crates.io · Pure domain &amp; PQC crypto</span>
-          </a>
-          <a class="spec-link-row" href="https://crates.io/crates/hekatekey-postgres" target="_blank" rel="noopener">
-            <span class="spec-path">hekatekey-postgres · 0.2.0</span>
-            <span class="spec-desc">crates.io · Postgres stores &amp; migrations</span>
-          </a>
-          <a class="spec-link-row" href="https://crates.io/crates/hekatekey-core" target="_blank" rel="noopener">
-            <span class="spec-path">hekatekey-core · 0.2.0</span>
-            <span class="spec-desc">crates.io · Shared core error types</span>
+            <span class="spec-path">openapi.json (v0.2.0)</span>
+            <span class="spec-desc">Complete OpenAPI 3.1 contract</span>
           </a>
         </div>
       </div>
@@ -870,15 +1088,15 @@ cargo tree -i crypto-bigint # not in Cargo.lock</pre>
     <div class="footer-brand">
       <img src="logo-mark.svg" alt="" width="24" height="24" style="border-radius:5px;">
       <span>hekatekey</span>
-      <span style="font-weight:400;color:var(--ty-ink-3);" data-i18n="footer.license">Apache-2.0 · open-source identity</span>
+      <span style="font-weight:400;color:var(--ty-ink-3);" data-i18n="footer.license">Apache-2.0 · Open-source AI agent identity · hekatekey.dev</span>
     </div>
     <div class="footer-links">
       <a href="docs.html">Docs</a>
-      <a href="token-check.html">Token Inspector</a>
+      <a href="brand.html">Brand Kit</a>
+      <a href="performance.md" target="_blank" rel="noopener">Benchmarks</a>
+      <a href="token-check.html">Token Verifier</a>
       <a href="openapi.json" target="_blank" rel="noopener">OpenAPI</a>
       <a href="https://github.com/hekatekey/hekatekey" target="_blank" rel="noopener">GitHub</a>
-      <a href="https://github.com/hekatekey/hekatekey/releases" target="_blank" rel="noopener">Releases</a>
-      <a href="https://crates.io/crates/hekatekey" target="_blank" rel="noopener">crates.io</a>
       <a href="llms.txt">llms.txt</a>
     </div>
   </div>
@@ -886,70 +1104,42 @@ cargo tree -i crypto-bigint # not in Cargo.lock</pre>
 
 <dialog id="archModal" class="arch-modal" aria-label="Fullscreen Architecture Diagram">
   <div class="modal-hd">
-    <span>Hekatekey — Interactive Architecture</span>
+    <span>HekateKey — AI Agent Authentication Architecture</span>
     <button type="button" class="copy-btn" id="closeFlowModal">Close (Esc)</button>
   </div>
   <div class="modal-body">
-    <hekatekey-architecture id="archPlayerModal"></hekatekey-architecture>
+    <windsock-architecture id="archPlayerModal"></windsock-architecture>
   </div>
 </dialog>
 
 <script src="i18n.js"></script>
+<script src="site-ui.js"></script>
 <script src="hekatekey-architecture.js"></script>
 <script>
 (function () {
   'use strict';
 
-  var CASES = {
-    mldsa: {
-      sentence: 'An access token signed with FIPS 204 ML-DSA-65 and verified against its kty: "AKP" public key in /.well-known/jwks.json.',
-      sentencePt: 'Access token assinado com FIPS 204 ML-DSA-65 e verificado pela chave pública kty: "AKP" em /.well-known/jwks.json.',
-      leftTitle: 'jwt header & claims',
-      leftMeta: 'ML-DSA-65 · at+jwt',
-      rightTitle: 'akp-jwk.json',
-      rightMeta: 'RFC 7638 AKP',
-      left: '{\n  "alg": "ML-DSA-65",\n  "typ": "at+jwt",\n  "kid": "computed-from-jwk"\n}.\n{\n  "iss": "https://hekatekey.dev",\n  "sub": "0192f000-7000-8000-ada",\n  "aud": "https://api.example.com",\n  "org_id": "0192f000-7000-8000-org",\n  "scope": "reports:read",\n  "role": "owner",\n  "exp": 1798070400\n}',
-      right: '{\n  "kty": "AKP",\n  "alg": "ML-DSA-65",\n  "use": "sig",\n  "pub": "8J4k7h2Q0w9aP3mN6vL1xZ5cB8tR"\n}'
-    },
-    dpop: {
-      sentence: 'FAPI 2.0 requires sender-constrained tokens: a DPoP proof proves possession of the private key matching cnf.jkt.',
-      sentencePt: 'FAPI 2.0 exige tokens vinculados ao emissor: a prova DPoP comprova posse da chave privada de cnf.jkt.',
-      leftTitle: 'dpop+jwt proof',
-      leftMeta: 'RFC 9449 · ES256',
-      rightTitle: 'dpop-jwk.json',
-      rightMeta: 'EC P-256',
-      left: '{\n  "typ": "dpop+jwt",\n  "alg": "ES256",\n  "jwk": { "kty": "EC", "crv": "P-256" }\n}.\n{\n  "jti": "9b1deb4d-3b7d-4bad-9bdd",\n  "htm": "GET",\n  "htu": "https://api.example.com/reports",\n  "ath": "fUHyO2r2Z3DZ53EsNrWBb0xWXoaNy59",\n  "nonce": "ws_nonce_1798070400_hmac"\n}',
-      right: '{\n  "kty": "EC",\n  "crv": "P-256",\n  "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8T",\n  "y": "x_FEzRu9m36HLN_tue659LNpXW6pCySt"\n}'
-    },
-    seal: {
-      sentence: 'At init, Hekatekey wraps its 256-bit root key with HybridMlKem768KeyProvider (ML-KEM-768 + Argon2id + AES-256-GCM).',
-      sentencePt: 'No init, o Hekatekey envolve a chave raiz de 256 bits com HybridMlKem768KeyProvider (ML-KEM-768 + Argon2id + AES-256-GCM).',
-      leftTitle: 'hekatekey_seal row',
-      leftMeta: 'FIPS 203 + Argon2id',
-      rightTitle: 'akp-87-jwk.json',
-      rightMeta: 'Zero env vars',
-      left: 'provider: "hybrid-ml-kem-768-v1"\nsalt:     <16 random bytes>\nnonce:    <12 random bytes>\nwrapped:  AES-256-GCM(kek, root, aad)\n\n# KDF domain separation:\nkek = SHA-256(\n  "hekatekey-hybrid-mlkem768:v1:"\n  || Argon2id(passphrase, salt)\n  || ML-KEM-768.Decap(dk, kem_ct)\n)',
-      right: '{\n  "kty": "AKP",\n  "alg": "ML-DSA-87",\n  "use": "sig",\n  "pub": "M9pL2vX7qR4sT8wN1cB5zK3fH6jD"\n}'
-    },
-    mtls: {
-      sentence: 'Mutual TLS binds access and refresh tokens to the SHA-256 thumbprint (cnf.x5t#S256) of the client X.509 certificate.',
-      sentencePt: 'mTLS vincula access e refresh tokens ao thumbprint SHA-256 (cnf.x5t#S256) do certificado X.509 do cliente.',
-      leftTitle: 'bound access_token',
-      leftMeta: 'RFC 8705 · PS256',
-      rightTitle: 'rsa-jwk.json',
-      rightMeta: 'AWS-LC RSA-2048',
-      left: '{\n  "iss": "https://hekatekey.dev",\n  "sub": "wsc_billingService001",\n  "aud": "https://ledger.example.com",\n  "scope": "ledger:write",\n  "cnf": {\n    "x5t#S256": "bwcK0esc3ACC3DB2Y5_lESsXE"\n  }\n}',
-      right: '{\n  "kty": "RSA",\n  "e": "AQAB",\n  "n": "0vx7agoebGcQSuuPiLJXZptN9nndrQmb"\n}'
-    }
+  var AGENT_DPOP_JWK = {
+    kty: 'EC',
+    crv: 'P-256',
+    x: 'f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU',
+    y: 'x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0'
   };
+  var DEFAULT_AKP_JWK = JSON.stringify({
+    kty: 'AKP',
+    alg: 'ML-DSA-65',
+    use: 'sig',
+    pub: '8J4k7h2Q0w9aP3mN6vL1xZ5cB8tR'
+  }, null, 2);
 
   var CLI_SNIPPETS = {
-    cargo: '# 1. Install the standalone binary from crates.io\ncargo install hekatekey\n\n# 2. Configure PostgreSQL (only database_url & optional [smtp])\ncreatedb hekatekey\necho \'database_url = "postgres://localhost/hekatekey"\' > hekatekey.toml\n\n# 3. Initialize operator, org, settings & sealed root key\nhekatekey init\n\n# 4. Serve and open the built-in Admin Console\nhekatekey serve --bind 127.0.0.1:8080\n# -> http://127.0.0.1:8080/console',
-    tls: '# Native TLS 1.3 (AWS-LC with X25519MLKEM768) + optional mTLS\nhekatekey serve \\\n  --bind 0.0.0.0:8443 \\\n  --tls-cert /etc/hekatekey/fullchain.pem \\\n  --tls-key  /etc/hekatekey/privkey.pem \\\n  --tls-client-ca /etc/hekatekey/client-ca.pem \\\n  --unseal-passphrase-file /run/secrets/unseal.txt',
-    seed: '# Unattended first-boot provisioning (hekatekey init --seed seed.toml)\nunseal_passphrase_file = "passphrase.txt"\n\n[operator]\nemail = "ops@example.com"\npassword_file = "operator-password.txt"\n\n[organization]\nname = "Example"\n\n[settings]\nissuer = "https://hekatekey.dev"\nsecureCookies = true\nscopeCatalog = ["reports:read", "reports:write"]\n[settings.tokens]\nsigningAlgorithm = "ML-DSA-65"',
-    axum: '// Cargo.toml: hekatekey-resource = "0.2"\nuse hekatekey_resource::{ResourceServer, ResourceServerConfig};\n\nlet rs = ResourceServer::new(\n    ResourceServerConfig::new(\n        "https://api.example.com",\n        "https://hekatekey.dev",\n    )\n    .require_dpop(true)\n)?;\n\n// Offline JWT (ML-DSA-65 / ES256 / RS256) + DPoP + mTLS verification\nlet app = axum::Router::new()\n    .route("/reports", axum::routing::get(handler))\n    .layer(rs.layer());',
-    docker: '# Start PostgreSQL + Mailpit locally\ndocker compose up -d\n\n# Or build the minimal production container image\ndocker build -t hekatekey/hekatekey:0.2.0 .\ndocker run --rm -p 8080:8080 \\\n  -v "$PWD/hekatekey.toml:/etc/hekatekey/hekatekey.toml:ro" \\\n  hekatekey/hekatekey:0.2.0 serve --config /etc/hekatekey/hekatekey.toml --bind 0.0.0.0:8080'
+    agent: '# 1. Register an AI agent with a human sponsor & hard ceilings (public keys only)\ncurl -sX POST https://auth.acme.com/organizations/current/agents \\\n  -H "Cookie: hekatekey_session=$SESSION" \\\n  -H "Content-Type: application/json" -d \'{\n    "name": "refund-subagent",\n    "sponsorUserId": "0192f000-7000-8000-ada",\n    "scopes": ["invoices:read", "refunds:create"],\n    "resources": ["https://mcp.acme.com/billing"],\n    "mayActFor": "sponsor",\n    "dpopBoundAccessTokens": true,\n    "jwks": { "keys": [{ "kty": "EC", "crv": "P-256", "x": "...", "y": "..." }] }\n  }\'\n\n# 2. RFC 8693 delegated token exchange (narrows scope & records nested act chain)\ncurl -sX POST https://auth.acme.com/oauth/token \\\n  -H "DPoP: $DPOP_PROOF_JWT" \\\n  -d "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \\\n  -d "client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer" \\\n  -d "client_assertion=$PRIVATE_KEY_JWT" \\\n  -d "subject_token=$USER_OR_PARENT_TOKEN" \\\n  -d "subject_token_type=urn:ietf:params:oauth:token-type:access_token" \\\n  -d "resource=https://mcp.acme.com/billing" \\\n  -d "scope=invoices:read"\n\n# 3. Instant one-way kill switch -> 200 OK (status: "disabled") + CAEP/RISC SSF\ncurl -sX POST https://auth.acme.com/organizations/current/agents/$AGENT_ID/disable \\\n  -H "Cookie: hekatekey_session=$SESSION" \\\n  -H "Content-Type: application/json" \\\n  -d \'{"reason":"anomalous refund volume"}\'',
+    ts: '// Zero-dependency TypeScript / Node 20+ SDK for MCP Servers & APIs\n// WebCrypto offline verification: ES256/ES384/RS256/PS256/EdDSA + DPoP + mTLS + act chain\nimport { WindsockResourceServer } from "@hekatekey/resource";\n\nconst rs = new WindsockResourceServer({\n  issuer: "https://auth.acme.com",\n  audience: "https://mcp.acme.com/billing",\n  requireDpop: true,\n});\n\nconst auth = await rs.authenticateRequest({\n  authorization: req.headers.authorization,\n  dpop: req.headers.dpop,\n  method: req.method,\n  url: req.url,\n  requiredScopes: ["invoices:read"],\n});\n\n// Always know BOTH the human authorizer and the acting agent chain:\nconsole.log(auth.sub, auth.claims.act);',
+    axum: '// Cargo.toml: hekatekey-resource = "0.2" (offline ES256 + ML-DSA-65/87 + DPoP + RFC 9728)\nuse std::sync::Arc;\nuse axum::{routing::post, Router};\nuse hekatekey_resource::{DpopMode, ResourceServer, ResourceServerConfig};\nuse hekatekey_resource::axum::{metadata_router, ResourceLayer, Token};\n\nlet mut config = ResourceServerConfig::new(\n    "https://mcp.acme.com/billing",\n    "https://auth.acme.com",\n);\nconfig.dpop = DpopMode::Required;\nlet rs = Arc::new(ResourceServer::new(config)?);\n\nlet app = Router::new()\n    .route("/mcp", post(mcp_handler))\n    .layer(ResourceLayer::new(Arc::clone(&rs)).require_scopes(&["invoices:read"]))\n    .merge(metadata_router(rs)); // RFC 9728 Protected Resource Metadata for MCP clients\n\nasync fn mcp_handler(Token(auth): Token) -> String {\n    format!("human={} actor={:?}", auth.token.sub, auth.token.current_actor())\n}',
+    deploy: '# Run locally in 60 seconds\ncargo install hekatekey\ncreatedb hekatekey\necho \'database_url = "postgres://localhost/hekatekey"\' > hekatekey.toml\nwindsock init --hybrid-mlkem768\nwindsock serve --bind 127.0.0.1:8080\n\n# Or deploy multi-arch GHCR image to Kubernetes via Helm\ndocker pull ghcr.io/hekatekey/hekatekey:0.2.0\nhelm install hekatekey ./deploy/helm/hekatekey \\\n  --set configSecretName=hekatekey-config \\\n  --set metrics.scrape=true',
+    kms: '# hekatekey.toml — zero env vars, auto-unseal via AWS KMS or Vault Transit\ndatabase_url = "postgres://hekatekey@db.internal/hekatekey?sslmode=verify-full"\n\n[unseal.aws_kms]\nregion = "us-east-1"\nkey_id = "alias/hekatekey-root"\ncredentials_file = "/run/secrets/aws-kms.toml"\n\n# Or HashiCorp Vault Transit:\n# [unseal.vault_transit]\n# address = "https://vault.internal:8200"\n# key_name = "hekatekey-root"\n# token_file = "/run/secrets/vault-token"'
   };
+  var CLI_LANG = { agent: 'bash', ts: 'rust', axum: 'rust', deploy: 'bash', kms: 'toml' };
 
   function b64url(bytes) {
     var bin = '';
@@ -959,7 +1149,8 @@ cargo tree -i crypto-bigint # not in Cargo.lock</pre>
 
   async function computeRfc7638(rawJson) {
     var jwk;
-    try { jwk = JSON.parse(rawJson); } catch (e) { return { ok: false, msg: 'Invalid JSON: ' + e.message }; }
+    try { jwk = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson; }
+    catch (e) { return { ok: false, msg: 'Invalid JSON: ' + e.message }; }
     if (!jwk || typeof jwk !== 'object') return { ok: false, msg: 'JWK must be a JSON object' };
     var privKeys = ['d', 'p', 'q', 'dp', 'dq', 'qi', 'k', 'priv'];
     for (var i = 0; i < privKeys.length; i++) {
@@ -968,99 +1159,364 @@ cargo tree -i crypto-bigint # not in Cargo.lock</pre>
       }
     }
     var canonical;
-    if (jwk.kty === 'AKP' && jwk.alg && jwk.pub) {
-      canonical = JSON.stringify({ alg: jwk.alg, kty: 'AKP', pub: jwk.pub });
-    } else if (jwk.kty === 'EC' && jwk.crv && jwk.x && jwk.y) {
-      canonical = JSON.stringify({ crv: jwk.crv, kty: 'EC', x: jwk.x, y: jwk.y });
-    } else if (jwk.kty === 'RSA' && jwk.e && jwk.n) {
-      canonical = JSON.stringify({ e: jwk.e, kty: 'RSA', n: jwk.n });
-    } else if (jwk.kty === 'OKP' && jwk.crv && jwk.x) {
-      canonical = JSON.stringify({ crv: jwk.crv, kty: 'OKP', x: jwk.x });
-    } else {
-      return { ok: false, msg: 'Missing required members for kty="' + (jwk.kty || '?') + '"' };
-    }
+    if (jwk.kty === 'AKP' && jwk.alg && jwk.pub) canonical = JSON.stringify({ alg: jwk.alg, kty: 'AKP', pub: jwk.pub });
+    else if (jwk.kty === 'EC' && jwk.crv && jwk.x && jwk.y) canonical = JSON.stringify({ crv: jwk.crv, kty: 'EC', x: jwk.x, y: jwk.y });
+    else if (jwk.kty === 'RSA' && jwk.e && jwk.n) canonical = JSON.stringify({ e: jwk.e, kty: 'RSA', n: jwk.n });
+    else if (jwk.kty === 'OKP' && jwk.crv && jwk.x) canonical = JSON.stringify({ crv: jwk.crv, kty: 'OKP', x: jwk.x });
+    else return { ok: false, msg: 'Missing required members for kty="' + (jwk.kty || '?') + '"' };
     var digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical));
-    var kid = b64url(new Uint8Array(digest));
-    return { ok: true, kid: kid, kty: jwk.kty, alg: jwk.alg || jwk.crv || 'RSA' };
+    return { ok: true, kid: b64url(new Uint8Array(digest)), kty: jwk.kty };
   }
 
-  var activeCase = 'mldsa';
-  var editMode = false;
+  var activeCase = 'delegation';
+  var delegationMode = 'valid'; // 'valid' | 'escalate' | 'evil_mcp'
+  var killMode = 'active';      // 'active' | 'killed' | 'sponsor_off'
+  var rarMode = 'pending';      // 'pending' | 'approved' | 'denied'
+  var pqcEdit = false;
+  var pqcRaw = DEFAULT_AKP_JWK;
+  var dpopJktCache = '0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I';
 
-  async function renderCase() {
-    var c = CASES[activeCase];
+  function setVerdict(cls, badgeText, detailText) {
+    var b = document.getElementById('wbBadge');
+    b.className = 'v-badge ' + cls;
+    b.textContent = badgeText;
+    document.getElementById('wbDetail').textContent = detailText;
+  }
+
+  function makeActionBtn(label, cls, fn) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'wb-btn' + (cls ? ' ' + cls : '');
+    b.textContent = label;
+    b.addEventListener('click', fn);
+    return b;
+  }
+
+  async function renderWorkbench() {
     document.querySelectorAll('[data-case]').forEach(function (b) {
       b.setAttribute('aria-selected', String(b.getAttribute('data-case') === activeCase));
     });
-    var lang = window.HekatekeyState ? window.HekatekeyState.getLang() : 'en';
-    var dict = (window.HEKATEKEY_I18N && window.HEKATEKEY_I18N[lang]) || {};
-    var enDict = window.HEKATEKEY_I18N.en;
-    document.getElementById('wbSentence').textContent = dict['wb.s_' + activeCase] || enDict['wb.s_' + activeCase] || c.sentence;
-    document.getElementById('wbLeftTitle').textContent = c.leftTitle;
-    document.getElementById('wbLeftMeta').textContent = c.leftMeta;
-    document.getElementById('wbRightTitle').textContent = c.rightTitle;
-    document.getElementById('wbRightMeta').textContent = c.rightMeta;
-    document.getElementById('wbLeft').textContent = c.left;
-    document.getElementById('wbRight').textContent = c.right;
-    document.getElementById('wbRightEdit').value = c.right;
-    await evaluateJwk(c.right);
-  }
+    var lang = window.WindsockState ? window.WindsockState.getLang() : 'en';
+    var dict = (window.WINDSOCK_I18N && window.WINDSOCK_I18N[lang]) || window.WINDSOCK_I18N.en;
+    document.getElementById('wbSentence').textContent = dict['wb.s_' + activeCase] || window.WINDSOCK_I18N.en['wb.s_' + activeCase];
 
-  async function evaluateJwk(raw) {
-    var res = await computeRfc7638(raw);
-    var badge = document.getElementById('wbBadge');
-    var detail = document.getElementById('wbDetail');
-    if (res.ok) {
-      badge.className = 'v-badge ok';
-      badge.textContent = res.kty + ' valid';
-      detail.textContent = 'RFC 7638 kid: ' + res.kid;
+    var actions = document.getElementById('wbActions');
+    actions.innerHTML = '';
+    var rightPre = document.getElementById('wbRight');
+    var rightEdit = document.getElementById('wbRightEdit');
+    rightPre.hidden = false;
+    rightEdit.hidden = true;
+
+    var t = function (k) { return dict[k] || window.WINDSOCK_I18N.en[k] || k; };
+
+    if (activeCase === 'delegation') {
+      var tp = await computeRfc7638(AGENT_DPOP_JWK);
+      if (tp.ok) dpopJktCache = tp.kid;
+
+      actions.appendChild(makeActionBtn(t('wb.b_valid'), delegationMode === 'valid' ? 'primary' : '', function () { delegationMode = 'valid'; renderWorkbench(); }));
+      actions.appendChild(makeActionBtn(t('wb.b_escalate'), delegationMode === 'escalate' ? 'danger' : '', function () { delegationMode = 'escalate'; renderWorkbench(); }));
+      actions.appendChild(makeActionBtn(t('wb.b_evil'), delegationMode === 'evil_mcp' ? 'danger' : '', function () { delegationMode = 'evil_mcp'; renderWorkbench(); }));
+
+      var reqScope = delegationMode === 'escalate' ? 'invoices:read invoices:delete' : 'invoices:read';
+      var reqRes = delegationMode === 'evil_mcp' ? 'https://evil.example/mcp' : 'https://mcp.acme.com/billing';
+      var leftJson = JSON.stringify({
+        grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+        client_auth: 'private_key_jwt (agt_refund_sub)',
+        subject_token: 'usr_ada (via agt_triage)',
+        resource: reqRes,
+        scope: reqScope,
+        ceiling: {
+          allowed_scopes: ['invoices:read', 'refunds:create'],
+          allowed_resources: ['https://mcp.acme.com/billing']
+        }
+      }, null, 2);
+
+      document.getElementById('wbLeftTitle').textContent = 'POST /oauth/token';
+      document.getElementById('wbLeftMeta').textContent = 'RFC 8693 + 8707';
+      document.getElementById('wbLeft').innerHTML = window.WindsockUI.highlight(leftJson, 'json');
+
+      if (delegationMode === 'valid') {
+        var issued = JSON.stringify({
+          alg: 'ML-DSA-65',
+          typ: 'at+jwt',
+          sub: 'usr_ada',
+          aud: 'https://mcp.acme.com/billing',
+          scope: 'invoices:read',
+          act: {
+            sub: 'agt_refund_sub',
+            kind: 'agent',
+            act: { sub: 'agt_triage', kind: 'agent' }
+          },
+          cnf: { jkt: dpopJktCache }
+        }, null, 2);
+        document.getElementById('wbRightTitle').textContent = 'issued delegated jwt';
+        document.getElementById('wbRightMeta').textContent = 'DPoP + act chain';
+        rightPre.innerHTML = window.WindsockUI.highlight(issued, 'json');
+        setVerdict('ok', '200 issued', 'Narrowed scope & nested act · DPoP jkt: ' + dpopJktCache.slice(0, 18) + '…');
+      } else if (delegationMode === 'escalate') {
+        var errScope = JSON.stringify({
+          error: 'invalid_scope',
+          rule: 'NarrowingError::ScopeOverActorCeiling',
+          requested: ['invoices:read', 'invoices:delete'],
+          agent_ceiling: ['invoices:read', 'refunds:create'],
+          impersonation: 'refused_by_default'
+        }, null, 2);
+        document.getElementById('wbRightTitle').textContent = '400 policy refusal';
+        document.getElementById('wbRightMeta').textContent = 'delegation.rs';
+        rightPre.innerHTML = window.WindsockUI.highlight(errScope, 'json');
+        setVerdict('err', 'rejected', 'ScopeOverActorCeiling — prompt injection blocked before minting');
+      } else {
+        var errTarget = JSON.stringify({
+          error: 'invalid_target',
+          rule: 'NarrowingError::UnknownTarget',
+          requested_resource: 'https://evil.example/mcp',
+          allowed_resources: ['https://mcp.acme.com/billing']
+        }, null, 2);
+        document.getElementById('wbRightTitle').textContent = '400 policy refusal';
+        document.getElementById('wbRightMeta').textContent = 'RFC 8707 ceiling';
+        rightPre.innerHTML = window.WindsockUI.highlight(errTarget, 'json');
+        setVerdict('err', 'rejected', 'UnknownTarget — unauthorized MCP server pivot blocked');
+      }
+    } else if (activeCase === 'killswitch') {
+      actions.appendChild(makeActionBtn(t('wb.b_active'), killMode === 'active' ? 'ok' : '', function () { killMode = 'active'; renderWorkbench(); }));
+      actions.appendChild(makeActionBtn(t('wb.b_kill'), killMode === 'killed' ? 'danger' : '', function () { killMode = 'killed'; renderWorkbench(); }));
+      actions.appendChild(makeActionBtn(t('wb.b_sponsor'), killMode === 'sponsor_off' ? 'danger' : '', function () { killMode = 'sponsor_off'; renderWorkbench(); }));
+
+      var agentState = JSON.stringify({
+        agent_id: '0192f000-7000-8000-agt1',
+        name: 'refund-subagent',
+        sponsor_user_id: 'usr_ada (ada@acme.com)',
+        sponsor_active: killMode !== 'sponsor_off',
+        status: killMode === 'killed' ? 'disabled (irreversible)' : 'active',
+        auth_method: 'private_key_jwt + DPoP',
+        may_act_for: 'sponsor',
+        expires_at: '2027-03-24T00:00:00Z'
+      }, null, 2);
+
+      document.getElementById('wbLeftTitle').textContent = 'agent principal';
+      document.getElementById('wbLeftMeta').textContent = 'agent.rs';
+      document.getElementById('wbLeft').innerHTML = window.WindsockUI.highlight(agentState, 'json');
+
+      if (killMode === 'active') {
+        var okOut = JSON.stringify({
+          own_token: 'ACTIVE (DPoP bound)',
+          delegated_chains: 'ACTIVE (usr_ada -> refund-subagent)',
+          introspect: { active: true, kind: 'agent', sponsor_active: true },
+          ssf_signal: 'none'
+        }, null, 2);
+        document.getElementById('wbRightTitle').textContent = 'live enforcement';
+        document.getElementById('wbRightMeta').textContent = 'healthy';
+        rightPre.innerHTML = window.WindsockUI.highlight(okOut, 'json');
+        setVerdict('ok', 'active', 'Sponsor active · agent & delegated tokens honored');
+      } else if (killMode === 'killed') {
+        var killOut = JSON.stringify({
+          http: '200 OK { status: "disabled", disabledReason: "anomalous refund volume" }',
+          issuer_and_introspection: '401 invalid_token (immediate across agent + delegated chains)',
+          ssf_events: ['caep/session-revoked', 'risc/account-disabled'],
+          offline_jwt: 'bounded by short exp TTL (or immediate via SSF receiver)'
+        }, null, 2);
+        document.getElementById('wbRightTitle').textContent = 'cascade cutoff';
+        document.getElementById('wbRightMeta').textContent = '200 OK · CAEP + RISC';
+        rightPre.innerHTML = window.WindsockUI.highlight(killOut, 'json');
+        setVerdict('err', 'killed', '200 OK disabled · introspection & CAEP/RISC SSF immediate; offline JWT ≤ exp');
+      } else {
+        var spOut = JSON.stringify({
+          trigger: 'SCIM 2.0 PATCH /Users/usr_ada { active: false }',
+          token_endpoint: '401 invalid_client',
+          error_description: 'this agent is disabled or expired, or its sponsor is no longer a member',
+          ssf_events: ['risc/account-disabled', 'caep/session-revoked']
+        }, null, 2);
+        document.getElementById('wbRightTitle').textContent = 'orphan bot defense';
+        document.getElementById('wbRightMeta').textContent = 'agent_routes.rs';
+        rightPre.innerHTML = window.WindsockUI.highlight(spOut, 'json');
+        setVerdict('err', '401 invalid_client', 'Sponsor offboarded — zero orphan agents allowed to mint or exchange');
+      }
+    } else if (activeCase === 'rar') {
+      actions.appendChild(makeActionBtn(t('wb.b_pending'), rarMode === 'pending' ? 'primary' : '', function () { rarMode = 'pending'; renderWorkbench(); }));
+      actions.appendChild(makeActionBtn(t('wb.b_approve'), rarMode === 'approved' ? 'ok' : '', function () { rarMode = 'approved'; renderWorkbench(); }));
+      actions.appendChild(makeActionBtn(t('wb.b_deny'), rarMode === 'denied' ? 'danger' : '', function () { rarMode = 'denied'; renderWorkbench(); }));
+
+      var rarReq = JSON.stringify({
+        endpoint: 'POST /oauth/bc-authorize',
+        agent: 'agt_refund_sub (private_key_jwt)',
+        login_hint: 'ada@acme.com',
+        binding_message: '4829',
+        authorization_details: [{
+          type: 'payment_initiation',
+          amount: { currency: 'EUR', value: '250.00' },
+          creditor_iban: 'DE89370400440532013000'
+        }]
+      }, null, 2);
+      document.getElementById('wbLeftTitle').textContent = 'ciba + rar request';
+      document.getElementById('wbLeftMeta').textContent = 'RFC 9396';
+      document.getElementById('wbLeft').innerHTML = window.WindsockUI.highlight(rarReq, 'json');
+
+      if (rarMode === 'pending') {
+        var pendOut = JSON.stringify({
+          status: 'authorization_pending',
+          approval_page: 'https://auth.acme.com/approve/0192f000',
+          ui_security: 'Zero-JS · frame-ancestors none',
+          binding_code: '4829',
+          token_minted: false
+        }, null, 2);
+        document.getElementById('wbRightTitle').textContent = 'waiting for human';
+        document.getElementById('wbRightMeta').textContent = 'CIBA poll/push';
+        rightPre.innerHTML = window.WindsockUI.highlight(pendOut, 'json');
+        setVerdict('warn', 'pending', 'Paused — waiting for sponsor approval on Zero-JS /approve/{id}');
+      } else if (rarMode === 'approved') {
+        var appOut = JSON.stringify({
+          alg: 'ML-DSA-65',
+          typ: 'at+jwt',
+          sub: 'usr_ada',
+          act: { sub: 'agt_refund_sub', kind: 'agent' },
+          authorization_details: [{
+            type: 'payment_initiation',
+            amount: { currency: 'EUR', value: '250.00' }
+          }],
+          cnf: { jkt: dpopJktCache },
+          single_use: true
+        }, null, 2);
+        document.getElementById('wbRightTitle').textContent = 'approved token';
+        document.getElementById('wbRightMeta').textContent = 'ML-DSA-65 + DPoP';
+        rightPre.innerHTML = window.WindsockUI.highlight(appOut, 'json');
+        setVerdict('ok', 'approved', 'Human confirmed 4829 · scoped ML-DSA-65 token minted');
+      } else {
+        var denOut = JSON.stringify({
+          error: 'access_denied',
+          error_description: 'sponsor rejected payment_initiation (EUR 250.00)',
+          audit_event: 'ciba.request.denied',
+          token_minted: false
+        }, null, 2);
+        document.getElementById('wbRightTitle').textContent = '403 denied';
+        document.getElementById('wbRightMeta').textContent = 'audited';
+        rightPre.innerHTML = window.WindsockUI.highlight(denOut, 'json');
+        setVerdict('err', 'denied', 'access_denied — human sponsor blocked the autonomous transfer');
+      }
     } else {
-      badge.className = 'v-badge err';
-      badge.textContent = 'rejected';
-      detail.textContent = res.msg;
+      // Tab 4: Live editable PQC AKP JWK + WebCrypto SHA-256 RFC 7638 kid
+      actions.appendChild(makeActionBtn(pqcEdit ? t('wb.b_view') : t('wb.b_edit'), pqcEdit ? 'primary' : '', function () {
+        if (pqcEdit) pqcRaw = rightEdit.value;
+        pqcEdit = !pqcEdit;
+        renderWorkbench();
+      }));
+      if (pqcEdit) {
+        actions.appendChild(makeActionBtn(t('wb.b_compute'), 'ok', function () {
+          pqcRaw = rightEdit.value;
+          renderWorkbench();
+        }));
+      }
+      var res = await computeRfc7638(pqcRaw);
+      var jwtView = JSON.stringify({
+        alg: 'ML-DSA-65',
+        typ: 'at+jwt',
+        kid: res.ok ? res.kid : 'invalid-jwk',
+        sub: 'usr_ada',
+        act: { sub: 'agt_refund_sub', kind: 'agent' },
+        aud: 'https://mcp.acme.com/billing'
+      }, null, 2);
+      document.getElementById('wbLeftTitle').textContent = 'pqc agent token';
+      document.getElementById('wbLeftMeta').textContent = 'FIPS 204 ML-DSA-65';
+      document.getElementById('wbLeft').innerHTML = window.WindsockUI.highlight(jwtView, 'json');
+      document.getElementById('wbRightTitle').textContent = 'akp-jwk.json';
+      document.getElementById('wbRightMeta').textContent = 'Live WebCrypto SHA-256';
+      rightEdit.value = pqcRaw;
+      rightPre.hidden = pqcEdit;
+      rightEdit.hidden = !pqcEdit;
+      rightPre.innerHTML = window.WindsockUI.highlight(pqcRaw, 'json');
+      if (res.ok) setVerdict('ok', res.kty + ' valid', 'RFC 7638 kid: ' + res.kid);
+      else setVerdict('err', 'rejected', res.msg);
     }
   }
 
   document.querySelectorAll('[data-case]').forEach(function (btn) {
     btn.addEventListener('click', function () {
       activeCase = btn.getAttribute('data-case');
-      editMode = false;
-      syncEditMode();
-      renderCase();
+      pqcEdit = false;
+      renderWorkbench();
     });
   });
 
-  function syncEditMode() {
-    document.getElementById('wbRight').hidden = editMode;
-    document.getElementById('wbRightEdit').hidden = !editMode;
-    document.getElementById('wbRunBtn').hidden = !editMode;
-    var lang = window.HekatekeyState ? window.HekatekeyState.getLang() : 'en';
-    var dict = (window.HEKATEKEY_I18N && window.HEKATEKEY_I18N[lang]) || window.HEKATEKEY_I18N.en;
-    document.getElementById('wbEditBtn').textContent = editMode ? (dict['wb.done'] || 'View formatted') : (dict['wb.edit'] || 'Edit JWK');
-  }
-
-  document.getElementById('wbEditBtn').addEventListener('click', function () {
-    editMode = !editMode;
-    if (!editMode) {
-      var val = document.getElementById('wbRightEdit').value;
-      document.getElementById('wbRight').textContent = val;
-      evaluateJwk(val);
-    }
-    syncEditMode();
-    renderCase();
+  // Syntax highlight static code blocks
+  document.querySelectorAll('pre[data-hl]').forEach(function (pre) {
+    pre.innerHTML = window.WindsockUI.highlight(pre.textContent, pre.getAttribute('data-hl'));
   });
 
-  document.getElementById('wbRunBtn').addEventListener('click', function () {
-    evaluateJwk(document.getElementById('wbRightEdit').value);
+  // Interactive Product Preview (#preview)
+  var pvViewport = document.getElementById('pvViewport');
+  document.querySelectorAll('[data-pv]').forEach(function (tab) {
+    tab.addEventListener('click', function () {
+      var key = tab.getAttribute('data-pv');
+      document.querySelectorAll('[data-pv]').forEach(function (t) {
+        t.setAttribute('aria-selected', String(t.getAttribute('data-pv') === key));
+      });
+      document.querySelectorAll('[data-pv-panel]').forEach(function (p) {
+        p.hidden = p.getAttribute('data-pv-panel') !== key;
+      });
+    });
+  });
+  document.getElementById('pvThemeToggle').addEventListener('click', function () {
+    var next = pvViewport.getAttribute('data-pv-mode') === 'dark' ? 'light' : 'dark';
+    pvViewport.setAttribute('data-pv-mode', next);
+  });
+  var pvKilled = false;
+  document.getElementById('pvKillBtn').addEventListener('click', function () {
+    pvKilled = !pvKilled;
+    var badge = document.getElementById('pvAgentStatus');
+    var btn = document.getElementById('pvKillBtn');
+    var l = window.WindsockState ? window.WindsockState.getLang() : 'en';
+    var d = (window.WINDSOCK_I18N && window.WINDSOCK_I18N[l]) || window.WINDSOCK_I18N.en;
+    badge.textContent = pvKilled ? 'DISABLED · 200 OK + SSF' : 'ACTIVE · DPoP';
+    badge.classList.toggle('dead', pvKilled);
+    btn.textContent = pvKilled ? (d['pv.btnReset'] || 'Reset demo') : (d['pv.btnKill'] || 'Kill Switch');
+  });
+
+  // Interactive RAR Approval buttons in #preview Tab 1
+  var pvRarActions = document.getElementById('pvRarActions');
+  var pvRarStatus = document.getElementById('pvRarStatus');
+  var pvRarStatusText = document.getElementById('pvRarStatusText');
+  function setPvRarState(state) {
+    if (state === 'reset') {
+      pvRarActions.hidden = false;
+      pvRarStatus.hidden = true;
+      pvRarStatus.className = 'pv-rar-status';
+      return;
+    }
+    pvRarActions.hidden = true;
+    pvRarStatus.hidden = false;
+    if (state === 'approved') {
+      pvRarStatus.className = 'pv-rar-status ok';
+      pvRarStatusText.textContent = '✓ APPROVED · ML-DSA-65 single-use token minted';
+    } else {
+      pvRarStatus.className = 'pv-rar-status err';
+      pvRarStatusText.textContent = '✕ DENIED · access_denied logged to audit trail';
+    }
+  }
+  document.getElementById('pvApproveBtn').addEventListener('click', function () { setPvRarState('approved'); });
+  document.getElementById('pvDenyBtn').addEventListener('click', function () { setPvRarState('denied'); });
+  document.getElementById('pvRarResetBtn').addEventListener('click', function () { setPvRarState('reset'); });
+
+  // Mobile nav drawer
+  var mobileMenuBtn = document.getElementById('mobileMenuBtn');
+  var mobileDrawer = document.getElementById('mobileDrawer');
+  mobileMenuBtn.addEventListener('click', function () {
+    var open = mobileDrawer.hidden;
+    mobileDrawer.hidden = !open;
+    mobileMenuBtn.setAttribute('aria-expanded', String(open));
+  });
+  mobileDrawer.querySelectorAll('a').forEach(function (a) {
+    a.addEventListener('click', function () {
+      mobileDrawer.hidden = true;
+      mobileMenuBtn.setAttribute('aria-expanded', 'false');
+    });
   });
 
   // Quickstart tabs
-  var activeCli = 'cargo';
+  var activeCli = 'agent';
   function renderCli() {
     document.querySelectorAll('[data-cli]').forEach(function (b) {
       b.setAttribute('aria-selected', String(b.getAttribute('data-cli') === activeCli));
     });
-    document.getElementById('cliPre').textContent = CLI_SNIPPETS[activeCli];
+    document.getElementById('cliPre').innerHTML = window.WindsockUI.highlight(CLI_SNIPPETS[activeCli], CLI_LANG[activeCli] || 'bash');
   }
   document.querySelectorAll('[data-cli]').forEach(function (btn) {
     btn.addEventListener('click', function () {
@@ -1069,17 +1525,20 @@ cargo tree -i crypto-bigint # not in Cargo.lock</pre>
     });
   });
   document.getElementById('cliCopy').addEventListener('click', function (e) {
-    navigator.clipboard.writeText(CLI_SNIPPETS[activeCli]);
+    window.WindsockUI.copyText(CLI_SNIPPETS[activeCli]);
     var orig = e.target.textContent;
     e.target.textContent = '✓';
+    var l = window.WindsockState.getLang();
+    window.WindsockUI.toast((window.WindsockUI.COPY_LABEL[l] || window.WindsockUI.COPY_LABEL.en).copied);
     setTimeout(function () { e.target.textContent = orig; }, 1400);
   });
-
   document.querySelectorAll('[data-copy]').forEach(function (btn) {
     btn.addEventListener('click', function () {
-      navigator.clipboard.writeText(btn.getAttribute('data-copy'));
+      window.WindsockUI.copyText(btn.getAttribute('data-copy'));
       var orig = btn.textContent;
       btn.textContent = '✓';
+      var l = window.WindsockState.getLang();
+      window.WindsockUI.toast((window.WindsockUI.COPY_LABEL[l] || window.WindsockUI.COPY_LABEL.en).copied);
       setTimeout(function () { btn.textContent = orig; }, 1400);
     });
   });
@@ -1089,7 +1548,7 @@ cargo tree -i crypto-bigint # not in Cargo.lock</pre>
   document.getElementById('openFlowModal').addEventListener('click', function () { modal.showModal(); });
   document.getElementById('closeFlowModal').addEventListener('click', function () { modal.close(); });
 
-  // Theme & 7-Language Popover wired to HekatekeyState
+  // Theme & 7-Language Popover
   var langTrigger = document.getElementById('langTrigger');
   var langPopover = document.getElementById('langPopover');
   var langCode = document.getElementById('langCode');
@@ -1097,8 +1556,8 @@ cargo tree -i crypto-bigint # not in Cargo.lock</pre>
   var themeIcon = document.getElementById('themeIcon');
 
   function applyI18n(lang) {
-    var dict = (window.HEKATEKEY_I18N && window.HEKATEKEY_I18N[lang]) || {};
-    var en = window.HEKATEKEY_I18N.en;
+    var dict = (window.WINDSOCK_I18N && window.WINDSOCK_I18N[lang]) || {};
+    var en = window.WINDSOCK_I18N.en;
     document.querySelectorAll('[data-i18n]').forEach(function (el) {
       var k = el.getAttribute('data-i18n');
       var val = dict[k] || en[k];
@@ -1108,11 +1567,11 @@ cargo tree -i crypto-bigint # not in Cargo.lock</pre>
     document.querySelectorAll('[data-set-lang]').forEach(function (btn) {
       btn.setAttribute('aria-pressed', String(btn.getAttribute('data-set-lang') === lang));
     });
-    syncEditMode();
-    renderCase();
+    renderWorkbench();
   }
 
   function applyThemeIcon(mode) {
+    if (pvViewport) pvViewport.setAttribute('data-pv-mode', mode);
     themeIcon.innerHTML = mode === 'dark'
       ? '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>'
       : '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>';
@@ -1132,23 +1591,19 @@ cargo tree -i crypto-bigint # not in Cargo.lock</pre>
   });
   document.querySelectorAll('[data-set-lang]').forEach(function (btn) {
     btn.addEventListener('click', function () {
-      window.HekatekeyState.setLang(btn.getAttribute('data-set-lang'));
+      window.WindsockState.setLang(btn.getAttribute('data-set-lang'));
       langPopover.hidden = true;
       langTrigger.setAttribute('aria-expanded', 'false');
     });
   });
   themeToggle.addEventListener('click', function () {
-    var next = window.HekatekeyState.getTheme() === 'dark' ? 'light' : 'dark';
-    window.HekatekeyState.setTheme(next);
+    var next = window.WindsockState.getTheme() === 'dark' ? 'light' : 'dark';
+    window.WindsockState.setTheme(next);
   });
 
-  window.HekatekeyState.subscribe({
-    onLang: applyI18n,
-    onTheme: applyThemeIcon
-  });
-  applyI18n(window.HekatekeyState.getLang());
-  applyThemeIcon(window.HekatekeyState.getTheme());
-  renderCase();
+  window.WindsockState.subscribe({ onLang: applyI18n, onTheme: applyThemeIcon });
+  applyI18n(window.WindsockState.getLang());
+  applyThemeIcon(window.WindsockState.getTheme());
   renderCli();
 })();
 </script>

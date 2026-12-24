@@ -1,5 +1,6 @@
-// Interactive <hekatekey-architecture> Web Component for hekatekey.dev
-// Full 7-language support (en, pt, es, fr, de, ja, zh) + light/dark sync via HekatekeyState.
+// Interactive <windsock-architecture> Web Component for windsock.psefia.com
+// 7-stage AI Agent Authentication, Delegation, Kill Switch & Post-Quantum Lifecycle.
+// Full 7-language support (en, pt, es, fr, de, ja, zh) + light/dark sync via WindsockState.
 (function () {
   'use strict';
 
@@ -15,223 +16,223 @@
 
   var STEPS = [
     {
-      id: 'tls',
+      id: 'register',
       num: '01',
-      label: 'TLS 1.3 PQC',
-      nodes: ['client', 'tls'],
-      edges: ['e-client-tls'],
-      tag: 'FIPS 203 · X25519MLKEM768',
+      label: 'Agent + Sponsor',
+      nodes: ['client', 'server', 'postgres'],
+      edges: ['e-client-tls', 'e-tls-server', 'e-server-pg'],
+      tag: 'No Shared Secret · Human Sponsor',
       title: {
-        en: 'Hybrid Post-Quantum Transport',
-        pt: 'Transporte Híbrido Pós-Quântico',
-        es: 'Transporte Híbrido Poscuántico',
-        fr: 'Transport Hybride Post-Quantique',
-        de: 'Hybrider Post-Quanten-Transport',
-        ja: 'ハイブリッド耐量子トランスポート',
-        zh: '混合后量子传输层'
+        en: 'Register Agent Bound to a Human Sponsor',
+        pt: 'Registro de Agente com Sponsor Humano',
+        es: 'Registro de Agente con Sponsor Humano',
+        fr: 'Enregistrement d’Agent lié à un Parrain Humain',
+        de: 'Agent-Registrierung mit menschlichem Sponsor',
+        ja: '人間スポンサー紐付きエージェント登録',
+        zh: '绑定人类担保人的智能体注册'
       },
       desc: {
-        en: 'Every connection terminates on rustls 0.23.49 + aws-lc-rs with X25519MLKEM768 hybrid key exchange. Mutual TLS optionally requests client certificates without blocking browser sign-ins.',
-        pt: 'Cada conexão termina em rustls 0.23.49 + aws-lc-rs com troca híbrida X25519MLKEM768. mTLS solicita certificados de cliente sem bloquear logins de navegador.',
-        es: 'Cada conexión termina en rustls 0.23.49 + aws-lc-rs con intercambio híbrido X25519MLKEM768. mTLS solicita certificados de cliente sin bloquear accesos de navegador.',
-        fr: 'Chaque connexion se termine sur rustls 0.23.49 + aws-lc-rs avec échange hybride X25519MLKEM768. mTLS demande des certificats client sans bloquer la connexion navigateur.',
-        de: 'Jede Verbindung endet auf rustls 0.23.49 + aws-lc-rs mit hybridem X25519MLKEM768-Schlüsselaustausch. Optionales mTLS fordert Client-Zertifikate an, ohne Browser-Logins zu blockieren.',
-        ja: 'すべての接続はX25519MLKEM768対応のrustls 0.23.49 + aws-lc-rsで終端されます。mTLSはブラウザログインを妨げずにクライアント証明書を要求できます。',
-        zh: '所有连接均在支持 X25519MLKEM768 的 rustls 0.23.49 + aws-lc-rs 上终止。双向 TLS 可按需请求客户端证书而不阻断浏览器登录。'
+        en: 'POST /organizations/current/agents creates an agent principal with public keys only (private_key_jwt + DPoP), hard allowed_scopes and allowed_resources ceilings, an expiry, and an accountable sponsor_user_id.',
+        pt: 'POST /organizations/current/agents cria um principal de agente apenas com chaves públicas (private_key_jwt + DPoP), tetos rígidos de escopos e recursos, expiração e sponsor_user_id responsável.',
+        es: 'POST /organizations/current/agents registra un agente solo con claves públicas (private_key_jwt + DPoP), límites estrictos de alcance/recursos, caducidad y sponsor_user_id.',
+        fr: 'POST /organizations/current/agents crée un agent avec clés publiques uniquement (private_key_jwt + DPoP), plafonds stricts, expiration et sponsor_user_id.',
+        de: 'POST /organizations/current/agents registriert einen Agenten nur mit Public Keys (private_key_jwt + DPoP), harten Grenzen, Ablauf und sponsor_user_id.',
+        ja: 'POST /organizations/current/agentsで公開鍵のみ（private_key_jwt + DPoP）、スコープ/リソース上限、期限、人間sponsor_user_id付きで登録します。',
+        zh: '通过 POST /organizations/current/agents 仅注册公钥（private_key_jwt + DPoP）、硬性权限与目标上限、有效期及人类担保人 sponsor_user_id。'
       },
-      file: 'crates/hekatekey-server/src/mtls/tls.rs',
-      code: '// hekatekey serve --tls-cert cert.pem --tls-key key.pem\nrustls::crypto::aws_lc_rs::default_provider()\n    .install_default();\n// Negotiated KEX: X25519MLKEM768 (FIPS 203)\n// Optional client cert -> RFC 8705 cnf.x5t#S256'
+      file: 'crates/hekatekey-identity/src/agent.rs',
+      code: 'POST /organizations/current/agents\n{\n  "name": "refund-subagent",\n  "sponsorUserId": "0192f000-7000-8000-ada",\n  "scopes": ["invoices:read", "refunds:create"],\n  "resources": ["https://mcp.acme.com/billing"],\n  "mayActFor": "sponsor",\n  "dpopBoundAccessTokens": true,\n  "jwks": { "keys": [{ "kty": "EC", "crv": "P-256", "x": "...", "y": "..." }] }\n}'
     },
     {
-      id: 'par',
+      id: 'exchange',
       num: '02',
-      label: 'OAuth 2.1 / PAR',
-      nodes: ['client', 'tls', 'server'],
-      edges: ['e-client-tls', 'e-tls-server'],
-      tag: 'RFC 9126 · FAPI 2.0',
+      label: 'RFC 8693 Act Chain',
+      nodes: ['client', 'tls', 'server', 'identity'],
+      edges: ['e-client-tls', 'e-tls-server', 'e-server-identity'],
+      tag: 'RFC 8693 · Monotonic Narrowing',
       title: {
-        en: 'Pushed Authorization & Strict Validation',
-        pt: 'PAR e Validação Estrita FAPI 2.0',
-        es: 'PAR y Validación Estricta FAPI 2.0',
-        fr: 'PAR & Validation Stricte FAPI 2.0',
-        de: 'Pushed Authorization & FAPI 2.0 Prüfung',
-        ja: 'PARと厳格なFAPI 2.0検証',
-        zh: '推送授权请求与 FAPI 2.0 严格校验'
+        en: 'Delegated Token Exchange & Blast-Radius Ceilings',
+        pt: 'Troca de Token Delegada e Teto de Escopo',
+        es: 'Intercambio Delegado y Límites de Alcance',
+        fr: 'Échange Délégué & Plafonds de Portée',
+        de: 'Delegierter Token-Exchange & Scope-Grenzen',
+        ja: 'RFC 8693 委任交換とスコープ上限',
+        zh: 'RFC 8693 委派交换与爆炸半径上限'
       },
       desc: {
-        en: 'Clients push signed request objects to POST /oauth/par with PKCE S256 and private_key_jwt or mTLS. Browser flows run on zero-JS, strict-CSP Hekatekey pages bound to the initiating browser.',
-        pt: 'Clientes enviam request objects assinados para POST /oauth/par com PKCE S256 e private_key_jwt ou mTLS. Fluxos de navegador rodam em páginas Hekatekey zero-JS com CSP estrito.',
-        es: 'Los clientes envían request objects firmados a POST /oauth/par con PKCE S256 y private_key_jwt o mTLS. El navegador usa páginas Hekatekey sin JS y CSP estricto.',
-        fr: 'Les clients poussent des request objects signés vers POST /oauth/par avec PKCE S256 et private_key_jwt ou mTLS. Les pages Hekatekey sont sans JS avec CSP strict.',
-        de: 'Clients senden signierte Request-Objekte an POST /oauth/par mit PKCE S256 und private_key_jwt oder mTLS. Browser-Flows nutzen Zero-JS-Hekatekey-Seiten mit strikter CSP.',
-        ja: 'クライアントは署名済みRequest ObjectをPKCE S256およびprivate_key_jwt/mTLSでPOST /oauth/parへ送信します。ブラウザ画面はZero-JSかつ厳格なCSPで動作します。',
-        zh: '客户端通过 PKCE S256 与 private_key_jwt 或 mTLS 向 POST /oauth/par 推送签名请求对象；浏览器流程运行在零 JS、严格 CSP 的 Hekatekey 页面上。'
+        en: 'hekatekey-identity checks the sponsor is still active, narrows scopes & RFC 8707 audiences monotonically against the agent ceiling, refuses impersonation, and nests every hop in the JWT act claim.',
+        pt: 'hekatekey-identity confirma que o sponsor segue ativo, estreita escopos e audiências RFC 8707 sob o teto do agente, recusa impersonation e aninha cada salto no claim act.',
+        es: 'hekatekey-identity valida que el sponsor sigue activo, estrecha alcances y audiencias RFC 8707 bajo el techo del agente, rechaza suplantación y anida el claim act.',
+        fr: 'hekatekey-identity vérifie que le parrain est actif, restreint portées et audiences RFC 8707, refuse l’usurpation et imbrique chaque saut dans act.',
+        de: 'hekatekey-identity prüft den aktiven Sponsor, verengt Scopes und RFC-8707-Ziele streng monoton, verbietet Impersonation und verschachtelt jeden Hop im act-Claim.',
+        ja: 'hekatekey-identityがスポンサー有効性を確認し、スコープとRFC 8707対象を単調縮小、なりすましを拒否してactチェーンをJWTへ記録します。',
+        zh: 'hekatekey-identity 校验担保人仍处于活跃状态，按上限单调收窄权限与 RFC 8707 目标，默认拒绝冒充，并将每一跳嵌套写入 act 声明。'
       },
-      file: 'crates/hekatekey-server/src/oauth/authorize/parse.rs',
-      code: 'POST /oauth/par HTTP/2\nclient_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer\ncode_challenge_method=S256\nresource=https://api.example.com\n\n-> 201 { "request_uri": "urn:ietf:params:oauth:request_uri:...", "expires_in": 60 }'
+      file: 'crates/hekatekey-identity/src/delegation.rs',
+      code: '// crates/hekatekey-identity/src/delegation.rs\nlet scopes = narrow_scopes(requested, &subject_scopes, &[&agent.allowed_scopes])?;\n// -> Err(ScopeOverActorCeiling) if prompt injection requests wider scope!\n// Minted JWT carries nested act:\n// "sub": "usr_ada",\n// "act": { "sub": "agt_refund_sub", "act": { "sub": "agt_triage" } }'
     },
     {
-      id: 'seal',
+      id: 'rar',
       num: '03',
-      label: 'ML-KEM-768 Seal',
-      nodes: ['server', 'identity', 'postgres'],
-      edges: ['e-server-identity', 'e-identity-pg'],
-      tag: 'FIPS 203 · AES-256-GCM',
+      label: 'CIBA + RAR Gate',
+      nodes: ['client', 'server', 'identity', 'postgres'],
+      edges: ['e-client-tls', 'e-tls-server', 'e-server-identity', 'e-identity-pg'],
+      tag: 'RFC 9396 RAR · Human-in-the-Loop',
       title: {
-        en: 'Sealed Root Key & Envelope Encryption',
-        pt: 'Chave Raiz Selada e Envelopamento',
-        es: 'Clave Raíz Sellada y Cifrado por Sobre',
-        fr: 'Clé Racine Scellée & Chiffrement Enveloppe',
-        de: 'Versiegelter Root-Key & Envelope-Verschlüsselung',
-        ja: 'ルート鍵シールとエンベロープ暗号化',
-        zh: '封装根密钥与信封加密'
+        en: 'Out-of-Band Human Approval for High-Risk Actions',
+        pt: 'Aprovação Humana para Ações Autônomas Críticas',
+        es: 'Aprobación Humana para Acciones de Alto Riesgo',
+        fr: 'Approbation Humaine pour Actions Sensibles',
+        de: 'Menschliche Freigabe für riskante Aktionen',
+        ja: '高リスク自律操作の人間承認ゲート',
+        zh: '高危智能体操作的人工审批闸门'
       },
       desc: {
-        en: 'Hekatekey boots sealed with zero environment variables. Signing keys stay encrypted in PostgreSQL under a DEK wrapped by a 256-bit root key protected via Argon2id or Hybrid ML-KEM-768 + Argon2id.',
-        pt: 'Hekatekey inicia selado sem variáveis de ambiente. Chaves de assinatura ficam cifradas no PostgreSQL sob uma chave raiz protegida por Argon2id ou híbrido ML-KEM-768 + Argon2id.',
-        es: 'Hekatekey arranca sellado sin variables de entorno. Las claves permanecen cifradas en PostgreSQL bajo una clave raíz protegida por Argon2id o ML-KEM-768 + Argon2id.',
-        fr: 'Hekatekey démarre scellé sans variables d’environnement. Les clés de signature restent chiffrées dans PostgreSQL sous une clé racine Argon2id ou ML-KEM-768 + Argon2id.',
-        de: 'Hekatekey startet versiegelt ohne Env-Vars. Signaturschlüssel liegen in PostgreSQL unter einer DEK, geschützt durch Argon2id oder hybrides ML-KEM-768 + Argon2id.',
-        ja: '環境変数ゼロでシール状態のまま起動します。署名鍵はArgon2idまたはML-KEM-768+Argon2idで保護されたルート鍵下のDEKでPostgreSQL内に暗号化保存されます。',
-        zh: 'Hekatekey 以零环境变量封装启动。签名密钥通过受 Argon2id 或混合 ML-KEM-768 + Argon2id 保护的 256 位根密钥在 PostgreSQL 中加密存储。'
+        en: 'When an agent initiates a payment or destructive tool call, CIBA + Rich Authorization Requests (RAR) render the JSON-Schema-validated payload on a Zero-JS /approve/{id} page before minting a one-time token.',
+        pt: 'Quando um agente tenta pagar ou alterar dados críticos, CIBA + RAR renderizam a operação validada por JSON Schema em /approve/{id} (Zero-JS) antes de emitir o token.',
+        es: 'Cuando un agente intenta un pago o cambio crítico, CIBA + RAR muestran la operación validada en /approve/{id} (Zero-JS) antes de emitir el token.',
+        fr: 'Pour un paiement ou une action destructive, CIBA + RAR affichent les détails validés sur /approve/{id} (Zero-JS) avant d’émettre le jeton.',
+        de: 'Bei Zahlungen oder kritischen Mutationen zeigen CIBA + RAR die JSON-Schema-geprüften Details auf /approve/{id} (Zero-JS) vor der Token-Ausgabe.',
+        ja: '決済や破壊的操作時にCIBA + RARがJSON Schema検証済みの詳細をZero-JS画面/approve/{id}へ表示し、承認後にのみトークンを発行します。',
+        zh: '当智能体发起支付或高危操作时，CIBA + RAR 在零 JS 的 /approve/{id} 页面展示经 JSON Schema 校验的操作详情，人工批准后才签发令牌。'
       },
-      file: 'crates/hekatekey-identity/src/pqc.rs',
-      code: '// HybridMlKem768KeyProvider (FIPS 203 + Argon2id)\nlet (ct, shared) = ek.encapsulate_with_rng(&mut rng);\nlet kek = sha256("hekatekey-hybrid-mlkem768:v1:"\n    || argon2id(passphrase, salt)\n    || shared_secret);\nlet wrapped = aes_256_gcm_seal(kek, root_key, aad);'
+      file: 'crates/hekatekey-identity/src/authorization_details.rs',
+      code: 'POST /oauth/bc-authorize (CIBA + RFC 9396 RAR)\nauthorization_details=[{\n  "type": "payment_initiation",\n  "amount": { "currency": "EUR", "value": "250.00" },\n  "creditor_iban": "DE89370400440532013000"\n}]\n// -> Human sponsor approves on Zero-JS /approve/{id} (binding_code: 4829)'
     },
     {
-      id: 'sign',
+      id: 'verify',
       num: '04',
-      label: 'ML-DSA-65 Sign',
-      nodes: ['server', 'identity', 'postgres'],
-      edges: ['e-server-identity', 'e-identity-pg'],
-      tag: 'FIPS 204 · kty: "AKP"',
-      title: {
-        en: 'Post-Quantum & Classical Token Minting',
-        pt: 'Emissão de Tokens Pós-Quânticos e Clássicos',
-        es: 'Emisión de Tokens Poscuánticos y Clásicos',
-        fr: 'Émission de Jetons Post-Quantiques & Classiques',
-        de: 'Post-Quanten- & klassische Token-Signierung',
-        ja: '耐量子＆従来トークン発行',
-        zh: '后量子与经典令牌签发'
-      },
-      desc: {
-        en: 'hekatekey-identity mints RFC 9068 access tokens and OIDC ID tokens with ES256, RS256, PS256, ML-DSA-65, or ML-DSA-87. All 5 algorithms rotate cleanly and publish together in /.well-known/jwks.json.',
-        pt: 'hekatekey-identity emite access tokens RFC 9068 e ID tokens OIDC em ES256, RS256, PS256, ML-DSA-65 ou ML-DSA-87. Todos os 5 algoritmos rotacionam e são publicados juntos no JWKS.',
-        es: 'hekatekey-identity emite access tokens RFC 9068 e ID tokens OIDC en ES256, RS256, PS256, ML-DSA-65 o ML-DSA-87. Los 5 algoritmos rotan y se publican juntos en el JWKS.',
-        fr: 'hekatekey-identity émet les jetons RFC 9068 et ID tokens OIDC en ES256, RS256, PS256, ML-DSA-65 ou ML-DSA-87. Les 5 algorithmes tournent et sont publiés ensemble dans JWKS.',
-        de: 'hekatekey-identity signiert RFC-9068-Access-Tokens und OIDC-ID-Tokens mit ES256, RS256, PS256, ML-DSA-65 oder ML-DSA-87. Alle 5 Algorithmen rotieren gemeinsam im JWKS.',
-        ja: 'hekatekey-identityはES256、RS256、PS256、ML-DSA-65、ML-DSA-87でRFC 9068/OIDCトークンを発行し、5種すべてを/.well-known/jwks.jsonへ同時公開・ローテーションします。',
-        zh: 'hekatekey-identity 使用 ES256、RS256、PS256、ML-DSA-65 或 ML-DSA-87 签发 RFC 9068 与 OIDC 令牌，5 种算法同步轮换并发布到 /.well-known/jwks.json。'
-      },
-      file: 'crates/hekatekey-identity/src/signing_key.rs',
-      code: '{\n  "kty": "AKP",\n  "alg": "ML-DSA-65",\n  "use": "sig",\n  "kid": "rfc7638-sha256-thumbprint",\n  "pub": "<base64url FIPS-204 verifying key>"\n}'
-    },
-    {
-      id: 'dpop',
-      num: '05',
-      label: 'DPoP & mTLS',
+      label: 'Offline MCP / API',
       nodes: ['client', 'resource', 'server'],
       edges: ['e-client-resource', 'e-resource-server'],
-      tag: 'RFC 9449 · RFC 8705',
+      tag: 'Rust (ML-DSA) + TS WebCrypto · RFC 9728',
       title: {
-        en: 'Offline Sender-Constrained Verification',
-        pt: 'Verificação Offline Vinculada ao Emissor',
-        es: 'Verificación Offline Vinculada al Remitente',
-        fr: 'Vérification Hors Ligne Liée à l’Émetteur',
-        de: 'Offline Sender-Constrained Verifikation',
-        ja: '送信者制約トークンのオフライン検証',
-        zh: '发送方受限令牌离线验证'
+        en: 'Offline Verification in MCP Servers & APIs',
+        pt: 'Verificação Offline em Servidores MCP e APIs',
+        es: 'Verificación Offline en Servidores MCP y APIs',
+        fr: 'Vérification Hors Ligne dans les Serveurs MCP & APIs',
+        de: 'Offline-Prüfung in MCP-Servern & APIs',
+        ja: 'MCPサーバー＆APIでのオフライン検証',
+        zh: 'MCP 服务器与 API 离线验签'
       },
       desc: {
-        en: 'Protected APIs embed hekatekey-resource (Axum layer) to verify JWT signatures against cached JWKS, enforce DPoP proof jkt + htm/htu/ath claims, check cnf.x5t#S256 certs, and serve RFC 9728 metadata.',
-        pt: 'APIs incorporam hekatekey-resource (camada Axum) para validar assinaturas JWT via JWKS em cache, provas DPoP (jkt, htm, htu, ath), certificados cnf.x5t#S256 e metadados RFC 9728.',
-        es: 'Las APIs integran hekatekey-resource (capa Axum) para validar firmas JWT con JWKS en caché, pruebas DPoP, certificados cnf.x5t#S256 y metadatos RFC 9728.',
-        fr: 'Les APIs embarquent hekatekey-resource (couche Axum) pour vérifier les signatures JWT via JWKS en cache, les preuves DPoP, cnf.x5t#S256 et les métadonnées RFC 9728.',
-        de: 'APIs nutzen hekatekey-resource (Axum-Layer) zur lokalen Prüfung von JWT-Signaturen via JWKS, DPoP-Proofs, cnf.x5t#S256-Zertifikaten und RFC-9728-Metadaten.',
-        ja: 'APIはhekatekey-resource（Axumレイヤー）を組み込み、キャッシュ済みJWKSでJWT署名、DPoP証明、cnf.x5t#S256証明書、RFC 9728メタデータをローカル検証します。',
-        zh: '受保护 API 嵌入 hekatekey-resource（Axum 中间件），基于缓存 JWKS 离线验证 JWT 签名、DPoP 证明、cnf.x5t#S256 证书绑定并提供 RFC 9728 元数据。'
+        en: 'Rust hekatekey-resource verifies ES256 and ML-DSA-65/87, DPoP proofs, act chains, and serves RFC 9728 metadata offline. The zero-dep TypeScript SDK verifies ES256/RS256/PS256/EdDSA, DPoP, mTLS, and act chains via WebCrypto.',
+        pt: 'hekatekey-resource (Rust/Axum) valida ES256 e ML-DSA-65/87, provas DPoP, cadeias act e metadados RFC 9728 offline. O SDK TypeScript zero-dep valida ES256/RS256/PS256/EdDSA, DPoP, mTLS e act via WebCrypto.',
+        es: 'hekatekey-resource (Rust/Axum) valida ES256 y ML-DSA-65/87, DPoP, cadenas act y metadatos RFC 9728 offline. El SDK TypeScript sin deps valida ES256/RS256/PS256/EdDSA, DPoP, mTLS y act vía WebCrypto.',
+        fr: 'hekatekey-resource (Rust/Axum) vérifie ES256 et ML-DSA-65/87, DPoP, chaînes act et métadonnées RFC 9728 hors ligne. Le SDK TypeScript vérifie ES256/RS256/PS256/EdDSA, DPoP, mTLS et act via WebCrypto.',
+        de: 'hekatekey-resource (Rust/Axum) prüft ES256 und ML-DSA-65/87, DPoP, act-Ketten und RFC-9728-Metadaten offline. Das Zero-Dep-TypeScript-SDK prüft ES256/RS256/PS256/EdDSA, DPoP, mTLS und act per WebCrypto.',
+        ja: 'Rustのhekatekey-resourceはES256・ML-DSA-65/87・DPoP・act・RFC 9728をオフライン検証。依存ゼロTS SDKはWebCryptoでES256/RS256/PS256/EdDSA・DPoP・mTLS・actを検証します。',
+        zh: 'Rust hekatekey-resource 离线验证 ES256 与 ML-DSA-65/87、DPoP、act 链并提供 RFC 9728 元数据；零依赖 TS SDK 通过 WebCrypto 验证 ES256/RS256/PS256/EdDSA、DPoP、mTLS 与 act 链。'
       },
-      file: 'crates/hekatekey-resource/src/server.rs',
-      code: 'let rs = ResourceServer::new(\n    ResourceServerConfig::new("https://api.example.com", issuer)\n        .require_dpop(true)\n)?;\n// Verifies ML-DSA-65 / ES256 / RS256 + DPoP jkt offline'
+      file: 'crates/hekatekey-resource/src/axum.rs',
+      code: '// crates/hekatekey-resource/src/axum.rs (RFC 9728 + offline ML-DSA-65/87 + DPoP)\nlet mut cfg = ResourceServerConfig::new("https://mcp.acme.com/billing", "https://auth.acme.com");\ncfg.dpop = DpopMode::Required;\nlet rs = Arc::new(ResourceServer::new(cfg)?);\nlet app = Router::new().route("/mcp", post(mcp_handler))\n    .layer(ResourceLayer::new(Arc::clone(&rs)).require_scopes(&["invoices:read"]))\n    .merge(metadata_router(rs));\nasync fn mcp_handler(Token(auth): Token) -> String {\n    format!("sub={} actor={:?}", auth.token.sub, auth.token.current_actor())\n}'
     },
     {
-      id: 'lifecycle',
-      num: '06',
-      label: 'SCIM & SSF',
-      nodes: ['server', 'identity', 'postgres'],
-      edges: ['e-server-identity', 'e-identity-pg'],
-      tag: 'RFC 7644 · SSF 1.0 / CAEP',
+      id: 'killswitch',
+      num: '05',
+      label: 'Kill Switch + SSF',
+      nodes: ['server', 'identity', 'postgres', 'resource'],
+      edges: ['e-server-identity', 'e-identity-pg', 'e-resource-server'],
+      tag: 'One-Way Cascade · CAEP + RISC',
       title: {
-        en: 'Enterprise Provisioning & Shared Signals',
-        pt: 'Provisionamento SCIM 2.0 e Shared Signals',
-        es: 'Aprovisionamiento SCIM 2.0 y Shared Signals',
-        fr: 'Provisioning SCIM 2.0 & Shared Signals',
-        de: 'SCIM 2.0 Provisioning & Shared Signals',
-        ja: 'SCIM 2.0プロビジョニングとShared Signals',
-        zh: 'SCIM 2.0 同步与 Shared Signals 信号'
+        en: 'Instant Kill Switch & Sponsor Offboarding Cutoff',
+        pt: 'Kill Switch Instantâneo e Corte ao Desligar Sponsor',
+        es: 'Kill Switch Instantáneo y Corte al Suspender Sponsor',
+        fr: 'Kill Switch Instantané & Révocation en Cascade',
+        de: 'Sofortiger Kill-Switch & Sponsor-Abschaltung',
+        ja: '即時キルスイッチ＆スポンサー退職連動遮断',
+        zh: '级联一键熔断与担保人离职自动切断'
       },
       desc: {
-        en: 'SCIM 2.0 endpoints (/scim/v2/{org_id}) sync Users and Groups; deactivating a member immediately ends sessions, revokes refresh families, and emits signed CAEP Security Event Tokens via push or poll.',
-        pt: 'Endpoints SCIM 2.0 sincronizam Users e Groups; desativar um membro encerra sessões, revoga famílias de refresh tokens e dispara Security Event Tokens (CAEP) assinados por push ou poll.',
-        es: 'SCIM 2.0 sincroniza usuarios y grupos; desactivar un miembro cierra sesiones, revoca familias de refresh tokens y emite Security Event Tokens (CAEP) firmados por push o poll.',
-        fr: 'SCIM 2.0 synchronise utilisateurs et groupes ; désactiver un membre coupe les sessions, révoque les refresh tokens et émet des Security Event Tokens (CAEP) en push ou poll.',
-        de: 'SCIM 2.0 synchronisiert Benutzer und Gruppen; Deaktivierung beendet Sitzungen sofort, widerruft Refresh-Familien und sendet signierte CAEP-Events per Push oder Poll.',
-        ja: 'SCIM 2.0でユーザーとグループを同期。メンバー無効化と同時にセッション終了・リフレッシュトークン失効を行い、署名済みCAEPイベントをPush/Poll配信します。',
-        zh: 'SCIM 2.0 同步用户与群组；停用成员后立即终止会话、吊销刷新令牌家族，并通过 Push 或 Poll 发送签名 CAEP 安全事件令牌。'
+        en: 'POST /organizations/current/agents/{id}/disable returns 200 OK (status: "disabled"), blocks issuer & RFC 7662 introspection immediately across all delegated chains, and emits CAEP session-revoked + RISC account-disabled via SSF (offline JWTs bounded by short exp).',
+        pt: 'POST /organizations/current/agents/{id}/disable retorna 200 OK (status: "disabled"), bloqueia issuer e introspecção RFC 7662 na hora em todas as cadeias delegadas e emite CAEP session-revoked + RISC account-disabled via SSF (JWTs offline limitados pelo exp curto).',
+        es: 'POST /organizations/current/agents/{id}/disable devuelve 200 OK (status: "disabled"), corta emisor e introspección RFC 7662 al instante en todas las cadenas delegadas y emite CAEP session-revoked + RISC account-disabled vía SSF (JWT offline acotado por exp corto).',
+        fr: 'POST /organizations/current/agents/{id}/disable renvoie 200 OK (status: "disabled"), coupe immédiatement émetteur et introspection RFC 7662 sur les chaînes déléguées et émet CAEP session-revoked + RISC account-disabled via SSF (JWT hors ligne borné par un exp court).',
+        de: 'POST /organizations/current/agents/{id}/disable liefert 200 OK (status: "disabled"), sperrt Issuer & RFC-7662-Introspektion sofort samt delegierten Ketten und sendet CAEP session-revoked + RISC account-disabled per SSF (Offline-JWT durch kurze exp begrenzt).',
+        ja: 'POST /organizations/current/agents/{id}/disableは200 OK（status: "disabled"）を返し、発行元とRFC 7662イントロスペクションを全委任チェーン含め即時遮断、SSFでCAEP session-revoked + RISC account-disabledを配信します（オフラインJWTは短いexpで上限）。',
+        zh: 'POST /organizations/current/agents/{id}/disable 返回 200 OK（status: "disabled"），在签发端与 RFC 7662 自省端点立即吊销自身及委派链，并通过 SSF 推送 CAEP session-revoked 与 RISC account-disabled（离线 JWT 受短 exp 约束）。'
       },
-      file: 'crates/hekatekey-server/src/ssf/mod.rs',
-      code: 'PATCH /scim/v2/{org_id}/Users/{id} { "active": false }\n  -> Revokes sessions & refresh token families\n  -> Enqueues signed CAEP session-revoked SET\n  -> Delivered via RFC 8935 Push or RFC 8936 Poll'
+      file: 'crates/hekatekey-server/src/auth/agent_routes.rs',
+      code: 'POST /organizations/current/agents/{agent_id}/disable\nContent-Type: application/json\n{ "reason": "anomalous refund volume" }\n\n-> 200 OK { "status": "disabled", "disabledAt": "...", "disabledReason": "..." }\n// Issuer & RFC 7662 introspection: immediate; SSF emits CAEP session-revoked + RISC account-disabled\n// Offline JWTs bounded by short exp; SCIM sponsor deactivation -> 401 invalid_client'
+    },
+    {
+      id: 'pqc',
+      num: '06',
+      label: 'Post-Quantum Stack',
+      nodes: ['tls', 'identity', 'postgres'],
+      edges: ['e-client-tls', 'e-server-identity', 'e-identity-pg'],
+      tag: 'FIPS 203 & 204 · aws-lc-rs',
+      title: {
+        en: 'Post-Quantum TLS, ML-DSA Signing & Sealed Custody',
+        pt: 'TLS Pós-Quântico, Assinatura ML-DSA e Custódia Selada',
+        es: 'TLS Poscuántico, Firma ML-DSA y Custodia Sellada',
+        fr: 'TLS Post-Quantique, Signature ML-DSA & Garde Scellée',
+        de: 'Post-Quanten-TLS, ML-DSA & Versiegelte Custody',
+        ja: '耐量子TLS・ML-DSA署名・シール鍵保管',
+        zh: '后量子 TLS、ML-DSA 签名与封装托管'
+      },
+      desc: {
+        en: 'Every TLS hop runs X25519MLKEM768 on aws-lc-rs, tokens sign with ML-DSA-65/87 (kty: "AKP") alongside ES256/RS256, and signing keys, TOTP seeds, and broker secrets stay encrypted under ML-KEM-768, Vault Transit, or AWS KMS.',
+        pt: 'Todo TLS roda X25519MLKEM768 em aws-lc-rs, tokens assinam em ML-DSA-65/87 (kty: "AKP") junto a ES256/RS256, e chaves/TOTP/segredos ficam cifrados sob ML-KEM-768, Vault Transit ou AWS KMS.',
+        es: 'Todo TLS usa X25519MLKEM768 en aws-lc-rs, tokens se firman con ML-DSA-65/87 junto a ES256/RS256, y claves/TOTP permanecen cifrados bajo ML-KEM-768, Vault o AWS KMS.',
+        fr: 'TLS utilise X25519MLKEM768 sur aws-lc-rs, les jetons se signent en ML-DSA-65/87, et clés/TOTP restent chiffrés sous ML-KEM-768, Vault Transit ou AWS KMS.',
+        de: 'TLS nutzt X25519MLKEM768 auf aws-lc-rs, Tokens nutzen ML-DSA-65/87, und Schlüssel/TOTP ruhen verschlüsselt unter ML-KEM-768, Vault Transit oder AWS KMS.',
+        ja: '全TLSでX25519MLKEM768、トークンでML-DSA-65/87、鍵・TOTPはML-KEM-768 / Vault Transit / AWS KMS下のAES-256-GCMで保護。',
+        zh: '全链路 TLS 启用 X25519MLKEM768，令牌支持 ML-DSA-65/87，密钥、TOTP 与联合登录密钥在 ML-KEM-768、Vault Transit 或 AWS KMS 下加密存储。'
+      },
+      file: 'crates/hekatekey-identity/src/pqc.rs',
+      code: '// Unified on constant-time aws-lc-rs (zero ring / rsa 0.9 / p256)\n// Transport:  TLS 1.3 X25519MLKEM768 (FIPS 203)\n// Tokens:     ML-DSA-65 / ML-DSA-87 (FIPS 204, kty: "AKP")\n// Auto-seal:  Hybrid ML-KEM-768 | Vault Transit | AWS KMS'
     },
     {
       id: 'console',
       num: '07',
-      label: 'Console & UI',
+      label: 'Console & /metrics',
       nodes: ['client', 'tls', 'server', 'postgres'],
       edges: ['e-client-tls', 'e-tls-server', 'e-server-pg'],
-      tag: 'Zero-JS Auth · /console',
+      tag: 'Passkeys · OIDC · /console · /metrics',
       title: {
-        en: 'Embedded Hekatekey UI & Admin Console',
-        pt: 'UI Hospedada Hekatekey e Console Admin',
-        es: 'UI Alojada Hekatekey y Consola Admin',
-        fr: 'UI Hébergée Hekatekey & Console Admin',
-        de: 'Integrierte Hekatekey UI & Admin-Konsole',
-        ja: '内蔵Hekatekey UIと管理コンソール',
-        zh: '内置 Hekatekey 登录页与管理控制台'
+        en: 'Complete Identity Server in One ~25 MB Binary',
+        pt: 'Servidor de Identidade Completo em ~25 MB',
+        es: 'Servidor de Identidad Completo en ~25 MB',
+        fr: 'Serveur d’Identité Complet dans ~25 Mo',
+        de: 'Kompletter Identitätsserver in ~25 MB',
+        ja: '約25MBの単一バイナリで完結する認証基盤',
+        zh: '约 25 MB 单二进制完整身份平台'
       },
       desc: {
-        en: 'Hosted login, MFA, consent, device, and CIBA approval pages render server-side with zero JS. Operators manage orgs, clients, agents, PQC keys, themes, and audit logs from /console.',
-        pt: 'Páginas de login, MFA, consentimento, device e aprovação CIBA são renderizadas no servidor sem JS. Operadores gerenciam orgs, clientes, agentes, chaves PQC e auditoria em /console.',
-        es: 'Las páginas de login, MFA, consentimiento, dispositivos y CIBA se renderizan en servidor sin JS. Los operadores gestionan orgs, clientes, agentes, claves PQC y auditoría en /console.',
-        fr: 'Les pages login, MFA, consentement, device et CIBA sont rendues côté serveur sans JS. Les opérateurs gèrent orgs, clients, agents, clés PQC et journaux d’audit depuis /console.',
-        de: 'Login-, MFA-, Consent-, Device- und CIBA-Seiten rendern serverseitig ohne JS. Betreiber verwalten Orgs, Clients, Agenten, PQC-Schlüssel und Audit-Logs in /console.',
-        ja: 'ログイン・MFA・同意・デバイス・CIBA承認ページをZero-JSでサーバー描画。運用者は/consoleから組織・クライアント・エージェント・PQC鍵・監査ログを管理できます。',
-        zh: '登录、MFA、授权同意、设备与 CIBA 审批页均在服务端零 JS 渲染；运维人员可在 /console 管理组织、客户端、智能体、PQC 密钥与审计日志。'
+        en: 'Ships WebAuthn Passkeys, Google/Entra/Okta OIDC brokering, SCIM 2.0, 815/815 OIDF conformance, Zero-JS hosted auth pages, embedded /console, Prometheus /metrics, and Helm chart with zero runtime env vars.',
+        pt: 'Inclui Passkeys WebAuthn, brokering OIDC (Google/Entra/Okta), SCIM 2.0, 815/815 OIDF, páginas Zero-JS, /console embutido, Prometheus /metrics e Helm chart sem env vars em runtime.',
+        es: 'Incluye Passkeys WebAuthn, brokering OIDC, SCIM 2.0, 815/815 OIDF, páginas Zero-JS, /console, Prometheus /metrics y Helm sin variables de entorno.',
+        fr: 'Inclut Passkeys WebAuthn, brokering OIDC, SCIM 2.0, 815/815 OIDF, pages Zero-JS, /console, Prometheus /metrics et Helm sans env vars.',
+        de: 'Enthält WebAuthn Passkeys, OIDC-Brokering, SCIM 2.0, 815/815 OIDF, Zero-JS-Seiten, /console, Prometheus /metrics und Helm ohne Env-Vars.',
+        ja: 'WebAuthn Passkeys、OIDC連携、SCIM 2.0、OIDF 815/815、Zero-JS画面、/console、Prometheus /metrics、Helmを環境変数ゼロで同梱。',
+        zh: '内置 WebAuthn Passkeys、OIDC 联合登录、SCIM 2.0、815/815 OIDF、零 JS 页面、/console、Prometheus /metrics 与 Helm，零运行时环境变量。'
       },
-      file: 'crates/hekatekey-server/src/console.rs',
-      code: 'GET /console           -> Strict-CSP Admin Console (EN / PT-BR)\nGET /oauth/authorize   -> Zero-JS Hosted Auth (frame-ancestors none)\nPOST /admin/unseal     -> Unseals root key in process memory\nPOST /auth/signing-keys/rotate -> Rotates all 5 algorithms'
+      file: 'crates/hekatekey-server/src/metrics.rs',
+      code: 'GET /console           -> Agents, Sponsors, Kill Switch, PQC Keys\nGET /metrics           -> Native Prometheus OpenMetrics\nPOST /auth/passkeys/*  -> WebAuthn / FIDO2 on aws-lc-rs\nGET /oauth/broker/*    -> Google / Entra ID / Okta OIDC SSO'
     }
   ];
 
   var NODES = [
-    { id: 'client',   x: 16,  y: 36,  w: 206, h: 76, title: 'Clients & Agents',  sub: 'Browser · Native · AI' },
-    { id: 'tls',      x: 300, y: 36,  w: 206, h: 76, title: 'TLS 1.3 PQC Edge',  sub: 'X25519MLKEM768 · mTLS' },
-    { id: 'server',   x: 300, y: 174, w: 206, h: 82, title: 'hekatekey-server',   sub: 'OAuth 2.1 · OIDC · /console' },
-    { id: 'identity', x: 16,  y: 316, w: 206, h: 82, title: 'hekatekey-identity', sub: 'Pure Domain · ML-DSA · KEM' },
-    { id: 'postgres', x: 300, y: 316, w: 206, h: 82, title: 'hekatekey-postgres', sub: 'Settings · Sealed Keys' },
-    { id: 'resource', x: 16,  y: 174, w: 206, h: 82, title: 'hekatekey-resource', sub: 'Axum SDK · Offline JWKS' }
+    { id: 'client',   x: 16,  y: 36,  w: 206, h: 76, title: 'AI Agents & Humans', sub: 'MCP · Sub-Agents · Passkeys' },
+    { id: 'tls',      x: 300, y: 36,  w: 206, h: 76, title: 'TLS 1.3 PQC Edge',   sub: 'X25519MLKEM768 · mTLS' },
+    { id: 'server',   x: 300, y: 174, w: 206, h: 82, title: 'hekatekey-server',    sub: 'Agents · CIBA/RAR · /console' },
+    { id: 'identity', x: 16,  y: 316, w: 206, h: 82, title: 'hekatekey-identity',  sub: 'RFC 8693 · Ceilings · ML-DSA' },
+    { id: 'postgres', x: 300, y: 316, w: 206, h: 82, title: 'hekatekey-postgres',  sub: 'Sponsors · Sealed Keys' },
+    { id: 'resource', x: 16,  y: 174, w: 206, h: 82, title: 'MCP Servers & APIs', sub: 'Rust & TS SDKs · Offline' }
   ];
 
   var EDGES = [
-    { id: 'e-client-tls',      d: 'M 222 74 L 300 74',   label: 'TLS 1.3',    lx: 261, ly: 64 },
-    { id: 'e-tls-server',      d: 'M 403 112 L 403 174', label: 'Axum',       lx: 428, ly: 146 },
-    { id: 'e-server-identity', d: 'M 320 256 L 196 316', label: 'Pure rules', lx: 244, ly: 279 },
-    { id: 'e-identity-pg',     d: 'M 222 357 L 300 357', label: 'Traits',     lx: 261, ly: 347 },
-    { id: 'e-server-pg',       d: 'M 403 256 L 403 316', label: 'SQLx TLS',   lx: 438, ly: 290 },
-    { id: 'e-client-resource', d: 'M 119 112 L 119 174', label: 'DPoP + JWT', lx: 76,  ly: 146 },
-    { id: 'e-resource-server', d: 'M 222 215 L 300 215', label: 'JWKS',       lx: 261, ly: 205 }
+    { id: 'e-client-tls',      d: 'M 222 74 L 300 74',   label: 'TLS 1.3',     lx: 261, ly: 64 },
+    { id: 'e-tls-server',      d: 'M 403 112 L 403 174', label: 'private_key', lx: 438, ly: 146 },
+    { id: 'e-server-identity', d: 'M 320 256 L 196 316', label: 'RFC 8693',    lx: 244, ly: 279 },
+    { id: 'e-identity-pg',     d: 'M 222 357 L 300 357', label: 'Sponsor',     lx: 261, ly: 347 },
+    { id: 'e-server-pg',       d: 'M 403 256 L 403 316', label: 'Sealed PG',   lx: 440, ly: 290 },
+    { id: 'e-client-resource', d: 'M 119 112 L 119 174', label: 'DPoP + act',  lx: 76,  ly: 146 },
+    { id: 'e-resource-server', d: 'M 222 215 L 300 215', label: 'JWKS / SSF',  lx: 261, ly: 205 }
   ];
 
-  class HekatekeyArchitecture extends HTMLElement {
+  class WindsockArchitecture extends HTMLElement {
     constructor() {
       super();
       this.attachShadow({ mode: 'open' });
@@ -242,8 +243,8 @@
 
     connectedCallback() {
       this._render();
-      if (window.HekatekeyState) {
-        window.HekatekeyState.subscribe({
+      if (window.WindsockState) {
+        window.WindsockState.subscribe({
           onTheme: () => this._syncTheme(),
           onLang: () => this._updateStep()
         });
@@ -258,13 +259,13 @@
     }
 
     _syncTheme() {
-      var mode = (window.HekatekeyState && window.HekatekeyState.getTheme()) ||
+      var mode = (window.WindsockState && window.WindsockState.getTheme()) ||
         document.documentElement.getAttribute('data-ty-mode') || 'light';
       this.setAttribute('data-mode', mode);
     }
 
     _lang() {
-      var l = (window.HekatekeyState && window.HekatekeyState.getLang()) || 'en';
+      var l = (window.WindsockState && window.WindsockState.getLang()) || 'en';
       return UI_TEXT[l] ? l : 'en';
     }
 
@@ -306,7 +307,7 @@
       var sr = this.shadowRoot;
       sr.innerHTML = [
         '<style>',
-        ':host { display: block; width: 100%; height: 100%; font-family: system-ui, sans-serif; outline: none;',
+        ':host { display: block; width: 100%; height: 100%; font-family: "Psefia Sans", system-ui, sans-serif; outline: none;',
         '  --bg: #f7f4ee; --surface: #fbfaf6; --raised: #ffffff; --tint: #efebe3; --code: #f1ede4;',
         '  --ink: #1c1a17; --ink2: #3d3933; --ink3: #635c53; --brand: #1f3f8f; --brand-soft: rgba(31,63,143,0.12);',
         '  --ok: #155e38; --gold: #a57722; --line: rgba(28,26,23,0.15); --line2: rgba(28,26,23,0.34); }',
@@ -318,7 +319,7 @@
         '.wrap { display: flex; flex-direction: column; height: 100%; background: var(--bg); color: var(--ink); }',
         '.bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--surface); }',
         '.pills { display: flex; flex-wrap: wrap; gap: 6px; }',
-        '.pill { border: 1px solid var(--line); background: transparent; color: var(--ink3); border-radius: 6px; padding: 5px 10px; font-family: monospace; font-size: 11.5px; font-weight: 600; cursor: pointer; transition: all 0.14s ease; }',
+        '.pill { border: 1px solid var(--line); background: transparent; color: var(--ink3); border-radius: 6px; padding: 5px 10px; font-family: "Psefia Mono", monospace; font-size: 11.5px; font-weight: 600; cursor: pointer; transition: all 0.14s ease; }',
         '.pill:hover { color: var(--ink); border-color: var(--line2); }',
         '.pill.active { background: var(--brand); border-color: var(--brand); color: #ffffff; }',
         ':host([data-mode="dark"]) .pill.active { color: #111111; }',
@@ -326,27 +327,28 @@
         '.btn { border: 1px solid var(--line2); background: var(--raised); color: var(--ink); border-radius: 6px; padding: 5px 12px; font-size: 12.5px; font-weight: 600; cursor: pointer; }',
         '.btn:hover { border-color: var(--brand); color: var(--brand); }',
         '.grid { flex: 1; display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.95fr); min-height: 0; }',
+        '.stage, .inspector { min-width: 0; }',
         '.stage { display: flex; align-items: center; justify-content: center; padding: 18px; border-right: 1px solid var(--line); background: var(--bg); }',
         'svg { width: 100%; max-width: 520px; height: auto; display: block; }',
         '.node { cursor: pointer; transition: opacity 0.2s ease; }',
         '.node rect { fill: var(--raised); stroke: var(--line2); stroke-width: 1.5; rx: 10; transition: all 0.2s ease; }',
         '.node.active rect { stroke: var(--brand); stroke-width: 2.4; fill: var(--surface); }',
         '.node.dim { opacity: 0.42; }',
-        '.node-t { fill: var(--ink); font-size: 13px; font-weight: 700; font-family: sans-serif; }',
-        '.node-s { fill: var(--ink3); font-size: 10.5px; font-family: monospace; }',
+        '.node-t { fill: var(--ink); font-size: 13px; font-weight: 700; font-family: "Psefia Sans", sans-serif; }',
+        '.node-s { fill: var(--ink3); font-size: 10.5px; font-family: "Psefia Mono", monospace; }',
         '.edge { fill: none; stroke: var(--line2); stroke-width: 1.6; stroke-dasharray: 4 4; opacity: 0.45; transition: all 0.22s ease; }',
         '.edge.active { stroke: var(--brand); stroke-width: 2.6; stroke-dasharray: none; opacity: 1; }',
-        '.elbl { fill: var(--ink3); font-size: 9.8px; font-family: monospace; text-anchor: middle; opacity: 0.65; }',
+        '.elbl { fill: var(--ink3); font-size: 9.8px; font-family: "Psefia Mono", monospace; text-anchor: middle; opacity: 0.65; }',
         '.elbl.active { fill: var(--brand); font-weight: 700; opacity: 1; }',
         '.inspector { padding: 22px 24px; display: flex; flex-direction: column; gap: 14px; background: var(--surface); overflow: auto; }',
-        '.tag { display: inline-block; align-self: flex-start; font-family: monospace; font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; background: var(--brand-soft); color: var(--brand); }',
+        '.tag { display: inline-block; align-self: flex-start; font-family: "Psefia Mono", monospace; font-size: 11px; font-weight: 700; padding: 3px 9px; border-radius: 999px; background: var(--brand-soft); color: var(--brand); }',
         '.title { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -0.02em; color: var(--ink); line-height: 1.2; }',
         '.desc { margin: 0; font-size: 14.5px; line-height: 1.6; color: var(--ink2); }',
-        '.code { margin: 0; padding: 14px 16px; border-radius: 8px; border: 1px solid var(--line); background: var(--code); font-family: monospace; font-size: 12px; line-height: 1.62; color: var(--ink); overflow-x: auto; white-space: pre; }',
-        '.src { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; font-family: monospace; font-size: 11.5px; color: var(--ink3); }',
+        '.code { margin: 0; padding: 14px 16px; border-radius: 8px; border: 1px solid var(--line); background: var(--code); font-family: "Psefia Mono", monospace; font-size: 12px; line-height: 1.62; color: var(--ink); overflow-x: auto; white-space: pre; max-width: 100%; }',
+        '.src { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-family: "Psefia Mono", monospace; font-size: 11.5px; color: var(--ink3); word-break: break-word; }',
         '.src a { color: var(--brand); text-decoration: none; font-weight: 600; }',
         '.src a:hover { text-decoration: underline; }',
-        '@media (max-width: 860px) { .grid { grid-template-columns: 1fr; } .stage { border-right: 0; border-bottom: 1px solid var(--line); } }',
+        '@media (max-width: 860px) { .grid { grid-template-columns: 1fr; } .stage { border-right: 0; border-bottom: 1px solid var(--line); padding: 12px; } .inspector { padding: 16px; } .bar { padding: 10px 12px; } }',
         '</style>',
         '<div class="wrap" tabindex="0">',
         '  <div class="bar">',
@@ -359,7 +361,7 @@
         '  </div>',
         '  <div class="grid">',
         '    <div class="stage">',
-        '      <svg viewBox="0 0 522 424" role="img" aria-label="Hekatekey architecture diagram">',
+        '      <svg viewBox="0 0 522 424" role="img" aria-label="HekateKey AI agent authentication architecture diagram">',
         '        <g id="edges"></g>',
         '        <g id="nodes"></g>',
         '      </svg>',
@@ -385,35 +387,49 @@
         pills.appendChild(b);
       });
 
+      var ns = 'http://www.w3.org/2000/svg';
       var edgesG = sr.getElementById('edges');
       EDGES.forEach((e) => {
-        var p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        var p = document.createElementNS(ns, 'path');
         p.setAttribute('d', e.d);
+        p.setAttribute('id', e.id);
         p.setAttribute('class', 'edge');
-        p.setAttribute('data-edge', e.id);
         edgesG.appendChild(p);
-
-        var t = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        var t = document.createElementNS(ns, 'text');
         t.setAttribute('x', e.lx);
         t.setAttribute('y', e.ly);
+        t.setAttribute('data-edge-lbl', e.id);
         t.setAttribute('class', 'elbl');
-        t.setAttribute('data-elbl', e.id);
         t.textContent = e.label;
         edgesG.appendChild(t);
       });
 
       var nodesG = sr.getElementById('nodes');
       NODES.forEach((n) => {
-        var g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+        var g = document.createElementNS(ns, 'g');
+        g.setAttribute('id', 'node-' + n.id);
         g.setAttribute('class', 'node');
-        g.setAttribute('data-node', n.id);
-        g.innerHTML =
-          '<rect x="' + n.x + '" y="' + n.y + '" width="' + n.w + '" height="' + n.h + '" rx="10"/>' +
-          '<text class="node-t" x="' + (n.x + 14) + '" y="' + (n.y + 32) + '">' + n.title + '</text>' +
-          '<text class="node-s" x="' + (n.x + 14) + '" y="' + (n.y + 54) + '">' + n.sub + '</text>';
+        var r = document.createElementNS(ns, 'rect');
+        r.setAttribute('x', n.x);
+        r.setAttribute('y', n.y);
+        r.setAttribute('width', n.w);
+        r.setAttribute('height', n.h);
+        g.appendChild(r);
+        var t1 = document.createElementNS(ns, 'text');
+        t1.setAttribute('x', n.x + 14);
+        t1.setAttribute('y', n.y + 32);
+        t1.setAttribute('class', 'node-t');
+        t1.textContent = n.title;
+        g.appendChild(t1);
+        var t2 = document.createElementNS(ns, 'text');
+        t2.setAttribute('x', n.x + 14);
+        t2.setAttribute('y', n.y + 54);
+        t2.setAttribute('class', 'node-s');
+        t2.textContent = n.sub;
+        g.appendChild(t2);
         g.addEventListener('click', () => {
-          var hit = STEPS.findIndex((st) => st.nodes.indexOf(n.id) !== -1);
-          if (hit >= 0) { this._stop(); this._go(hit); }
+          var idx = STEPS.findIndex(s => s.nodes.indexOf(n.id) !== -1);
+          if (idx >= 0) { this._stop(); this._go(idx); }
         });
         nodesG.appendChild(g);
       });
@@ -428,35 +444,38 @@
     _updateStep() {
       var sr = this.shadowRoot;
       if (!sr) return;
-      var s = STEPS[this._step];
-      var l = this._lang();
-      var t = UI_TEXT[l];
-      sr.getElementById('prevBtn').textContent = t.prev;
-      sr.getElementById('nextBtn').textContent = t.next;
-      sr.getElementById('stepLink').textContent = t.src;
-      this._updatePlayBtn();
+      var step = STEPS[this._step];
+      var lang = this._lang();
+      var ui = UI_TEXT[lang];
+
       sr.querySelectorAll('.pill').forEach((p, i) => p.classList.toggle('active', i === this._step));
-      sr.querySelectorAll('.node').forEach((g) => {
-        var active = s.nodes.indexOf(g.getAttribute('data-node')) !== -1;
-        g.classList.toggle('active', active);
-        g.classList.toggle('dim', !active);
+      NODES.forEach((n) => {
+        var el = sr.getElementById('node-' + n.id);
+        var on = step.nodes.indexOf(n.id) !== -1;
+        el.classList.toggle('active', on);
+        el.classList.toggle('dim', !on);
       });
-      sr.querySelectorAll('.edge').forEach((p) => {
-        p.classList.toggle('active', s.edges.indexOf(p.getAttribute('data-edge')) !== -1);
+      EDGES.forEach((e) => {
+        var on = step.edges.indexOf(e.id) !== -1;
+        sr.getElementById(e.id).classList.toggle('active', on);
+        sr.querySelector('[data-edge-lbl="' + e.id + '"]').classList.toggle('active', on);
       });
-      sr.querySelectorAll('.elbl').forEach((el) => {
-        el.classList.toggle('active', s.edges.indexOf(el.getAttribute('data-elbl')) !== -1);
-      });
-      sr.getElementById('stepTag').textContent = s.num + ' / 07 · ' + s.tag;
-      sr.getElementById('stepTitle').textContent = s.title[l] || s.title.en;
-      sr.getElementById('stepDesc').textContent = s.desc[l] || s.desc.en;
-      sr.getElementById('stepCode').textContent = s.code;
-      sr.getElementById('stepFile').textContent = s.file;
-      sr.getElementById('stepLink').href = 'https://github.com/hekatekey/hekatekey/blob/main/' + s.file;
+
+      sr.getElementById('prevBtn').textContent = ui.prev;
+      sr.getElementById('nextBtn').textContent = ui.next;
+      this._updatePlayBtn();
+      sr.getElementById('stepTag').textContent = step.num + ' · ' + step.tag;
+      sr.getElementById('stepTitle').textContent = step.title[lang] || step.title.en;
+      sr.getElementById('stepDesc').textContent = step.desc[lang] || step.desc.en;
+      sr.getElementById('stepCode').textContent = step.code;
+      sr.getElementById('stepFile').textContent = step.file;
+      var link = sr.getElementById('stepLink');
+      link.textContent = ui.src;
+      link.href = 'https://github.com/hekatekey/hekatekey/blob/main/' + step.file;
     }
   }
 
-  if (!customElements.get('hekatekey-architecture')) {
-    customElements.define('hekatekey-architecture', HekatekeyArchitecture);
+  if (!customElements.get('windsock-architecture')) {
+    customElements.define('windsock-architecture', WindsockArchitecture);
   }
 })();
