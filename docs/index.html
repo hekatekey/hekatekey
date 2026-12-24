@@ -218,7 +218,7 @@ button { font-family: inherit; cursor: pointer; }
 
 /* Split Hero */
 .hero { padding: 46px 0 56px; border-bottom: 1px solid var(--ty-line); }
-.hero-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 42px; align-items: center; }
+.hero-grid { display: grid; grid-template-columns: minmax(0, 4.7fr) minmax(0, 7.3fr); gap: 36px; align-items: center; }
 .eyebrow { display: inline-block; font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ty-brand); margin-bottom: 12px; }
 h1, h2, h3, .brand { font-family: var(--ty-font-display); }
 .hero h1 { margin: 0 0 16px; font-family: var(--ty-font-display); font-size: clamp(34px, 3.7vw, 48px); font-weight: 700; line-height: 1.05; letter-spacing: -0.03em; color: var(--ty-ink); }
@@ -258,16 +258,16 @@ h1, h2, h3, .brand { font-family: var(--ty-font-display); }
 
 .wb-code-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
 .wb-pane { border: 1px solid var(--ty-line); border-radius: 6px; background: var(--ty-code-bg); overflow: hidden; }
-.wb-pane-hd { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--ty-line); font-family: var(--ty-font-mono); font-size: 10.8px; font-weight: 600; color: var(--ty-ink-3); text-transform: uppercase; letter-spacing: 0.04em; }
-.wb-pane pre { margin: 0; padding: 10px 12px; font-family: var(--ty-font-mono); font-size: 11.5px; line-height: 1.54; color: var(--ty-ink); overflow-x: auto; white-space: pre; }
-.wb-textarea { width: 100%; min-height: 162px; border: 0; padding: 10px 12px; background: var(--ty-code-bg); color: var(--ty-ink); font-family: var(--ty-font-mono); font-size: 11.5px; line-height: 1.54; white-space: pre; overflow: auto; resize: vertical; outline: none; }
-.wb-verdict { display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border-radius: 6px; border: 1px solid var(--ty-line); background: var(--ty-surface-raised); }
-.verdict-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+.wb-pane-hd { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 8px; padding: 6px 10px; border-bottom: 1px solid var(--ty-line); font-family: var(--ty-font-mono); font-size: 10.6px; font-weight: 600; color: var(--ty-ink-3); text-transform: uppercase; letter-spacing: 0.04em; }
+.wb-pane pre { margin: 0; padding: 10px 11px; font-family: var(--ty-font-mono); font-size: 11.2px; line-height: 1.5; color: var(--ty-ink); white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+.wb-textarea { width: 100%; min-height: 168px; border: 0; padding: 10px 11px; background: var(--ty-code-bg); color: var(--ty-ink); font-family: var(--ty-font-mono); font-size: 11.2px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; resize: vertical; outline: none; }
+.wb-verdict { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 10px 14px; border-radius: 6px; border: 1px solid var(--ty-line); background: var(--ty-surface-raised); }
+.verdict-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1 1 260px; }
 .v-badge { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 5px; font-family: var(--ty-font-mono); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; flex: none; }
 .v-badge.ok { background: var(--ty-ok-soft); color: var(--ty-ok); }
 .v-badge.warn { background: var(--ty-warn-soft); color: var(--ty-warn); }
 .v-badge.err { background: var(--ty-err-soft); color: var(--ty-err); }
-.v-detail { font-family: var(--ty-font-mono); font-size: 11.8px; color: var(--ty-ink); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.v-detail { font-family: var(--ty-font-mono); font-size: 11.6px; color: var(--ty-ink); font-weight: 500; overflow-wrap: anywhere; min-width: 0; }
 .v-print { font-family: var(--ty-font-mono); font-size: 11.5px; color: var(--ty-brand); font-weight: 600; flex: none; white-space: nowrap; }
 
 /* Sections */
