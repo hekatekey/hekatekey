@@ -14,10 +14,10 @@
 <p align="center">
   <a href="https://hekatekey.dev/"><img src="https://img.shields.io/badge/site-hekatekey.dev-1f3f8f?style=flat-square" alt="Website" /></a>
   <a href="https://crates.io/crates/hekatekey"><img src="https://img.shields.io/crates/v/hekatekey?style=flat-square&color=d9a74e" alt="crates.io" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-111111?style=flat-square" alt="Apache-2.0" /></a>
-  <a href="docs/compliance/oidf-results"><img src="https://img.shields.io/badge/OIDF%20conformance-815%20runs%20%C2%B7%200%20failed-155e38?style=flat-square" alt="OIDF Conformance" /></a>
+  <a href="https://github.com/hekatekey/hekatekey/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-111111?style=flat-square" alt="Apache-2.0" /></a>
+  <a href="https://github.com/hekatekey/hekatekey/tree/main/docs/compliance/oidf-results"><img src="https://img.shields.io/badge/OIDF%20conformance-815%20runs%20%C2%B7%200%20failed-155e38?style=flat-square" alt="OIDF Conformance" /></a>
   <a href="https://github.com/hekatekey/hekatekey/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/hekatekey/hekatekey/ci.yml?branch=main&style=flat-square&color=111111&label=CI" alt="CI" /></a>
-  <a href="TRADEMARK.md"><img src="https://img.shields.io/badge/brand-Trademark%20Policy-0d0d0f?style=flat-square" alt="Brand & Trademark Policy" /></a>
+  <a href="https://github.com/hekatekey/hekatekey/blob/main/TRADEMARK.md"><img src="https://img.shields.io/badge/brand-Trademark%20Policy-0d0d0f?style=flat-square" alt="Brand & Trademark Policy" /></a>
 </p>
 
 ---
@@ -36,29 +36,29 @@
   realm-export import (`hekatekey import-keycloak`), the Admin REST API surface
   used by common clients and `keycloak-js` all work against HekateKey. Migrating
   is meant to be a configuration change, not a rewrite: see
-  [docs/migrating-from-keycloak.md](docs/migrating-from-keycloak.md).
+  [docs/migrating-from-keycloak.md](https://github.com/hekatekey/hekatekey/blob/main/docs/migrating-from-keycloak.md).
 - **Post-quantum by default.** Tokens are signed with ML-DSA-65 (FIPS 204);
   root keys are sealed with hybrid ML-KEM-768 (FIPS 203); TLS 1.3 offers
   `X25519MLKEM768`. Classical algorithms remain available per client.
 - **Rust, one binary, PostgreSQL.** **0.34 s** cold start and **26–98 MiB** RAM
   under load vs Keycloak 26.8.4 (**40.4 s**, **650–1,009 MiB**), **67,183 req/s**
-  JWKS (`3.9×`) — see full raw benchmarks in [docs/performance.md](docs/performance.md).
+  JWKS (`3.9×`) — see full raw benchmarks in [docs/performance.md](https://github.com/hekatekey/hekatekey/blob/main/docs/performance.md).
 - **Open code, protected brand.** Apache-2.0 source code, no proprietary
   runtime dependency; PostgreSQL is the only required service. The HekateKey
-  name and logos are protected under [TRADEMARK.md](TRADEMARK.md).
+  name and logos are protected under [TRADEMARK.md](https://github.com/hekatekey/hekatekey/blob/main/TRADEMARK.md).
 
 ## Status
 
 HekateKey **`v0.2.1`** is published on [crates.io](https://crates.io/crates/hekatekey)
 (pre-1.0). Keycloak parity is tracked honestly, feature by feature, in
-[docs/keycloak-parity.md](docs/keycloak-parity.md): read it before planning a
-migration. Report security issues privately (see [SECURITY.md](SECURITY.md)).
+[docs/keycloak-parity.md](https://github.com/hekatekey/hekatekey/blob/main/docs/keycloak-parity.md): read it before planning a
+migration. Report security issues privately (see [SECURITY.md](https://github.com/hekatekey/hekatekey/blob/main/SECURITY.md)).
 
-Licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`).
+Licensed under the [Apache License, Version 2.0](https://github.com/hekatekey/hekatekey/blob/main/LICENSE) (`Apache-2.0`).
 
 - **Website:** [https://hekatekey.dev/](https://hekatekey.dev/)
-- **Brand & Press Kit:** [https://hekatekey.dev/brand.html](https://hekatekey.dev/brand.html) ([TRADEMARK.md](TRADEMARK.md))
-- **Benchmarks vs Keycloak 26.8.4:** [docs/performance.md](docs/performance.md)
+- **Brand & Press Kit:** [https://hekatekey.dev/brand.html](https://hekatekey.dev/brand.html) ([TRADEMARK.md](https://github.com/hekatekey/hekatekey/blob/main/TRADEMARK.md))
+- **Benchmarks vs Keycloak 26.8.4:** [docs/performance.md](https://github.com/hekatekey/hekatekey/blob/main/docs/performance.md)
 - **OIDF Conformance:** 0 failures across **815** OpenID Foundation conformance suite runs (OIDC OP, Logout, FAPI 2.0, FAPI-CIBA, and SSF/CAEP)
 - **Cryptographic Stack:** `aws-lc-rs` for every JWS algorithm (ML-DSA-65/87, RSA, ECDSA, Ed25519, HMAC) and TLS 1.3 hybrid `X25519MLKEM768`; `ML-DSA-65` (FIPS 204, `kty: "AKP"`) is the default token signature; RustCrypto `ml-kem` for hybrid `ML-KEM-768` + Argon2id + AES-256-GCM root-key sealing (FIPS 203).
 
@@ -241,7 +241,7 @@ hekatekey serve --bind 127.0.0.1:8080
 ```
 
 For unattended initialization, pass `hekatekey init --seed seed.toml` (see
-[docs/configuration.md](docs/configuration.md)). Hekatekey reads **no environment
+[docs/configuration.md](https://github.com/hekatekey/hekatekey/blob/main/docs/configuration.md)). Hekatekey reads **no environment
 variables** at runtime; every deployment setting lives in PostgreSQL and is
 validated on write.
 
@@ -279,11 +279,11 @@ cargo test --workspace
 cargo run -p hekatekey -- openapi --check
 ```
 
-Coming from Keycloak? See [docs/migrating-from-keycloak.md](docs/migrating-from-keycloak.md) (`hekatekey import-keycloak`).
+Coming from Keycloak? See [docs/migrating-from-keycloak.md](https://github.com/hekatekey/hekatekey/blob/main/docs/migrating-from-keycloak.md) (`hekatekey import-keycloak`).
 
-See [docs/testing.md](docs/testing.md), [docs/configuration.md](docs/configuration.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [TRADEMARK.md](TRADEMARK.md).
+See [docs/testing.md](https://github.com/hekatekey/hekatekey/blob/main/docs/testing.md), [docs/configuration.md](https://github.com/hekatekey/hekatekey/blob/main/docs/configuration.md), [CONTRIBUTING.md](https://github.com/hekatekey/hekatekey/blob/main/CONTRIBUTING.md), [SECURITY.md](https://github.com/hekatekey/hekatekey/blob/main/SECURITY.md), and [TRADEMARK.md](https://github.com/hekatekey/hekatekey/blob/main/TRADEMARK.md).
 
 ## License & Brand
 
-- **Source code:** [Apache License, Version 2.0](LICENSE).
-- **Brand & trademarks:** The **HekateKey** name, `hekatekey.dev`, and logos are proprietary trademarks — All Rights Reserved. See [TRADEMARK.md](TRADEMARK.md) and the official [Brand & Press Kit](https://hekatekey.dev/brand.html). Contact: `admin@hekatekey.dev`.
+- **Source code:** [Apache License, Version 2.0](https://github.com/hekatekey/hekatekey/blob/main/LICENSE).
+- **Brand & trademarks:** The **HekateKey** name, `hekatekey.dev`, and logos are proprietary trademarks — All Rights Reserved. See [TRADEMARK.md](https://github.com/hekatekey/hekatekey/blob/main/TRADEMARK.md) and the official [Brand & Press Kit](https://hekatekey.dev/brand.html). Contact: `admin@hekatekey.dev`.
