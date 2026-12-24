@@ -1,0 +1,296 @@
+spec: RFC 7662
+title: OAuth 2.0 Token Introspection
+version: RFC 7662
+date: 2015-10
+source_url: https://www.rfc-editor.org/rfc/rfc7662.txt
+requirements:
+- id: rfc7662-2-a
+  spec: RFC 7662
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Protect the introspection endpoint with TLS.
+  quote: The introspection endpoint MUST be protected by a transport-layer security mechanism as described in Section 4.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc7662-2.1-a
+  spec: RFC 7662
+  section: '2.1'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Require the token parameter on introspection requests.
+  quote: token REQUIRED. The string value of the token.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7662-2.1-b
+  spec: RFC 7662
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Accept HTTP POST with application/x-www-form-urlencoded parameters.
+  quote: The protected resource calls the introspection endpoint using an HTTP POST [RFC7231] request with parameters sent as "application/x-www-form-urlencoded" data
+  testable: true
+  ui: false
+  notes: descriptive statement (no BCP14 keyword)
+- id: rfc7662-2.1-c
+  spec: RFC 7662
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: If the token is not found using token_type_hint, extend the search across all supported token types.
+  quote: If the server is unable to locate the token using the given hint, it MUST extend its search across all of its supported token types.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7662-2.1-d
+  spec: RFC 7662
+  section: '2.1'
+  level: MAY
+  role: authorization_server
+  requirement: Optionally ignore token_type_hint; optionally accept extra context parameters.
+  quote: An authorization server MAY ignore this parameter, particularly if it is able to detect the token type automatically.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc7662-2.1-e
+  spec: RFC 7662
+  section: '2.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: If token state cannot be determined without extra info, respond active=false.
+  quote: If the authorization server is unable to determine the state of the token without additional information, it SHOULD return an introspection response indicating the token is not active as described in Section 2.2.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7662-2.1-f
+  spec: RFC 7662
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Require authorization (client auth or bearer token) to call the introspection endpoint.
+  quote: To prevent token scanning attacks, the endpoint MUST also require some form of authorization to access this endpoint, such as client authentication as described in OAuth 2.0 [RFC6749] or a separate OAuth 2.0 access token such as the bearer token described in OAuth 2.0 Bearer Token Usage [RFC6750].
+  testable: true
+  ui: false
+  notes: unauthenticated call must be rejected
+- id: rfc7662-2.2-a
+  spec: RFC 7662
+  section: '2.2'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Return a JSON object (application/json) that always includes the boolean active member.
+  quote: active REQUIRED. Boolean indicator of whether or not the presented token is currently active.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7662-2.2-b
+  spec: RFC 7662
+  section: '2.2'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Optionally include scope, client_id, username, token_type, exp, iat, nbf, sub, aud, iss, jti with defined types.
+  quote: scope OPTIONAL. A JSON string containing a space-separated list of scopes associated with this token, in the format described in Section 3.3 of OAuth 2.0 [RFC6749].
+  testable: true
+  ui: false
+  notes: 'test types: scope space-separated string; exp/iat/nbf integers; aud string or array'
+- id: rfc7662-2.2-c
+  spec: RFC 7662
+  section: '2.2'
+  level: MAY
+  role: authorization_server
+  requirement: Optionally extend the response with service-specific members; optionally vary responses per protected resource.
+  quote: Specific implementations MAY extend this structure with their own service-specific response names as top-level members of this JSON object.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc7662-2.2-d
+  spec: RFC 7662
+  section: '2.2'
+  level: MUST
+  role: authorization_server
+  requirement: Register cross-domain extension response names in the IANA introspection registry.
+  quote: Response names intended to be used across domains MUST be registered in the "OAuth Token Introspection Response" registry defined in Section 3.1.
+  testable: false
+  ui: false
+  notes: policy
+- id: rfc7662-2.2-e
+  spec: RFC 7662
+  section: '2.2'
+  level: MUST
+  role: authorization_server
+  requirement: Return active=false for inactive, unknown, or not-permitted tokens when the call is authorized.
+  quote: If the introspection call is properly authorized but the token is not active, does not exist on this server, or the protected resource is not allowed to introspect this particular token, then the authorization server MUST return an introspection response with the "active" field set to "false".
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7662-2.2-f
+  spec: RFC 7662
+  section: '2.2'
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Do not include extra information (including reason) for inactive tokens.
+  quote: the authorization server SHOULD NOT include any additional information about an inactive token, including why the token is inactive.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7662-2.3-a
+  spec: RFC 7662
+  section: '2.3'
+  level: MUST
+  role: authorization_server
+  requirement: Respond HTTP 401 when the caller's client credentials or bearer token are invalid/insufficient.
+  quote: If the protected resource uses OAuth 2.0 client credentials to authenticate to the introspection endpoint and its credentials are invalid, the authorization server responds with an HTTP 401 (Unauthorized) as described in Section 5.2 of OAuth 2.0 [RFC6749].
+  testable: true
+  ui: false
+  notes: descriptive statement (no BCP14 keyword)
+- id: rfc7662-2.3-b
+  spec: RFC 7662
+  section: '2.3'
+  level: MUST
+  role: authorization_server
+  requirement: Do not return an error for a well-formed authorized query about an invalid token; return active=false instead.
+  quote: In these cases, the authorization server MUST instead respond with an introspection response with the "active" field set to "false" as described in Section 2.2.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7662-4-a
+  spec: RFC 7662
+  section: '4'
+  level: MUST
+  role: authorization_server
+  requirement: Perform all applicable token state checks before returning active=true.
+  quote: the authorization server MUST perform all applicable checks against a token's state.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7662-4-b
+  spec: RFC 7662
+  section: '4'
+  level: MUST
+  role: authorization_server
+  requirement: Report expired tokens as inactive.
+  quote: If the token can expire, the authorization server MUST determine whether or not the token has expired.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7662-4-c
+  spec: RFC 7662
+  section: '4'
+  level: MUST
+  role: authorization_server
+  requirement: Report tokens whose validity period has not started (nbf) as inactive.
+  quote: If the token can be issued before it is able to be used, the authorization server MUST determine whether or not a token's valid period has started yet.
+  testable: true
+  ui: false
+  notes: only if AS issues post-dated tokens
+- id: rfc7662-4-d
+  spec: RFC 7662
+  section: '4'
+  level: MUST
+  role: authorization_server
+  requirement: Report revoked tokens as inactive.
+  quote: If the token can be revoked after it was issued, the authorization server MUST determine whether or not such a revocation has taken place.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7662-4-e
+  spec: RFC 7662
+  section: '4'
+  level: MUST
+  role: authorization_server
+  requirement: Validate signatures of signed tokens; report tampered tokens as inactive.
+  quote: If the token has been signed, the authorization server MUST validate the signature.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7662-4-f
+  spec: RFC 7662
+  section: '4'
+  level: MUST
+  role: authorization_server
+  requirement: Report tokens not usable at the calling resource server as inactive (audience check).
+  quote: If the token can be used only at certain resource servers, the authorization server MUST determine whether or not the token can be used at the resource server making the introspection call.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7662-4-g
+  spec: RFC 7662
+  section: '4'
+  level: MUST
+  role: authorization_server
+  requirement: Require authentication of protected resources calling the introspection endpoint.
+  quote: the authorization server MUST require authentication of protected resources that need to access the introspection endpoint
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7662-4-h
+  spec: RFC 7662
+  section: '4'
+  level: SHOULD
+  role: authorization_server
+  requirement: Require protected resources to be specifically authorized to introspect.
+  quote: and SHOULD require protected resources to be specifically authorized to call the introspection endpoint.
+  testable: true
+  ui: false
+  notes: e.g. ordinary client credentials without introspection permission rejected
+- id: rfc7662-4-i
+  spec: RFC 7662
+  section: '4'
+  level: MAY
+  role: authorization_server
+  requirement: Optionally require separate credentials for client vs protected-resource roles.
+  quote: the authorization server MAY require separate credentials for each mode.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc7662-4-j
+  spec: RFC 7662
+  section: '4'
+  level: MUST
+  role: authorization_server
+  requirement: Support TLS 1.2 on the introspection endpoint.
+  quote: the server MUST support Transport Layer Security (TLS) 1.2 [RFC5246] and MAY support additional transport-layer mechanisms meeting its security requirements.
+  testable: true
+  ui: false
+  notes: TLS handshake probe; partly deployment
+- id: rfc7662-4-k
+  spec: RFC 7662
+  section: '4'
+  level: MAY
+  role: authorization_server
+  requirement: Optionally disallow HTTP GET on the introspection endpoint (require POST).
+  quote: an authorization server offering token introspection MAY disallow the use of HTTP GET on the introspection endpoint and instead require the HTTP POST method to be used at the introspection endpoint.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc7662-4-l
+  spec: RFC 7662
+  section: '4'
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Inactive-token responses contain only active=false.
+  quote: an introspection response for an inactive token SHOULD NOT contain any additional claims beyond the required "active" claim (with its value set to "false").
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7662-4-m
+  spec: RFC 7662
+  section: '4'
+  level: MUST NOT
+  role: resource_server
+  requirement: RS helper must not cache an introspection response beyond its exp.
+  quote: If the response contains the "exp" parameter (expiration), the response MUST NOT be cached beyond the time indicated therein.
+  testable: true
+  ui: false
+  notes: applies to RS helper library cache
+- id: rfc7662-5-a
+  spec: RFC 7662
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Take measures to prevent disclosure of privacy-sensitive info in introspection responses to unintended parties.
+  quote: When this is the case, measures MUST be taken to prevent disclosure of this information to unintended parties.
+  testable: false
+  ui: false
+  notes: policy

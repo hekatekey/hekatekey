@@ -1,0 +1,266 @@
+spec: RFC 7517
+title: JSON Web Key (JWK)
+version: RFC 7517
+date: 2015-05
+source_url: https://www.rfc-editor.org/rfc/rfc7517.txt
+requirements:
+- id: rfc7517-4-a
+  spec: RFC 7517
+  section: '4'
+  level: MUST
+  role: jwt_issuer
+  requirement: Publish JWKs whose member names are unique.
+  quote: The member names within a JWK MUST be unique;
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7517-4-b
+  spec: RFC 7517
+  section: '4'
+  level: MUST
+  role: jwt_verifier
+  requirement: Reject JWKs with duplicate member names (or deterministically use the last one).
+  quote: JWK parsers MUST either reject JWKs with duplicate member names or use a JSON parser that returns only the lexically last duplicate member name, as specified in Section 15.12 (The JSON Object) of ECMAScript 5.1 [ECMAScript].
+  testable: true
+  ui: false
+  notes: Applies to client-registered jwks / jwks_uri and DPoP 'jwk' header parsing.
+- id: rfc7517-4-c
+  spec: RFC 7517
+  section: '4'
+  level: MUST
+  role: jwt_verifier
+  requirement: Ignore unknown JWK members.
+  quote: Additional members can be present in the JWK; if not understood by implementations encountering them, they MUST be ignored.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7517-4.1-a
+  spec: RFC 7517
+  section: '4.1'
+  level: MUST
+  role: jwt_issuer
+  requirement: Include 'kty' in every published JWK.
+  quote: This member MUST be present in a JWK.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7517-4.2-a
+  spec: RFC 7517
+  section: '4.2'
+  level: OPTIONAL
+  role: jwt_issuer
+  requirement: May publish 'use', 'key_ops', 'alg', 'kid' on JWKs.
+  quote: Use of the "use" member is OPTIONAL, unless the application requires its presence.
+  testable: true
+  ui: false
+  notes: Summary for optional members use/key_ops/alg/kid (4.2-4.5); OIDC Discovery requires 'use' when both sig and enc keys are published.
+- id: rfc7517-4.3-a
+  spec: RFC 7517
+  section: '4.3'
+  level: MUST NOT
+  role: jwt_issuer
+  requirement: Do not repeat values within 'key_ops'.
+  quote: Duplicate key operation values MUST NOT be present in the array.
+  testable: true
+  ui: false
+  notes: Only if key_ops published.
+- id: rfc7517-4.3-b
+  spec: RFC 7517
+  section: '4.3'
+  level: SHOULD NOT
+  role: jwt_issuer
+  requirement: Do not assign unrelated operations (other than sign+verify, encrypt+decrypt, wrapKey+unwrapKey) to one key.
+  quote: Multiple unrelated key operations SHOULD NOT be specified for a key because of the potential vulnerabilities associated with using the same key with multiple algorithms.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7517-4.3-c
+  spec: RFC 7517
+  section: '4.3'
+  level: SHOULD NOT
+  role: jwt_issuer
+  requirement: Do not publish both 'use' and 'key_ops' on the same key.
+  quote: The "use" and "key_ops" JWK members SHOULD NOT be used together; however, if both are used, the information they convey MUST be consistent.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7517-4.3-d
+  spec: RFC 7517
+  section: '4.3'
+  level: MUST
+  role: jwt_issuer
+  requirement: If both 'use' and 'key_ops' are published, keep them consistent.
+  quote: The "use" and "key_ops" JWK members SHOULD NOT be used together; however, if both are used, the information they convey MUST be consistent.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7517-4.5-a
+  spec: RFC 7517
+  section: '4.5'
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Give each key in the published JWK Set a distinct 'kid'.
+  quote: When "kid" values are used within a JWK Set, different keys within the JWK Set SHOULD use distinct "kid" values.
+  testable: true
+  ui: false
+  notes: 'Test: jwks_uri has no duplicate kid (OIDC Core makes kid mandatory when multiple keys).'
+- id: rfc7517-4.6-a
+  spec: RFC 7517
+  section: '4.6'
+  level: MUST
+  role: jwt_issuer
+  requirement: If publishing 'x5u', the URL serves a PEM RFC 5280 certificate (chain).
+  quote: The identified resource MUST provide a representation of the certificate or certificate chain that conforms to RFC 5280 [RFC5280] in PEM-encoded form, with each certificate delimited as specified in Section 6.1 of RFC 4945 [RFC4945].
+  testable: true
+  ui: false
+  notes: Only if x5u published.
+- id: rfc7517-4.6-b
+  spec: RFC 7517
+  section: '4.6'
+  level: MUST
+  role: jwt_issuer
+  requirement: The key in the x5u first certificate matches the JWK public key.
+  quote: The key in the first certificate MUST match the public key represented by other members of the JWK.
+  testable: true
+  ui: false
+  notes: Only if x5u published.
+- id: rfc7517-4.6-c
+  spec: RFC 7517
+  section: '4.6'
+  level: MUST
+  role: jwt_verifier
+  requirement: Retrieve 'x5u' over TLS with integrity protection and server identity validation.
+  quote: The protocol used to acquire the resource MUST provide integrity protection; an HTTP GET request to retrieve the certificate MUST use TLS [RFC2818] [RFC5246]; the identity of the server MUST be validated, as per Section 6 of RFC 6125 [RFC6125].
+  testable: false
+  ui: false
+  notes: deployment; only if x5u consumed.
+- id: rfc7517-4.6-d
+  spec: RFC 7517
+  section: '4.6'
+  level: MUST
+  role: jwt_issuer
+  requirement: Other JWK members (use, alg, ...) are semantically consistent with the x5u first certificate.
+  quote: If other members are present, the contents of those members MUST be semantically consistent with the related fields in the first certificate.
+  testable: true
+  ui: false
+  notes: Only if x5u published.
+- id: rfc7517-4.7-a
+  spec: RFC 7517
+  section: '4.7'
+  level: MUST
+  role: jwt_issuer
+  requirement: In 'x5c', the certificate containing the JWK's key is first.
+  quote: The PKIX certificate containing the key value MUST be the first certificate.
+  testable: true
+  ui: false
+  notes: Only if x5c published.
+- id: rfc7517-4.7-b
+  spec: RFC 7517
+  section: '4.7'
+  level: MUST
+  role: jwt_issuer
+  requirement: The key in the first x5c certificate matches the JWK public key.
+  quote: The key in the first certificate MUST match the public key represented by other members of the JWK.
+  testable: true
+  ui: false
+  notes: Only if x5c published.
+- id: rfc7517-4.7-c
+  spec: RFC 7517
+  section: '4.7'
+  level: MUST
+  role: jwt_issuer
+  requirement: Other JWK members are semantically consistent with the first x5c certificate.
+  quote: If other members are present, the contents of those members MUST be semantically consistent with the related fields in the first certificate.
+  testable: true
+  ui: false
+  notes: Only if x5c published.
+- id: rfc7517-4.8-a
+  spec: RFC 7517
+  section: '4.8'
+  level: MUST
+  role: jwt_issuer
+  requirement: The certificate referenced by 'x5t' contains the JWK's public key and is consistent with other members.
+  quote: The key in the certificate MUST match the public key represented by other members of the JWK.
+  testable: true
+  ui: false
+  notes: Only if x5t published. Also covers consistency sentence.
+- id: rfc7517-4.9-a
+  spec: RFC 7517
+  section: '4.9'
+  level: MUST
+  role: jwt_issuer
+  requirement: The certificate referenced by 'x5t#S256' contains the JWK's public key and is consistent with other members.
+  quote: The key in the certificate MUST match the public key represented by other members of the JWK.
+  testable: true
+  ui: false
+  notes: Only if x5t#S256 published.
+- id: rfc7517-5-a
+  spec: RFC 7517
+  section: '5'
+  level: MUST
+  role: jwt_issuer
+  requirement: Serve the JWK Set as a JSON object with a 'keys' array.
+  quote: The JSON object MUST have a "keys" member, with its value being an array of JWKs.
+  testable: true
+  ui: false
+  notes: 'Test: GET jwks_uri.'
+- id: rfc7517-5-b
+  spec: RFC 7517
+  section: '5'
+  level: MUST
+  role: jwt_issuer
+  requirement: JWK Set member names are unique.
+  quote: The member names within a JWK Set MUST be unique;
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7517-5-c
+  spec: RFC 7517
+  section: '5'
+  level: MUST
+  role: jwt_verifier
+  requirement: Reject JWK Sets with duplicate member names (or use last-wins).
+  quote: JWK Set parsers MUST either reject JWK Sets with duplicate member names or use a JSON parser that returns only the lexically last duplicate member name, as specified in Section 15.12 ("The JSON Object") of ECMAScript 5.1 [ECMAScript].
+  testable: true
+  ui: false
+  notes: Applies when fetching client jwks_uri.
+- id: rfc7517-5-d
+  spec: RFC 7517
+  section: '5'
+  level: MUST
+  role: jwt_verifier
+  requirement: Ignore unknown JWK Set members.
+  quote: Additional members can be present in the JWK Set; if not understood by implementations encountering them, they MUST be ignored.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7517-5-e
+  spec: RFC 7517
+  section: '5'
+  level: SHOULD
+  role: jwt_verifier
+  requirement: Skip (rather than fail on) JWKs with unknown kty, missing required members, or out-of-range values.
+  quote: Implementations SHOULD ignore JWKs within a JWK Set that use "kty" (key type) values that are not understood by them, that are missing required members, or for which values are out of the supported ranges.
+  testable: true
+  ui: false
+  notes: 'Test: client jwks containing an extra unsupported key must still allow client auth with its valid key.'
+- id: rfc7517-7-a
+  spec: RFC 7517
+  section: '7'
+  level: MUST
+  role: jwt_issuer
+  requirement: Never expose JWKs containing non-public key material (d, p, q, dp, dq, qi, oth, k) to unauthorized parties; public JWK Sets contain public keys only.
+  quote: Access to JWKs containing non-public key material by parties without legitimate access to the non-public information MUST be prevented.
+  testable: true
+  ui: false
+  notes: 'Test: jwks_uri response contains no private or symmetric key members.'
+- id: rfc7517-9.2-a
+  spec: RFC 7517
+  section: '9.2'
+  level: MUST
+  role: jwt_issuer
+  requirement: Protect private and symmetric keys from disclosure.
+  quote: Private and symmetric keys MUST be protected from disclosure to unintended parties.
+  testable: true
+  ui: false
+  notes: 'Testable part: no ''oct'' keys or private parameters in any public endpoint (jwks_uri, discovery, registration responses); remainder is deployment.'

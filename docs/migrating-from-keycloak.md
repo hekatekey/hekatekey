@@ -1,0 +1,199 @@
+# Migrating from Keycloak
+
+`hekatekey import-keycloak` moves one Keycloak realm into a Hekatekey
+organization: realm settings, clients, users with their **existing password
+hashes** (nobody resets a password), TOTP devices, realm and client roles, and
+groups. It runs in one database transaction, can be rehearsed with
+`--dry-run`, and can be re-run as often as needed while both systems run side
+by side.
+
+```sh
+# 1. Export the realm from Keycloak (with users, in the same file).
+#    Keycloak must not be using the database (stop it, or run the export from
+#    a copy); see "Exporting" below.
+kc.sh export --realm acme --users realm_file --dir /tmp/export
+
+# 2. Rehearse: the full import inside a transaction that is rolled back.
+hekatekey import-keycloak --realm-file /tmp/export/acme-realm.json --dry-run
+
+# 3. Import.
+hekatekey import-keycloak --realm-file /tmp/export/acme-realm.json \
+    --map-role app-admin=admin
+```
+
+The database must already be initialized (`hekatekey init`). The organization's
+slug is the realm name, so Keycloak's `/realms/acme/...` URLs map to it; pass
+`--slug` when the realm name is not a valid slug (2 to 63 of `a-z`, `0-9`, `-`).
+
+## Options
+
+| Option | Effect |
+| --- | --- |
+| `--realm-file <path>` | The realm export (JSON). The admin console's *Partial export* works too (no users; masked secrets are replaced by fresh ones, printed once). |
+| `--dry-run` | Does every write in a transaction, prints the real counts and the report, then rolls back. |
+| `--drop-wildcard-redirects` | Drops redirect URIs containing `*` (reported) instead of refusing the import. |
+| `--map-role <keycloak>=<owner\|admin\|member\|viewer>` | Repeatable. Without it every user is a `member`. |
+| `--apply-global-settings` | Also writes the realm settings that are deployment-wide in Hekatekey (lockout, signup, secure cookies). They then apply to **every** organization. |
+| `--slug <slug>` | The organization slug when the realm name is not a valid one. |
+| `--format json` | Machine-readable report. |
+| `--database-url`, `--config` | As for `hekatekey serve`. |
+
+Exit status: `0` imported (or dry run done), `3` refused (the report has
+errors, nothing was written), `1` any other failure.
+
+## What maps to what
+
+| Keycloak | Hekatekey |
+| --- | --- |
+| Realm (`realm`, `displayName`) | Organization: slug = realm name, name = display name (or realm name). |
+| `accessTokenLifespan` | Organization `accessTokenTtlSeconds` (clamped to 60 to 3600 s, reported; never longer than the deployment's). |
+| `ssoSessionMaxLifespan` | Organization `sessionTtlHours` (rounded up to whole hours, reported). |
+| `bruteForceProtected`, `failureFactor`, `maxFailureWaitSeconds`, `maxDeltaTimeSeconds` | `lockout` (`maxFailures`, `lockSeconds`, `windowSeconds`) — deployment-wide, with `--apply-global-settings`. Keycloak's growing wait becomes one fixed lock. |
+| `registrationAllowed` | `signup`: `open` / `invite-only` — deployment-wide, with `--apply-global-settings`. |
+| `sslRequired` (`external`, `all`) | `secureCookies: true` — deployment-wide, with `--apply-global-settings`. |
+| Client `clientId` | A Hekatekey client id `wsc_…` derived from realm and `clientId` (stable across runs). The mapping is kept in `hekatekey_keycloak_clients` so a Keycloak-compatible endpoint can resolve the original `client_id` (`hekatekey_postgres::keycloak_store::hekatekey_client_id`); clients created through the Admin REST API get the same treatment. |
+| Confidential client, `client-secret` | `client_secret_basic`, **same secret** (stored as an Argon2id hash). |
+| Confidential client, `client-jwt` | `private_key_jwt` with the client's `jwks.url` or `jwks.string`. |
+| `publicClient: true` | `token_endpoint_auth_method: none`; PKCE S256 required. |
+| `standardFlowEnabled` | `authorization_code` (+ `refresh_token` unless `use.refresh.tokens` is `false`), `response_types: [code]`. |
+| `serviceAccountsEnabled` | `client_credentials`. |
+| `redirectUris` | Exact `redirect_uris`; relative ones are resolved against an absolute `rootUrl`. |
+| `webOrigins` | The client's CORS `web_origins` policy (`+` is implicit: Hekatekey always allows the redirect URIs' origins). |
+| `pkce.code.challenge.method: S256` | PKCE required (`require_pkce`); public clients always require it. |
+| `consentRequired: false` | First-party client (no consent screen), as in Keycloak. |
+| `frontchannelLogout` + `frontchannel.logout.url` | `frontchannel_logout_uri`. |
+| `backchannel.logout.url`, `backchannel.logout.session.required` | `backchannel_logout_uri`, `backchannel_logout_session_required`. |
+| `post.logout.redirect.uris` (`##`-separated, `+`) | `post_logout_redirect_uris`. |
+| Default and optional client scopes `profile`, `email`, `address`, `phone`, `offline_access` | `scope` (plus `openid`), filtered by the deployment's scope catalog. |
+| User `email`, `firstName`, `lastName`, `enabled` | Account email, display name (`first last`), `disabled_at`. |
+| User `emailVerified` | The account's `email_verified`. |
+| User `username`, `firstName`, `lastName` | `hekatekey_keycloak_users` (per organization), how a re-run finds the account again. |
+| User `attributes` | `hekatekey_keycloak_user_attributes`, shown by the Admin REST API. |
+| User realm and client role mappings | `hekatekey_keycloak_user_roles`: in `realm_access` / `resource_access` of tokens issued under the realm, and in the Admin REST API. |
+| Realm membership | An active membership, role `member` unless `--map-role` says otherwise. |
+| `password` credential: `pbkdf2` (SHA-1), `pbkdf2-sha256`, `pbkdf2-sha512`, `argon2` | The same hash as a PHC string (`$pbkdf2-sha256$i=27500$…`, `$argon2id$v=19$m=7168,t=5,p=1$…`), verified in constant time and **rehashed to Hekatekey's Argon2id at the first successful sign-in**. |
+| `otp` credential (TOTP, SHA-1, 6 digits, 30 s) | Confirmed TOTP enrollment with the same secret: the user's authenticator app keeps working. |
+| Realm roles, client roles, composites | `hekatekey_keycloak_roles` and `hekatekey_keycloak_role_composites`, the same model the Admin REST API manages; a holder of a composite holds what it contains. A realm role named `owner`, `admin`, `member` or `viewer` is skipped (map it with `--map-role`); Keycloak's built-in clients' roles are left out. |
+| Groups and sub-groups | Hekatekey groups with the same hierarchy; membership by path. Group attributes in `hekatekey_keycloak_group_attributes`, role mappings in `hekatekey_keycloak_group_roles` (members of sub-groups hold them too). |
+
+## Refused, skipped and unmapped
+
+Every item below appears in the report with its severity; nothing is dropped
+silently.
+
+**Refused (blocks the import, nothing written)**
+
+- Redirect URIs with wildcards (`https://app/*`, `/*`). OAuth 2.1 requires
+  exact redirect URI matching (RFC 9700 §2.1); a wildcard is never turned into
+  a prefix match. Replace them with exact URIs in Keycloak, or pass
+  `--drop-wildcard-redirects`.
+- `--map-role` naming a role the realm does not have, or mapping to
+  `super_admin` (a platform operator, never granted by an import).
+- A realm name that is not a valid slug, without `--slug`.
+
+**Skipped (the item is not imported)**
+
+- Keycloak's built-in clients (`account`, `account-console`, `admin-cli`,
+  `broker`, `realm-management`, `security-admin-console`) and service-account
+  users (`service-account-*`): Hekatekey clients use `client_credentials`
+  directly.
+- Bearer-only clients (register the API as a resource server), SAML clients,
+  disabled clients, `client-secret-jwt` and `client-x509` clients (register them
+  in Hekatekey: `client_secret_jwt` needs a secret sealed under the root key, and
+  Keycloak's X.509 subject is a regular expression), clients left with no OAuth
+  2.1 grant or no exact redirect URI, and clients the registration policy
+  refuses.
+- Users without an email address (Hekatekey accounts are identified by email),
+  and a second user with an email already used in the realm.
+- Passwords of federated (LDAP/Kerberos) users, password hashes with an
+  unsupported algorithm or more than 1,000,000 PBKDF2 iterations (the user
+  resets), HOTP and non-default TOTP devices (the user enrolls again), WebAuthn
+  and other credential types.
+
+**Unmapped (no Hekatekey equivalent; reported)**
+
+- Implicit flow and direct access grants (resource owner password): OAuth 2.1
+  removed them.
+- `ssoSessionIdleTimeout`, client and offline session lifetimes: refresh token
+  lifetimes are deployment-wide (`tokens.refreshIdleTimeoutSeconds`,
+  `tokens.refreshAbsoluteLifetimeSeconds`).
+- Password policy rules (Hekatekey enforces its own 8-character minimum on new
+  passwords; hash algorithm rules do not apply since imported hashes are
+  verified as they are), `verifyEmail`, `rememberMe`, `permanentLockout`,
+  `loginWithEmailAllowed: false` (users sign in with their email),
+  `duplicateEmailsAllowed`.
+- Keycloak-specific client scopes (`roles`, `web-origins`, `acr`, `basic`,
+  `microprofile-jwt`, `organization`, `service_account`) and protocol mappers
+  (custom claims are configured in Hekatekey).
+- Identity providers, user federation, custom authentication flows, SMTP
+  settings (SMTP lives in `hekatekey.toml`), user required actions and linked
+  identity-provider accounts.
+- Deployment-wide settings, unless `--apply-global-settings`.
+- Keycloak's `defaultSignatureAlgorithm`: Hekatekey signs with the deployment's
+  `tokens.signingAlgorithm`.
+
+**Changed (imported, not exactly as Keycloak had it)**
+
+- A token or session lifetime outside Hekatekey's range, or not a whole hour.
+- A masked secret (partial export) replaced by a fresh one, printed once.
+- PKCE required for a public client that did not require it.
+- An account that already exists in Hekatekey with the same email: it joins the
+  organization, its password, MFA and profile are left untouched.
+- A client secret is registered for `client_secret_basic`; Keycloak also
+  accepted `client_secret_post`.
+
+## Re-running
+
+The import is idempotent: everything is found again through the organization
+slug and the `hekatekey_keycloak_*` tables and updated in place, with nothing
+duplicated. A re-run never undoes a password changed (or rehashed at sign-in)
+in Hekatekey since the last import: the import remembers a fingerprint of the
+hash it wrote and replaces only a credential still equal to it. An existing
+TOTP enrollment is kept. Masked secrets are not regenerated on a re-run.
+
+## Passwords
+
+Keycloak stores a password credential as `secretData` `{value, salt}` and
+`credentialData` `{hashIterations, algorithm, additionalParameters}`. The
+import turns it into a PHC string without ever seeing the password:
+
+- `pbkdf2-sha256` / `pbkdf2-sha512` / `pbkdf2` (SHA-1):
+  `$pbkdf2-sha512$i=210000$<salt>$<hash>`, checked with
+  `aws_lc_rs::pbkdf2::verify` (constant-time comparison).
+- `argon2` (Keycloak's default since 24): `$argon2id$v=19$m=7168,t=5,p=1$…`,
+  checked by the same Argon2 verifier as Hekatekey's own hashes.
+
+At the first successful sign-in the hash is replaced by Hekatekey's Argon2id
+(current parameters). A failed sign-in changes nothing, and an unknown email
+still pays for a dummy Argon2id verification, as before.
+
+One property to know about: until a user signs in once, verifying their
+imported hash costs what Keycloak's parameters cost (PBKDF2-SHA512 at 210,000
+iterations is faster than Hekatekey's Argon2id; Keycloak's Argon2 is lighter
+than Hekatekey's). Response time can therefore differ between an unknown email
+and an imported account that has not signed in yet. Hekatekey's per-account
+lockout and rate limits apply as usual; the difference disappears as users
+sign in.
+
+## Exporting
+
+Keycloak's `export` command needs exclusive access to Keycloak's database. With
+the development H2 database, export from a stopped server (or a copy of its
+container); with an external database, stop Keycloak or point the export at a
+replica:
+
+```sh
+kc.sh export --realm acme --users realm_file --dir /tmp/export
+```
+
+`--users realm_file` writes the users into the realm file, which is what
+`--realm-file` reads. The admin console's *Realm settings → Action → Partial
+export* has no users and masks client secrets.
+
+The test fixture `crates/hekatekey-postgres/tests/fixtures/keycloak/acme-realm.json`
+was produced this way by Keycloak 26.8.4 from a realm created through the admin
+REST API (a confidential and a public client, Argon2, PBKDF2-SHA256 and
+PBKDF2-SHA512 passwords set by changing the `hashAlgorithm` policy between
+users, a TOTP user added through partial import, realm and client roles, nested
+groups). Only the realm's own signing keys were replaced by placeholders; the
+passwords and the client secret are test values.

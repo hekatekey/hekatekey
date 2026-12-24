@@ -1,0 +1,161 @@
+{
+  "description": "hekatekey OP, static clients",
+  "alias": "hekatekey",
+  "server": {
+    "discoveryUrl": "https://hekatekey.test/.well-known/openid-configuration",
+    "allow_unexpected_metadata_fields": [
+      "authorization_grant_profiles_supported",
+      "access_token_signing_alg_values_supported",
+      "organization_parameter_supported"
+    ]
+  },
+  "client": {
+    "client_id": "filled-in-by-oidc-setup.sh",
+    "client_secret": "filled-in-by-oidc-setup.sh",
+    "scope": "openid profile email address phone offline_access"
+  },
+  "client2": {
+    "client_id": "filled-in-by-oidc-setup.sh",
+    "client_secret": "filled-in-by-oidc-setup.sh",
+    "scope": "openid profile email"
+  },
+  "client_secret_post": {
+    "client_id": "filled-in-by-oidc-setup.sh",
+    "client_secret": "filled-in-by-oidc-setup.sh"
+  },
+  "browser": [
+    {
+      "match": "https://hekatekey.test/oauth/authorize*",
+      "tasks": [
+        {
+          "task": "Login",
+          "optional": true,
+          "match": "https://hekatekey.test/login*",
+          "commands": [
+            [
+              "text",
+              "name",
+              "email",
+              "conformance@hekatekey.test",
+              "optional"
+            ],
+            [
+              "text",
+              "name",
+              "password",
+              "Conformance-Passw0rd!",
+              "optional"
+            ],
+            [
+              "click",
+              "id",
+              "login-submit"
+            ]
+          ]
+        },
+        {
+          "task": "Consent",
+          "optional": true,
+          "match": "https://hekatekey.test/consent*",
+          "commands": [
+            [
+              "click",
+              "id",
+              "consent-approve"
+            ]
+          ]
+        },
+        {
+          "task": "Error page",
+          "optional": true,
+          "match": "https://hekatekey.test/oauth/authorize*",
+          "commands": [
+            [
+              "wait",
+              "id",
+              "error",
+              10
+            ]
+          ]
+        },
+        {
+          "task": "Verify Complete",
+          "match": "https://localhost.emobix.co.uk:8443/test/*/callback*",
+          "commands": [
+            [
+              "wait",
+              "id",
+              "submission_complete",
+              10
+            ]
+          ],
+          "optional": true
+        }
+      ]
+    },
+    {
+      "match": "https://hekatekey.test/oauth/logout*",
+      "tasks": [
+        {
+          "task": "Confirm logout",
+          "match": "https://hekatekey.test/oauth/logout*",
+          "commands": [
+            [
+              "click",
+              "id",
+              "logout-confirm"
+            ]
+          ]
+        },
+        {
+          "task": "Wait for post logout redirect",
+          "optional": true,
+          "match": "*/test/*/post_logout_redirect*",
+          "commands": [
+            [
+              "wait",
+              "contains",
+              "/test/",
+              10
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "match": "*/test/*/session_verify*",
+      "tasks": [
+        {
+          "task": "Wait for the check_session_iframe answer",
+          "match": "*/test/*/session_verify*",
+          "commands": [
+            [
+              "wait",
+              "contains",
+              "session_result",
+              20
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "match": "*/test/*/second_session_verify*",
+      "tasks": [
+        {
+          "task": "Wait for the check_session_iframe answer after logout",
+          "match": "*/test/*/second_session_verify*",
+          "commands": [
+            [
+              "wait",
+              "contains",
+              "second_session_result",
+              20
+            ]
+          ]
+        }
+      ]
+    }
+  ],
+  "override": {}
+}

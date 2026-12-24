@@ -1,0 +1,636 @@
+spec: OpenID Connect Discovery 1.0
+title: OpenID Connect Discovery 1.0
+version: 1.0 incorporating errata set 2
+date: '2023-12-15'
+source_url: https://openid.net/specs/openid-connect-discovery-1_0.html
+requirements:
+- id: oidc-discovery-2-a
+  spec: OpenID Connect Discovery 1.0
+  section: '2'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Support WebFinger-based issuer discovery (rel http://openid.net/specs/connect/1.0/issuer).
+  quote: Issuer discovery is OPTIONAL; if a Relying Party knows the OP's Issuer location through an out-of-band mechanism, it can skip this step and proceed to Section 4.
+  testable: true
+  ui: false
+  notes: optional feature; entries 2-b..2-e apply only if WebFinger discovery supported
+- id: oidc-discovery-2-b
+  spec: OpenID Connect Discovery 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Serve WebFinger only over TLS.
+  quote: All WebFinger communication MUST utilize TLS in the manner described in Section 7.1.
+  testable: false
+  ui: false
+  notes: deployment; only if WebFinger discovery supported
+- id: oidc-discovery-2-c
+  spec: OpenID Connect Discovery 1.0
+  section: '2'
+  level: SHOULD
+  role: openid_provider
+  requirement: Support CORS on the WebFinger endpoint.
+  quote: The WebFinger endpoint SHOULD support the use of Cross-Origin Resource Sharing (CORS) [CORS] and/or other methods as appropriate to enable JavaScript Clients and other Browser-Based Clients to access it.
+  testable: true
+  ui: false
+  notes: only if WebFinger discovery supported
+- id: oidc-discovery-2-d
+  spec: OpenID Connect Discovery 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Return the issuer as the href of a links element with rel http://openid.net/specs/connect/1.0/issuer.
+  quote: The Issuer location MUST be returned in the WebFinger response as the value of the href member of a links array element with rel member value http://openid.net/specs/connect/1.0/issuer.
+  testable: true
+  ui: false
+  notes: only if WebFinger discovery supported
+- id: oidc-discovery-2-e
+  spec: OpenID Connect Discovery 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Return an issuer location that is an https URI with a host and no query or fragment.
+  quote: The returned Issuer location MUST be a URI RFC 3986 [RFC3986] with a scheme component that MUST be https, a host component, and optionally, port and path components and no query or fragment components.
+  testable: true
+  ui: false
+  notes: only if WebFinger discovery supported
+- id: oidc-discovery-3-a
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: REQUIRED
+  role: openid_provider
+  requirement: 'Publish issuer: an https URL with no query or fragment.'
+  quote: issuer REQUIRED. URL using the https scheme with no query or fragment components that the OP asserts as its Issuer Identifier.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-b
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: MUST
+  role: openid_provider
+  requirement: Make the metadata issuer identical to the WebFinger-returned issuer.
+  quote: If Issuer discovery is supported (see Section 2 (OpenID Provider Issuer Discovery)), this value MUST be identical to the issuer value returned by WebFinger.
+  testable: true
+  ui: false
+  notes: only if WebFinger discovery supported
+- id: oidc-discovery-3-c
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: MUST
+  role: openid_provider
+  requirement: Make the metadata issuer identical to the iss claim of issued ID Tokens.
+  quote: This also MUST be identical to the iss Claim value in ID Tokens issued from this Issuer.
+  testable: true
+  ui: true
+  notes: requires obtaining an ID Token
+- id: oidc-discovery-3-d
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Publish authorization_endpoint using the https scheme.
+  quote: authorization_endpoint REQUIRED. URL of the OP's OAuth 2.0 Authorization Endpoint [OpenID.Core]. This URL MUST use the https scheme and MAY contain port, path, and query parameter components.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-e
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Publish token_endpoint (https) unless only the Implicit Flow is used.
+  quote: URL of the OP's OAuth 2.0 Token Endpoint [OpenID.Core]. This is REQUIRED unless only the Implicit Flow is used. This URL MUST use the https scheme and MAY contain port, path, and query parameter components.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-f
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: RECOMMENDED
+  role: openid_provider
+  requirement: Publish userinfo_endpoint using the https scheme.
+  quote: userinfo_endpoint RECOMMENDED. URL of the OP's UserInfo Endpoint [OpenID.Core]. This URL MUST use the https scheme and MAY contain port, path, and query parameter components.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-g
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Publish jwks_uri using the https scheme.
+  quote: jwks_uri REQUIRED. URL of the OP's JWK Set [JWK] document, which MUST use the https scheme.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-h
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Set "use" on every key in the OP JWK Set when it contains both signing and encryption keys.
+  quote: When both signing and encryption keys are made available, a use (public key use) parameter value is REQUIRED for all keys in the referenced JWK Set to indicate each key's intended usage.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-i
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: NOT RECOMMENDED
+  role: openid_provider
+  requirement: Do not use the same key for both signing and encryption.
+  quote: Although some algorithms allow the same key to be used for both signatures and encryption, doing so is NOT RECOMMENDED, as it is less secure.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-j
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: MUST
+  role: openid_provider
+  requirement: When x5c is published, also include bare key values that match the certificate.
+  quote: The JWK x5c parameter MAY be used to provide X.509 representations of keys provided. When used, the bare key values MUST still be present and MUST match those in the certificate.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-k
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Never publish private or symmetric key values in the OP JWK Set.
+  quote: The JWK Set MUST NOT contain private or symmetric key values.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-l
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: RECOMMENDED
+  role: openid_provider
+  requirement: Publish registration_endpoint (https) when dynamic registration is supported.
+  quote: registration_endpoint RECOMMENDED. URL of the OP's Dynamic Client Registration Endpoint [OpenID.Registration], which MUST use the https scheme.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-m
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: RECOMMENDED
+  role: openid_provider
+  requirement: Publish scopes_supported.
+  quote: scopes_supported RECOMMENDED. JSON array containing a list of the OAuth 2.0 [RFC6749] scope values that this server supports.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-n
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: MUST
+  role: openid_provider
+  requirement: Support the openid scope value.
+  quote: The server MUST support the openid scope value.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-o
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: SHOULD
+  role: openid_provider
+  requirement: List supported OpenID Connect Core scopes in scopes_supported.
+  quote: Servers MAY choose not to advertise some supported scope values even when this parameter is used, although those defined in [OpenID.Core] SHOULD be listed, if supported.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-p
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Publish response_types_supported.
+  quote: response_types_supported REQUIRED. JSON array containing a list of the OAuth 2.0 response_type values that this OP supports.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-q
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: MUST
+  role: openid_provider
+  requirement: As a Dynamic OP, support response types code, id_token, and id_token token.
+  quote: Dynamic OpenID Providers MUST support the code, id_token, and the id_token token Response Type values.
+  testable: true
+  ui: false
+  notes: 'applies only to Dynamic OPs; id_token/id_token token are implicit-flow excluded: OAuth 2.1 (implicit grant); relevant only if implicit/hybrid is supported'
+- id: oidc-discovery-3-r
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Publish response_modes_supported (default ["query","fragment"] for Dynamic OPs).
+  quote: response_modes_supported OPTIONAL. JSON array containing a list of the OAuth 2.0 response_mode values that this OP supports, as specified in OAuth 2.0 Multiple Response Type Encoding Practices [OAuth.Responses].
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-s
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Publish grant_types_supported (default ["authorization_code","implicit"]).
+  quote: grant_types_supported OPTIONAL. JSON array containing a list of the OAuth 2.0 Grant Type values that this OP supports.
+  testable: true
+  ui: false
+  notes: if omitted, implicit support is implied; an OAuth 2.1 OP should publish it explicitly
+- id: oidc-discovery-3-t
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: MUST
+  role: openid_provider
+  requirement: As a Dynamic OP, support the authorization_code and implicit grant types.
+  quote: Dynamic OpenID Providers MUST support the authorization_code and implicit Grant Type values and MAY support other Grant Types.
+  testable: true
+  ui: false
+  notes: 'applies only to Dynamic OPs; implicit part excluded: OAuth 2.1 (implicit grant); relevant only if implicit/hybrid is supported'
+- id: oidc-discovery-3-u
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Publish acr_values_supported.
+  quote: acr_values_supported OPTIONAL. JSON array containing a list of the Authentication Context Class References that this OP supports.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-v
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Publish subject_types_supported (public and/or pairwise).
+  quote: subject_types_supported REQUIRED. JSON array containing a list of the Subject Identifier types that this OP supports.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-w
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Publish id_token_signing_alg_values_supported.
+  quote: id_token_signing_alg_values_supported REQUIRED. JSON array containing a list of the JWS signing algorithms (alg values) supported by the OP for the ID Token to encode the Claims in a JWT [JWT].
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-x
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: MUST
+  role: openid_provider
+  requirement: Include RS256 in id_token_signing_alg_values_supported.
+  quote: The algorithm RS256 MUST be included.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-y
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Do not use alg none for ID Tokens unless the response type returns no ID Token from the authorization endpoint.
+  quote: The value none MAY be supported but MUST NOT be used unless the Response Type used returns no ID Token from the Authorization Endpoint (such as when using the Authorization Code Flow).
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-z
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Publish id_token_encryption_alg_values_supported / id_token_encryption_enc_values_supported.
+  quote: id_token_encryption_alg_values_supported OPTIONAL. JSON array containing a list of the JWE encryption algorithms (alg values) supported by the OP for the ID Token to encode the Claims in a JWT [JWT].
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oidc-discovery-3-aa
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Publish userinfo_signing/encryption alg/enc values supported.
+  quote: userinfo_signing_alg_values_supported OPTIONAL. JSON array containing a list of the JWS [JWS] signing algorithms (alg values) [JWA] supported by the UserInfo Endpoint to encode the Claims in a JWT [JWT].
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oidc-discovery-3-ab
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Publish request_object_signing_alg_values_supported.
+  quote: request_object_signing_alg_values_supported OPTIONAL. JSON array containing a list of the JWS signing algorithms (alg values) supported by the OP for Request Objects, which are described in Section 6.1 of OpenID Connect Core 1.0 [OpenID.Core].
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oidc-discovery-3-ac
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: SHOULD
+  role: openid_provider
+  requirement: Support none and RS256 for Request Objects.
+  quote: Servers SHOULD support none and RS256.
+  testable: true
+  ui: false
+  notes: only if request objects supported; "none" conflicts with FAPI/RFC 9101 hardening
+- id: oidc-discovery-3-ad
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Publish request_object_encryption_alg/enc values supported.
+  quote: request_object_encryption_alg_values_supported OPTIONAL. JSON array containing a list of the JWE encryption algorithms (alg values) supported by the OP for Request Objects.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oidc-discovery-3-ae
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Publish token_endpoint_auth_methods_supported (default client_secret_basic).
+  quote: token_endpoint_auth_methods_supported OPTIONAL. JSON array containing a list of Client Authentication methods supported by this Token Endpoint.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-af
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Publish token_endpoint_auth_signing_alg_values_supported.
+  quote: token_endpoint_auth_signing_alg_values_supported OPTIONAL. JSON array containing a list of the JWS signing algorithms (alg values) supported by the Token Endpoint for the signature on the JWT [JWT] used to authenticate the Client at the Token Endpoint for the private_key_jwt and client_secret_jwt authentication methods.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-ag
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: SHOULD
+  role: openid_provider
+  requirement: Support RS256 for client authentication JWTs.
+  quote: used to authenticate the Client at the Token Endpoint for the private_key_jwt and client_secret_jwt authentication methods. Servers SHOULD support RS256.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-ah
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Do not list or accept none in token_endpoint_auth_signing_alg_values_supported.
+  quote: Servers SHOULD support RS256. The value none MUST NOT be used.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-ai
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Publish display_values_supported, claim_types_supported, service_documentation, claims_locales_supported, ui_locales_supported.
+  quote: display_values_supported OPTIONAL. JSON array containing a list of the display parameter values that the OpenID Provider supports.
+  testable: true
+  ui: false
+  notes: optional feature; claim_types_supported defaults to normal only
+- id: oidc-discovery-3-aj
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: RECOMMENDED
+  role: openid_provider
+  requirement: Publish claims_supported.
+  quote: claims_supported RECOMMENDED. JSON array containing a list of the Claim Names of the Claims that the OpenID Provider MAY be able to supply values for.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-ak
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Publish claims_parameter_supported (default false).
+  quote: claims_parameter_supported OPTIONAL. Boolean value specifying whether the OP supports use of the claims parameter, with true indicating support. If omitted, the default value is false.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-al
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Publish request_parameter_supported (default false).
+  quote: request_parameter_supported OPTIONAL. Boolean value specifying whether the OP supports use of the request parameter, with true indicating support. If omitted, the default value is false.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-am
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Publish request_uri_parameter_supported; if omitted the default is true, so an OP not supporting request_uri must publish false.
+  quote: request_uri_parameter_supported OPTIONAL. Boolean value specifying whether the OP supports use of the request_uri parameter, with true indicating support. If omitted, the default value is true.
+  testable: true
+  ui: false
+  notes: 'test: omitted => request_uri must work'
+- id: oidc-discovery-3-an
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: REQUIRED
+  role: openid_provider
+  requirement: When require_request_uri_registration is true, reject request_uri values that were not pre-registered.
+  quote: Pre-registration is REQUIRED when the value is true.
+  testable: true
+  ui: false
+  notes: only if require_request_uri_registration=true
+- id: oidc-discovery-3-ao
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Publish op_policy_uri / op_tos_uri.
+  quote: op_policy_uri OPTIONAL. URL that the OpenID Provider provides to the person registering the Client to read about the OP's requirements on how the Relying Party can use the data provided by the OP.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-ap
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: SHOULD
+  role: openid_provider
+  requirement: Display op_policy_uri / op_tos_uri during the registration process.
+  quote: The registration process SHOULD display this URL to the person registering the Client if it is given.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-discovery-3-aq
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: SHOULD
+  role: openid_provider
+  requirement: Support CORS on token, UserInfo, jwks_uri, registration and other directly accessed endpoints.
+  quote: The Token Endpoint, UserInfo Endpoint, jwks_uri endpoint, Dynamic Client Registration Endpoint, and any other endpoints directly accessed by Clients SHOULD support the use of Cross-Origin Resource Sharing (CORS) [CORS] and/or other methods as appropriate to enable JavaScript Clients and other Browser-Based Clients to access them.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-ar
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: NOT RECOMMENDED
+  role: openid_provider
+  requirement: Do not enable CORS on the authorization endpoint.
+  quote: The use of CORS at the Authorization Endpoint is NOT RECOMMENDED as it is redirected to by the client and not directly accessed.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-3-as
+  spec: OpenID Connect Discovery 1.0
+  section: '3'
+  level: MAY
+  role: openid_provider
+  requirement: Publish additional metadata defined by other specifications.
+  quote: Additional OpenID Provider Metadata parameters MAY also be used.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-4-a
+  spec: OpenID Connect Discovery 1.0
+  section: '4'
+  level: MUST
+  role: openid_provider
+  requirement: Serve the configuration JSON at <issuer>/.well-known/openid-configuration.
+  quote: OpenID Providers supporting Discovery MUST make a JSON document available at the path formed by concatenating the string /.well-known/openid-configuration to the Issuer.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-4-b
+  spec: OpenID Connect Discovery 1.0
+  section: '4'
+  level: MUST
+  role: openid_provider
+  requirement: Return a compliant configuration document with Content-Type application/json.
+  quote: openid-configuration MUST point to a JSON document compliant with this specification and MUST be returned using the application/json content type.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-4-c
+  spec: OpenID Connect Discovery 1.0
+  section: '4'
+  level: SHOULD
+  role: openid_provider
+  requirement: Support CORS on the openid-configuration endpoint.
+  quote: The openid-configuration endpoint SHOULD support the use of Cross-Origin Resource Sharing (CORS) [CORS] and/or other methods as appropriate to enable JavaScript Clients and other Browser-Based Clients to access it.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-4.1-a
+  spec: OpenID Connect Discovery 1.0
+  section: '4.1'
+  level: MUST
+  role: openid_provider
+  requirement: Serve the configuration via HTTP GET.
+  quote: An OpenID Provider's configuration information MUST be retrieved using an HTTP GET request at the previously specified path.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-4.1-b
+  spec: OpenID Connect Discovery 1.0
+  section: '4.1'
+  level: MUST
+  role: openid_provider
+  requirement: For issuers with a path, serve configuration at issuer (trailing "/" removed) + /.well-known/openid-configuration.
+  quote: If the Issuer value contains a path component, any terminating / MUST be removed before appending /.well-known/openid-configuration.
+  testable: true
+  ui: false
+  notes: RP-side rule; OP must serve at the resulting URL
+- id: oidc-discovery-4.2-a
+  spec: OpenID Connect Discovery 1.0
+  section: '4.2'
+  level: MUST
+  role: openid_provider
+  requirement: Respond with 200 OK and an application/json object of metadata claims.
+  quote: A successful response MUST use the 200 OK HTTP status code and return a JSON object using the application/json content type that contains a set of Claims as its members that are a subset of the Metadata values defined in Section 3.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-4.2-b
+  spec: OpenID Connect Discovery 1.0
+  section: '4.2'
+  level: MAY
+  role: openid_provider
+  requirement: Return additional claims in the configuration document.
+  quote: Other Claims MAY also be returned.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-4.2-c
+  spec: OpenID Connect Discovery 1.0
+  section: '4.2'
+  level: MUST
+  role: openid_provider
+  requirement: Omit multi-valued metadata claims that have zero elements (no empty arrays).
+  quote: Claims with zero elements MUST be omitted from the response.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-4.3-a
+  spec: OpenID Connect Discovery 1.0
+  section: '4.3'
+  level: MUST
+  role: openid_provider
+  requirement: Return an issuer identical to the URL prefix used to fetch /.well-known/openid-configuration.
+  quote: The issuer value returned MUST be identical to the Issuer URL that was used as the prefix to /.well-known/openid-configuration to retrieve the configuration information.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-discovery-4.3-b
+  spec: OpenID Connect Discovery 1.0
+  section: '4.3'
+  level: MUST
+  role: openid_provider
+  requirement: Use the discovered issuer value as the iss claim in ID Tokens.
+  quote: This MUST also be identical to the iss Claim value in ID Tokens issued from this Issuer.
+  testable: true
+  ui: true
+  notes: requires obtaining an ID Token
+- id: oidc-discovery-7.1-a
+  spec: OpenID Connect Discovery 1.0
+  section: '7.1'
+  level: MUST
+  role: openid_provider
+  requirement: Support TLS.
+  quote: Implementations MUST support TLS.
+  testable: false
+  ui: false
+  notes: deployment
+- id: oidc-discovery-7.1-b
+  spec: OpenID Connect Discovery 1.0
+  section: '7.1'
+  level: SHOULD
+  role: openid_provider
+  requirement: Follow BCP 195 TLS guidance.
+  quote: Implementations SHOULD follow the guidance in BCP 195 [RFC8996] [RFC9325], which provides recommendations and requirements for improving the security of deployed services that use TLS.
+  testable: false
+  ui: false
+  notes: deployment
+- id: oidc-discovery-7.1-c
+  spec: OpenID Connect Discovery 1.0
+  section: '7.1'
+  level: MUST
+  role: openid_provider
+  requirement: Use TLS ciphersuites providing confidentiality and integrity.
+  quote: To protect against information disclosure and tampering, confidentiality protection MUST be applied using TLS with a ciphersuite that provides confidentiality and integrity protection.
+  testable: false
+  ui: false
+  notes: deployment

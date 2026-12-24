@@ -1,0 +1,206 @@
+spec: RFC 6238
+title: 'TOTP: Time-Based One-Time Password Algorithm'
+version: RFC 6238
+date: 2011-05
+source_url: https://www.rfc-editor.org/rfc/rfc6238.txt
+requirements:
+- id: rfc6238-1.2-a
+  spec: RFC 6238
+  section: '1.2'
+  level: MAY
+  role: authorization_server
+  requirement: Support HMAC-SHA-256/SHA-512 TOTP variants in addition to HMAC-SHA-1.
+  quote: TOTP implementations MAY use HMAC-SHA-256 or HMAC-SHA-512 functions, based on SHA-256 or SHA-512 [SHA2] hash functions, instead of the HMAC-SHA-1 function that has been specified for the HOTP computation in [RFC4226].
+  testable: true
+  ui: false
+  notes: TOTP verifier (MFA); optional feature
+- id: rfc6238-3-a
+  spec: RFC 6238
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Verifier uses current Unix time for OTP computation.
+  quote: 'R1: The prover (e.g., token, soft token) and verifier (authentication or validation server) MUST know or be able to derive the current Unix time (i.e., the number of seconds elapsed since midnight UTC of January 1, 1970) for OTP generation.'
+  testable: true
+  ui: false
+  notes: TOTP verifier (MFA)
+- id: rfc6238-3-b
+  spec: RFC 6238
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Verifier shares the prover's secret (or derivation).
+  quote: 'R2: The prover and verifier MUST either share the same secret or the knowledge of a secret transformation to generate a shared secret.'
+  testable: true
+  ui: false
+  notes: TOTP verifier (MFA)
+- id: rfc6238-3-c
+  spec: RFC 6238
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Compute TOTP using HOTP (RFC 4226) as building block; validate against RFC 6238 Appendix B test vectors.
+  quote: 'R3: The algorithm MUST use HOTP [RFC4226] as a key building block.'
+  testable: true
+  ui: false
+  notes: TOTP verifier (MFA)
+- id: rfc6238-3-d
+  spec: RFC 6238
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Use the same time-step X as the prover (as provisioned).
+  quote: 'R4: The prover and verifier MUST use the same time-step value X.'
+  testable: true
+  ui: false
+  notes: TOTP verifier (MFA)
+- id: rfc6238-3-e
+  spec: RFC 6238
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Provision a unique secret per prover (enrollment).
+  quote: 'R5: There MUST be a unique secret (key) for each prover.'
+  testable: true
+  ui: false
+  notes: TOTP verifier (MFA); check two enrollments yield distinct secrets
+- id: rfc6238-3-f
+  spec: RFC 6238
+  section: '3'
+  level: SHOULD
+  role: authorization_server
+  requirement: Generate TOTP keys randomly or via a KDF.
+  quote: 'R6: The keys SHOULD be randomly generated or derived using key derivation algorithms.'
+  testable: true
+  ui: false
+  notes: TOTP verifier (MFA)
+- id: rfc6238-3-g
+  spec: RFC 6238
+  section: '3'
+  level: SHOULD
+  role: authorization_server
+  requirement: Protect stored TOTP keys against unauthorized access (tamper-resistant storage MAY be used).
+  quote: 'R7: The keys MAY be stored in a tamper-resistant device and SHOULD be protected against unauthorized access and usage.'
+  testable: false
+  ui: false
+  notes: TOTP verifier (MFA); deployment
+- id: rfc6238-4.2-a
+  spec: RFC 6238
+  section: '4.2'
+  level: MUST
+  role: authorization_server
+  requirement: Support time counter T larger than 32 bits (post-2038).
+  quote: The implementation of this algorithm MUST support a time value T larger than a 32-bit integer when it is beyond the year 2038.
+  testable: true
+  ui: false
+  notes: TOTP verifier (MFA); Appendix B vectors include 2603 timestamp
+- id: rfc6238-5.1-a
+  spec: RFC 6238
+  section: '5.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: Choose keys at random or with a properly seeded CSPRNG.
+  quote: As indicated in the algorithm requirement section, keys SHOULD be chosen at random or using a cryptographically strong pseudorandom generator properly seeded with a random value.
+  testable: true
+  ui: false
+  notes: TOTP verifier (MFA)
+- id: rfc6238-5.1-b
+  spec: RFC 6238
+  section: '5.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: Use keys of the HMAC output length (20 bytes SHA-1, 32 SHA-256, 64 SHA-512).
+  quote: Keys SHOULD be of the length of the HMAC output to facilitate interoperability.
+  testable: true
+  ui: false
+  notes: TOTP verifier (MFA); check enrolled secret length
+- id: rfc6238-5.1-c
+  spec: RFC 6238
+  section: '5.1'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Follow RFC 4086 for random generation; keys should pass randomness tests.
+  quote: We RECOMMEND following the recommendations in [RFC4086] for all pseudorandom and random number generations. The pseudorandom numbers used for generating the keys SHOULD successfully pass the randomness test specified in [CN], or a similar well-recognized test.
+  testable: false
+  ui: false
+  notes: TOTP verifier (MFA); implementation review
+- id: rfc6238-5.1-d
+  spec: RFC 6238
+  section: '5.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: Carry all TOTP communications (enrollment, verification) over a secure channel.
+  quote: All the communications SHOULD take place over a secure channel, e.g., Secure Socket Layer/Transport Layer Security (SSL/TLS) [RFC5246] or IPsec connections [RFC4301].
+  testable: false
+  ui: false
+  notes: TOTP verifier (MFA); deployment
+- id: rfc6238-5.1-e
+  spec: RFC 6238
+  section: '5.1'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Store keys encrypted, decrypting only when verifying.
+  quote: 'We also RECOMMEND storing the keys securely in the validation system, and, more specifically, encrypting them using tamper-resistant hardware encryption and exposing them only when required: for example, the key is decrypted when needed to verify an OTP value, and re-encrypted immediately to limit exposure in the RAM to a short period of time.'
+  testable: false
+  ui: false
+  notes: TOTP verifier (MFA); deployment
+- id: rfc6238-5.1-f
+  spec: RFC 6238
+  section: '5.1'
+  level: MUST
+  role: authorization_server
+  requirement: Keep the key store in a secure area.
+  quote: The key store MUST be in a secure area, to avoid, as much as possible, direct attack on the validation system and secrets database.
+  testable: false
+  ui: false
+  notes: TOTP verifier (MFA); deployment
+- id: rfc6238-5.2-a
+  spec: RFC 6238
+  section: '5.2'
+  level: SHOULD
+  role: authorization_server
+  requirement: Define a policy for acceptable OTP transmission delay window.
+  quote: A validation system SHOULD typically set a policy for an acceptable OTP transmission delay window for validation.
+  testable: true
+  ui: false
+  notes: TOTP verifier (MFA)
+- id: rfc6238-5.2-b
+  spec: RFC 6238
+  section: '5.2'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Allow at most one time step of network delay.
+  quote: We RECOMMEND that at most one time step is allowed as the network delay.
+  testable: true
+  ui: false
+  notes: TOTP verifier (MFA); test OTP from T-2 rejected, T-1 accepted
+- id: rfc6238-5.2-c
+  spec: RFC 6238
+  section: '5.2'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Use a default time-step of 30 seconds.
+  quote: We RECOMMEND a default time-step size of 30 seconds.
+  testable: true
+  ui: false
+  notes: TOTP verifier (MFA)
+- id: rfc6238-5.2-d
+  spec: RFC 6238
+  section: '5.2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject reuse of an OTP after it has been successfully validated (replay).
+  quote: The verifier MUST NOT accept the second attempt of the OTP after the successful validation has been issued for the first OTP, which ensures one-time only use of an OTP.
+  testable: true
+  ui: false
+  notes: TOTP verifier (MFA)
+- id: rfc6238-6-a
+  spec: RFC 6238
+  section: '6'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Limit the number of out-of-sync time steps accepted before rejection.
+  quote: Because of possible clock drifts between a client and a validation server, we RECOMMEND that the validator be set with a specific limit to the number of time steps a prover can be "out of synch" before being rejected.
+  testable: true
+  ui: false
+  notes: TOTP verifier (MFA)

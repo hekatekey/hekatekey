@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}{{ t["organization.title"] }}{% endblock %}
+{% block content %}
+<h1 class="ws-title">{{ t["organization.heading"] }}</h1>
+<p class="ws-subtitle">{{ t["organization.help"] }}</p>
+{% if form.error %}<div class="ws-alert" role="alert">{{ form.error }}</div>{% endif %}
+<form class="ws-form ws-choices" method="post" action="{{ urls.action }}">
+  <input type="hidden" name="interaction" value="{{ interaction }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  {% for organization in organizations %}
+  <button class="ws-choice" type="submit" name="organization_id" value="{{ organization.id }}"{% if loop.first %} id="organization-first"{% endif %}>
+    <span class="ws-choice-avatar" aria-hidden="true">{{ organization.name[:1] | upper }}</span>
+    <span class="ws-choice-text">
+      <span class="ws-choice-name">{{ organization.name }}</span>
+      <span class="ws-choice-meta">{{ t["organization.role"] }}: {{ organization.role }}</span>
+    </span>
+    <span class="ws-choice-arrow" aria-hidden="true">›</span>
+  </button>
+  {% endfor %}
+</form>
+{% endblock %}

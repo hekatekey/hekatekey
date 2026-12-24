@@ -1,0 +1,44 @@
+[package]
+name = "hekatekey"
+description = "Hekatekey open-source identity & authentication server binary (`hekatekey init`, `hekatekey serve`, `hekatekey openapi`)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["oauth2", "oidc", "identity", "authentication", "pqc"]
+categories = ["authentication", "command-line-utilities", "web-programming::http-server"]
+
+[[bin]]
+name = "hekatekey"
+path = "src/main.rs"
+
+[dependencies]
+hekatekey-core = { workspace = true }
+hekatekey-identity = { workspace = true }
+hekatekey-postgres = { workspace = true }
+hekatekey-server = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tower-http = { workspace = true }
+clap = { workspace = true }
+toml = { workspace = true }
+rpassword = { workspace = true }
+rustls = { workspace = true }
+mimalloc = { workspace = true }
+
+[dev-dependencies]
+base64 = { workspace = true }
+chrono = { workspace = true }
+reqwest = { workspace = true }
+sqlx = { workspace = true }
+uuid = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

@@ -1,0 +1,346 @@
+spec: RFC 8628
+title: OAuth 2.0 Device Authorization Grant
+version: RFC 8628
+date: 2019-08
+source_url: https://www.rfc-editor.org/rfc/rfc8628.txt
+requirements:
+- id: rfc8628-3.1-a
+  spec: RFC 8628
+  section: '3.1'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Require client_id at the device authorization endpoint when the client does not authenticate.
+  quote: REQUIRED if the client is not authenticating with the authorization server as described in Section 3.2.1. of [RFC6749].
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc8628-3.1-b
+  spec: RFC 8628
+  section: '3.1'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Accept an optional 'scope' parameter at the device authorization endpoint.
+  quote: OPTIONAL. The scope of the access request as defined by Section 3.3 of [RFC6749].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8628-3.1-c
+  spec: RFC 8628
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Serve the device authorization endpoint only over TLS per BCP 195.
+  quote: All requests from the device MUST use the Transport Layer Security (TLS) protocol [RFC8446] and implement the best practices of BCP 195 [RFC7525].
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc8628-3.1-d
+  spec: RFC 8628
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Treat parameters sent without a value as omitted.
+  quote: Parameters sent without a value MUST be treated as if they were omitted from the request.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8628-3.1-e
+  spec: RFC 8628
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Ignore unrecognized request parameters at the device authorization endpoint.
+  quote: The authorization server MUST ignore unrecognized request parameters.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8628-3.1-f
+  spec: RFC 8628
+  section: '3.1'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject requests with duplicated parameters and never emit duplicated response parameters.
+  quote: Request and response parameters MUST NOT be included more than once.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement (request side); direct AS requirement for response side.
+- id: rfc8628-3.2-a
+  spec: RFC 8628
+  section: '3.2'
+  level: MUST
+  role: authorization_server
+  requirement: Return the device authorization response as application/json with HTTP 200.
+  quote: time and includes them in the HTTP response body using the "application/json" format [RFC8259] with a 200 (OK) status code.
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: rfc8628-3.2-b
+  spec: RFC 8628
+  section: '3.2'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include 'device_code' in the device authorization response.
+  quote: device_code REQUIRED. The device verification code.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8628-3.2-c
+  spec: RFC 8628
+  section: '3.2'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include 'user_code' in the device authorization response.
+  quote: user_code REQUIRED. The end-user verification code.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8628-3.2-d
+  spec: RFC 8628
+  section: '3.2'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include 'verification_uri' (the end-user verification URI on the AS) in the response.
+  quote: verification_uri REQUIRED. The end-user verification URI on the authorization server.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8628-3.2-e
+  spec: RFC 8628
+  section: '3.2'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: 'Feature: include ''verification_uri_complete'' embedding the user_code.'
+  quote: verification_uri_complete OPTIONAL. A verification URI that includes the "user_code" (or other information with the same function as the "user_code"), which is designed for non-textual transmission.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8628-3.2-f
+  spec: RFC 8628
+  section: '3.2'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include 'expires_in' (lifetime of device_code and user_code) in the response.
+  quote: expires_in REQUIRED. The lifetime in seconds of the "device_code" and "user_code".
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8628-3.2-g
+  spec: RFC 8628
+  section: '3.2'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: 'Feature: include ''interval'' (minimum polling interval, default 5s).'
+  quote: interval OPTIONAL. The minimum amount of time in seconds that the client SHOULD wait between polling requests to the token endpoint.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8628-3.2-h
+  spec: RFC 8628
+  section: '3.2'
+  level: MUST
+  role: authorization_server
+  requirement: On error (e.g. invalid client) respond as the token endpoint does per RFC 6749 Section 5.2.
+  quote: In the event of an error (such as an invalidly configured client), the authorization server responds in the same way as the token endpoint specified in Section 5.2 of [RFC6749].
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: rfc8628-3.3-a
+  spec: RFC 8628
+  section: '3.3'
+  level: MUST
+  role: authorization_server
+  requirement: Implement a user-interaction flow that starts at verification_uri and has the user enter the user_code.
+  quote: Authorization servers supporting this specification MUST implement a user-interaction sequence that starts with the user navigating to "verification_uri" and continues with them supplying the "user_code" at some stage during the interaction.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc8628-3.3-b
+  spec: RFC 8628
+  section: '3.3'
+  level: NOT RECOMMENDED
+  role: authorization_server
+  requirement: Do not embed the user_code in 'verification_uri'.
+  quote: It is NOT RECOMMENDED for authorization servers to include the user code ("user_code") in the verification URI ("verification_uri"), as this increases the length and complexity of the URI that the user must type.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8628-3.3.1-a
+  spec: RFC 8628
+  section: 3.3.1
+  level: SHOULD
+  role: authorization_server
+  requirement: When the user arrives via verification_uri_complete, display the user_code and ask the user to confirm it matches the device.
+  quote: The server SHOULD display the "user_code" to the user and ask them to verify that it matches the "user_code" being displayed on the device to confirm they are authorizing the correct device.
+  testable: true
+  ui: true
+  notes: Only if verification_uri_complete supported.
+- id: rfc8628-3.4-a
+  spec: RFC 8628
+  section: '3.4'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Accept grant_type=urn:ietf:params:oauth:grant-type:device_code at the token endpoint.
+  quote: REQUIRED. Value MUST be set to "urn:ietf:params:oauth:grant-type:device_code".
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8628-3.4-b
+  spec: RFC 8628
+  section: '3.4'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Require 'device_code' in the device access token request.
+  quote: device_code REQUIRED. The device verification code, "device_code" from the device authorization response, defined in Section 3.2.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc8628-3.4-c
+  spec: RFC 8628
+  section: '3.4'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Require client_id in the device access token request when the client does not authenticate.
+  quote: client_id REQUIRED if the client is not authenticating with the authorization server as described in Section 3.2.1. of [RFC6749].
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc8628-3.4-d
+  spec: RFC 8628
+  section: '3.4'
+  level: MUST
+  role: authorization_server
+  requirement: Require clients that were issued credentials to authenticate on the device access token request.
+  quote: If the client was issued client credentials (or assigned other authentication requirements), the client MUST authenticate with the authorization server as described in Section 3.2.1 of [RFC6749].
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc8628-3.5-a
+  spec: RFC 8628
+  section: '3.5'
+  level: MUST
+  role: authorization_server
+  requirement: Once the user approves, return a standard RFC 6749 5.1 token response; otherwise an RFC 6749 5.2 error.
+  quote: If the user has approved the grant, the token endpoint responds with a success response defined in Section 5.1 of [RFC6749]; otherwise, it responds with an error, as defined in Section 5.2 of [RFC6749].
+  testable: true
+  ui: true
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: rfc8628-3.5-b
+  spec: RFC 8628
+  section: '3.5'
+  level: MUST
+  role: authorization_server
+  requirement: Return error=authorization_pending while the user has not completed the interaction.
+  quote: authorization_pending The authorization request is still pending as the end user hasn't yet completed the user-interaction steps (Section 3.3).
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: rfc8628-3.5-c
+  spec: RFC 8628
+  section: '3.5'
+  level: MAY
+  role: authorization_server
+  requirement: 'Feature: return error=slow_down when the client polls too fast (client must then add 5s to its interval).'
+  quote: slow_down A variant of "authorization_pending", the authorization request is still pending and polling should continue, but the interval MUST be increased by 5 seconds for this and all subsequent requests.
+  testable: true
+  ui: false
+  notes: MUST in quote binds the client; AS emission of slow_down is implicit/optional.
+- id: rfc8628-3.5-d
+  spec: RFC 8628
+  section: '3.5'
+  level: MUST
+  role: authorization_server
+  requirement: Return error=access_denied when the user denied the request.
+  quote: access_denied The authorization request was denied.
+  testable: true
+  ui: true
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: rfc8628-3.5-e
+  spec: RFC 8628
+  section: '3.5'
+  level: MUST
+  role: authorization_server
+  requirement: Return error=expired_token once the device_code has expired.
+  quote: expired_token The "device_code" has expired, and the device authorization session has concluded.
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: rfc8628-4-a
+  spec: RFC 8628
+  section: '4'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Publish 'device_authorization_endpoint' in AS metadata and list the device_code grant in grant_types_supported.
+  quote: device_authorization_endpoint OPTIONAL. URL of the authorization server's device authorization endpoint, as defined in Section 3.1.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8628-5.1-a
+  spec: RFC 8628
+  section: '5.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: Generate user codes with enough entropy that, combined with rate limiting, brute force is infeasible.
+  quote: The user code SHOULD have enough entropy that, when combined with rate-limiting and other mitigations, a brute-force attack becomes infeasible.
+  testable: true
+  ui: true
+  notes: Spec also says (lowercase) 'it is recommended that the server rate-limit user code attempts'.
+- id: rfc8628-5.2-a
+  spec: RFC 8628
+  section: '5.2'
+  level: SHOULD
+  role: authorization_server
+  requirement: Use a very high entropy device_code.
+  quote: As the device code is not displayed to the user and thus there are no usability considerations on the length, a very high entropy code SHOULD be used.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8628-5.4-a
+  spec: RFC 8628
+  section: '5.4'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: During user interaction, inform the user they are authorizing a device and confirm it is in their possession.
+  quote: To mitigate such an attack, it is RECOMMENDED to inform the user that they are authorizing a device during the user- interaction step (see Section 3.3) and to confirm that the device is in their possession.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc8628-5.4-b
+  spec: RFC 8628
+  section: '5.4'
+  level: SHOULD
+  role: authorization_server
+  requirement: Display information about the device during the user interaction.
+  quote: The authorization server SHOULD display information about the device so that the user could notice if a software client was attempting to impersonate a hardware device.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc8628-6.1-a
+  spec: RFC 8628
+  section: '6.1'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Avoid user_code character sets containing easily confused characters (0/O, 1/l/I).
+  quote: It is RECOMMENDED to avoid character sets that contain two or more characters that can easily be confused with each other, like "0" and "O" or "1", "l" and "I".
+  testable: true
+  ui: false
+  notes: Section 6 is labelled non-normative usability discussion but uses BCP 14 keywords.
+- id: rfc8628-6.1-b
+  spec: RFC 8628
+  section: '6.1'
+  level: MAY
+  role: authorization_server
+  requirement: Substitute commonly confused out-of-set characters in entered user codes (e.g. 'O' for '0').
+  quote: a character set contains a character that may be confused with characters outside the character set, a character outside the set MAY be substituted with the one in the character set with which it is commonly confused
+  testable: true
+  ui: true
+  notes: 'Also lowercase guidance: strip punctuation, uppercase input before comparison.'
+- id: rfc8628-6.2-a
+  spec: RFC 8628
+  section: '6.2'
+  level: MAY
+  role: authorization_server
+  requirement: 'Feature: negotiate an alternative non-browser code transmission / user-interaction method.'
+  quote: Devices and authorization servers MAY negotiate an alternative code transmission and user-interaction method in addition to the one described in Section 3.3.
+  testable: false
+  ui: false
+  notes: Out of scope of spec; record claim only.

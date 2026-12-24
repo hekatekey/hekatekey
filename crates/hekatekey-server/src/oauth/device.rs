@@ -1,0 +1,961 @@
+//! The Device Authorization Grant (RFC 8628): a device without a usable
+//! browser (a TV, a CLI, an agent's terminal) shows a short code, the user
+//! enters it on another screen, and the device polls the token endpoint
+//! until the user has decided.
+//!
+//! # Endpoints
+//!
+//! - `POST /oauth/device_authorization` (§3.1–3.2, [`device_authorization`])
+//!   — client-authenticated like the token endpoint (a public client names
+//!   itself with `client_id`); `scope`, `resource` (RFC 8707) and
+//!   `authorization_details` (RFC 9396) are validated as at the
+//!   authorization endpoint. Answers `device_code`, `user_code`,
+//!   `verification_uri` (`{issuer}/device`), `verification_uri_complete`,
+//!   `expires_in` and `interval`.
+//! - `GET|POST /device` (§3.3, [`device_page`], [`device_submit`]) — the
+//!   hosted page where the user types the code (or confirms the one the
+//!   `verification_uri_complete` link carried, §3.3.1). A known code starts
+//!   an ordinary hosted interaction — sign-in, second factor, organization
+//!   picker — ending on the consent page, which for a device always asks
+//!   (§5.4: remote phishing), shows the client, its domain, the code and a
+//!   warning, and never reuses an earlier consent. Approving or declining
+//!   ends on an outcome page; the device learns it by polling.
+//! - `POST /oauth/token` with `grant_type=urn:ietf:params:oauth:grant-type:
+//!   device_code` (§3.4–3.5, [`device_code_grant`]) — `authorization_pending`
+//!   until the user decides, `slow_down` (and five more seconds of
+//!   interval) when polled too fast, `access_denied`, `expired_token`, and
+//!   once approved the tokens (DPoP- or certificate-bound when the client
+//!   requires it), exactly once.
+//!
+//! # Brute force (§5.1)
+//!
+//! User codes have 34.5 bits (see `hekatekey_identity::device`), and code
+//! submissions on `/device` are limited per client address
+//! (`deviceAuthorization.userCodeRateLimit`, failing closed like every
+//! limiter here). A code is single use: once decided it no longer matches.
+//!
+//! # The grant's session
+//!
+//! Approving starts a server-side session of its own for the user (with
+//! the sign-in's `auth_time` and `amr`), announced to Shared Signals
+//! receivers as `session-established`: the device's tokens live and die
+//! with it — the user sees it among their sessions and can end it — and not
+//! with the browser session used to approve.
+
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
+use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::authorization::validate_resource_indicator;
+use hekatekey_identity::client::is_valid_scope_name;
+use hekatekey_identity::device::{
+    format_user_code, generate_device_code, generate_user_code, hash_device_code,
+    normalize_user_code, ApprovedGrant, DeviceAuthorizationStore, DevicePoll, DeviceRequest,
+    DeviceStatus, NewDeviceAuthorization, PollDecision, GRANT_DEVICE_CODE,
+};
+use hekatekey_identity::oauth_client::{OAuthClient, GRANT_REFRESH_TOKEN};
+use hekatekey_identity::oidc::OPENID_SCOPES;
+use hekatekey_resource::dpop::VerifiedProof;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use super::authorize::{self, AuthorizationRequest, Flow, Prompt, Rejection, ResponseMode};
+use super::interaction::{self, sha256_hex};
+use super::params::Params;
+use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::token_routes::{parse_token_form, token_config, OAuthError, TokenRequest};
+use crate::auth::{cookie_value, HekatekeyState};
+use crate::clients::authenticator::{
+    self, AuthEndpoint, AuthenticatedClient, PresentedCredentials,
+};
+use crate::mtls::PresentedCertificate;
+use crate::ui::i18n::Locale;
+use crate::ui::render::{self, render_page};
+use crate::ui::templates::Page;
+use crate::ApiError;
+
+/// What ties an interaction to the device authorization it decides.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceBinding {
+    pub device_code_hash: String,
+    /// Normalized.
+    pub user_code: String,
+}
+
+/// Who approved, and how they authenticated.
+pub(crate) struct Approver {
+    pub user_id: Uuid,
+    pub auth_time: DateTime<Utc>,
+    pub amr: Vec<String>,
+    pub acr: String,
+}
+
+/// `POST /oauth/device_authorization` success (RFC 8628 §3.2).
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct DeviceAuthorizationResponse {
+    pub device_code: String,
+    /// `XXXX-XXXX`.
+    pub user_code: String,
+    pub verification_uri: String,
+    pub verification_uri_complete: String,
+    pub expires_in: i64,
+    pub interval: i64,
+}
+
+fn not_enabled() -> OAuthError {
+    OAuthError::new(
+        StatusCode::NOT_FOUND,
+        "invalid_request",
+        "the device authorization grant is not enabled on this server",
+    )
+}
+
+/// Validate a requested `scope` for `client` the way the authorization
+/// endpoint does: OpenID Connect scopes, and the API scopes the client
+/// registered (as far as the catalog still has them). `offline_access`
+/// is dropped unless it can yield a refresh token.
+pub(crate) async fn requested_scopes(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    raw: Option<&str>,
+) -> Result<Vec<String>, OAuthError> {
+    let catalog = state
+        .global_settings()
+        .await
+        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?
+        .scope_catalog
+        .scopes()
+        .clone();
+    let registered = crate::clients::jwt_bearer::registered_scopes(client).intersect(&catalog);
+    let mut scopes: Vec<String> = Vec::new();
+    for token in raw.unwrap_or_default().split(' ').filter(|t| !t.is_empty()) {
+        let known = OPENID_SCOPES.contains(&token)
+            || (is_valid_scope_name(token) && registered.allows(token));
+        if !known {
+            return Err(OAuthError::invalid_scope(format!(
+                "the scope `{}` is not available to this client",
+                authorize::sanitize_description(token)
+            )));
+        }
+        scopes.push(token.to_string());
+    }
+    scopes.sort();
+    scopes.dedup();
+    let openid = scopes.iter().any(|s| s == "openid");
+    if !openid || !client.allows_grant(GRANT_REFRESH_TOKEN) {
+        scopes.retain(|s| s != "offline_access");
+    }
+    Ok(scopes)
+}
+
+/// Validate requested resources (RFC 8707) for a client of `org`: the
+/// default audience or in the resource registry available to `org` (a
+/// global registration or the organization's own) — the one registry
+/// every grant asks.
+pub(crate) async fn requested_resources(
+    state: &HekatekeyState,
+    org: Option<Uuid>,
+    resources: &[String],
+) -> Result<Vec<String>, OAuthError> {
+    let config = token_config(state, org)
+        .await
+        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?
+        .ok_or_else(not_enabled)?;
+    let mut out: Vec<String> = Vec::new();
+    for resource in resources {
+        if validate_resource_indicator(resource).is_err() {
+            return Err(OAuthError::invalid_target(
+                "resource must be an absolute URI without a fragment",
+            ));
+        }
+        if org.is_some()
+            && !authorize::resource_available(state, &config, resource, org)
+                .await
+                .map_err(|_| OAuthError::server("resource lookup", "lookup failed"))?
+        {
+            return Err(OAuthError::invalid_target("the resource is not registered"));
+        }
+        if !out.contains(resource) {
+            out.push(resource.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// An `invalid_authorization_details` token-endpoint-style error (RFC 9396
+/// §5).
+pub(crate) fn invalid_details(description: &str) -> OAuthError {
+    OAuthError::new(
+        StatusCode::BAD_REQUEST,
+        hekatekey_identity::authorization_details::INVALID_AUTHORIZATION_DETAILS,
+        description.to_string(),
+    )
+}
+
+/// The device authorization endpoint (RFC 8628 §3.1). See the module doc
+/// comment.
+#[utoipa::path(
+    post,
+    path = "/oauth/device_authorization",
+    security(()),
+    tag = "oauth",
+    request_body(content = String, content_type = "application/x-www-form-urlencoded",
+                 description = "client authentication, scope, resource, authorization_details"),
+    responses(
+        (status = 200, description = "Device and user codes", body = DeviceAuthorizationResponse),
+        (status = 400, description = "invalid_request, invalid_scope, invalid_target, invalid_authorization_details or unauthorized_client", body = crate::auth::token_routes::OAuthErrorBody),
+        (status = 401, description = "invalid_client", body = crate::auth::token_routes::OAuthErrorBody),
+        (status = 404, description = "The grant is not enabled"),
+        (status = 429, description = "Too many requests from this address"),
+    )
+)]
+pub async fn device_authorization(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    certificate: PresentedCertificate,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(refused) =
+        login_hardening::enforce_oauth_rate_limit(&state, "oauth-device", &client_ctx).await
+    {
+        return refused;
+    }
+    match authorize_device(&state, &headers, certificate, &body).await {
+        Ok(response) => response,
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn authorize_device(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    certificate: PresentedCertificate,
+    body: &[u8],
+) -> Result<Response, OAuthError> {
+    let settings = state
+        .global_settings()
+        .await
+        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
+    if !settings.grants.device_enabled {
+        return Err(not_enabled());
+    }
+    let config = token_config(state, None)
+        .await
+        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?
+        .ok_or_else(not_enabled)?;
+    let request = parse_token_form(headers, body)?;
+    let credentials = PresentedCredentials::from_request(
+        headers,
+        request.client_id.as_deref(),
+        request.client_secret.as_deref(),
+        request.client_assertion_type.as_deref(),
+        request.client_assertion.as_deref(),
+    )
+    .map_err(crate::clients::jwt_bearer::client_auth_error)?
+    .with_certificate(certificate.0.clone());
+    if credentials.is_empty() {
+        return Err(OAuthError::invalid_request(
+            "client_id is required (or client authentication)",
+        ));
+    }
+    if !credentials.is_for_oauth_client() {
+        return Err(OAuthError::invalid_client(credentials.basic.is_some()));
+    }
+    let authenticated =
+        authenticator::authenticate(state, &credentials, AuthEndpoint::DeviceAuthorization)
+            .await
+            .map_err(crate::clients::jwt_bearer::client_auth_error)?;
+    let client = &authenticated.client;
+    if !client.allows_grant(GRANT_DEVICE_CODE) {
+        return Err(OAuthError::unauthorized_client(
+            "this client is not registered for the device_code grant",
+        ));
+    }
+    let scopes = requested_scopes(state, client, request.scope.as_deref()).await?;
+    let resources = requested_resources(state, client.org_id, &request.resource).await?;
+    let authorization_details = match request.authorization_details.as_deref() {
+        None => None,
+        Some(raw) => {
+            let registry = super::rar::registry_for(state, client.org_id)
+                .await
+                .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
+            let entries = super::rar::check(raw, &registry, client)
+                .map_err(|e| invalid_details(e.description()))?;
+            Some(Value::Array(entries))
+        }
+    };
+    let device_code = generate_device_code();
+    let expires_at = Utc::now() + settings.grants.device_code_ttl;
+    let interval = settings.grants.device_interval;
+    let mut user_code = String::new();
+    let mut stored = false;
+    for _ in 0..5 {
+        user_code = generate_user_code();
+        let created = state
+            .provider
+            .device
+            .create(NewDeviceAuthorization {
+                device_code_hash: hash_device_code(&device_code),
+                user_code: user_code.clone(),
+                client_id: client.client_id.clone(),
+                org_id: client.org_id,
+                request: DeviceRequest {
+                    scopes: scopes.clone(),
+                    resources: resources.clone(),
+                    authorization_details: authorization_details.clone(),
+                },
+                interval_seconds: interval,
+                expires_at,
+            })
+            .await;
+        match created {
+            Ok(()) => {
+                stored = true;
+                break;
+            }
+            Err(hekatekey_core::Error::Validation { field, .. }) if field == "user_code" => {
+                continue
+            }
+            Err(e) => return Err(OAuthError::server("storing a device authorization", e)),
+        }
+    }
+    if !stored {
+        return Err(OAuthError::server(
+            "storing a device authorization",
+            "no free user code",
+        ));
+    }
+    let verification_uri = config.endpoint_url("/device");
+    let shown = format_user_code(&user_code);
+    let complete = super::append_query(&verification_uri, &[("user_code", &shown)]);
+    let mut response = (
+        StatusCode::OK,
+        axum::Json(DeviceAuthorizationResponse {
+            device_code,
+            user_code: shown,
+            verification_uri,
+            verification_uri_complete: complete,
+            expires_in: (expires_at - Utc::now()).num_seconds().max(1),
+            interval,
+        }),
+    )
+        .into_response();
+    super::no_store(&mut response);
+    Ok(response)
+}
+
+// ── the /device page ─────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct DeviceQuery {
+    /// From `verification_uri_complete`.
+    #[serde(default)]
+    pub user_code: Option<String>,
+    #[serde(default)]
+    pub lang: Option<String>,
+}
+
+/// The `/device` form's CSRF token: derived from the browser-binding
+/// cookie, so only a page this browser loaded can post it (and the cookie
+/// is `SameSite=Lax`, never sent on a cross-site POST).
+fn device_csrf(binding_secret: &str) -> String {
+    sha256_hex(&format!("hekatekey-device-form:{binding_secret}"))[..32].to_string()
+}
+
+struct DevicePage<'a> {
+    locale: Locale,
+    csrf: &'a str,
+    typed: Option<&'a str>,
+    confirm: bool,
+    error_key: Option<&'a str>,
+    status: StatusCode,
+}
+
+async fn render_device(state: &HekatekeyState, page: DevicePage<'_>) -> Response {
+    let base = render::base_path(state).await;
+    let global = render::theme_for(state, None).await;
+    let strings = crate::ui::i18n::strings(page.locale, &[&global.text]);
+    let error = page.error_key.and_then(|key| strings.get(key).cloned());
+    render_page(
+        state,
+        None,
+        page.locale,
+        Page::Device,
+        json!({
+            "interaction": "",
+            "csrf": page.csrf,
+            "user_code": page.typed,
+            "confirm": page.confirm,
+            "form": { "error": error },
+            "urls": {
+                "action": format!("{base}/device"),
+                "languages": language_links(&match page.typed {
+                    Some(code) => super::append_query(&format!("{base}/device"), &[("user_code", code)]),
+                    None => format!("{base}/device"),
+                }, page.locale),
+            },
+        }),
+        page.status,
+    )
+    .await
+}
+
+/// Links to `href` in each language (`lang=`), for the page footer.
+pub(crate) fn language_links(href: &str, current: Locale) -> Vec<Value> {
+    Locale::ALL
+        .into_iter()
+        .map(|option| {
+            json!({
+                "tag": option.tag(),
+                "label": match option { Locale::En => "English", Locale::PtBr => "Português (Brasil)" },
+                "href": super::append_query(href, &[("lang", option.tag())]),
+                "current": option == current,
+            })
+        })
+        .collect()
+}
+
+/// The verification page (RFC 8628 §3.3): enter the code the device shows.
+#[utoipa::path(get, path = "/device", security(()), tag = "oauth",
+    params(("user_code" = Option<String>, Query, description = "Prefilled from verification_uri_complete"),
+           ("lang" = Option<String>, Query, description = "`en` or `pt-BR`")),
+    responses((status = 200, description = "The page", content_type = "text/html", body = String)))]
+pub async fn device_page(
+    State(state): State<HekatekeyState>,
+    headers: HeaderMap,
+    Query(query): Query<DeviceQuery>,
+) -> Response {
+    let locale = render::locale_for(&headers, &[], query.lang.as_deref());
+    match state.global_settings().await {
+        Ok(settings) if settings.grants.device_enabled => {}
+        Ok(_) => {
+            return render::error_page(
+                &state,
+                &headers,
+                None,
+                locale,
+                "invalid_request",
+                "device.error.disabled",
+            )
+            .await
+        }
+        Err(e) => return e.into_response(),
+    }
+    let secure = match state.global_settings().await {
+        Ok(settings) => settings.auth.secure_cookies,
+        Err(e) => return e.into_response(),
+    };
+    let (secret, cookie) = interaction::browser_binding(&headers, secure);
+    // §3.3.1: a code from the link is shown for the user to compare with
+    // the device, never submitted on their behalf.
+    let prefilled = query
+        .user_code
+        .as_deref()
+        .and_then(normalize_user_code)
+        .map(|code| format_user_code(&code));
+    let confirm = prefilled.is_some();
+    let csrf = device_csrf(&secret);
+    let response = render_device(
+        &state,
+        DevicePage {
+            locale,
+            csrf: &csrf,
+            typed: prefilled.as_deref(),
+            confirm,
+            error_key: None,
+            status: StatusCode::OK,
+        },
+    )
+    .await;
+    interaction::with_cookies(response, cookie.into_iter().collect())
+}
+
+/// Submit a user code: a known one starts the sign-in and consent for
+/// that device.
+#[utoipa::path(post, path = "/device", security(()), tag = "oauth",
+    request_body(content = String, content_type = "application/x-www-form-urlencoded",
+                 description = "csrf, user_code"),
+    responses((status = 303, description = "To sign-in or consent"),
+              (status = 400, description = "The form again, with an error", content_type = "text/html", body = String),
+              (status = 429, description = "Too many codes tried from this address", content_type = "text/html", body = String)))]
+pub async fn device_submit(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let params = Params::parse(&body);
+    let locale = render::locale_for(&headers, &[], None);
+    let settings = match state.global_settings().await {
+        Ok(settings) => settings,
+        Err(e) => return e.into_response(),
+    };
+    if !settings.grants.device_enabled {
+        return render::error_page(
+            &state,
+            &headers,
+            None,
+            locale,
+            "invalid_request",
+            "device.error.disabled",
+        )
+        .await;
+    }
+    let Some(secret) = cookie_value(&headers, interaction::BROWSER_COOKIE)
+        .filter(|v| v.len() == 43)
+        .map(str::to_string)
+    else {
+        return render::error_page(
+            &state,
+            &headers,
+            None,
+            locale,
+            "invalid_request",
+            "error.invalid_request",
+        )
+        .await;
+    };
+    let csrf = device_csrf(&secret);
+    let presented = params.get("csrf").ok().flatten().unwrap_or_default();
+    if !hekatekey_identity::authorization::constant_time_eq(presented.as_bytes(), csrf.as_bytes()) {
+        return render::error_page(
+            &state,
+            &headers,
+            None,
+            locale,
+            "invalid_request",
+            "error.invalid_request",
+        )
+        .await;
+    }
+    let typed = params
+        .get("user_code")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .to_string();
+    let shown = typed.chars().take(20).collect::<String>();
+    // §5.1: every attempt counts against the address, found or not.
+    if login_hardening::enforce_rate_limit_policy(
+        &state,
+        "device-user-code",
+        &client_ctx,
+        settings.grants.user_code_rate_limit,
+    )
+    .await
+    .is_some()
+    {
+        return render_device(
+            &state,
+            DevicePage {
+                locale,
+                csrf: &csrf,
+                typed: Some(&shown),
+                confirm: false,
+                error_key: Some("device.error.rate_limited"),
+                status: StatusCode::TOO_MANY_REQUESTS,
+            },
+        )
+        .await;
+    }
+    let found = match normalize_user_code(&typed) {
+        None => None,
+        Some(code) => match state
+            .provider
+            .device
+            .find_pending_by_user_code(&code, Utc::now())
+            .await
+        {
+            Ok(found) => found,
+            Err(e) => return crate::internal_error("looking up a user code", e).into_response(),
+        },
+    };
+    let Some(authorization) = found else {
+        return render_device(
+            &state,
+            DevicePage {
+                locale,
+                csrf: &csrf,
+                typed: Some(&shown),
+                confirm: false,
+                error_key: Some("device.error.code"),
+                status: StatusCode::BAD_REQUEST,
+            },
+        )
+        .await;
+    };
+    let request = AuthorizationRequest {
+        client_id: authorization.client_id.clone(),
+        redirect_uri: None,
+        effective_redirect_uri: String::new(),
+        response_mode: ResponseMode::Query,
+        state: None,
+        openid: authorization.request.scopes.iter().any(|s| s == "openid"),
+        scopes: authorization.request.scopes.clone(),
+        nonce: None,
+        code_challenge: None,
+        code_challenge_method: None,
+        prompt: Prompt {
+            consent: true,
+            ..Prompt::default()
+        },
+        max_age: None,
+        id_token_hint_sub: None,
+        login_hint: None,
+        ui_locales: Vec::new(),
+        claims_locales: Vec::new(),
+        acr_values: Vec::new(),
+        display: None,
+        claims: None,
+        resources: authorization.request.resources.clone(),
+        organization: None,
+        dpop_jkt: None,
+        authorization_details: authorization.request.authorization_details.clone(),
+        device: Some(DeviceBinding {
+            device_code_hash: authorization.device_code_hash.clone(),
+            user_code: authorization.user_code.clone(),
+        }),
+        approval: None,
+        // A sign-in only: no code comes of it, nothing pushed.
+        pushed_request: None,
+        kc_action: None,
+        fapi_profile: crate::fapi::FapiProfile::None,
+    };
+    let created =
+        match interaction::create(&state, &secret, request, settings.oauth.interaction_ttl).await {
+            Ok(created) => created,
+            Err(e) => return e.into_response(),
+        };
+    authorize::run_interaction(&state, &headers, &client_ctx, created).await
+}
+
+// ── the outcome ──────────────────────────────────────────────────────────
+
+/// The outcome page of a device or backchannel decision.
+pub(crate) async fn outcome_page(
+    state: &HekatekeyState,
+    org: Option<Uuid>,
+    locale: Locale,
+    kind: &str,
+    outcome: &str,
+    client_name: Option<String>,
+) -> Response {
+    render_page(
+        state,
+        org,
+        locale,
+        Page::Result,
+        json!({
+            "interaction": "",
+            "csrf": "",
+            "result": { "kind": kind, "outcome": outcome },
+            "client": { "name": client_name },
+        }),
+        StatusCode::OK,
+    )
+    .await
+}
+
+/// The user approved the device on the consent page (called by the flow
+/// in place of issuing a code).
+pub(crate) async fn approve(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    client_ctx: &ClientContext,
+    flow: &mut Flow,
+    approver: Approver,
+    org_id: Uuid,
+) -> Result<Response, Rejection> {
+    let Some(device) = flow.request.device.clone() else {
+        return Err(Rejection::Server(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "not a device interaction",
+        )));
+    };
+    let locale = render::locale_for(headers, &flow.request.ui_locales, None);
+    if let Some(interaction) = &flow.interaction {
+        let completed = state
+            .provider
+            .oidc
+            .complete_interaction(interaction.id, Utc::now())
+            .await
+            .map_err(|e| crate::internal_error("completing the interaction", e))?;
+        if !completed {
+            return Err(Rejection::Page {
+                code: "invalid_request",
+                description_key: "error.interaction_expired",
+            });
+        }
+    }
+    let settings = state.org_settings(org_id).await?;
+    let details = flow
+        .request
+        .authorization_details
+        .as_ref()
+        .and_then(Value::as_array)
+        .map(|entries| Value::Array(settings.grants.details.enrich(entries)));
+    let session = crate::auth::routes::start_oidc_session(
+        state,
+        approver.user_id,
+        org_id,
+        client_ctx,
+        approver.auth_time,
+        &approver.amr,
+    )
+    .await?;
+    let grant = ApprovedGrant {
+        user_id: approver.user_id,
+        org_id,
+        session_id: session.session_id,
+        scopes: flow.request.scopes.clone(),
+        resources: flow.request.resources.clone(),
+        auth_time: approver.auth_time,
+        acr: Some(approver.acr.clone()),
+        amr: approver.amr.clone(),
+        authorization_details: details,
+        agent_id: None,
+    };
+    let approved = state
+        .provider
+        .device
+        .approve(&device.device_code_hash, &grant, Utc::now())
+        .await
+        .map_err(|e| crate::internal_error("approving a device", e))?;
+    if !approved {
+        use hekatekey_identity::session::SessionStore as _;
+        let _ = state.sessions.revoke_session(session.session_id).await;
+        let response = outcome_page(state, Some(org_id), locale, "device", "expired", None).await;
+        return Ok(interaction::with_cookies(
+            response,
+            std::mem::take(&mut flow.cookies),
+        ));
+    }
+    grant_session_established(
+        state,
+        approver.user_id,
+        org_id,
+        session.session_id,
+        &approver.amr,
+    )
+    .await;
+    login_hardening::record(
+        state,
+        client_ctx
+            .event(AuditEventType::AuthorizationGranted)
+            .org(org_id)
+            .actor_user(approver.user_id)
+            .metadata(json!({
+                "grant": GRANT_DEVICE_CODE,
+                "clientId": flow.client.client_id,
+                "scope": flow.request.scopes.join(" "),
+                "authorizationDetails": flow.request.authorization_details,
+            })),
+    )
+    .await;
+    let response = outcome_page(
+        state,
+        Some(org_id),
+        locale,
+        "device",
+        "approved",
+        Some(flow.client.display_name(Some(locale.tag())).to_string()),
+    )
+    .await;
+    Ok(interaction::with_cookies(
+        response,
+        std::mem::take(&mut flow.cookies),
+    ))
+}
+
+/// CAEP `session-established` for a session a decoupled grant started.
+pub(crate) async fn grant_session_established(
+    state: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Uuid,
+    session_id: Uuid,
+    amr: &[String],
+) {
+    let second_factor = if amr.iter().any(|m| m == "otp") {
+        Some("totp")
+    } else if amr.iter().any(|m| m == "mfa") {
+        Some("backup_code")
+    } else {
+        None
+    };
+    crate::ssf::events::session_established(state, user_id, org_id, session_id, second_factor)
+        .await;
+}
+
+/// The device authorization ended without approval (declined, or the
+/// flow could not continue): record it for the device and show the
+/// outcome.
+pub(crate) async fn ended_without_approval(
+    state: &HekatekeyState,
+    _headers: &HeaderMap,
+    client_ctx: &ClientContext,
+    device_code_hash: &str,
+    error: &'static str,
+    locale: Locale,
+) -> Response {
+    let authorization = match state.provider.device.get(device_code_hash).await {
+        Ok(found) => found,
+        Err(e) => {
+            return crate::internal_error("reading a device authorization", e).into_response()
+        }
+    };
+    if let Err(e) = state
+        .provider
+        .device
+        .deny(device_code_hash, Utc::now())
+        .await
+    {
+        return crate::internal_error("recording a declined device", e).into_response();
+    }
+    login_hardening::record(
+        state,
+        client_ctx
+            .event(AuditEventType::AuthorizationDenied)
+            .metadata(json!({
+                "grant": GRANT_DEVICE_CODE,
+                "clientId": authorization.as_ref().map(|a| a.client_id.clone()),
+                "error": error,
+            })),
+    )
+    .await;
+    outcome_page(state, None, locale, "device", "denied", None).await
+}
+
+// ── the token endpoint ───────────────────────────────────────────────────
+
+/// A token-endpoint error with one of the polling codes (RFC 8628 §3.5,
+/// CIBA §11).
+pub(crate) fn polling_error(code: &'static str, description: &str) -> OAuthError {
+    OAuthError::new(StatusCode::BAD_REQUEST, code, description.to_string())
+}
+
+/// `grant_type=urn:ietf:params:oauth:grant-type:device_code` (§3.4).
+pub(crate) async fn device_code_grant(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    authenticated: &AuthenticatedClient,
+    request: &TokenRequest,
+    proof: Option<&VerifiedProof>,
+) -> Result<Response, OAuthError> {
+    let code = request
+        .device_code
+        .as_deref()
+        .ok_or_else(|| OAuthError::invalid_request("device_code is required"))?;
+    let hash = hash_device_code(code);
+    let now = Utc::now();
+    // Another client's poll must not touch this code's timing.
+    let owned = state
+        .provider
+        .device
+        .get(&hash)
+        .await
+        .map_err(|e| OAuthError::server("reading a device authorization", e))?
+        .is_some_and(|a| a.client_id == authenticated.client.client_id);
+    if !owned {
+        return Err(OAuthError::invalid_grant("the device_code is invalid"));
+    }
+    let (authorization, decision) = match state
+        .provider
+        .device
+        .poll(&hash, now)
+        .await
+        .map_err(|e| OAuthError::server("reading a device authorization", e))?
+    {
+        DevicePoll::Unknown => return Err(OAuthError::invalid_grant("the device_code is invalid")),
+        DevicePoll::Found {
+            authorization,
+            decision,
+        } => (authorization, decision),
+    };
+    if authorization.client_id != authenticated.client.client_id {
+        return Err(OAuthError::invalid_grant("the device_code is invalid"));
+    }
+    match authorization.status {
+        DeviceStatus::Consumed => {
+            return Err(OAuthError::invalid_grant(
+                "the device_code was already used",
+            ))
+        }
+        DeviceStatus::Denied => {
+            return Err(polling_error(
+                "access_denied",
+                "the user declined the authorization",
+            ))
+        }
+        _ if authorization.is_expired(now) => {
+            return Err(polling_error(
+                "expired_token",
+                "the device_code has expired; start again",
+            ))
+        }
+        DeviceStatus::Pending => {
+            return Err(match decision {
+                PollDecision::SlowDown { interval } => polling_error(
+                    "slow_down",
+                    &format!("polling too fast: wait {interval} seconds between requests"),
+                ),
+                PollDecision::OnTime => {
+                    polling_error("authorization_pending", "the user has not finished yet")
+                }
+            })
+        }
+        DeviceStatus::Approved => {}
+    }
+    let grant = state
+        .provider
+        .device
+        .consume(&hash, now)
+        .await
+        .map_err(|e| OAuthError::server("consuming a device authorization", e))?
+        .ok_or_else(|| OAuthError::invalid_grant("the device_code was already used"))?;
+    let openid = grant.scopes.iter().any(|s| s == "openid");
+    let offline = grant.scopes.iter().any(|s| s == "offline_access");
+    let (response, _, _) = super::code_grant::issue_user_grant(
+        state,
+        client_ctx,
+        authenticated,
+        super::code_grant::UserGrant {
+            label: GRANT_DEVICE_CODE,
+            user_id: grant.user_id,
+            org_id: grant.org_id,
+            session_id: grant.session_id,
+            scopes: grant.scopes,
+            resources: grant.resources,
+            auth_time: grant.auth_time,
+            acr: grant.acr,
+            amr: grant.amr,
+            nonce: None,
+            claims: None,
+            openid,
+            offline_access: offline,
+            authorization_details: grant.authorization_details,
+            agent_id: None,
+            push_auth_req_id: None,
+        },
+        request,
+        proof,
+    )
+    .await?;
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_device_form_token_is_bound_to_the_browser() {
+        let a = device_csrf("a".repeat(43).as_str());
+        assert_eq!(a.len(), 32);
+        assert_eq!(a, device_csrf("a".repeat(43).as_str()));
+        assert_ne!(a, device_csrf("b".repeat(43).as_str()));
+    }
+}

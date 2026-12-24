@@ -1,0 +1,246 @@
+spec: JARM
+title: JWT Secured Authorization Response Mode for OAuth 2.0 (JARM)
+version: final
+date: '2022-11-09'
+source_url: https://openid.net/specs/oauth-v2-jarm-final.html
+requirements:
+- id: jarm-2.1-a
+  spec: JARM
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Put iss (the authorization server's issuer URL) in every JWT-secured authorization response.
+  quote: 'The JWT always contains the following data utilized to secure the transmission: iss - the issuer URL of the authorization server that created the response'
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: jarm-2.1-b
+  spec: JARM
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Put aud (the client_id of the client the response is for) in every JWT-secured authorization response.
+  quote: 'The JWT always contains the following data utilized to secure the transmission: ... aud - the client_id of the client the response is intended for'
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: jarm-2.1-c
+  spec: JARM
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Put exp (the JWT's expiration) in every JWT-secured authorization response.
+  quote: 'The JWT always contains the following data utilized to secure the transmission: ... exp - expiration of the JWT.'
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: jarm-2.1-d
+  spec: JARM
+  section: '2.1'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Give the response JWT a lifetime of at most 10 minutes.
+  quote: A maximum JWT lifetime of 10 minutes is RECOMMENDED.
+  testable: true
+  ui: false
+  notes: ''
+- id: jarm-2.1-e
+  spec: JARM
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Include the response type's authorization response parameters in the JWT, error responses included.
+  quote: The JWT MUST furthermore contain the authorization endpoint response parameters as defined for the particular response types, even in case of an error response.
+  testable: true
+  ui: false
+  notes: ''
+- id: jarm-2.1-f
+  spec: JARM
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Encode response parameter names and string values as JSON strings and numerical values as JSON numbers.
+  quote: Authorization endpoint response parameter names and string values are included as JSON strings and numerical values (e.g., expires_in value) are included as JSON numbers.
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: jarm-2.1-g
+  spec: JARM
+  section: '2.1'
+  level: MAY
+  role: authorization_server
+  requirement: 'Feature: add further elements (e.g. RFC 7519 claims) to the response JWT.'
+  quote: The JWT response document MAY contain further element, e.g. the claims defined in [RFC7519].
+  testable: true
+  ui: false
+  notes: ''
+- id: jarm-2.1.1-a
+  spec: JARM
+  section: 2.1.1
+  level: MUST
+  role: authorization_server
+  requirement: For response_type code, a successful response JWT carries code, and state when the request had one.
+  quote: 'For the grant type authorization "code" the JWT contains the response parameters as defined in [RFC6749], sections 4.1.2: code - the authorization code state - the state value as sent by the client in the authorization request, if the client included a state parameter'
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: jarm-2.1.1-b
+  spec: JARM
+  section: 2.1.1
+  level: MUST
+  role: authorization_server
+  requirement: An error response JWT carries error (error_description and error_uri optionally) and state when the request had one.
+  quote: 'In case of an error response, the JWT contains the error response parameters as defined in [RFC6749], sections 4.1.2.1: error - the error code error_description (OPTIONAL) ... state - the state value as sent by the client in the authorization request (if applicable)'
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: jarm-2.2-a
+  spec: JARM
+  section: '2.2'
+  level: MUST
+  role: authorization_server
+  requirement: Sign every response JWT (optionally then encrypt it as a nested JWT); never send it unsigned.
+  quote: The JWT is either signed, or signed and encrypted. If the JWT is both signed and encrypted, the JSON document will be signed then encrypted, with the result being a Nested JWT, as defined in [RFC7519].
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: jarm-2.2-b
+  spec: JARM
+  section: '2.2'
+  level: MAY
+  role: authorization_server
+  requirement: Choose the response JWT's algorithms from the client's registered metadata.
+  quote: The authorization server determines what algorithm to employ to secure the JWT for a particular authorization response. This decision can be based on registered metadata parameters for the client as defined by this document (see Section 3).
+  testable: true
+  ui: false
+  notes: ''
+- id: jarm-2.3.1-a
+  spec: JARM
+  section: 2.3.1
+  level: MUST
+  role: authorization_server
+  requirement: 'response_mode=query.jwt: redirect to the redirect URI with the JWT in the response query parameter (application/x-www-form-urlencoded).'
+  quote: The response mode "query.jwt" causes the authorization server to send the authorization response as HTTP redirect to the redirect URI of the client. The authorization server adds the parameter response containing the JWT as defined in Section 2.1. to the query component of the redirect URI using the "application/x-www-form-urlencoded" format.
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: jarm-2.3.1-b
+  spec: JARM
+  section: 2.3.1
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not use query.jwt with response types containing token or id_token unless the JWT is encrypted.
+  quote: 'Note: "query.jwt" MUST NOT be used in conjunction with response types that contain "token" or "id_token" unless the response JWT is encrypted to prevent token leakage in the URL.'
+  testable: true
+  ui: false
+  notes: ''
+- id: jarm-2.3.2-a
+  spec: JARM
+  section: 2.3.2
+  level: MAY
+  role: authorization_server
+  requirement: 'Feature: response_mode=fragment.jwt, the JWT in the response parameter of the redirect URI''s fragment.'
+  quote: The response mode "fragment.jwt" causes the authorization server to send the authorization response as HTTP redirect to the redirect URI of the client. The authorization server adds the parameter response containing the JWT as defined in Section 2.1. to the fragment component of the redirect URI using the "application/x-www-form-urlencoded" format.
+  testable: true
+  ui: false
+  notes: 'optional feature: only needed for response types that default to the fragment; record whether offered (response_modes_supported)'
+- id: jarm-2.3.3-a
+  spec: JARM
+  section: 2.3.3
+  level: MUST
+  role: authorization_server
+  requirement: 'response_mode=form_post.jwt: deliver the JWT as the response field of an auto-submitted HTML form POSTed to the redirect URI.'
+  quote: The response mode "form_post.jwt" uses the technique described in [OIFP] to convey the JWT to the client. The response parameter containing the JWT is encoded as HTML form value that is auto-submitted in the User Agent, and thus is transmitted via the HTTP POST method to the Client
+  testable: true
+  ui: true
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: jarm-2.3.4-a
+  spec: JARM
+  section: 2.3.4
+  level: MUST
+  role: authorization_server
+  requirement: 'response_mode=jwt means the response type''s default encoding: query.jwt for response_type code.'
+  quote: The response mode "jwt" is a shortcut and indicates the default redirect encoding (query, fragment) for the requested response type. The default for response type "code" is "query.jwt"
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: jarm-3-a
+  spec: JARM
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Sign authorization responses with the client's registered authorization_signed_response_alg when it registered one.
+  quote: authorization_signed_response_alg The JWS [RFC7515] alg algorithm REQUIRED for signing authorization responses. If this is specified, the response will be signed using JWS and the configured algorithm.
+  testable: true
+  ui: false
+  notes: ''
+- id: jarm-3-b
+  spec: JARM
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Default to RS256 for authorization responses when the client registered no authorization_signed_response_alg.
+  quote: If unspecified, the default algorithm to use for signing authorization responses is RS256.
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: jarm-3-c
+  spec: JARM
+  section: '3'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never allow none as authorization_signed_response_alg.
+  quote: The algorithm none is not allowed.
+  testable: true
+  ui: false
+  notes: ''
+- id: jarm-3-d
+  spec: JARM
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Encrypt authorization responses (signed then encrypted) when the client registered authorization_encrypted_response_alg.
+  quote: authorization_encrypted_response_alg The JWE [RFC7516] alg algorithm REQUIRED for encrypting authorization responses. If both signing and encryption are requested, the response will be signed then encrypted, with the result being a Nested JWT
+  testable: true
+  ui: false
+  notes: conditional on supporting response encryption
+- id: jarm-3-e
+  spec: JARM
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Refuse client metadata carrying authorization_encrypted_response_enc without authorization_encrypted_response_alg.
+  quote: When authorization_encrypted_response_enc is included, authorization_encrypted_response_alg MUST also be provided.
+  testable: true
+  ui: false
+  notes: ''
+- id: jarm-4-a
+  spec: JARM
+  section: '4'
+  level: SHOULD
+  role: authorization_server
+  requirement: Publish authorization_signing_alg_values_supported (and the encryption lists when encrypting) in the authorization server metadata.
+  quote: Authorization servers SHOULD publish the supported algorithms for signing and encrypting the JWT of an authorization response by utilizing OAuth 2.0 Authorization Server Metadata [RFC8414] parameters.
+  testable: true
+  ui: false
+  notes: ''
+- id: jarm-4-b
+  spec: JARM
+  section: '4'
+  level: SHOULD
+  role: authorization_server
+  requirement: Publish the supported JWT response modes in response_modes_supported.
+  quote: Authorization servers SHOULD publish the supported response mode values utilizing the parameter response_modes_supported as defined in [RFC8414].
+  testable: true
+  ui: false
+  notes: ''
+- id: jarm-5.4-a
+  spec: JARM
+  section: '5.4'
+  level: MAY
+  role: authorization_server
+  requirement: 'Feature: encrypt authorization responses to prevent code leakage in the user agent.'
+  quote: Authorization servers MAY encrypt the authorization response therewith providing a means to prevent leakage of authorization codes in the user agent
+  testable: true
+  ui: false
+  notes: ''

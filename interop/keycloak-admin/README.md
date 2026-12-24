@@ -1,0 +1,108 @@
+# Keycloak Admin REST API interop
+
+Hekatekey serves the subset of Keycloak's Admin REST API
+(`/admin/realms/...`) that the usual admin tools call. A realm is an
+organization (its slug, or its id). `master` is the platform, and only
+platform operators can use it. This directory runs those tools against a
+Hekatekey binary, and against a real Keycloak to compare:
+
+| Tool | Driver | What it does |
+|---|---|---|
+| `@keycloak/keycloak-admin-client` (npm) | `admin-client.mjs` | 78 steps: admin-cli sign-in, realm (unmapped fields kept, events config), clients and secrets, service account, realm and client roles with a composite, a group tree, users (CRUD, search, count, paging, reset password, credentials, user profile), group and role mappings, client scopes (CRUD, realm and client default/optional), attack detection, keys, events, admin events, sessions, logout, logout-all, push-revocation, deletes |
+| `python-keycloak` `KeycloakAdmin` (PyPI) | `python_keycloak_check.py` | 88 steps over the same ground, through python-keycloak's own calls |
+| `keycloak/keycloak` Terraform provider | `terraform/main.tf` | `apply` of a realm (with attributes), its events config, a client scope, the realm's and a client's scope assignments, a confidential client, realm, client and composite roles, a group tree, group roles, a user with a password, groups and roles; then a `plan` that must be empty; then `destroy` |
+
+## Run
+
+```sh
+cargo build -p hekatekey
+# Optional: a real Keycloak to compare with.
+docker run -d --name kc-admin-interop -p 18083:8080 \
+  -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
+  quay.io/keycloak/keycloak:latest start-dev
+interop/keycloak-admin/run.py --database-url postgres://postgres:postgres@127.0.0.1:5432/postgres
+docker rm -f kc-admin-interop
+```
+
+The script creates a scratch database (prefix `kc3_`), runs `hekatekey init`
+with an operator and `keycloakAdmin.passwordGrant = true`, serves on a free
+port, runs each tool, runs them again against Keycloak when one answers on
+`--keycloak-url`, and prints the fields where the representations the tools
+read back differ. It needs `node`/`npm`, `python3`, `psql` and (for the
+provider) `terraform`. The tools are installed into a temporary directory.
+
+## Signing in: the admin-cli password grant
+
+The tools sign in with `POST /realms/master/protocol/openid-connect/token`,
+`grant_type=password`, `client_id=admin-cli`. OAuth 2.1 removes the resource
+owner password grant, so Hekatekey refuses it unless the
+`keycloakAdmin.passwordGrant` setting is on. Even then it accepts only
+`admin-cli`, only for platform operators, and not for an account with
+TOTP enrolled. In every other case it answers `unsupported_grant_type` or
+`unauthorized_client`. A refresh token from that grant refreshes as
+`admin-cli`. Tools that use `client_credentials`, and Hekatekey API keys
+with the `realm-admin` scope, need no setting.
+
+## Who may call what
+
+- A platform operator manages every realm and can create realms.
+- An organization's owner or admin manages its own realm. Only an owner
+  may delete it. A member or viewer gets 403.
+- An API key needs the `realm-admin` scope and reaches only its own
+  organization.
+- Another organization's realm, and `master`, answer 404 to anyone who is
+  not an operator. Agents get 403.
+
+## Results
+
+Last run: 2026-12-24. Against Keycloak 26 `start-dev` with the earlier,
+smaller set (62, 61 steps); against Hekatekey with the current one
+(provider 5.12.0).
+
+| Tool | Hekatekey | Keycloak |
+|---|---|---|
+| keycloak-admin-client | 78/78 | 62/62 (earlier set) |
+| python-keycloak | 88/88 | 61/61 (earlier set) |
+| Terraform provider (apply, empty plan, destroy) | pass | pass (earlier set) |
+
+The representation diff after a run shows defaults, not contract
+differences. Keycloak's realm has many settings Hekatekey does not have
+(flows, WebAuthn, OTP and brute-force policies, SMTP). The lifetimes are
+Hekatekey's real ones: 600 s access tokens, refresh families that rotate
+(`revokeRefreshToken: true`), and an absolute refresh lifetime.
+
+## Gaps
+
+- A client created here gets a Hekatekey id (`wsc_…`); its clientId is
+  unique per realm and is what the realm routes
+  (`/realms/{realm}/protocol/openid-connect/*`) accept as `client_id`, in
+  the body or HTTP Basic. Hekatekey's own `/oauth/token` takes only the
+  `wsc_` id.
+- Realm names must be slugs (lowercase letters, digits, hyphens). A user
+  needs an email, or a username that is one.
+- Custom roles held directly, through a group (or a parent group) and
+  through composites appear in tokens issued under the realm
+  (`realm_access`, `resource_access` by clientId). Built-in roles (`owner`, `admin`, `member`, `viewer`) are the
+  membership role: mapping one changes it. They cannot go in a composite
+  or be mapped to a group (501).
+- `webOrigins` are stored and returned, not enforced.
+- Not supported: implicit flow and direct access grants on clients (400,
+  as OAuth 2.1 removes them), `bearerOnly` and disabled clients (501),
+  required actions other than `UPDATE_PASSWORD` in
+  `execute-actions-email`, `send-verify-email` and temporary passwords
+  (501), service-account role mappings, and moving a group by id (501).
+- Keycloak 26 drops user attributes the user profile does not declare.
+  Hekatekey keeps them.
+- Realm fields Hekatekey has no model for (themes, SMTP, registration
+  flags, policies, ...) are kept as written and read back, not enforced.
+  Of the lifetimes, `accessTokenLifespan` and `ssoSessionMaxLifespan`
+  (whole hours) are the organization's settings; the others follow the
+  deployment, and another value is refused (400).
+- Events are Hekatekey's audit log: always recorded, never deleted
+  (`DELETE /events` is 501). Client scopes are kept on the Admin side; the
+  token side and their protocol mappers are not there yet. The user
+  profile is stored, not enforced. Keys have no `publicKey` or
+  `certificate` (the JWKS has the keys).
+- `defaultSignatureAlgorithm` is not in the realm representation (the
+  provider reads anything but its own default as drift). The algorithm is
+  in the discovery document and the JWKS.

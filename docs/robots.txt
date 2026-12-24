@@ -1,0 +1,25 @@
+# Hekatekey (https://hekatekey.dev) — Search engines and AI agents are explicitly welcome.
+# Machine-readable LLM index: https://hekatekey.dev/llms.txt
+
+User-agent: *
+Allow: /
+
+User-agent: GPTBot
+Allow: /
+
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: anthropic-ai
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
+Sitemap: https://hekatekey.dev/sitemap.xml

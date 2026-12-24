@@ -1,0 +1,16 @@
+name: Feature request
+description: A missing feature, standard or Keycloak compatibility gap.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need
+      description: The problem to solve, not only the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: reference
+    attributes:
+      label: Reference
+      description: Spec section, Keycloak endpoint or behaviour, links.

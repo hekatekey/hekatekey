@@ -1,0 +1,506 @@
+spec: RFC 7518
+title: JSON Web Algorithms (JWA)
+version: RFC 7518
+date: 2015-05
+source_url: https://www.rfc-editor.org/rfc/rfc7518.txt
+requirements:
+- id: rfc7518-2-a
+  spec: RFC 7518
+  section: '2'
+  level: MUST
+  role: jwt_issuer
+  requirement: Encode Base64urlUInt values (e.g. RSA 'n', 'e') with the minimum number of octets (no leading zero octets).
+  quote: The octet sequence MUST utilize the minimum number of octets needed to represent the value.
+  testable: true
+  ui: false
+  notes: 'Test: jwks_uri RSA keys have no leading-zero octet in n/e.'
+- id: rfc7518-3.1-a
+  spec: RFC 7518
+  section: '3.1'
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Implement HS256 for JWS.
+  quote: '| HS256 | HMAC using SHA-256 | Required |'
+  testable: true
+  ui: false
+  notes: 'Table row, Implementation Requirements column. OIDC: HS256 ID tokens use client_secret; record whether supported.'
+- id: rfc7518-3.1-b
+  spec: RFC 7518
+  section: '3.1'
+  level: RECOMMENDED
+  role: jwt_issuer
+  requirement: Implement RS256 for JWS.
+  quote: '| RS256 | RSASSA-PKCS1-v1_5 using SHA-256 | Recommended |'
+  testable: true
+  ui: false
+  notes: Table row. OIDC Core makes RS256 mandatory for OPs.
+- id: rfc7518-3.1-c
+  spec: RFC 7518
+  section: '3.1'
+  level: RECOMMENDED
+  role: jwt_issuer
+  requirement: Implement ES256 for JWS (Recommended+).
+  quote: '| ES256 | ECDSA using P-256 and SHA-256 | Recommended+ |'
+  testable: true
+  ui: false
+  notes: Table row; '+' = likely to become stronger requirement.
+- id: rfc7518-3.1-d
+  spec: RFC 7518
+  section: '3.1'
+  level: OPTIONAL
+  role: jwt_issuer
+  requirement: Optionally implement HS384/HS512, RS384/RS512, ES384/ES512, PS256/PS384/PS512.
+  quote: '| PS256 | RSASSA-PSS using SHA-256 and MGF1 with SHA-256 | Optional |'
+  testable: true
+  ui: false
+  notes: Summary for all Optional JWS algorithms; record which are advertised in *_signing_alg_values_supported.
+- id: rfc7518-3.2-a
+  spec: RFC 7518
+  section: '3.2'
+  level: MUST
+  role: jwt_issuer
+  requirement: Use HMAC keys at least as long as the hash output (e.g. >=256 bits for HS256).
+  quote: A key of the same size as the hash output (for instance, 256 bits for "HS256") or larger MUST be used with this algorithm.
+  testable: true
+  ui: false
+  notes: 'Only if HS* supported. Test (verifier side too): reject client_secret_jwt / HS-signed request objects when client_secret is shorter than required.'
+- id: rfc7518-3.2-b
+  spec: RFC 7518
+  section: '3.2'
+  level: MUST
+  role: jwt_verifier
+  requirement: Compare HMAC values in constant time.
+  quote: The comparison of the computed HMAC value to the JWS Signature value MUST be done in a constant-time manner to thwart timing attacks.
+  testable: false
+  ui: false
+  notes: Code review / static analysis; not black-box testable.
+- id: rfc7518-3.3-a
+  spec: RFC 7518
+  section: '3.3'
+  level: MUST
+  role: jwt_issuer
+  requirement: Use RSA keys of 2048 bits or larger for RS256/384/512.
+  quote: A key of size 2048 bits or larger MUST be used with these algorithms.
+  testable: true
+  ui: false
+  notes: 'Test: every RSA key in jwks_uri has modulus >= 2048 bits.'
+- id: rfc7518-3.3-b
+  spec: RFC 7518
+  section: '3.3'
+  level: MUST
+  role: jwt_verifier
+  requirement: Reject RS* signatures made with RSA keys smaller than 2048 bits.
+  quote: A key of size 2048 bits or larger MUST be used with these algorithms.
+  testable: true
+  ui: false
+  notes: 'Test: register client jwks with 1024-bit key; private_key_jwt / request object should be rejected (at registration or use).'
+- id: rfc7518-3.4-a
+  spec: RFC 7518
+  section: '3.4'
+  level: MUST NOT
+  role: jwt_issuer
+  requirement: Encode ECDSA R and S as fixed-length octet strings without dropping leading zeros.
+  quote: The octet sequence representations MUST NOT be shortened to omit any leading zero octets contained in the values.
+  testable: true
+  ui: false
+  notes: Only if ES* supported.
+- id: rfc7518-3.4-b
+  spec: RFC 7518
+  section: '3.4'
+  level: MUST
+  role: jwt_issuer
+  requirement: Emit ES256 signatures as a 64-octet R||S sequence (not DER).
+  quote: The JWS Signature value MUST be a 64-octet sequence.
+  testable: true
+  ui: false
+  notes: Only if ES256 supported.
+- id: rfc7518-3.4-c
+  spec: RFC 7518
+  section: '3.4'
+  level: MUST
+  role: jwt_verifier
+  requirement: Reject ES256 signatures that are not exactly 64 octets (e.g. DER-encoded).
+  quote: The JWS Signature value MUST be a 64-octet sequence.
+  testable: true
+  ui: false
+  notes: Only if ES256 supported.
+- id: rfc7518-3.5-a
+  spec: RFC 7518
+  section: '3.5'
+  level: MUST
+  role: jwt_issuer
+  requirement: Use RSA keys of 2048 bits or larger for PS256/384/512.
+  quote: A key of size 2048 bits or larger MUST be used with this algorithm.
+  testable: true
+  ui: false
+  notes: Only if PS* supported.
+- id: rfc7518-3.6-a
+  spec: RFC 7518
+  section: '3.6'
+  level: MUST
+  role: jwt_verifier
+  requirement: If Unsecured JWS ('none') is supported at all, require the signature part to be empty.
+  quote: Recipients MUST verify that the JWS Signature value is the empty octet sequence.
+  testable: true
+  ui: false
+  notes: Only if 'none' accepted anywhere (e.g. OIDC request objects).
+- id: rfc7518-3.6-b
+  spec: RFC 7518
+  section: '3.6'
+  level: MUST NOT
+  role: jwt_verifier
+  requirement: Never accept Unsecured JWSs ('alg':'none') unless the application explicitly allows it for that specific object.
+  quote: Implementations that support Unsecured JWSs MUST NOT accept such objects as valid unless the application specifies that it is acceptable for a specific object to not be integrity protected.
+  testable: true
+  ui: false
+  notes: 'Test: alg=none client assertion / DPoP proof / signed request with signature stripped is rejected.'
+- id: rfc7518-3.6-c
+  spec: RFC 7518
+  section: '3.6'
+  level: MUST NOT
+  role: jwt_verifier
+  requirement: Do not accept Unsecured JWSs by default.
+  quote: Implementations MUST NOT accept Unsecured JWSs by default.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7518-3.6-d
+  spec: RFC 7518
+  section: '3.6'
+  level: MUST NOT
+  role: jwt_verifier
+  requirement: Do not enable acceptance of Unsecured JWSs globally.
+  quote: In order to mitigate downgrade attacks, applications MUST NOT signal acceptance of Unsecured JWSs at a global level, and SHOULD signal acceptance on a per-object basis.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7518-3.6-e
+  spec: RFC 7518
+  section: '3.6'
+  level: SHOULD
+  role: jwt_verifier
+  requirement: Signal acceptance of Unsecured JWSs only per object type.
+  quote: In order to mitigate downgrade attacks, applications MUST NOT signal acceptance of Unsecured JWSs at a global level, and SHOULD signal acceptance on a per-object basis.
+  testable: false
+  ui: false
+  notes: Design/config review.
+- id: rfc7518-4.1-a
+  spec: RFC 7518
+  section: '4.1'
+  level: RECOMMENDED
+  role: jwt_issuer
+  requirement: Implement RSA-OAEP key management for JWE (Recommended+).
+  quote: '| RSA-OAEP | RSAES OAEP using default parameters | (none) | Recommended+ |'
+  testable: true
+  ui: false
+  notes: only if encryption supported; table row.
+- id: rfc7518-4.1-b
+  spec: RFC 7518
+  section: '4.1'
+  level: RECOMMENDED
+  role: jwt_issuer
+  requirement: Implement ECDH-ES key agreement for JWE (Recommended+).
+  quote: '| ECDH-ES | Elliptic Curve Diffie-Hellman Ephemeral Static key agreement using Concat KDF | "epk", "apu", "apv" | Recommended+ |'
+  testable: true
+  ui: false
+  notes: only if encryption supported; table row.
+- id: rfc7518-4.1-c
+  spec: RFC 7518
+  section: '4.1'
+  level: RECOMMENDED
+  role: jwt_issuer
+  requirement: Implement A128KW, A256KW, dir, ECDH-ES+A128KW and ECDH-ES+A256KW for JWE.
+  quote: '| A128KW | AES Key Wrap with default initial value using 128-bit key | (none) | Recommended |'
+  testable: true
+  ui: false
+  notes: only if encryption supported; table rows A128KW/A256KW/dir/ECDH-ES+A128KW/ECDH-ES+A256KW are all 'Recommended'.
+- id: rfc7518-4.1-d
+  spec: RFC 7518
+  section: '4.1'
+  level: RECOMMENDED
+  role: jwt_issuer
+  requirement: RSA1_5 is Recommended- (strength expected to decrease); prefer RSA-OAEP.
+  quote: '| RSA1_5 | RSAES-PKCS1-v1_5 | (none) | Recommended- |'
+  testable: true
+  ui: false
+  notes: only if encryption supported; '-' means requirement likely to be lowered; RFC 7519 still lists RSA1_5 as MUST-implement for encrypting JWTs. Many profiles (FAPI) forbid it.
+- id: rfc7518-4.1-e
+  spec: RFC 7518
+  section: '4.1'
+  level: OPTIONAL
+  role: jwt_issuer
+  requirement: Optionally implement RSA-OAEP-256, A192KW, ECDH-ES+A192KW, AxxxGCMKW, PBES2-*.
+  quote: '| RSA-OAEP-256 | RSAES OAEP using SHA-256 and MGF1 with SHA-256 | (none) | Optional |'
+  testable: true
+  ui: false
+  notes: only if encryption supported; summary for Optional JWE alg values.
+- id: rfc7518-4.2-a
+  spec: RFC 7518
+  section: '4.2'
+  level: MUST
+  role: jwt_issuer
+  requirement: Use RSA keys of 2048 bits or larger with RSA1_5.
+  quote: A key of size 2048 bits or larger MUST be used with this algorithm.
+  testable: true
+  ui: false
+  notes: only if encryption supported; OP encrypting to a client key should reject client enc keys < 2048 bits.
+- id: rfc7518-4.3-a
+  spec: RFC 7518
+  section: '4.3'
+  level: MUST
+  role: jwt_issuer
+  requirement: Use RSA keys of 2048 bits or larger with RSA-OAEP / RSA-OAEP-256.
+  quote: A key of size 2048 bits or larger MUST be used with these algorithms.
+  testable: true
+  ui: false
+  notes: only if encryption supported; OP encrypting to a client key should reject client enc keys < 2048 bits.
+- id: rfc7518-4.6-a
+  spec: RFC 7518
+  section: '4.6'
+  level: MUST
+  role: jwt_issuer
+  requirement: Generate a fresh ephemeral EC key for every ECDH-ES operation.
+  quote: A new ephemeral public key value MUST be generated for each key agreement operation.
+  testable: true
+  ui: false
+  notes: 'only if encryption supported; test: ''epk'' differs across encrypted ID tokens/userinfo responses.'
+- id: rfc7518-4.6-b
+  spec: RFC 7518
+  section: '4.6'
+  level: MUST
+  role: jwt_issuer
+  requirement: In ECDH-ES direct mode, derive a key of the 'enc' algorithm's length.
+  quote: In Direct Key Agreement mode, the output of the Concat KDF MUST be a key of the same length as that used by the "enc" algorithm.
+  testable: true
+  ui: false
+  notes: only if encryption supported; verified by client decrypting successfully (interop).
+- id: rfc7518-4.6-c
+  spec: RFC 7518
+  section: '4.6'
+  level: MUST
+  role: jwt_issuer
+  requirement: In ECDH-ES+AxxxKW mode, derive a key of the wrapping algorithm's length.
+  quote: In Key Agreement with Key Wrapping mode, the output of the Concat KDF MUST be a key of the length needed for the specified key wrapping algorithm.
+  testable: true
+  ui: false
+  notes: only if encryption supported; interop.
+- id: rfc7518-4.6.1.1-a
+  spec: RFC 7518
+  section: 4.6.1.1
+  level: MUST
+  role: jwt_issuer
+  requirement: Include 'epk' in ECDH-ES JWE headers.
+  quote: This Header Parameter MUST be present and MUST be understood and processed by implementations when these algorithms are used.
+  testable: true
+  ui: false
+  notes: only if encryption supported
+- id: rfc7518-4.6.1.1-b
+  spec: RFC 7518
+  section: 4.6.1.1
+  level: MUST
+  role: jwt_issuer
+  requirement: '''epk'' contains only public key parameters.'
+  quote: It MUST contain only public key parameters and SHOULD contain only the minimum JWK parameters necessary to represent the key; other JWK parameters included can be checked for consistency and honored, or they can be ignored.
+  testable: true
+  ui: false
+  notes: 'only if encryption supported; test: epk has no ''d''.'
+- id: rfc7518-4.6.1.1-c
+  spec: RFC 7518
+  section: 4.6.1.1
+  level: SHOULD
+  role: jwt_issuer
+  requirement: '''epk'' contains only the minimum JWK parameters (kty, crv, x, y).'
+  quote: It MUST contain only public key parameters and SHOULD contain only the minimum JWK parameters necessary to represent the key; other JWK parameters included can be checked for consistency and honored, or they can be ignored.
+  testable: true
+  ui: false
+  notes: only if encryption supported
+- id: rfc7518-4.6.1.1-d
+  spec: RFC 7518
+  section: 4.6.1.1
+  level: MUST
+  role: jwt_verifier
+  requirement: When decrypting ECDH-ES JWEs, require and process 'epk' (and 'apu'/'apv' if present).
+  quote: This Header Parameter MUST be present and MUST be understood and processed by implementations when these algorithms are used.
+  testable: true
+  ui: false
+  notes: Only if the server decrypts JWEs (encrypted request objects / client assertions).
+- id: rfc7518-4.6.2-a
+  spec: RFC 7518
+  section: 4.6.2
+  level: MUST
+  role: jwt_issuer
+  requirement: When 'apu' and 'apv' are both used they are distinct.
+  quote: The "apu" and "apv" values MUST be distinct, when used.
+  testable: true
+  ui: false
+  notes: only if encryption supported
+- id: rfc7518-4.7-a
+  spec: RFC 7518
+  section: '4.7'
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Use a 96-bit IV for AES GCM key wrapping.
+  quote: Use of an Initialization Vector (IV) of size 96 bits is REQUIRED with this algorithm.
+  testable: true
+  ui: false
+  notes: only if encryption supported; only if AxxxGCMKW supported.
+- id: rfc7518-4.7-b
+  spec: RFC 7518
+  section: '4.7'
+  level: MUST
+  role: jwt_issuer
+  requirement: Use a 128-bit authentication tag for AES GCM key wrapping.
+  quote: The requested size of the Authentication Tag output MUST be 128 bits, regardless of the key size.
+  testable: true
+  ui: false
+  notes: only if encryption supported; only if AxxxGCMKW supported.
+- id: rfc7518-4.7.1.1-a
+  spec: RFC 7518
+  section: 4.7.1.1
+  level: MUST
+  role: jwt_issuer
+  requirement: Include the 'iv' header for AxxxGCMKW.
+  quote: This Header Parameter MUST be present and MUST be understood and processed by implementations when these algorithms are used.
+  testable: true
+  ui: false
+  notes: only if encryption supported; only if AxxxGCMKW supported.
+- id: rfc7518-4.7.1.2-a
+  spec: RFC 7518
+  section: 4.7.1.2
+  level: MUST
+  role: jwt_issuer
+  requirement: Include the 'tag' header for AxxxGCMKW.
+  quote: This Header Parameter MUST be present and MUST be understood and processed by implementations when these algorithms are used.
+  testable: true
+  ui: false
+  notes: only if encryption supported; only if AxxxGCMKW supported.
+- id: rfc7518-5.1-a
+  spec: RFC 7518
+  section: '5.1'
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Implement A128CBC-HS256 and A256CBC-HS512 content encryption.
+  quote: '| A128CBC-HS256 | AES_128_CBC_HMAC_SHA_256 | Required |'
+  testable: true
+  ui: false
+  notes: only if encryption supported; table rows A128CBC-HS256 and A256CBC-HS512 are 'Required'.
+- id: rfc7518-5.1-b
+  spec: RFC 7518
+  section: '5.1'
+  level: RECOMMENDED
+  role: jwt_issuer
+  requirement: Implement A128GCM and A256GCM content encryption.
+  quote: '| A128GCM | AES GCM using 128-bit key | Recommended |'
+  testable: true
+  ui: false
+  notes: only if encryption supported; table rows A128GCM/A256GCM.
+- id: rfc7518-5.1-c
+  spec: RFC 7518
+  section: '5.1'
+  level: OPTIONAL
+  role: jwt_issuer
+  requirement: Optionally implement A192CBC-HS384 and A192GCM.
+  quote: '| A192GCM | AES GCM using 192-bit key | Optional |'
+  testable: true
+  ui: false
+  notes: only if encryption supported
+- id: rfc7518-5.2.2.1-a
+  spec: RFC 7518
+  section: 5.2.2.1
+  level: MUST
+  role: jwt_issuer
+  requirement: For AES_CBC_HMAC_SHA2, use a CEK of length MAC_KEY_LEN + ENC_KEY_LEN.
+  quote: The number of octets in the input key K MUST be the sum of MAC_KEY_LEN and ENC_KEY_LEN.
+  testable: true
+  ui: false
+  notes: only if encryption supported; interop-verified.
+- id: rfc7518-5.3-a
+  spec: RFC 7518
+  section: '5.3'
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Use a 96-bit IV for AES GCM content encryption.
+  quote: Use of an IV of size 96 bits is REQUIRED with this algorithm.
+  testable: true
+  ui: false
+  notes: 'only if encryption supported; test: decoded JWE IV is 12 octets.'
+- id: rfc7518-5.3-b
+  spec: RFC 7518
+  section: '5.3'
+  level: MUST
+  role: jwt_issuer
+  requirement: Use a 128-bit authentication tag for AES GCM content encryption.
+  quote: The requested size of the Authentication Tag output MUST be 128 bits, regardless of the key size.
+  testable: true
+  ui: false
+  notes: 'only if encryption supported; test: JWE tag is 16 octets.'
+- id: rfc7518-6.2.1-a
+  spec: RFC 7518
+  section: 6.2.1
+  level: MUST
+  role: jwt_issuer
+  requirement: Published EC public JWKs include 'crv', 'x' and 'y' (for P-256/384/521).
+  quote: 'The following members MUST be present for all Elliptic Curve public keys:'
+  testable: true
+  ui: false
+  notes: 'Covers also: "The following member MUST also be present for Elliptic Curve public keys for the three curves defined in the following section:" (y).'
+- id: rfc7518-6.2.1.2-a
+  spec: RFC 7518
+  section: 6.2.1.2
+  level: MUST
+  role: jwt_issuer
+  requirement: EC 'x' is the full coordinate size for the curve (no truncation).
+  quote: The length of this octet string MUST be the full size of a coordinate for the curve specified in the "crv" parameter.
+  testable: true
+  ui: false
+  notes: 'Test: P-256 x decodes to 32 octets.'
+- id: rfc7518-6.2.1.3-a
+  spec: RFC 7518
+  section: 6.2.1.3
+  level: MUST
+  role: jwt_issuer
+  requirement: EC 'y' is the full coordinate size for the curve.
+  quote: The length of this octet string MUST be the full size of a coordinate for the curve specified in the "crv" parameter.
+  testable: true
+  ui: false
+  notes: 'Test: P-256 y decodes to 32 octets.'
+- id: rfc7518-6.3.1-a
+  spec: RFC 7518
+  section: 6.3.1
+  level: MUST
+  role: jwt_issuer
+  requirement: Published RSA public JWKs include 'n' and 'e'.
+  quote: The following members MUST be present for RSA public keys.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7518-6.3.1.2-a
+  spec: RFC 7518
+  section: 6.3.1.2
+  level: MUST
+  role: jwt_issuer
+  requirement: Encode RSA exponent 65537 as 'AQAB' (minimal octets).
+  quote: For instance, when representing the value 65537, the octet sequence to be base64url-encoded MUST consist of the three octets [1, 0, 1]; the resulting representation for this value is "AQAB".
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7518-8.4-a
+  spec: RFC 7518
+  section: '8.4'
+  level: MUST NOT
+  role: jwt_issuer
+  requirement: Never use the same AES GCM key more than 2^32 times.
+  quote: In accordance with this rule, AES GCM MUST NOT be used with the same key value more than 2^32 times.
+  testable: false
+  ui: false
+  notes: only if encryption supported; implementation review.
+- id: rfc7518-8.4-b
+  spec: RFC 7518
+  section: '8.4'
+  level: MUST NOT
+  role: jwt_issuer
+  requirement: Never reuse an IV with the same AES GCM key.
+  quote: An IV value MUST NOT ever be used multiple times with the same AES GCM key.
+  testable: true
+  ui: false
+  notes: 'only if encryption supported; partial test: IVs are unique across many encrypted responses.'

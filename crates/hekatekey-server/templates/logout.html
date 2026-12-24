@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}{{ t["logout.title"] }}{% endblock %}
+{% block content %}
+<div class="ws-status-icon ws-status-question" aria-hidden="true">?</div>
+<h1 class="ws-title">{{ t["logout.heading"] }}</h1>
+<p class="ws-subtitle">{{ t["logout.question"] }} <strong>{{ theme.name }}</strong>{% if client %} {{ t["logout.requested_by"] }} <strong class="ws-client-name">{{ client.name }}</strong>{% endif %}.</p>
+{% if problem %}<div class="ws-alert" role="alert" id="logout-problem">{{ problem }}</div>{% endif %}
+{% if user and user.email %}<p class="ws-account">{{ t["logout.signed_in_as"] }} <strong>{{ user.email }}</strong></p>{% endif %}
+<form class="ws-form ws-actions" method="post" action="{{ urls.action }}">
+  <input type="hidden" name="interaction" value="{{ interaction }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button class="ws-button ws-button-secondary" id="logout-cancel" type="submit" name="decision" value="cancel">{{ t["logout.cancel"] }}</button>
+  <button class="ws-button" id="logout-confirm" type="submit" name="decision" value="confirm">{{ t["logout.confirm"] }}</button>
+</form>
+<p class="ws-note">{{ t["logout.everywhere"] }}</p>
+{% endblock %}

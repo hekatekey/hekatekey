@@ -1,0 +1,556 @@
+spec: FAPI 2.0 Security Profile
+title: FAPI 2.0 Security Profile
+version: final
+date: '2025-02-22'
+source_url: https://openid.net/specs/fapi-security-profile-2_0-final.html
+requirements:
+- id: fapi2-sp-5.2.1-a
+  spec: FAPI 2.0 Security Profile
+  section: 5.2.1
+  level: SHALL
+  role: authorization_server
+  requirement: Offer only TLS-protected endpoints and connect to other servers over TLS.
+  quote: shall only offer TLS protected endpoints and shall establish connections to other servers using TLS;
+  testable: false
+  ui: false
+  notes: 'deployment: TLS is terminated by the operator''s proxy (or rustls with hekatekey serve --tls-cert); outbound fetches are https-only'
+- id: fapi2-sp-5.2.1-b
+  spec: FAPI 2.0 Security Profile
+  section: 5.2.1
+  level: SHALL
+  role: authorization_server
+  requirement: Use TLS 1.2 or later.
+  quote: shall set up TLS connections using TLS version 1.2 or later;
+  testable: false
+  ui: false
+  notes: 'deployment: TLS is terminated by the operator''s proxy (or rustls with hekatekey serve --tls-cert)'
+- id: fapi2-sp-5.2.1-c
+  spec: FAPI 2.0 Security Profile
+  section: 5.2.1
+  level: SHALL
+  role: authorization_server
+  requirement: Follow the BCP 195 recommendations for TLS.
+  quote: shall follow the recommendations for Secure Use of Transport Layer Security in [BCP195];
+  testable: false
+  ui: false
+  notes: 'deployment: TLS is terminated by the operator''s proxy (or rustls with hekatekey serve --tls-cert)'
+- id: fapi2-sp-5.2.1-d
+  spec: FAPI 2.0 Security Profile
+  section: 5.2.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Use DNSSEC against DNS spoofing.
+  quote: should use DNSSEC to protect against DNS spoofing attacks that can lead to the issuance of rogue domain-validated TLS certificates; and
+  testable: false
+  ui: false
+  notes: 'deployment: DNS'
+- id: fapi2-sp-5.2.1-e
+  spec: FAPI 2.0 Security Profile
+  section: 5.2.1
+  level: SHALL
+  role: authorization_server
+  requirement: Check the TLS server certificate (RFC 9525) on outgoing connections.
+  quote: shall perform a TLS server certificate check, as per [RFC9525].
+  testable: true
+  ui: false
+  notes: outbound fetches (jwks_uri, request_uri, sector_identifier_uri, metadata documents)
+- id: fapi2-sp-5.2.2-a
+  spec: FAPI 2.0 Security Profile
+  section: 5.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: With TLS 1.2 on server-to-server endpoints, permit only the BCP 195 recommended cipher suites.
+  quote: When using TLS 1.2, servers shall only permit the cipher suites recommended in [BCP195];
+  testable: false
+  ui: false
+  notes: 'deployment: TLS is terminated by the operator''s proxy (or rustls with hekatekey serve --tls-cert)'
+- id: fapi2-sp-5.2.2.1-a
+  spec: FAPI 2.0 Security Profile
+  section: 5.2.2.1
+  level: MAY
+  role: authorization_server
+  requirement: 'Feature: publish mtls_endpoint_aliases for endpoints reachable with and without mTLS.'
+  quote: authorization server implementations may utilize mtls_endpoint_aliases authorization server metadata as described in Section 5 of [RFC8705] to provide a discovery mechanism for endpoints that might have both MTLS and non-MTLS endpoints;
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.2.2.1.1-a
+  spec: FAPI 2.0 Security Profile
+  section: 5.2.2.1.1
+  level: OPTIONAL
+  role: authorization_server
+  requirement: 'Feature: accept the use_mtls_endpoint_aliases client metadata (boolean, default false).'
+  quote: 'use_mtls_endpoint_aliases: OPTIONAL. Boolean value indicating the requirement for a client to use mutual-TLS endpoint aliases [RFC8705] declared by the authorization server in its metadata even beyond the Mutual-TLS Client Authentication and Certificate-Bound Access Tokens use cases. If omitted, the default value is false.'
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.2.3-a
+  spec: FAPI 2.0 Security Profile
+  section: 5.2.3
+  level: SHALL
+  role: authorization_server
+  requirement: Prevent TLS-stripping downgrades on browser endpoints (e.g. preloaded HSTS).
+  quote: Servers shall use methods to ensure that connections cannot be downgraded using TLS stripping attacks.
+  testable: false
+  ui: false
+  notes: 'deployment: TLS is terminated by the operator''s proxy (or rustls with hekatekey serve --tls-cert)'
+- id: fapi2-sp-5.2.3-b
+  spec: FAPI 2.0 Security Profile
+  section: 5.2.3
+  level: SHALL
+  role: authorization_server
+  requirement: With TLS 1.2 on browser endpoints, use only cipher suites BCP 195 allows.
+  quote: When using TLS 1.2, servers shall only use cipher suites allowed in [BCP195].
+  testable: false
+  ui: false
+  notes: 'deployment: TLS is terminated by the operator''s proxy (or rustls with hekatekey serve --tls-cert)'
+- id: fapi2-sp-5.2.3-c
+  spec: FAPI 2.0 Security Profile
+  section: 5.2.3
+  level: SHALL NOT
+  role: authorization_server
+  requirement: Do not support CORS on the authorization endpoint.
+  quote: Servers shall not support CORS [CORS.Protocol] for the authorization endpoint, as clients must perform an HTTP redirect rather than access this endpoint directly.
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.1-a
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.1
+  level: SHALL
+  role: authorization_server
+  requirement: Distribute discovery metadata per OpenID Connect Discovery and RFC 8414.
+  quote: shall distribute discovery metadata (such as the authorization endpoint) via the metadata document as specified in [OIDD] and [RFC8414];
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.1-b
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.1
+  level: SHALL
+  role: authorization_server
+  requirement: Reject the resource owner password credentials grant.
+  quote: shall reject requests using the resource owner password credentials grant;
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.1-c
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.1
+  level: SHALL
+  role: authorization_server
+  requirement: Support only confidential clients.
+  quote: shall only support confidential clients as defined in [RFC6749];
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.1-d
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.1
+  level: SHALL
+  role: authorization_server
+  requirement: Issue only sender-constrained access tokens.
+  quote: shall only issue sender-constrained access tokens;
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.1-e
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.1
+  level: SHALL
+  role: authorization_server
+  requirement: Sender-constrain access tokens with mTLS (RFC 8705) or DPoP (RFC 9449).
+  quote: 'shall use one of the following methods for sender-constrained access tokens: MTLS as described in [RFC8705], DPoP as described in [RFC9449];'
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.1-f
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.1
+  level: SHALL
+  role: authorization_server
+  requirement: Authenticate clients with mTLS (RFC 8705 section 2) or private_key_jwt only.
+  quote: 'shall authenticate clients using one of the following methods: MTLS as specified in Section 2 of [RFC8705], or private_key_jwt as specified in Section 9 of [OIDC];'
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.1-g
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.1
+  level: SHALL NOT
+  role: authorization_server
+  requirement: Do not expose open redirectors.
+  quote: shall not expose open redirectors (see Section 4.11 of [I-D.ietf-oauth-security-topics]);
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.1-h
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.1
+  level: SHALL
+  role: authorization_server
+  requirement: Accept only the issuer identifier, as a string, in the aud of client authentication assertions.
+  quote: shall only accept its issuer identifier value (as defined in [RFC8414]) as a string in the aud claim received in client authentication assertions;
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.1-i
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.1
+  level: SHALL NOT
+  role: authorization_server
+  requirement: Do not rotate refresh tokens except in extraordinary circumstances (and then let clients retry with the old token for a limited time).
+  quote: shall not use refresh token rotation except in extraordinary circumstances (see Note 1 below);
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.1-j
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.1
+  level: MAY
+  role: authorization_server
+  requirement: 'Feature: with DPoP, use server-provided nonces (RFC 9449 section 8).'
+  quote: if using DPoP, may use the server provided nonce mechanism (as defined in Section 8 of [RFC9449]);
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.1-k
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.1
+  level: SHALL
+  role: authorization_server
+  requirement: Issue authorization codes with a lifetime of at most 60 seconds.
+  quote: shall issue authorization codes with a maximum lifetime of 60 seconds;
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.1-l
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.1
+  level: SHALL
+  role: authorization_server
+  requirement: With DPoP, support authorization code binding to the DPoP key (RFC 9449 section 10.1).
+  quote: if using DPoP, shall support "Authorization Code Binding to DPoP Key" (as required by Section 10.1 of [RFC9449]);
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.1-m
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.1
+  level: SHALL
+  role: authorization_server
+  requirement: Accept JWTs whose iat or nbf is 0 to 10 seconds in the future; reject more than 60 seconds in the future.
+  quote: to accommodate clock offsets, shall accept JWTs with an iat or nbf timestamp between 0 and 10 seconds in the future but shall reject JWTs with an iat or nbf timestamp greater than 60 seconds in the future.
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.1-n
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Restrict an access token's privileges to the minimum the use case needs.
+  quote: should restrict the privileges associated with an access token to the minimum required for the particular application or use case.
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.2-a
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: Require response_type=code.
+  quote: shall require the value of response_type described in [RFC6749] to be code;
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.2-b
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: Support client-authenticated pushed authorization requests (RFC 9126).
+  quote: shall support client-authenticated pushed authorization requests according to [RFC9126];
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.2-c
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: Reject authorization requests not sent through PAR.
+  quote: shall reject authorization requests sent without [RFC9126];
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.2-d
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: Reject pushed authorization requests without client authentication.
+  quote: shall reject pushed authorization requests without client authentication;
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.2-e
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: Require PKCE with the S256 code challenge method.
+  quote: shall require PKCE [RFC7636] with S256 as the code challenge method;
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.2-f
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: Require the redirect_uri parameter in pushed authorization requests.
+  quote: shall require the redirect_uri parameter in pushed authorization requests;
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.2-g
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: Return iss in the authorization response (RFC 9207).
+  quote: shall return an iss parameter in the authorization response according to [RFC9207];
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.2-h
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.2
+  level: SHALL NOT
+  role: authorization_server
+  requirement: Do not allow http redirect URIs except native clients' loopback redirection (RFC 8252 section 7.3).
+  quote: shall not transmit authorization responses over unencrypted network connections, and, to this end, shall not allow redirect URIs that use the "http" scheme except for native clients that use loopback interface Redirection as described in Section 7.3 of [RFC8252];
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.2-i
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: Reject an authorization code that was already used.
+  quote: shall reject an authorization code (Section 1.3.1 of [RFC6749]) if it has been previously used;
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.2-j
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.2
+  level: SHALL NOT
+  role: authorization_server
+  requirement: Never redirect a request carrying user credentials with HTTP 307.
+  quote: shall not use the HTTP 307 status code when redirecting a request that contains user credentials to avoid forwarding the credentials to a third party accidentally
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.2-k
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.2
+  level: SHOULD
+  role: authorization_server
+  requirement: Redirect the user agent with HTTP 303.
+  quote: should use the HTTP 303 status code when redirecting the user agent using status codes;
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.2-l
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: Issue PAR request_uri values with expires_in under 600 seconds.
+  quote: shall issue pushed authorization requests request_uri with expires_in values of less than 600 seconds;
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.2-m
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.2
+  level: SHOULD
+  role: authorization_server
+  requirement: Show the end-user the client's identity and the scope of the authorization before consent.
+  quote: should provide end-users with all necessary information to make an informed decision about whether to consent to the authorization request, including the identity of the client and the scope of the authorization; and
+  testable: true
+  ui: true
+  notes: ''
+- id: fapi2-sp-5.3.2.2-n
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: With OpenID Connect, support nonce values up to 64 characters (longer ones may be rejected).
+  quote: if supporting [OIDC], shall support nonce parameter values up to 64 characters in length, may reject nonce values longer than 64 characters.
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.2.3-a
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.2.3
+  level: SHALL
+  role: authorization_server
+  requirement: Support OpenID Connect when the authenticated user's identifier is provided in the token response.
+  quote: If it is desired to provide the authenticated user's identifier to the client in the token response, the authorization server shall support OpenID Connect [OIDC].
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.4-a
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.4
+  level: SHALL
+  role: resource_server
+  requirement: Accept access tokens in the Authorization header (RFC 6750 section 2.1 or DPoP section 7.1).
+  quote: shall accept access tokens in the HTTP header as in Section 2.1 of OAuth 2.0 Bearer Token Usage [RFC6750] or Section 7.1 of DPoP [RFC9449];
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.4-b
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.4
+  level: SHALL NOT
+  role: resource_server
+  requirement: Do not accept access tokens in query parameters.
+  quote: shall not accept access tokens in the query parameters stated in Section 2.3 of OAuth 2.0 Bearer Token Usage [RFC6750];
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.4-c
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.4
+  level: SHALL
+  role: resource_server
+  requirement: Verify an access token's validity, integrity, expiration and revocation status.
+  quote: shall verify the validity, integrity, expiration and revocation status of access tokens;
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.4-d
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.4
+  level: SHALL
+  role: resource_server
+  requirement: Verify the token authorizes the request; otherwise answer per RFC 6750 section 3.1.
+  quote: shall verify that the authorization represented by the access token is sufficient for the requested resource access and otherwise return errors as in Section 3.1 of [RFC6750]; and
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.3.4-e
+  spec: FAPI 2.0 Security Profile
+  section: 5.3.4
+  level: SHALL
+  role: resource_server
+  requirement: Support and verify sender-constrained access tokens (mTLS and/or DPoP).
+  quote: 'shall support and verify sender-constrained access tokens using one or both of the following methods: MTLS as described in [RFC8705], DPoP as described in [RFC9449].'
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.4.1-a
+  spec: FAPI 2.0 Security Profile
+  section: 5.4.1
+  level: SHALL
+  role: jwt_issuer
+  requirement: Create and process JWTs per RFC 8725 (JWT Best Current Practices).
+  quote: Authorization servers, clients, and resource servers when creating or processing JWTs shall adhere to [RFC8725];
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.4.1-b
+  spec: FAPI 2.0 Security Profile
+  section: 5.4.1
+  level: SHALL
+  role: jwt_issuer
+  requirement: Use only PS256, ES256 or EdDSA (Ed25519) for JWTs.
+  quote: use PS256, ES256, or EdDSA (using the Ed25519 variant) algorithms; and
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.4.1-c
+  spec: FAPI 2.0 Security Profile
+  section: 5.4.1
+  level: SHALL NOT
+  role: jwt_verifier
+  requirement: Never use or accept the none algorithm.
+  quote: not use or accept the none algorithm.
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.4.1-d
+  spec: FAPI 2.0 Security Profile
+  section: 5.4.1
+  level: SHALL
+  role: jwt_issuer
+  requirement: Use RSA keys of at least 2048 bits.
+  quote: RSA keys shall have a minimum length of 2048 bits.
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.4.1-e
+  spec: FAPI 2.0 Security Profile
+  section: 5.4.1
+  level: SHALL
+  role: jwt_issuer
+  requirement: Use elliptic curve keys of at least 224 bits.
+  quote: Elliptic curve keys shall have a minimum length of 224 bits.
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.4.1-f
+  spec: FAPI 2.0 Security Profile
+  section: 5.4.1
+  level: SHALL
+  role: authorization_server
+  requirement: Create non-user credentials (access and refresh tokens, codes) with at least 128 bits of entropy.
+  quote: Credentials not intended for handling by end-users (e.g., access tokens, refresh tokens, authorization codes, etc.) shall be created with at least 128 bits of entropy
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.4.2-a
+  spec: FAPI 2.0 Security Profile
+  section: 5.4.2
+  level: SHALL
+  role: authorization_server
+  requirement: Serve the jwks_uri endpoint only over TLS.
+  quote: any server providing a jwks_uri endpoint shall only serve the jwks_uri endpoint over TLS;
+  testable: true
+  ui: false
+  notes: the issuer (every endpoint's base) must be https except on loopback
+- id: fapi2-sp-5.4.2-b
+  spec: FAPI 2.0 Security Profile
+  section: 5.4.2
+  level: SHOULD NOT
+  role: jwt_issuer
+  requirement: Do not use the x5u and jku JOSE headers.
+  quote: should not use the JOSE headers for x5u and jku; and
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.4.2-c
+  spec: FAPI 2.0 Security Profile
+  section: 5.4.2
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Do not serve a JWK set with several keys of the same kid.
+  quote: should not serve a JWK set with multiple keys with the same kid.
+  testable: true
+  ui: false
+  notes: ''
+- id: fapi2-sp-5.4.3-a
+  spec: FAPI 2.0 Security Profile
+  section: 5.4.3
+  level: SHALL
+  role: jwt_verifier
+  requirement: When several keys share a kid, select the verification key by its other attributes (kty, use, alg, crv).
+  quote: to increase interoperability when there are multiple keys with the same kid, the verifier shall consider other JWK attributes, such as kty, use, alg, etc., when selecting the verification key for the particular JWS message.
+  testable: true
+  ui: false
+  notes: ''

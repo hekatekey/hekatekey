@@ -1,0 +1,38 @@
+# Local development stack for Hekatekey: PostgreSQL + Mailpit (SMTP preview) + Hekatekey.
+#
+# Quick start:
+#   docker compose up -d postgres mailpit
+#   cargo run -p hekatekey -- init --database-url postgres://hekatekey:hekatekey@127.0.0.1:5432/hekatekey
+#   cargo run -p hekatekey -- serve --database-url postgres://hekatekey:hekatekey@127.0.0.1:5432/hekatekey --bind 127.0.0.1:8080
+#
+# Open:
+#   - Admin Console: http://127.0.0.1:8080/console
+#   - OpenAPI spec:  http://127.0.0.1:8080/openapi.json
+#   - OIDC metadata: http://127.0.0.1:8080/.well-known/openid-configuration
+#   - Mailpit inbox: http://127.0.0.1:8025
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: hekatekey
+      POSTGRES_PASSWORD: hekatekey
+      POSTGRES_DB: hekatekey
+    ports:
+      - "5432:5432"
+    volumes:
+      - hekatekey-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hekatekey -d hekatekey"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "1025:1025" # SMTP
+      - "8025:8025" # Web UI
+
+volumes:
+  hekatekey-pgdata:

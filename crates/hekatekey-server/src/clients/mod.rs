@@ -1,0 +1,353 @@
+//! OAuth 2.0 / OpenID Connect clients over HTTP: registration (RFC 7591,
+//! RFC 7592, OpenID Connect Dynamic Client Registration), client ID
+//! metadata documents, client authentication (RFC 6749 §2.3, RFC 7523),
+//! request objects (RFC 9101), the JWT-bearer authorization grant
+//! (RFC 7523 §2.1, with the ID-JAG profile), pairwise subjects and the
+//! administrators' client API.
+//!
+//! # Seams for the rest of the server
+//!
+//! Everything another endpoint needs goes through [`OAuthClients`] (on
+//! [`HekatekeyState`]) and these functions:
+//!
+//! - [`lookup_client`] — a registered client (`wsc_...`) or a metadata
+//!   document client (`https://...`), for the authorization endpoint.
+//! - [`authenticator::authenticate`] — client authentication at the token,
+//!   introspection, revocation and pushed authorization request endpoints,
+//!   every method (`client_secret_basic`, `client_secret_post`,
+//!   `client_secret_jwt`, `private_key_jwt`, `none`, and the RFC 8705
+//!   `tls_client_auth` and `self_signed_tls_client_auth`).
+//! - [`request_object::verify_authorization_request`] — JAR for the
+//!   authorization endpoint (`request` and `request_uri`).
+//! - [`OAuthClients::subject_resolver`] — the `sub` a client sees.
+//! - [`jwt_bearer`] — the grant, called by the token endpoint.
+
+pub mod admin;
+pub mod authenticator;
+pub mod cimd;
+pub mod fetch;
+pub mod jwt_bearer;
+pub mod keys;
+pub mod registration;
+pub mod request_object;
+pub(crate) mod secret_cache;
+pub mod settings;
+
+use std::sync::Arc;
+
+use hekatekey_core::Error;
+use hekatekey_identity::cimd::{is_metadata_document_client_id, CimdError};
+use hekatekey_identity::jose::{JwkSet, JwsAlgorithm};
+use hekatekey_identity::oauth_client::{
+    looks_like_client_id, OAuthClient, OAuthClientStore, RegistrationPolicy, SubjectType,
+    GRANT_AUTHORIZATION_CODE, GRANT_CLIENT_CREDENTIALS, GRANT_JWT_BEARER, GRANT_REFRESH_TOKEN,
+};
+use hekatekey_identity::subject::SubjectResolver;
+use hekatekey_postgres::{
+    PgFederatedIdentityStore, PgInitialAccessTokenStore, PgJwtReplayStore, PgOAuthClientStore,
+    PgSubjectSaltStore,
+};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::settings::EffectiveSettings;
+use crate::state::HekatekeyState;
+use fetch::{Fetcher, SafeFetcher};
+use keys::{KeysError, RemoteKeySets};
+
+/// Grant types a client may register. Extend when another grant lands.
+pub const SUPPORTED_GRANT_TYPES: [&str; 5] = [
+    GRANT_AUTHORIZATION_CODE,
+    GRANT_REFRESH_TOKEN,
+    GRANT_CLIENT_CREDENTIALS,
+    GRANT_JWT_BEARER,
+    hekatekey_identity::delegation::TOKEN_EXCHANGE_GRANT,
+];
+
+/// Response types a client may register.
+pub const SUPPORTED_RESPONSE_TYPES: [&str; 1] = ["code"];
+
+/// `id_token_signed_response_alg` / `userinfo_signed_response_alg` values.
+/// Post-quantum first, then the classical algorithms for relying parties
+/// whose JOSE library cannot verify ML-DSA yet.
+pub const SUPPORTED_ID_TOKEN_ALGS: [&str; 5] =
+    ["ML-DSA-65", "ML-DSA-87", "ES256", "PS256", "RS256"];
+
+/// OpenID Connect scopes (and `organizations`) a client may register
+/// besides the deployment's scope catalog.
+pub const OIDC_SCOPES: [&str; 7] = hekatekey_identity::oidc::OPENID_SCOPES;
+
+/// Clients: stores, the fetcher, caches and the subject resolver. One per
+/// process, on [`HekatekeyState`].
+pub struct OAuthClients {
+    pub(crate) store: PgOAuthClientStore,
+    pub(crate) initial_tokens: PgInitialAccessTokenStore,
+    pub(crate) replay: PgJwtReplayStore,
+    pub(crate) federation: PgFederatedIdentityStore,
+    salts: PgSubjectSaltStore,
+    pub(crate) fetcher: Arc<dyn Fetcher>,
+    pub(crate) documents: cimd::CimdResolver,
+    pub(crate) remote_keys: RemoteKeySets,
+    subject: tokio::sync::OnceCell<Arc<SubjectResolver>>,
+    /// When abandoned registrations were last swept by this process.
+    pub(crate) last_purge: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Client secrets that recently verified (see `secret_cache`).
+    pub(crate) verified_secrets: secret_cache::VerifiedSecrets,
+}
+
+impl OAuthClients {
+    pub fn new(pool: PgPool) -> Self {
+        OAuthClients {
+            store: PgOAuthClientStore::new(pool.clone()),
+            initial_tokens: PgInitialAccessTokenStore::new(pool.clone()),
+            replay: PgJwtReplayStore::new(pool.clone()),
+            federation: PgFederatedIdentityStore::new(pool.clone()),
+            salts: PgSubjectSaltStore::new(pool),
+            fetcher: Arc::new(SafeFetcher::new()),
+            documents: cimd::CimdResolver::default(),
+            remote_keys: RemoteKeySets::default(),
+            subject: tokio::sync::OnceCell::new(),
+            last_purge: std::sync::Mutex::new(None),
+            verified_secrets: secret_cache::VerifiedSecrets::default(),
+        }
+    }
+
+    /// Replace the fetcher (tests; a deployment with its own egress path).
+    pub fn with_fetcher(mut self, fetcher: Arc<dyn Fetcher>) -> Self {
+        self.fetcher = fetcher;
+        self
+    }
+
+    /// The store.
+    pub fn store(&self) -> &PgOAuthClientStore {
+        &self.store
+    }
+
+    /// The subject resolver, with the deployment's pairwise salt (created
+    /// on first use).
+    pub async fn subject_resolver(&self) -> Result<Arc<SubjectResolver>, Error> {
+        self.subject
+            .get_or_try_init(|| async {
+                let fresh = random_bytes(32);
+                let salt = self.salts.get_or_create(&fresh).await?;
+                Ok::<_, Error>(Arc::new(SubjectResolver::new(&salt)))
+            })
+            .await
+            .cloned()
+    }
+
+    /// A client's public keys: `jwks` as registered, or fetched from its
+    /// `jwks_uri` (`force`: refetch, throttled — for key rotation).
+    /// `None` when it registered neither.
+    pub async fn client_keys(
+        &self,
+        client: &OAuthClient,
+        force: bool,
+        settings: &EffectiveSettings,
+    ) -> Result<Option<Arc<JwkSet>>, KeysError> {
+        if let Some(keys) = client.inline_jwks() {
+            return Ok(Some(Arc::new(keys)));
+        }
+        match &client.metadata.jwks_uri {
+            Some(uri) => self
+                .remote_keys
+                .get(
+                    self.fetcher.as_ref(),
+                    uri,
+                    force,
+                    settings.clients.jwks_fetch_timeout,
+                )
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+pub(crate) fn random_bytes(n: usize) -> Vec<u8> {
+    use rand_core::{OsRng, RngCore};
+    let mut bytes = vec![0u8; n];
+    OsRng.fill_bytes(&mut bytes);
+    bytes
+}
+
+/// SHA-256, hex — how registration and initial access tokens are stored.
+pub(crate) fn token_hash(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The validation policy registrations are checked against, from the
+/// settings in force. Under a FAPI profile (`crate::fapi`) only
+/// `private_key_jwt` and the mTLS methods, no public clients, and PS256,
+/// ES256 or EdDSA (PS256 or ES256 for what this server signs, PS256 by
+/// default).
+pub fn registration_policy(settings: &EffectiveSettings) -> RegistrationPolicy {
+    let mut policy = base_registration_policy(settings);
+    if settings.fapi_profile.is_fapi() {
+        policy
+            .auth_methods
+            .retain(|method| crate::fapi::is_fapi_auth_method(*method));
+        policy
+            .auth_signing_algs
+            .retain(|alg| crate::fapi::is_fapi_algorithm(*alg));
+        policy
+            .request_object_algs
+            .retain(|alg| crate::fapi::is_fapi_algorithm(*alg));
+        policy.id_token_algs = vec!["PS256".to_string(), "ES256".to_string()];
+        policy.allow_public_clients = false;
+        // FAPI-CIBA §5.2.2: poll and ping only (push tokens would not be
+        // sender-constrained).
+        policy.allow_backchannel_push = false;
+    }
+    policy
+}
+
+fn base_registration_policy(settings: &EffectiveSettings) -> RegistrationPolicy {
+    let mut known_scopes: Vec<String> = settings.scope_catalog.scopes().to_stored();
+    known_scopes.extend(OIDC_SCOPES.iter().map(|s| s.to_string()));
+    let mut grant_types: Vec<String> = SUPPORTED_GRANT_TYPES
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if settings.grants.device_enabled {
+        grant_types.push(hekatekey_identity::device::GRANT_DEVICE_CODE.to_string());
+    }
+    if settings.grants.ciba_enabled {
+        grant_types.push(hekatekey_identity::backchannel::GRANT_CIBA.to_string());
+    }
+    RegistrationPolicy {
+        grant_types,
+        response_types: SUPPORTED_RESPONSE_TYPES
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        // The mTLS methods (RFC 8705) only while mutual TLS is enabled.
+        auth_methods: hekatekey_identity::oauth_client::TokenEndpointAuthMethod::ALL
+            .into_iter()
+            .filter(|method| settings.tokens.mtls.enabled || !method.uses_mtls())
+            .collect(),
+        auth_signing_algs: JwsAlgorithm::ALL.to_vec(),
+        // The deployment's default first: what a client that registers no
+        // `id_token_signed_response_alg` gets.
+        id_token_algs: {
+            let default = settings.tokens.response_signing_algorithm.as_str();
+            std::iter::once(default)
+                .chain(
+                    SUPPORTED_ID_TOKEN_ALGS
+                        .into_iter()
+                        .filter(|a| *a != default),
+                )
+                .map(str::to_string)
+                .collect()
+        },
+        request_object_algs: JwsAlgorithm::ALL.to_vec(),
+        subject_types: vec![SubjectType::Public, SubjectType::Pairwise],
+        known_scopes,
+        display_uris_on_redirect_host: settings.clients.display_uris_on_redirect_host,
+        allow_public_clients: settings.clients.allow_public_clients,
+        allow_backchannel_push: true,
+    }
+}
+
+/// Why [`lookup_client`] found nothing usable.
+#[derive(Debug, thiserror::Error)]
+pub enum ClientLookupError {
+    /// No such client (or not in the organization asked for).
+    #[error("unknown client")]
+    Unknown,
+    /// A metadata document client that could not be used.
+    #[error(transparent)]
+    MetadataDocument(#[from] CimdError),
+    #[error("internal error: {0}")]
+    Server(String),
+}
+
+/// The client `client_id` names:
+///
+/// - `wsc_...` — a registered client; with `org_id`, only one of that
+///   organization (another organization's reads as unknown);
+/// - `https://...` — a client ID metadata document, fetched and cached, under
+///   the domain policy of `org_id` (or the global one);
+/// - anything else — unknown.
+pub async fn lookup_client(
+    state: &HekatekeyState,
+    client_id: &str,
+    org_id: Option<Uuid>,
+) -> Result<OAuthClient, ClientLookupError> {
+    lookup(state, client_id, org_id, false)
+        .await
+        .map(|(client, _)| client)
+}
+
+/// [`lookup_client`] in any organization, with the client's stored secret
+/// hash read in the same statement (`None` for a client without a secret,
+/// and for a metadata document client) — what the token endpoint's client
+/// authentication needs.
+pub(crate) async fn lookup_client_with_secret_hash(
+    state: &HekatekeyState,
+    client_id: &str,
+) -> Result<(OAuthClient, Option<String>), ClientLookupError> {
+    lookup(state, client_id, None, true).await
+}
+
+async fn lookup(
+    state: &HekatekeyState,
+    client_id: &str,
+    org_id: Option<Uuid>,
+    with_secret_hash: bool,
+) -> Result<(OAuthClient, Option<String>), ClientLookupError> {
+    let settings = match org_id {
+        Some(org) => state.org_settings(org).await,
+        None => state.global_settings().await,
+    }
+    .map_err(|e| ClientLookupError::Server(e.message().to_string()))?;
+    if looks_like_client_id(client_id) {
+        let store = &state.oauth.store;
+        let found = if with_secret_hash {
+            store.get_with_secret_hash(client_id).await
+        } else {
+            store
+                .get(client_id)
+                .await
+                .map(|client| client.map(|client| (client, None)))
+        };
+        let (client, secret_hash) = found
+            .map_err(|e| ClientLookupError::Server(e.to_string()))?
+            .ok_or(ClientLookupError::Unknown)?;
+        if org_id.is_some_and(|org| client.org_id != Some(org)) {
+            return Err(ClientLookupError::Unknown);
+        }
+        return Ok((client, secret_hash));
+    }
+    if is_metadata_document_client_id(client_id) {
+        let policy = registration_policy(&settings);
+        let client = state
+            .oauth
+            .documents
+            .resolve(
+                state.oauth.fetcher.as_ref(),
+                &settings.clients,
+                &policy,
+                &settings.clients.metadata_document_domains,
+                client_id,
+            )
+            .await?;
+        return Ok((client, None));
+    }
+    Err(ClientLookupError::Unknown)
+}
+
+/// A stable UUID standing for an OAuth client in UUID-typed places (the
+/// `sub` of a client-credentials access token): UUIDv8 from the SHA-256 of
+/// the client id.
+pub fn client_subject_uuid(client_id: &str) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("hekatekey-oauth-client:{client_id}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}

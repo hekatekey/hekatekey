@@ -1,0 +1,112 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hekatekey-core",
+    "crates/hekatekey-identity",
+    "crates/hekatekey-postgres",
+    "crates/hekatekey-server",
+    "crates/hekatekey-resource",
+    "crates/hekatekey",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+authors = ["The Hekatekey Authors"]
+license = "Apache-2.0"
+repository = "https://github.com/hekatekey/hekatekey"
+homepage = "https://github.com/hekatekey/hekatekey"
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+# Argon2 is deliberately slow; unoptimized it makes the test suite crawl.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[workspace.dependencies]
+hekatekey-core = { path = "crates/hekatekey-core", version = "0.2.0" }
+hekatekey-identity = { path = "crates/hekatekey-identity", version = "0.2.0" }
+hekatekey-postgres = { path = "crates/hekatekey-postgres", version = "0.2.0" }
+hekatekey-server = { path = "crates/hekatekey-server", version = "0.2.0" }
+hekatekey-resource = { path = "crates/hekatekey-resource", version = "0.2.0" }
+
+axum = "0.8"
+tower-http = { version = "0.6", features = ["trace"] }
+utoipa = { version = "5", features = ["uuid", "chrono"] }
+utoipa-axum = "0.2"
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+argon2 = "0.5"
+# `getrandom` is required: `SaltString::generate(&mut OsRng)` in secret hashing
+# and every token generator draw from the OS CSPRNG through it.
+rand_core = { version = "0.6", features = ["getrandom"] }
+totp-rs = { version = "6", default-features = false, features = ["std", "otpauth", "gen_secret"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "chrono", "uuid", "json"] }
+chrono-tz = { version = "0.10", default-features = false }
+base64 = "0.22"
+sha2 = "0.10"
+form_urlencoded = "1"
+minijinja = { version = "2", default-features = false, features = ["builtins", "serde", "debug", "fuel", "adjacent_loop_items", "macros", "multi_template", "std_collections"] }
+scraper = { version = "0.24", default-features = false }
+cssparser = "0.35"
+reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls-webpki-roots-no-provider"] }
+aes-gcm = "0.10"
+zeroize = "1.9"
+clap = { version = "4", features = ["derive"] }
+# The `hekatekey` binary's allocator (see crates/hekatekey/src/main.rs).
+mimalloc = { version = "0.1", default-features = false }
+toml = "0.8"
+rpassword = "7"
+# DPoP and resource-server token checks (hekatekey-resource; JWS itself is
+# hekatekey-identity's `jose`): HMAC for stateless server nonces,
+# constant-time comparison, and `http` types for a framework-agnostic core.
+hmac = "0.12"
+subtle = "2.6"
+http = "1"
+tower = "0.5"
+serde_urlencoded = "0.7"
+# Unified cryptographic backend (AWS-LC): constant-time JWS verification &
+# signing (RS*/PS*/ES256/ES384/EdDSA/HS*), native RSA key generation (no
+# pure-Rust `rsa` crate / RUSTSEC-2023-0071), and TLS 1.3 post-quantum hybrid
+# key exchange (X25519MLKEM768, FIPS 203).
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "ring-io", "ring-sig-verify"] }
+# ML-DSA is signed and verified by aws-lc-rs; RustCrypto `ml-dsa` is a
+# dev-dependency only (ACVP known-answer and cross-implementation tests).
+# ML-KEM-768 (FIPS 203) for hybrid root-key sealing (seed-form keys).
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "pkcs8", "rand_core", "zeroize"] }
+# SHAKE256 for at_hash/c_hash of ML-DSA ID tokens (OpenID token hash guide).
+shake = { version = "0.1", default-features = false }
+ml-kem = { version = "0.3", default-features = false, features = ["getrandom", "zeroize"] }
+url = "2"
+# SCIM: Unicode normalization for user-name and filter comparisons (RFC 7644 §5, §7.8).
+unicode-normalization = "0.1"
+# Mutual TLS (RFC 8705): X.509 parsing of client certificates (subject DN,
+# subjectAltName) and chain validation for tls_client_auth (the same
+# webpki rustls uses); native TLS termination in `hekatekey serve`.
+x509-cert = { version = "0.2", default-features = false, features = ["std"] }
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["aws-lc-rs", "alloc", "std"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server", "server-auto", "server-graceful", "http1", "http2", "tokio", "service"] }
+tower-service = "0.3"
+# Tests: certificates for the fetcher's local HTTPS server and for mTLS.
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12", "logging"] }
+# Browser tests only (hekatekey-server's `browser-tests` feature): drives a
+# real headless Chrome through the hosted pages.
+chromiumoxide = { version = "0.9", default-features = false }
+futures-util = { version = "0.3", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12", "logging"] }
+# Built-in SMTP mailer (`hekatekey-server::smtp`, over aws-lc-rs TLS).
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls", "aws-lc-rs", "webpki-roots", "smtp-transport", "builder", "hostname"] }

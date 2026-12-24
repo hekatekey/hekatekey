@@ -1,0 +1,106 @@
+spec: RFC 8707
+title: Resource Indicators for OAuth 2.0
+version: RFC 8707
+date: 2020-02
+source_url: https://www.rfc-editor.org/rfc/rfc8707.txt
+requirements:
+- id: rfc8707-2-a
+  spec: RFC 8707
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Reject resource values that are not absolute URIs (invalid_target).
+  quote: Its value MUST be an absolute URI, as specified by Section 4.3 of [RFC3986].
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement; error code invalid_target per Section 2.
+- id: rfc8707-2-b
+  spec: RFC 8707
+  section: '2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject resource values containing a fragment component (invalid_target).
+  quote: The URI MUST NOT include a fragment component.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement.
+- id: rfc8707-2-c
+  spec: RFC 8707
+  section: '2'
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Resource values should not include a query component (AS may accept them).
+  quote: It SHOULD NOT include a query component, but it is recognized that there are cases that make a query component a useful and necessary part of the resource parameter, such as when one or more query parameters are used to scope requests to an application.
+  testable: true
+  ui: false
+  notes: Client-side SHOULD NOT; AS behavior is policy. Record whether AS accepts query components.
+- id: rfc8707-2-d
+  spec: RFC 8707
+  section: '2'
+  level: MAY
+  role: authorization_server
+  requirement: Accept multiple resource parameters in one request, yielding a token for multiple resources.
+  quote: Multiple "resource" parameters MAY be used to indicate that the requested token is intended to be used at multiple resources.
+  testable: true
+  ui: false
+  notes: 'Optional feature: multi-resource requests. Section 3 notes AS may be unwilling to fulfil multi-resource requests.'
+- id: rfc8707-2-e
+  spec: RFC 8707
+  section: '2'
+  level: SHOULD
+  role: authorization_server
+  requirement: Audience-restrict issued access tokens to the resource(s) indicated (JWT aud / introspection aud).
+  quote: The authorization server SHOULD audience-restrict issued access tokens to the resource(s) indicated by the "resource" parameter.
+  testable: true
+  ui: false
+  notes: Check aud in JWT AT (RFC 9068) or in introspection response.
+- id: rfc8707-2.1-a
+  spec: RFC 8707
+  section: '2.1'
+  level: MAY
+  role: authorization_server
+  requirement: When resource is omitted from the authorization request, process with no resource or a predefined default resource.
+  quote: If the client omits the "resource" parameter when requesting authorization, the authorization server MAY process the request with no specific resource or by using a predefined default resource value.
+  testable: true
+  ui: true
+  notes: Optional; record behavior.
+- id: rfc8707-2.1-b
+  spec: RFC 8707
+  section: '2.1'
+  level: MAY
+  role: authorization_server
+  requirement: Optionally require the resource parameter and fail requests that omit it with invalid_target.
+  quote: Alternatively, the authorization server MAY require clients to specify the resource(s) they intend to access and MAY fail requests that omit the parameter with an "invalid_target" error.
+  testable: true
+  ui: true
+  notes: Optional policy.
+- id: rfc8707-2.1-c
+  spec: RFC 8707
+  section: '2.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: Reject unparseable or unacceptable resource values with error=invalid_target (optionally with error_description).
+  quote: If the authorization server fails to parse the provided value(s) or does not consider the resource(s) acceptable, it should reject the request with an error response using the error code "invalid_target" as the value of the "error" parameter and can provide additional information regarding the reasons for the error using the "error_description".
+  testable: true
+  ui: true
+  notes: Lowercase 'should' in text (not BCP14 capitalized); cataloged as SHOULD because it defines the invalid_target error behavior. Applies to token endpoint too (Section 2.2).
+- id: rfc8707-2.2-a
+  spec: RFC 8707
+  section: '2.2'
+  level: SHOULD
+  role: authorization_server
+  requirement: At the token endpoint, limit acceptable resources for refresh_token/authorization_code grants to those originally granted (or a subset); issue AT for the requested subset while the RT stays bound to the full grant.
+  quote: In the case of a "refresh_token" or "authorization_code" grant type request, such policy may limit the acceptable resources to those that were originally granted by the resource owner or a subset thereof.
+  testable: true
+  ui: false
+  notes: Non-BCP14 ('may'); cataloged as SHOULD-strength because RFC 9700 4.14.2 makes RT binding to consented resource servers a MUST.
+- id: rfc8707-2.2-b
+  spec: RFC 8707
+  section: '2.2'
+  level: SHOULD
+  role: authorization_server
+  requirement: Downscope scope of issued access tokens to what the target resource needs, and return the effective scope when it differs from the requested scope.
+  quote: To the extent possible, when issuing access tokens, the authorization server should downscope the scope value associated with an access token to the value the respective resource is able to process and needs to know.
+  testable: true
+  ui: false
+  notes: Lowercase 'should' (non-BCP14). Returning effective scope when it differs is a MUST in RFC 6749 5.1 ('must indicate' restated here).

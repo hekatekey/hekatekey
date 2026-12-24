@@ -1,0 +1,621 @@
+//! Keycloak's application-initiated actions: `kc_action` on a realm's
+//! authorization request (`KC:server-spi-private/src/main/java/org/keycloak/models/Constants.java:119`)
+//! runs one required action once the user is signed in, and the client
+//! learns the outcome from `kc_action` and `kc_action_status` on the
+//! redirect (`OIDCLoginProtocol.java:277-284`).
+//!
+//! As Keycloak:
+//!
+//! - the action runs after sign-in and before consent
+//!   (`AuthenticationManager.nextRequiredAction`), on its own page
+//!   (`/login/action`);
+//! - a session older than the action's `maxAuthAge` (300 s,
+//!   `Constants.KC_ACTION_MAX_AGE`) signs in again first
+//!   (`OIDCLoginProtocol.isReAuthRequiredForKcAction`);
+//! - `cancel-aia` on the form ends the action `cancelled`
+//!   (`LoginActionsService.java:1292-1310`); completing it, `success`; an
+//!   alias the server does not know, `error` without a page
+//!   (`AuthenticationManager.java:1522-1528`). The code is issued in all
+//!   three cases;
+//! - declining the terms and conditions fails the request with
+//!   `access_denied` (`TermsAndConditions.processAction` →
+//!   `interruptionResponse`), and deleting the account ends on an
+//!   "account deleted" page with no redirect (`DeleteAccount.processAction`).
+//!
+//! Hekatekey has no per-realm required-action configuration: every action
+//! below is enabled, and none is enforced (a user always may cancel).
+//! `CONFIGURE_TOTP` sets up the one authenticator a Hekatekey account has:
+//! with one already set up it ends `error`. `VERIFY_EMAIL` succeeds at
+//! once for a verified address and ends `error` otherwise (Hekatekey sends
+//! no verification email yet).
+
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Duration, Utc};
+use hekatekey_identity::credential::{hash_password, CredentialStore};
+use hekatekey_identity::mfa::{otpauth_url_for, MfaStore, SecondFactorCode};
+use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::security_event::InitiatingEntity;
+use hekatekey_identity::session::SessionStore;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use uuid::Uuid;
+
+use crate::auth::login_hardening::ClientContext;
+use crate::auth::HekatekeyState;
+use crate::keycloak::account;
+use crate::oauth::authorize::{self, AuthorizationRequest, Flow, InteractionQuery, Step};
+use crate::oauth::interaction::{self, Interaction};
+use crate::oauth::pages;
+use crate::ui::templates::Page;
+
+/// Keycloak's `Constants.KC_ACTION_MAX_AGE`, in seconds.
+pub const KC_ACTION_MAX_AGE: i64 = 300;
+
+/// The page's path.
+const PATH: &str = "/login/action";
+
+/// The user attribute the accepted terms are recorded in
+/// (`TermsAndConditions.USER_ATTRIBUTE`).
+const TERMS_ATTRIBUTE: &str = "terms_and_conditions";
+
+/// A required action a client may initiate, by its Keycloak alias.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RequiredAction {
+    UpdatePassword,
+    UpdateProfile,
+    VerifyEmail,
+    ConfigureTotp,
+    TermsAndConditions,
+    DeleteAccount,
+}
+
+impl RequiredAction {
+    pub const ALL: [RequiredAction; 6] = [
+        RequiredAction::UpdatePassword,
+        RequiredAction::UpdateProfile,
+        RequiredAction::VerifyEmail,
+        RequiredAction::ConfigureTotp,
+        RequiredAction::TermsAndConditions,
+        RequiredAction::DeleteAccount,
+    ];
+
+    /// Keycloak's alias (`UserModel.RequiredAction`, `DeleteAccount.PROVIDER_ID`).
+    pub fn alias(self) -> &'static str {
+        match self {
+            RequiredAction::UpdatePassword => "UPDATE_PASSWORD",
+            RequiredAction::UpdateProfile => "UPDATE_PROFILE",
+            RequiredAction::VerifyEmail => "VERIFY_EMAIL",
+            RequiredAction::ConfigureTotp => "CONFIGURE_TOTP",
+            RequiredAction::TermsAndConditions => "TERMS_AND_CONDITIONS",
+            RequiredAction::DeleteAccount => "delete_account",
+        }
+    }
+
+    /// The action an alias names (exactly, as Keycloak looks it up).
+    pub fn parse(alias: &str) -> Option<RequiredAction> {
+        Self::ALL.into_iter().find(|action| action.alias() == alias)
+    }
+
+    /// The known action `request` initiates, if any.
+    pub fn requested(request: &AuthorizationRequest) -> Option<RequiredAction> {
+        request.kc_action.as_deref().and_then(Self::parse)
+    }
+
+    /// Whether a sign-in at `auth_time` is too old to run the action now.
+    pub fn needs_recent_login(self, auth_time: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+        auth_time + Duration::seconds(KC_ACTION_MAX_AGE) < now
+    }
+}
+
+/// The action's step, while the request initiates a known one that has no
+/// outcome yet. Only in the browser: the headless API resumes in the
+/// browser, which runs it then.
+pub(crate) fn pending(
+    flow: &Flow,
+    user_id: Uuid,
+    org_id: Uuid,
+    session_id: Option<Uuid>,
+) -> Option<Step> {
+    let action = RequiredAction::requested(&flow.request)?;
+    let interaction = flow.interaction.as_ref()?;
+    if interaction.state.kc_action_status.is_some()
+        || !flow.in_browser
+        || session_id.is_none()
+        || flow.request.prompt.none
+    {
+        return None;
+    }
+    Some(Step::RequiredAction {
+        action,
+        user_id,
+        org_id,
+    })
+}
+
+/// `kc_action` and `kc_action_status` for the client's redirect.
+pub(crate) fn response_params(flow: &Flow) -> Vec<(&'static str, String)> {
+    let Some(alias) = flow.request.kc_action.as_deref() else {
+        return Vec::new();
+    };
+    let Some(action) = RequiredAction::parse(alias) else {
+        return vec![("kc_action_status", "error".to_string())];
+    };
+    match flow
+        .interaction
+        .as_ref()
+        .and_then(|i| i.state.kc_action_status.clone())
+    {
+        Some(status) => vec![
+            ("kc_action", action.alias().to_string()),
+            ("kc_action_status", status),
+        ],
+        None => Vec::new(),
+    }
+}
+
+// ── the page ─────────────────────────────────────────────────────────────
+
+/// The action the interaction is at, or the response for wherever it is
+/// instead.
+async fn at_action(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    client_ctx: &ClientContext,
+    interaction: Interaction,
+) -> Result<
+    (
+        Interaction,
+        Vec<axum::http::HeaderValue>,
+        RequiredAction,
+        Uuid,
+        Uuid,
+    ),
+    Response,
+> {
+    let (mut flow, step) = pages::current_step(state, headers, client_ctx, interaction).await?;
+    let Step::RequiredAction {
+        action,
+        user_id,
+        org_id,
+    } = step
+    else {
+        return Err(pages::elsewhere(flow, step));
+    };
+    let cookies = std::mem::take(&mut flow.cookies);
+    let interaction = flow.interaction.take().expect("an interaction flow");
+    Ok((interaction, cookies, action, user_id, org_id))
+}
+
+/// Record the outcome and continue the authorization.
+async fn finish(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    client_ctx: &ClientContext,
+    mut interaction: Interaction,
+    status: &str,
+) -> Response {
+    interaction.state.kc_action_status = Some(status.to_string());
+    if let Err(e) = interaction::save(state, &interaction).await {
+        return e.into_response();
+    }
+    authorize::run_interaction(state, headers, client_ctx, interaction).await
+}
+
+async fn render(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    interaction: Interaction,
+    action: RequiredAction,
+    extra: Value,
+) -> Response {
+    pages::render_step_page(
+        state,
+        headers,
+        interaction,
+        Page::RequiredAction,
+        PATH,
+        move |_| {
+            let mut context = json!({ "action": { "alias": action.alias() } });
+            if let (Some(base), Value::Object(extra)) = (context.as_object_mut(), extra) {
+                base.extend(extra);
+            }
+            context
+        },
+        StatusCode::OK,
+    )
+    .await
+}
+
+/// The required action's page.
+#[utoipa::path(get, path = "/login/action", security(()), tag = "oauth",
+    params(("interaction" = String, Query, description = "The interaction id")),
+    responses((status = 200, description = "The page", content_type = "text/html", body = String)))]
+pub async fn action_page(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    Query(query): Query<InteractionQuery>,
+) -> Response {
+    let interaction = match pages::load_or_expired(&state, &headers, &query).await {
+        Ok(interaction) => interaction,
+        Err(response) => return response,
+    };
+    let (interaction, cookies, action, user_id, org_id) =
+        match at_action(&state, &headers, &client_ctx, interaction).await {
+            Ok(found) => found,
+            Err(response) => return response,
+        };
+    let response = match action {
+        RequiredAction::VerifyEmail => {
+            let verified = email_verified(&state, user_id).await.unwrap_or(false);
+            let status = if verified { "success" } else { "error" };
+            finish(&state, &headers, &client_ctx, interaction, status).await
+        }
+        RequiredAction::ConfigureTotp => {
+            totp_page(&state, &headers, &client_ctx, interaction, user_id, org_id).await
+        }
+        RequiredAction::UpdateProfile => match account::member(&state, org_id, user_id).await {
+            Ok(record) => {
+                let profile = account::profile_fields(&record);
+                render(
+                    &state,
+                    &headers,
+                    interaction,
+                    action,
+                    json!({ "profile": profile }),
+                )
+                .await
+            }
+            Err(e) => e.into_response(),
+        },
+        _ => render(&state, &headers, interaction, action, json!({})).await,
+    };
+    interaction::with_cookies(response, cookies)
+}
+
+async fn email_verified(state: &HekatekeyState, user_id: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>("SELECT email_verified FROM hekatekey_users WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map(|found| found.unwrap_or(false))
+}
+
+/// `CONFIGURE_TOTP`: a new secret to add to the authenticator app.
+async fn totp_page(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    client_ctx: &ClientContext,
+    interaction: Interaction,
+    user_id: Uuid,
+    org_id: Uuid,
+) -> Response {
+    match state.hardening.mfa.is_totp_enabled(user_id).await {
+        Ok(true) => return finish(state, headers, client_ctx, interaction, "error").await,
+        Ok(false) => {}
+        Err(e) => return crate::internal_error("reading MFA status", e).into_response(),
+    }
+    let enrollment = match state.hardening.mfa.enroll_totp(org_id, user_id).await {
+        Ok(enrollment) => enrollment,
+        Err(e) => return crate::internal_error("starting MFA enrollment", e).into_response(),
+    };
+    let email = state
+        .orgs
+        .get_user(user_id)
+        .await
+        .map(|u| u.email)
+        .unwrap_or_default();
+    let issuer = match state.global_settings().await {
+        Ok(settings) => settings.hardening.totp_issuer.clone(),
+        Err(e) => return e.into_response(),
+    };
+    let url = otpauth_url_for(&enrollment.secret_base32, &issuer, &email).unwrap_or_default();
+    render(
+        state,
+        headers,
+        interaction,
+        RequiredAction::ConfigureTotp,
+        json!({ "totp": { "secret": enrollment.secret_base32, "url": url } }),
+    )
+    .await
+}
+
+/// Submit the required action's form.
+#[utoipa::path(post, path = "/login/action", security(()), tag = "oauth",
+    request_body(content = String, content_type = "application/x-www-form-urlencoded",
+                 description = "interaction, csrf, the action's fields, or cancel-aia"),
+    responses((status = 303, description = "To the client, or back to the form with an error"),
+              (status = 200, description = "The account was deleted", content_type = "text/html", body = String)))]
+pub async fn action_submit(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let params = pages::form(&body);
+    let interaction = match pages::posted_interaction(&state, &headers, &params).await {
+        Ok(interaction) => interaction,
+        Err(response) => return response,
+    };
+    let (mut interaction, cookies, action, user_id, org_id) =
+        match at_action(&state, &headers, &client_ctx, interaction).await {
+            Ok(found) => found,
+            Err(response) => return response,
+        };
+    let field = |name: &str| {
+        params
+            .get(name)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let present = |name: &str| params.get(name).ok().flatten().is_some();
+    let response = if action != RequiredAction::TermsAndConditions && present("cancel-aia") {
+        finish(&state, &headers, &client_ctx, interaction, "cancelled").await
+    } else {
+        let outcome = match action {
+            RequiredAction::UpdatePassword => {
+                update_password(
+                    &state,
+                    &interaction,
+                    user_id,
+                    org_id,
+                    &field("password-new"),
+                    &field("password-confirm"),
+                    present("logout-sessions"),
+                )
+                .await
+            }
+            RequiredAction::UpdateProfile => {
+                let mut body = Map::new();
+                for name in ["email", "firstName", "lastName"] {
+                    body.insert(name.into(), Value::String(field(name)));
+                }
+                match account::update_profile(&state, org_id, user_id, client_ctx.clone(), &body)
+                    .await
+                {
+                    Ok(Ok(())) => Ok(Done::Success),
+                    Ok(Err(errors)) if errors.iter().any(|e| e.field == "email") => {
+                        Ok(Done::Again("action.error.email"))
+                    }
+                    Ok(Err(_)) | Err(_) => Ok(Done::Again("action.error.profile")),
+                }
+            }
+            RequiredAction::ConfigureTotp => match SecondFactorCode::classify(&field("totp")) {
+                SecondFactorCode::Totp(code) => match state
+                    .hardening
+                    .mfa
+                    .confirm_totp_enrollment(user_id, &code)
+                    .await
+                {
+                    Ok(()) => Ok(Done::Success),
+                    Err(e) if matches!(e.status_code(), 403 | 404) => {
+                        Ok(Done::Again("action.error.totp"))
+                    }
+                    Err(e) => Err(crate::internal_error("confirming MFA enrollment", e)),
+                },
+                SecondFactorCode::Backup(_) => Ok(Done::Again("action.error.totp")),
+            },
+            RequiredAction::TermsAndConditions => {
+                terms(&state, org_id, user_id, !present("cancel")).await
+            }
+            RequiredAction::DeleteAccount => {
+                delete_account(&state, &client_ctx, &interaction, user_id, org_id).await
+            }
+            // Resolved on the page, never posted.
+            RequiredAction::VerifyEmail => Ok(Done::Again("error.invalid_request")),
+        };
+        match outcome {
+            Ok(Done::Success) => {
+                finish(&state, &headers, &client_ctx, interaction, "success").await
+            }
+            Ok(Done::Again(key)) => {
+                // CONFIGURE_TOTP: the page shows a new secret.
+                pages::back_to(&state, &mut interaction, PATH, key).await
+            }
+            Ok(Done::Declined) => {
+                interaction.state.denied = true;
+                if let Err(e) = interaction::save(&state, &interaction).await {
+                    return e.into_response();
+                }
+                authorize::run_interaction(&state, &headers, &client_ctx, interaction).await
+            }
+            Ok(Done::Deleted) => {
+                render(
+                    &state,
+                    &headers,
+                    interaction,
+                    action,
+                    json!({ "action": { "alias": action.alias(), "deleted": true } }),
+                )
+                .await
+            }
+            Err(e) => e.into_response(),
+        }
+    };
+    interaction::with_cookies(response, cookies)
+}
+
+/// How a submitted action ended.
+enum Done {
+    Success,
+    /// Back to the form, with this message.
+    Again(&'static str),
+    /// The terms were declined: `access_denied`.
+    Declined,
+    /// The account is gone: the "account deleted" page.
+    Deleted,
+}
+
+/// The session this authorization runs in.
+fn current_session(interaction: &Interaction) -> Option<Uuid> {
+    interaction.state.session_id
+}
+
+/// `UpdatePassword.processAction`: the two fields must match, the password
+/// pass the policy; "sign out from other devices" (checked by default)
+/// ends every other session of the user.
+async fn update_password(
+    state: &HekatekeyState,
+    interaction: &Interaction,
+    user_id: Uuid,
+    org_id: Uuid,
+    new: &str,
+    confirm: &str,
+    logout_sessions: bool,
+) -> Result<Done, crate::ApiError> {
+    if new != confirm {
+        return Ok(Done::Again("action.error.password_mismatch"));
+    }
+    if crate::auth::routes::validate_password(new).is_err() {
+        return Ok(Done::Again("action.error.password_weak"));
+    }
+    let new = new.to_string();
+    let hash = tokio::task::spawn_blocking(move || hash_password(&new))
+        .await
+        .map_err(|e| crate::internal_error("hashing a password", e))?
+        .map_err(|e| crate::internal_error("hashing a password", e))?;
+    state
+        .credentials
+        .set_password_hash(user_id, &hash)
+        .await
+        .map_err(|e| crate::internal_error("changing the password", e))?;
+    crate::ssf::events::credential_changed(
+        state,
+        user_id,
+        hekatekey_identity::security_event::CredentialType::Password,
+        hekatekey_identity::security_event::CredentialChangeType::Update,
+        InitiatingEntity::User,
+        "The password was updated (kc_action UPDATE_PASSWORD)",
+    )
+    .await;
+    if logout_sessions {
+        let keep = current_session(interaction);
+        let sessions = state
+            .sessions
+            .list_active_sessions_for_user(user_id)
+            .await
+            .map_err(|e| crate::internal_error("listing sessions", e))?;
+        for session in sessions.iter().filter(|s| Some(s.session_id) != keep) {
+            if state
+                .sessions
+                .revoke_session(session.session_id)
+                .await
+                .is_ok()
+            {
+                crate::ssf::events::session_revoked(
+                    state,
+                    user_id,
+                    org_id,
+                    session.session_id,
+                    InitiatingEntity::User,
+                    "Signed out after a password update",
+                )
+                .await;
+            }
+        }
+    }
+    Ok(Done::Success)
+}
+
+/// `TermsAndConditions.processAction`: accepting records the time (epoch
+/// seconds) in the `terms_and_conditions` attribute; declining removes it.
+async fn terms(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+    accepted: bool,
+) -> Result<Done, crate::ApiError> {
+    let current: Option<Value> = sqlx::query_scalar(
+        "SELECT attributes FROM hekatekey_keycloak_user_attributes \
+         WHERE org_id = $1 AND user_id = $2",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| crate::internal_error("reading user attributes", e))?;
+    let mut attributes = match current {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    attributes.remove(&TERMS_ATTRIBUTE.to_uppercase());
+    if accepted {
+        attributes.insert(
+            TERMS_ATTRIBUTE.into(),
+            json!([Utc::now().timestamp().to_string()]),
+        );
+    } else {
+        attributes.remove(TERMS_ATTRIBUTE);
+    }
+    sqlx::query(
+        "INSERT INTO hekatekey_keycloak_user_attributes (org_id, user_id, attributes) \
+         VALUES ($1, $2, $3) \
+         ON CONFLICT (org_id, user_id) DO UPDATE SET attributes = EXCLUDED.attributes",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .bind(Value::Object(attributes))
+    .execute(&state.pool)
+    .await
+    .map_err(|e| crate::internal_error("writing user attributes", e))?;
+    Ok(if accepted {
+        Done::Success
+    } else {
+        Done::Declined
+    })
+}
+
+/// `DeleteAccount.processAction`: the user leaves the realm (their
+/// sessions and tokens there end), and the interaction is over.
+async fn delete_account(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    interaction: &Interaction,
+    user_id: Uuid,
+    org_id: Uuid,
+) -> Result<Done, crate::ApiError> {
+    let ctx = account::self_service(state, org_id, user_id, client_ctx.clone()).await?;
+    // `DeleteAccount.processAction`: a failure shows the confirmation page
+    // again with the error (an owner, for one, must hand over first).
+    if let Err(e) = crate::scim::service::delete_user(&ctx, &user_id.to_string(), None).await {
+        tracing::info!(error = %e, "the account could not be deleted");
+        return Ok(Done::Again("action.error.delete"));
+    }
+    let _ = state
+        .provider
+        .oidc
+        .complete_interaction(interaction.id, Utc::now())
+        .await;
+    Ok(Done::Deleted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aliases_are_keycloaks_and_exact() {
+        for action in RequiredAction::ALL {
+            assert_eq!(RequiredAction::parse(action.alias()), Some(action));
+        }
+        assert_eq!(RequiredAction::parse("update_password"), None);
+        assert_eq!(RequiredAction::parse("DELETE_ACCOUNT"), None);
+        assert_eq!(
+            RequiredAction::parse("delete_account"),
+            Some(RequiredAction::DeleteAccount)
+        );
+    }
+
+    #[test]
+    fn a_session_older_than_five_minutes_signs_in_again() {
+        let now = Utc::now();
+        let action = RequiredAction::UpdatePassword;
+        assert!(!action.needs_recent_login(now - Duration::seconds(299), now));
+        assert!(action.needs_recent_login(now - Duration::seconds(301), now));
+    }
+}

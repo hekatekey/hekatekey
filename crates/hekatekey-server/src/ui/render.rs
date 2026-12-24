@@ -1,0 +1,505 @@
+//! Rendering a hosted page: the template context, the layered templates of
+//! the page's scope, and the security headers every page carries.
+//!
+//! **Headers.** `Content-Security-Policy: default-src 'self'; script-src
+//! 'none'; style-src 'self'; img-src 'self' data:; font-src 'self';
+//! object-src 'none'; base-uri 'none'; frame-ancestors 'none'` (the
+//! `form_post` page alone allows its one auto-submit script by nonce),
+//! `X-Frame-Options: DENY` for older browsers, `X-Content-Type-Options:
+//! nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`
+//! (a page carries a CSRF token). `form-action` is deliberately not
+//! restricted: a form posts here, and the answer redirects to the client,
+//! which browsers would check against `form-action` too.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use hekatekey_identity::org_store::OrganizationStore;
+use minijinja::Environment;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use super::i18n::{self, Locale};
+use super::templates::{self, Overrides, Page};
+use super::theme::{theme_css, ThemeSettings};
+use crate::auth::HekatekeyState;
+
+/// The default brand name.
+pub const DEFAULT_NAME: &str = "Hekatekey";
+
+/// The stylesheet every page loads first.
+pub const BASE_STYLESHEET: &str = include_str!("../../static/hekatekey.css");
+
+/// The page locale: an explicit choice (`lang` on a page), then
+/// `ui_locales`, then `Accept-Language`.
+pub fn locale_for(headers: &HeaderMap, ui_locales: &[String], explicit: Option<&str>) -> Locale {
+    if let Some(locale) = explicit.and_then(Locale::from_tag) {
+        return locale;
+    }
+    let accept = headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|value| value.to_str().ok());
+    i18n::negotiate(ui_locales, accept)
+}
+
+/// `global` or `org:<uuid>`: the storage scope of customizations.
+pub fn scope_key(org: Option<Uuid>) -> String {
+    match org {
+        Some(org) => format!("org:{org}"),
+        None => "global".to_string(),
+    }
+}
+
+/// The path prefix the issuer is served under (`/tenant` for
+/// `https://id.example.com/tenant`), empty for none: every page URL starts
+/// with it.
+pub async fn base_path(state: &HekatekeyState) -> String {
+    match crate::auth::token_routes::token_config(state, None).await {
+        Ok(Some(config)) => url::Url::parse(&config.issuer)
+            .map(|url| url.path().trim_end_matches('/').to_string())
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// The effective theme of `org` (its theme over the global one).
+pub async fn theme_for(state: &HekatekeyState, org: Option<Uuid>) -> ThemeSettings {
+    match org {
+        Some(org) => state.org_settings(org).await.map(|s| s.theme.clone()),
+        None => state.global_settings().await.map(|s| s.theme.clone()),
+    }
+    .unwrap_or_default()
+}
+
+async fn active_overrides(state: &HekatekeyState, scope: &str) -> Result<Overrides, String> {
+    Ok(state
+        .provider
+        .ui
+        .active_templates(scope)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|(page, _, source)| (page, source))
+        .collect())
+}
+
+async fn fingerprint(state: &HekatekeyState, scope: &str) -> String {
+    state
+        .provider
+        .ui
+        .customization_fingerprint(scope)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "reading UI customizations");
+            String::new()
+        })
+}
+
+/// The template environment for `org`: built-ins, global overrides, the
+/// organization's overrides. A broken layer (it passed validation, so this
+/// means storage was edited by hand) falls back to the layers below it.
+pub async fn environment_for(
+    state: &HekatekeyState,
+    org: Option<Uuid>,
+) -> Arc<Environment<'static>> {
+    let key = scope_key(org);
+    let global_print = fingerprint(state, "global").await;
+    let org_print = match org {
+        Some(_) => fingerprint(state, &key).await,
+        None => String::new(),
+    };
+    let print = format!("{global_print}/{org_print}");
+    if let Some(env) = state.provider.templates.get(&key, &print) {
+        return env;
+    }
+    let global = active_overrides(state, "global").await.unwrap_or_default();
+    let own = match org {
+        Some(_) => active_overrides(state, &key).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let env = templates::environment(&[&global, &own])
+        .or_else(|e| {
+            tracing::error!(error = %e, scope = %key, "stored template overrides do not compile; using the global ones");
+            templates::environment(&[&global])
+        })
+        .or_else(|_| templates::environment(&[]))
+        .expect("the built-in templates compile");
+    let env = Arc::new(env);
+    state.provider.templates.insert(&key, &print, env.clone());
+    env
+}
+
+/// The organization's display name, for a theme without one.
+async fn org_name(state: &HekatekeyState, org: Option<Uuid>) -> Option<String> {
+    state.orgs.get_organization(org?).await.ok().map(|o| o.name)
+}
+
+/// The shared part of every page's context: `page`, `locale`, `t`,
+/// `theme` and `urls.stylesheets`.
+pub async fn base_context(
+    state: &HekatekeyState,
+    org: Option<Uuid>,
+    locale: Locale,
+    page: Page,
+) -> Map<String, Value> {
+    let theme = theme_for(state, org).await;
+    let global_theme = theme_for(state, None).await;
+    let base = base_path(state).await;
+    let asset = |id: Option<Uuid>| id.map(|id| format!("{base}/ui/assets/{id}"));
+    let strings = i18n::strings(locale, &[&global_theme.text, &theme.text]);
+    let name = match &theme.display_name {
+        Some(name) => name.clone(),
+        None => org_name(state, org)
+            .await
+            .unwrap_or_else(|| DEFAULT_NAME.to_string()),
+    };
+    let scope = scope_key(org);
+    let version = theme_version(state, org, &theme).await;
+    let mut context = Map::new();
+    context.insert("page".into(), json!(page.name()));
+    context.insert("locale".into(), json!(locale.tag()));
+    context.insert("t".into(), json!(strings));
+    context.insert(
+        "theme".into(),
+        json!({
+            "name": name,
+            "layout": theme.layout(),
+            "logo_url": asset(theme.logo_asset_id),
+            "logo_dark_url": asset(theme.logo_dark_asset_id),
+            "favicon_url": asset(theme.favicon_asset_id),
+            "background_url": asset(theme.background_asset_id),
+            "footer_links": theme.footer_links.clone().unwrap_or_default(),
+            "social_proof": theme.social_proof,
+        }),
+    );
+    context.insert(
+        "urls".into(),
+        json!({
+            "stylesheets": [
+                format!("{base}/ui/hekatekey.css"),
+                format!("{base}/ui/theme.css?scope={scope}&v={version}"),
+            ],
+            "languages": [],
+        }),
+    );
+    context
+}
+
+/// A short hash of what the theme stylesheet is built from, so a change
+/// busts caches.
+async fn theme_version(state: &HekatekeyState, org: Option<Uuid>, theme: &ThemeSettings) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(theme_css(theme).as_bytes());
+    hasher.update(fingerprint(state, "global").await.as_bytes());
+    if org.is_some() {
+        hasher.update(fingerprint(state, &scope_key(org)).await.as_bytes());
+    }
+    hasher
+        .finalize()
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Merge `extra` into `context` (one level deep for `urls`).
+fn merge(context: &mut Map<String, Value>, extra: Value) {
+    let Value::Object(extra) = extra else { return };
+    for (key, value) in extra {
+        match (context.get_mut(&key), value) {
+            (Some(Value::Object(existing)), Value::Object(more)) if key == "urls" => {
+                existing.extend(more);
+            }
+            (_, value) => {
+                context.insert(key, value);
+            }
+        }
+    }
+}
+
+/// Security headers for a page (see the module doc comment).
+pub fn secure_page(response: Response, script_nonce: Option<&str>) -> Response {
+    secure_page_framing(response, script_nonce, &[])
+}
+
+/// [`secure_page`] for a page that frames `frame_origins` (the
+/// front-channel logout page: one iframe per RP, and only those origins).
+pub fn secure_page_framing(
+    mut response: Response,
+    script_nonce: Option<&str>,
+    frame_origins: &[String],
+) -> Response {
+    let script = match script_nonce {
+        Some(nonce) => format!("'nonce-{nonce}'"),
+        None => "'none'".to_string(),
+    };
+    let frames = if frame_origins.is_empty() {
+        String::new()
+    } else {
+        format!("; frame-src {}", frame_origins.join(" "))
+    };
+    let csp = format!(
+        "default-src 'self'; script-src {script}; style-src 'self'; img-src 'self' data:; \
+         font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; \
+         frame-ancestors 'none'{frames}"
+    );
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(&csp) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, value);
+    }
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    response
+}
+
+/// Render `page` for `org`'s scope with `extra` context and `status`.
+pub async fn render_page(
+    state: &HekatekeyState,
+    org: Option<Uuid>,
+    locale: Locale,
+    page: Page,
+    extra: Value,
+    status: StatusCode,
+) -> Response {
+    render_with(state, org, locale, page, extra, status, &[]).await
+}
+
+/// The front-channel logout page (`frontchannel.frames`, the iframe URLs;
+/// `frontchannel.continue`, where to go once they loaded), allowed to
+/// frame exactly `frame_origins`.
+pub async fn render_frontchannel_page(
+    state: &HekatekeyState,
+    org: Option<Uuid>,
+    locale: Locale,
+    extra: Value,
+    frame_origins: &[String],
+) -> Response {
+    render_with(
+        state,
+        org,
+        locale,
+        Page::FrontchannelLogout,
+        extra,
+        StatusCode::OK,
+        frame_origins,
+    )
+    .await
+}
+
+async fn render_with(
+    state: &HekatekeyState,
+    org: Option<Uuid>,
+    locale: Locale,
+    page: Page,
+    extra: Value,
+    status: StatusCode,
+    frame_origins: &[String],
+) -> Response {
+    let mut context = base_context(state, org, locale, page).await;
+    let nonce = matches!(page, Page::FormPost | Page::FrontchannelLogout)
+        .then(super::super::oauth::interaction::random_token);
+    merge(&mut context, extra);
+    if let Some(nonce) = &nonce {
+        for key in ["form_post", "frontchannel"] {
+            if let Some(Value::Object(object)) = context.get_mut(key) {
+                object.insert("nonce".into(), json!(nonce));
+            }
+        }
+    }
+    let context = Value::Object(context);
+    let env = environment_for(state, org).await;
+    let html = match templates::render(&env, page, &context) {
+        Ok(html) => html,
+        Err(e) => {
+            tracing::error!(error = %e, "a customized template failed to render; using the built-in one");
+            let builtin = templates::environment(&[]).expect("built-in templates compile");
+            match templates::render(&builtin, page, &context) {
+                Ok(html) => html,
+                Err(e) => {
+                    tracing::error!(error = %e, "the built-in template failed to render");
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
+                }
+            }
+        }
+    };
+    secure_page_framing(
+        (status, html).into_response(),
+        nonce.as_deref(),
+        frame_origins,
+    )
+}
+
+/// The error page: `#error` holds `code`; the description is the UI
+/// string `description_key` (or the generic one).
+pub async fn error_page(
+    state: &HekatekeyState,
+    _headers: &HeaderMap,
+    org: Option<Uuid>,
+    locale: Locale,
+    code: &str,
+    description_key: &str,
+) -> Response {
+    let strings = i18n::strings(
+        locale,
+        &[
+            &theme_for(state, None).await.text,
+            &theme_for(state, org).await.text,
+        ],
+    );
+    let description = strings
+        .get(description_key)
+        .or_else(|| strings.get(&format!("error.{code}")))
+        .or_else(|| strings.get("error.invalid_request"))
+        .cloned()
+        .unwrap_or_default();
+    render_page(
+        state,
+        org,
+        locale,
+        Page::Error,
+        json!({ "error": { "code": code, "description": description } }),
+        StatusCode::BAD_REQUEST,
+    )
+    .await
+}
+
+/// The `response_mode=form_post` page: an auto-submitting form to the
+/// client's redirect URI (OAuth 2.0 Form Post Response Mode §2).
+pub async fn form_post(
+    state: &HekatekeyState,
+    _headers: &HeaderMap,
+    org: Option<Uuid>,
+    locale: Locale,
+    action: &str,
+    fields: &[(&str, String)],
+) -> Response {
+    let fields: Vec<Value> = fields
+        .iter()
+        .map(|(name, value)| json!({ "name": name, "value": value }))
+        .collect();
+    render_page(
+        state,
+        org,
+        locale,
+        Page::FormPost,
+        json!({ "form_post": { "action": action, "fields": fields } }),
+        StatusCode::OK,
+    )
+    .await
+}
+
+// ── stylesheets ──────────────────────────────────────────────────────────
+
+fn css_response(css: String, cache: &'static str) -> Response {
+    let mut response = css.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/css; charset=utf-8"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    response
+}
+
+/// The default stylesheet.
+pub async fn base_stylesheet() -> Response {
+    css_response(BASE_STYLESHEET.to_string(), "public, max-age=3600")
+}
+
+#[derive(Deserialize)]
+pub struct ThemeQuery {
+    /// `global` or `org:<uuid>`.
+    pub scope: Option<String>,
+}
+
+/// Parse a scope key back into an organization.
+pub fn parse_scope(raw: &str) -> Option<Option<Uuid>> {
+    match raw {
+        "global" => Some(None),
+        other => other
+            .strip_prefix("org:")
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .map(Some),
+    }
+}
+
+/// The theme stylesheet of a scope: the theme's custom properties, then
+/// the global custom stylesheet, then the organization's.
+pub async fn theme_stylesheet(
+    State(state): State<HekatekeyState>,
+    Query(query): Query<ThemeQuery>,
+) -> Response {
+    let org = query.scope.as_deref().and_then(parse_scope).unwrap_or(None);
+    let theme = theme_for(&state, org).await;
+    let mut css = theme_css(&theme);
+    for scope in std::iter::once("global".to_string()).chain(org.map(|o| scope_key(Some(o)))) {
+        if let Ok(Some(sheet)) = state.provider.ui.active_stylesheet(&scope).await {
+            css.push_str(&format!("\n/* custom: {scope} v{} */\n", sheet.version));
+            css.push_str(&sheet.source);
+        }
+    }
+    css_response(css, "public, max-age=60")
+}
+
+/// An uploaded asset.
+pub async fn asset(State(state): State<HekatekeyState>, Path(id): Path<Uuid>) -> Response {
+    match state.provider.ui.asset(id).await {
+        Ok(Some((meta, bytes))) => super::assets::serve(&meta.content_type, bytes),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => crate::internal_error("loading an asset", e).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // req: oauth-2.1-7.11-a, oidc-core-3.1.2.3-e
+    #[test]
+    fn pages_forbid_framing_scripts_and_caching() {
+        let response = secure_page("<p>x</p>".into_response(), None);
+        let headers = response.headers();
+        let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("script-src 'none'"));
+        assert!(csp.contains("style-src 'self'"));
+        assert_eq!(headers[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        let with_nonce = secure_page("<p>x</p>".into_response(), Some("abc"));
+        assert!(with_nonce.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("script-src 'nonce-abc'"));
+    }
+
+    #[test]
+    fn scope_keys_round_trip() {
+        let org = Uuid::now_v7();
+        assert_eq!(parse_scope(&scope_key(Some(org))), Some(Some(org)));
+        assert_eq!(parse_scope("global"), Some(None));
+        assert_eq!(parse_scope("org:nope"), None);
+    }
+}

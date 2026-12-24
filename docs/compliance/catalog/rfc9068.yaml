@@ -1,0 +1,446 @@
+spec: RFC 9068
+title: JSON Web Token (JWT) Profile for OAuth 2.0 Access Tokens
+version: RFC 9068
+date: 2021-10
+source_url: https://www.rfc-editor.org/rfc/rfc9068.txt
+requirements:
+- id: rfc9068-2.1-a
+  spec: RFC 9068
+  section: '2.1'
+  level: MUST
+  role: jwt_issuer
+  requirement: Sign JWT access tokens.
+  quote: JWT access tokens MUST be signed.
+  testable: true
+  ui: true
+  notes: ui true when token obtained via authorization code; client_credentials path needs no UI
+- id: rfc9068-2.1-b
+  spec: RFC 9068
+  section: '2.1'
+  level: RECOMMENDED
+  role: jwt_issuer
+  requirement: Use asymmetric signing for JWT access tokens.
+  quote: Although JWT access tokens can use any signing algorithm, use of asymmetric cryptography is RECOMMENDED
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9068-2.1-c
+  spec: RFC 9068
+  section: '2.1'
+  level: MUST NOT
+  role: jwt_issuer
+  requirement: Never use alg none for JWT access tokens.
+  quote: JWT access tokens MUST NOT use "none" as the signing algorithm.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9068-2.1-d
+  spec: RFC 9068
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Support RS256 among signature algorithms (AS and RS).
+  quote: Authorization servers and resource servers conforming to this specification MUST include RS256 (as defined in [RFC7518]) among their supported signature algorithms.
+  testable: true
+  ui: false
+  notes: also applies to RS helper
+- id: rfc9068-2.1-e
+  spec: RFC 9068
+  section: '2.1'
+  level: MUST
+  role: jwt_issuer
+  requirement: Set typ header to the at+jwt media type.
+  quote: JWT access tokens MUST include this media type in the "typ" header parameter to explicitly declare that the JWT represents an access token complying with this profile.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9068-2.1-f
+  spec: RFC 9068
+  section: '2.1'
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Use typ value "at+jwt" (omit application/ prefix).
+  quote: Therefore, the "typ" value used SHOULD be "at+jwt".
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9068-2.2-a
+  spec: RFC 9068
+  section: '2.2'
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include iss claim.
+  quote: iss REQUIRED - as defined in Section 4.1.1 of [RFC7519].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9068-2.2-b
+  spec: RFC 9068
+  section: '2.2'
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include exp claim.
+  quote: exp REQUIRED - as defined in Section 4.1.4 of [RFC7519].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9068-2.2-c
+  spec: RFC 9068
+  section: '2.2'
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include aud claim.
+  quote: aud REQUIRED - as defined in Section 4.1.3 of [RFC7519].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9068-2.2-d
+  spec: RFC 9068
+  section: '2.2'
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include sub claim.
+  quote: sub REQUIRED - as defined in Section 4.1.2 of [RFC7519].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9068-2.2-e
+  spec: RFC 9068
+  section: '2.2'
+  level: SHOULD
+  role: jwt_issuer
+  requirement: sub is the resource owner's subject identifier for user grants.
+  quote: In cases of access tokens obtained through grants where a resource owner is involved, such as the authorization code grant, the value of "sub" SHOULD correspond to the subject identifier of the resource owner.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9068-2.2-f
+  spec: RFC 9068
+  section: '2.2'
+  level: SHOULD
+  role: jwt_issuer
+  requirement: sub identifies the client for grants without a resource owner (client credentials).
+  quote: In cases of access tokens obtained through grants where no resource owner is involved, such as the client credentials grant, the value of "sub" SHOULD correspond to an identifier the authorization server uses to indicate the client application.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9068-2.2-g
+  spec: RFC 9068
+  section: '2.2'
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include client_id claim.
+  quote: client_id REQUIRED - as defined in Section 4.3 of [RFC8693].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9068-2.2-h
+  spec: RFC 9068
+  section: '2.2'
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include iat claim.
+  quote: iat REQUIRED - as defined in Section 4.1.6 of [RFC7519].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9068-2.2-i
+  spec: RFC 9068
+  section: '2.2'
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include jti claim.
+  quote: jti REQUIRED - as defined in Section 4.1.7 of [RFC7519].
+  testable: true
+  ui: false
+  notes: jti unique per token
+- id: rfc9068-2.2.1-a
+  spec: RFC 9068
+  section: 2.2.1
+  level: MAY
+  role: jwt_issuer
+  requirement: Optionally include auth_time, acr, amr (fixed across tokens derived from the same authorization).
+  quote: The claims listed in this section MAY be issued in the context of authorization grants involving the resource owner
+  testable: true
+  ui: true
+  notes: optional feature; if present must stay constant across refresh/exchange
+- id: rfc9068-2.2.2-a
+  spec: RFC 9068
+  section: 2.2.2
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Encode identity attributes using registered JWT claim names.
+  quote: Any additional identity attribute whose semantic is well described by an entry in the "JSON Web Token (JWT)" IANA registry introduced in [RFC7519] SHOULD be encoded using the corresponding claim name, if that attribute is to be included in the JWT access token.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9068-2.2.2-b
+  spec: RFC 9068
+  section: 2.2.2
+  level: MAY
+  role: jwt_issuer
+  requirement: Optionally include arbitrary collision-resistant/private attributes.
+  quote: Authorization servers MAY return arbitrary attributes not defined in any existing specification, as long as the corresponding claim names are collision resistant or the access tokens are meant to be used only within a private subsystem.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc9068-2.2.3-a
+  spec: RFC 9068
+  section: 2.2.3
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Include a scope claim when the request included scope.
+  quote: If an authorization request includes a scope parameter, the corresponding issued JWT access token SHOULD include a "scope" claim as defined in Section 4.2 of [RFC8693].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9068-2.2.3-b
+  spec: RFC 9068
+  section: 2.2.3
+  level: MUST
+  role: jwt_issuer
+  requirement: Every scope string in the token must be meaningful for the resources in aud.
+  quote: All the individual scope strings in the "scope" claim MUST have meaning for the resources indicated in the "aud" claim.
+  testable: true
+  ui: false
+  notes: requires scope->resource mapping config
+- id: rfc9068-2.2.3.1-a
+  spec: RFC 9068
+  section: 2.2.3.1
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Use SCIM groups/roles/entitlements claim types for authorization attributes.
+  quote: An authorization server wanting to include such attributes in a JWT access token SHOULD use the "groups", "roles", and "entitlements" attributes of the "User" resource schema defined by Section 4.1.2 of [RFC7643]) as claim types.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9068-2.2.3.1-b
+  spec: RFC 9068
+  section: 2.2.3.1
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Encode groups/roles/entitlements values per RFC 7643 guidance.
+  quote: Authorization servers SHOULD encode the corresponding claim values according to the guidance defined in [RFC7643].
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9068-3-a
+  spec: RFC 9068
+  section: '3'
+  level: SHOULD
+  role: authorization_server
+  requirement: Set aud equal to the resource parameter when present.
+  quote: If the request includes a "resource" parameter (as defined in [RFC8707]), the resulting JWT access token "aud" claim SHOULD have the same value as the "resource" parameter in the request.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9068-3-b
+  spec: RFC 9068
+  section: '3'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not issue a JWT access token when the granted authorization would be ambiguous.
+  quote: The authorization server MUST NOT issue a JWT access token if the authorization granted by the token would be ambiguous.
+  testable: true
+  ui: false
+  notes: e.g. multiple resources with scopes not correlatable
+- id: rfc9068-3-c
+  spec: RFC 9068
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Use a default resource indicator in aud when no resource parameter is sent.
+  quote: If the request does not include a "resource" parameter, the authorization server MUST use a default resource indicator in the "aud" claim.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9068-3-d
+  spec: RFC 9068
+  section: '3'
+  level: SHOULD
+  role: authorization_server
+  requirement: Infer the default aud from scope when present.
+  quote: If a "scope" parameter is present in the request, the authorization server SHOULD use it to infer the value of the default resource indicator to be used in the "aud" claim.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9068-3-e
+  spec: RFC 9068
+  section: '3'
+  level: SHOULD
+  role: authorization_server
+  requirement: Reject with invalid_scope when scopes map to different default resources.
+  quote: If the values in the "scope" parameter refer to different default resource indicator values, the authorization server SHOULD reject the request with "invalid_scope" as described in Section 4.1.2.1 of [RFC6749].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9068-4-a
+  spec: RFC 9068
+  section: '4'
+  level: RECOMMENDED
+  role: jwt_issuer
+  requirement: Sign JWT access tokens with an asymmetric algorithm.
+  quote: it is RECOMMENDED here that authorization servers sign JWT access tokens with an asymmetric algorithm.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9068-4-b
+  spec: RFC 9068
+  section: '4'
+  level: SHOULD
+  role: authorization_server
+  requirement: Advertise signing keys (jwks_uri) and issuer via RFC 8414 metadata.
+  quote: Authorization servers SHOULD use OAuth 2.0 Authorization Server Metadata [RFC8414] to advertise to resource servers their signing keys via "jwks_uri" and what "iss" claim value to expect via the "issuer" metadata value.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9068-4-c
+  spec: RFC 9068
+  section: '4'
+  level: MUST
+  role: authorization_server
+  requirement: When both RFC 8414 metadata and OIDC discovery are published, values are consistent.
+  quote: If an authorization server supports both OAuth 2.0 Authorization Server Metadata and OpenID Connect discovery, the values provided MUST be consistent across the two publication methods.
+  testable: true
+  ui: false
+  notes: compare issuer/jwks_uri/endpoints across both docs
+- id: rfc9068-4-d
+  spec: RFC 9068
+  section: '4'
+  level: MAY
+  role: authorization_server
+  requirement: Optionally use different keys for ID Tokens and JWT access tokens.
+  quote: An authorization server MAY elect to use different keys to sign OpenID Connect ID Tokens and JWT access tokens.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc9068-4-e
+  spec: RFC 9068
+  section: '4'
+  level: MUST
+  role: resource_server
+  requirement: RS helper validates every JWT access token per Section 4.
+  quote: Resource servers receiving a JWT access token MUST validate it in the following manner.
+  testable: true
+  ui: false
+  notes: RS helper library
+- id: rfc9068-4-f
+  spec: RFC 9068
+  section: '4'
+  level: MUST
+  role: resource_server
+  requirement: Reject tokens whose typ is not at+jwt or application/at+jwt.
+  quote: The resource server MUST verify that the "typ" header value is "at+jwt" or "application/at+jwt" and reject tokens carrying any other value.
+  testable: true
+  ui: false
+  notes: RS helper; e.g. ID Token presented as AT rejected
+- id: rfc9068-4-g
+  spec: RFC 9068
+  section: '4'
+  level: SHOULD
+  role: resource_server
+  requirement: Reject unencrypted tokens when encryption was negotiated.
+  quote: If encryption was negotiated with the authorization server at registration time and the incoming JWT access token is not encrypted, the resource server SHOULD reject it.
+  testable: true
+  ui: false
+  notes: RS helper; only if JWE supported
+- id: rfc9068-4-h
+  spec: RFC 9068
+  section: '4'
+  level: MUST
+  role: resource_server
+  requirement: Require iss to exactly match the expected issuer identifier.
+  quote: The issuer identifier for the authorization server (which is typically obtained during discovery) MUST exactly match the value of the "iss" claim.
+  testable: true
+  ui: false
+  notes: RS helper
+- id: rfc9068-4-i
+  spec: RFC 9068
+  section: '4'
+  level: MUST
+  role: resource_server
+  requirement: Require aud to contain the RS's own resource indicator; reject otherwise.
+  quote: The JWT access token MUST be rejected if "aud" does not contain a resource indicator of the current resource server as a valid audience.
+  testable: true
+  ui: false
+  notes: RS helper
+- id: rfc9068-4-j
+  spec: RFC 9068
+  section: '4'
+  level: MUST
+  role: resource_server
+  requirement: Validate the JWS signature using the alg header.
+  quote: The resource server MUST validate the signature of all incoming JWT access tokens according to [RFC7515] using the algorithm specified in the JWT "alg" Header Parameter.
+  testable: true
+  ui: false
+  notes: RS helper
+- id: rfc9068-4-k
+  spec: RFC 9068
+  section: '4'
+  level: MUST
+  role: resource_server
+  requirement: Reject tokens with alg none.
+  quote: The resource server MUST reject any JWT in which the value of "alg" is "none".
+  testable: true
+  ui: false
+  notes: RS helper
+- id: rfc9068-4-l
+  spec: RFC 9068
+  section: '4'
+  level: MUST
+  role: resource_server
+  requirement: Only use keys provided by the authorization server.
+  quote: The resource server MUST use the keys provided by the authorization server.
+  testable: true
+  ui: false
+  notes: RS helper; e.g. embedded jwk header ignored
+- id: rfc9068-4-m
+  spec: RFC 9068
+  section: '4'
+  level: MUST
+  role: resource_server
+  requirement: Reject tokens at or after exp (small clock-skew leeway allowed).
+  quote: The current time MUST be before the time represented by the "exp" claim.
+  testable: true
+  ui: false
+  notes: RS helper; MAY allow few minutes leeway
+- id: rfc9068-4-n
+  spec: RFC 9068
+  section: '4'
+  level: MUST
+  role: resource_server
+  requirement: Handle errors per RFC 6750 Section 3.1.
+  quote: The resource server MUST handle errors as described in Section 3.1 of [RFC6750].
+  testable: true
+  ui: false
+  notes: RS helper
+- id: rfc9068-4-o
+  spec: RFC 9068
+  section: '4'
+  level: MUST
+  role: resource_server
+  requirement: Use error code invalid_token for any validation failure.
+  quote: In particular, in case of any failure in the validation checks listed above, the authorization server response MUST include the error code "invalid_token".
+  testable: true
+  ui: false
+  notes: RS helper; spec text says 'authorization server response' but context is the RS
+- id: rfc9068-4-p
+  spec: RFC 9068
+  section: '4'
+  level: SHOULD
+  role: resource_server
+  requirement: Use authorization claims (scope, groups, roles...) in access decisions.
+  quote: If the JWT access token includes authorization claims as described in Section 2.2.3, the resource server SHOULD use them in combination with any other contextual information available to determine whether the current call should be authorized or rejected.
+  testable: true
+  ui: false
+  notes: RS helper
+- id: rfc9068-5-a
+  spec: RFC 9068
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Use distinct aud values for distinct resources to prevent cross-JWT confusion.
+  quote: To prevent cross-JWT confusion, authorization servers MUST use a distinct identifier as an "aud" claim value to uniquely identify access tokens issued by the same issuer for distinct resources.
+  testable: true
+  ui: false
+  notes: ''

@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}{{ t["login.title"] }}{% endblock %}
+{% block content %}
+<h1 class="ws-title">{{ t["login.heading"] }}</h1>
+{% if client %}<p class="ws-subtitle">{{ t["login.continue_to"] }} <strong>{{ client.name }}</strong></p>{% endif %}
+{% if form.error %}<div class="ws-alert" role="alert" id="login-error">{{ form.error }}</div>{% endif %}
+<form class="ws-form" method="post" action="{{ urls.action }}">
+  <input type="hidden" name="interaction" value="{{ interaction }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <div class="ws-field">
+    <label class="ws-label" for="email">{{ t["login.email"] }}</label>
+    <input class="ws-input" id="email" name="email" type="email" inputmode="email" autocomplete="username" autocapitalize="none" spellcheck="false" required value="{{ form.email or '' }}"{% if not form.email %} autofocus{% endif %}{% if form.error %} aria-invalid="true" aria-describedby="login-error"{% endif %}>
+  </div>
+  <div class="ws-field">
+    <label class="ws-label" for="password">{{ t["login.password"] }}</label>
+    <input class="ws-input" id="password" name="password" type="password" autocomplete="current-password" required{% if form.email %} autofocus{% endif %}>
+  </div>
+  <button class="ws-button" id="login-submit" type="submit">{{ t["login.submit"] }}</button>
+</form>
+{% endblock %}

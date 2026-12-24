@@ -1,0 +1,226 @@
+spec: OpenID Connect Session Management 1.0
+title: OpenID Connect Session Management 1.0
+version: '1.0'
+date: '2022-09-12'
+source_url: https://openid.net/specs/openid-connect-session-1_0.html
+requirements:
+- id: oidc-session-management-2-a
+  spec: OpenID Connect Session Management 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: An OP supporting session management must return session_state in the (successful) Authentication Response.
+  quote: When the OP supports session management, it MUST also return the Session State as an additional session_state parameter in the Authentication Response
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-2-b
+  spec: OpenID Connect Session Management 1.0
+  section: '2'
+  level: SHOULD
+  role: openid_provider
+  requirement: The OP should also return session_state in the Authentication Error Response.
+  quote: and SHOULD also return the Session State as an additional session_state parameter in the Authentication Error Response.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-2-c
+  spec: OpenID Connect Session Management 1.0
+  section: '2'
+  level: MUST NOT
+  role: openid_provider
+  requirement: The session_state value must not contain the space character.
+  quote: It MUST NOT contain the space (" ") character.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-2-d
+  spec: OpenID Connect Session Management 1.0
+  section: '2'
+  level: REQUIRED
+  role: openid_provider
+  requirement: session_state is required in the Authentication Response when session management is supported.
+  quote: This is REQUIRED if session management is supported.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-3.2-a
+  spec: OpenID Connect Session Management 1.0
+  section: '3.2'
+  level: MUST
+  role: openid_provider
+  requirement: The OP iframe must enforce that the postMessage caller is from an expected origin.
+  quote: The OP iframe MUST enforce that the caller is from an expected origin.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-3.2-b
+  spec: OpenID Connect Session Management 1.0
+  section: '3.2'
+  level: MUST
+  role: openid_provider
+  requirement: The OP iframe must reject postMessage requests from any other source origin.
+  quote: It MUST reject postMessage requests from any other source origin to prevent cross-site scripting attacks.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-3.2-c
+  spec: OpenID Connect Session Management 1.0
+  section: '3.2'
+  level: MUST
+  role: openid_provider
+  requirement: The OP iframe must recalculate the session state from the Client ID, the source origin of the postMessage and the current OP User Agent state.
+  quote: The OP iframe MUST recalculate it from the previously obtained Client ID, the source origin URL (from the postMessage), and the current OP User Agent state.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-3.2-d
+  spec: OpenID Connect Session Management 1.0
+  section: '3.2'
+  level: SHOULD
+  role: openid_provider
+  requirement: A syntactically malformed message should be answered with the string error.
+  quote: If the postMessage received is syntactically malformed in such a way that the posted Client ID and origin URL cannot be determined or are syntactically invalid, then the OP iframe SHOULD postMessage the string error back to the source.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-3.2-e
+  spec: OpenID Connect Session Management 1.0
+  section: '3.2'
+  level: MUST
+  role: openid_provider
+  requirement: When the received and calculated session states differ, the OP iframe must post changed back to the source.
+  quote: If the received value and the calculated value do not match, then the OP iframe MUST postMessage the string changed back to the source.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-3.2-f
+  spec: OpenID Connect Session Management 1.0
+  section: '3.2'
+  level: MUST
+  role: openid_provider
+  requirement: When they match, the OP iframe must post unchanged.
+  quote: If it matched, then it MUST postMessage the string unchanged.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-3.2-g
+  spec: OpenID Connect Session Management 1.0
+  section: '3.2'
+  level: SHOULD
+  role: openid_provider
+  requirement: The OP should update the User Agent state on meaningful events (logins, logouts, change of user).
+  quote: Thus, the OP SHOULD update the value of the User Agent state in response to such meaningful events.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-3.2-h
+  spec: OpenID Connect Session Management 1.0
+  section: '3.2'
+  level: RECOMMENDED
+  role: openid_provider
+  requirement: The OP should not update the User Agent state too frequently without meaningful events.
+  quote: It is RECOMMENDED that the OP not update the User Agent state too frequently in the absence of meaningful events so as to spare excessive network traffic at the Client in response to spurious changed events.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-3.2-i
+  spec: OpenID Connect Session Management 1.0
+  section: '3.2'
+  level: SHOULD
+  role: openid_provider
+  requirement: Session states returned for unsuccessful Authentication Requests should include a random salt, so the End-User cannot be identified across calls.
+  quote: The computation of the session state returned in response to unsuccessful Authentication Requests SHOULD, in addition to the User Agent state, incorporate sufficient randomness in the form of a salt so as to prevent identification of an End-User across successive calls to the OP's Authorization Endpoint.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-3.2-j
+  spec: OpenID Connect Session Management 1.0
+  section: '3.2'
+  level: SHOULD
+  role: openid_provider
+  requirement: For an authorized client, the session state returned should change when the set of users authenticated to the User Agent or the Client authentication status changes.
+  quote: In the case of an authorized Client (successful Authentication Response), the OP SHOULD change the value of the session state returned to the Client under one of the following events
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-3.2-k
+  spec: OpenID Connect Session Management 1.0
+  section: '3.2'
+  level: SHOULD
+  role: openid_provider
+  requirement: The User Agent state used to verify the session state should change with those events.
+  quote: In addition, the User Agent state used to verify the session state SHOULD change with such events.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-3.2-l
+  spec: OpenID Connect Session Management 1.0
+  section: '3.2'
+  level: SHOULD
+  role: openid_provider
+  requirement: The session state returned in an Authentication Error Response should vary with each request.
+  quote: the value of the session state returned SHOULD vary with each request.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-3.3-a
+  spec: OpenID Connect Session Management 1.0
+  section: '3.3'
+  level: MUST
+  role: openid_provider
+  requirement: When Session Management and Discovery are supported, the discovery document must include check_session_iframe.
+  quote: This OpenID Provider Metadata parameter MUST be included in the Server's discovery responses when Session Management and Discovery are supported
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-3.3-b
+  spec: OpenID Connect Session Management 1.0
+  section: '3.3'
+  level: REQUIRED
+  role: openid_provider
+  requirement: check_session_iframe metadata is required (URL of the OP iframe supporting cross-origin postMessage).
+  quote: 'check_session_iframe REQUIRED. URL of an OP iframe that supports cross-origin communications for session state information with the RP Client, using the HTML5 postMessage API.'
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-3.3-c
+  spec: OpenID Connect Session Management 1.0
+  section: '3.3'
+  level: MUST
+  role: openid_provider
+  requirement: check_session_iframe must use the https scheme.
+  quote: This URL MUST use the https scheme and MAY contain port, path, and query parameter components.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-session-management-4-a
+  spec: OpenID Connect Session Management 1.0
+  section: '4'
+  level: MUST
+  role: openid_provider
+  requirement: If any validation fails, operations requiring the information that failed to validate must be aborted and it must not be used.
+  quote: If any of the validation procedures defined in this specification fail, any operations requiring the information that failed to correctly validate MUST be aborted and the information that failed to validate MUST NOT be used.
+  testable: true
+  ui: false
+  notes: 'For the OP: a malformed or unexpected-origin check_session message is answered error, never used to compute a state.'
+- id: oidc-session-management-5-a
+  spec: OpenID Connect Session Management 1.0
+  section: '5'
+  level: MUST
+  role: openid_provider
+  requirement: An OP implementing Session Management must implement all REQUIRED/MUST features of the spec.
+  quote: All of these Relying Parties and OpenID Providers MUST implement the features that are listed in this specification as being "REQUIRED" or are described with a "MUST".
+  testable: false
+  ui: false
+  notes: Umbrella requirement; covered by the individual requirements.
+- id: oidc-session-management-6-a
+  spec: OpenID Connect Session Management 1.0
+  section: '6'
+  level: MUST
+  role: openid_provider
+  requirement: (Security Considerations) The OP iframe must enforce an expected caller origin and reject postMessage requests from other origins.
+  quote: The OP iframe MUST enforce that the caller is from an expected origin. It MUST reject postMessage requests from any other source origin to prevent cross-site scripting attacks.
+  testable: true
+  ui: false
+  notes: Restates 3.2-a/b.

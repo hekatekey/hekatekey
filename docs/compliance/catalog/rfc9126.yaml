@@ -1,0 +1,356 @@
+spec: RFC 9126
+title: OAuth 2.0 Pushed Authorization Requests
+version: RFC 9126
+date: 2021-09
+source_url: https://www.rfc-editor.org/rfc/rfc9126.txt
+requirements:
+- id: rfc9126-2-a
+  spec: RFC 9126
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Expose the PAR endpoint only at an https URL.
+  quote: The PAR endpoint URL MUST use the "https" scheme.
+  testable: true
+  ui: false
+  notes: Check pushed_authorization_request_endpoint in metadata.
+- id: rfc9126-2-b
+  spec: RFC 9126
+  section: '2'
+  level: SHOULD
+  role: authorization_server
+  requirement: Publish 'pushed_authorization_request_endpoint' in AS metadata.
+  quote: Authorization servers supporting PAR SHOULD include the URL of their pushed authorization request endpoint in their authorization server metadata document [RFC8414] using the "pushed_authorization_request_endpoint" parameter as defined in Section 5.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9126-2-c
+  spec: RFC 9126
+  section: '2'
+  level: MAY
+  role: authorization_server
+  requirement: 'Feature: accept a Request Object (''request'' parameter) at the PAR endpoint.'
+  quote: The endpoint MAY also support sending the set of authorization request parameters as a Request Object according to [RFC9101] and Section 3 of this document.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9126-2-d
+  spec: RFC 9126
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Accept the issuer identifier, token endpoint URL and PAR endpoint URL as valid 'aud' values in JWT client assertions.
+  quote: In order to facilitate interoperability, the authorization server MUST accept its issuer identifier, token endpoint URL, or pushed authorization request endpoint URL as values that identify it as an intended audience.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9126-2.1-a
+  spec: RFC 9126
+  section: '2.1'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject a pushed authorization request that contains 'request_uri'.
+  quote: The "request_uri" authorization request parameter is one exception, and it MUST NOT be provided.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc9126-2.1-b
+  spec: RFC 9126
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Authenticate the client at the PAR endpoint exactly as at the token endpoint.
+  quote: 'The authorization server MUST process the request as follows: 1. Authenticate the client in the same way as at the token endpoint (Section 2.3 of [RFC6749]).'
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9126-2.1-c
+  spec: RFC 9126
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Reject the pushed request if the 'request_uri' parameter is present.
+  quote: Reject the request if the "request_uri" authorization request parameter is provided.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9126-2.1-d
+  spec: RFC 9126
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Validate the pushed request as an authorization request (redirect_uri match, scope authorization, etc.).
+  quote: Validate the pushed request as it would an authorization request sent to the authorization endpoint.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9126-2.1-e
+  spec: RFC 9126
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Any validation skipped at the PAR endpoint must be performed at the authorization endpoint.
+  quote: The authorization server MAY omit validation steps that it is unable to perform when processing the pushed request; however, such checks MUST then be performed when processing the authorization request at the authorization endpoint.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9126-2.1-f
+  spec: RFC 9126
+  section: '2.1'
+  level: MAY
+  role: authorization_server
+  requirement: 'Feature: allow authenticated clients to use per-request (unregistered) redirect URIs via PAR.'
+  quote: The authorization server MAY allow clients with authentication credentials to establish per-authorization-request redirect URIs with every pushed authorization request.
+  testable: true
+  ui: false
+  notes: See also 2.4 and 7.2.
+- id: rfc9126-2.2-a
+  spec: RFC 9126
+  section: '2.2'
+  level: MUST
+  role: authorization_server
+  requirement: On success, generate a request_uri and return it with HTTP 201.
+  quote: If the verification is successful, the server MUST generate a request URI and provide it in the response with a "201" HTTP status code.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9126-2.2-b
+  spec: RFC 9126
+  section: '2.2'
+  level: MUST
+  role: authorization_server
+  requirement: Return request_uri and expires_in (positive integer seconds) as top-level members of an application/json body.
+  quote: The following parameters are included as top-level members in the message body of the HTTP response using the "application/json" media type as defined by [RFC8259].
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: rfc9126-2.2-c
+  spec: RFC 9126
+  section: '2.2'
+  level: MUST
+  role: authorization_server
+  requirement: Include a cryptographically strong random, unguessable part in the request_uri.
+  quote: The format of the "request_uri" value is at the discretion of the authorization server, but it MUST contain some part generated using a cryptographically strong pseudorandom algorithm such that it is computationally infeasible to predict or guess a valid value (see Section 10.10 of [RFC6749] for specifics).
+  testable: true
+  ui: false
+  notes: Test via uniqueness/length heuristics.
+- id: rfc9126-2.2-d
+  spec: RFC 9126
+  section: '2.2'
+  level: MAY
+  role: authorization_server
+  requirement: Use the urn:ietf:params:oauth:request_uri:<reference-value> form for request_uri.
+  quote: The authorization server MAY construct the "request_uri" value using the form "urn:ietf:params:oauth:request_uri:<reference-value>" with "<reference-value>" as the random part of the URI that references the respective authorization request data.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9126-2.2-e
+  spec: RFC 9126
+  section: '2.2'
+  level: MUST
+  role: authorization_server
+  requirement: Bind the request_uri to the client that pushed it (reject use by a different client_id).
+  quote: The "request_uri" value MUST be bound to the client that posted the authorization request.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9126-2.3-a
+  spec: RFC 9126
+  section: '2.3'
+  level: MUST
+  role: authorization_server
+  requirement: Return PAR errors in the RFC 6749 token endpoint error format (default invalid_request where no redirect error code exists).
+  quote: The authorization server returns an error response with the same format as is specified for error responses from the token endpoint in Section 5.2 of [RFC6749] using the appropriate error code from therein or from Section 4.1.2.1 of [RFC6749].
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: rfc9126-2.3-b
+  spec: RFC 9126
+  section: '2.3'
+  level: MUST
+  role: authorization_server
+  requirement: When signed Request Objects are required (AS or client policy), accept only Section 3 requests at PAR.
+  quote: If the client is required to use signed Request Objects, by either the authorization server or the client policy (see [RFC9101], Section 10.5), the authorization server MUST only accept requests complying with the definition given in Section 3 and MUST refuse any other request with HTTP status code 400 and error code "invalid_request".
+  testable: true
+  ui: false
+  notes: Only if require_signed_request_object supported.
+- id: rfc9126-2.3-c
+  spec: RFC 9126
+  section: '2.3'
+  level: MUST
+  role: authorization_server
+  requirement: When signed Request Objects are required, refuse other PAR requests with HTTP 400 and error=invalid_request.
+  quote: MUST refuse any other request with HTTP status code 400 and error code "invalid_request".
+  testable: true
+  ui: false
+  notes: Only if require_signed_request_object supported.
+- id: rfc9126-2.3-d
+  spec: RFC 9126
+  section: '2.3'
+  level: MAY
+  role: authorization_server
+  requirement: Use HTTP 405 for non-POST, 413 for oversized and 429 for rate-limited PAR requests.
+  quote: If the request did not use the "POST" method, the authorization server responds with an HTTP 405 (Method Not Allowed) status code.
+  testable: true
+  ui: false
+  notes: Spec says 'can also make use of'; no BCP 14 keyword.
+- id: rfc9126-2.4-a
+  spec: RFC 9126
+  section: '2.4'
+  level: MAY
+  role: authorization_server
+  requirement: 'Feature: relax exact redirect_uri matching for authenticated clients using PAR (optionally with prefix/query restrictions).'
+  quote: The exact matching requirement MAY be relaxed when using PAR for clients that have established authentication credentials with the authorization server.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9126-3-a
+  spec: RFC 9126
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: When 'request' is used at PAR, take authorization request parameters only from the Request Object claims (form body carries only client-auth params and 'request').
+  quote: All other request parameters, i.e., those pertaining to the authorization request itself, MUST appear as claims of the JWT representing the authorization request.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc9126-3-b
+  spec: RFC 9126
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Decrypt an encrypted Request Object pushed to PAR per RFC 9101 6.1.
+  quote: If applicable, decrypt the Request Object as specified in JAR [RFC9101], Section 6.1.
+  testable: true
+  ui: false
+  notes: Only if encrypted request objects supported.
+- id: rfc9126-3-c
+  spec: RFC 9126
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Validate the pushed Request Object signature per RFC 9101 6.2.
+  quote: Validate the Request Object signature as specified in JAR [RFC9101], Section 6.2.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9126-3-d
+  spec: RFC 9126
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Reject a pushed Request Object whose client_id claim differs from the authenticated client_id.
+  quote: If the client has authentication credentials established with the authorization server, reject the request if the authenticated "client_id" does not match the "client_id" claim in the Request Object.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9126-4-a
+  spec: RFC 9126
+  section: '4'
+  level: SHOULD
+  role: authorization_server
+  requirement: Treat request_uri values as one-time use.
+  quote: Authorization servers SHOULD treat "request_uri" values as one-time use but MAY allow for duplicate requests due to a user reloading/refreshing their user agent.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9126-4-b
+  spec: RFC 9126
+  section: '4'
+  level: MAY
+  role: authorization_server
+  requirement: Allow duplicate use of a request_uri caused by a user-agent reload.
+  quote: Authorization servers SHOULD treat "request_uri" values as one-time use but MAY allow for duplicate requests due to a user reloading/refreshing their user agent.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9126-4-c
+  spec: RFC 9126
+  section: '4'
+  level: MUST
+  role: authorization_server
+  requirement: Reject an expired request_uri as invalid.
+  quote: An expired "request_uri" MUST be rejected as invalid.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9126-4-d
+  spec: RFC 9126
+  section: '4'
+  level: MUST
+  role: authorization_server
+  requirement: Validate authorization requests arising from a pushed request like any other authorization request.
+  quote: The authorization server MUST validate authorization requests arising from a pushed request as it would any other authorization request.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9126-4-e
+  spec: RFC 9126
+  section: '4'
+  level: MAY
+  role: authorization_server
+  requirement: Skip validation steps already performed at PAR if request and policy are unchanged.
+  quote: The authorization server MAY omit validation steps that it performed when the request was pushed, provided that it can validate that the request was a pushed request and that the request or the authorization server's policy has not been modified in a way that would affect the outcome of the omitted steps.
+  testable: false
+  ui: false
+  notes: Internal optimisation; not externally observable.
+- id: rfc9126-4-f
+  spec: RFC 9126
+  section: '4'
+  level: MAY
+  role: authorization_server
+  requirement: 'Feature: require PAR globally or per client; then refuse non-PAR authorization requests with invalid_request.'
+  quote: Authorization server policy MAY dictate, either globally or on a per- client basis, that PAR be the only means for a client to pass authorization request data.
+  testable: true
+  ui: true
+  notes: Signalled via require_pushed_authorization_requests (AS metadata sec 5, client metadata sec 6).
+- id: rfc9126-5-a
+  spec: RFC 9126
+  section: '5'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Publish 'require_pushed_authorization_requests' (boolean, default false) in AS metadata.
+  quote: require_pushed_authorization_requests Boolean parameter indicating whether the authorization server accepts authorization request data only via PAR. If omitted, the default value is "false".
+  testable: true
+  ui: false
+  notes: No BCP 14 keyword; metadata definition.
+- id: rfc9126-6-a
+  spec: RFC 9126
+  section: '6'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Support client metadata 'require_pushed_authorization_requests' and enforce PAR-only for such clients.
+  quote: require_pushed_authorization_requests Boolean parameter indicating whether the only means of initiating an authorization request the client is allowed to use is PAR. If omitted, the default value is "false".
+  testable: true
+  ui: true
+  notes: No BCP 14 keyword; metadata definition.
+- id: rfc9126-7.1-a
+  spec: RFC 9126
+  section: '7.1'
+  level: MUST
+  role: authorization_server
+  requirement: Give request_uri values sufficient entropy per RFC 9101 10.2(d).
+  quote: The authorization server MUST account for the considerations given in JAR [RFC9101], Section 10.2, clause (d) on request URI entropy.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9126-7.2-a
+  spec: RFC 9126
+  section: '7.2'
+  level: MUST
+  role: authorization_server
+  requirement: Accept new (unregistered) redirect URIs in PAR only from authenticated clients.
+  quote: The authorization server MUST only accept new redirect URIs in the pushed authorization request from authenticated clients.
+  testable: true
+  ui: false
+  notes: Test with a public client pushing an unregistered redirect_uri.
+- id: rfc9126-7.3-a
+  spec: RFC 9126
+  section: '7.3'
+  level: SHOULD
+  role: authorization_server
+  requirement: Make request URIs one-time use to prevent replay.
+  quote: In order to cope with such attacks, the authorization server SHOULD make the request URIs one-time use.
+  testable: true
+  ui: true
+  notes: Duplicate of 4-a intent.

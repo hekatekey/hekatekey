@@ -1,0 +1,686 @@
+spec: RFC 9449
+title: OAuth 2.0 Demonstrating Proof of Possession (DPoP)
+version: RFC 9449
+date: 2023-09
+source_url: https://www.rfc-editor.org/rfc/rfc9449.txt
+requirements:
+- id: rfc9449-2-a
+  spec: RFC 9449
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Serve DPoP only over HTTPS; DPoP is not a substitute for TLS.
+  quote: DPoP is not, however, a substitute for a secure transport and MUST always be used in conjunction with HTTPS.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc9449-4.2-a
+  spec: RFC 9449
+  section: '4.2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject DPoP proofs whose alg is none or a symmetric (MAC) algorithm.
+  quote: It MUST NOT be none or an identifier for a symmetric algorithm (Message Authentication Code (MAC)).
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement; applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-4.2-b
+  spec: RFC 9449
+  section: '4.2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject DPoP proofs whose jwk header contains a private key.
+  quote: It MUST NOT contain a private key.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement; applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-4.2-c
+  spec: RFC 9449
+  section: '4.2'
+  level: MUST
+  role: authorization_server
+  requirement: Reject DPoP proofs missing any required header parameter (typ, alg, jwk).
+  quote: 'The JOSE Header of a DPoP JWT MUST contain at least the following parameters:'
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement; applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-4.2-d
+  spec: RFC 9449
+  section: '4.2'
+  level: MUST
+  role: authorization_server
+  requirement: Reject DPoP proofs missing any required claim (jti, htm, htu, iat).
+  quote: 'The payload of a DPoP proof MUST contain at least the following claims:'
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement; applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-4.2-e
+  spec: RFC 9449
+  section: '4.2'
+  level: MUST
+  role: resource_server
+  requirement: At protected resources, require the ath claim in the DPoP proof.
+  quote: 'When the DPoP proof is used in conjunction with the presentation of an access token in protected resource access (see Section 7), the DPoP proof MUST also contain the following claim:'
+  testable: true
+  ui: false
+  notes: RS enforcement of client requirement
+- id: rfc9449-4.2-f
+  spec: RFC 9449
+  section: '4.2'
+  level: MUST
+  role: resource_server
+  requirement: Validate ath equals base64url(SHA-256(ASCII(access token))).
+  quote: The value MUST be the result of a base64url encoding (as defined in Section 2 of [RFC7515]) the SHA-256 [SHS] hash of the ASCII encoding of the associated access token's value.
+  testable: true
+  ui: false
+  notes: RS enforcement of client requirement
+- id: rfc9449-4.2-g
+  spec: RFC 9449
+  section: '4.2'
+  level: MUST
+  role: authorization_server
+  requirement: When the server has supplied a DPoP-Nonce, require the nonce claim in subsequent proofs.
+  quote: 'When the authentication server or resource server provides a DPoP- Nonce HTTP header in a response (see Sections 8 and 9), the DPoP proof MUST also contain the following claim:'
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement; applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-4.2-h
+  spec: RFC 9449
+  section: '4.2'
+  level: MAY
+  role: authorization_server
+  requirement: Tolerate additional JOSE header parameters or claims in DPoP proofs.
+  quote: A DPoP proof MAY contain other JOSE Header Parameters or claims as defined by extension, profile, or deployment-specific requirements.
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-4.3-a
+  spec: RFC 9449
+  section: '4.3'
+  level: MUST
+  role: authorization_server
+  requirement: Reject requests carrying more than one DPoP header field.
+  quote: 'To validate a DPoP proof, the receiving server MUST ensure the following: 1. There is not more than one DPoP HTTP request header field.'
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-4.3-b
+  spec: RFC 9449
+  section: '4.3'
+  level: MUST
+  role: authorization_server
+  requirement: Reject DPoP header values that are not a single well-formed JWT.
+  quote: 2. The DPoP HTTP request header field value is a single and well- formed JWT.
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-4.3-c
+  spec: RFC 9449
+  section: '4.3'
+  level: MUST
+  role: authorization_server
+  requirement: Reject DPoP proofs lacking any claim required by Section 4.2.
+  quote: 3. All required claims per Section 4.2 are contained in the JWT.
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-4.3-d
+  spec: RFC 9449
+  section: '4.3'
+  level: MUST
+  role: authorization_server
+  requirement: Reject DPoP proofs whose typ header is not dpop+jwt.
+  quote: 4. The typ JOSE Header Parameter has the value dpop+jwt.
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-4.3-e
+  spec: RFC 9449
+  section: '4.3'
+  level: MUST
+  role: authorization_server
+  requirement: Reject DPoP proofs whose alg is not a registered asymmetric algorithm, is none, unsupported, or disallowed by policy.
+  quote: 5. The alg JOSE Header Parameter indicates a registered asymmetric digital signature algorithm [IANA.JOSE.ALGS], is not none, is supported by the application, and is acceptable per local policy.
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-4.3-f
+  spec: RFC 9449
+  section: '4.3'
+  level: MUST
+  role: authorization_server
+  requirement: Reject DPoP proofs whose signature does not verify with the embedded jwk.
+  quote: 6. The JWT signature verifies with the public key contained in the jwk JOSE Header Parameter.
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-4.3-g
+  spec: RFC 9449
+  section: '4.3'
+  level: MUST
+  role: authorization_server
+  requirement: Reject DPoP proofs whose jwk contains private key material.
+  quote: 7. The jwk JOSE Header Parameter does not contain a private key.
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-4.3-h
+  spec: RFC 9449
+  section: '4.3'
+  level: MUST
+  role: authorization_server
+  requirement: Reject DPoP proofs whose htm does not match the request HTTP method.
+  quote: 8. The htm claim matches the HTTP method of the current request.
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-4.3-i
+  spec: RFC 9449
+  section: '4.3'
+  level: MUST
+  role: authorization_server
+  requirement: Reject DPoP proofs whose htu does not match the request URI (ignoring query and fragment).
+  quote: 9. The htu claim matches the HTTP URI value for the HTTP request in which the JWT was received, ignoring any query and fragment parts.
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-4.3-j
+  spec: RFC 9449
+  section: '4.3'
+  level: MUST
+  role: authorization_server
+  requirement: Reject DPoP proofs whose nonce does not match the server-provided nonce.
+  quote: 10. If the server provided a nonce value to the client, the nonce claim matches the server-provided nonce value.
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-4.3-k
+  spec: RFC 9449
+  section: '4.3'
+  level: MUST
+  role: authorization_server
+  requirement: Reject DPoP proofs whose creation time (iat or nonce-based) is outside the acceptable window.
+  quote: 11. The creation time of the JWT, as determined by either the iat claim or a server managed timestamp via the nonce claim, is within an acceptable window (see Section 11.1).
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-4.3-l
+  spec: RFC 9449
+  section: '4.3'
+  level: MUST
+  role: resource_server
+  requirement: At a protected resource, verify ath matches the presented access token and the proof key matches the token's bound key.
+  quote: 12. If presented to a protected resource in conjunction with an access token, * ensure that the value of the ath claim equals the hash of that access token, and * confirm that the public key to which the access token is bound matches the public key from the DPoP proof.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-4.3-m
+  spec: RFC 9449
+  section: '4.3'
+  level: SHOULD
+  role: authorization_server
+  requirement: Apply RFC 3986 syntax- and scheme-based normalization before comparing htu.
+  quote: To reduce the likelihood of false negatives, servers SHOULD employ syntax-based normalization (Section 6.2.2 of [RFC3986]) and scheme- based normalization (Section 6.2.3 of [RFC3986]) before comparing the htu claim.
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-5-a
+  spec: RFC 9449
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Reject token requests with an invalid DPoP proof using error invalid_dpop_proof (RFC 6749 Section 5.2 format).
+  quote: The DPoP HTTP header field MUST contain a valid DPoP proof JWT. If the DPoP proof is invalid, the authorization server issues an error response per Section 5.2 of [RFC6749] with invalid_dpop_proof as the value of the error parameter.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-5-b
+  spec: RFC 9449
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Return token_type DPoP in the token response when the access token is DPoP-bound.
+  quote: A token_type of DPoP MUST be included in the access token response to signal to the client that the access token was bound to its DPoP key and can be used as described in Section 7.1.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-5-c
+  spec: RFC 9449
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Bind refresh tokens issued to public clients presenting a valid DPoP proof to the DPoP public key.
+  quote: When an authorization server supporting DPoP issues a refresh token to a public client that presents a valid DPoP proof at the token endpoint, the refresh token MUST be bound to the respective public key.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-5-d
+  spec: RFC 9449
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: On refresh, validate the refresh token's DPoP binding (proof must use the same key).
+  quote: The binding MUST be validated when the refresh token is later presented to get new access tokens.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-5-e
+  spec: RFC 9449
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Reject refresh of a DPoP-bound refresh token by a public client unless the proof uses the same key.
+  quote: As a result, such a client MUST present a DPoP proof for the same key that was used to obtain the refresh token each time that refresh token is used to obtain a new access token.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc9449-5-f
+  spec: RFC 9449
+  section: '5'
+  level: MAY
+  role: authorization_server
+  requirement: Optionally issue non-DPoP-bound (Bearer) access tokens even when a DPoP proof is presented, signaling token_type Bearer.
+  quote: An authorization server MAY elect to issue access tokens that are not DPoP bound, which is signaled to the client with a value of Bearer in the token_type parameter of the access token response per [RFC6750].
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc9449-5.1-a
+  spec: RFC 9449
+  section: '5.1'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Advertise dpop_signing_alg_values_supported in AS metadata.
+  quote: 'dpop_signing_alg_values_supported: A JSON array containing a list of the JWS alg values (from the [IANA.JOSE.ALGS] registry) supported by the authorization server for DPoP proof JWTs.'
+  testable: true
+  ui: false
+  notes: no BCP14 keyword in text; recorded as optional metadata claim
+- id: rfc9449-5.2-a
+  spec: RFC 9449
+  section: '5.2'
+  level: MUST
+  role: authorization_server
+  requirement: Reject token requests lacking a DPoP header from clients registered with dpop_bound_access_tokens=true.
+  quote: If the value is true, the authorization server MUST reject token requests from the client that do not contain the DPoP header.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-6-a
+  spec: RFC 9449
+  section: '6'
+  level: MUST
+  role: authorization_server
+  requirement: Make DPoP binding reliably discoverable by the RS (cnf.jkt in JWT access tokens or via introspection).
+  quote: Resource servers MUST be able to reliably identify whether an access token is DPoP-bound and ascertain sufficient information to verify the binding to the public key of the DPoP proof (see Section 7.1).
+  testable: true
+  ui: false
+  notes: AS enables via Sections 6.1/6.2; RS helper consumes
+- id: rfc9449-6-b
+  spec: RFC 9449
+  section: '6'
+  level: MUST
+  role: resource_server
+  requirement: Ensure the DPoP proof public key matches the key bound to the access token.
+  quote: Resource servers supporting DPoP MUST ensure that the public key from the DPoP proof matches the one bound to the access token.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-6.1-a
+  spec: RFC 9449
+  section: '6.1'
+  level: MUST
+  role: authorization_server
+  requirement: Set cnf.jkt to base64url SHA-256 JWK thumbprint (RFC 7638) of the DPoP key in bound JWT access tokens.
+  quote: The value of the jkt member MUST be the base64url encoding (as defined in [RFC7515]) of the JWK SHA-256 Thumbprint (according to [RFC7638]) of the DPoP public key (in JWK format) to which the access token is bound.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-6.2-a
+  spec: RFC 9449
+  section: '6.2'
+  level: MUST
+  role: authorization_server
+  requirement: If token_type is included in the introspection response for a DPoP-bound token, it must be DPoP (with cnf.jkt).
+  quote: If the token_type member is included in the introspection response, it MUST contain the value DPoP.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-7-a
+  spec: RFC 9449
+  section: '7'
+  level: MUST
+  role: resource_server
+  requirement: Require both a DPoP proof and the access token on requests to DPoP-protected resources.
+  quote: Requests to DPoP-protected resources MUST include both a DPoP proof as per Section 4 and the access token as described in Section 7.1.
+  testable: true
+  ui: false
+  notes: RS enforcement of client requirement
+- id: rfc9449-7-b
+  spec: RFC 9449
+  section: '7'
+  level: MUST
+  role: resource_server
+  requirement: Require the ath claim with a valid hash of the access token.
+  quote: The DPoP proof MUST include the ath claim with a valid hash of the associated access token.
+  testable: true
+  ui: false
+  notes: RS enforcement of client requirement
+- id: rfc9449-7.1-a
+  spec: RFC 9449
+  section: '7.1'
+  level: MUST
+  role: resource_server
+  requirement: For DPoP-bound tokens, require a DPoP header, check the proof per 4.3, and check key binding.
+  quote: For such an access token, a resource server MUST check that a DPoP proof was also received in the DPoP header field of the HTTP request, check the DPoP proof according to the rules in Section 4.3, and check that the public key of the DPoP proof matches the public key to which the access token is bound per Section 6.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-7.1-b
+  spec: RFC 9449
+  section: '7.1'
+  level: MUST NOT
+  role: resource_server
+  requirement: Deny access unless all DPoP checks succeed.
+  quote: The resource server MUST NOT grant access to the resource unless all checks are successful.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-7.1-c
+  spec: RFC 9449
+  section: '7.1'
+  level: SHOULD
+  role: resource_server
+  requirement: Include an error parameter in the DPoP WWW-Authenticate challenge when a token was presented but failed.
+  quote: An error parameter ([RFC6750], Section 3) SHOULD be included to indicate the reason why the request was declined, if the request included an access token but failed authentication.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-7.1-d
+  spec: RFC 9449
+  section: '7.1'
+  level: SHOULD
+  role: resource_server
+  requirement: Include an algs parameter listing acceptable DPoP JWS algorithms in the challenge.
+  quote: An algs parameter SHOULD be included to signal to the client the JWS algorithms that are acceptable for the DPoP proof JWT.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-7.1-e
+  spec: RFC 9449
+  section: '7.1'
+  level: MUST
+  role: resource_server
+  requirement: Ignore unknown auth-params in DPoP challenges/credentials.
+  quote: Additional authentication parameters MAY be used, and unknown parameters MUST be ignored by recipients.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-7.1-f
+  spec: RFC 9449
+  section: '7.1'
+  level: MAY
+  role: resource_server
+  requirement: 'Optional challenge parameters: realm, scope, error_description, extra params; WWW-Authenticate on other conditions.'
+  quote: The authentication parameter realm MAY be included to indicate the scope of protection in the manner described in [RFC9110], Section 11.5. * A scope authentication parameter MAY be included as defined in [RFC6750], Section 3.
+  testable: true
+  ui: false
+  notes: optional feature summary (realm, scope, error_description)
+- id: rfc9449-7.1-g
+  spec: RFC 9449
+  section: '7.1'
+  level: MUST NOT
+  role: resource_server
+  requirement: Never use the DPoP scheme with Proxy-Authenticate or Proxy-Authorization.
+  quote: Therefore, this authentication scheme MUST NOT be used with the Proxy-Authenticate or Proxy-Authorization header fields.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-7.2-a
+  spec: RFC 9449
+  section: '7.2'
+  level: MUST
+  role: resource_server
+  requirement: Reject a DPoP-bound access token presented under the Bearer scheme.
+  quote: Specifically, such a protected resource MUST reject a DPoP- bound access token received as a bearer token per [RFC6750].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-7.2-b
+  spec: RFC 9449
+  section: '7.2'
+  level: RECOMMENDED
+  role: resource_server
+  requirement: Follow the multi-challenge error-delivery rules when supporting both Bearer and DPoP.
+  quote: 'It is RECOMMENDED that the following rules be adhered to:'
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-7.2-c
+  spec: RFC 9449
+  section: '7.2'
+  level: SHOULD NOT
+  role: resource_server
+  requirement: Omit error info from challenges when the request carried no authentication information.
+  quote: If no authentication information has been included with the request, then the challenges SHOULD NOT include an error code or other error information, as per Section 3.1 of [RFC6750] (Figure 17).
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-7.2-d
+  spec: RFC 9449
+  section: '7.2'
+  level: SHOULD
+  role: resource_server
+  requirement: Deliver error info in the challenge matching the unambiguously-identified auth mechanism.
+  quote: If the mechanism used to attempt authentication could be established unambiguously, then the corresponding challenge SHOULD be used to deliver error information (Figure 18).
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-7.2-e
+  spec: RFC 9449
+  section: '7.2'
+  level: MAY
+  role: resource_server
+  requirement: Deliver error info in both Bearer and DPoP challenges when the mechanism is ambiguous.
+  quote: Otherwise, both Bearer and DPoP challenges MAY be used to deliver error information (Figure 19).
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9449-8-a
+  spec: RFC 9449
+  section: '8'
+  level: MAY
+  role: authorization_server
+  requirement: Optionally require server-provided nonces in DPoP proofs, answering with 400 use_dpop_nonce and a DPoP-Nonce header.
+  quote: An authorization server MAY supply a nonce value to be included by the client in DPoP proofs sent. In this case, the authorization server responds to requests that do not include a nonce with an HTTP 400 (Bad Request) error response per Section 5.2 of [RFC6749] using use_dpop_nonce as the error code value.
+  testable: true
+  ui: false
+  notes: 'optional feature: AS nonce'
+- id: rfc9449-8-b
+  spec: RFC 9449
+  section: '8'
+  level: MUST
+  role: authorization_server
+  requirement: Generate unpredictable DPoP nonce values.
+  quote: Nonce values MUST be unpredictable.
+  testable: true
+  ui: false
+  notes: only if nonce feature supported; test via entropy/uniqueness heuristics
+- id: rfc9449-8-c
+  spec: RFC 9449
+  section: '8'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never send more than one DPoP-Nonce header in a response.
+  quote: Other HTTP headers and JSON fields MAY also be included in the error response, but there MUST NOT be more than one DPoP-Nonce header.
+  testable: true
+  ui: false
+  notes: only if nonce feature supported
+- id: rfc9449-8-d
+  spec: RFC 9449
+  section: '8'
+  level: MUST
+  role: authorization_server
+  requirement: Reject token requests whose proof nonce does not exactly match a recently supplied nonce.
+  quote: If the nonce claim in the DPoP proof does not exactly match a nonce recently supplied by the authorization server to the client, the authorization server MUST reject the request.
+  testable: true
+  ui: false
+  notes: only if nonce feature supported
+- id: rfc9449-8-e
+  spec: RFC 9449
+  section: '8'
+  level: MAY
+  role: authorization_server
+  requirement: Include a fresh DPoP-Nonce header in the nonce-mismatch rejection.
+  quote: The rejection response MAY include a DPoP-Nonce HTTP header providing a new nonce value to use for subsequent requests.
+  testable: true
+  ui: false
+  notes: only if nonce feature supported
+- id: rfc9449-8.2-a
+  spec: RFC 9449
+  section: '8.2'
+  level: MAY
+  role: authorization_server
+  requirement: Supply a new nonce via DPoP-Nonce header on an error or on a 200 OK response.
+  quote: 'The authorization server MAY supply the new nonce in the same way that the initial one was supplied: by using a DPoP-Nonce HTTP header in the response.'
+  testable: true
+  ui: false
+  notes: only if nonce feature supported
+- id: rfc9449-9-a
+  spec: RFC 9449
+  section: '9'
+  level: MAY
+  role: resource_server
+  requirement: 'RS-provided nonce: respond 401 with WWW-Authenticate DPoP error=use_dpop_nonce and a DPoP-Nonce header.'
+  quote: 'Resource servers use an HTTP 401 (Unauthorized) error code with an accompanying WWW-Authenticate: DPoP value and DPoP-Nonce value to accomplish this.'
+  testable: true
+  ui: false
+  notes: 'optional feature: RS nonce; sentence carries no BCP14 keyword (''can also choose'')'
+- id: rfc9449-10-a
+  spec: RFC 9449
+  section: '10'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Support the dpop_jkt authorization request parameter.
+  quote: Use of the dpop_jkt authorization request parameter is OPTIONAL.
+  testable: true
+  ui: false
+  notes: 'optional feature: dpop_jkt code binding'
+- id: rfc9449-10-b
+  spec: RFC 9449
+  section: '10'
+  level: MUST
+  role: authorization_server
+  requirement: Reject token requests whose DPoP key thumbprint does not match the dpop_jkt sent in the authorization request.
+  quote: When a token request is received, the authorization server computes the JWK Thumbprint of the proof-of-possession public key in the DPoP proof and verifies that it matches the dpop_jkt parameter value in the authorization request. If they do not match, it MUST reject the request.
+  testable: true
+  ui: true
+  notes: only if dpop_jkt supported; authorization step may need user interaction
+- id: rfc9449-10.1-a
+  spec: RFC 9449
+  section: '10.1'
+  level: MUST
+  role: authorization_server
+  requirement: Check a DPoP proof sent on a PAR request per Section 4.3.
+  quote: Alternatively, the DPoP header can be added to the PAR request. In this case, the authorization server MUST check the provided DPoP proof JWT as defined in Section 4.3.
+  testable: true
+  ui: false
+  notes: only if PAR and DPoP supported
+- id: rfc9449-10.1-b
+  spec: RFC 9449
+  section: '10.1'
+  level: MUST
+  role: authorization_server
+  requirement: 'Treat a DPoP proof on PAR as dpop_jkt: reject the later token request unless a proof for the same key is presented.'
+  quote: It MUST further behave as if the contained public key's thumbprint was provided using dpop_jkt, i.e., reject the subsequent token request unless a DPoP proof for the same key is provided.
+  testable: true
+  ui: true
+  notes: only if PAR and DPoP supported
+- id: rfc9449-10.1-c
+  spec: RFC 9449
+  section: '10.1'
+  level: MUST
+  role: authorization_server
+  requirement: Support both dpop_jkt in the PAR body and a DPoP header on PAR when supporting PAR and DPoP.
+  quote: Both mechanisms MUST be supported by an authorization server that supports PAR and DPoP.
+  testable: true
+  ui: false
+  notes: only if PAR and DPoP supported
+- id: rfc9449-10.1-d
+  spec: RFC 9449
+  section: '10.1'
+  level: MUST
+  role: authorization_server
+  requirement: Reject a PAR request whose dpop_jkt does not match the DPoP header's key thumbprint.
+  quote: If both mechanisms are used at the same time, the authorization server MUST reject the request if the JWK Thumbprint in dpop_jkt does not match the public key in the DPoP header.
+  testable: true
+  ui: false
+  notes: only if PAR and DPoP supported
+- id: rfc9449-11.1-a
+  spec: RFC 9449
+  section: '11.1'
+  level: MUST
+  role: authorization_server
+  requirement: Accept DPoP proofs only for a limited time after creation (seconds to minutes).
+  quote: To limit this, servers MUST only accept DPoP proofs for a limited time after their creation (preferably only for a relatively brief period on the order of seconds or minutes).
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-11.1-b
+  spec: RFC 9449
+  section: '11.1'
+  level: MAY
+  role: authorization_server
+  requirement: Allow small future iat skew, or bound proof lifetime via server-time nonces.
+  quote: 'Note: To accommodate for clock offsets, the server MAY accept DPoP proofs that carry an iat time in the reasonably near future (on the order of seconds or minutes).'
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-11.2-a
+  spec: RFC 9449
+  section: '11.2'
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Without the nonce mechanism, avoid issuing long-lived DPoP-bound access tokens.
+  quote: Deployments that do not utilize the nonce mechanism SHOULD NOT issue long-lived DPoP constrained access tokens, preferring instead to use short-lived access tokens and refresh tokens.
+  testable: true
+  ui: false
+  notes: inspect expires_in when nonce not required
+- id: rfc9449-11.3-a
+  spec: RFC 9449
+  section: '11.3'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject DPoP proofs without a nonce claim once a nonce has been provided to the client.
+  quote: A server MUST NOT accept any DPoP proofs without the nonce claim when a DPoP nonce has been provided to the client.
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-11.5-a
+  spec: RFC 9449
+  section: '11.5'
+  level: MUST
+  role: authorization_server
+  requirement: Verify typ is dpop+jwt on every DPoP proof.
+  quote: Servers accepting signed DPoP proof JWTs MUST verify that the typ field is dpop+jwt in the headers of the JWTs to ensure that adversaries cannot use JWTs created for other purposes.
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-11.6-a
+  spec: RFC 9449
+  section: '11.6'
+  level: MUST
+  role: authorization_server
+  requirement: Accept only secure asymmetric algorithms for DPoP proofs.
+  quote: Implementers MUST ensure that only asymmetric digital signature algorithms (such as ES256) that are deemed secure can be used for signing DPoP proofs.
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both
+- id: rfc9449-11.6-b
+  spec: RFC 9449
+  section: '11.6'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never allow alg none for DPoP proofs.
+  quote: In particular, the algorithm none MUST NOT be allowed.
+  testable: true
+  ui: false
+  notes: applies to AS token endpoint and to RS helper (Section 7); test both

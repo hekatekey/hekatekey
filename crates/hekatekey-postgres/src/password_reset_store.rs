@@ -1,0 +1,142 @@
+//! [`PgPasswordResetStore`] — implements
+//! [`hekatekey_identity::password_reset::PasswordResetStore`] against
+//! `hekatekey_password_resets` (see `schema.rs`). Only token hashes
+//! are stored; see the `password_reset` module doc comment in
+//! `hekatekey-identity`.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use hekatekey_core::Error;
+use hekatekey_identity::password_reset::{PasswordReset, PasswordResetStore};
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+pub struct PgPasswordResetStore {
+    pool: PgPool,
+}
+
+impl PgPasswordResetStore {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+fn db_err(e: sqlx::Error) -> Error {
+    Error::Database(e.to_string())
+}
+
+const COLUMNS: &str =
+    "reset_id, user_id, token_hash, created_at, expires_at, used_at, superseded_at";
+
+fn reset_from_row(row: &sqlx::postgres::PgRow) -> Result<PasswordReset, Error> {
+    Ok(PasswordReset {
+        reset_id: row.try_get("reset_id").map_err(db_err)?,
+        user_id: row.try_get("user_id").map_err(db_err)?,
+        token_hash: row.try_get("token_hash").map_err(db_err)?,
+        created_at: row.try_get("created_at").map_err(db_err)?,
+        expires_at: row.try_get("expires_at").map_err(db_err)?,
+        used_at: row.try_get("used_at").map_err(db_err)?,
+        superseded_at: row.try_get("superseded_at").map_err(db_err)?,
+    })
+}
+
+#[async_trait]
+impl PasswordResetStore for PgPasswordResetStore {
+    #[tracing::instrument(skip(self, token_hash), fields(%user_id))]
+    async fn create_password_reset(
+        &self,
+        user_id: Uuid,
+        token_hash: &str,
+        ttl: Duration,
+    ) -> Result<PasswordReset, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+
+        // Serialize concurrent requests for the same user on the user's own
+        // row, so "supersede the old ones, insert the new one" is atomic
+        // per user. NO KEY UPDATE rather than UPDATE: it does not block
+        // foreign-key checks (sessions, memberships) that other requests
+        // take against this row in the meantime.
+        sqlx::query("SELECT 1 FROM hekatekey_users WHERE user_id = $1 FOR NO KEY UPDATE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| Error::not_found("User", user_id.to_string()))?;
+
+        sqlx::query(
+            "UPDATE hekatekey_password_resets SET superseded_at = now() \
+             WHERE user_id = $1 AND used_at IS NULL AND superseded_at IS NULL",
+        )
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let reset_id = Uuid::now_v7();
+        let expires_at: DateTime<Utc> = Utc::now() + ttl;
+        let row = sqlx::query(&format!(
+            "INSERT INTO hekatekey_password_resets \
+                (reset_id, user_id, token_hash, expires_at) \
+             VALUES ($1, $2, $3, $4) \
+             RETURNING {COLUMNS}"
+        ))
+        .bind(reset_id)
+        .bind(user_id)
+        .bind(token_hash)
+        .bind(expires_at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        tx.commit().await.map_err(db_err)?;
+        reset_from_row(&row)
+    }
+
+    #[tracing::instrument(skip_all)]
+    async fn get_password_reset_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<PasswordReset, Error> {
+        let row = sqlx::query(&format!(
+            "SELECT {COLUMNS} FROM hekatekey_password_resets WHERE token_hash = $1"
+        ))
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| Error::not_found("PasswordReset", "token".to_string()))?;
+        reset_from_row(&row)
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id))]
+    async fn count_password_resets_since(
+        &self,
+        user_id: Uuid,
+        since: DateTime<Utc>,
+    ) -> Result<u32, Error> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM hekatekey_password_resets \
+             WHERE user_id = $1 AND created_at >= $2",
+        )
+        .bind(user_id)
+        .bind(since)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    #[tracing::instrument(skip(self), fields(%reset_id))]
+    async fn mark_password_reset_used(&self, reset_id: Uuid) -> Result<bool, Error> {
+        let result = sqlx::query(
+            "UPDATE hekatekey_password_resets SET used_at = now() \
+             WHERE reset_id = $1 AND used_at IS NULL AND superseded_at IS NULL \
+               AND expires_at > now()",
+        )
+        .bind(reset_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected() == 1)
+    }
+}

@@ -1,0 +1,32 @@
+# TLS front for the FAPI 2.0 runs: https://hekatekey-fapi.test inside the
+# compose network, forwarding to the hekatekey on the host (default port
+# 8083). Client certificates are requested — never required, never
+# verified here: hekatekey checks them (self_signed_tls_client_auth against
+# the client's registered x5c, tls_client_auth against its trusted CAs) —
+# and forwarded as base64 DER in X-Client-Cert, replacing whatever a client
+# sent. The TLS handshake itself proves possession of the certificate's key.
+{
+	local_certs
+	skip_install_trust
+}
+
+hekatekey-fapi.test {
+	tls internal {
+		protocols tls1.2 tls1.3
+		client_auth {
+			mode request
+		}
+	}
+	# The protected API of the plans without OpenID Connect (the
+	# hekatekey-resource protected_api example, default host port 8084).
+	handle /api/* {
+		reverse_proxy host.docker.internal:{$HEKATEKEY_FAPI_API_PORT} {
+			header_up X-Client-Cert {http.request.tls.client.certificate_der_base64}
+		}
+	}
+	handle {
+		reverse_proxy host.docker.internal:{$HEKATEKEY_FAPI_PORT} {
+			header_up X-Client-Cert {http.request.tls.client.certificate_der_base64}
+		}
+	}
+}

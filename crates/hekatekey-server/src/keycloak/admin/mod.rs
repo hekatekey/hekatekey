@@ -1,0 +1,732 @@
+//! The Keycloak Admin REST API, so automation written for Keycloak — the
+//! `@keycloak/keycloak-admin-client` library, python-keycloak's
+//! `KeycloakAdmin`, the `keycloak/keycloak` Terraform provider — manages
+//! Hekatekey unchanged. `interop/keycloak-admin/README.md` has the full mapping and
+//! what is out of scope.
+//!
+//! **Realms are organizations.** A realm's name is the organization's slug
+//! (or its id, while it has none). `master` is the platform itself: only
+//! platform operators sign in to it, and its admin tokens administer every
+//! realm. An organization's own owners and admins administer their realm,
+//! and so does an API key of the organization holding [`ADMIN_SCOPE`];
+//! anyone else is answered 404 for a realm that is not theirs, exactly like
+//! one that does not exist.
+//!
+//! **Users and groups** are the organization's members and groups, written
+//! through the same service as SCIM (`crate::scim::service`): the same
+//! rules about owners, accounts other organizations share, passwords and
+//! sessions apply, and every change is an audit event of the organization.
+//!
+//! **Roles.** Hekatekey's membership roles (`owner`, `admin`, `member`,
+//! `viewer`) are realm roles that cannot be edited; mapping one to a user
+//! changes that user's membership role. Other realm roles and client
+//! roles, their composites and their mappings to users and groups are kept
+//! in their own tables (`hekatekey_postgres::keycloak_store`).
+//!
+//! **Clients** are the organization's OAuth clients, each with a Hekatekey
+//! id (`wsc_…`) and its Keycloak `clientId` (unique in the realm, kept in
+//! `hekatekey_postgres::keycloak_store`); the representation's `id` is a UUID
+//! derived from the Hekatekey id.
+//!
+//! Errors carry Keycloak's body, `{"error": ..., "errorMessage": ...}`.
+//! Creations answer 201 with the new resource's `Location`.
+
+mod attack;
+mod clients;
+mod credentials;
+mod events;
+mod groups;
+mod keys;
+mod profile;
+mod realms;
+mod roles;
+mod scopes;
+mod sessions;
+pub mod settings;
+mod token;
+mod users;
+
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post, put};
+use axum::Json;
+use hekatekey_identity::admin::UserAdminStore;
+use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
+use hekatekey_identity::scim::ScimError;
+use hekatekey_postgres::{PgAdminStore, PgOidcStore};
+use serde_json::{json, Value};
+use utoipa_axum::router::OpenApiRouter;
+use uuid::Uuid;
+
+use crate::auth::login_hardening::ClientContext;
+use crate::scim::auth::{Actor, Caller};
+use crate::scim::render::Base;
+use crate::scim::service::Ctx;
+use crate::{HekatekeyState, Principal};
+
+/// The scope an API key (or a client-credentials token) needs to administer
+/// its own organization through this API — the role Keycloak's
+/// `realm-management` client grants.
+pub const ADMIN_SCOPE: &str = "realm-admin";
+
+/// The platform's realm.
+pub const MASTER_REALM: &str = "master";
+
+/// The Keycloak version this API answers like, in `/admin/serverinfo`
+/// (tools pick request shapes by it).
+pub const COMPATIBLE_VERSION: &str = "26.0.0";
+
+/// Every route of this API (merged into the authenticated API router).
+pub fn router() -> OpenApiRouter<HekatekeyState> {
+    let r = "/admin/realms/{realm}";
+    Routes(OpenApiRouter::new())
+        .at(
+            "/realms/master/protocol/openid-connect/token",
+            post(token::token),
+        )
+        .at("/admin/serverinfo", get(server_info))
+        .at("/admin/realms", get(realms::list).post(realms::create))
+        .at(
+            r,
+            get(realms::get).put(realms::update).delete(realms::delete),
+        )
+        // realm sessions, attack detection, keys, events
+        .only(
+            &format!("{r}/sessions/{{session}}"),
+            delete(sessions::delete),
+        )
+        .only(&format!("{r}/logout-all"), post(sessions::logout_all))
+        .only(
+            &format!("{r}/push-revocation"),
+            post(sessions::push_revocation),
+        )
+        .at(
+            &format!("{r}/attack-detection/brute-force/users"),
+            delete(attack::clear_all),
+        )
+        .only(
+            &format!("{r}/attack-detection/brute-force/users/{{id}}"),
+            get(attack::user_status).delete(attack::clear_user),
+        )
+        .at(&format!("{r}/keys"), get(keys::list))
+        .at(
+            &format!("{r}/events"),
+            get(events::list).delete(events::clear),
+        )
+        .at(
+            &format!("{r}/admin-events"),
+            get(events::list_admin).delete(events::clear),
+        )
+        .only(
+            &format!("{r}/events/config"),
+            get(events::get_config).put(events::put_config),
+        )
+        // client scopes
+        .at(
+            &format!("{r}/client-scopes"),
+            get(scopes::list).post(scopes::create),
+        )
+        .only(
+            &format!("{r}/client-scopes/{{id}}"),
+            get(scopes::get).put(scopes::update).delete(scopes::delete),
+        )
+        .at(
+            &format!("{r}/default-default-client-scopes"),
+            get(scopes::default_defaults),
+        )
+        .only(
+            &format!("{r}/default-default-client-scopes/{{id}}"),
+            put(scopes::add_default_default).delete(scopes::remove_default_default),
+        )
+        .at(
+            &format!("{r}/default-optional-client-scopes"),
+            get(scopes::default_optionals),
+        )
+        .only(
+            &format!("{r}/default-optional-client-scopes/{{id}}"),
+            put(scopes::add_default_optional).delete(scopes::remove_default_optional),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/default-client-scopes"),
+            get(scopes::client_defaults),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/default-client-scopes/{{scope}}"),
+            put(scopes::add_client_default).delete(scopes::remove_client_default),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/optional-client-scopes"),
+            get(scopes::client_optionals),
+        )
+        .only(
+            &format!("{r}/clients/{{id}}/optional-client-scopes/{{scope}}"),
+            put(scopes::add_client_optional).delete(scopes::remove_client_optional),
+        )
+        // users
+        .only(
+            &format!("{r}/users/profile"),
+            get(profile::get).put(profile::put),
+        )
+        .only(
+            &format!("{r}/users/profile/metadata"),
+            get(profile::metadata),
+        )
+        .at(
+            &format!("{r}/users/{{id}}/credentials"),
+            get(credentials::list),
+        )
+        .only(
+            &format!("{r}/users/{{id}}/credentials/{{credential}}"),
+            delete(credentials::delete),
+        )
+        .at(&format!("{r}/users"), get(users::list).post(users::create))
+        .at(&format!("{r}/users/count"), get(users::count))
+        .at(
+            &format!("{r}/users/{{id}}"),
+            get(users::get).put(users::update).delete(users::delete),
+        )
+        .at(
+            &format!("{r}/users/{{id}}/reset-password"),
+            put(users::reset_password),
+        )
+        .at(
+            &format!("{r}/users/{{id}}/execute-actions-email"),
+            put(users::execute_actions_email),
+        )
+        .at(
+            &format!("{r}/users/{{id}}/send-verify-email"),
+            put(users::send_verify_email),
+        )
+        .at(&format!("{r}/users/{{id}}/sessions"), get(users::sessions))
+        .at(&format!("{r}/users/{{id}}/logout"), post(users::logout))
+        .at(&format!("{r}/users/{{id}}/groups"), get(users::groups))
+        .at(
+            &format!("{r}/users/{{id}}/groups/count"),
+            get(users::groups_count),
+        )
+        .at(
+            &format!("{r}/users/{{id}}/groups/{{group_id}}"),
+            put(users::join_group).delete(users::leave_group),
+        )
+        .at(
+            &format!("{r}/users/{{id}}/role-mappings"),
+            get(roles::user_mappings),
+        )
+        .at(
+            &format!("{r}/users/{{id}}/role-mappings/realm"),
+            get(roles::user_realm_mappings)
+                .post(roles::add_user_realm_mappings)
+                .delete(roles::remove_user_realm_mappings),
+        )
+        .at(
+            &format!("{r}/users/{{id}}/role-mappings/realm/composite"),
+            get(roles::user_realm_effective),
+        )
+        .at(
+            &format!("{r}/users/{{id}}/role-mappings/realm/available"),
+            get(roles::user_realm_available),
+        )
+        .at(
+            &format!("{r}/users/{{id}}/role-mappings/clients/{{client}}"),
+            get(roles::user_client_mappings)
+                .post(roles::add_user_client_mappings)
+                .delete(roles::remove_user_client_mappings),
+        )
+        .at(
+            &format!("{r}/users/{{id}}/role-mappings/clients/{{client}}/composite"),
+            get(roles::user_client_effective),
+        )
+        .at(
+            &format!("{r}/users/{{id}}/role-mappings/clients/{{client}}/available"),
+            get(roles::user_client_available),
+        )
+        // groups
+        .at(
+            &format!("{r}/groups"),
+            get(groups::list).post(groups::create),
+        )
+        .at(&format!("{r}/groups/count"), get(groups::count))
+        .at(
+            &format!("{r}/groups/{{id}}"),
+            get(groups::get).put(groups::update).delete(groups::delete),
+        )
+        .at(
+            &format!("{r}/groups/{{id}}/children"),
+            get(groups::children).post(groups::create_child),
+        )
+        .at(&format!("{r}/groups/{{id}}/members"), get(groups::members))
+        .only(
+            &format!("{r}/group-by-path/{{*path}}"),
+            get(groups::by_path),
+        )
+        .at(
+            &format!("{r}/groups/{{id}}/role-mappings"),
+            get(roles::group_mappings),
+        )
+        .at(
+            &format!("{r}/groups/{{id}}/role-mappings/realm"),
+            get(roles::group_realm_mappings)
+                .post(roles::add_group_realm_mappings)
+                .delete(roles::remove_group_realm_mappings),
+        )
+        .at(
+            &format!("{r}/groups/{{id}}/role-mappings/clients/{{client}}"),
+            get(roles::group_client_mappings)
+                .post(roles::add_group_client_mappings)
+                .delete(roles::remove_group_client_mappings),
+        )
+        // realm roles
+        .at(
+            &format!("{r}/roles"),
+            get(roles::list_realm).post(roles::create_realm),
+        )
+        .at(
+            &format!("{r}/roles/{{name}}"),
+            get(roles::get_realm)
+                .put(roles::update_realm)
+                .delete(roles::delete_realm),
+        )
+        .at(
+            &format!("{r}/roles/{{name}}/composites"),
+            get(roles::realm_composites)
+                .post(roles::add_realm_composites)
+                .delete(roles::remove_realm_composites),
+        )
+        .at(
+            &format!("{r}/roles/{{name}}/users"),
+            get(roles::realm_role_users),
+        )
+        .at(
+            &format!("{r}/roles-by-id/{{id}}"),
+            get(roles::get_by_id)
+                .put(roles::update_by_id)
+                .delete(roles::delete_by_id),
+        )
+        .at(
+            &format!("{r}/roles-by-id/{{id}}/composites"),
+            get(roles::composites_by_id)
+                .post(roles::add_composites_by_id)
+                .delete(roles::remove_composites_by_id),
+        )
+        // clients
+        .at(
+            &format!("{r}/clients"),
+            get(clients::list).post(clients::create),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}"),
+            get(clients::get)
+                .put(clients::update)
+                .delete(clients::delete),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/client-secret"),
+            get(clients::get_secret).post(clients::regenerate_secret),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/service-account-user"),
+            get(clients::service_account_user),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/roles"),
+            get(roles::list_client).post(roles::create_client),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/roles/{{name}}"),
+            get(roles::get_client)
+                .put(roles::update_client)
+                .delete(roles::delete_client),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/roles/{{name}}/composites"),
+            get(roles::client_composites)
+                .post(roles::add_client_composites)
+                .delete(roles::remove_client_composites),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/roles/{{name}}/users"),
+            get(roles::client_role_users),
+        )
+        .0
+}
+
+/// Routes registered with and without a trailing slash (the admin
+/// client asks for collection paths either way).
+struct Routes(OpenApiRouter<HekatekeyState>);
+
+impl Routes {
+    fn at(self, path: &str, method: axum::routing::MethodRouter<HekatekeyState>) -> Self {
+        Routes(
+            self.0
+                .route(path, method.clone())
+                .route(&format!("{path}/"), method),
+        )
+    }
+
+    fn only(self, path: &str, method: axum::routing::MethodRouter<HekatekeyState>) -> Self {
+        Routes(self.0.route(path, method))
+    }
+}
+
+// ── errors ───────────────────────────────────────────────────────────────
+
+/// An error in Keycloak's shape.
+#[derive(Debug)]
+pub(crate) struct KcError {
+    status: StatusCode,
+    message: String,
+    /// A response already in another standard's shape (RFC 7591 client
+    /// metadata errors), sent as it is.
+    raw: Option<Box<Response>>,
+}
+
+pub(crate) type KcResult<T> = Result<T, KcError>;
+
+impl KcError {
+    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        KcError {
+            status,
+            message: message.into(),
+            raw: None,
+        }
+    }
+
+    /// Send `response` as the error.
+    pub fn raw(response: Response) -> Self {
+        KcError {
+            status: response.status(),
+            message: String::new(),
+            raw: Some(Box::new(response)),
+        }
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, message)
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, message)
+    }
+
+    pub fn forbidden() -> Self {
+        Self::new(StatusCode::FORBIDDEN, "HTTP 403 Forbidden")
+    }
+
+    pub fn not_implemented(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_IMPLEMENTED, message)
+    }
+
+    pub fn internal(context: &str, e: impl std::fmt::Display) -> Self {
+        tracing::error!(error = %e, "keycloak admin: {context}");
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "unknown_error")
+    }
+
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+}
+
+impl IntoResponse for KcError {
+    fn into_response(self) -> Response {
+        if let Some(raw) = self.raw {
+            return *raw;
+        }
+        let mut response = (
+            self.status,
+            Json(json!({ "error": self.message, "errorMessage": self.message })),
+        )
+            .into_response();
+        if self.status == StatusCode::UNAUTHORIZED {
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer realm=\"hekatekey\""),
+            );
+        }
+        response
+    }
+}
+
+impl From<crate::ApiError> for KcError {
+    fn from(e: crate::ApiError) -> Self {
+        KcError::new(e.status(), e.message().to_string())
+    }
+}
+
+impl From<hekatekey_core::Error> for KcError {
+    fn from(e: hekatekey_core::Error) -> Self {
+        match e.status_code() {
+            400 => KcError::bad_request(e.to_string()),
+            404 => KcError::not_found(e.to_string()),
+            409 => KcError::conflict(e.to_string()),
+            _ => KcError::internal("storage", e),
+        }
+    }
+}
+
+impl From<ScimError> for KcError {
+    fn from(e: ScimError) -> Self {
+        let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let message = match status {
+            StatusCode::INTERNAL_SERVER_ERROR => "unknown_error".to_string(),
+            _ => e.detail,
+        };
+        KcError::new(status, message)
+    }
+}
+
+pub(crate) fn db(context: &'static str) -> impl Fn(sqlx::Error) -> KcError {
+    move |e| KcError::internal(context, e)
+}
+
+// ── who is calling ───────────────────────────────────────────────────────
+
+/// An authenticated caller of this API.
+#[derive(Clone, Debug)]
+pub(crate) struct Admin {
+    pub principal: Principal,
+    /// A platform operator: administers every realm.
+    pub operator: bool,
+}
+
+impl FromRequestParts<HekatekeyState> for Admin {
+    type Rejection = KcError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &HekatekeyState,
+    ) -> Result<Self, KcError> {
+        let Some(principal) = parts.extensions.get::<Principal>().cloned() else {
+            return Err(KcError::new(
+                StatusCode::UNAUTHORIZED,
+                "HTTP 401 Unauthorized",
+            ));
+        };
+        let operator = match &principal {
+            Principal::User { user_id, .. } => PgAdminStore::new(state.pool.clone())
+                .is_platform_admin(*user_id)
+                .await
+                .map_err(|e| KcError::internal("checking platform operator", e))?,
+            Principal::ApiKey { .. } => false,
+            // An agent never administers identities.
+            Principal::Agent { .. } => return Err(KcError::forbidden()),
+        };
+        Ok(Admin {
+            principal,
+            operator,
+        })
+    }
+}
+
+/// A realm the caller may administer.
+#[derive(Clone, Debug)]
+pub(crate) struct Realm {
+    pub org_id: Uuid,
+    /// Its name: the slug, or the organization id.
+    pub name: String,
+}
+
+/// The realm name of an organization.
+pub(crate) fn realm_name(org_id: Uuid, slug: Option<String>) -> String {
+    slug.unwrap_or_else(|| org_id.to_string())
+}
+
+/// The organization a realm name names, if any.
+pub(crate) async fn find_realm(state: &HekatekeyState, name: &str) -> KcResult<Option<Realm>> {
+    let oidc = PgOidcStore::new(state.pool.clone());
+    if let Some(org_id) = oidc.organization_by_slug(name).await? {
+        let slug = oidc.organization_slug(org_id).await?;
+        return Ok(Some(Realm {
+            org_id,
+            name: realm_name(org_id, slug),
+        }));
+    }
+    let Ok(org_id) = Uuid::parse_str(name) else {
+        return Ok(None);
+    };
+    let exists: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT slug FROM hekatekey_organizations WHERE org_id = $1")
+            .bind(org_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db("looking up a realm"))?;
+    Ok(exists.map(|(slug,)| Realm {
+        org_id,
+        name: realm_name(org_id, slug),
+    }))
+}
+
+fn realm_not_found() -> KcError {
+    KcError::not_found("Realm not found.")
+}
+
+impl Admin {
+    /// Whether the caller administers `org_id`: `Ok(true)` yes, `Ok(false)`
+    /// it is the caller's organization but they may not, `Err` not theirs.
+    fn manages(&self, org_id: Uuid) -> Result<bool, ()> {
+        if self.operator {
+            return Ok(true);
+        }
+        if self.principal.org_id() != org_id {
+            return Err(());
+        }
+        Ok(match &self.principal {
+            Principal::User { role, .. } => role.can_manage(),
+            Principal::ApiKey { .. } => self.principal.allows(ADMIN_SCOPE),
+            Principal::Agent { .. } => false,
+        })
+    }
+
+    /// The realm `name`, if the caller administers it (404 when it is not
+    /// theirs or does not exist, 403 when it is theirs but they may not).
+    pub async fn realm(&self, state: &HekatekeyState, name: &str) -> KcResult<Realm> {
+        let realm = find_realm(state, name).await?.ok_or_else(realm_not_found)?;
+        match self.manages(realm.org_id) {
+            Ok(true) => Ok(realm),
+            Ok(false) => Err(KcError::forbidden()),
+            Err(()) => Err(realm_not_found()),
+        }
+    }
+
+    /// Whether the caller may see `org_id` in the realm list.
+    pub fn lists(&self, org_id: Uuid) -> bool {
+        matches!(self.manages(org_id), Ok(true))
+    }
+
+    /// The SCIM service context acting for this caller in `realm`.
+    pub async fn scim(
+        &self,
+        state: &HekatekeyState,
+        realm: &Realm,
+        client: ClientContext,
+    ) -> KcResult<Ctx> {
+        let settings = state.org_settings(realm.org_id).await?;
+        let actor = match &self.principal {
+            Principal::User { user_id, .. } => Actor::User(*user_id),
+            Principal::ApiKey { client_id, .. } => Actor::ApiKey(*client_id),
+            Principal::Agent { .. } => return Err(KcError::forbidden()),
+        };
+        Ok(Ctx {
+            state: state.clone(),
+            base: Base::new(settings.issuer.as_deref(), realm.org_id),
+            caller: Caller {
+                org_id: realm.org_id,
+                domain: DEFAULT_PROVISIONING_DOMAIN.to_string(),
+                read_only: false,
+                actor,
+            },
+            settings,
+            client,
+        })
+    }
+}
+
+// ── helpers ──────────────────────────────────────────────────────────────
+
+/// The absolute URL of `path` on this server, for a `Location` header.
+pub(crate) async fn absolute(state: &HekatekeyState, path: &str) -> String {
+    let base = match state.global_settings().await {
+        Ok(settings) => settings
+            .issuer
+            .clone()
+            .or_else(|| settings.auth.public_url.clone())
+            .unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    format!("{}{path}", base.trim_end_matches('/'))
+}
+
+/// 201 Created with `Location` set to `path`.
+pub(crate) async fn created(state: &HekatekeyState, path: &str) -> Response {
+    let location = absolute(state, path).await;
+    let mut response = StatusCode::CREATED.into_response();
+    if let Ok(value) = HeaderValue::from_str(&location) {
+        response.headers_mut().insert(header::LOCATION, value);
+    }
+    response
+}
+
+/// Keycloak's `first`/`max` paging over an in-memory list.
+pub(crate) fn page<T>(items: Vec<T>, first: Option<i64>, max: Option<i64>) -> Vec<T> {
+    let first = first.unwrap_or(0).max(0) as usize;
+    let max = match max {
+        Some(max) if max >= 0 => max as usize,
+        _ => usize::MAX,
+    };
+    items.into_iter().skip(first).take(max).collect()
+}
+
+/// A Keycloak search term: `*` wildcards dropped, lowercase.
+pub(crate) fn search_term(raw: &str) -> String {
+    raw.replace('*', "").trim().to_lowercase()
+}
+
+/// Milliseconds since the epoch.
+pub(crate) fn millis(at: chrono::DateTime<chrono::Utc>) -> i64 {
+    at.timestamp_millis()
+}
+
+/// The body as a JSON object (Keycloak representations are objects).
+pub(crate) fn object(body: Value) -> KcResult<serde_json::Map<String, Value>> {
+    match body {
+        Value::Object(map) => Ok(map),
+        _ => Err(KcError::bad_request("the body must be a JSON object")),
+    }
+}
+
+/// `GET /admin/serverinfo`: enough of Keycloak's for the tools that check
+/// the version before they talk.
+async fn server_info(_admin: Admin) -> Json<Value> {
+    Json(json!({
+        "systemInfo": {
+            "version": COMPATIBLE_VERSION,
+            "serverTime": chrono::Utc::now().to_rfc2822(),
+            "uptime": "0 seconds",
+            "uptimeMillis": 0
+        },
+        "profileInfo": {
+            "name": "community",
+            "disabledFeatures": [],
+            "previewFeatures": [],
+            "experimentalFeatures": []
+        },
+        "features": [],
+        "themes": {},
+        "socialProviders": [],
+        "identityProviders": [],
+        "clientImporters": [],
+        "providers": {},
+        "protocolMapperTypes": {},
+        "builtinProtocolMappers": {},
+        "clientInstallations": {},
+        "componentTypes": {},
+        "passwordPolicies": [],
+        "enums": {},
+        "cryptoInfo": {
+            "cryptoProvider": "hekatekey",
+            "supportedKeystoreTypes": [],
+            "clientSignatureSymmetricAlgorithms": [],
+            "clientSignatureAsymmetricAlgorithms": []
+        }
+    }))
+}
+
+/// A query-string boolean as clients send it (`true`, `True`, `1`, ...).
+pub(crate) fn lenient_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(
+        raw.and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        }),
+    )
+}

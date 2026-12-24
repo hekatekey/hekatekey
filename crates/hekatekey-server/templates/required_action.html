@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}{{ t["action.title"] }}{% endblock %}
+{% block content %}
+{% if action.deleted %}
+<h1 class="ws-title" id="account-deleted">{{ t["action.deleted.heading"] }}</h1>
+<p class="ws-subtitle">{{ t["action.deleted"] }}</p>
+{% else %}
+<h1 class="ws-title" id="kc-action" data-action="{{ action.alias }}">{{ t["action." ~ action.alias ~ ".heading"] }}</h1>
+{% if form.error %}<div class="ws-alert" role="alert" id="action-error">{{ form.error }}</div>{% endif %}
+<form class="ws-form" method="post" action="{{ urls.action }}">
+  <input type="hidden" name="interaction" value="{{ interaction }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  {% if action.alias == "UPDATE_PASSWORD" %}
+  <div class="ws-field">
+    <label class="ws-label" for="password-new">{{ t["action.password_new"] }}</label>
+    <input class="ws-input" id="password-new" name="password-new" type="password" autocomplete="new-password" required autofocus>
+  </div>
+  <div class="ws-field">
+    <label class="ws-label" for="password-confirm">{{ t["action.password_confirm"] }}</label>
+    <input class="ws-input" id="password-confirm" name="password-confirm" type="password" autocomplete="new-password" required>
+  </div>
+  <label class="ws-check"><input type="checkbox" id="logout-sessions" name="logout-sessions" value="on" checked> {{ t["action.logout_sessions"] }}</label>
+  {% elif action.alias == "UPDATE_PROFILE" %}
+  <div class="ws-field">
+    <label class="ws-label" for="email">{{ t["action.email"] }}</label>
+    <input class="ws-input" id="email" name="email" type="email" autocomplete="email" value="{{ profile.email }}" required>
+  </div>
+  <div class="ws-field">
+    <label class="ws-label" for="firstName">{{ t["action.first_name"] }}</label>
+    <input class="ws-input" id="firstName" name="firstName" type="text" autocomplete="given-name" value="{{ profile.firstName }}" required>
+  </div>
+  <div class="ws-field">
+    <label class="ws-label" for="lastName">{{ t["action.last_name"] }}</label>
+    <input class="ws-input" id="lastName" name="lastName" type="text" autocomplete="family-name" value="{{ profile.lastName }}" required>
+  </div>
+  {% elif action.alias == "CONFIGURE_TOTP" %}
+  <p class="ws-subtitle">{{ t["action.totp_help"] }}</p>
+  <p class="ws-code-display" id="totp-secret">{{ totp.secret }}</p>
+  <p class="ws-note"><a id="totp-url" href="{{ totp.url }}">{{ totp.url }}</a></p>
+  <div class="ws-field">
+    <label class="ws-label" for="totp">{{ t["action.totp_code"] }}</label>
+    <input class="ws-input ws-input-code" id="totp" name="totp" type="text" inputmode="numeric" autocomplete="one-time-code" required autofocus>
+  </div>
+  {% elif action.alias == "TERMS_AND_CONDITIONS" %}
+  <p class="ws-subtitle" id="terms-text">{{ t["action.terms_text"] }}</p>
+  {% elif action.alias == "delete_account" %}
+  <div class="ws-warning" id="delete-warning">{{ t["action.delete_warning"] }}</div>
+  {% endif %}
+  <div class="ws-actions">
+  {% if action.alias == "TERMS_AND_CONDITIONS" %}
+    <button class="ws-button ws-button-secondary" id="kc-decline" type="submit" name="cancel" value="on" formnovalidate>{{ t["action.decline"] }}</button>
+    <button class="ws-button" id="kc-accept" type="submit" name="accept" value="on">{{ t["action.accept"] }}</button>
+  {% else %}
+    <button class="ws-button ws-button-secondary" id="cancel-aia" type="submit" name="cancel-aia" value="true" formnovalidate>{{ t["action.cancel"] }}</button>
+    <button class="ws-button" id="kc-submit" type="submit">{% if action.alias == "delete_account" %}{{ t["action.delete_confirm"] }}{% else %}{{ t["action.submit"] }}{% endif %}</button>
+  {% endif %}
+  </div>
+</form>
+{% endif %}
+{% endblock %}

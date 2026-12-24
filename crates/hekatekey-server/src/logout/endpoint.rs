@@ -1,0 +1,766 @@
+//! The end-session endpoint (OpenID Connect RP-Initiated Logout 1.0):
+//! `GET|POST /oauth/logout`, the confirmation it asks for, and what follows.
+//!
+//! # The request
+//!
+//! Parameters (query for `GET`, form body for `POST`, §2): `id_token_hint`,
+//! `logout_hint`, `client_id`, `post_logout_redirect_uri`, `state`,
+//! `ui_locales`. Validation never refuses to let the user sign out; it
+//! decides whether the browser may be sent back to the RP afterwards:
+//!
+//! - `id_token_hint` must be an ID token this issuer signed (signature
+//!   against the published keys, `iss`); an expired one is fine (§2). Its
+//!   `aud` (or `azp`) names the client. A hint that does not verify is
+//!   ignored and makes the request unverified (§4).
+//! - `client_id`, with a hint, must be one of the hint's audiences (§2).
+//! - `post_logout_redirect_uri` is honoured only when the client is known
+//!   (from the hint or `client_id`) and the URI exactly matches one it
+//!   registered (§2, §3). Otherwise the user is never redirected: they see
+//!   the signed-out page, told why (§4).
+//! - `state` is echoed on the redirect, and only there.
+//!
+//! Any problem is shown on the pages; nothing about an unverified request
+//! is ever used to redirect (§4).
+//!
+//! # The confirmation
+//!
+//! A browser with a session is asked whether to sign out (§2: "the OP
+//! SHOULD ask the End-User whether to log out of the OP"), unless the
+//! operator enabled `logout.skipConfirmationWithIdTokenHint` and the
+//! request carries a valid `id_token_hint` whose `sid` and `sub` are this
+//! browser's session and user (and a matching `logout_hint`, if any). The
+//! pending request is stored, bound to the browser (the `hekatekey_browser`
+//! cookie), with its own CSRF token, and single-use. A browser without a
+//! session has nothing to end and goes straight on.
+//!
+//! A `POST` from an RP is cross-site, so it carries no `SameSite=Lax`
+//! cookie: the request is stored unbound and the browser is sent to
+//! `GET /oauth/logout?request=<id>`, a top-level navigation that does
+//! carry them, where it is bound and shown.
+//!
+//! # Signing out
+//!
+//! Confirming ends the browser's session: the session row is revoked, its
+//! refresh tokens stop working (those with `offline_access` too, when
+//! `logout.revokeOfflineTokens` says so), the session cookie is cleared, a
+//! `logout` audit event and a CAEP `session-revoked` event are recorded,
+//! and the back-channel worker is woken to notify every RP of the session
+//! that registered a `backchannel_logout_uri`. RPs with a
+//! `frontchannel_logout_uri` are signed out by the next page, which loads
+//! each in an iframe (with `iss` and `sid`) and then continues to the
+//! post-logout redirect URI, if any.
+
+use axum::body::Bytes;
+use axum::extract::{Form, RawQuery, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use chrono::Utc;
+use hekatekey_identity::admin::session_ref;
+use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::authorization::constant_time_eq;
+use hekatekey_identity::logout::{frontchannel_logout_url, origin_of};
+use hekatekey_identity::oauth_client::OAuthClient;
+use hekatekey_identity::oidc::verify_id_token_hint;
+use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::refresh::{FamilyRevocationReason, RefreshTokenStore};
+use hekatekey_identity::security_event::InitiatingEntity;
+use hekatekey_identity::session::SessionStore;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::token_routes::{token_config, TokenConfig};
+use crate::auth::{clear_session_cookie, cookie_value, HekatekeyState};
+use crate::oauth::interaction::{self, random_token, sha256_hex, BrowserSession, BROWSER_COOKIE};
+use crate::oauth::params::Params;
+use crate::ui::i18n::Locale;
+use crate::ui::render;
+use crate::ui::templates::Page;
+
+/// A validated end-session request, as stored while the user decides.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LogoutRequest {
+    /// The CSRF token of the confirmation form.
+    #[serde(default)]
+    pub csrf: String,
+    /// The RP, when identified (by a valid `id_token_hint` or `client_id`).
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// The verified post-logout redirect URI (never set when `problem`
+    /// is).
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub ui_locales: Vec<String>,
+    #[serde(default)]
+    pub logout_hint: Option<String>,
+    /// `sid` and `sub` of a verified `id_token_hint`.
+    #[serde(default)]
+    pub hint_sid: Option<String>,
+    #[serde(default)]
+    pub hint_sub: Option<String>,
+    /// What was wrong with the request (a UI string key), shown to the
+    /// user; the RP is then never redirected to.
+    #[serde(default)]
+    pub problem: Option<String>,
+}
+
+impl LogoutRequest {
+    fn fail(&mut self, key: &str) {
+        if self.problem.is_none() {
+            self.problem = Some(key.to_string());
+        }
+        self.redirect_uri = None;
+    }
+
+    /// Where the browser goes after signing out, with `state` (§2, §3).
+    fn redirect_target(&self) -> Option<String> {
+        let uri = self.redirect_uri.as_deref()?;
+        let mut params = Vec::new();
+        if let Some(state) = &self.state {
+            params.push(("state", state.as_str()));
+        }
+        Some(crate::oauth::append_query(uri, &params))
+    }
+}
+
+/// Validate the end-session parameters (see the module doc comment).
+pub(crate) async fn parse_request(
+    state: &HekatekeyState,
+    config: &TokenConfig,
+    params: &Params,
+) -> Result<LogoutRequest, Response> {
+    let mut request = LogoutRequest {
+        csrf: random_token(),
+        ..LogoutRequest::default()
+    };
+    if params.first_repeated(&[]).is_some() {
+        request.fail("logout.problem.invalid_request");
+    }
+    let get = |name: &str| {
+        params
+            .get(name)
+            .ok()
+            .flatten()
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    request.ui_locales = get("ui_locales")
+        .unwrap_or_default()
+        .split(' ')
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .collect();
+    request.state = get("state").filter(|v| v.len() <= 2048);
+    request.logout_hint = get("logout_hint").filter(|v| v.len() <= 320);
+
+    // id_token_hint: signed by this issuer (expired is fine).
+    let mut hint_audience: Option<hekatekey_identity::token::Audience> = None;
+    let mut hint_azp: Option<String> = None;
+    if let Some(hint) = get("id_token_hint") {
+        let jwks = state
+            .tokens
+            .jwks()
+            .await
+            .map_err(|e| crate::internal_error("loading the key set", e).into_response())?;
+        match verify_id_token_hint(&hint, &jwks, &config.issuer) {
+            Ok(claims) => {
+                request.hint_sub = Some(claims.sub);
+                request.hint_sid = claims.sid;
+                hint_audience = Some(claims.aud);
+                hint_azp = claims.azp;
+            }
+            Err(_) => request.fail("logout.problem.invalid_hint"),
+        }
+    }
+
+    // The client: client_id, which must agree with the hint; or the hint's.
+    let client_param = get("client_id");
+    let client_id = match (&client_param, &hint_audience) {
+        (Some(id), Some(audience)) => {
+            if audience.contains(id) {
+                Some(id.clone())
+            } else {
+                request.fail("logout.problem.client_mismatch");
+                None
+            }
+        }
+        (Some(id), None) => Some(id.clone()),
+        (None, Some(hekatekey_identity::token::Audience::One(aud))) => Some(aud.clone()),
+        (None, Some(hekatekey_identity::token::Audience::Many(auds))) => {
+            hint_azp.filter(|azp| auds.contains(azp))
+        }
+        (None, None) => None,
+    };
+    let client = match client_id {
+        None => None,
+        Some(id) => match crate::clients::lookup_client(state, &id, None).await {
+            Ok(client) => Some(client),
+            Err(_) => {
+                request.fail("logout.problem.unknown_client");
+                None
+            }
+        },
+    };
+    request.client_id = client.as_ref().map(|c| c.client_id.clone());
+
+    // post_logout_redirect_uri: exactly one the identified client registered.
+    if let Some(uri) = get("post_logout_redirect_uri") {
+        match &client {
+            _ if request.problem.is_some() => {}
+            None => request.fail("logout.problem.unverified_redirect"),
+            Some(client) if client.post_logout_redirect_uri_matches(&uri) => {
+                request.redirect_uri = Some(uri);
+            }
+            Some(_) => request.fail("logout.problem.unregistered_redirect"),
+        }
+    }
+    Ok(request)
+}
+
+fn not_configured() -> Response {
+    crate::ApiError::new(
+        StatusCode::NOT_FOUND,
+        "OpenID Connect is not configured on this deployment: set the `issuer` or `publicUrl` setting",
+    )
+    .into_response()
+}
+
+fn is_form(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/x-www-form-urlencoded"))
+}
+
+/// The end-session endpoint, `GET` (RP-Initiated Logout §2).
+#[utoipa::path(get, path = "/oauth/logout", security(()), tag = "oauth",
+    params(("id_token_hint" = Option<String>, Query, description = "An ID token this server issued (expired is fine)"),
+           ("logout_hint" = Option<String>, Query, description = "The account to sign out (email)"),
+           ("client_id" = Option<String>, Query, description = "The RP"),
+           ("post_logout_redirect_uri" = Option<String>, Query, description = "A registered post-logout redirect URI"),
+           ("state" = Option<String>, Query, description = "Returned unchanged on the redirect"),
+           ("ui_locales" = Option<String>, Query, description = "Preferred languages"),
+           ("request" = Option<String>, Query, description = "A request stored by a POST to this endpoint")),
+    responses((status = 200, description = "The confirmation page, or the signed-out page"),
+              (status = 303, description = "To the post-logout redirect URI (no session to end)")))]
+pub async fn logout_get(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let params = Params::parse(query.unwrap_or_default().as_bytes());
+    let Some(config) = (match token_config(&state, None).await {
+        Ok(config) => config,
+        Err(e) => return e.into_response(),
+    }) else {
+        return not_configured();
+    };
+    // A request a POST stored, picked up by the browser it redirected.
+    if let (Ok(Some(id)), 1) = (params.get("request"), params.pairs().len()) {
+        let locale = render::locale_for(&headers, &[], None);
+        let Ok(id) = Uuid::parse_str(id) else {
+            return expired_page(&state, &headers, locale).await;
+        };
+        let row = match state.logout.store.open_request(id, Utc::now()).await {
+            Ok(Some(row)) if row.browser_hash.is_none() => row,
+            Ok(_) => return expired_page(&state, &headers, locale).await,
+            Err(e) => return crate::internal_error("loading a logout request", e).into_response(),
+        };
+        let request: LogoutRequest = serde_json::from_value(row.state).unwrap_or_default();
+        return present(&state, &headers, &client_ctx, &config, request, Some(id)).await;
+    }
+    let request = match parse_request(&state, &config, &params).await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    present(&state, &headers, &client_ctx, &config, request, None).await
+}
+
+/// The end-session endpoint, `POST` with a form body (§2). The request is
+/// stored and the browser redirected to `GET /oauth/logout?request=…`
+/// (see the module doc comment).
+#[utoipa::path(post, path = "/oauth/logout", security(()), tag = "oauth",
+    request_body(content = String, content_type = "application/x-www-form-urlencoded"),
+    responses((status = 303, description = "To the confirmation page")))]
+pub async fn logout_post(
+    State(state): State<HekatekeyState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(config) = (match token_config(&state, None).await {
+        Ok(config) => config,
+        Err(e) => return e.into_response(),
+    }) else {
+        return not_configured();
+    };
+    let params = if is_form(&headers) {
+        Params::parse(&body)
+    } else {
+        Params::default()
+    };
+    let mut request = match parse_request(&state, &config, &params).await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    if !is_form(&headers) {
+        request.fail("logout.problem.invalid_request");
+    }
+    let settings = match state.global_settings().await {
+        Ok(settings) => settings,
+        Err(e) => return e.into_response(),
+    };
+    let id = Uuid::new_v4();
+    let document = serde_json::to_value(&request).unwrap_or(Value::Null);
+    if let Err(e) = state
+        .logout
+        .store
+        .create_request(
+            id,
+            None,
+            &document,
+            Utc::now() + settings.logout.request_ttl,
+        )
+        .await
+    {
+        return crate::internal_error("storing a logout request", e).into_response();
+    }
+    crate::oauth::see_other(&format!(
+        "{}?request={id}",
+        config.endpoint_url("/oauth/logout")
+    ))
+}
+
+/// Whether a verified hint names `session` and its user (and a
+/// `logout_hint`, if any, the user's email).
+async fn hint_names_session(
+    state: &HekatekeyState,
+    request: &LogoutRequest,
+    session: &BrowserSession,
+) -> bool {
+    if request.problem.is_some() {
+        return false;
+    }
+    let sid_matches =
+        request.hint_sid.as_deref() == Some(session_ref(session.session_id).to_string().as_str());
+    if !sid_matches {
+        return false;
+    }
+    let sub_matches = match (&request.hint_sub, &request.client_id) {
+        (Some(sub), Some(client_id)) => {
+            match (
+                crate::clients::lookup_client(state, client_id, None).await,
+                state.oauth.subject_resolver().await,
+            ) {
+                (Ok(client), Ok(subjects)) => {
+                    subjects.subject_for(&client, session.user_id) == *sub
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    };
+    if !sub_matches {
+        return false;
+    }
+    match &request.logout_hint {
+        None => true,
+        Some(hint) => state
+            .orgs
+            .get_user(session.user_id)
+            .await
+            .is_ok_and(|user| user.email.eq_ignore_ascii_case(hint)),
+    }
+}
+
+/// Show a validated request: straight on without a session (or when the
+/// policy lets a matching hint skip the question), else the confirmation.
+async fn present(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    client_ctx: &ClientContext,
+    config: &TokenConfig,
+    request: LogoutRequest,
+    stored: Option<Uuid>,
+) -> Response {
+    let locale = render::locale_for(headers, &request.ui_locales, None);
+    let settings = match state.global_settings().await {
+        Ok(settings) => settings,
+        Err(e) => return e.into_response(),
+    };
+    if let Some(id) = stored {
+        // The POSTed request is used up either way.
+        let _ = state.logout.store.complete_request(id, Utc::now()).await;
+    }
+    let browser = match interaction::browser_session(state, headers).await {
+        Ok(browser) => browser,
+        Err(e) => return e.into_response(),
+    };
+    let client = client_of(state, &request).await;
+    let Some(session) = browser else {
+        // Nothing to end.
+        return finish(state, config, &request, client.as_ref(), None, locale).await;
+    };
+    if settings.logout.skip_confirmation_with_id_token_hint
+        && hint_names_session(state, &request, &session).await
+    {
+        let ended = end_session(
+            state,
+            client_ctx,
+            &session,
+            request.client_id.as_deref(),
+            settings.logout.revoke_offline_tokens,
+        )
+        .await;
+        return finish(
+            state,
+            config,
+            &request,
+            client.as_ref(),
+            Some(ended),
+            locale,
+        )
+        .await;
+    }
+    // Ask. Store the request, bound to this browser.
+    let (secret, binding_cookie) =
+        interaction::browser_binding(headers, settings.auth.secure_cookies);
+    let id = Uuid::new_v4();
+    let document = serde_json::to_value(&request).unwrap_or(Value::Null);
+    if let Err(e) = state
+        .logout
+        .store
+        .create_request(
+            id,
+            Some(&sha256_hex(&secret)),
+            &document,
+            Utc::now() + settings.logout.request_ttl,
+        )
+        .await
+    {
+        return crate::internal_error("storing a logout request", e).into_response();
+    }
+    let org = Some(session.org_id);
+    let email = state
+        .orgs
+        .get_user(session.user_id)
+        .await
+        .map(|user| user.email)
+        .unwrap_or_default();
+    let base = render::base_path(state).await;
+    let problem = problem_text(state, org, locale, request.problem.as_deref()).await;
+    let response = render::render_page(
+        state,
+        org,
+        locale,
+        Page::Logout,
+        json!({
+            "interaction": id.to_string(),
+            "csrf": request.csrf,
+            "client": client.as_ref().map(|c| crate::oauth::pages::client_context(c, locale)),
+            "user": { "email": email },
+            "problem": problem,
+            "urls": { "action": format!("{base}/oauth/logout/confirm") },
+        }),
+        StatusCode::OK,
+    )
+    .await;
+    interaction::with_cookies(response, binding_cookie.into_iter().collect())
+}
+
+async fn client_of(state: &HekatekeyState, request: &LogoutRequest) -> Option<OAuthClient> {
+    match &request.client_id {
+        Some(id) => crate::clients::lookup_client(state, id, None).await.ok(),
+        None => None,
+    }
+}
+
+async fn problem_text(
+    state: &HekatekeyState,
+    org: Option<Uuid>,
+    locale: Locale,
+    key: Option<&str>,
+) -> Option<String> {
+    let key = key?;
+    let strings = crate::ui::i18n::strings(
+        locale,
+        &[
+            &render::theme_for(state, None).await.text,
+            &render::theme_for(state, org).await.text,
+        ],
+    );
+    strings.get(key).cloned()
+}
+
+async fn expired_page(state: &HekatekeyState, headers: &HeaderMap, locale: Locale) -> Response {
+    render::error_page(
+        state,
+        headers,
+        None,
+        locale,
+        "invalid_request",
+        "logout.expired",
+    )
+    .await
+}
+
+/// The confirmation form's fields.
+#[derive(Deserialize)]
+pub struct ConfirmForm {
+    pub interaction: Uuid,
+    pub csrf: String,
+    /// `confirm` or `cancel`.
+    #[serde(default)]
+    pub decision: Option<String>,
+}
+
+/// The confirmation form's answer.
+#[utoipa::path(post, path = "/oauth/logout/confirm", security(()), tag = "oauth",
+    request_body(content = String, content_type = "application/x-www-form-urlencoded"),
+    responses((status = 200, description = "Signed out (or the front-channel page), or still signed in"),
+              (status = 303, description = "To the post-logout redirect URI"),
+              (status = 400, description = "Expired or not this browser's request")))]
+pub async fn logout_confirm(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    Form(form): Form<ConfirmForm>,
+) -> Response {
+    let fallback_locale = render::locale_for(&headers, &[], None);
+    let Some(config) = (match token_config(&state, None).await {
+        Ok(config) => config,
+        Err(e) => return e.into_response(),
+    }) else {
+        return not_configured();
+    };
+    let row = match state
+        .logout
+        .store
+        .open_request(form.interaction, Utc::now())
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return expired_page(&state, &headers, fallback_locale).await,
+        Err(e) => return crate::internal_error("loading a logout request", e).into_response(),
+    };
+    let presented = cookie_value(&headers, BROWSER_COOKIE).map(sha256_hex);
+    let bound = match (&row.browser_hash, &presented) {
+        (Some(expected), Some(presented)) => {
+            constant_time_eq(expected.as_bytes(), presented.as_bytes())
+        }
+        _ => false,
+    };
+    let request: LogoutRequest = serde_json::from_value(row.state).unwrap_or_default();
+    if !bound || !constant_time_eq(request.csrf.as_bytes(), form.csrf.as_bytes()) {
+        return expired_page(&state, &headers, fallback_locale).await;
+    }
+    match state
+        .logout
+        .store
+        .complete_request(form.interaction, Utc::now())
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return expired_page(&state, &headers, fallback_locale).await,
+        Err(e) => return crate::internal_error("completing a logout request", e).into_response(),
+    }
+    let locale = render::locale_for(&headers, &request.ui_locales, None);
+    let client = client_of(&state, &request).await;
+    let browser = match interaction::browser_session(&state, &headers).await {
+        Ok(browser) => browser,
+        Err(e) => return e.into_response(),
+    };
+    if form.decision.as_deref() == Some("cancel") {
+        let org = browser.as_ref().map(|s| s.org_id);
+        return render::render_page(
+            &state,
+            org,
+            locale,
+            Page::LoggedOut,
+            json!({
+                "cancelled": true,
+                "problem": null,
+                "client": client.as_ref().map(|c| crate::oauth::pages::client_context(c, locale)),
+            }),
+            StatusCode::OK,
+        )
+        .await;
+    }
+    let settings = match state.global_settings().await {
+        Ok(settings) => settings,
+        Err(e) => return e.into_response(),
+    };
+    let ended = match &browser {
+        Some(session) => Some(
+            end_session(
+                &state,
+                &client_ctx,
+                session,
+                request.client_id.as_deref(),
+                settings.logout.revoke_offline_tokens,
+            )
+            .await,
+        ),
+        None => None,
+    };
+    finish(&state, &config, &request, client.as_ref(), ended, locale).await
+}
+
+/// A session this endpoint ended.
+pub(crate) struct EndedSession {
+    pub session_id: Uuid,
+    pub org_id: Uuid,
+    /// The RPs that signed in through it.
+    pub clients: Vec<String>,
+}
+
+/// End `session` (see the module doc comment). Failures after the session
+/// row is revoked are logged, never returned: the user is signed out.
+pub(crate) async fn end_session(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    session: &BrowserSession,
+    initiating_client: Option<&str>,
+    revoke_offline: bool,
+) -> EndedSession {
+    let clients = state
+        .logout
+        .store
+        .clients_of_session(session.session_id)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "listing the session's clients");
+            Vec::new()
+        });
+    if let Err(e) = state.sessions.revoke_session(session.session_id).await {
+        tracing::error!(error = %e, "ending the session at the end-session endpoint");
+    }
+    // Back-Channel Logout §2.7: the session's refresh tokens die with it
+    // (they are bound to it; this makes it explicit), offline ones only by
+    // policy.
+    if let Err(e) = state
+        .tokens
+        .refresh_store()
+        .revoke_families_for_session(session.session_id, FamilyRevocationReason::SessionEnded)
+        .await
+    {
+        tracing::error!(error = %e, "revoking the session's refresh tokens");
+    }
+    if revoke_offline {
+        if let Err(e) = state
+            .logout
+            .store
+            .revoke_offline_families(session.session_id)
+            .await
+        {
+            tracing::error!(error = %e, "revoking the session's offline refresh tokens");
+        }
+    }
+    login_hardening::record(
+        state,
+        client_ctx
+            .event(AuditEventType::Logout)
+            .org(session.org_id)
+            .actor_user(session.user_id)
+            .metadata(json!({
+                "via": "end_session_endpoint",
+                "clientId": initiating_client,
+                "sid": session_ref(session.session_id).to_string(),
+            })),
+    )
+    .await;
+    crate::ssf::events::session_revoked(
+        state,
+        session.user_id,
+        session.org_id,
+        session.session_id,
+        InitiatingEntity::User,
+        "Signed out at the end-session endpoint",
+    )
+    .await;
+    super::wake(state);
+    EndedSession {
+        session_id: session.session_id,
+        org_id: session.org_id,
+        clients,
+    }
+}
+
+/// After signing out (or with nothing to sign out of): the front-channel
+/// page when RPs of the ended session registered a front-channel logout
+/// URI, else the redirect to the RP, else the signed-out page.
+async fn finish(
+    state: &HekatekeyState,
+    config: &TokenConfig,
+    request: &LogoutRequest,
+    client: Option<&OAuthClient>,
+    ended: Option<EndedSession>,
+    locale: Locale,
+) -> Response {
+    let secure = state
+        .global_settings()
+        .await
+        .map(|s| s.auth.clone())
+        .unwrap_or_default();
+    let cookies: Vec<HeaderValue> = if ended.is_some() {
+        vec![
+            clear_session_cookie(&secure),
+            super::session::clear_browser_state_cookie(&secure),
+            crate::keycloak::login_status::clear_session_cookie(&secure),
+        ]
+    } else {
+        Vec::new()
+    };
+    let org = ended
+        .as_ref()
+        .map(|e| e.org_id)
+        .or_else(|| client.and_then(|c| c.org_id));
+    let mut frames: Vec<String> = Vec::new();
+    if let Some(ended) = &ended {
+        let sid = session_ref(ended.session_id).to_string();
+        for client_id in &ended.clients {
+            let Ok(rp) = crate::clients::lookup_client(state, client_id, None).await else {
+                continue;
+            };
+            if let Some(uri) = &rp.metadata.frontchannel_logout_uri {
+                frames.push(frontchannel_logout_url(uri, &config.issuer, &sid));
+            }
+        }
+    }
+    let target = request.redirect_target();
+    let problem = problem_text(state, org, locale, request.problem.as_deref()).await;
+    let client_json = client.map(|c| crate::oauth::pages::client_context(c, locale));
+    let response = if !frames.is_empty() {
+        let origins: Vec<String> = frames.iter().filter_map(|f| origin_of(f)).collect();
+        render::render_frontchannel_page(
+            state,
+            org,
+            locale,
+            json!({
+                "cancelled": false,
+                "problem": problem,
+                "client": client_json,
+                "frontchannel": { "frames": frames, "continue": target },
+            }),
+            &origins,
+        )
+        .await
+    } else if let Some(target) = target {
+        crate::oauth::see_other(&target)
+    } else {
+        render::render_page(
+            state,
+            org,
+            locale,
+            Page::LoggedOut,
+            json!({ "cancelled": false, "problem": problem, "client": client_json }),
+            StatusCode::OK,
+        )
+        .await
+    };
+    interaction::with_cookies(response, cookies)
+}

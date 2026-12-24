@@ -1,0 +1,46 @@
+spec: RFC 7638
+title: JSON Web Key (JWK) Thumbprint
+version: RFC 7638
+date: 2015-09
+source_url: https://www.rfc-editor.org/rfc/rfc7638.txt
+requirements:
+- id: rfc7638-3.3-a
+  spec: RFC 7638
+  section: '3.3'
+  level: MUST
+  role: jwt_issuer
+  requirement: When computing a JWK thumbprint, represent member names/values without JSON escaping.
+  quote: Characters in member names and member values MUST be represented without being escaped.
+  testable: true
+  ui: false
+  notes: 'Applies wherever the server computes thumbprints: kid derivation, DPoP ''jkt'' / cnf.jkt, dpop_jkt authorization parameter. Thumbprint = H(UTF-8 of JSON with only required members, lexicographically ordered, no whitespace) per Section 3 (procedure is not keyword-marked).'
+- id: rfc7638-3.3-b
+  spec: RFC 7638
+  section: '3.3'
+  level: MUST
+  role: jwt_verifier
+  requirement: When verifying a thumbprint (e.g. DPoP jkt / dpop_jkt), compute it with the canonical form (required members only, lexicographic order, no whitespace, unescaped).
+  quote: Characters in member names and member values MUST be represented without being escaped.
+  testable: true
+  ui: false
+  notes: 'Test: DPoP proof whose jwk has extra members (kid, alg, use) must still match the jkt computed from required members only.'
+- id: rfc7638-3.3-c
+  spec: RFC 7638
+  section: '3.3'
+  level: MUST
+  role: jwt_issuer
+  requirement: Lexicographically order members of nested JSON object values in the thumbprint input.
+  quote: If the JWK key type uses members whose values are themselves JSON objects, then the members of those objects MUST likewise be lexicographically ordered.
+  testable: false
+  ui: false
+  notes: No currently registered key type uses nested objects; not testable today.
+- id: rfc7638-3.3-d
+  spec: RFC 7638
+  section: '3.3'
+  level: MUST
+  role: jwt_issuer
+  requirement: Represent integer JSON number members without fraction or exponent in the thumbprint input.
+  quote: If the JWK key type uses members whose values are JSON numbers, and if those numbers are integers, then they MUST be represented as a JSON number as defined in Section 6 of [RFC7159] without including a fraction part or exponent part.
+  testable: false
+  ui: false
+  notes: No currently registered key type uses JSON numbers; not testable today.

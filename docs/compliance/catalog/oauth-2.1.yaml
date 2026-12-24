@@ -1,0 +1,2407 @@
+spec: draft-ietf-oauth-v2-1-16
+title: The OAuth 2.1 Authorization Framework
+version: draft-ietf-oauth-v2-1-16
+date: '2026-09-03'
+source_url: https://datatracker.ietf.org/doc/draft-ietf-oauth-v2-1/16/
+notes: Implicit and ROPC grants are not defined in OAuth 2.1 (Section 10, 10.1); no entries. Section 6 (extensibility rules for spec authors) and Section 9 (TODO placeholder) contain no AS requirements. Client-only requirements omitted unless the AS enforces them.
+requirements:
+- id: oauth-2.1-1.4-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '1.4'
+  level: MUST
+  role: authorization_server
+  requirement: Keep access tokens (and confidential token attributes) confidential in transit and storage; share only among AS, intended RSs and the client.
+  quote: Access tokens (as well as any confidential access token attributes) MUST be kept confidential in transit and storage
+  testable: false
+  ui: false
+  notes: deployment
+- id: oauth-2.1-1.4-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: '1.4'
+  level: MUST
+  role: authorization_server
+  requirement: Ensure access tokens cannot be generated, modified, or guessed by unauthorized parties.
+  quote: The authorization server MUST ensure that access tokens cannot be generated, modified, or guessed to produce valid access tokens by unauthorized parties.
+  testable: true
+  ui: false
+  notes: 'Test: tampered/forged/random tokens rejected at introspection and RS helper.'
+- id: oauth-2.1-1.4.1-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 1.4.1
+  level: MAY
+  role: authorization_server
+  requirement: May fully or partially ignore the requested scope based on policy or resource owner instructions.
+  quote: The authorization server MAY fully or partially ignore the scope requested by the client, based on the authorization server policy or the resource owner's instructions.
+  testable: true
+  ui: false
+  notes: 'optional feature: scope down-scoping'
+- id: oauth-2.1-1.4.1-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 1.4.1
+  level: MUST
+  role: authorization_server
+  requirement: Include the scope parameter in the token response whenever the issued scope differs from the requested scope.
+  quote: If the issued access token scope is different from the one requested by the client, the authorization server MUST include the scope response parameter in the token response (Section 3.2.3) to inform the client of the actual scope granted.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-1.4.1-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 1.4.1
+  level: MUST
+  role: authorization_server
+  requirement: When scope is omitted, either apply a pre-defined default scope or fail the request with invalid_scope.
+  quote: If the client omits the scope parameter when requesting authorization, the authorization server MUST either process the request using a pre-defined default value or fail the request indicating an invalid scope.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-1.4.1-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: 1.4.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Document scope requirements and the default scope value.
+  quote: The authorization server SHOULD document its scope requirements and default value (if defined).
+  testable: false
+  ui: false
+  notes: documentation
+- id: oauth-2.1-1.4.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 1.4.2
+  level: MUST
+  role: resource_server
+  requirement: Protect client-to-resource-server communication with confidentiality and integrity (TLS).
+  quote: To protect against access token disclosure, the communication interaction between the client and the resource server MUST utilize confidentiality and integrity protection as described in Section 1.5.
+  testable: false
+  ui: false
+  notes: deployment
+- id: oauth-2.1-1.4.2-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 1.4.2
+  level: MUST
+  role: authorization_server
+  requirement: Make reference (opaque) bearer tokens infeasible to guess (e.g. long cryptographically random strings).
+  quote: If a bearer token is a reference to authorization information, such references MUST be infeasible for an attacker to guess, such as using a sufficiently long cryptographically random string.
+  testable: true
+  ui: false
+  notes: 'Test: entropy/length heuristics of opaque tokens.'
+- id: oauth-2.1-1.4.2-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 1.4.2
+  level: MUST
+  role: authorization_server
+  requirement: Integrity-protect self-contained bearer tokens so they cannot be modified.
+  quote: If a bearer token uses an encoding mechanism to contain the authorization information in the token itself, the access token MUST use integrity protection sufficient to prevent the token from being modified.
+  testable: true
+  ui: false
+  notes: 'Test: JWT access tokens are signed (alg != none); modified tokens rejected.'
+- id: oauth-2.1-1.4.3-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 1.4.3
+  level: SHOULD
+  role: authorization_server
+  requirement: Support sender-constrained access tokens (DPoP or mTLS).
+  quote: Authorization and resource servers SHOULD use mechanisms for sender-constraining access tokens, such as OAuth Demonstration of Proof of Possession (DPoP) [RFC9449] or Mutual TLS for OAuth 2.0 [RFC8705].
+  testable: true
+  ui: false
+  notes: Also applies to RS helper.
+- id: oauth-2.1-1.4.3-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 1.4.3
+  level: RECOMMENDED
+  role: resource_server
+  requirement: Use end-to-end TLS between client and resource server.
+  quote: It is RECOMMENDED to use end-to-end TLS between the client and the resource server.
+  testable: false
+  ui: false
+  notes: deployment
+- id: oauth-2.1-1.5-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '1.5'
+  level: MUST
+  role: authorization_server
+  requirement: Use TLS (communication authentication, integrity, confidentiality) to protect credentials and tokens.
+  quote: Implementations MUST use a mechanism to provide communication authentication, integrity and confidentiality such as Transport-Layer Security [RFC9846], to protect the exchange of clear-text credentials and tokens either in the content or in header fields from eavesdropping which enables replay
+  testable: false
+  ui: false
+  notes: deployment
+- id: oauth-2.1-1.5-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: '1.5'
+  level: MUST
+  role: authorization_server
+  requirement: Expose all OAuth protocol URLs (issuer, endpoints, metadata) with the https scheme; only loopback redirect URIs may use http.
+  quote: All the OAuth protocol URLs (URLs exposed by the AS, RS and Client) MUST use the https scheme except for loopback interface redirect URIs, which MAY use the http scheme.
+  testable: true
+  ui: false
+  notes: 'Test: all endpoint URLs in AS metadata are https; non-loopback http redirect URIs rejected at registration.'
+- id: oauth-2.1-1.5-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: '1.5'
+  level: MUST
+  role: authorization_server
+  requirement: Validate TLS certificates per RFC 9110 Section 4.3.4 on outbound https requests.
+  quote: When using https, TLS certificates MUST be checked according to Section 4.3.4 of [RFC9110].
+  testable: true
+  ui: false
+  notes: Applies when the AS fetches remote resources (jwks_uri, request_uri, client ID metadata documents).
+- id: oauth-2.1-1.5-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: '1.5'
+  level: MAY
+  role: authorization_server
+  requirement: May support additional transport-layer security mechanisms.
+  quote: Implementations MAY also support additional transport-layer security mechanisms that meet their security requirements.
+  testable: false
+  ui: false
+  notes: deployment
+- id: oauth-2.1-1.7.1-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 1.7.1
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not assume received parameter values fit a particular length (handle long values gracefully).
+  quote: Implementations MUST NOT assume that a value they receive fits within a particular length.
+  testable: true
+  ui: false
+  notes: 'Test: long state/client_id/code_verifier do not cause 5xx or truncation.'
+- id: oauth-2.1-1.7.1-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 1.7.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Document the length of values the AS issues (client_id, codes, tokens).
+  quote: The party that issues a value SHOULD document its length
+  testable: false
+  ui: false
+  notes: documentation
+- id: oauth-2.1-1.7.1-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 1.7.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Take carrier limits into account when sizing issued values (e.g. authorization codes in redirect query strings).
+  quote: and SHOULD take into account the limits of the components that will carry it.
+  testable: true
+  ui: false
+  notes: 'Test: authorization response redirect URL stays within 8000 octets.'
+- id: oauth-2.1-1.7.1-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: 1.7.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Support parameter values long enough for requests up to the 8000-octet request-line length.
+  quote: Implementations SHOULD support parameter values long enough that requests remain within the 8000-octet request-line length recommended by Section 3 of [RFC9112].
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Client registration must capture the client type, grant-specific details (e.g. redirect URIs) and any AS-required information.
+  quote: 'Client registration MUST include:'
+  testable: true
+  ui: false
+  notes: 'AS enforcement of client requirement; list items: client type, client details needed by the grant type (e.g. redirect URIs), other AS-required info.'
+- id: oauth-2.1-2.1-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '2.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: Consider confidence in the client's identity when allowing sensitive operations (e.g. client_credentials) and consent prompting frequency.
+  quote: Authorization servers SHOULD consider the level of confidence in a client's identity when deciding whether they allow a client access to more sensitive resources and operations such as the Client Credentials grant type and how often to prompt the user for consent.
+  testable: false
+  ui: false
+  notes: policy
+- id: oauth-2.1-2.1-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: '2.1'
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Do not treat a single client_id as more than one client type.
+  quote: A single client_id SHOULD NOT be treated as more than one type of client.
+  testable: true
+  ui: false
+  notes: 'Test: registration stores exactly one client type per client_id.'
+- id: oauth-2.1-2.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '2.2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never accept the client identifier alone as client authentication.
+  quote: The client identifier is not a secret; it is exposed to the resource owner and MUST NOT be used alone for client authentication.
+  testable: true
+  ui: false
+  notes: 'AS enforcement of client requirement; Test: confidential client sending only client_id gets invalid_client.'
+- id: oauth-2.1-2.2-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: '2.2'
+  level: SHOULD
+  role: authorization_server
+  requirement: When supporting externally-issued client identifiers, take precautions against clients impersonating resource owners (Section 7.4).
+  quote: If the authorization server supports clients with client identifiers issued by parties other than the authorization server, the authorization server SHOULD take precautions to avoid clients impersonating resource owners as described in Section 7.4.
+  testable: true
+  ui: false
+  notes: only if external client IDs (e.g. CIMD) supported
+- id: oauth-2.1-2.3-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '2.3'
+  level: MUST
+  role: authorization_server
+  requirement: Require redirect URIs to be absolute URIs.
+  quote: The redirect URI MUST be an absolute URI as defined by Section 4.3 of [RFC3986].
+  testable: true
+  ui: false
+  notes: 'AS enforcement of client requirement; Test: relative redirect URI rejected at registration.'
+- id: oauth-2.1-2.3-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: '2.3'
+  level: MUST
+  role: authorization_server
+  requirement: Retain any registered query component of the redirect URI when adding response parameters.
+  quote: The redirect URI MAY include a query string component (Appendix C.1), which MUST be retained when adding additional query parameters.
+  testable: true
+  ui: false
+  notes: 'Test: redirect URI with ?foo=bar keeps foo=bar in authorization response.'
+- id: oauth-2.1-2.3-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: '2.3'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject redirect URIs containing a fragment component.
+  quote: The redirect URI MUST NOT include a fragment component.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oauth-2.1-2.3.1-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 2.3.1
+  level: MUST
+  role: authorization_server
+  requirement: Require clients to register their complete redirect URI including path.
+  quote: Authorization servers MUST require clients to register their complete redirect URI (including the path component).
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-2.3.1-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 2.3.1
+  level: MUST
+  role: authorization_server
+  requirement: Reject authorization requests whose redirect URI does not exactly match a registered one (port excepted for loopback).
+  quote: Authorization servers MUST reject authorization requests that specify a redirect URI that doesn't exactly match one that was registered, with an exception for loopback redirects, where an exact match is required except for the port URI component
+  testable: true
+  ui: false
+  notes: 'Test: prefix/suffix/case/trailing-slash/extra-query variants rejected.'
+- id: oauth-2.1-2.3.1-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 2.3.1
+  level: MAY
+  role: authorization_server
+  requirement: May allow registration of multiple redirect URIs.
+  quote: The authorization server MAY allow the client to register multiple redirect URIs.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oauth-2.1-2.3.1-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: 2.3.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Enforce reverse-domain-name private-use URI schemes for native app redirect URIs.
+  quote: For private-use URI scheme-based redirect URIs, authorization servers SHOULD enforce the requirement in Section 8.4.3 that clients use schemes that are reverse domain name based.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-2.3.1-e
+  spec: draft-ietf-oauth-v2-1-16
+  section: 2.3.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Reject private-use URI schemes that contain no period character.
+  quote: At a minimum, any private-use URI scheme that doesn't contain a period character (.) SHOULD be rejected.
+  testable: true
+  ui: false
+  notes: 'Test: myapp:/cb rejected, com.example.app:/cb accepted.'
+- id: oauth-2.1-2.3.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 2.3.2
+  level: MUST
+  role: authorization_server
+  requirement: Require the redirect_uri parameter when the client has multiple registered redirect URIs.
+  quote: If multiple redirect URIs have been registered to a client, the client MUST include a redirect URI with the authorization request using the redirect_uri request parameter (Section 4.1.1).
+  testable: true
+  ui: true
+  notes: AS enforcement of client requirement; error shown to user, no redirect.
+- id: oauth-2.1-2.3.5-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 2.3.5
+  level: SHOULD
+  role: authorization_server
+  requirement: Inform the resource owner when the redirect URI is missing, invalid or mismatching.
+  quote: If an authorization request fails validation due to a missing, invalid, or mismatching redirect URI, the authorization server SHOULD inform the resource owner of the error
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-2.3.5-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 2.3.5
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never automatically redirect to an invalid/mismatching redirect URI.
+  quote: and MUST NOT automatically redirect the user agent to the invalid redirect URI.
+  testable: true
+  ui: false
+  notes: 'Test: response is not a 3xx to the supplied redirect_uri.'
+- id: oauth-2.1-2.4-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '2.4'
+  level: MUST
+  role: authorization_server
+  requirement: Only rely on client authentication when credential issuance/distribution ensures confidentiality.
+  quote: The authorization server MUST only rely on client authentication if the process of issuance/registration and distribution of the underlying credentials ensures their confidentiality.
+  testable: false
+  ui: false
+  notes: policy
+- id: oauth-2.1-2.4-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: '2.4'
+  level: MAY
+  role: authorization_server
+  requirement: May accept any client authentication method meeting its security requirements for confidential clients.
+  quote: For confidential clients, the authorization server MAY accept any form of client authentication meeting its security requirements (e.g., client secret, public/private key pair).
+  testable: true
+  ui: false
+  notes: 'optional feature: record supported token_endpoint_auth_methods'
+- id: oauth-2.1-2.4-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: '2.4'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Support asymmetric client authentication (mTLS or private_key_jwt).
+  quote: It is RECOMMENDED to use asymmetric (public-key based) methods for client authentication such as mTLS [RFC8705] or using signed JWTs ("Private Key JWT") in accordance with [RFC7521], [RFC7523], and their update [I-D.ietf-oauth-rfc7523bis]
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-2.4-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: '2.4'
+  level: MUST
+  role: authorization_server
+  requirement: Follow the rfc7523bis audience rules when validating JWT-based client authentication.
+  quote: When using JWT-based client authentication, clients and authorization servers MUST follow the updated guidance around aud values in [I-D.ietf-oauth-rfc7523bis].
+  testable: true
+  ui: false
+  notes: only if private_key_jwt/client_secret_jwt supported; rfc7523bis requires aud = issuer identifier.
+- id: oauth-2.1-2.4-e
+  spec: draft-ietf-oauth-v2-1-16
+  section: '2.4'
+  level: SHOULD
+  role: authorization_server
+  requirement: When client authentication is not possible, validate client identity by other means (registered redirect URI, resource owner confirmation).
+  quote: When client authentication is not possible, the authorization server SHOULD employ other means to validate the client's identity -- for example, by requiring the registration of the client redirect URI or enlisting the resource owner to confirm identity.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-2.4-f
+  spec: draft-ietf-oauth-v2-1-16
+  section: '2.4'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject token requests that use more than one client authentication method.
+  quote: The client MUST NOT use more than one authentication method in each request to prevent a conflict of which authentication mechanism is authoritative for the request.
+  testable: true
+  ui: false
+  notes: 'AS enforcement of client requirement; Test: Basic header + client_secret in body -> invalid_request (Section 3.2.4).'
+- id: oauth-2.1-2.4-g
+  spec: draft-ietf-oauth-v2-1-16
+  section: '2.4'
+  level: MUST
+  role: authorization_server
+  requirement: Limit exposure of tokens issued to unauthenticated (public) clients, e.g. shorter refresh token lifetimes.
+  quote: The authorization server MUST consider the security implications of interacting with unauthenticated clients and take measures to limit the potential exposure of tokens issued to such clients, (e.g., limiting the lifetime of refresh tokens).
+  testable: true
+  ui: false
+  notes: 'Test: public-client refresh tokens have bounded lifetime / rotation.'
+- id: oauth-2.1-2.4-h
+  spec: draft-ietf-oauth-v2-1-16
+  section: '2.4'
+  level: MUST
+  role: authorization_server
+  requirement: Base client privileges on the assessment of client identification and credential lifecycle management.
+  quote: The privileges an authorization server associates with a certain client identity MUST depend on the assessment of the overall process for client identification and client credential lifecycle management.
+  testable: false
+  ui: false
+  notes: policy
+- id: oauth-2.1-2.4.1-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 2.4.1
+  level: MUST
+  role: authorization_server
+  requirement: Support client_secret_post (client_id and client_secret in the form body).
+  quote: 'To support confidential clients in possession of a client secret, the authorization server MUST support the client including the client credentials in the request body content using the following parameters:'
+  testable: true
+  ui: false
+  notes: only if client secrets are issued
+- id: oauth-2.1-2.4.1-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 2.4.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: client_id is required with client_secret_post.
+  quote: '"client_id": REQUIRED. The client identifier issued to the client during the registration process described by Section 2.2.'
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oauth-2.1-2.4.1-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 2.4.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: client_secret is required with client_secret_post.
+  quote: '"client_secret": REQUIRED. The client secret.'
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oauth-2.1-2.4.1-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: 2.4.1
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not accept client credentials in the request URI.
+  quote: The parameters can only be transmitted in the request content and MUST NOT be included in the request URI.
+  testable: true
+  ui: false
+  notes: 'AS enforcement of client requirement; Test: client_secret in token endpoint query string is rejected.'
+- id: oauth-2.1-2.4.1-e
+  spec: draft-ietf-oauth-v2-1-16
+  section: 2.4.1
+  level: MAY
+  role: authorization_server
+  requirement: May support HTTP Basic (client_secret_basic) with form-urlencoded username/password.
+  quote: The authorization server MAY support the HTTP Basic authentication scheme for authenticating clients that were issued a client secret.
+  testable: true
+  ui: false
+  notes: optional feature; if supported, test form-urlencoding of id/secret before base64.
+- id: oauth-2.1-2.4.1-f
+  spec: draft-ietf-oauth-v2-1-16
+  section: 2.4.1
+  level: MUST
+  role: authorization_server
+  requirement: Protect endpoints using client secret authentication against brute force.
+  quote: Since the client secret authentication method involves a password, the authorization server MUST protect any endpoint utilizing it against brute force attacks.
+  testable: true
+  ui: false
+  notes: 'Test: repeated bad secrets trigger rate limiting/lockout.'
+- id: oauth-2.1-2.4.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 2.4.2
+  level: MAY
+  role: authorization_server
+  requirement: May support other client authentication schemes.
+  quote: The authorization server MAY support any suitable authentication scheme matching its security requirements.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oauth-2.1-2.4.2-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 2.4.2
+  level: MUST
+  role: authorization_server
+  requirement: Define a mapping between client identifier (registration record) and authentication scheme.
+  quote: When using other authentication methods, the authorization server MUST define a mapping between the client identifier (registration record) and authentication scheme.
+  testable: true
+  ui: false
+  notes: 'Test: client registered for method X cannot authenticate with method Y.'
+- id: oauth-2.1-3.1-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Authenticate the resource owner at the authorization endpoint before issuing a grant.
+  quote: The authorization server MUST first authenticate the resource owner.
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-3.1-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: '3.1'
+  level: MUST NOT
+  role: authorization_server
+  requirement: The authorization endpoint URL must not contain a fragment.
+  quote: The authorization endpoint URL MUST NOT include a fragment component
+  testable: true
+  ui: false
+  notes: Test via metadata authorization_endpoint.
+- id: oauth-2.1-3.1-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Retain any query component of the authorization endpoint URL when adding parameters.
+  quote: and MAY include a query string component (Appendix C.1), which MUST be retained when adding additional query parameters.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-3.1-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Support HTTP GET at the authorization endpoint.
+  quote: The authorization server MUST support the use of the HTTP GET method Section 9.3.1 of [RFC9110] for the authorization endpoint
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-3.1-e
+  spec: draft-ietf-oauth-v2-1-16
+  section: '3.1'
+  level: MAY
+  role: authorization_server
+  requirement: May support HTTP POST at the authorization endpoint.
+  quote: and MAY support the POST method (Section 9.3.3 of [RFC9110]) as well.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oauth-2.1-3.1-f
+  spec: draft-ietf-oauth-v2-1-16
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Ignore unrecognized authorization endpoint parameters.
+  quote: The authorization server MUST ignore unrecognized request parameters sent to the authorization endpoint.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-3.1-g
+  spec: draft-ietf-oauth-v2-1-16
+  section: '3.1'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject authorization requests with repeated parameters.
+  quote: Request and response parameters defined by this specification MUST NOT be included more than once.
+  testable: true
+  ui: false
+  notes: 'AS enforcement of client requirement; Test: duplicate scope/state -> invalid_request; AS responses never repeat parameters.'
+- id: oauth-2.1-3.1-h
+  spec: draft-ietf-oauth-v2-1-16
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Treat parameters sent without a value as omitted (authorization endpoint).
+  quote: Parameters sent without a value MUST be treated as if they were omitted from the request.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-3.1-i
+  spec: draft-ietf-oauth-v2-1-16
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Avoid accidentally forwarding user credentials when redirecting (see 7.5.4).
+  quote: An authorization server that redirects a request potentially containing user credentials MUST avoid forwarding these user credentials accidentally
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-3.1-j
+  spec: draft-ietf-oauth-v2-1-16
+  section: '3.1'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not support CORS at the authorization endpoint.
+  quote: Cross-Origin Resource Sharing [WHATWG.CORS] MUST NOT be supported at the Authorization Endpoint
+  testable: true
+  ui: false
+  notes: 'Test: preflight/Origin request gets no Access-Control-Allow-Origin.'
+- id: oauth-2.1-3.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '3.2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: The token endpoint URL must not contain a fragment.
+  quote: The token endpoint URL MUST NOT include a fragment component
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-3.2-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: '3.2'
+  level: MUST
+  role: authorization_server
+  requirement: Require HTTP POST at the token endpoint.
+  quote: The client MUST use the HTTP POST method when making requests to the token endpoint.
+  testable: true
+  ui: false
+  notes: 'AS enforcement of client requirement; Test: GET to token endpoint rejected.'
+- id: oauth-2.1-3.2-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: '3.2'
+  level: MUST
+  role: authorization_server
+  requirement: Ignore unrecognized token endpoint parameters.
+  quote: The authorization server MUST ignore unrecognized request parameters sent to the token endpoint.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-3.2-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: '3.2'
+  level: MUST
+  role: authorization_server
+  requirement: Treat parameters sent without a value as omitted (token endpoint).
+  quote: Parameters sent without a value MUST be treated as if they were omitted from the request.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-3.2-e
+  spec: draft-ietf-oauth-v2-1-16
+  section: '3.2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject token requests with repeated parameters.
+  quote: Request and response parameters defined by this specification MUST NOT be included more than once.
+  testable: true
+  ui: false
+  notes: 'AS enforcement of client requirement; Test: duplicate grant_type/code -> invalid_request.'
+- id: oauth-2.1-3.2.1-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.1
+  level: MUST
+  role: authorization_server
+  requirement: Require confidential clients to authenticate at the token endpoint.
+  quote: Confidential clients MUST authenticate with the authorization server as described in Section 2.4 when making requests to the token endpoint.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oauth-2.1-3.2.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.2
+  level: REQUIRED
+  role: authorization_server
+  requirement: Require the grant_type parameter on token requests.
+  quote: '"grant_type": REQUIRED. Identifier of the grant type the client uses with the particular token request.'
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement; missing -> invalid_request.
+- id: oauth-2.1-3.2.2-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.2
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Accept client_id as an optional token request parameter.
+  quote: '"client_id": OPTIONAL. The client identifier is needed when a form of client authentication that relies on the parameter is used, or the grant_type requires identification of public clients.'
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-3.2.2-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.2
+  level: MUST
+  role: authorization_server
+  requirement: Require client authentication for confidential clients (or clients with other authentication requirements).
+  quote: require client authentication for confidential clients (or clients with other authentication requirements),
+  testable: true
+  ui: false
+  notes: AS MUST list item 1
+- id: oauth-2.1-3.2.2-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.2
+  level: MUST
+  role: authorization_server
+  requirement: Authenticate the client if client authentication is included.
+  quote: authenticate the client if client authentication is included
+  testable: true
+  ui: false
+  notes: 'AS MUST list item 2; Test: bad credentials from a public client still fail.'
+- id: oauth-2.1-3.2.3-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.3
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include access_token in successful token responses.
+  quote: '"access_token": REQUIRED. The access token issued by the authorization server.'
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-3.2.3-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.3
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include token_type in successful token responses.
+  quote: '"token_type": REQUIRED. The type of the access token issued as described in Section 1.4.'
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-3.2.3-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.3
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Include expires_in (JSON number, seconds) in token responses.
+  quote: '"expires_in": RECOMMENDED. A JSON number that represents the lifetime in seconds of the access token.'
+  testable: true
+  ui: false
+  notes: 'Test: numeric type, not string.'
+- id: oauth-2.1-3.2.3-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.3
+  level: SHOULD
+  role: authorization_server
+  requirement: If expires_in is omitted, provide the lifetime by other means or document the default.
+  quote: If omitted, the authorization server SHOULD provide the lifetime via other means or document the default value.
+  testable: false
+  ui: false
+  notes: documentation
+- id: oauth-2.1-3.2.3-e
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.3
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include scope in the token response when it differs from the requested scope (RECOMMENDED when identical).
+  quote: '"scope": RECOMMENDED, if identical to the scope requested by the client; otherwise, REQUIRED.'
+  testable: true
+  ui: false
+  notes: 'Mixed level: RECOMMENDED if identical, REQUIRED otherwise.'
+- id: oauth-2.1-3.2.3-f
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.3
+  level: OPTIONAL
+  role: authorization_server
+  requirement: May include refresh_token in the token response.
+  quote: '"refresh_token": OPTIONAL. The refresh token, which can be used to obtain new access tokens based on the grant passed in the corresponding token request.'
+  testable: true
+  ui: false
+  notes: 'optional feature: refresh tokens'
+- id: oauth-2.1-3.2.3-g
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.3
+  level: SHOULD
+  role: authorization_server
+  requirement: Decide on issuing refresh tokens per client based on risk assessment and policy.
+  quote: Authorization servers SHOULD determine, based on a risk assessment and their own policies, whether to issue refresh tokens to a certain client.
+  testable: false
+  ui: false
+  notes: policy
+- id: oauth-2.1-3.2.3-h
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.3
+  level: MUST
+  role: authorization_server
+  requirement: Bind refresh tokens to the consented scope and resource servers.
+  quote: If refresh tokens are issued, those refresh tokens MUST be bound to the scope and resource servers as consented by the resource owner.
+  testable: true
+  ui: false
+  notes: 'Test: refresh with broader scope/other resource fails.'
+- id: oauth-2.1-3.2.3-i
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.3
+  level: MUST
+  role: authorization_server
+  requirement: 'Send Cache-Control: no-store on every response containing tokens, credentials or other sensitive information.'
+  quote: The authorization server MUST include the HTTP Cache-Control response header field (see Section 5.2 of [RFC9111]) with a value of no-store in any response containing tokens, credentials, or other sensitive information.
+  testable: true
+  ui: false
+  notes: Applies to token, registration, introspection responses etc.
+- id: oauth-2.1-3.2.4-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.4
+  level: REQUIRED
+  role: authorization_server
+  requirement: Token error responses include an error code from the defined set (HTTP 400 unless specified otherwise).
+  quote: '"error": REQUIRED. A single ASCII [USASCII] error code from the following:'
+  testable: true
+  ui: false
+  notes: 'Codes: invalid_request, invalid_client, invalid_grant, unauthorized_client, unsupported_grant_type, invalid_scope.'
+- id: oauth-2.1-3.2.4-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.4
+  level: MAY
+  role: authorization_server
+  requirement: May return HTTP 401 for invalid_client to indicate supported authentication schemes.
+  quote: The authorization server MAY return an HTTP 401 (Unauthorized) status code to indicate which HTTP authentication schemes are supported.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-3.2.4-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.4
+  level: MUST
+  role: authorization_server
+  requirement: Return 401 with a matching WWW-Authenticate header when client authentication via the Authorization header fails.
+  quote: If the client attempted to authenticate via the Authorization request header field, the authorization server MUST respond with an HTTP 401 (Unauthorized) status code and include the WWW-Authenticate response header field matching the authentication scheme used by the client.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-3.2.4-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.4
+  level: MUST NOT
+  role: authorization_server
+  requirement: error values must only use characters %x20-21 / %x23-5B / %x5D-7E.
+  quote: Values for the error parameter MUST NOT include characters outside the set %x20-21 / %x23-5B / %x5D-7E.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-3.2.4-e
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.4
+  level: OPTIONAL
+  role: authorization_server
+  requirement: May include error_description; its characters must be within %x20-21 / %x23-5B / %x5D-7E.
+  quote: '"error_description": OPTIONAL. Human-readable ASCII [USASCII] text providing additional information, used to assist the client developer in understanding the error that occurred. Values for the error_description parameter MUST NOT include characters outside the set %x20-21 / %x23-5B / %x5D-7E.'
+  testable: true
+  ui: false
+  notes: Charset constraint is MUST NOT.
+- id: oauth-2.1-3.2.4-f
+  spec: draft-ietf-oauth-v2-1-16
+  section: 3.2.4
+  level: OPTIONAL
+  role: authorization_server
+  requirement: May include error_uri; it must be a URI-reference within %x21 / %x23-5B / %x5D-7E.
+  quote: '"error_uri": OPTIONAL. A URI identifying a human-readable web page with information about the error, used to provide the client developer with additional information about the error. Values for the error_uri parameter MUST conform to the URI-reference syntax and thus MUST NOT include characters outside the set %x21 / %x23-5B / %x5D-7E.'
+  testable: true
+  ui: false
+  notes: Syntax constraint is MUST.
+- id: oauth-2.1-4.1.1-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Return an error response when response_type is missing or not understood.
+  quote: If an authorization request is missing the response_type parameter, or if the response type is not understood, the authorization server MUST return an error response as described in Section 4.1.2.1.
+  testable: true
+  ui: false
+  notes: 'Test: response_type=token (implicit, removed in 2.1) -> unsupported_response_type.'
+- id: oauth-2.1-4.1.1-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: Require client_id on authorization requests.
+  quote: '"client_id": REQUIRED. The client identifier as described in Section 2.2.'
+  testable: true
+  ui: true
+  notes: AS enforcement of client requirement; error displayed, no redirect.
+- id: oauth-2.1-4.1.1-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: Require code_challenge unless the Section 7.5.1 exception applies.
+  quote: '"code_challenge": REQUIRED unless the specific requirements of Section 7.5.1 are met.'
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oauth-2.1-4.1.1-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: Require code_challenge_method with value S256 (or a future extension value).
+  quote: '"code_challenge_method": REQUIRED, the value S256 or a value defined by a future extension'
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement; ambiguous vs RFC 7636 default 'plain' when omitted; OAuth 2.1 AS should reject missing method or plain.
+- id: oauth-2.1-4.1.1-e
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: Require redirect_uri when multiple redirect URIs are registered (optional when exactly one).
+  quote: '"redirect_uri": OPTIONAL if only one redirect URI is registered for this client. REQUIRED if multiple redirect URIs are registered for this client.'
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oauth-2.1-4.1.1-f
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.1
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Accept optional scope on authorization requests.
+  quote: '"scope": OPTIONAL. The scope of the access request as described by Section 1.4.1.'
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.1.1-g
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.1
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Accept optional state and return it unchanged on the redirect.
+  quote: '"state": OPTIONAL. An opaque value used by the client to maintain state between the request and callback. The authorization server includes this value when redirecting the user agent back to the client.'
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-4.1.1-h
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Reject code challenge methods that expose the code_verifier (i.e. reject plain; S256 only).
+  quote: Clients MUST use code challenge methods that do not expose the code_verifier in the authorization request.
+  testable: true
+  ui: false
+  notes: 'AS enforcement of client requirement; see 7.5.2 (plain explicitly forbidden). Test: code_challenge_method=plain -> invalid_request.'
+- id: oauth-2.1-4.1.1-i
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Support the code_challenge and code_verifier parameters.
+  quote: Authorization servers MUST support the code_challenge and code_verifier parameters.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.1.1-j
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Enforce PKCE use except under Section 7.5.1 conditions.
+  quote: Clients MUST use code_challenge and code_verifier and authorization servers MUST enforce their use except under the conditions described in Section 7.5.1.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.1.1-k
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.1
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Enforce PKCE even when the Section 7.5.1 exception applies.
+  quote: Even in this case, using and enforcing code_challenge and code_verifier as described above is still RECOMMENDED.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.1.1-l
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Validate redirect_uri, when present, against registered redirect URIs.
+  quote: In particular, the authorization server MUST validate the redirect_uri in the request if present, ensuring that it matches one of the registered redirect URIs previously established during client registration (Section 2).
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.1.1-m
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Compare redirect URIs using simple string comparison (RFC 3986 6.2.1).
+  quote: When comparing the two URIs the authorization server MUST ensure that the two URIs are equal, see Section 6.2.1 of [RFC3986], Simple String Comparison, for details.
+  testable: true
+  ui: false
+  notes: No normalization (case, percent-encoding, default port).
+- id: oauth-2.1-4.1.1-n
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Allow variable port numbers for native-app loopback redirect URIs.
+  quote: 'The only exception is native apps using a localhost URI: In this case, the authorization server MUST allow variable port numbers as described in Section 8.4.2.'
+  testable: true
+  ui: false
+  notes: Wording says 'localhost URI' but 8.4.2 refers to loopback IP literals; see ambiguities.
+- id: oauth-2.1-4.1.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include code in successful authorization responses.
+  quote: '"code": REQUIRED. The authorization code is generated by the authorization server and opaque to the client.'
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-4.1.2-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2
+  level: MUST
+  role: authorization_server
+  requirement: Authorization codes must expire shortly after issuance.
+  quote: The authorization code MUST expire shortly after it is issued to mitigate the risk of leaks.
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-4.1.2-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Authorization code lifetime of at most 10 minutes.
+  quote: A maximum authorization code lifetime of 10 minutes is RECOMMENDED.
+  testable: true
+  ui: true
+  notes: 'Test: code redeemed after >10 min rejected (or configured lifetime <= 600s).'
+- id: oauth-2.1-4.1.2-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2
+  level: REQUIRED
+  role: authorization_server
+  requirement: Return the exact state value when state was sent.
+  quote: '"state": REQUIRED if the state parameter was present in the client authorization request. The exact value received from the client.'
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-4.1.2-e
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include the iss (issuer identifier) parameter in the authorization response.
+  quote: '"iss": REQUIRED. The issuer identifier of the authorization server which the client can use to prevent mix-up attacks, if the client interacts with more than one authorization server.'
+  testable: true
+  ui: true
+  notes: RFC 9207 made mandatory.
+- id: oauth-2.1-4.1.2-f
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2
+  level: MUST
+  role: authorization_server
+  requirement: Associate code_challenge and code_challenge_method with the issued authorization code.
+  quote: The authorization server MUST associate the code_challenge and code_challenge_method values with the issued authorization code so the code challenge can be verified later.
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-4.1.2-g
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not expose the code_challenge in an extractable form in any response parameter.
+  quote: but the server MUST NOT include the code_challenge value in a response parameter in a form that entities other than the AS can extract.
+  testable: true
+  ui: true
+  notes: 'Test: code is not a decodable JWT/base64 containing the challenge.'
+- id: oauth-2.1-4.1.2.1-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2.1
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not redirect to the redirect URI when redirect_uri or client_id is missing/invalid/mismatching.
+  quote: If the request fails due to a missing, invalid, or mismatching redirect URI, or if the client identifier is missing or invalid, the authorization server MUST NOT redirect the user agent to the invalid redirect URI
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.1.2.1-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Inform the resource owner (e.g. an error page) about such errors.
+  quote: and SHOULD inform the resource owner of the error, for example by displaying a message to the user in their browser.
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-4.1.2.1-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Use HTTP 400 when returning an error directly to the user agent.
+  quote: When returning an error response directly to the user agent, the authorization server SHOULD use the HTTP 400 (Bad Request) status code.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.1.2.1-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2.1
+  level: MUST
+  role: authorization_server
+  requirement: Validate client identifier and redirect URI before redirecting any error response.
+  quote: The authorization server MUST validate the client identifier and redirect URI before redirecting an error response to the client.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.1.2.1-e
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2.1
+  level: MUST
+  role: authorization_server
+  requirement: Reject authorization requests without code_challenge from public clients.
+  quote: An authorization server MUST reject requests without a code_challenge from public clients
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.1.2.1-f
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2.1
+  level: MUST
+  role: authorization_server
+  requirement: Reject requests without code_challenge from other clients unless there is reasonable assurance they mitigate code injection otherwise.
+  quote: and MUST reject such requests from other clients unless there is reasonable assurance that the client mitigates authorization code injection in other ways.
+  testable: true
+  ui: false
+  notes: e.g. confidential OIDC client using nonce (Section 7.5.1).
+- id: oauth-2.1-4.1.2.1-g
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2.1
+  level: MUST
+  role: authorization_server
+  requirement: Return invalid_request for an unsupported code_challenge_method.
+  quote: If the server does not support the requested code_challenge_method transformation, the authorization endpoint MUST return the authorization error response with error value set to invalid_request.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.1.2.1-h
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Explain unsupported transformation in error_description/error_uri.
+  quote: The error_description or the response of error_uri SHOULD explain the nature of error, e.g., transform algorithm not supported.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.1.2.1-i
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: Authorization error responses include an error code from the defined set.
+  quote: '"error": REQUIRED. A single ASCII [USASCII] error code from the following:'
+  testable: true
+  ui: false
+  notes: 'Codes: invalid_request, unauthorized_client, access_denied, unsupported_response_type, invalid_scope, server_error, temporarily_unavailable.'
+- id: oauth-2.1-4.1.2.1-j
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2.1
+  level: MUST NOT
+  role: authorization_server
+  requirement: Authorization error values only use %x20-21 / %x23-5B / %x5D-7E.
+  quote: Values for the error parameter MUST NOT include characters outside the set %x20-21 / %x23-5B / %x5D-7E.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.1.2.1-k
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2.1
+  level: OPTIONAL
+  role: authorization_server
+  requirement: May include error_description (restricted charset) in authorization error responses.
+  quote: '"error_description": OPTIONAL. Human-readable ASCII [USASCII] text providing additional information, used to assist the client developer in understanding the error that occurred. Values for the error_description parameter MUST NOT include characters outside the set %x20-21 / %x23-5B / %x5D-7E.'
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.1.2.1-l
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2.1
+  level: OPTIONAL
+  role: authorization_server
+  requirement: May include error_uri (URI-reference syntax) in authorization error responses.
+  quote: '"error_uri": OPTIONAL. A URI identifying a human-readable web page with information about the error, used to provide the client developer with additional information about the error. Values for the error_uri parameter MUST conform to the URI-reference syntax and thus MUST NOT include characters outside the set %x21 / %x23-5B / %x5D-7E.'
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.1.2.1-m
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: Return state in error responses when it was present in the request.
+  quote: '"state": REQUIRED if a state parameter was present in the client authorization request. The exact value received from the client.'
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.1.2.1-n
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.2.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include iss in authorization error responses.
+  quote: '"iss": REQUIRED. The issuer identifier of the authorization server.'
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.1.3-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.3
+  level: REQUIRED
+  role: authorization_server
+  requirement: Require the code parameter for grant_type=authorization_code.
+  quote: '"code": REQUIRED. The authorization code received from the authorization server.'
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oauth-2.1-4.1.3-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.3
+  level: REQUIRED
+  role: authorization_server
+  requirement: Require code_verifier iff a code_challenge was sent; reject it otherwise.
+  quote: '"code_verifier": REQUIRED, if the code_challenge parameter was included in the authorization request. MUST NOT be used otherwise.'
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement; unexpected code_verifier -> invalid_request (3.2.4).
+- id: oauth-2.1-4.1.3-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.3
+  level: REQUIRED
+  role: authorization_server
+  requirement: Require client_id when the client is not authenticating.
+  quote: '"client_id": REQUIRED, if the client is not authenticating with the authorization server as described in Section 3.2.1.'
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oauth-2.1-4.1.3-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.3
+  level: MUST
+  role: authorization_server
+  requirement: Return an access token only once per authorization code.
+  quote: The authorization server MUST return an access token only once for a given authorization code.
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-4.1.3-e
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.3
+  level: MUST
+  role: authorization_server
+  requirement: Deny a second valid token request with an already-used authorization code.
+  quote: If a second valid token request is made with the same authorization code as a previously successful token request, the authorization server MUST deny the request
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-4.1.3-f
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.3
+  level: SHOULD
+  role: authorization_server
+  requirement: Revoke all tokens previously issued from a replayed authorization code.
+  quote: and SHOULD revoke (when possible) all access tokens and refresh tokens previously issued based on that authorization code.
+  testable: true
+  ui: true
+  notes: Test via introspection after replay.
+- id: oauth-2.1-4.1.3-g
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.3
+  level: MUST
+  role: authorization_server
+  requirement: Ensure the code was issued to the authenticated confidential client, or to the client_id in the request for public clients.
+  quote: ensure that the authorization code was issued to the authenticated confidential client, or if the client is public, ensure that the code was issued to client_id in the request,
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-4.1.3-h
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.3
+  level: MUST
+  role: authorization_server
+  requirement: Verify the authorization code is valid.
+  quote: verify that the authorization code is valid,
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.1.3-i
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.3
+  level: MUST
+  role: authorization_server
+  requirement: Verify code_verifier is present if and only if code_challenge was present.
+  quote: verify that the code_verifier parameter is present if and only if a code_challenge parameter was present in the authorization request,
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-4.1.3-j
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.3
+  level: MUST
+  role: authorization_server
+  requirement: Verify code_verifier against the stored code_challenge using the stored method.
+  quote: if a code_verifier is present, verify the code_verifier by calculating the code challenge from the received code_verifier and comparing it with the previously associated code_challenge, after first transforming it according to the code_challenge_method method specified by the client, and
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-4.1.3-k
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.1.3
+  level: MUST
+  role: authorization_server
+  requirement: Reject token requests for codes whose authorization request had no code_challenge.
+  quote: If there was no code_challenge in the authorization request associated with the authorization code in the token request, the authorization server MUST reject the token request.
+  testable: true
+  ui: true
+  notes: Conflicts with 7.5.1 exception (confidential OIDC client with nonce); see ambiguities.
+- id: oauth-2.1-4.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '4.2'
+  level: MUST
+  role: authorization_server
+  requirement: Only allow the client credentials grant for confidential clients.
+  quote: The client credentials grant type MUST only be used by confidential clients.
+  testable: true
+  ui: false
+  notes: 'AS enforcement of client requirement; Test: public client -> unauthorized_client/invalid_client.'
+- id: oauth-2.1-4.2.1-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.2.1
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Accept optional scope on client_credentials requests.
+  quote: '"scope": OPTIONAL. The scope of the access request as described by Section 1.4.1.'
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.2.1-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.2.1
+  level: MUST
+  role: authorization_server
+  requirement: Authenticate the client on client_credentials requests.
+  quote: The authorization server MUST authenticate the client.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.3-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '4.3'
+  level: MUST
+  role: authorization_server
+  requirement: Keep refresh tokens confidential in transit and storage; share only with the issued client.
+  quote: Refresh tokens MUST be kept confidential in transit and storage, and shared only among the authorization server and the client to whom the refresh tokens were issued.
+  testable: false
+  ui: false
+  notes: deployment
+- id: oauth-2.1-4.3-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: '4.3'
+  level: MUST
+  role: authorization_server
+  requirement: Maintain the binding between a refresh token and its client.
+  quote: The authorization server MUST maintain the binding between a refresh token and the client to whom it was issued.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.3-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: '4.3'
+  level: MUST
+  role: authorization_server
+  requirement: Verify refresh token / client binding whenever the client can be authenticated.
+  quote: The authorization server MUST verify the binding between the refresh token and client identity whenever the client identity can be authenticated.
+  testable: true
+  ui: false
+  notes: 'Test: RT of client A used by client B -> invalid_grant.'
+- id: oauth-2.1-4.3-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: '4.3'
+  level: SHOULD
+  role: authorization_server
+  requirement: Sender-constrain or rotate refresh tokens when client authentication is not possible.
+  quote: When client authentication is not possible, the authorization server SHOULD issue sender-constrained refresh tokens or use refresh token rotation as described in Section 4.3.1.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.3-e
+  spec: draft-ietf-oauth-v2-1-16
+  section: '4.3'
+  level: MUST
+  role: authorization_server
+  requirement: Ensure refresh tokens cannot be generated, modified, or guessed.
+  quote: The authorization server MUST ensure that refresh tokens cannot be generated, modified, or guessed to produce valid refresh tokens by unauthorized parties.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.3.1-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.3.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: Require refresh_token for grant_type=refresh_token.
+  quote: '"refresh_token": REQUIRED. The refresh token issued to the client.'
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oauth-2.1-4.3.1-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.3.1
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Accept optional scope on refresh requests; treat omitted scope as originally granted scope.
+  quote: '"scope": OPTIONAL. The scope of the access request as described by Section 1.4.1.'
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.3.1-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.3.1
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject refresh requests asking for scope not originally granted.
+  quote: The requested scope MUST NOT include any scope not originally granted by the resource owner, and if omitted is treated as equal to the scope originally granted by the resource owner.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement; -> invalid_scope.
+- id: oauth-2.1-4.3.1-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.3.1
+  level: MUST
+  role: authorization_server
+  requirement: Require confidential clients to authenticate on refresh.
+  quote: Confidential clients MUST authenticate with the authorization server as described in Section 3.2.1.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oauth-2.1-4.3.1-e
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.3.1
+  level: MUST
+  role: authorization_server
+  requirement: Ensure the refresh token was issued to the authenticated client or to the client_id in the request.
+  quote: if client authentication is included in the request, ensure that the refresh token was issued to the authenticated client, OR if a client_id is included in the request, ensure the refresh token was issued to the matching client
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.3.1-f
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.3.1
+  level: MUST
+  role: authorization_server
+  requirement: Validate that the grant behind the refresh token is still active.
+  quote: validate that the grant corresponding to this refresh token is still active
+  testable: true
+  ui: false
+  notes: 'Test: after grant revocation, refresh fails.'
+- id: oauth-2.1-4.3.1-g
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.3.1
+  level: MUST
+  role: authorization_server
+  requirement: Validate the refresh token.
+  quote: validate the refresh token
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-4.3.1-h
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.3.1
+  level: MUST
+  role: authorization_server
+  requirement: For public clients, detect refresh token replay via sender-constrained refresh tokens or refresh token rotation.
+  quote: 'Authorization servers MUST utilize one of these methods to detect refresh token replay by malicious actors for public clients:'
+  testable: true
+  ui: false
+  notes: 'Test (rotation): reuse of old RT revokes active RT and grant.'
+- id: oauth-2.1-4.3.1-i
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.3.1
+  level: MUST
+  role: authorization_server
+  requirement: Ensure integrity (e.g. signature) of refresh tokens that encode their grant.
+  quote: Authorization servers MUST ensure the integrity of the refresh token value in this case, for example, using signatures.
+  testable: true
+  ui: false
+  notes: only if grant info is encoded in the refresh token
+- id: oauth-2.1-4.3.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.3.2
+  level: MAY
+  role: authorization_server
+  requirement: May issue a new refresh token on refresh.
+  quote: The authorization server MAY issue a new refresh token, in which case the client MUST discard the old refresh token and replace it with the new refresh token.
+  testable: true
+  ui: false
+  notes: 'optional feature: rotation'
+- id: oauth-2.1-4.3.3-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.3.3
+  level: MAY
+  role: authorization_server
+  requirement: May revoke the old refresh token after issuing a new one.
+  quote: The authorization server MAY revoke the old refresh token after issuing a new refresh token to the client.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oauth-2.1-4.3.3-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.3.3
+  level: MUST
+  role: authorization_server
+  requirement: Newly issued refresh tokens have scope identical to the presented refresh token.
+  quote: If a new refresh token is issued, the refresh token scope MUST be identical to that of the refresh token included by the client in the request.
+  testable: true
+  ui: false
+  notes: 'Test: refresh with narrowed scope; new RT still carries original scope.'
+- id: oauth-2.1-4.3.3-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.3.3
+  level: MAY
+  role: authorization_server
+  requirement: May revoke refresh tokens on security events (password change, logout).
+  quote: 'Authorization servers MAY revoke refresh tokens automatically in case of a security event, such as:'
+  testable: true
+  ui: true
+  notes: optional feature
+- id: oauth-2.1-4.3.3-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: 4.3.3
+  level: SHOULD
+  role: authorization_server
+  requirement: Expire refresh tokens after a period of client inactivity.
+  quote: Refresh tokens SHOULD expire if the client has been inactive for some time, i.e., the refresh token has not been used to obtain new access tokens for some time.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-5-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '5'
+  level: MUST
+  role: resource_server
+  requirement: Validate the access token, its expiry and that its scope covers the requested resource.
+  quote: The resource server MUST validate the access token and ensure that it has not expired and that its scope covers the requested resource.
+  testable: true
+  ui: false
+  notes: RS helper library
+- id: oauth-2.1-5.1-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '5.1'
+  level: MUST
+  role: resource_server
+  requirement: Ignore access tokens passed in a URI query parameter.
+  quote: resource servers MUST ignore access tokens in a URI query parameter.
+  testable: true
+  ui: false
+  notes: 'Test: ?access_token=... yields 401 without error code.'
+- id: oauth-2.1-5.1.1-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.1.1
+  level: MUST
+  role: resource_server
+  requirement: 'Support the Authorization: Bearer header (scheme case-insensitive).'
+  quote: Resource servers MUST support this method.
+  testable: true
+  ui: false
+  notes: Test also 'bearer', 'BEARER' variants per Section 11.1 of RFC 9110.
+- id: oauth-2.1-5.1.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.1.2
+  level: MAY
+  role: resource_server
+  requirement: May support the form-encoded access_token body parameter.
+  quote: Resource servers MAY support this method.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oauth-2.1-5.1.2-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.1.2
+  level: MUST NOT
+  role: resource_server
+  requirement: Do not accept form-encoded access_token with GET.
+  quote: In particular, this means that the GET method MUST NOT be used.
+  testable: true
+  ui: false
+  notes: RS enforcement of client requirement; only if form body method supported.
+- id: oauth-2.1-5.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '5.2'
+  level: MUST
+  role: resource_server
+  requirement: Check token not expired, authorized for the resource, appropriate scope, and RS policy.
+  quote: After receiving the access token, the resource server MUST check that the access token is not yet expired, is authorized to access the requested resource, was issued with the appropriate scope, and meets other policy requirements of the resource server to access the protected resource.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-5.3-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '5.3'
+  level: SHOULD
+  role: resource_server
+  requirement: Inform the client of resource access errors.
+  quote: If a resource access request fails, the resource server SHOULD inform the client of the error.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-5.3.1-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.3.1
+  level: MUST
+  role: resource_server
+  requirement: Include WWW-Authenticate when credentials are missing or the token does not grant access.
+  quote: If the protected resource request does not include authentication credentials or does not contain an access token that enables access to the protected resource, the resource server MUST include the HTTP WWW-Authenticate response header field
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-5.3.1-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.3.1
+  level: MAY
+  role: resource_server
+  requirement: May include WWW-Authenticate in other conditions.
+  quote: it MAY include it in response to other conditions as well.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-5.3.1-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.3.1
+  level: MUST
+  role: resource_server
+  requirement: Use the Bearer auth-scheme for challenges.
+  quote: All challenges for this token type MUST use the auth-scheme value Bearer.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-5.3.1-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.3.1
+  level: MUST
+  role: resource_server
+  requirement: Follow the Bearer scheme with one or more auth-params.
+  quote: This scheme MUST be followed by one or more auth-param values.
+  testable: true
+  ui: false
+  notes: 'Note: example in 5.3.2 shows realm only.'
+- id: oauth-2.1-5.3.1-e
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.3.1
+  level: MAY
+  role: resource_server
+  requirement: May include realm; realm must not appear more than once.
+  quote: '"realm": A realm attribute MAY be included to indicate the scope of protection in the manner described in HTTP/1.1 [RFC7235]. The realm attribute MUST NOT appear more than once.'
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-5.3.1-f
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.3.1
+  level: OPTIONAL
+  role: resource_server
+  requirement: May include scope attribute; it must not appear more than once.
+  quote: Use of the scope attribute is OPTIONAL. The scope attribute MUST NOT appear more than once.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-5.3.1-g
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.3.1
+  level: SHOULD
+  role: resource_server
+  requirement: Include the error attribute when a presented token failed authentication.
+  quote: If the protected resource request included an access token and failed authentication, the resource server SHOULD include the error attribute to provide the client with the reason why the access request was declined.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-5.3.1-h
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.3.1
+  level: MAY
+  role: resource_server
+  requirement: May include error_description and error_uri attributes.
+  quote: '"error_description": The resource server MAY include the error_description attribute to provide developers a human-readable explanation that is not meant to be displayed to end users.'
+  testable: true
+  ui: false
+  notes: error_uri likewise MAY.
+- id: oauth-2.1-5.3.1-i
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.3.1
+  level: MUST NOT
+  role: resource_server
+  requirement: error, error_description and error_uri attributes must not repeat.
+  quote: The error, error_description, and error_uri attributes MUST NOT appear more than once.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-5.3.1-j
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.3.1
+  level: MUST NOT
+  role: resource_server
+  requirement: scope attribute values only use %x21 / %x23-5B / %x5D-7E plus %x20 delimiters.
+  quote: Values for the scope attribute (specified in Appendix A.4) MUST NOT include characters outside the set %x21 / %x23-5B / %x5D-7E for representing scope values and %x20 for delimiters between scope values.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-5.3.1-k
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.3.1
+  level: MUST NOT
+  role: resource_server
+  requirement: error and error_description attribute values only use %x20-21 / %x23-5B / %x5D-7E.
+  quote: Values for the error and error_description attributes (specified in Appendix A.7 and Appendix A.8) MUST NOT include characters outside the set %x20-21 / %x23-5B / %x5D-7E.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-5.3.1-l
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.3.1
+  level: MUST
+  role: resource_server
+  requirement: error_uri attribute conforms to URI-reference syntax.
+  quote: Values for the error_uri attribute (specified in Appendix A.9) MUST conform to the URI-reference syntax and thus MUST NOT include characters outside the set %x21 / %x23-5B / %x5D-7E.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-5.3.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.3.2
+  level: SHOULD
+  role: resource_server
+  requirement: Respond 400 with invalid_request for malformed requests (incl. multiple token methods).
+  quote: The resource server SHOULD respond with the HTTP 400 (Bad Request) status code.
+  testable: true
+  ui: false
+  notes: invalid_request
+- id: oauth-2.1-5.3.2-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.3.2
+  level: SHOULD
+  role: resource_server
+  requirement: Respond 401 with invalid_token for expired/revoked/malformed tokens.
+  quote: The resource server SHOULD respond with the HTTP 401 (Unauthorized) status code.
+  testable: true
+  ui: false
+  notes: invalid_token
+- id: oauth-2.1-5.3.2-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.3.2
+  level: SHOULD
+  role: resource_server
+  requirement: Respond 403 with insufficient_scope (MAY include required scope).
+  quote: The resource server SHOULD respond with the HTTP 403 (Forbidden) status code and MAY include the scope attribute with the scope necessary to access the protected resource.
+  testable: true
+  ui: false
+  notes: insufficient_scope
+- id: oauth-2.1-5.3.2-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: 5.3.2
+  level: SHOULD NOT
+  role: resource_server
+  requirement: Omit error codes when the request carries no authentication information.
+  quote: If the request lacks any authentication information (e.g., the client was unaware that authentication is necessary or attempted using an unsupported authentication method), the resource server SHOULD NOT include an error code or other error information.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-7.1.1.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.1.1.2
+  level: MUST
+  role: authorization_server
+  requirement: Encrypt access token content when the client must not observe it.
+  quote: If the client should be prevented from observing the contents of the access token, content encryption MUST be applied.
+  testable: true
+  ui: false
+  notes: only if token contents are confidential from the client (e.g. JWE access tokens)
+- id: oauth-2.1-7.1.1.2-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.1.1.2
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never store bearer tokens in cookies that can be sent in the clear.
+  quote: Bearer tokens MUST NOT be stored in cookies that can be sent in the clear.
+  testable: true
+  ui: false
+  notes: 'Test: any AS-set cookie holding tokens has Secure attribute.'
+- id: oauth-2.1-7.1.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.1.2
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Restrict access tokens to a specific scope (and include audience).
+  quote: Restricting the use of the token to a specific scope is also RECOMMENDED.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-7.1.3.4-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.1.3.4
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not store bearer tokens in cookies sendable in the clear; take CSRF precautions if stored in cookies.
+  quote: Implementations MUST NOT store bearer tokens within cookies that can be sent in the clear (which is the default transmission mode for cookies).
+  testable: true
+  ui: false
+  notes: Overlaps 7.1.1.2.
+- id: oauth-2.1-7.1.3.4-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.1.3.4
+  level: MUST
+  role: authorization_server
+  requirement: Take CSRF precautions when bearer tokens are stored in cookies.
+  quote: Implementations that do store bearer tokens in cookies MUST take precautions against cross-site request forgery.
+  testable: true
+  ui: false
+  notes: only if tokens are stored in cookies
+- id: oauth-2.1-7.1.3.5-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.1.3.5
+  level: SHOULD
+  role: authorization_server
+  requirement: Issue short-lived bearer tokens, especially to browser-based clients.
+  quote: Authorization servers SHOULD issue short-lived bearer tokens, particularly when issuing tokens to clients that run within a web browser or other environments where information leakage may occur.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-7.1.3.6-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.1.3.6
+  level: SHOULD
+  role: authorization_server
+  requirement: Issue audience-restricted bearer tokens.
+  quote: Authorization servers SHOULD issue bearer tokens that contain an audience restriction, scoping their use to the intended resource server or set of resource servers.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-7.1.3.7-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.1.3.7
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never pass bearer tokens in page URLs.
+  quote: Bearer tokens MUST NOT be passed in page URLs (for example, as query string parameters).
+  testable: true
+  ui: true
+  notes: 'Test: no access_token in any redirect URL/fragment (implicit removed).'
+- id: oauth-2.1-7.1.3.7-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.1.3.7
+  level: SHOULD
+  role: authorization_server
+  requirement: Pass bearer tokens in headers or bodies protected for confidentiality.
+  quote: Instead, bearer tokens SHOULD be passed in HTTP message headers or message bodies for which confidentiality measures are taken.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-7.1.4-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.1.4
+  level: SHOULD
+  role: authorization_server
+  requirement: Restrict access token privileges to the minimum required.
+  quote: The privileges associated with an access token SHOULD be restricted to the minimum required for the particular application or use case.
+  testable: false
+  ui: false
+  notes: policy
+- id: oauth-2.1-7.1.4-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.1.4
+  level: SHOULD
+  role: authorization_server
+  requirement: Audience-restrict access tokens, preferably to a single resource server.
+  quote: In particular, access tokens SHOULD be restricted to certain resource servers (audience restriction), preferably to a single resource server.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-7.1.4-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.1.4
+  level: MUST
+  role: resource_server
+  requirement: Refuse requests whose access token was not meant for this resource server.
+  quote: If not, the resource server MUST refuse to serve the respective request.
+  testable: true
+  ui: false
+  notes: audience check; repeated verbatim in 7.3.2
+- id: oauth-2.1-7.1.4-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.1.4
+  level: MAY
+  role: authorization_server
+  requirement: May use scope or resource (RFC 8707) to determine the target resource server.
+  quote: Clients and authorization servers MAY utilize the parameters scope or resource as specified in this document and [RFC8707], respectively, to determine the resource server they want to access.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oauth-2.1-7.1.4-e
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.1.4
+  level: SHOULD
+  role: authorization_server
+  requirement: Restrict access tokens to specific resources and actions.
+  quote: Additionally, access tokens SHOULD be restricted to certain resources and actions on resource servers or resources.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-7.1.4-f
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.1.4
+  level: MUST
+  role: resource_server
+  requirement: Refuse requests where the token is not meant for that action on that resource.
+  quote: whether the access token sent with that request was meant to be used for that particular action on the particular resource. If not, the resource server MUST refuse to serve the respective request.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-7.1.4-g
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.1.4
+  level: MAY
+  role: authorization_server
+  requirement: May use scope and authorization_details (RFC 9396) to determine resources/actions.
+  quote: Clients and authorization servers MAY utilize the parameter scope and authorization_details as specified in [RFC9396] to determine those resources and/or actions.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oauth-2.1-7.3-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.3'
+  level: SHOULD
+  role: authorization_server
+  requirement: Enforce explicit resource owner authentication and show client, scope and lifetime information.
+  quote: The authorization server SHOULD enforce explicit resource owner authentication and provide the resource owner with information about the client and the requested authorization scope and lifetime.
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-7.3-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.3'
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Do not auto-approve repeated authorization requests without client authentication or other assurance.
+  quote: The authorization server SHOULD NOT process repeated authorization requests automatically (without active resource owner interaction) without authenticating the client or relying on other measures to ensure that the repeated request comes from the original client and not an impersonator.
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-7.3.1-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.3.1
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Do not auto-approve authorization requests without consent unless client identity is assured.
+  quote: the authorization server SHOULD NOT process authorization requests automatically without user consent or interaction, except when the identity of the client can be assured.
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-7.3.1-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.3.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Treat previously approved public-client requests as unapproved unless client identity can be proven.
+  quote: unless the identity of the client can be proven, the request SHOULD be processed as if no previous request had been approved.
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-7.3.1-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.3.1
+  level: MAY
+  role: authorization_server
+  requirement: May accept claimed https redirects or platform features as native app identity proof.
+  quote: Measures such as claimed https scheme redirects MAY be accepted by authorization servers as identity proof.
+  testable: false
+  ui: false
+  notes: policy
+- id: oauth-2.1-7.3.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.3.2
+  level: SHOULD
+  role: authorization_server
+  requirement: Consider client identity when honoring requested scope.
+  quote: The authorization server SHOULD take the client identity into account when choosing how to honor the requested scope
+  testable: false
+  ui: false
+  notes: policy
+- id: oauth-2.1-7.3.2-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.3.2
+  level: MAY
+  role: authorization_server
+  requirement: May issue access tokens with fewer scopes than requested.
+  quote: and MAY issue an access token with fewer scopes than requested.
+  testable: true
+  ui: false
+  notes: Remaining 7.3.2 text duplicates 7.1.4.
+- id: oauth-2.1-7.4-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.4'
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Do not let clients influence client_id or claims that could be confused with a resource owner (shared namespace).
+  quote: authorization servers SHOULD NOT allow clients to influence their client_id or any other Claim if that can cause confusion with a genuine resource owner.
+  testable: true
+  ui: false
+  notes: 'Test: DCR/CIMD client cannot choose client_id equal to an existing user sub.'
+- id: oauth-2.1-7.4-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.4'
+  level: MUST
+  role: authorization_server
+  requirement: Provide resource servers a way to distinguish client-authorized from resource-owner-authorized tokens when confusion is unavoidable.
+  quote: Where this cannot be avoided, authorization servers MUST provide other means for the resource server to distinguish between the two types of access tokens.
+  testable: true
+  ui: false
+  notes: e.g. distinct claim/typ for client_credentials tokens
+- id: oauth-2.1-7.5.1.1-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.5.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Enforce PKCE unless the client is confidential AND the AS has reasonable assurance it implements OIDC nonce properly.
+  quote: 'To prevent injection of authorization codes into the client, using code_challenge and code_verifier is REQUIRED for clients, and authorization servers MUST enforce their use, unless both of the following criteria are met:'
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-7.5.1.1-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.5.1.1
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Enforce PKCE even when the nonce exception applies.
+  quote: In this case, using and enforcing code_challenge and code_verifier is still RECOMMENDED.
+  testable: true
+  ui: false
+  notes: Duplicate of 4.1.1
+- id: oauth-2.1-7.5.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.5.2
+  level: SHOULD
+  role: authorization_server
+  requirement: When migrating off plain PKCE, issue extended-lifetime refresh tokens to legacy clients first.
+  quote: Deployments with existing clients that cannot support S256 SHOULD issue extended-lifetime refresh tokens before discontinuing support for legacy authorization methods
+  testable: false
+  ui: false
+  notes: deployment; section also states plain is 'explicitly forbidden' (non-BCP14 wording).
+- id: oauth-2.1-7.5.3-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.5.3
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Do not revoke tokens when a replayed code arrives with invalid parameters (bad verifier/client auth).
+  quote: The authorization server SHOULD NOT revoke any issued tokens when receiving a replayed authorization code that contains invalid parameters.
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-7.5.4-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.5.4
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never use HTTP 307 to redirect requests that may contain user credentials.
+  quote: An authorization server which redirects a request that potentially contains user credentials MUST NOT use the 307 status code (Section 15.4.8 of [RFC9110]) for redirection.
+  testable: true
+  ui: true
+  notes: 'Test: POST login form -> redirect status != 307.'
+- id: oauth-2.1-7.5.4-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.5.4
+  level: SHOULD
+  role: authorization_server
+  requirement: Use HTTP 303 for such redirects.
+  quote: If an HTTP redirection (and not, for example, JavaScript) is used for such a request, AS SHOULD use the status code 303 ("See Other").
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-7.7-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.7'
+  level: MUST
+  role: authorization_server
+  requirement: Prevent guessing of access tokens, codes, refresh tokens, passwords and client credentials.
+  quote: The authorization server MUST prevent attackers from guessing access tokens, authorization codes, refresh tokens, resource owner passwords, and client credentials.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-7.7-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.7'
+  level: MUST
+  role: authorization_server
+  requirement: Generated tokens/credentials have guess probability <= 2^-128.
+  quote: The probability of an attacker guessing generated tokens (and other credentials not intended for handling by end users) MUST be less than or equal to 2^(-128)
+  testable: true
+  ui: false
+  notes: 'Test: >=128 bits entropy (e.g. >=22 base64url random chars).'
+- id: oauth-2.1-7.7-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.7'
+  level: SHOULD
+  role: authorization_server
+  requirement: Generated tokens/credentials have guess probability <= 2^-160.
+  quote: and SHOULD be less than or equal to 2^(-160).
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-7.7-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.7'
+  level: MUST
+  role: authorization_server
+  requirement: Protect end-user credentials by other means (rate limiting, lockout, MFA).
+  quote: The authorization server MUST utilize other means to protect credentials intended for end-user usage.
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-7.9-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.9'
+  level: SHOULD
+  role: authorization_server
+  requirement: Enforce controls over client registration, including per-client allowed scopes.
+  quote: Authorization servers SHOULD consider enforcing controls over client registration, including restricting which scopes a given client is permitted to request.
+  testable: true
+  ui: false
+  notes: 'Test: client requesting a non-permitted scope gets invalid_scope.'
+- id: oauth-2.1-7.9-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.9'
+  level: SHOULD
+  role: authorization_server
+  requirement: Verify client developer identity before granting sensitive scopes.
+  quote: Where possible, authorization servers SHOULD verify the identity of client developers prior to granting access to sensitive scopes.
+  testable: false
+  ui: false
+  notes: policy
+- id: oauth-2.1-7.9-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.9'
+  level: SHOULD
+  role: authorization_server
+  requirement: Show client name, registering developer/organization and requested scopes in the consent prompt.
+  quote: Authorization servers SHOULD present resource owners with clear and meaningful information during the authorization prompt, including the client name, the developer or organization that registered it, and the specific scopes being requested
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-7.9-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.9'
+  level: SHOULD
+  role: authorization_server
+  requirement: Take extra measures to ensure user understanding for dynamically registered or CIMD clients.
+  quote: authorization servers SHOULD take additional measures to verify that the user understands the client they are authorizing.
+  testable: true
+  ui: true
+  notes: only if DCR or CIMD supported
+- id: oauth-2.1-7.9-e
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.9'
+  level: SHOULD
+  role: authorization_server
+  requirement: Let administrators and resource owners view and revoke client grants.
+  quote: Authorization servers SHOULD allow administrators and resource owners to view the set of clients that have been granted access to their resources and to revoke those grants
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-7.10-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.10'
+  level: MUST
+  role: authorization_server
+  requirement: Advertise supported code challenge methods (RFC 8414 code_challenge_methods_supported) or a deployment-specific equivalent.
+  quote: AS therefore MUST provide a way to detect their supported code challenge methods either via AS metadata according to [RFC8414] or provide a deployment-specific way to ensure or determine support.
+  testable: true
+  ui: false
+  notes: 'Test: metadata contains code_challenge_methods_supported = ["S256"].'
+- id: oauth-2.1-7.11-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.11'
+  level: MUST
+  role: authorization_server
+  requirement: Prevent clickjacking of authorization endpoint UI.
+  quote: Authorization servers MUST prevent clickjacking attacks.
+  testable: true
+  ui: false
+  notes: 'Test: X-Frame-Options and/or CSP frame-ancestors on authorization/login/consent/error pages.'
+- id: oauth-2.1-7.11-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.11'
+  level: SHOULD
+  role: authorization_server
+  requirement: Use Content Security Policy level 2+ (frame-ancestors, script-src).
+  quote: In addition to those, authorization servers SHOULD also use Content Security Policy (CSP) level 2 [CSP-2] or greater.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-7.11-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.11'
+  level: SHOULD
+  role: authorization_server
+  requirement: Allow administrators/clients to configure allowed framing origins.
+  quote: For this reason, authorization servers SHOULD allow administrators to configure allowed origins for particular clients and/or for clients to register these dynamically.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-7.11-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.11'
+  level: SHOULD
+  role: authorization_server
+  requirement: Combine CSP with other anti-framing techniques (e.g. X-Frame-Options) for legacy user agents.
+  quote: Because some user agents do not support [CSP-2], this technique SHOULD be combined with others, including those described in [RFC6819], unless such legacy user agents are explicitly unsupported by the authorization server.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-7.11-e
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.11'
+  level: SHOULD
+  role: authorization_server
+  requirement: Still employ additional countermeasures even when legacy UAs are unsupported.
+  quote: Even in such cases, additional countermeasures SHOULD still be employed.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-7.12-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.12'
+  level: MUST
+  role: authorization_server
+  requirement: Treat received parameters (esp. state and redirect_uri) as potentially malicious input.
+  quote: The authorization server and client MUST treat parameters received as potentially malicious external input and apply appropriate protections, in particular, the values of the state and redirect_uri parameters.
+  testable: true
+  ui: true
+  notes: 'Test: XSS/HTML-injection payloads in state/redirect_uri/error pages are escaped.'
+- id: oauth-2.1-7.13.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.13.2
+  level: MUST
+  role: authorization_server
+  requirement: Take precautions against the AS being used as an open redirector via registered-but-malicious redirect URIs.
+  quote: The authorization server MUST take precautions to prevent these threats.
+  testable: false
+  ui: true
+  notes: policy
+- id: oauth-2.1-7.13.2-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.13.2
+  level: MUST
+  role: authorization_server
+  requirement: Always authenticate the user (and prompt when needed, except silent auth) before redirecting.
+  quote: The authorization server MUST always authenticate the user first and, with the exception of the silent authentication use case, prompt the user for credentials when needed, before redirecting the user.
+  testable: true
+  ui: true
+  notes: 'Test: invalid-scope request from unauthenticated UA is not redirected before login.'
+- id: oauth-2.1-7.13.2-c
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.13.2
+  level: SHOULD
+  role: authorization_server
+  requirement: Only automatically redirect to trusted redirect URIs.
+  quote: The authorization server SHOULD only automatically redirect the user agent if it trusts the redirect URI.
+  testable: true
+  ui: true
+  notes: ''
+- id: oauth-2.1-7.13.2-d
+  spec: draft-ietf-oauth-v2-1-16
+  section: 7.13.2
+  level: MAY
+  role: authorization_server
+  requirement: May warn the user about untrusted redirect URIs and let them decide.
+  quote: If the URI is not trusted, the authorization server MAY inform the user and rely on the user to make the correct decision.
+  testable: true
+  ui: true
+  notes: optional feature
+- id: oauth-2.1-7.14-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '7.14'
+  level: MUST
+  role: resource_server
+  requirement: Protect token confidentiality between TLS-terminating front-end and back-end servers.
+  quote: In such deployments, sufficient measures MUST be employed to ensure confidentiality of the access token between the front-end and back-end servers; encryption of the token is one such possible measure.
+  testable: false
+  ui: false
+  notes: deployment
+- id: oauth-2.1-8.1-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '8.1'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not require shared-secret client authentication from native app clients.
+  quote: For this reason, authorization servers MUST NOT require client authentication of native app clients using a shared secret
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-8.1-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: '8.1'
+  level: MUST
+  role: authorization_server
+  requirement: If a static shared secret is still required for native apps, treat them as public clients and do not accept the secret as identity proof.
+  quote: Authorization servers that still require a statically included shared secret for native app clients MUST treat the client as a public client (as defined in Section 2.1), and not accept the secret as proof of the client's identity.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-8.1.1-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 8.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Register native apps (without per-instance credentials) as public clients.
+  quote: Except when using a mechanism like Dynamic Client Registration [RFC7591] to provision per-instance credentials, native apps are classified as public clients, as defined in Section 2.1, and MUST be registered with the authorization server as such.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oauth-2.1-8.1.1-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: 8.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Record client type in the registration and process requests accordingly.
+  quote: Authorization servers MUST record the client type in the client registration details in order to identify and process requests accordingly.
+  testable: true
+  ui: false
+  notes: Restated as REQUIRED in 8.4.1.
+- id: oauth-2.1-8.4.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 8.4.2
+  level: MUST
+  role: authorization_server
+  requirement: Allow any port at request time for loopback IP redirect URIs.
+  quote: The authorization server MUST allow any port to be specified at the time of the request for loopback IP redirect URIs, to accommodate clients that obtain an available ephemeral port from the operating system at the time of the request.
+  testable: true
+  ui: false
+  notes: 'Test: registered http://127.0.0.1/cb and http://[::1]/cb match any port; path must still match exactly.'
+- id: oauth-2.1-8.5.4-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: 8.5.4
+  level: MAY
+  role: authorization_server
+  requirement: Accept http scheme for loopback interface redirect URIs.
+  quote: Loopback interface redirect URIs MAY use the http scheme (i.e., without TLS).
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oauth-2.1-10.2-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: '10.2'
+  level: MUST
+  role: authorization_server
+  requirement: Allow clients to send redirect_uri in the token request (OAuth 2.0 compatibility).
+  quote: For backwards compatibility of an authorization server wishing to support both OAuth 2.0 and OAuth 2.1 clients, the authorization server MUST allow clients to send the redirect_uri parameter in the token request (Section 4.1.3)
+  testable: true
+  ui: true
+  notes: only if AS supports OAuth 2.0 clients
+- id: oauth-2.1-10.2-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: '10.2'
+  level: MUST
+  role: authorization_server
+  requirement: Enforce redirect_uri in token requests as described in RFC 6749 when it is sent.
+  quote: and MUST enforce the parameter as described in [RFC6749].
+  testable: true
+  ui: true
+  notes: 'Test: mismatching redirect_uri at token endpoint -> invalid_grant.'
+- id: oauth-2.1-appendix-b-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: Appendix B
+  level: MUST
+  role: authorization_server
+  requirement: UTF-8 encode names and values before form-urlencoding.
+  quote: To address this shortcoming when generating contents using this media type, names and values MUST be encoded using the UTF-8 character encoding scheme [RFC3629] first
+  testable: true
+  ui: false
+  notes: 'Test: AS decodes UTF-8 percent-encoded client_id/secret (e.g. Basic auth) correctly.'
+- id: oauth-2.1-appendix-c.3-a
+  spec: draft-ietf-oauth-v2-1-16
+  section: Appendix C.3
+  level: SHOULD
+  role: authorization_server
+  requirement: Omit absent parameters from JSON responses instead of using null.
+  quote: Omitted parameters and parameters with no value SHOULD be omitted from the object and not represented by a JSON null value, unless otherwise specified.
+  testable: true
+  ui: false
+  notes: ''
+- id: oauth-2.1-appendix-c.3-b
+  spec: draft-ietf-oauth-v2-1-16
+  section: Appendix C.3
+  level: MAY
+  role: authorization_server
+  requirement: JSON response parameters may carry objects or arrays.
+  quote: A parameter MAY have a JSON object or a JSON array as its value.
+  testable: true
+  ui: false
+  notes: ''

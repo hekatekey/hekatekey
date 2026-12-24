@@ -1,0 +1,508 @@
+use super::*;
+
+// ── the approval page ────────────────────────────────────────────────────
+
+pub(super) async fn load_open(
+    state: &HekatekeyState,
+    approval_id: Uuid,
+) -> Result<Option<BackchannelRequest>, ApiError> {
+    state
+        .provider
+        .backchannel
+        .get_by_approval(approval_id)
+        .await
+        .map_err(|e| crate::internal_error("loading a backchannel request", e))
+}
+
+/// Start the hosted sign-in for `request` (the wrong user, nobody, or not
+/// strongly enough): it ends back on the approval page.
+pub(super) async fn sign_in_for(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    client_ctx: &ClientContext,
+    request: &BackchannelRequest,
+) -> Response {
+    let settings = match state.global_settings().await {
+        Ok(settings) => settings,
+        Err(e) => return e.into_response(),
+    };
+    let email = state
+        .orgs
+        .get_user(request.user_id)
+        .await
+        .ok()
+        .map(|user| user.email);
+    let (secret, cookie) = interaction::browser_binding(headers, settings.auth.secure_cookies);
+    let authorization = AuthorizationRequest {
+        client_id: request.client_id.clone(),
+        redirect_uri: None,
+        effective_redirect_uri: String::new(),
+        response_mode: ResponseMode::Query,
+        state: None,
+        scopes: request.parameters.scopes.clone(),
+        openid: true,
+        nonce: None,
+        code_challenge: None,
+        code_challenge_method: None,
+        prompt: Prompt::default(),
+        max_age: None,
+        id_token_hint_sub: Some(request.user_id.to_string()),
+        login_hint: email,
+        ui_locales: Vec::new(),
+        claims_locales: Vec::new(),
+        acr_values: request.parameters.acr_values.clone(),
+        display: None,
+        claims: None,
+        resources: Vec::new(),
+        organization: Some(RequestedOrganization {
+            raw: request.org_id.to_string(),
+            org_id: Some(request.org_id),
+        }),
+        dpop_jkt: None,
+        authorization_details: None,
+        device: None,
+        approval: Some(request.approval_id),
+        // A sign-in only: no code comes of it, nothing pushed.
+        pushed_request: None,
+        kc_action: None,
+        fapi_profile: crate::fapi::FapiProfile::None,
+    };
+    let created = match interaction::create(
+        state,
+        &secret,
+        authorization,
+        settings.oauth.interaction_ttl,
+    )
+    .await
+    {
+        Ok(created) => created,
+        Err(e) => return e.into_response(),
+    };
+    let response = authorize::run_interaction(state, headers, client_ctx, created).await;
+    interaction::with_cookies(response, cookie.into_iter().collect())
+}
+
+/// The sign-in an approval started has finished (called by the flow):
+/// back to the approval page, signed in.
+pub(crate) async fn signed_in_for_approval(
+    state: &HekatekeyState,
+    flow: &mut Flow,
+    approval_id: Uuid,
+) -> Result<Response, authorize::Rejection> {
+    if let Some(interaction) = &flow.interaction {
+        let _ = state
+            .provider
+            .oidc
+            .complete_interaction(interaction.id, Utc::now())
+            .await;
+    }
+    let base = render::base_path(state).await;
+    Ok(interaction::with_cookies(
+        super::super::see_other(&format!("{base}/approve/{approval_id}")),
+        std::mem::take(&mut flow.cookies),
+    ))
+}
+
+pub(super) async fn outcome(
+    state: &HekatekeyState,
+    request: &BackchannelRequest,
+    locale: Locale,
+    outcome: &str,
+) -> Response {
+    let client_name = crate::clients::lookup_client(state, &request.client_id, None)
+        .await
+        .ok()
+        .map(|c| c.display_name(Some(locale.tag())));
+    super::super::device::outcome_page(
+        state,
+        Some(request.org_id),
+        locale,
+        "approval",
+        outcome,
+        client_name,
+    )
+    .await
+}
+
+pub(super) fn closed_outcome(request: &BackchannelRequest) -> &'static str {
+    match request.status {
+        BackchannelStatus::Approved | BackchannelStatus::Consumed => "approved",
+        BackchannelStatus::Denied => "denied",
+        BackchannelStatus::Pending => "expired",
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct ApproveQuery {
+    #[serde(default)]
+    pub lang: Option<String>,
+}
+
+/// The approval page: what is asked, by whom, with approve and deny.
+#[utoipa::path(get, path = "/approve/{approval_id}", security(()), tag = "oauth",
+    params(("approval_id" = Uuid, Path, description = "The request, as the user knows it"),
+           ("lang" = Option<String>, Query, description = "`en` or `pt-BR`")),
+    responses((status = 200, description = "The page", content_type = "text/html", body = String),
+              (status = 303, description = "To sign-in first")))]
+pub async fn approve_page(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    Path(approval_id): Path<Uuid>,
+    axum::extract::Query(query): axum::extract::Query<ApproveQuery>,
+) -> Response {
+    let locale = render::locale_for(&headers, &[], query.lang.as_deref());
+    let request = match load_open(&state, approval_id).await {
+        Ok(Some(request)) => request,
+        Ok(None) => {
+            return render::error_page(
+                &state,
+                &headers,
+                None,
+                locale,
+                "invalid_request",
+                "approve.error.unknown",
+            )
+            .await
+        }
+        Err(e) => return e.into_response(),
+    };
+    if !request.is_open(Utc::now()) {
+        return outcome(&state, &request, locale, closed_outcome(&request)).await;
+    }
+    let session = match interaction::browser_session(&state, &headers).await {
+        Ok(session) => session,
+        Err(e) => return e.into_response(),
+    };
+    let fits = match &session {
+        Some(session) => match session_fits(&state, &request, session).await {
+            Ok(fits) => fits,
+            Err(e) => return e.into_response(),
+        },
+        None => false,
+    };
+    if !fits {
+        return sign_in_for(&state, &headers, &client_ctx, &request).await;
+    }
+    render_approval(&state, &request, locale).await
+}
+
+pub(super) async fn render_approval(
+    state: &HekatekeyState,
+    request: &BackchannelRequest,
+    locale: Locale,
+) -> Response {
+    let client = match crate::clients::lookup_client(state, &request.client_id, None).await {
+        Ok(client) => client,
+        Err(_) => {
+            return outcome(state, request, locale, "denied").await;
+        }
+    };
+    let agent = match request.agent_id {
+        Some(agent_id) => state.agents.get_agent(request.org_id, agent_id).await.ok(),
+        None => None,
+    };
+    let user = state.orgs.get_user(request.user_id).await.ok();
+    let organization = state.orgs.get_organization(request.org_id).await.ok();
+    let global = render::theme_for(state, None).await;
+    let own = render::theme_for(state, Some(request.org_id)).await;
+    let strings = i18n::strings(locale, &[&global.text, &own.text]);
+    let settings = match state.org_settings(request.org_id).await {
+        Ok(settings) => settings,
+        Err(e) => return e.into_response(),
+    };
+    let details = request
+        .parameters
+        .authorization_details
+        .as_ref()
+        .and_then(Value::as_array)
+        .map(|entries| super::super::rar::describe(&settings.grants.details, entries))
+        .unwrap_or_default();
+    let base = render::base_path(state).await;
+    render_page(
+        state,
+        Some(request.org_id),
+        locale,
+        Page::Approve,
+        json!({
+            "interaction": request.approval_id.to_string(),
+            "csrf": request.csrf,
+            "client": super::super::pages::client_context(&client, locale),
+            "agent": agent.map(|a| json!({ "name": a.name, "description": a.description })),
+            "binding_message": request.parameters.binding_message,
+            "scopes": authorize::scope_descriptions(&request.parameters.scopes, &strings),
+            "authorization_details": details,
+            "user": { "email": user.as_ref().map(|u| u.email.clone()) },
+            "organization": { "name": organization.map(|o| o.name) },
+            "expires_at": request.expires_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+            "form": { "error": null },
+            "urls": {
+                "action": format!("{base}/approve/{}", request.approval_id),
+                "languages": super::super::device::language_links(
+                    &format!("{base}/approve/{}", request.approval_id),
+                    locale,
+                ),
+            },
+        }),
+        StatusCode::OK,
+    )
+    .await
+}
+
+/// Approve or decline on the page.
+#[utoipa::path(post, path = "/approve/{approval_id}", security(()), tag = "oauth",
+    params(("approval_id" = Uuid, Path, description = "The request")),
+    request_body(content = String, content_type = "application/x-www-form-urlencoded",
+                 description = "interaction, csrf, decision=approve|deny"),
+    responses((status = 200, description = "The outcome page", content_type = "text/html", body = String),
+              (status = 303, description = "To sign-in first")))]
+pub async fn approve_submit(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    Path(approval_id): Path<Uuid>,
+    body: Bytes,
+) -> Response {
+    let locale = render::locale_for(&headers, &[], None);
+    let params = Params::parse(&body);
+    let request = match load_open(&state, approval_id).await {
+        Ok(Some(request)) => request,
+        Ok(None) => {
+            return render::error_page(
+                &state,
+                &headers,
+                None,
+                locale,
+                "invalid_request",
+                "approve.error.unknown",
+            )
+            .await
+        }
+        Err(e) => return e.into_response(),
+    };
+    let csrf = params.get("csrf").ok().flatten().unwrap_or_default();
+    if !hekatekey_identity::authorization::constant_time_eq(
+        csrf.as_bytes(),
+        request.csrf.as_bytes(),
+    ) {
+        return render::error_page(
+            &state,
+            &headers,
+            None,
+            locale,
+            "invalid_request",
+            "error.invalid_request",
+        )
+        .await;
+    }
+    if !request.is_open(Utc::now()) {
+        return outcome(&state, &request, locale, closed_outcome(&request)).await;
+    }
+    // Not (or no longer) signed in as the right user, strongly enough: back
+    // to the page, which signs in first.
+    let base = render::base_path(&state).await;
+    let again = super::super::see_other(&format!("{base}/approve/{approval_id}"));
+    let session = match interaction::browser_session(&state, &headers).await {
+        Ok(Some(session)) => session,
+        Ok(None) => return again,
+        Err(e) => return e.into_response(),
+    };
+    match session_fits(&state, &request, &session).await {
+        Ok(true) => {}
+        Ok(false) => return again,
+        Err(e) => return e.into_response(),
+    }
+    let approve = params.get("decision").ok().flatten() == Some("approve");
+    match decide(
+        &state,
+        &client_ctx,
+        &request,
+        &session,
+        approve,
+        Channel::Page,
+    )
+    .await
+    {
+        Ok(Decided::Approved) => outcome(&state, &request, locale, "approved").await,
+        Ok(Decided::Denied) => outcome(&state, &request, locale, "denied").await,
+        Ok(Decided::Closed) => outcome(&state, &request, locale, "expired").await,
+        Err(e) => e.into_response(),
+    }
+}
+
+// ── the inbox API ────────────────────────────────────────────────────────
+
+/// A request awaiting the current user.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingApproval {
+    /// The approval id (`/approve/{id}`, `POST /auth/approvals/{id}`).
+    pub id: Uuid,
+    pub client_id: String,
+    pub client_name: String,
+    /// The agent asking, when an agent asks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding_message: Option<String>,
+    pub scopes: Vec<String>,
+    /// RFC 9396 entries as the client sent them.
+    #[schema(value_type = Option<Vec<Object>>)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization_details: Option<Value>,
+    /// The same entries rendered for people: `name`, `title`, `fields`.
+    #[schema(value_type = Vec<Object>)]
+    pub described: Vec<Value>,
+    pub acr_values: Vec<String>,
+    /// Whether approving needs a stronger sign-in than this session's (use
+    /// `approveUrl` in a browser then).
+    pub step_up_required: bool,
+    pub approve_url: String,
+    pub created_at: chrono::DateTime<Utc>,
+    pub expires_at: chrono::DateTime<Utc>,
+}
+
+pub(super) async fn current_session(
+    state: &HekatekeyState,
+    user: &CurrentUser,
+) -> Result<BrowserSession, ApiError> {
+    interaction::session_by_id(state, user.session_id)
+        .await?
+        .ok_or_else(ApiError::unauthorized)
+}
+
+/// The backchannel requests awaiting the signed-in user — for a
+/// first-party app to show and decide. Needs the user's own session (or a
+/// token of it), never a token issued to an application.
+#[utoipa::path(get, path = "/auth/approvals", tag = "auth",
+    responses((status = 200, description = "Pending requests, newest first", body = [PendingApproval]),
+              (status = 401, description = "Not signed in", body = ErrorResponse),
+              (status = 403, description = "A token issued to an application", body = ErrorResponse)))]
+pub async fn list_approvals(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+) -> Result<Json<Vec<PendingApproval>>, ApiError> {
+    let session = current_session(&state, &user).await?;
+    let config = token_config(&state, None)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "tokens are not configured"))?;
+    let pending = state
+        .provider
+        .backchannel
+        .pending_for_user(user.user_id, Utc::now())
+        .await
+        .map_err(|e| crate::internal_error("listing approvals", e))?;
+    let mut out = Vec::with_capacity(pending.len());
+    for request in pending {
+        let client = crate::clients::lookup_client(&state, &request.client_id, None)
+            .await
+            .ok();
+        let agent = match request.agent_id {
+            Some(agent_id) => state.agents.get_agent(request.org_id, agent_id).await.ok(),
+            None => None,
+        };
+        let settings = state.org_settings(request.org_id).await?;
+        let described = request
+            .parameters
+            .authorization_details
+            .as_ref()
+            .and_then(Value::as_array)
+            .map(|entries| super::super::rar::describe(&settings.grants.details, entries))
+            .unwrap_or_default();
+        out.push(PendingApproval {
+            id: request.approval_id,
+            client_id: request.client_id.clone(),
+            client_name: client
+                .map(|c| c.display_name(None))
+                .unwrap_or_else(|| request.client_id.clone()),
+            agent_id: request.agent_id,
+            agent_name: agent.map(|a| a.name),
+            binding_message: request.parameters.binding_message.clone(),
+            scopes: request.parameters.scopes.clone(),
+            authorization_details: request.parameters.authorization_details.clone(),
+            described,
+            acr_values: request.parameters.acr_values.clone(),
+            step_up_required: !session_fits(&state, &request, &session).await?,
+            approve_url: config.endpoint_url(&format!("/approve/{}", request.approval_id)),
+            created_at: request.created_at,
+            expires_at: request.expires_at,
+        });
+    }
+    Ok(Json(out))
+}
+
+/// A decision from the inbox.
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalDecision {
+    /// `approve` or `deny`.
+    pub decision: String,
+}
+
+/// What the decision came to.
+#[derive(Serialize, ToSchema)]
+pub struct ApprovalOutcome {
+    /// `approved`, `denied`, or `closed` (decided already, or expired).
+    pub status: String,
+}
+
+/// Approve or decline a request awaiting the signed-in user.
+#[utoipa::path(post, path = "/auth/approvals/{approval_id}", tag = "auth",
+    params(("approval_id" = Uuid, Path, description = "The request")),
+    request_body = ApprovalDecision,
+    responses((status = 200, description = "Decided", body = ApprovalOutcome),
+              (status = 400, description = "Not approve or deny", body = ErrorResponse),
+              (status = 403, description = "A stronger sign-in is needed (step-up), or a token issued to an application", body = ErrorResponse),
+              (status = 404, description = "No such request for this user", body = ErrorResponse)))]
+pub async fn decide_approval(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    client_ctx: ClientContext,
+    Path(approval_id): Path<Uuid>,
+    Json(body): Json<ApprovalDecision>,
+) -> Result<Json<ApprovalOutcome>, ApiError> {
+    let approve = match body.decision.as_str() {
+        "approve" => true,
+        "deny" => false,
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "decision must be approve or deny",
+            ))
+        }
+    };
+    let request = load_open(&state, approval_id)
+        .await?
+        .filter(|request| request.user_id == user.user_id)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such request"))?;
+    let session = current_session(&state, &user).await?;
+    if approve && !session_fits(&state, &request, &session).await? {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "step_up_required: approve this request on its approval page, with a second factor",
+        ));
+    }
+    let decided = if request.is_open(Utc::now()) {
+        decide(
+            &state,
+            &client_ctx,
+            &request,
+            &session,
+            approve,
+            Channel::Inbox,
+        )
+        .await?
+    } else {
+        Decided::Closed
+    };
+    Ok(Json(ApprovalOutcome {
+        status: match decided {
+            Decided::Approved => "approved",
+            Decided::Denied => "denied",
+            Decided::Closed => "closed",
+        }
+        .to_string(),
+    }))
+}

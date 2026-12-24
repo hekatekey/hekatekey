@@ -1,0 +1,919 @@
+use super::*;
+
+// ── responses ────────────────────────────────────────────────────────────
+
+/// Lifetime of a JWT-secured authorization response (JARM §2.1
+/// recommends at most ten minutes; the redirect takes seconds).
+pub(crate) const JARM_TTL_SECONDS: i64 = 300;
+
+/// JARM §2.1: the response parameters as one JWT for `client_id`, signed
+/// with its `authorization_signed_response_alg` (RS256 by default, JARM
+/// §3; under a FAPI profile PS256 unless it registered PS256 or ES256).
+/// `iss` goes only inside the JWT (FAPI 2.0 Message Signing §5.4.1).
+pub(super) async fn jarm_response(
+    state: &HekatekeyState,
+    issuer: &str,
+    client_id: &str,
+    params: &[(&str, String)],
+) -> Result<String, ApiError> {
+    use hekatekey_identity::signing_key::SigningAlgorithm;
+    let client = crate::clients::lookup_client(state, client_id, None)
+        .await
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "unknown client"))?;
+    let registered = client
+        .metadata
+        .authorization_signed_response_alg
+        .as_deref()
+        .and_then(SigningAlgorithm::parse);
+    let alg = if crate::fapi::profile_for(state, &client).await?.is_fapi() {
+        crate::fapi::fapi_signing_algorithm(registered)
+    } else {
+        registered.unwrap_or(
+            state
+                .global_settings()
+                .await?
+                .tokens
+                .response_signing_algorithm,
+        )
+    };
+    let now = Utc::now().timestamp();
+    let mut claims = serde_json::Map::new();
+    claims.insert("iss".into(), Value::String(issuer.to_string()));
+    claims.insert("aud".into(), Value::String(client_id.to_string()));
+    claims.insert("iat".into(), Value::from(now));
+    claims.insert("exp".into(), Value::from(now + JARM_TTL_SECONDS));
+    for (name, value) in params {
+        claims.insert((*name).to_string(), Value::String(value.clone()));
+    }
+    state
+        .tokens
+        .sign(alg, None, &Value::Object(claims))
+        .await
+        .map_err(|e| crate::internal_error("signing the authorization response", e))
+}
+
+pub(crate) struct ClientResponse<'a> {
+    pub issuer: &'a str,
+    pub client_id: &'a str,
+    pub redirect_uri: &'a str,
+    pub mode: ResponseMode,
+    pub params: Vec<(&'a str, String)>,
+    pub theme_org: Option<Uuid>,
+    pub locale: Locale,
+}
+
+/// Answer the client: a redirect with the parameters in the query or the
+/// fragment, the form_post page (OAuth 2.0 Form Post Response Mode), or either of those
+/// carrying one signed JWT in `response` (JARM). `iss` is always added
+/// (RFC 9207) — inside the JWT for JARM.
+pub(crate) async fn respond_to_client(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    reply: ClientResponse<'_>,
+) -> Response {
+    let all: Vec<(&str, String)> = if reply.mode.is_jwt() {
+        match jarm_response(state, reply.issuer, reply.client_id, &reply.params).await {
+            Ok(jwt) => vec![("response", jwt)],
+            Err(e) => return e.into_response(),
+        }
+    } else {
+        let mut all = reply.params;
+        all.push(("iss", reply.issuer.to_string()));
+        all
+    };
+    match reply.mode {
+        ResponseMode::Query | ResponseMode::QueryJwt => {
+            let pairs: Vec<(&str, &str)> = all.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            super::super::see_other(&super::super::append_query(reply.redirect_uri, &pairs))
+        }
+        ResponseMode::Fragment | ResponseMode::FragmentJwt => {
+            let pairs: Vec<(&str, &str)> = all.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            super::super::see_other(&append_fragment(reply.redirect_uri, &pairs))
+        }
+        ResponseMode::FormPost | ResponseMode::FormPostJwt => {
+            crate::ui::render::form_post(
+                state,
+                headers,
+                reply.theme_org,
+                reply.locale,
+                reply.redirect_uri,
+                &all,
+            )
+            .await
+        }
+    }
+}
+
+/// `uri` with `params` form-encoded in its fragment (OAuth 2.0 Multiple
+/// Response Type Encoding Practices §2.1). A registered redirect URI has
+/// no fragment (RFC 6749 §3.1.2), so the fragment is `params` alone.
+fn append_fragment(uri: &str, params: &[(&str, &str)]) -> String {
+    let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+    for (name, value) in params {
+        encoded.append_pair(name, value);
+    }
+    let base = uri.split_once('#').map_or(uri, |(base, _)| base);
+    format!("{base}#{}", encoded.finish())
+}
+
+/// Answer an authorization error at the client, and audit it.
+pub(crate) async fn client_error_response(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    client_ctx: &ClientContext,
+    error: ClientError,
+    locale: Locale,
+) -> Response {
+    let issuer = match token_config(state, None).await {
+        Ok(Some(config)) => config.issuer,
+        Ok(None) => return not_configured(),
+        Err(e) => return e.into_response(),
+    };
+    login_hardening::record(
+        state,
+        client_ctx
+            .event(AuditEventType::AuthorizationDenied)
+            .metadata(serde_json::json!({ "clientId": error.client_id, "error": error.error })),
+    )
+    .await;
+    let mut params = vec![
+        ("error", error.error.to_string()),
+        (
+            "error_description",
+            sanitize_description(&error.description),
+        ),
+    ];
+    if let Some(value) = &error.state {
+        params.push(("state", value.clone()));
+    }
+    respond_to_client(
+        state,
+        headers,
+        ClientResponse {
+            issuer: &issuer,
+            client_id: &error.client_id,
+            redirect_uri: &error.redirect_uri,
+            mode: error.mode,
+            params,
+            theme_org: None,
+            locale,
+        },
+    )
+    .await
+}
+
+pub(super) fn not_configured() -> Response {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "OAuth is not configured on this deployment: set the `issuer` or `publicUrl` setting",
+    )
+    .into_response()
+}
+
+pub(crate) async fn rejection_response(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    client_ctx: &ClientContext,
+    rejection: Rejection,
+    locale: Locale,
+) -> Response {
+    match rejection {
+        Rejection::Page {
+            code,
+            description_key,
+        } => {
+            crate::ui::render::error_page(state, headers, None, locale, code, description_key).await
+        }
+        Rejection::Client(error) => {
+            client_error_response(state, headers, client_ctx, error, locale).await
+        }
+        Rejection::Device {
+            device_code_hash,
+            error,
+        } => {
+            super::super::device::ended_without_approval(
+                state,
+                headers,
+                client_ctx,
+                &device_code_hash,
+                error,
+                locale,
+            )
+            .await
+        }
+        Rejection::Server(e) => e.into_response(),
+    }
+}
+
+// ── the flow ─────────────────────────────────────────────────────────────
+
+/// Where a browser flow stands.
+pub(crate) struct Flow {
+    pub request: AuthorizationRequest,
+    pub client: OAuthClient,
+    /// The provider's policy for the client.
+    pub policy: ClientPolicy,
+    pub config: TokenConfig,
+    pub interaction: Option<Interaction>,
+    pub browser: Option<BrowserSession>,
+    /// `Set-Cookie` values for the response.
+    pub cookies: Vec<HeaderValue>,
+    /// Whether this request can set cookies in the user's browser (a
+    /// top-level browser request, not the headless JSON API).
+    pub in_browser: bool,
+}
+
+/// An organization the user may pick.
+#[derive(Clone, Debug, Serialize)]
+pub struct OrganizationChoice {
+    pub id: Uuid,
+    pub name: String,
+    pub role: String,
+}
+
+/// What the user must do next.
+pub(crate) enum Step {
+    Login,
+    SecondFactor,
+    Organization {
+        choices: Vec<OrganizationChoice>,
+        not_member: bool,
+    },
+    Consent {
+        user_id: Uuid,
+        org_id: Uuid,
+        scopes: Vec<String>,
+    },
+    /// Keycloak's application-initiated action (`kc_action`): its page.
+    RequiredAction {
+        action: crate::ui::required_action::RequiredAction,
+        user_id: Uuid,
+        org_id: Uuid,
+    },
+    /// The headless API finished; the browser must come back to
+    /// `/oauth/authorize/resume` to establish the session and get the code.
+    Resume,
+    /// Answered: a code or an error went to the client.
+    Done(Response),
+}
+
+/// Who is signing in, and how they authenticated.
+pub(super) struct Identity {
+    user_id: Uuid,
+    auth_time: DateTime<Utc>,
+    amr: Vec<String>,
+    /// Authenticated in this interaction (vs. an existing session).
+    fresh: bool,
+}
+
+pub(super) fn error(flow: &Flow, error: &'static str, description: &str) -> Rejection {
+    if let Some(device) = &flow.request.device {
+        return Rejection::Device {
+            device_code_hash: device.device_code_hash.clone(),
+            error,
+        };
+    }
+    if flow.request.approval.is_some() {
+        return page(error, "approve.error.signin");
+    }
+    Rejection::Client(ClientError {
+        redirect_uri: flow.request.effective_redirect_uri.clone(),
+        mode: flow.request.response_mode,
+        state: flow.request.state.clone(),
+        error,
+        description: description.to_string(),
+        client_id: flow.client.client_id.clone(),
+    })
+}
+
+/// Whether an existing session is not enough and the user must
+/// authenticate (again) for this request.
+pub(super) async fn needs_fresh_login(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    request: &AuthorizationRequest,
+    session: &BrowserSession,
+) -> Result<bool, ApiError> {
+    // `max_age=0` is `prompt=login` (OpenID Connect Core §3.1.2.1); any
+    // other max_age (the request's, or the client's `default_max_age`,
+    // already folded in) compares at sub-second precision.
+    if request.prompt.login || request.max_age == Some(0) {
+        return Ok(true);
+    }
+    if client.needs_reauthentication(session.auth_time, request.max_age, Utc::now()) {
+        return Ok(true);
+    }
+    // Keycloak's `maxAuthAge` of an application-initiated action
+    // (`RequiredActionProvider.getMaxAuthAge`, 300 s by default).
+    if crate::ui::required_action::RequiredAction::requested(request)
+        .is_some_and(|action| action.needs_recent_login(session.auth_time, Utc::now()))
+    {
+        return Ok(true);
+    }
+    let subject = session.user_id.to_string();
+    if request
+        .id_token_hint_sub
+        .as_deref()
+        .is_some_and(|hint| hint != subject)
+    {
+        return Ok(true);
+    }
+    let wanted = request.claims_request().requested_subjects();
+    if !wanted.is_empty() && !wanted.contains(&subject) {
+        return Ok(true);
+    }
+    if request.wants_two_factor() && !session.amr.iter().any(|m| m == "mfa") {
+        let enrolled = state
+            .hardening
+            .mfa
+            .is_totp_enabled(session.user_id)
+            .await
+            .map_err(|e| crate::internal_error("reading MFA status", e))?;
+        if enrolled {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Decide the next step, doing everything that needs no user input on the
+/// way (establishing the session, reading consent, issuing the code).
+pub(crate) async fn advance(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    client_ctx: &ClientContext,
+    flow: &mut Flow,
+) -> Result<Step, Rejection> {
+    let request = flow.request.clone();
+    let prompt_none = request.prompt.none;
+    if flow.interaction.as_ref().is_some_and(|i| i.state.denied) {
+        return Err(error(flow, "access_denied", "the user declined"));
+    }
+
+    // 1. Who.
+    let from_interaction = flow
+        .interaction
+        .as_ref()
+        .and_then(|i| i.state.authenticated.clone());
+    let identity = if let Some(done) = from_interaction {
+        Identity {
+            user_id: done.user_id,
+            auth_time: done.auth_time,
+            amr: done.amr,
+            fresh: true,
+        }
+    } else if flow
+        .interaction
+        .as_ref()
+        .is_some_and(|i| i.state.pending_second_factor.is_some())
+    {
+        return Ok(Step::SecondFactor);
+    } else {
+        let usable = match &flow.browser {
+            Some(session) if !needs_fresh_login(state, &flow.client, &request, session).await? => {
+                Some(session.clone())
+            }
+            _ => None,
+        };
+        match usable {
+            Some(session) => Identity {
+                user_id: session.user_id,
+                auth_time: session.auth_time,
+                amr: session.amr.clone(),
+                fresh: false,
+            },
+            None if prompt_none => {
+                return Err(error(flow, "login_required", "the user is not signed in"))
+            }
+            None => return Ok(Step::Login),
+        }
+    };
+    let subject = identity.user_id.to_string();
+    if let Some(hint) = &request.id_token_hint_sub {
+        if *hint != subject {
+            return Err(error(
+                flow,
+                "login_required",
+                "the signed-in user is not the one id_token_hint names",
+            ));
+        }
+    }
+    let wanted = request.claims_request().requested_subjects();
+    if !wanted.is_empty() && !wanted.contains(&subject) {
+        return Err(error(
+            flow,
+            "access_denied",
+            "the requested sub is not the signed-in user",
+        ));
+    }
+    if crate::auth::admin_routes::user_disabled(state, identity.user_id).await? {
+        return Err(error(flow, "access_denied", "this account is disabled"));
+    }
+    let (acr_values, acr_essential) = request.requested_acr();
+    let achieved = acr_for(&identity.amr).to_string();
+    if acr_essential && !acr_values.is_empty() && !acr_values.contains(&achieved) {
+        return Err(error(
+            flow,
+            "unmet_authentication_requirements",
+            "the requested authentication context cannot be met",
+        ));
+    }
+
+    // 2. Which organization.
+    let only_org = flow
+        .client
+        .org_id
+        .filter(|_| !flow.policy.all_organizations);
+    let mut choices = eligible_organizations(state, identity.user_id, only_org).await?;
+    if choices.is_empty() {
+        return Err(error(
+            flow,
+            "access_denied",
+            "the user is not an active member of any organization this client serves",
+        ));
+    }
+    choices.sort_by_key(|choice| choice.name.to_lowercase());
+    let eligible = |org: Uuid| choices.iter().any(|choice| choice.id == org);
+    let picked = flow
+        .interaction
+        .as_ref()
+        .and_then(|i| i.state.organization_id);
+    let requested = request.organization.clone();
+    let org_id = if let Some(org) = picked.filter(|org| eligible(*org)) {
+        org
+    } else if let Some(requested) = &requested {
+        match requested.org_id.filter(|org| eligible(*org)) {
+            Some(org) => org,
+            None if prompt_none => {
+                return Err(error(
+                    flow,
+                    "login_required",
+                    "the user is not a member of the requested organization",
+                ))
+            }
+            None => {
+                return Ok(Step::Organization {
+                    choices,
+                    not_member: true,
+                })
+            }
+        }
+    } else if request.prompt.select_account {
+        return Ok(Step::Organization {
+            choices,
+            not_member: false,
+        });
+    } else if let Some(org) = flow
+        .browser
+        .as_ref()
+        .filter(|session| session.user_id == identity.user_id)
+        .map(|session| session.org_id)
+        .filter(|org| eligible(*org))
+    {
+        org
+    } else if choices.len() == 1 {
+        choices[0].id
+    } else if prompt_none {
+        return Err(error(
+            flow,
+            "account_selection_required",
+            "the user must choose an organization",
+        ));
+    } else {
+        return Ok(Step::Organization {
+            choices,
+            not_member: false,
+        });
+    };
+
+    // 3. The session this authorization belongs to (`None` on the headless
+    // API, which cannot set the cookie: the browser establishes it when it
+    // resumes, after consent).
+    let session_id = establish_session(state, client_ctx, flow, &identity, org_id).await?;
+
+    // A sign-in for a backchannel approval ends here: the approval page
+    // (which asks the question itself) takes over, now signed in.
+    if let Some(approval) = request.approval {
+        return super::super::ciba::signed_in_for_approval(state, flow, approval)
+            .await
+            .map(Step::Done);
+    }
+
+    // Keycloak's application-initiated action, before consent
+    // (`AuthenticationManager.nextRequiredAction`): its page, until the
+    // interaction recorded an outcome.
+    if let Some(step) =
+        crate::ui::required_action::pending(flow, identity.user_id, org_id, session_id)
+    {
+        return Ok(step);
+    }
+
+    // RFC 9396: the details must be acceptable in the chosen organization.
+    if let Some(details) = &request.authorization_details {
+        let registry = super::super::rar::registry_for(state, Some(org_id)).await?;
+        if let Err(e) = super::super::rar::check_value(details, &registry, &flow.client) {
+            return Err(error(
+                flow,
+                hekatekey_identity::authorization_details::INVALID_AUTHORIZATION_DETAILS,
+                e.description(),
+            ));
+        }
+    }
+
+    // 4. Consent. Authorization details are a per-transaction question, and
+    // a device is always confirmed (RFC 8628 §5.4): neither is covered by an
+    // earlier grant, nor skipped for a first-party client.
+    let scopes = request.scopes.clone();
+    let per_request = request.authorization_details.is_some() || request.device.is_some();
+    let consented_here = flow.interaction.as_ref().is_some_and(|i| i.state.consented);
+    let skip_consent =
+        consented_here || (flow.policy.first_party && !request.prompt.consent && !per_request);
+    // Under a FAPI profile every authorization is its own decision: the
+    // user consents each time (FAPI 2.0 §5.3.2.2-13, an informed decision
+    // per request), never on a remembered grant.
+    let needs_consent = if skip_consent {
+        false
+    } else if request.prompt.consent || per_request || request.fapi_profile.is_fapi() {
+        true
+    } else {
+        let grant = state
+            .provider
+            .authorization
+            .get_consent(identity.user_id, &flow.client.client_id, org_id)
+            .await
+            .map_err(|e| crate::internal_error("reading consent", e))?;
+        !grant.is_some_and(|grant| grant.covers(&scopes))
+    };
+    if needs_consent {
+        if prompt_none {
+            return Err(error(
+                flow,
+                "consent_required",
+                "the user has not consented",
+            ));
+        }
+        return Ok(Step::Consent {
+            user_id: identity.user_id,
+            org_id,
+            scopes,
+        });
+    }
+
+    // 5. Resources, now that the organization is known.
+    for resource in &request.resources {
+        if !resource_available(state, &flow.config, resource, Some(org_id)).await? {
+            return Err(error(
+                flow,
+                "invalid_target",
+                "the resource is not registered",
+            ));
+        }
+    }
+
+    // 6. The code — or, for a device, its approval.
+    if request.device.is_some() {
+        let response = super::super::device::approve(
+            state,
+            headers,
+            client_ctx,
+            flow,
+            super::super::device::Approver {
+                user_id: identity.user_id,
+                auth_time: identity.auth_time,
+                amr: identity.amr.clone(),
+                acr: achieved,
+            },
+            org_id,
+        )
+        .await?;
+        return Ok(Step::Done(response));
+    }
+    let Some(session_id) = session_id else {
+        return Ok(Step::Resume);
+    };
+    let response = issue_code(
+        state,
+        headers,
+        client_ctx,
+        flow,
+        CodeSubject {
+            identity: &identity,
+            org_id,
+            session_id,
+            acr: achieved,
+        },
+    )
+    .await?;
+    Ok(Step::Done(response))
+}
+
+/// The organizations `user_id` may authorize this client in.
+pub(crate) async fn eligible_organizations(
+    state: &HekatekeyState,
+    user_id: Uuid,
+    client_org: Option<Uuid>,
+) -> Result<Vec<OrganizationChoice>, ApiError> {
+    Ok(crate::auth::routes::active_organizations(state, user_id)
+        .await?
+        .into_iter()
+        .filter(|org| client_org.is_none_or(|only| org.organization_id == only))
+        .map(|org| OrganizationChoice {
+            id: org.organization_id,
+            name: org.name,
+            role: org.role,
+        })
+        .collect())
+}
+
+/// The `organizations` claim for `user_id` at `client`: the organizations
+/// the user may authorize this client in (see
+/// `hekatekey_identity::oidc::ORGANIZATIONS`).
+pub(crate) async fn organizations_claim(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    user_id: Uuid,
+) -> Result<Value, ApiError> {
+    let policy = super::super::resources::client_policy(state, client).await?;
+    let only_org = client.org_id.filter(|_| !policy.all_organizations);
+    let choices = eligible_organizations(state, user_id, only_org).await?;
+    Ok(hekatekey_identity::oidc::organizations_claim(
+        choices
+            .into_iter()
+            .map(|choice| hekatekey_identity::oidc::OrganizationClaim {
+                id: choice.id,
+                name: choice.name,
+                role: choice.role,
+            })
+            .collect(),
+    ))
+}
+
+/// The session for (`identity`, `org_id`): the browser's current one when it
+/// fits, else a new one (the previous revoked). `None` when a session is
+/// needed but this request cannot set a cookie (headless).
+pub(super) async fn establish_session(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    flow: &mut Flow,
+    identity: &Identity,
+    org_id: Uuid,
+) -> Result<Option<Uuid>, Rejection> {
+    // Already established by this interaction for this organization.
+    if let Some(existing) = flow.interaction.as_ref().and_then(|i| i.state.session_id) {
+        if let Some(session) = super::super::interaction::session_by_id(state, existing).await? {
+            if session.user_id == identity.user_id && session.org_id == org_id {
+                return Ok(Some(existing));
+            }
+        }
+    }
+    if !identity.fresh {
+        if let Some(session) = &flow.browser {
+            if session.user_id == identity.user_id && session.org_id == org_id {
+                return Ok(Some(session.session_id));
+            }
+        }
+    }
+    if !flow.in_browser {
+        return Ok(None);
+    }
+    let new = crate::auth::routes::start_oidc_session(
+        state,
+        identity.user_id,
+        org_id,
+        client_ctx,
+        identity.auth_time,
+        &identity.amr,
+    )
+    .await?;
+    if let Some(previous) = &flow.browser {
+        if previous.session_id != new.session_id {
+            if let Err(e) = state.sessions.revoke_session(previous.session_id).await {
+                tracing::warn!(error = %e, "could not end the previous session");
+            } else {
+                crate::ssf::events::session_revoked(
+                    state,
+                    previous.user_id,
+                    previous.org_id,
+                    previous.session_id,
+                    hekatekey_identity::security_event::InitiatingEntity::User,
+                    "Replaced by a new sign-in at the authorization endpoint",
+                )
+                .await;
+            }
+        }
+    }
+    // CAEP session-established for receivers of this organization's
+    // stream (SSF), as for a sign-in through the API.
+    let second_factor = if identity.amr.iter().any(|m| m == "otp") {
+        Some("totp")
+    } else if identity.amr.iter().any(|m| m == "mfa") {
+        Some("backup_code")
+    } else {
+        None
+    };
+    crate::ssf::events::session_established(
+        state,
+        identity.user_id,
+        org_id,
+        new.session_id,
+        second_factor,
+    )
+    .await;
+    flow.cookies.push(new.cookie.clone());
+    if identity.fresh {
+        login_hardening::record_sign_in(
+            state,
+            identity.user_id,
+            org_id,
+            client_ctx,
+            if identity.amr.iter().any(|m| m == "otp") {
+                "totp"
+            } else if identity.amr.iter().any(|m| m == "mfa") {
+                "backup_code"
+            } else {
+                "password"
+            },
+        )
+        .await;
+    }
+    if let Some(interaction) = flow.interaction.as_mut() {
+        interaction.state.session_id = Some(new.session_id);
+        interaction::save(state, interaction).await?;
+    }
+    flow.browser = super::super::interaction::session_by_id(state, new.session_id).await?;
+    Ok(Some(new.session_id))
+}
+
+pub(super) struct CodeSubject<'a> {
+    identity: &'a Identity,
+    org_id: Uuid,
+    session_id: Uuid,
+    acr: String,
+}
+
+pub(super) async fn issue_code(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    client_ctx: &ClientContext,
+    flow: &mut Flow,
+    subject: CodeSubject<'_>,
+) -> Result<Response, Rejection> {
+    let CodeSubject {
+        identity,
+        org_id,
+        session_id,
+        acr,
+    } = subject;
+    if let Some(interaction) = &flow.interaction {
+        // Exactly one completion per interaction (a double submit gets the
+        // error page, not a second code).
+        let completed = state
+            .provider
+            .oidc
+            .complete_interaction(interaction.id, Utc::now())
+            .await
+            .map_err(|e| crate::internal_error("completing the interaction", e))?;
+        if !completed {
+            return Err(page("invalid_request", "error.interaction_expired"));
+        }
+    }
+    // RFC 9126 §4, §7.3: a pushed request authorizes once.
+    if let Some(hash) = &flow.request.pushed_request {
+        use hekatekey_identity::par::PushedRequestStore as _;
+        let first = state
+            .provider
+            .pushed
+            .consume_pushed_request(hash, Utc::now())
+            .await
+            .map_err(|e| crate::internal_error("consuming a pushed request", e))?;
+        if !first {
+            return Err(error(
+                flow,
+                "invalid_request_uri",
+                "the request_uri was already used",
+            ));
+        }
+    }
+    let settings = state.org_settings(org_id).await?;
+    let request = &flow.request;
+    // RFC 9396 §7.1: what is granted is what was asked, enriched.
+    let authorization_details = request
+        .authorization_details
+        .as_ref()
+        .and_then(Value::as_array)
+        .map(|entries| Value::Array(settings.grants.details.enrich(entries)));
+    let code = generate_authorization_code();
+    // FAPI 2.0 §5.3.2.1-11: at most 60 seconds.
+    let code_ttl = if request.fapi_profile.is_fapi() {
+        settings.oauth.code_ttl.min(chrono::Duration::seconds(
+            crate::fapi::FAPI_MAX_CODE_TTL_SECONDS,
+        ))
+    } else {
+        settings.oauth.code_ttl
+    };
+    let now = Utc::now();
+    let offline = request.scopes.iter().any(|scope| scope == "offline_access");
+    state
+        .provider
+        .authorization
+        .create_code(&AuthorizationCode {
+            code_hash: hash_authorization_code(&code),
+            client_id: flow.client.client_id.clone(),
+            redirect_uri: request.redirect_uri.clone(),
+            effective_redirect_uri: request.effective_redirect_uri.clone(),
+            user_id: identity.user_id,
+            org_id,
+            session_id,
+            scopes: request.scopes.clone(),
+            resources: request.resources.clone(),
+            code_challenge: request.code_challenge.clone(),
+            code_challenge_method: request.code_challenge_method.clone(),
+            nonce: request.nonce.clone(),
+            auth_time: identity.auth_time,
+            acr: Some(acr),
+            amr: identity.amr.clone(),
+            claims: request.claims.clone(),
+            openid: request.openid,
+            offline_access: offline,
+            dpop_jkt: request.dpop_jkt.clone(),
+            authorization_details,
+            created_at: now,
+            expires_at: now + code_ttl,
+            consumed_at: None,
+        })
+        .await
+        .map_err(|e| crate::internal_error("storing the authorization code", e))?;
+    // The RPs of this session: front- and back-channel logout reach them.
+    crate::logout::record_grant(
+        state,
+        session_id,
+        &flow.client.client_id,
+        identity.user_id,
+        org_id,
+    )
+    .await;
+    login_hardening::record(
+        state,
+        client_ctx
+            .event(AuditEventType::AuthorizationGranted)
+            .org(org_id)
+            .actor_user(identity.user_id)
+            .metadata(serde_json::json!({
+                "clientId": flow.client.client_id,
+                "scope": request.scopes.join(" "),
+            })),
+    )
+    .await;
+    let mut params = vec![("code", code)];
+    if let Some(value) = &request.state {
+        params.push(("state", value.clone()));
+    }
+    // OpenID Connect Session Management: the state the RP's iframe checks,
+    // and the browser state the OP iframe checks it against.
+    // Under a Keycloak realm, `session_state` is the session's `sid`, which
+    // Keycloak's login status iframe checks against `KEYCLOAK_SESSION`.
+    if request.openid {
+        let session_state = if crate::keycloak::current().is_some() {
+            Some(crate::keycloak::login_status::sid(session_id))
+        } else {
+            crate::logout::session::authorization_session_state(
+                &flow.client.client_id,
+                &request.effective_redirect_uri,
+                session_id,
+            )
+        };
+        if let Some(session_state) = session_state {
+            params.push(("session_state", session_state));
+        }
+        flow.cookies
+            .extend(crate::logout::session::browser_state_cookie(
+                &settings.auth,
+                session_id,
+            ));
+        flow.cookies
+            .extend(crate::keycloak::login_status::session_cookie(
+                &settings.auth,
+                session_id,
+            ));
+    }
+    params.extend(crate::ui::required_action::response_params(flow));
+    let locale = crate::ui::render::locale_for(headers, &request.ui_locales, None);
+    let response = respond_to_client(
+        state,
+        headers,
+        ClientResponse {
+            issuer: &flow.config.issuer,
+            client_id: &flow.client.client_id,
+            redirect_uri: &request.effective_redirect_uri,
+            mode: request.response_mode,
+            params,
+            theme_org: Some(org_id),
+            locale,
+        },
+    )
+    .await;
+    Ok(interaction::with_cookies(
+        response,
+        std::mem::take(&mut flow.cookies),
+    ))
+}

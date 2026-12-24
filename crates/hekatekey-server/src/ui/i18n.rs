@@ -1,0 +1,548 @@
+//! The hosted pages' languages and every string they show.
+//!
+//! Two locales, `en` and `pt-BR`. The locale of a page is the first
+//! supported entry of the authorization request's `ui_locales`, else the
+//! best `Accept-Language` match, else English ([`negotiate`]).
+//!
+//! Every string has a key ([`KEYS`]); a theme may override any of them per
+//! locale (`theme.text` in the settings documents, see
+//! `docs/ui-customization.md`), and the organization's override wins over
+//! the global one, which wins over the built-in text ([`strings`]).
+
+use std::collections::BTreeMap;
+
+/// A language the hosted pages are written in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+pub enum Locale {
+    #[serde(rename = "en")]
+    En,
+    #[serde(rename = "pt-BR")]
+    PtBr,
+}
+
+impl Locale {
+    pub const ALL: [Locale; 2] = [Locale::En, Locale::PtBr];
+
+    /// The BCP 47 tag (`lang` attribute, settings keys).
+    pub fn tag(self) -> &'static str {
+        match self {
+            Locale::En => "en",
+            Locale::PtBr => "pt-BR",
+        }
+    }
+
+    /// The supported locale a BCP 47 tag asks for: `pt`, `pt-BR` and any
+    /// other `pt-*` → Portuguese; `en`, `en-*` → English.
+    pub fn from_tag(tag: &str) -> Option<Locale> {
+        let primary = tag
+            .trim()
+            .split(['-', '_'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match primary.as_str() {
+            "en" => Some(Locale::En),
+            "pt" => Some(Locale::PtBr),
+            _ => None,
+        }
+    }
+
+    /// Exact settings-key spelling (`en`, `pt-BR`).
+    pub fn parse_exact(tag: &str) -> Option<Locale> {
+        Locale::ALL.into_iter().find(|locale| locale.tag() == tag)
+    }
+}
+
+/// The page locale: `ui_locales` first (space-separated, in preference
+/// order), then `Accept-Language` by quality, then English.
+pub fn negotiate(ui_locales: &[String], accept_language: Option<&str>) -> Locale {
+    if let Some(locale) = ui_locales.iter().find_map(|tag| Locale::from_tag(tag)) {
+        return locale;
+    }
+    let mut ranked: Vec<(f32, usize, Locale)> = accept_language
+        .unwrap_or_default()
+        .split(',')
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let mut parts = entry.split(';');
+            let locale = Locale::from_tag(parts.next()?)?;
+            let quality = parts
+                .find_map(|param| param.trim().strip_prefix("q="))
+                .and_then(|q| q.trim().parse::<f32>().ok())
+                .unwrap_or(1.0);
+            (quality > 0.0).then_some((quality, index, locale))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    ranked
+        .first()
+        .map(|(_, _, locale)| *locale)
+        .unwrap_or(Locale::En)
+}
+
+/// Every string key and its built-in English and Portuguese text.
+pub const KEYS: &[(&str, &str, &str)] = &[
+    ("login.title", "Sign in", "Entrar"),
+    ("login.heading", "Sign in", "Entrar"),
+    ("login.continue_to", "to continue to", "para continuar em"),
+    ("login.email", "Email", "E-mail"),
+    ("login.password", "Password", "Senha"),
+    ("login.submit", "Sign in", "Entrar"),
+    (
+        "login.error.credentials",
+        "Wrong email or password.",
+        "E-mail ou senha incorretos.",
+    ),
+    (
+        "login.error.rate_limited",
+        "Too many attempts. Wait a few minutes and try again.",
+        "Muitas tentativas. Aguarde alguns minutos e tente novamente.",
+    ),
+    (
+        "login.error.unavailable",
+        "Sign-in is temporarily unavailable. Try again shortly.",
+        "O login está temporariamente indisponível. Tente novamente em instantes.",
+    ),
+    (
+        "login.error.account",
+        "This account cannot sign in to this application.",
+        "Esta conta não pode entrar neste aplicativo.",
+    ),
+    ("mfa.title", "Two-step verification", "Verificação em duas etapas"),
+    ("mfa.heading", "Enter your code", "Digite seu código"),
+    (
+        "mfa.help",
+        "Open your authenticator app and enter the 6-digit code, or use one of your backup codes.",
+        "Abra seu aplicativo autenticador e digite o código de 6 dígitos, ou use um dos seus códigos de backup.",
+    ),
+    ("mfa.code", "Verification code", "Código de verificação"),
+    ("mfa.submit", "Verify", "Verificar"),
+    ("mfa.error.code", "That code is not valid.", "Esse código não é válido."),
+    (
+        "mfa.error.expired",
+        "This sign-in has expired. Start again.",
+        "Este login expirou. Comece novamente.",
+    ),
+    ("organization.title", "Choose an organization", "Escolha uma organização"),
+    ("organization.heading", "Choose an organization", "Escolha uma organização"),
+    (
+        "organization.help",
+        "Your account belongs to more than one organization. Which one do you want to use?",
+        "Sua conta pertence a mais de uma organização. Qual delas você quer usar?",
+    ),
+    (
+        "organization.error.not_member",
+        "Your account is not a member of the requested organization. Choose one of yours.",
+        "Sua conta não é membro da organização solicitada. Escolha uma das suas.",
+    ),
+    ("organization.role", "Role", "Papel"),
+    ("consent.title", "Authorize access", "Autorizar acesso"),
+    ("consent.heading", "wants to access your account", "quer acessar sua conta"),
+    ("consent.as", "Signed in as", "Conectado como"),
+    ("consent.in_organization", "in", "em"),
+    (
+        "consent.scopes_heading",
+        "This will allow it to:",
+        "Isso vai permitir que o aplicativo:",
+    ),
+    ("consent.approve", "Allow", "Permitir"),
+    ("consent.deny", "Deny", "Negar"),
+    ("consent.domain", "Domain", "Domínio"),
+    ("consent.policy", "Privacy policy", "Política de privacidade"),
+    ("consent.tos", "Terms of service", "Termos de uso"),
+    (
+        "consent.unverified",
+        "Make sure you trust this application before allowing access.",
+        "Verifique se você confia neste aplicativo antes de permitir o acesso.",
+    ),
+    ("scope.openid", "Confirm your identity", "Confirmar sua identidade"),
+    (
+        "scope.profile",
+        "See your name and basic profile",
+        "Ver seu nome e perfil básico",
+    ),
+    ("scope.email", "See your email address", "Ver seu endereço de e-mail"),
+    ("scope.address", "See your postal address", "Ver seu endereço postal"),
+    ("scope.phone", "See your phone number", "Ver seu número de telefone"),
+    (
+        "scope.offline_access",
+        "Keep access while you are not using it",
+        "Manter o acesso enquanto você não estiver usando",
+    ),
+    (
+        "scope.organizations",
+        "See which of your organizations you can use it in",
+        "Ver em quais das suas organizações você pode usá-lo",
+    ),
+    ("scope.api", "Use the API permission", "Usar a permissão de API"),
+    ("error.title", "Something went wrong", "Algo deu errado"),
+    ("error.heading", "We could not complete this request", "Não foi possível concluir esta solicitação"),
+    (
+        "error.help",
+        "Go back to the application and try again. If the problem continues, contact its support.",
+        "Volte ao aplicativo e tente novamente. Se o problema continuar, entre em contato com o suporte dele.",
+    ),
+    ("error.code_label", "Error code", "Código do erro"),
+    (
+        "error.invalid_request",
+        "The application sent an invalid request.",
+        "O aplicativo enviou uma solicitação inválida.",
+    ),
+    (
+        "error.invalid_client",
+        "This application is not registered here.",
+        "Este aplicativo não está registrado aqui.",
+    ),
+    (
+        "error.invalid_redirect_uri",
+        "The application asked to return to an address that is not registered.",
+        "O aplicativo pediu para voltar a um endereço que não está registrado.",
+    ),
+    (
+        "error.registration_not_allowed",
+        "Registration is not allowed here: accounts join by invitation.",
+        "O cadastro não é permitido aqui: as contas entram por convite.",
+    ),
+    (
+        "error.interaction_expired",
+        "This sign-in page has expired. Go back to the application and start again.",
+        "Esta página de login expirou. Volte ao aplicativo e comece novamente.",
+    ),
+    (
+        "error.invalid_request_uri",
+        "This authorization request has expired, was already used, or belongs to another application. Go back to the application and start again.",
+        "Esta solicitação de autorização expirou, já foi usada ou pertence a outro aplicativo. Volte ao aplicativo e comece novamente.",
+    ),
+    ("error.access_denied", "Access was denied.", "O acesso foi negado."),
+    ("error.server_error", "An unexpected error occurred.", "Ocorreu um erro inesperado."),
+    ("form_post.title", "Continue", "Continuar"),
+    ("form_post.continue", "Continue", "Continuar"),
+    (
+        "form_post.noscript",
+        "JavaScript is off: select Continue to go back to the application.",
+        "O JavaScript está desativado: selecione Continuar para voltar ao aplicativo.",
+    ),
+    ("device.title", "Connect a device", "Conectar um dispositivo"),
+    ("device.heading", "Connect a device", "Conectar um dispositivo"),
+    (
+        "device.help",
+        "Enter the code shown on your device.",
+        "Digite o código mostrado no seu dispositivo.",
+    ),
+    (
+        "device.confirm_help",
+        "Check that this code matches the one on your device, then continue.",
+        "Confira se este código é o mesmo do seu dispositivo e continue.",
+    ),
+    ("device.code", "Code", "Código"),
+    ("device.submit", "Continue", "Continuar"),
+    ("device.confirm", "Confirm and continue", "Confirmar e continuar"),
+    (
+        "device.warning",
+        "Continue only if you started this on a device that is in front of you. Never enter a code someone sent you.",
+        "Continue só se você iniciou isto em um dispositivo que está à sua frente. Nunca digite um código que alguém lhe enviou.",
+    ),
+    (
+        "device.error.code",
+        "That code is not valid or has expired. Check the code on your device.",
+        "Esse código não é válido ou expirou. Confira o código no seu dispositivo.",
+    ),
+    (
+        "device.error.rate_limited",
+        "Too many attempts. Wait a few minutes and try again.",
+        "Muitas tentativas. Aguarde alguns minutos e tente novamente.",
+    ),
+    (
+        "device.error.disabled",
+        "Connecting devices is not available here.",
+        "A conexão de dispositivos não está disponível aqui.",
+    ),
+    (
+        "consent.device_heading",
+        "You are signing in a device.",
+        "Você está conectando um dispositivo.",
+    ),
+    (
+        "consent.device_warning",
+        "Allow only if you started this on a device you own and it shows this code:",
+        "Permita só se você iniciou isto em um dispositivo seu e ele mostra este código:",
+    ),
+    ("details.heading", "What it asks for:", "O que ele pede:"),
+    ("approve.title", "Approve a request", "Aprovar uma solicitação"),
+    ("approve.heading", "is asking for your approval", "está pedindo sua aprovação"),
+    ("approve.agent", "Agent", "Agente"),
+    (
+        "approve.binding_message",
+        "The app or device asking should show this code:",
+        "O aplicativo ou dispositivo que pede deve mostrar este código:",
+    ),
+    ("approve.approve", "Approve", "Aprovar"),
+    ("approve.deny", "Decline", "Recusar"),
+    ("approve.expires", "This request expires at", "Esta solicitação expira em"),
+    (
+        "approve.unexpected",
+        "If you did not expect this request, decline it.",
+        "Se você não esperava esta solicitação, recuse-a.",
+    ),
+    (
+        "approve.error.unknown",
+        "This request does not exist or was removed.",
+        "Esta solicitação não existe ou foi removida.",
+    ),
+    (
+        "approve.error.signin",
+        "The account you signed in with cannot decide this request.",
+        "A conta com que você entrou não pode decidir esta solicitação.",
+    ),
+    ("action.title", "Account", "Conta"),
+    ("action.cancel", "Cancel", "Cancelar"),
+    ("action.submit", "Submit", "Enviar"),
+    ("action.UPDATE_PASSWORD.heading", "Update password", "Atualizar senha"),
+    ("action.password_new", "New password", "Nova senha"),
+    ("action.password_confirm", "Confirm password", "Confirmar senha"),
+    ("action.logout_sessions", "Sign out from other devices", "Sair dos outros dispositivos"),
+    ("action.error.password_mismatch", "Passwords don't match.", "As senhas não coincidem."),
+    (
+        "action.error.password_weak",
+        "Choose a password of at least 8 characters.",
+        "Escolha uma senha com pelo menos 8 caracteres.",
+    ),
+    ("action.UPDATE_PROFILE.heading", "Update account information", "Atualizar informações da conta"),
+    ("action.first_name", "First name", "Nome"),
+    ("action.last_name", "Last name", "Sobrenome"),
+    ("action.email", "Email", "E-mail"),
+    ("action.error.email", "Enter a valid email address.", "Digite um e-mail válido."),
+    ("action.error.profile", "These details could not be saved.", "Não foi possível salvar estes dados."),
+    ("action.CONFIGURE_TOTP.heading", "Mobile authenticator setup", "Configurar autenticador"),
+    (
+        "action.totp_help",
+        "Add this key to your authenticator app, then enter the code it shows.",
+        "Adicione esta chave ao seu aplicativo autenticador e digite o código que ele mostrar.",
+    ),
+    ("action.totp_code", "One-time code", "Código de uso único"),
+    ("action.error.totp", "Invalid authenticator code.", "Código do autenticador inválido."),
+    ("action.TERMS_AND_CONDITIONS.heading", "Terms and Conditions", "Termos e condições"),
+    (
+        "action.terms_text",
+        "You must accept the terms and conditions to continue.",
+        "Você precisa aceitar os termos e condições para continuar.",
+    ),
+    ("action.accept", "Accept", "Aceitar"),
+    ("action.decline", "Decline", "Recusar"),
+    ("action.delete_account.heading", "Delete Account", "Excluir conta"),
+    (
+        "action.delete_warning",
+        "Deleting your account removes all your data and signs you out immediately. This cannot be undone.",
+        "Excluir sua conta remove todos os seus dados e encerra sua sessão na hora. Isso não pode ser desfeito.",
+    ),
+    ("action.delete_confirm", "Confirm", "Confirmar"),
+    (
+        "action.error.delete",
+        "Your account could not be deleted.",
+        "Não foi possível excluir sua conta.",
+    ),
+    ("action.deleted.heading", "Account deleted", "Conta excluída"),
+    ("action.deleted", "Your account has been deleted.", "Sua conta foi excluída."),
+    ("result.title", "Done", "Pronto"),
+    ("result.device.approved.heading", "Device connected", "Dispositivo conectado"),
+    (
+        "result.device.approved",
+        "You can go back to your device: it continues on its own.",
+        "Você pode voltar ao seu dispositivo: ele continua sozinho.",
+    ),
+    ("result.device.denied.heading", "Access declined", "Acesso recusado"),
+    (
+        "result.device.denied",
+        "The device was not given access. You can close this page.",
+        "O dispositivo não recebeu acesso. Você pode fechar esta página.",
+    ),
+    ("result.device.expired.heading", "This code has expired", "Este código expirou"),
+    (
+        "result.device.expired",
+        "Start again on your device to get a new code.",
+        "Comece de novo no dispositivo para obter um novo código.",
+    ),
+    ("result.approval.approved.heading", "Approved", "Aprovado"),
+    (
+        "result.approval.approved",
+        "The application has been told. You can close this page.",
+        "O aplicativo foi avisado. Você pode fechar esta página.",
+    ),
+    ("result.approval.denied.heading", "Declined", "Recusado"),
+    (
+        "result.approval.denied",
+        "The application has been told you declined. You can close this page.",
+        "O aplicativo foi avisado da sua recusa. Você pode fechar esta página.",
+    ),
+    ("result.approval.expired.heading", "This request is closed", "Esta solicitação está encerrada"),
+    (
+        "result.approval.expired",
+        "It was already decided, or it expired.",
+        "Ela já foi decidida, ou expirou.",
+    ),
+    ("logout.title", "Sign out", "Sair"),
+    ("logout.heading", "Sign out?", "Sair da conta?"),
+    ("logout.question", "Do you want to sign out of", "Você quer sair de"),
+    ("logout.requested_by", "as requested by", "como pedido por"),
+    ("logout.signed_in_as", "Signed in as", "Conectado como"),
+    ("logout.confirm", "Sign out", "Sair"),
+    ("logout.cancel", "Stay signed in", "Continuar conectado"),
+    (
+        "logout.everywhere",
+        "Signing out also signs you out of the applications you used with this account here.",
+        "Ao sair, você também sai dos aplicativos que usou com esta conta aqui.",
+    ),
+    ("logout.done_title", "Signed out", "Você saiu"),
+    ("logout.done_heading", "You are signed out", "Você saiu da sua conta"),
+    ("logout.done_help", "You can close this window.", "Você pode fechar esta janela."),
+    (
+        "logout.signing_out_apps",
+        "Signing you out of the applications you used, then taking you back.",
+        "Saindo dos aplicativos que você usou; em seguida você volta ao aplicativo.",
+    ),
+    ("logout.continue", "Continue", "Continuar"),
+    ("logout.cancelled_title", "Still signed in", "Ainda conectado"),
+    ("logout.cancelled_heading", "You are still signed in", "Você continua conectado"),
+    (
+        "logout.cancelled_help",
+        "Nothing changed. You can close this window.",
+        "Nada mudou. Você pode fechar esta janela.",
+    ),
+    (
+        "logout.expired",
+        "This sign-out page has expired. Go back to the application and try again.",
+        "Esta página de saída expirou. Volte ao aplicativo e tente novamente.",
+    ),
+    (
+        "logout.problem.invalid_request",
+        "The sign-out request was malformed, so you will not be sent back to the application.",
+        "A solicitação de saída estava malformada, então você não voltará ao aplicativo.",
+    ),
+    (
+        "logout.problem.invalid_hint",
+        "The application's sign-out request could not be verified, so you will not be sent back to it.",
+        "A solicitação de saída do aplicativo não pôde ser verificada, então você não voltará a ele.",
+    ),
+    (
+        "logout.problem.client_mismatch",
+        "The sign-out request named two different applications, so you will not be sent back to either.",
+        "A solicitação de saída citou dois aplicativos diferentes, então você não voltará a nenhum deles.",
+    ),
+    (
+        "logout.problem.unknown_client",
+        "The application that asked to sign you out is not registered here.",
+        "O aplicativo que pediu sua saída não está registrado aqui.",
+    ),
+    (
+        "logout.problem.unverified_redirect",
+        "The application did not identify itself, so you will not be sent back to it.",
+        "O aplicativo não se identificou, então você não voltará a ele.",
+    ),
+    (
+        "logout.problem.unregistered_redirect",
+        "The application asked to return to an address that is not registered, so you will not be sent there.",
+        "O aplicativo pediu para voltar a um endereço que não está registrado, então você não será levado até lá.",
+    ),
+    ("common.language", "Language", "Idioma"),
+    (
+        "common.secured_by",
+        "Secured by Hekatekey",
+        "Protegido por Hekatekey",
+    ),
+    ("common.other_account", "Use another account", "Usar outra conta"),
+];
+
+/// The built-in English text of `key` (for errors answered as JSON).
+pub fn english(key: &str) -> Option<&'static str> {
+    KEYS.iter()
+        .find(|(known, _, _)| *known == key)
+        .map(|(_, en, _)| *en)
+}
+
+/// Whether `key` is a string key.
+pub fn is_known_key(key: &str) -> bool {
+    KEYS.iter().any(|(known, _, _)| *known == key)
+}
+
+/// Every string for `locale`: built-in text, then each override layer in
+/// order (later wins).
+pub fn strings(
+    locale: Locale,
+    overrides: &[&BTreeMap<String, BTreeMap<String, String>>],
+) -> BTreeMap<String, String> {
+    let mut out: BTreeMap<String, String> = KEYS
+        .iter()
+        .map(|(key, en, pt)| {
+            let text = match locale {
+                Locale::En => en,
+                Locale::PtBr => pt,
+            };
+            (key.to_string(), text.to_string())
+        })
+        .collect();
+    for layer in overrides {
+        if let Some(texts) = layer.get(locale.tag()) {
+            for (key, value) in texts {
+                if out.contains_key(key) {
+                    out.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // req: oidc-core-15.1-e
+    #[test]
+    fn ui_locales_win_then_accept_language_then_english() {
+        assert_eq!(negotiate(&["pt-BR".into()], Some("en")), Locale::PtBr);
+        assert_eq!(negotiate(&["fr".into(), "pt".into()], None), Locale::PtBr);
+        assert_eq!(
+            negotiate(&["fr".into()], Some("pt-PT;q=0.8, en;q=0.9")),
+            Locale::En
+        );
+        assert_eq!(negotiate(&[], Some("de, pt-BR;q=0.5")), Locale::PtBr);
+        assert_eq!(negotiate(&[], Some("pt;q=0")), Locale::En);
+        assert_eq!(negotiate(&[], None), Locale::En);
+        assert_eq!(
+            negotiate(&["zz-ZZ".into()], Some("garbage;;q=x")),
+            Locale::En
+        );
+    }
+
+    #[test]
+    fn every_key_is_unique_and_translated() {
+        let mut seen = std::collections::HashSet::new();
+        for (key, en, pt) in KEYS {
+            assert!(seen.insert(*key), "duplicate key {key}");
+            assert!(!en.is_empty() && !pt.is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn later_override_layers_win_and_unknown_keys_are_ignored() {
+        let global = BTreeMap::from([(
+            "pt-BR".to_string(),
+            BTreeMap::from([
+                ("login.submit".to_string(), "Acessar".to_string()),
+                ("not.a.key".to_string(), "x".to_string()),
+            ]),
+        )]);
+        let org = BTreeMap::from([(
+            "pt-BR".to_string(),
+            BTreeMap::from([("login.submit".to_string(), "Entrar na Acme".to_string())]),
+        )]);
+        let pt = strings(Locale::PtBr, &[&global, &org]);
+        assert_eq!(pt["login.submit"], "Entrar na Acme");
+        assert!(!pt.contains_key("not.a.key"));
+        assert_eq!(
+            strings(Locale::En, &[&global, &org])["login.submit"],
+            "Sign in"
+        );
+        assert_eq!(strings(Locale::PtBr, &[&global])["login.submit"], "Acessar");
+    }
+}

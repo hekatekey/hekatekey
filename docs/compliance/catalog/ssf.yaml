@@ -1,0 +1,1366 @@
+spec: OpenID SSF 1.0
+title: OpenID Shared Signals Framework Specification 1.0
+version: '1.0'
+date: '2025-08-29'
+source_url: https://openid.net/specs/openid-sharedsignals-framework-1_0.html
+requirements:
+- id: ssf-3.1-a
+  spec: OpenID SSF 1.0
+  section: '3.1'
+  level: MUST
+  role: jwt_issuer
+  requirement: Describe the primary subject of every SSF event with a top-level "sub_id" claim.
+  quote: A top-level claim named sub_id MUST be used to describe the primary subject of the event.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-3.1.1-a
+  spec: OpenID SSF 1.0
+  section: 3.1.1
+  level: MUST
+  role: jwt_issuer
+  requirement: Include the top-level "sub_id" claim even for legacy CAEP/RISC event types that carry a "subject" inside the event payload.
+  quote: SSF Transmitters MUST include the top-level sub_id claim even for these existing event types.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-3.1.1-b
+  spec: OpenID SSF 1.0
+  section: 3.1.1
+  level: MAY
+  role: jwt_issuer
+  requirement: For pre-existing CAEP/RISC event types, additionally carry a "subject" field in the event payload.
+  quote: Event types already defined in the CAEP ([CAEP]) and RISC ([RISC]) specifications MAY use a subject field within the events claim of the SSF event to describe the primary Subject Principal of the event.
+  testable: true
+  ui: false
+  notes: 'SSF transmitter; feature: legacy subject field'
+- id: ssf-3.1.2-a
+  spec: OpenID SSF 1.0
+  section: 3.1.2
+  level: MUST
+  role: jwt_issuer
+  requirement: New (non-CAEP/RISC) event types use the top-level "sub_id" claim for the primary subject.
+  quote: New event types MUST use the top-level sub_id claim and MUST NOT use the subject field in the events claim to describe the primary Subject Principal.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-3.1.2-b
+  spec: OpenID SSF 1.0
+  section: 3.1.2
+  level: MUST NOT
+  role: jwt_issuer
+  requirement: New event types never use a "subject" field inside the events claim for the primary subject.
+  quote: New event types MUST use the top-level sub_id claim and MUST NOT use the subject field in the events claim to describe the primary Subject Principal.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-3.1.3-a
+  spec: OpenID SSF 1.0
+  section: 3.1.3
+  level: MAY
+  role: jwt_issuer
+  requirement: Event types may define additional subject members with arbitrary names.
+  quote: Specific event types MAY define additional Subject Members if required to describe additional subjects of that event type (e.g. a Transferee).
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-3.1.4-a
+  spec: OpenID SSF 1.0
+  section: 3.1.4
+  level: MUST
+  role: jwt_issuer
+  requirement: Make every subject member refer to exactly one subject principal.
+  quote: Each Subject Member MUST refer to exactly one Subject Principal.
+  testable: false
+  ui: false
+  notes: SSF transmitter; semantic, not externally verifiable
+- id: ssf-3.3-a
+  spec: OpenID SSF 1.0
+  section: '3.3'
+  level: OPTIONAL
+  role: jwt_issuer
+  requirement: Emit Complex Subjects (format "complex") with optional user/device/session/application/tenant/org_unit/group members, each name at most once.
+  quote: Additional Subject Member names MAY be used in Complex Subjects. Each member name MAY appear at most once in the Complex Subject value.
+  testable: true
+  ui: false
+  notes: 'SSF transmitter; feature: complex subjects. ''MAY appear at most once'' read as a uniqueness constraint'
+- id: ssf-3.3.1-a
+  spec: OpenID SSF 1.0
+  section: 3.3.1
+  level: MUST
+  role: jwt_issuer
+  requirement: Ensure all members of a Complex Subject describe the same principal and the whole refers to exactly one principal.
+  quote: All members within a Complex Subject MUST represent attributes of the same Subject Principal. As a whole, the Complex Subject MUST refer to exactly one Subject Principal.
+  testable: false
+  ui: false
+  notes: SSF transmitter; semantic
+- id: ssf-3.4-a
+  spec: OpenID SSF 1.0
+  section: '3.4'
+  level: MUST
+  role: jwt_issuer
+  requirement: Use only subject identifier formats registered under RFC 9493, defined in SSF 3.5 (jwt_id, saml_assertion_id, ip-addresses), or bilaterally agreed proprietary formats.
+  quote: 'A Subject Identifier in an SSF event MUST have an identifier format that is any one of:'
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-3.5.1-a
+  spec: OpenID SSF 1.0
+  section: 3.5.1
+  level: MUST
+  role: jwt_issuer
+  requirement: Include both "iss" and "jti" in any "jwt_id" subject identifier.
+  quote: 'Subject Identifiers of this type MUST contain the following members:'
+  testable: true
+  ui: false
+  notes: SSF transmitter; members iss (REQUIRED), jti (REQUIRED)
+- id: ssf-3.5.2-a
+  spec: OpenID SSF 1.0
+  section: 3.5.2
+  level: MUST
+  role: jwt_issuer
+  requirement: Include both "issuer" and "assertion_id" in any "saml_assertion_id" subject identifier.
+  quote: 'Subject Identifiers of this format MUST contain the following members:'
+  testable: true
+  ui: false
+  notes: SSF transmitter; members issuer (REQUIRED), assertion_id (REQUIRED)
+- id: ssf-3.5.3-a
+  spec: OpenID SSF 1.0
+  section: 3.5.3
+  level: MUST
+  role: jwt_issuer
+  requirement: Include the "ip-addresses" member in any "ip-addresses" subject identifier.
+  quote: 'Subject Identifiers of this format MUST contain the following members:'
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-3.5.3-b
+  spec: OpenID SSF 1.0
+  section: 3.5.3
+  level: MUST
+  role: jwt_issuer
+  requirement: Encode "ip-addresses" as an array of strings in RFC 4001 textual IP address form.
+  quote: The value MUST be in the format of an array of strings, each one of which represents the [RFC4001] string representation of an IP address.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-4.1.1-a
+  spec: OpenID SSF 1.0
+  section: 4.1.1
+  level: MUST
+  role: jwt_issuer
+  requirement: Explicitly type every SSF SET (JOSE typ "secevent+jwt").
+  quote: SSF events MUST use explicit typing as defined in Section 2.3 of [RFC8417].
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-4.1.2-a
+  spec: OpenID SSF 1.0
+  section: 4.1.2
+  level: MUST NOT
+  role: jwt_issuer
+  requirement: Never include the JWT "sub" claim in an SSF SET.
+  quote: The JWT "sub" claim MUST NOT be present in any SET containing an SSF event.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-4.1.6-a
+  spec: OpenID SSF 1.0
+  section: 4.1.6
+  level: MUST
+  role: jwt_issuer
+  requirement: Set the SET "iss" claim equal to the "iss" in the Stream Configuration of the stream it is sent on.
+  quote: The "iss" claim MUST match the "iss" value in the Stream Configuration data for the stream that the event is sent on.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-4.1.7-a
+  spec: OpenID SSF 1.0
+  section: 4.1.7
+  level: MUST NOT
+  role: jwt_issuer
+  requirement: Never include the "exp" claim in an SSF SET.
+  quote: The "exp" claim MUST NOT be used in SETs.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-4.1.8-a
+  spec: OpenID SSF 1.0
+  section: 4.1.8
+  level: MAY
+  role: jwt_issuer
+  requirement: Use receiver-identifying "aud" values agreed with the receiver; "aud" may be a string or array.
+  quote: Values that uniquely identify the Receiver to the Transmitter MAY be used, if the two parties have agreement on the format.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-4.1.8-b
+  spec: OpenID SSF 1.0
+  section: 4.1.8
+  level: MUST
+  role: jwt_issuer
+  requirement: Only put multiple receivers in one SET's "aud" if they all use the exact same delivery method.
+  quote: All the Receivers in this case MUST use the exact same delivery method.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-4.1.8-c
+  spec: OpenID SSF 1.0
+  section: 4.1.8
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Issue separate SETs per receiver when receivers share a delivery configuration but are not known to be the same entity.
+  quote: If multiple Receivers have the exact same delivery configuration but the Transmitter does not know if they belong to the same entity then the Transmitter SHOULD issue distinct SETs for each Receiver and deliver them separately.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-4.1.9-a
+  spec: OpenID SSF 1.0
+  section: 4.1.9
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Set the "txn" claim in SETs.
+  quote: Transmitters SHOULD set the "txn" claim value in Security Event Tokens (SETs).
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-4.1.9-b
+  spec: OpenID SSF 1.0
+  section: 4.1.9
+  level: MUST
+  role: jwt_issuer
+  requirement: Make "txn" unique to the underlying event that caused the SET (reuse only across SETs from the same cause).
+  quote: If the value is present, it MUST be unique to the underlying event that caused the Transmitter to generate the Security Event Token (SET).
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-4.2.1-a
+  spec: OpenID SSF 1.0
+  section: 4.2.1
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Put exactly one event in the "events" claim (multiple keys only as alias URIs of the same event type).
+  quote: The "events" claim SHOULD contain only one event.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-4.2.3-a
+  spec: OpenID SSF 1.0
+  section: 4.2.3
+  level: MAY
+  role: jwt_issuer
+  requirement: Include additional (extension) fields anywhere in SSF events.
+  quote: Transmitters MAY include additional fields in SSF events.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-6.1.1-a
+  spec: OpenID SSF 1.0
+  section: 6.1.1
+  level: MUST
+  role: authorization_server
+  requirement: When the receiver supplied delivery.authorization_header for push delivery, send it on every HTTP request to endpoint_url.
+  quote: If present, the Transmitter MUST provide this value with every HTTP request to the endpoint_url.
+  testable: true
+  ui: false
+  notes: SSF transmitter; push delivery (RFC 8935)
+- id: ssf-6.1.2-a
+  spec: OpenID SSF 1.0
+  section: 6.1.2
+  level: MUST
+  role: authorization_server
+  requirement: Make the poll endpoint_url unique per stream for a given receiver (may be shared across receivers).
+  quote: These URLs MAY be reused across Receivers, but MUST be unique per stream for a given Receiver.
+  testable: true
+  ui: false
+  notes: SSF transmitter; poll delivery (RFC 8936)
+- id: ssf-7.1-a
+  spec: OpenID SSF 1.0
+  section: '7.1'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Publish "spec_version" ("1_0" for the final spec); if absent the transmitter is assumed to implement 1_0-ID1.
+  quote: OPTIONAL. A version identifying the implementer's draft or final specification implemented by the Transmitter.
+  testable: true
+  ui: false
+  notes: SSF transmitter; a 1.0-final transmitter should publish spec_version "1_0"
+- id: ssf-7.1-b
+  spec: OpenID SSF 1.0
+  section: '7.1'
+  level: REQUIRED
+  role: authorization_server
+  requirement: 'Publish "issuer": an https URL with no query or fragment.'
+  quote: REQUIRED. URL using the https scheme with no query or fragment component that the Transmitter asserts as its Issuer Identifier.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-7.1-c
+  spec: OpenID SSF 1.0
+  section: '7.1'
+  level: MUST
+  role: authorization_server
+  requirement: Make metadata "issuer" identical to the "iss" of SETs issued by the transmitter.
+  quote: This MUST be identical to the iss claim value in Security Event Tokens issued from this Transmitter.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-7.1-d
+  spec: OpenID SSF 1.0
+  section: '7.1'
+  level: MUST
+  role: authorization_server
+  requirement: Publish "jwks_uri" if the transmitter signs SETs.
+  quote: This value MUST be specified if the Transmitter intends to generate signed JWTs.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-7.1-e
+  spec: OpenID SSF 1.0
+  section: '7.1'
+  level: MUST
+  role: authorization_server
+  requirement: Serve "jwks_uri" over HTTPS.
+  quote: If present, this URL MUST use HTTP over TLS [RFC9110].
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-7.1-f
+  spec: OpenID SSF 1.0
+  section: '7.1'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Publish "delivery_methods_supported".
+  quote: RECOMMENDED. List of supported delivery method URIs.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-7.1-g
+  spec: OpenID SSF 1.0
+  section: '7.1'
+  level: MUST
+  role: authorization_server
+  requirement: Serve configuration_endpoint, status_endpoint, add_subject_endpoint, remove_subject_endpoint and verification_endpoint (when published) over HTTPS.
+  quote: OPTIONAL. The URL of the Configuration Endpoint. If present, this URL MUST use HTTP over TLS [RFC9110].
+  testable: true
+  ui: false
+  notes: SSF transmitter; same sentence repeated for each of the five endpoints
+- id: ssf-7.1-h
+  spec: OpenID SSF 1.0
+  section: '7.1'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Publish "critical_subject_members" listing Complex Subject members receivers must understand.
+  quote: OPTIONAL. An array of member names in a Complex Subject which, if present in a Subject Member in an event, MUST be interpreted by a Receiver.
+  testable: true
+  ui: false
+  notes: 'SSF transmitter; feature: critical subject members'
+- id: ssf-7.1-i
+  spec: OpenID SSF 1.0
+  section: '7.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: Make "authorization_schemes" publicly readable without prior authentication.
+  quote: To enable seamless discovery of configurations, the service provider SHOULD, with the appropriate security considerations, make the authorization_schemes attribute publicly accessible without prior authentication.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-7.1-j
+  spec: OpenID SSF 1.0
+  section: '7.1'
+  level: MUST
+  role: authorization_server
+  requirement: If "default_subjects" is published, its value is exactly "ALL" or "NONE".
+  quote: If present, the value MUST be either "ALL" or "NONE".
+  testable: true
+  ui: false
+  notes: 'SSF transmitter; also test the declared behavior: ALL = appropriate subjects auto-added, NONE = only explicitly added subjects'
+- id: ssf-7.1.1-a
+  spec: OpenID SSF 1.0
+  section: 7.1.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Protect the transmitter-hosted poll endpoint with the same authorization schemes as the management API.
+  quote: These authorization schemes SHOULD also be used to protect any polling endpoint (used for Poll-Based SET delivery [RFC8936]) hosted by the Transmitter.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-7.1.1-b
+  spec: OpenID SSF 1.0
+  section: 7.1.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include "spec_urn" in every authorization_schemes entry.
+  quote: REQUIRED. A URN that describes the specification of the protocol being used.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-7.2-a
+  spec: OpenID SSF 1.0
+  section: '7.2'
+  level: MUST
+  role: authorization_server
+  requirement: Serve the transmitter configuration at the issuer with "/.well-known/ssf-configuration" inserted between host and path.
+  quote: Transmitters supporting Discovery MUST make a JSON document available at the path formed by inserting the string "/.well-known/ssf-configuration" into the Issuer between the host component and the path component, if any.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-7.2-b
+  spec: OpenID SSF 1.0
+  section: '7.2'
+  level: MUST
+  role: authorization_server
+  requirement: Return a spec-compliant JSON document with Content-Type application/json from ssf-configuration.
+  quote: '"ssf-configuration" MUST point to a JSON document compliant with this specification, and that document MUST be returned using the "application/json" content type.'
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-7.2.1-a
+  spec: OpenID SSF 1.0
+  section: 7.2.1
+  level: MUST
+  role: authorization_server
+  requirement: Answer HTTP GET on the configuration discovery path.
+  quote: A Transmitter Configuration Document MUST be queried using an HTTP "GET" request at the previously specified path.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-7.2.1-b
+  spec: OpenID SSF 1.0
+  section: 7.2.1
+  level: MUST
+  role: authorization_server
+  requirement: For issuers with a path, serve config at /.well-known/ssf-configuration/<path> with any trailing "/" of the issuer removed.
+  quote: If the Issuer value contains a path component, any terminating "/" MUST be removed before inserting "/.well-known/ssf-configuration" between the host component and the path component.
+  testable: true
+  ui: false
+  notes: SSF transmitter; stated for the requester; transmitter must serve at the resulting path
+- id: ssf-7.2.2-a
+  spec: OpenID SSF 1.0
+  section: 7.2.2
+  level: MAY
+  role: authorization_server
+  requirement: Legacy RISC transmitters may serve the metadata at /.well-known/risc-configuration.
+  quote: Existing RISC Transmitters MAY continue to use the path component "/risc-configuration" instead of the path component "/ssf-configuration" in the path for the Transmitter Configuration Metadata.
+  testable: true
+  ui: false
+  notes: 'SSF transmitter; feature: RISC legacy path'
+- id: ssf-7.2.2-b
+  spec: OpenID SSF 1.0
+  section: 7.2.2
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: New SSF transmitters do not publish metadata at the risc-configuration location.
+  quote: New services supporting the Shared Signals Framework SHOULD NOT use this location for publishing the Transmitter Configuration Metadata.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-7.2.3-a
+  spec: OpenID SSF 1.0
+  section: 7.2.3
+  level: MUST
+  role: authorization_server
+  requirement: Return 200 OK with an application/json object of metadata on success.
+  quote: A successful response MUST use the 200 OK HTTP status code and return a JSON object using the "application/json" content type that contains a set of Claims as its members that are a subset of the Metadata values defined in Section 7.1.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-7.2.3-b
+  spec: OpenID SSF 1.0
+  section: 7.2.3
+  level: MUST
+  role: authorization_server
+  requirement: Omit metadata claims that would be empty arrays.
+  quote: Claims with zero elements MUST be omitted from the response.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-7.2.3-c
+  spec: OpenID SSF 1.0
+  section: 7.2.3
+  level: MAY
+  role: authorization_server
+  requirement: Return additional metadata claims.
+  quote: Other Claims MAY also be returned.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-7.2.4-a
+  spec: OpenID SSF 1.0
+  section: 7.2.4
+  level: MUST
+  role: authorization_server
+  requirement: Return an "issuer" identical to the issuer URL used to fetch the configuration.
+  quote: The "issuer" value returned MUST be identical to the Issuer URL that was directly used to retrieve the configuration information.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-7.2.4-b
+  spec: OpenID SSF 1.0
+  section: 7.2.4
+  level: MUST
+  role: authorization_server
+  requirement: Return an "issuer" identical to the "iss" of issued SETs.
+  quote: This MUST also be identical to the "iss" Claim value in Security Event Tokens issued from this Transmitter.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8-a
+  spec: OpenID SSF 1.0
+  section: '8'
+  level: MUST
+  role: authorization_server
+  requirement: Protect all Stream Management API endpoints with standard HTTP authentication/authorization (absent other trust).
+  quote: Unless there exists some other method of establishing trust between a Transmitter and Receiver, all Stream Management API endpoints MUST use standard HTTP authentication and authorization schemes, as per [RFC9110].
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8-b
+  spec: OpenID SSF 1.0
+  section: '8'
+  level: MUST
+  role: authorization_server
+  requirement: Bind each receiver's authorization to its own stream IDs and aud values; refuse access to other receivers' streams.
+  quote: This authorization MUST associate a Receiver with one or more stream IDs and "aud" values, such that only authorized Receivers are able to access or modify the details of the associated Event Streams.
+  testable: true
+  ui: false
+  notes: SSF transmitter; test cross-receiver access to a stream_id
+- id: ssf-8-c
+  spec: OpenID SSF 1.0
+  section: '8'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Implement the Stream Management API.
+  quote: It is OPTIONAL for Transmitters to implement a Management API, but it is RECOMMENDED that they implement it, especially the endpoints for querying the Stream Status and for triggering Verification.
+  testable: true
+  ui: false
+  notes: 'SSF transmitter; feature: management API'
+- id: ssf-8-d
+  spec: OpenID SSF 1.0
+  section: '8'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Implement the Management API, especially the Status and Verification endpoints.
+  quote: It is OPTIONAL for Transmitters to implement a Management API, but it is RECOMMENDED that they implement it, especially the endpoints for querying the Stream Status and for triggering Verification.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1-a
+  spec: OpenID SSF 1.0
+  section: '8.1'
+  level: MAY
+  role: authorization_server
+  requirement: Use one stream for many subjects and share endpoint URLs across receivers (identifying streams e.g. from credentials).
+  quote: An Event Transmitter MAY use the same URLs as endpoints for multiple Event Receivers, provided that the Event Transmitter has some mechanism through which they can identify the applicable set of Event Streams for any given request, e.g. from authentication credentials.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1-a
+  spec: OpenID SSF 1.0
+  section: 8.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Generate a stream_id unique among the transmitter's non-deleted streams at creation time.
+  quote: A Transmitter MUST generate a unique ID for each of its non-deleted streams at the time of stream creation.
+  testable: true
+  ui: false
+  notes: SSF transmitter; stream_id is Transmitter-Supplied, REQUIRED
+- id: ssf-8.1.1-b
+  spec: OpenID SSF 1.0
+  section: 8.1.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Generate stream_id using only RFC 3986 unreserved characters.
+  quote: Transmitters SHOULD use character set described in Section 2.3 of [RFC3986] to generate the stream ID.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1-c
+  spec: OpenID SSF 1.0
+  section: 8.1.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: 'Return "iss" in the stream configuration: https URL, no query/fragment, identical to SET iss.'
+  quote: Transmitter-Supplied, REQUIRED. A URL using the https scheme with no query or fragment component that the Transmitter asserts as its Issuer Identifier. This MUST be identical to the "iss" Claim value in Security Event Tokens issued from this Transmitter.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1-d
+  spec: OpenID SSF 1.0
+  section: 8.1.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: Return "aud" (string or array) in the stream configuration and do not allow it to be updated.
+  quote: Transmitter-Supplied, REQUIRED. A string or an array of strings containing an audience claim as defined in JSON Web Token (JWT)[RFC7519] that identifies the Event Receiver(s) for the Event Stream. This property cannot be updated.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1-e
+  spec: OpenID SSF 1.0
+  section: 8.1.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Only list multiple receivers in a stream's aud when they are known to be the same entity.
+  quote: If multiple Receivers are specified then the Transmitter SHOULD know that these Receivers are the same entity.
+  testable: false
+  ui: false
+  notes: SSF transmitter; policy
+- id: ssf-8.1.1-f
+  spec: OpenID SSF 1.0
+  section: 8.1.1
+  level: SHOULD
+  role: authorization_server
+  requirement: If events_supported is omitted, publish the supported event set by other means.
+  quote: If omitted, Event Transmitters SHOULD make this set available to the Event Receiver via some other means (e.g. publishing it in online documentation).
+  testable: false
+  ui: false
+  notes: SSF transmitter; events_supported is Transmitter-Supplied, OPTIONAL
+- id: ssf-8.1.1-g
+  spec: OpenID SSF 1.0
+  section: 8.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Ignore events_requested values the transmitter does not understand (do not reject the request).
+  quote: A Transmitter MUST ignore any array values that it does not understand.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1-h
+  spec: OpenID SSF 1.0
+  section: 8.1.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: Return events_delivered, a subset of events_supported ∩ events_requested.
+  quote: Transmitter-Supplied, REQUIRED. An array of URIs identifying the set of events that the Transmitter MUST include in the stream. This is a subset (not necessarily a proper subset) of the intersection of "events_supported" and "events_requested".
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1-i
+  spec: OpenID SSF 1.0
+  section: 8.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Deliver the event types listed in events_delivered on the stream.
+  quote: An array of URIs identifying the set of events that the Transmitter MUST include in the stream.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1-j
+  spec: OpenID SSF 1.0
+  section: 8.1.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: Return a "delivery" object whose "method" is a delivery method URI.
+  quote: REQUIRED. A JSON object containing a set of name/value pairs specifying configuration parameters for the SET delivery method.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1-k
+  spec: OpenID SSF 1.0
+  section: 8.1.1
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Do not answer 429 to verification requests that respect min_verification_interval.
+  quote: An Event Transmitter SHOULD NOT respond with a 429 status code if an Event Receiver is not exceeding this frequency.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1-l
+  spec: OpenID SSF 1.0
+  section: 8.1.1
+  level: MAY
+  role: authorization_server
+  requirement: Advertise min_verification_interval and answer 429 to verification requests arriving more often.
+  quote: If an Event Receiver submits verification requests more frequently than this, the Event Transmitter MAY respond with a 429 status code.
+  testable: true
+  ui: false
+  notes: 'SSF transmitter; feature: min_verification_interval'
+- id: ssf-8.1.1-m
+  spec: OpenID SSF 1.0
+  section: 8.1.1
+  level: MAY
+  role: authorization_server
+  requirement: Truncate an over-long receiver-supplied description.
+  quote: The transmitter MAY truncate the string beyond an allowed max length.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1-n
+  spec: OpenID SSF 1.0
+  section: 8.1.1
+  level: MAY
+  role: authorization_server
+  requirement: Advertise inactivity_timeout and pause, disable or delete a stream after it elapses.
+  quote: After the timeout duration passes with no eligible activity from the Receiver, as defined below, the Transmitter MAY either pause, disable, or delete the stream.
+  testable: true
+  ui: false
+  notes: 'SSF transmitter; feature: inactivity_timeout'
+- id: ssf-8.1.1-o
+  spec: OpenID SSF 1.0
+  section: 8.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Restart the inactivity timeout on eligible receiver activity (any management call for the stream; for poll streams also polling).
+  quote: If the Transmitter observes any of these activities from the Receiver, it MUST restart the inactivity timeout counter.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1-p
+  spec: OpenID SSF 1.0
+  section: 8.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Send a Stream Updated event when pausing or disabling a stream for inactivity.
+  quote: If the Transmitter decides to pause or disable the stream, it MUST send a Stream Updated Event to the Receiver as described in Section 8.1.2.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1.1-a
+  spec: OpenID SSF 1.0
+  section: 8.1.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Answer a valid POST to the Configuration Endpoint with 201 Created and the JSON stream configuration; errors 400 (unparseable), 401 (no/failed auth), 403 (not allowed), 409 (multiple streams unsupported).
+  quote: On receiving a valid request the Event Transmitter responds with a "201 Created" response containing a JSON [RFC7159] representation of the stream's configuration in the body.
+  testable: true
+  ui: false
+  notes: SSF transmitter; descriptive protocol behavior (no BCP 14 keyword in text); level MUST assigned by cataloger
+- id: ssf-8.1.1.1-b
+  spec: OpenID SSF 1.0
+  section: 8.1.1.1
+  level: MUST
+  role: authorization_server
+  requirement: When a stream exists and multiple streams per receiver are allowed, create a stream with a new stream_id.
+  quote: If a stream already exists, and the Transmitter allows multiple streams with the same Receiver, the Event Transmitter MUST respond with a new stream ID.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1.1-c
+  spec: OpenID SSF 1.0
+  section: 8.1.1.1
+  level: MUST
+  role: authorization_server
+  requirement: When a stream exists and multiple streams per receiver are not allowed, respond 409 Conflict.
+  quote: If the Transmitter does not allow multiple streams with the same Receiver, it MUST respond with HTTP status code "409 Conflict".
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1.1-d
+  spec: OpenID SSF 1.0
+  section: 8.1.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Treat a create request without "delivery" as poll delivery (urn:ietf:rfc:8936).
+  quote: If the request does not contain the delivery property, then the Transmitter MUST assume that the method is "urn:ietf:rfc:8936" (poll).
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1.1-e
+  spec: OpenID SSF 1.0
+  section: 8.1.1.1
+  level: MUST
+  role: authorization_server
+  requirement: For defaulted poll delivery, return a delivery object with method and a transmitter-supplied endpoint_url.
+  quote: If the Transmitter supports Poll-Based Delivery, the Transmitter MUST include a delivery property in the response with this method property and an endpoint_url property.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1.1-f
+  spec: OpenID SSF 1.0
+  section: 8.1.1.1
+  level: MAY
+  role: authorization_server
+  requirement: Reject an unsupported delivery method with 400 Bad Request.
+  quote: If the Transmitter does not support the delivery method, it MAY respond with HTTP Status Code "400 Bad Request."
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1.2-a
+  spec: OpenID SSF 1.0
+  section: 8.1.1.2
+  level: MUST
+  role: authorization_server
+  requirement: Answer a valid GET on the Configuration Endpoint with 200 OK and the stream configuration; errors 401, 403, 404 (unknown stream_id for this receiver).
+  quote: On receiving a valid request, the Event Transmitter responds with a "200 OK" response containing a JSON [RFC7159] representation of the stream's configuration in the body.
+  testable: true
+  ui: false
+  notes: SSF transmitter; descriptive protocol behavior (no BCP 14 keyword in text); level MUST assigned by cataloger
+- id: ssf-8.1.1.2-b
+  spec: OpenID SSF 1.0
+  section: 8.1.1.2
+  level: MUST
+  role: authorization_server
+  requirement: Without stream_id, return the list of stream configurations available to this receiver.
+  quote: If the "stream_id" parameter is missing, then the Transmitter MUST return a list of the stream configurations available to this Receiver.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1.2-c
+  spec: OpenID SSF 1.0
+  section: 8.1.1.2
+  level: MUST
+  role: authorization_server
+  requirement: Without stream_id and with no streams, return an empty list.
+  quote: In the event that there are no Event Streams configured, the Transmitter MUST return an empty list.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1.3-a
+  spec: OpenID SSF 1.0
+  section: 8.1.1.3
+  level: MUST
+  role: authorization_server
+  requirement: Require stream_id in PATCH update requests (reject otherwise with 400).
+  quote: The stream_id property MUST be present in the request.
+  testable: true
+  ui: false
+  notes: SSF transmitter; stated on the request; transmitter enforcement
+- id: ssf-8.1.1.3-b
+  spec: OpenID SSF 1.0
+  section: 8.1.1.3
+  level: MUST
+  role: authorization_server
+  requirement: Apply every Receiver-Supplied property present in a PATCH.
+  quote: Any Receiver-Supplied property present in the request MUST be updated by the Transmitter.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1.3-c
+  spec: OpenID SSF 1.0
+  section: 8.1.1.3
+  level: MUST NOT
+  role: authorization_server
+  requirement: Leave properties absent from a PATCH unchanged.
+  quote: Any properties missing in the request MUST NOT be changed by the Transmitter.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1.3-d
+  spec: OpenID SSF 1.0
+  section: 8.1.1.3
+  level: MUST
+  role: authorization_server
+  requirement: Reject (400) a PATCH whose Transmitter-Supplied properties do not match the expected values, including events_delivered as of before the update.
+  quote: Transmitter-Supplied properties besides the stream_id MAY be present, but they MUST match the expected value.
+  testable: true
+  ui: false
+  notes: 'SSF transmitter; also: ''The events_delivered property, if present, MUST match the Transmitter''s expected value before any updates are applied.'''
+- id: ssf-8.1.1.3-e
+  spec: OpenID SSF 1.0
+  section: 8.1.1.3
+  level: MUST
+  role: authorization_server
+  requirement: Ignore Transmitter-Supplied properties missing from a PATCH.
+  quote: Missing Transmitter-Supplied properties MUST be ignored by the Transmitter.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1.3-f
+  spec: OpenID SSF 1.0
+  section: 8.1.1.3
+  level: MUST
+  role: authorization_server
+  requirement: Answer a PATCH with 200 OK and the entire updated configuration, or 202 (accepted, pending), 400, 401, 403, 404.
+  quote: On receiving a valid request, the Event Transmitter responds with a "200 OK" response containing a JSON [RFC7159] representation of the entire updated stream configuration in the body.
+  testable: true
+  ui: false
+  notes: SSF transmitter; descriptive protocol behavior (no BCP 14 keyword in text); level MUST assigned by cataloger
+- id: ssf-8.1.1.4-a
+  spec: OpenID SSF 1.0
+  section: 8.1.1.4
+  level: MUST
+  role: authorization_server
+  requirement: Require stream_id and the full set of Receiver-Supplied properties in a PUT replace.
+  quote: The stream_id and the full set of Receiver-Supplied properties MUST be present in the PUT body, not only those specifically intended to be changed.
+  testable: true
+  ui: false
+  notes: SSF transmitter; stated on the request; transmitter enforcement
+- id: ssf-8.1.1.4-b
+  spec: OpenID SSF 1.0
+  section: 8.1.1.4
+  level: MUST
+  role: authorization_server
+  requirement: Treat Receiver-Supplied properties missing from a PUT as deleted.
+  quote: Missing Receiver-Supplied properties MUST be interpreted as requested to be deleted.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1.4-c
+  spec: OpenID SSF 1.0
+  section: 8.1.1.4
+  level: MUST
+  role: authorization_server
+  requirement: Reject (400) a PUT whose Transmitter-Supplied properties (incl. events_delivered) do not match expected values.
+  quote: Transmitter-Supplied properties besides the stream_id MAY be present, but they MUST match the expected value.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1.4-d
+  spec: OpenID SSF 1.0
+  section: 8.1.1.4
+  level: MUST
+  role: authorization_server
+  requirement: Ignore Transmitter-Supplied properties missing from a PUT.
+  quote: Missing Transmitter-Supplied properties MUST be ignored by the Transmitter.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.1.4-e
+  spec: OpenID SSF 1.0
+  section: 8.1.1.4
+  level: MUST
+  role: authorization_server
+  requirement: Answer a PUT with 200 OK and the updated configuration, or 202, 400, 401, 403, 404.
+  quote: On receiving a valid request, the Event Transmitter responds with a "200 OK" response containing a JSON [RFC7159] representation of the updated stream configuration in the body.
+  testable: true
+  ui: false
+  notes: SSF transmitter; descriptive protocol behavior (no BCP 14 keyword in text); level MUST assigned by cataloger
+- id: ssf-8.1.1.5-a
+  spec: OpenID SSF 1.0
+  section: 8.1.1.5
+  level: MUST
+  role: authorization_server
+  requirement: Require stream_id as a query parameter on DELETE.
+  quote: The DELETE request MUST include the "stream_id" as a query parameter in order to identify the correct Event Stream.
+  testable: true
+  ui: false
+  notes: SSF transmitter; stated on the request; transmitter enforcement
+- id: ssf-8.1.1.5-b
+  spec: OpenID SSF 1.0
+  section: 8.1.1.5
+  level: MUST
+  role: authorization_server
+  requirement: Answer a successful DELETE with empty 204 No Content; errors 401, 403, 404.
+  quote: On receiving a request, the Event Transmitter responds with an empty "204 No Content" response if the configuration was successfully removed.
+  testable: true
+  ui: false
+  notes: SSF transmitter; descriptive protocol behavior (no BCP 14 keyword in text); level MUST assigned by cataloger
+- id: ssf-8.1.2-a
+  spec: OpenID SSF 1.0
+  section: 8.1.2
+  level: MUST
+  role: authorization_server
+  requirement: Send a Stream Updated event whenever the transmitter itself enables, pauses or disables a stream.
+  quote: If a Transmitter decides to enable, pause or disable updates from a stream independently of an update request from a Receiver, it MUST send a Stream Updated Event (Section 8.1.5) to the Receiver.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.2.1-a
+  spec: OpenID SSF 1.0
+  section: 8.1.2.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: Return stream_id and status in the status response; status is one of enabled, paused, disabled.
+  quote: REQUIRED. A string whose value MUST be one of the values described below.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.2.1-b
+  spec: OpenID SSF 1.0
+  section: 8.1.2.1
+  level: SHOULD
+  role: authorization_server
+  requirement: When returning "reason" in the status response, explain why the stream has its current status.
+  quote: An OPTIONAL string whose value SHOULD express why the stream's status is set to the current value.
+  testable: false
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.2.1-c
+  spec: OpenID SSF 1.0
+  section: 8.1.2.1
+  level: MUST
+  role: authorization_server
+  requirement: Transmit events on enabled streams according to the configured delivery method.
+  quote: The Transmitter MUST transmit events over the stream, according to the stream's configured delivery method.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.2.1-d
+  spec: OpenID SSF 1.0
+  section: 8.1.2.1
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not transmit events on paused streams.
+  quote: The Transmitter MUST NOT transmit events over the stream.
+  testable: true
+  ui: false
+  notes: SSF transmitter; status paused
+- id: ssf-8.1.2.1-e
+  spec: OpenID SSF 1.0
+  section: 8.1.2.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Hold events generated while paused and transmit them when the stream is re-enabled.
+  quote: The Transmitter SHOULD hold any events it would have transmitted while paused, and SHOULD transmit them when the stream's status becomes "enabled".
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.2.1-f
+  spec: OpenID SSF 1.0
+  section: 8.1.2.1
+  level: MAY
+  role: authorization_server
+  requirement: Drop some held events of a paused stream.
+  quote: The Transmitter MAY drop zero or more events that are held when the stream is paused.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.2.1-g
+  spec: OpenID SSF 1.0
+  section: 8.1.2.1
+  level: MUST
+  role: authorization_server
+  requirement: For held events about the same subject, deliver them in generation order, or only the latest events that supersede earlier ones.
+  quote: If a Transmitter holds successive events that affect the same Subject Principal, then the Transmitter MUST make sure that those events are transmitted in the order of time that they were generated OR the Transmitter MUST send only the last events that do not require the previous events affecting the same Subject Principal to be processed by the Receiver, because the previous events are either cancelled by the later events or the previous events are outdated.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.2.1-h
+  spec: OpenID SSF 1.0
+  section: 8.1.2.1
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not transmit or hold events on disabled streams.
+  quote: The Transmitter MUST NOT transmit events over the stream and will not hold any events for later transmission.
+  testable: true
+  ui: false
+  notes: SSF transmitter; status disabled
+- id: ssf-8.1.2.1-i
+  spec: OpenID SSF 1.0
+  section: 8.1.2.1
+  level: MUST
+  role: authorization_server
+  requirement: Answer an unauthorized status read with 401.
+  quote: If a Receiver makes an unauthorized request, then the Transmitter MUST respond with a 401 error status.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.2.1-j
+  spec: OpenID SSF 1.0
+  section: 8.1.2.1
+  level: MAY
+  role: authorization_server
+  requirement: Answer an authorized-but-not-permitted status read with 403.
+  quote: If a Receiver makes an authorized request, but the Transmitter policy does not permit the Receiver from obtaining the status, then the Transmitter MAY respond with a 403 error status.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.2.1-k
+  spec: OpenID SSF 1.0
+  section: 8.1.2.1
+  level: MUST
+  role: authorization_server
+  requirement: Answer a status read for a nonexistent stream with 404.
+  quote: If the Receiver requests the status for a stream that does not exist then the Transmitter MUST respond with a 404 error status.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.2.1-l
+  spec: OpenID SSF 1.0
+  section: 8.1.2.1
+  level: MUST
+  role: authorization_server
+  requirement: Answer a valid status GET with 200 OK and a JSON object {stream_id, status[, reason]}.
+  quote: 'On receiving a valid request, the Event Transmitter responds with a 200 OK response containing a JSON [RFC7159] object with the following attributes:'
+  testable: true
+  ui: false
+  notes: SSF transmitter; descriptive protocol behavior (no BCP 14 keyword in text); level MUST assigned by cataloger
+- id: ssf-8.1.2.2-a
+  spec: OpenID SSF 1.0
+  section: 8.1.2.2
+  level: MUST
+  role: authorization_server
+  requirement: Answer a valid status POST with 200 OK echoing the updated status; errors 400, 401, 403, 404.
+  quote: On receiving a valid request, the Event Transmitter responds with a "200 OK" response containing a JSON [RFC7159] representation of the updated stream status in the body, using the same fields as described in the request.
+  testable: true
+  ui: false
+  notes: SSF transmitter; descriptive protocol behavior (no BCP 14 keyword in text); level MUST assigned by cataloger
+- id: ssf-8.1.2.2-b
+  spec: OpenID SSF 1.0
+  section: 8.1.2.2
+  level: MUST
+  role: authorization_server
+  requirement: Respond 202 when the transmitter cannot yet decide whether to apply a status update.
+  quote: If a Receiver makes a request to update a stream status, and the Transmitter is unable to decide whether or not to complete the request, then the Transmitter MUST respond with a 202 status code.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.3.1-a
+  spec: OpenID SSF 1.0
+  section: 8.1.3.1
+  level: SHOULD
+  role: authorization_server
+  requirement: 'Send events matching an added subject (simple: identical; complex: every field undefined on one side or identical) for subscribed event types while the stream is enabled.'
+  quote: If a Receiver adds a subject to a stream defined in Section 8.1.3.2, the Transmitter SHOULD send any events relating to the subject which have event_types that the Receiver has subscribed to, as long as the stream status is enabled.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.3.1-b
+  spec: OpenID SSF 1.0
+  section: 8.1.3.1
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Do not send events whose complex subject does not match any added subject.
+  quote: According to the matching rules described above, the Transmitter SHOULD NOT broadcast the event over the Receiver's stream.
+  testable: true
+  ui: false
+  notes: SSF transmitter; from the non-matching example
+- id: ssf-8.1.3.2-a
+  spec: OpenID SSF 1.0
+  section: 8.1.3.2
+  level: SHOULD
+  role: authorization_server
+  requirement: Assume an added subject is verified when "verified" is omitted.
+  quote: If omitted, Event Transmitters SHOULD assume that the subject has been verified.
+  testable: false
+  ui: false
+  notes: SSF transmitter; internal state
+- id: ssf-8.1.3.2-b
+  spec: OpenID SSF 1.0
+  section: 8.1.3.2
+  level: MUST
+  role: authorization_server
+  requirement: Answer a successful Add Subject with empty 200 OK; errors 400, 401, 403, 404, 429.
+  quote: On a successful response, the Event Transmitter responds with an empty "200 OK" response.
+  testable: true
+  ui: false
+  notes: SSF transmitter; descriptive protocol behavior (no BCP 14 keyword in text); level MUST assigned by cataloger
+- id: ssf-8.1.3.2-c
+  spec: OpenID SSF 1.0
+  section: 8.1.3.2
+  level: MAY
+  role: authorization_server
+  requirement: Silently ignore an add-subject request (e.g. subject opted out), returning 200 or an error.
+  quote: The Event Transmitter MAY choose to silently ignore the request, for example if the subject has previously indicated to the Transmitter that they do not want events to be transmitted to the Event Receiver.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.3.3-a
+  spec: OpenID SSF 1.0
+  section: 8.1.3.3
+  level: MUST
+  role: authorization_server
+  requirement: Answer a successful Remove Subject with 204 No Content; errors 400, 401, 403, 404, 429.
+  quote: On a successful response, the Event Transmitter responds with a "204 No Content" response.
+  testable: true
+  ui: false
+  notes: SSF transmitter; descriptive protocol behavior (no BCP 14 keyword in text); level MUST assigned by cataloger
+- id: ssf-8.1.4-a
+  spec: OpenID SSF 1.0
+  section: 8.1.4
+  level: MAY
+  role: authorization_server
+  requirement: Send Verification events unsolicited, and honor verification requests even if the verification event type is not in the stream's event lists.
+  quote: A Transmitter MAY send a Verification Event at any time, even if one was not requested by the Event Receiver.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.4.1-a
+  spec: OpenID SSF 1.0
+  section: 8.1.4.1
+  level: MUST
+  role: jwt_issuer
+  requirement: Set the Verification event's sub_id to an opaque identifier whose id is the stream_id.
+  quote: The value of the top-level sub_id claim in a Verification Event MUST always be set to have a simple value of type opaque. The id of the value MUST be the stream_id of the stream being verified.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.4.1-b
+  spec: OpenID SSF 1.0
+  section: 8.1.4.1
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not allow removal of the implicit stream subject from a stream.
+  quote: Note that the subject that identifies a stream itself is always implicitly added to the stream and MAY NOT be removed from the stream.
+  testable: true
+  ui: false
+  notes: SSF transmitter; spec text uses non-BCP14 'MAY NOT'; cataloged as MUST NOT
+- id: ssf-8.1.4.1-c
+  spec: OpenID SSF 1.0
+  section: 8.1.4.1
+  level: MAY
+  role: authorization_server
+  requirement: Disable or suspend a stream that fails verification.
+  quote: In many cases, Event Transmitters MAY disable or suspend an Event Stream that fails to successfully verify based on the acknowledgement or lack of acknowledgement by the Event Receiver.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.4.2-a
+  spec: OpenID SSF 1.0
+  section: 8.1.4.2
+  level: MUST
+  role: authorization_server
+  requirement: Answer a successful verification request with empty 204 No Content; errors 400, 401, 404, 429.
+  quote: On a successful request, the Event Transmitter responds with an empty "204 No Content" response.
+  testable: true
+  ui: false
+  notes: SSF transmitter; descriptive protocol behavior (no BCP 14 keyword in text); level MUST assigned by cataloger
+- id: ssf-8.1.4.2-b
+  spec: OpenID SSF 1.0
+  section: 8.1.4.2
+  level: MUST
+  role: jwt_issuer
+  requirement: Echo the request's "state" in the Verification event payload.
+  quote: OPTIONAL. An arbitrary string that the Event Transmitter MUST echo back to the Event Receiver in the Verification Event's payload.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.4.2-c
+  spec: OpenID SSF 1.0
+  section: 8.1.4.2
+  level: MUST NOT
+  role: jwt_issuer
+  requirement: Omit "state" from transmitter-initiated Verification events.
+  quote: If the Verification Event is initiated by the Transmitter then this parameter MUST not be set.
+  testable: true
+  ui: false
+  notes: SSF transmitter; text uses lowercase 'MUST not'
+- id: ssf-8.1.4.2-d
+  spec: OpenID SSF 1.0
+  section: 8.1.4.2
+  level: SHOULD
+  role: authorization_server
+  requirement: Publish an SLA for Verification event transmission time.
+  quote: Event Transmitters MAY transmit the event via an asynchronous process, and SHOULD publish an SLA for Verification Event transmission times.
+  testable: false
+  ui: false
+  notes: SSF transmitter; documentation
+- id: ssf-8.1.5-a
+  spec: OpenID SSF 1.0
+  section: 8.1.5
+  level: MAY
+  role: authorization_server
+  requirement: Change stream status without a receiver request, and send stream-updated events even if not in the stream's event lists.
+  quote: A Transmitter MAY change the stream status without a request from a Receiver.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.5-b
+  spec: OpenID SSF 1.0
+  section: 8.1.5
+  level: MUST
+  role: authorization_server
+  requirement: Send a stream-updated event before stopping a stream that goes from enabled to paused/disabled.
+  quote: If a Transmitter decides to change the status of an Event Stream from "enabled" to either "paused" or "disabled", then the Transmitter MUST send this event to the Receiver before stopping the stream.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.5-c
+  spec: OpenID SSF 1.0
+  section: 8.1.5
+  level: MUST
+  role: authorization_server
+  requirement: Send a stream-updated event upon re-enabling a paused/disabled stream.
+  quote: If the Transmitter changes the status of the stream from either "paused" or "disabled" to "enabled", then it MUST send this event to the Receiver upon re-enabling the stream.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.5-d
+  spec: OpenID SSF 1.0
+  section: 8.1.5
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include "status" (new status) in the stream-updated event payload; "reason" is optional.
+  quote: REQUIRED. Defines the new status of the stream.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-8.1.5-e
+  spec: OpenID SSF 1.0
+  section: 8.1.5
+  level: MUST
+  role: jwt_issuer
+  requirement: Set the stream-updated event's sub_id to format opaque with id equal to the stream_id.
+  quote: The value of the sub_id field MUST be of format opaque, and its id value MUST be the unique ID of the stream.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-9.1-a
+  spec: OpenID SSF 1.0
+  section: '9.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: Choose add-subject error responses carefully to avoid leaking subject existence.
+  quote: Event Transmitters SHOULD carefully evaluate the conditions under which they will return error responses to add subject requests.
+  testable: false
+  ui: false
+  notes: SSF transmitter; policy
+- id: ssf-9.1-b
+  spec: OpenID SSF 1.0
+  section: '9.1'
+  level: MAY
+  role: authorization_server
+  requirement: Return success to add-subject even when no events will be sent for the subject.
+  quote: Event Transmitters MAY return a "204" response even if they will not actually send any events related to the subject, and Event Receivers MUST NOT assume that a 204 response means that they will receive events related to the subject.
+  testable: true
+  ui: false
+  notes: SSF transmitter; text says 204 while 8.1.3.2 defines 200 for add-subject success
+- id: ssf-9.2-a
+  spec: OpenID SSF 1.0
+  section: '9.2'
+  level: SHOULD
+  role: authorization_server
+  requirement: Validate that sharing an event's information with the receiver is permitted before transmitting it.
+  quote: Event Transmitters MAY choose to transmit some, all, or no events related to any given subject and SHOULD validate that they are permitted to share the information contained within an event with the Event Receiver before transmitting the event.
+  testable: false
+  ui: false
+  notes: SSF transmitter; policy
+- id: ssf-9.3-a
+  spec: OpenID SSF 1.0
+  section: '9.3'
+  level: MAY
+  role: authorization_server
+  requirement: Continue sending events for a removed subject for some time.
+  quote: Event Transmitters MAY continue sending events related to a subject for some amount of time after that subject has been removed from the stream.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-10.1-a
+  spec: OpenID SSF 1.0
+  section: '10.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: Avoid leaking subject information through the choice of subject identifier types.
+  quote: Event Transmitters and Receivers SHOULD take precautions to ensure that they do not leak information about subjects via Subject Identifiers, and choose appropriate Subject Identifier Types accordingly.
+  testable: false
+  ui: false
+  notes: SSF transmitter; policy
+- id: ssf-10.1-b
+  spec: OpenID SSF 1.0
+  section: '10.1'
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Do not use identifier types that let the recipient correlate claims it does not already know.
+  quote: Parties SHOULD NOT identify a subject using a given Subject Identifier Type if doing so will allow the recipient to correlate different claims about the subject that they are not known to already have knowledge of.
+  testable: false
+  ui: false
+  notes: SSF transmitter; policy
+- id: ssf-10.1-c
+  spec: OpenID SSF 1.0
+  section: '10.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: Use the same subject identifier type and values for a given subject with a given receiver.
+  quote: Transmitters and Receivers SHOULD always use the same Subject Identifier Type and the same claim values to identify a given subject when communicating with a given party in order to reduce the possibility of information leakage.
+  testable: true
+  ui: false
+  notes: SSF transmitter
+- id: ssf-10.3.1-a
+  spec: OpenID SSF 1.0
+  section: 10.3.1
+  level: MAY
+  role: authorization_server
+  requirement: Send previously-consented organizational data without additional consent.
+  quote: If a user has previously agreed with a Transmitter that they allow the release of certain data to third-parties, then the Transmitter MAY send such data in SSF events without additional consent of the user.
+  testable: false
+  ui: false
+  notes: SSF transmitter; policy
+- id: ssf-10.3.2-a
+  spec: OpenID SSF 1.0
+  section: 10.3.2
+  level: MUST
+  role: authorization_server
+  requirement: Obtain user consent before including not-previously-consented data in SSF events.
+  quote: If a Transmitter intends to include data in SSF events that is not previously consented to be released by the user, then the Transmitter MUST obtain consent to release such data from the user in accordance with the Transmitter's privacy policy.
+  testable: false
+  ui: false
+  notes: SSF transmitter; policy/deployment

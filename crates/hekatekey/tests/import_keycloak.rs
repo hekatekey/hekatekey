@@ -1,0 +1,425 @@
+//! `hekatekey import-keycloak` end to end with a real Keycloak export (see
+//! `crates/hekatekey-postgres/tests/fixtures/keycloak/`): a wildcard
+//! redirect blocks the import (exit 3, nothing written), a dry run reports
+//! and writes nothing, the import and a re-run succeed, and then
+//! `hekatekey serve` signs the Keycloak users in with the passwords
+//! Keycloak hashed (Argon2, PBKDF2-SHA256, PBKDF2-SHA512), with the
+//! imported TOTP as second factor, rehashing to Argon2id on the way.
+//! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::str::FromStr;
+use std::time::Duration;
+
+use sqlx::postgres::PgConnectOptions;
+use sqlx::ConnectOptions;
+use uuid::Uuid;
+
+const BIN: &str = env!("CARGO_BIN_EXE_hekatekey");
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../hekatekey-postgres/tests/fixtures/keycloak/acme-realm.json")
+}
+
+struct Scratch {
+    admin: PgConnectOptions,
+    name: String,
+    url: String,
+}
+
+impl Scratch {
+    async fn create() -> Option<Scratch> {
+        let base = std::env::var("HEKATEKEY_TEST_DATABASE_URL").ok()?;
+        let opts = PgConnectOptions::from_str(&base).expect("valid URL");
+        let admin = opts.clone().database("postgres");
+        let name = format!("kc2_cli_{}", Uuid::new_v4().simple());
+        let mut conn = admin.connect().await.expect("admin connection");
+        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+            .execute(&mut conn)
+            .await
+            .expect("create database");
+        let (prefix, _) = base.rsplit_once('/').expect("a database in the URL");
+        let url = format!("{prefix}/{name}");
+        Some(Scratch { admin, name, url })
+    }
+
+    async fn drop(self) {
+        if let Ok(mut conn) = self.admin.connect().await {
+            let _ = sqlx::query(&format!(
+                "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
+                self.name
+            ))
+            .execute(&mut conn)
+            .await;
+        }
+    }
+}
+
+fn run(args: &[&str], dir: &Path) -> (i32, String) {
+    let output = Command::new(BIN)
+        .args(["--log-level", "warn"])
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .output()
+        .expect("run hekatekey");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status.code().unwrap_or(-1), text)
+}
+
+fn json_of(text: &str) -> serde_json::Value {
+    let line = text
+        .lines()
+        .find(|l| l.starts_with('{'))
+        .unwrap_or_else(|| panic!("no JSON report in {text}"));
+    serde_json::from_str(line).unwrap()
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+async fn count(pool: &sqlx::PgPool, sql: &str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn import_a_keycloak_realm_then_sign_in_with_the_original_passwords() {
+    let Some(db) = Scratch::create().await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("hekatekey-kc-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = free_port();
+    std::fs::write(dir.join("passphrase"), "correct horse battery staple\n").unwrap();
+    std::fs::write(dir.join("password"), "operator password 1\n").unwrap();
+    std::fs::write(
+        dir.join("seed.toml"),
+        format!(
+            r#"
+unseal_passphrase_file = "passphrase"
+
+[operator]
+email = "ops@example.com"
+password_file = "password"
+
+[organization]
+name = "Example"
+
+[settings]
+issuer = "http://127.0.0.1:{port}"
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("hekatekey.toml"),
+        format!("database_url = \"{}\"\n", db.url),
+    )
+    .unwrap();
+    let (code, text) = run(&["init", "--seed", "seed.toml"], &dir);
+    assert_eq!(code, 0, "{text}");
+    let pool = sqlx::PgPool::connect(&db.url).await.unwrap();
+    let realm = fixture();
+    let realm = realm.to_str().unwrap();
+
+    // The spa client's http://localhost:3000/* blocks the import.
+    let (code, text) = run(&["import-keycloak", "--realm-file", realm], &dir);
+    assert_eq!(code, 3, "{text}");
+    assert!(text.contains("http://localhost:3000/*"), "{text}");
+    assert!(text.contains("nothing was written"), "{text}");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM hekatekey_organizations WHERE slug = 'acme'"
+        )
+        .await,
+        0
+    );
+
+    let import = [
+        "import-keycloak",
+        "--realm-file",
+        realm,
+        "--drop-wildcard-redirects",
+        "--map-role",
+        "app-admin=admin",
+        "--format",
+        "json",
+    ];
+
+    // Dry run: the real counts, nothing written.
+    let mut dry = import.to_vec();
+    dry.push("--dry-run");
+    let (code, text) = run(&dry, &dir);
+    assert_eq!(code, 0, "{text}");
+    let report = json_of(&text);
+    assert_eq!(report["summary"]["dry_run"], true);
+    assert_eq!(report["summary"]["users_created"], 5);
+    assert_eq!(report["summary"]["clients_created"], 2);
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM hekatekey_organizations WHERE slug = 'acme'"
+        )
+        .await,
+        0
+    );
+
+    // The import, with the realm's brute-force detection as lockout.
+    let mut real = import.to_vec();
+    real.push("--apply-global-settings");
+    let (code, text) = run(&real, &dir);
+    assert_eq!(code, 0, "{text}");
+    let report = json_of(&text);
+    assert_eq!(report["summary"]["users_created"], 5);
+    assert_eq!(report["summary"]["passwords_imported"], 4);
+    assert_eq!(report["summary"]["totp_imported"], 1);
+    let findings = report["findings"].as_array().unwrap();
+    assert!(findings
+        .iter()
+        .any(|f| f["subject"] == "user:frank" && f["severity"] == "skipped"));
+    assert!(findings.iter().any(
+        |f| f["subject"] == "client:spa" && f["message"].as_str().unwrap().contains("implicit")
+    ));
+
+    // Re-run: same organization, nothing created.
+    let (code, text) = run(&real, &dir);
+    assert_eq!(code, 0, "{text}");
+    let again = json_of(&text);
+    assert_eq!(again["summary"]["org_id"], report["summary"]["org_id"]);
+    assert_eq!(again["summary"]["users_created"], 0);
+    assert_eq!(again["summary"]["users_updated"], 5);
+    assert_eq!(again["summary"]["clients_created"], 0);
+
+    // Serve and sign in.
+    let mut server = Command::new(BIN)
+        .args([
+            "serve",
+            "--bind",
+            &format!("127.0.0.1:{port}"),
+            "--unseal-passphrase-file",
+            "passphrase",
+        ])
+        .current_dir(&dir)
+        .env_clear()
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start serve");
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let base = format!("http://127.0.0.1:{port}");
+    let http = reqwest::Client::new();
+    let mut ready = false;
+    for _ in 0..100 {
+        if let Ok(response) = http.get(format!("{base}/healthz")).send().await {
+            if response.status() == 200 {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready, "the server answered /healthz");
+
+    let login = |email: &'static str, password: &'static str| {
+        let http = http.clone();
+        let base = base.clone();
+        async move {
+            http.post(format!("{base}/auth/login"))
+                .json(&serde_json::json!({ "email": email, "password": password }))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let hash_of = |email: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT c.password_hash FROM hekatekey_credentials c JOIN hekatekey_users u \
+                 USING (user_id) WHERE u.email = $1",
+            )
+            .bind(email)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    for (email, password, keycloak_prefix) in [
+        (
+            "alice@acme.example.test",
+            "Alice-Argon2-Passw0rd!",
+            "$argon2id$v=19$m=7168,",
+        ),
+        (
+            "bob@acme.example.test",
+            "Bob-Pbkdf2-256-Passw0rd!",
+            "$pbkdf2-sha256$i=27500$",
+        ),
+        (
+            "carol@acme.example.test",
+            "Carol-Pbkdf2-512-Passw0rd!",
+            "$pbkdf2-sha512$i=210000$",
+        ),
+    ] {
+        assert!(hash_of(email).await.starts_with(keycloak_prefix), "{email}");
+        let wrong = login(email, "Wrong-Passw0rd!").await;
+        assert!(
+            wrong.status().is_client_error(),
+            "{email}: {}",
+            wrong.status()
+        );
+        let ok = login(email, password).await;
+        assert_eq!(
+            ok.status(),
+            200,
+            "{email} signs in with the password Keycloak hashed"
+        );
+        let rehashed = hash_of(email).await;
+        assert!(
+            rehashed.starts_with("$argon2id$v=19$m=19456,"),
+            "{email} rehashed to Hekatekey's Argon2id: {rehashed}"
+        );
+        assert_eq!(login(email, password).await.status(), 200, "{email} again");
+    }
+
+    // Dave: password, then the TOTP his authenticator app already has.
+    let challenge = login("dave@acme.example.test", "Dave-Totp-Passw0rd!").await;
+    assert_eq!(
+        challenge.status(),
+        202,
+        "password accepted, second factor needed"
+    );
+    let challenge: serde_json::Value = challenge.json().await.unwrap();
+    assert_eq!(challenge["mfaRequired"], true, "{challenge}");
+    let secret: String = sqlx::query_scalar(
+        "SELECT m.secret_base32 FROM hekatekey_mfa m JOIN hekatekey_users u USING (user_id) \
+         WHERE u.email = 'dave@acme.example.test'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    // Keycloak's secret string, which is what the user's app was given.
+    let app_secret = hekatekey_identity_base32(b"JBSWY3DPEHPK3PXPJBSW");
+    assert_eq!(secret, app_secret);
+    let code =
+        hekatekey_identity::mfa::generate_current_totp_code(&app_secret, chrono_now()).unwrap();
+    let verified = http
+        .post(format!("{base}/auth/mfa/verify"))
+        .json(&serde_json::json!({
+            "challengeToken": challenge["challengeToken"],
+            "code": code,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(verified.status(), 200, "{}", verified.text().await.unwrap());
+
+    // Erin is disabled in Keycloak and stays so.
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM hekatekey_users WHERE email = 'erin@acme.example.test' \
+             AND disabled_at IS NOT NULL"
+        )
+        .await,
+        1
+    );
+
+    // The imported confidential client authenticates under its original
+    // Keycloak clientId at the Keycloak-compatible realm token endpoint,
+    // with the secret in the body or in HTTP Basic, as Keycloak accepts.
+    let token_url = format!("{base}/realms/acme/protocol/openid-connect/token");
+    let in_body = reqwest::Client::new()
+        .post(&token_url)
+        .form(&[
+            ("grant_type", "client_credentials"),
+            ("client_id", "webapp"),
+            ("client_secret", "webapp-test-secret-not-real"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    let status = in_body.status();
+    let body: serde_json::Value = in_body.json().await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    let claims = json_of(
+        &String::from_utf8(
+            base64::Engine::decode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                body["access_token"]
+                    .as_str()
+                    .unwrap()
+                    .split('.')
+                    .nth(1)
+                    .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(claims["iss"], format!("{base}/realms/acme"), "{claims}");
+    assert!(
+        claims["client_id"].as_str().unwrap().starts_with("wsc_"),
+        "{claims}"
+    );
+    let basic = reqwest::Client::new()
+        .post(&token_url)
+        .basic_auth("webapp", Some("webapp-test-secret-not-real"))
+        .form(&[("grant_type", "client_credentials")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(basic.status(), 200, "{}", basic.text().await.unwrap());
+    let wrong = reqwest::Client::new()
+        .post(&token_url)
+        .basic_auth("webapp", Some("not the secret"))
+        .form(&[("grant_type", "client_credentials")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 401, "a wrong secret is still refused");
+
+    let _ = server.kill();
+    let _ = server.wait();
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    db.drop().await;
+}
+
+fn hekatekey_identity_base32(bytes: &[u8]) -> String {
+    // RFC 4648 base32 without padding, as authenticator apps use.
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = String::new();
+    let mut buffer = 0u32;
+    let mut bits = 0;
+    for &byte in bytes {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            out.push(ALPHABET[((buffer >> (bits - 5)) & 31) as usize] as char);
+            bits -= 5;
+        }
+    }
+    if bits > 0 {
+        out.push(ALPHABET[((buffer << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+fn chrono_now() -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now()
+}

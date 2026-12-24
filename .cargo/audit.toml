@@ -1,0 +1,27 @@
+# cargo-audit configuration.
+#
+# Both advisories below match packages that appear in Cargo.lock but are never
+# compiled into any hekatekey artifact. Cargo.lock is feature-independent: it
+# records every optional dependency of every locked package, and
+# sqlx-macros-core 0.8 declares the MySQL and SQLite drivers as optional
+# dependencies. hekatekey enables only the `postgres` driver
+# (Cargo.toml: sqlx default-features = false), so `sqlx-mysql` (which pulls
+# `rsa`) and `sqlx-sqlite` (which pulls `libsqlite3-sys`) are never built.
+#
+# Verified with:
+#   cargo tree --workspace --all-features --target all -e all -i rsa
+#   cargo tree --workspace --all-features --target all -e all -i libsqlite3-sys
+# Both print nothing (no path to either crate from any workspace member,
+# any feature, any target). The lock entries cannot be removed without
+# patching sqlx itself. Revisit when upgrading sqlx: delete an entry as soon
+# as the package leaves Cargo.lock, and re-run the two commands above before
+# adding any new sqlx feature (enabling `mysql` or `sqlite` would make these
+# advisories real).
+[advisories]
+ignore = [
+    # rsa 0.9: Marvin timing side channel. Lockfile-only via sqlx-mysql;
+    # hekatekey's RSA runs on aws-lc-rs.
+    "RUSTSEC-2023-0071",
+    # libsqlite3-sys 0.30. Lockfile-only via sqlx-sqlite.
+    "RUSTSEC-2026-0459",
+]

@@ -1,0 +1,206 @@
+spec: RFC 9701
+title: JSON Web Token (JWT) Response for OAuth Token Introspection
+version: RFC 9701
+date: 2025-01
+source_url: https://www.rfc-editor.org/rfc/rfc9701.txt
+requirements:
+- id: rfc9701-4-a
+  spec: RFC 9701
+  section: '4'
+  level: MUST
+  role: authorization_server
+  requirement: Authenticate the caller at the introspection endpoint (client authentication or an access token identifying the resource server).
+  quote: The AS MUST authenticate the caller at the token introspection endpoint.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9701-5-a
+  spec: RFC 9701
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Answer a JWT request with Content-Type application/token-introspection+jwt and the JWT typ header token-introspection+jwt.
+  quote: The introspection endpoint responds with a JWT, setting the Content-Type HTTP header field to "application/token-introspection+jwt" and the JWT typ ("type") header parameter to "token-introspection+jwt".
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: rfc9701-5-b
+  spec: RFC 9701
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Set iss to the authorization server's issuer URL.
+  quote: iss MUST be set to the issuer URL of the authorization server.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9701-5-c
+  spec: RFC 9701
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Set aud to identify the resource server receiving the response.
+  quote: aud MUST identify the resource server receiving the token introspection response.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9701-5-d
+  spec: RFC 9701
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Set iat to when the response was created.
+  quote: iat MUST be set to the time when the introspection response was created by the authorization server
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9701-5-e
+  spec: RFC 9701
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Carry the RFC 7662 response members in the token_introspection claim object.
+  quote: token_introspection A JSON object containing the members of the token introspection response, as specified in [RFC7662], Section 2.2.
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: rfc9701-5-f
+  spec: RFC 9701
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: For an invalid, expired, revoked or foreign token set active false and include no other member in token_introspection.
+  quote: If the access token is invalid, expired, revoked, or not intended for the calling resource server (audience), the authorization server MUST set the value of the active member in the token_introspection claim to false and MUST NOT include other members.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9701-5-g
+  spec: RFC 9701
+  section: '5'
+  level: SHOULD
+  role: authorization_server
+  requirement: Narrow the scope value to the scopes relevant to the resource server.
+  quote: The AS SHOULD narrow down the scope value to the scopes relevant to the particular RS.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9701-5-h
+  spec: RFC 9701
+  section: '5'
+  level: MAY
+  role: authorization_server
+  requirement: 'Feature: add service-specific claims as top-level members of token_introspection.'
+  quote: implementations MAY extend the token introspection response with service-specific claims. In the context of this specification, such claims will be added as top-level members of the token_introspection claim.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9701-5-i
+  spec: RFC 9701
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Ensure the release of privacy-sensitive identity data to a resource server is legally based.
+  quote: The AS MUST ensure the release of any privacy-sensitive data is legally based (see Section 9).
+  testable: false
+  ui: false
+  notes: 'deployment policy: which identity claims an RS receives'
+- id: rfc9701-5-j
+  spec: RFC 9701
+  section: '5'
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Do not put sub or exp as top-level claims of the response JWT.
+  quote: The JWT SHOULD NOT include the sub and exp claims, as an additional measure to prevent misuse of the JWT as an access token (see Section 8.1).
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9701-5-k
+  spec: RFC 9701
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: A signed-and-encrypted response is a Nested JWT.
+  quote: If the JWT is signed and encrypted, it MUST be a Nested JWT, as defined in JWT [RFC7519].
+  testable: true
+  ui: false
+  notes: conditional on encrypting responses
+- id: rfc9701-5-l
+  spec: RFC 9701
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Refuse (HTTP 400) introspection requests that do not authenticate the caller.
+  quote: An AS compliant with this specification MUST refuse to serve introspection requests that don't authenticate the caller and return an HTTP status code 400.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9701-6-a
+  spec: RFC 9701
+  section: '6'
+  level: MUST
+  role: authorization_server
+  requirement: Sign with the resource server's introspection_signed_response_alg when registered, RS256 by default.
+  quote: introspection_signed_response_alg OPTIONAL. ... If this is specified, the response will be signed using JWS and the configured algorithm. The default, if omitted, is RS256.
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: rfc9701-6-b
+  spec: RFC 9701
+  section: '6'
+  level: MUST
+  role: authorization_server
+  requirement: Encrypt with introspection_encrypted_response_alg / _enc when registered (signed then encrypted).
+  quote: introspection_encrypted_response_alg OPTIONAL. ... If this is specified, the response will be encrypted using JWE and the configured content encryption algorithm
+  testable: true
+  ui: false
+  notes: conditional on supporting response encryption
+- id: rfc9701-6-c
+  spec: RFC 9701
+  section: '6'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Refuse introspection_encrypted_response_enc registered without introspection_encrypted_response_alg.
+  quote: 'Note: This parameter MUST NOT be specified without setting introspection_encrypted_response_alg.'
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9701-7-a
+  spec: RFC 9701
+  section: '7'
+  level: SHOULD
+  role: authorization_server
+  requirement: Publish introspection_signing_alg_values_supported (and the encryption lists when encrypting).
+  quote: Authorization servers SHOULD publish the supported algorithms for signing and encrypting the JWT of an introspection response by utilizing "OAuth 2.0 Authorization Server Metadata" [RFC8414] parameters.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9701-8.2-a
+  spec: RFC 9701
+  section: '8.2'
+  level: MUST
+  role: authorization_server
+  requirement: Serve introspection over TLS 1.2 or later (BCP 195).
+  quote: The authorization server MUST use Transport Layer Security (TLS) 1.2 (or higher), per BCP 195 [RFC9325], in order to prevent token data leakage.
+  testable: false
+  ui: false
+  notes: 'deployment: TLS is terminated by the operator''s proxy'
+- id: rfc9701-8.2-b
+  spec: RFC 9701
+  section: '8.2'
+  level: MUST
+  role: authorization_server
+  requirement: Require every introspection request to be authenticated.
+  quote: the authorization server MUST require all requests to the token introspection endpoint to be authenticated.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9701-9-a
+  spec: RFC 9701
+  section: '9'
+  level: MUST
+  role: authorization_server
+  requirement: Retain the legal basis's scope with the token, authenticate the resource server, and release only the data it may receive.
+  quote: The AS MUST retain the scope of the legal basis with the access token, e.g., in the scope value, it MUST authenticate the RS, and the AS MUST determine the data an RS is allowed to receive based on the RS's identity and suitable token data, e.g., the scope value.
+  testable: true
+  ui: false
+  notes: ''

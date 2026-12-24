@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}{{ t["device.title"] }}{% endblock %}
+{% block content %}
+<h1 class="ws-title">{{ t["device.heading"] }}</h1>
+<p class="ws-subtitle">{% if confirm %}{{ t["device.confirm_help"] }}{% else %}{{ t["device.help"] }}{% endif %}</p>
+{% if form.error %}<div class="ws-alert" role="alert" id="device-error">{{ form.error }}</div>{% endif %}
+<form class="ws-form" method="post" action="{{ urls.action }}">
+  <input type="hidden" name="interaction" value="{{ interaction }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <div class="ws-field">
+    <label class="ws-label" for="user_code">{{ t["device.code"] }}</label>
+    <input class="ws-input ws-input-code" id="user_code" name="user_code" type="text" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="20" placeholder="XXXX-XXXX" required value="{{ user_code or '' }}"{% if not user_code %} autofocus{% endif %}{% if form.error %} aria-invalid="true" aria-describedby="device-error"{% endif %}>
+  </div>
+  <p class="ws-warning" id="device-warning">{{ t["device.warning"] }}</p>
+  <button class="ws-button" id="device-submit" type="submit">{% if confirm %}{{ t["device.confirm"] }}{% else %}{{ t["device.submit"] }}{% endif %}</button>
+</form>
+{% endblock %}

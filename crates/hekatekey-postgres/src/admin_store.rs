@@ -1,0 +1,404 @@
+//! [`PgAdminStore`] — implements
+//! [`hekatekey_identity::admin::UserAdminStore`] and
+//! [`hekatekey_identity::admin::SessionAdminStore`] against the
+//! `suspended_at`/`disabled_at` columns and the
+//! `hekatekey_platform_admins` table (see the "Session and user
+//! administration" block at the end of `schema.rs`), plus
+//! `hekatekey_sessions`.
+//!
+//! Every organization-scoped query carries `org_id = $1` in its own
+//! `WHERE` clause (never only through a join), so a member or session of
+//! another organization can never be read or changed through this store.
+
+use async_trait::async_trait;
+use hekatekey_core::Error;
+use hekatekey_identity::admin::{
+    AccessState, MemberQuery, MemberRecord, SessionAdminStore, UserAdminStore, MAX_MEMBER_PAGE,
+};
+use hekatekey_identity::org_store::{Membership, User};
+use hekatekey_identity::session::Session;
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+use crate::store::membership_from_row;
+
+pub struct PgAdminStore {
+    pool: PgPool,
+}
+
+impl PgAdminStore {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// `user_id`'s membership of `org_id`, if any, with the blocks
+    /// [`UserAdminStore::access_state`] reads: one round trip, every lookup
+    /// by primary key.
+    #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
+    pub async fn member_standing(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<(Option<Membership>, AccessState), Error> {
+        let row = sqlx::query(
+            "SELECT m.org_id, m.user_id, m.role, m.status, m.invited_at, m.joined_at, \
+               m.suspended_at AS membership_suspended_at, \
+               (SELECT suspended_at FROM hekatekey_organizations \
+                  WHERE org_id = $1) AS organization_suspended_at, \
+               (SELECT disabled_at FROM hekatekey_users \
+                  WHERE user_id = $2) AS user_disabled_at \
+             FROM (SELECT 1) AS one \
+             LEFT JOIN hekatekey_memberships m ON m.org_id = $1 AND m.user_id = $2",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let found: Option<Uuid> = row.try_get("org_id").map_err(db_err)?;
+        let membership = match found {
+            Some(_) => Some(membership_from_row(&row)?),
+            None => None,
+        };
+        Ok((
+            membership,
+            AccessState {
+                user_disabled_at: row.try_get("user_disabled_at").map_err(db_err)?,
+                membership_suspended_at: row.try_get("membership_suspended_at").map_err(db_err)?,
+                organization_suspended_at: row
+                    .try_get("organization_suspended_at")
+                    .map_err(db_err)?,
+            },
+        ))
+    }
+}
+
+fn db_err(e: sqlx::Error) -> Error {
+    Error::Database(e.to_string())
+}
+
+/// The member-directory row: membership, profile, block timestamps and the
+/// member's latest session activity in this organization.
+const MEMBER_RECORD_SELECT: &str = "\
+    SELECT m.org_id, m.user_id, m.role, m.status, m.invited_at, m.joined_at, m.suspended_at, \
+           u.email, u.display_name, u.created_at AS user_created_at, u.disabled_at, \
+           s.last_sign_in_at, s.last_seen_at \
+    FROM hekatekey_memberships m \
+    JOIN hekatekey_users u ON u.user_id = m.user_id \
+    LEFT JOIN LATERAL ( \
+        SELECT max(created_at) AS last_sign_in_at, max(last_seen_at) AS last_seen_at \
+        FROM hekatekey_sessions \
+        WHERE org_id = m.org_id AND user_id = m.user_id \
+    ) s ON true";
+
+/// The shared filter of a directory page and its count. `$1` org, `$2`
+/// search, `$3` status, `$4` suspended. `strpos` rather than `LIKE`, so a
+/// `%` or `_` a caller types is matched literally.
+const MEMBER_FILTER: &str = "\
+    WHERE m.org_id = $1 \
+      AND ($2::text IS NULL \
+           OR strpos(lower(u.email), lower($2)) > 0 \
+           OR strpos(lower(coalesce(u.display_name, '')), lower($2)) > 0) \
+      AND ($3::text IS NULL OR m.status = $3) \
+      AND ($4::bool IS NULL OR (m.suspended_at IS NOT NULL) = $4)";
+
+fn member_record_from_row(row: &sqlx::postgres::PgRow) -> Result<MemberRecord, Error> {
+    Ok(MemberRecord {
+        user: User {
+            user_id: row.try_get("user_id").map_err(db_err)?,
+            email: row.try_get("email").map_err(db_err)?,
+            display_name: row.try_get("display_name").map_err(db_err)?,
+            created_at: row.try_get("user_created_at").map_err(db_err)?,
+        },
+        membership: membership_from_row(row)?,
+        suspended_at: row.try_get("suspended_at").map_err(db_err)?,
+        disabled_at: row.try_get("disabled_at").map_err(db_err)?,
+        last_sign_in_at: row.try_get("last_sign_in_at").map_err(db_err)?,
+        last_seen_at: row.try_get("last_seen_at").map_err(db_err)?,
+    })
+}
+
+const SESSION_COLUMNS: &str = "session_id, user_id, org_id, created_at, last_seen_at, \
+                               expires_at, revoked_at, ip_address, user_agent";
+
+fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<Session, Error> {
+    Ok(Session {
+        session_id: row.try_get("session_id").map_err(db_err)?,
+        user_id: row.try_get("user_id").map_err(db_err)?,
+        org_id: row.try_get("org_id").map_err(db_err)?,
+        created_at: row.try_get("created_at").map_err(db_err)?,
+        last_seen_at: row.try_get("last_seen_at").map_err(db_err)?,
+        expires_at: row.try_get("expires_at").map_err(db_err)?,
+        revoked_at: row.try_get("revoked_at").map_err(db_err)?,
+        ip_address: row.try_get("ip_address").map_err(db_err)?,
+        user_agent: row.try_get("user_agent").map_err(db_err)?,
+    })
+}
+
+#[async_trait]
+impl UserAdminStore for PgAdminStore {
+    #[tracing::instrument(skip(self, query), fields(%org_id))]
+    async fn list_member_records(
+        &self,
+        org_id: Uuid,
+        query: &MemberQuery,
+    ) -> Result<(Vec<MemberRecord>, u64), Error> {
+        let search = query
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|search| !search.is_empty());
+        let status = query.status.map(|status| status.as_str());
+        let limit = i64::from(query.limit.clamp(1, MAX_MEMBER_PAGE));
+        let offset = i64::from(query.offset);
+
+        let total: i64 = sqlx::query(&format!(
+            "SELECT COUNT(*) AS total \
+             FROM hekatekey_memberships m \
+             JOIN hekatekey_users u ON u.user_id = m.user_id {MEMBER_FILTER}"
+        ))
+        .bind(org_id)
+        .bind(search)
+        .bind(status)
+        .bind(query.suspended)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?
+        .try_get("total")
+        .map_err(db_err)?;
+
+        let rows = sqlx::query(&format!(
+            "{MEMBER_RECORD_SELECT} {MEMBER_FILTER} \
+             ORDER BY m.invited_at, m.user_id LIMIT $5 OFFSET $6"
+        ))
+        .bind(org_id)
+        .bind(search)
+        .bind(status)
+        .bind(query.suspended)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        let records = rows
+            .iter()
+            .map(member_record_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((records, u64::try_from(total).unwrap_or(0)))
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
+    async fn get_member_record(&self, org_id: Uuid, user_id: Uuid) -> Result<MemberRecord, Error> {
+        let row = sqlx::query(&format!(
+            "{MEMBER_RECORD_SELECT} WHERE m.org_id = $1 AND m.user_id = $2"
+        ))
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| Error::not_found("Membership", user_id.to_string()))?;
+        member_record_from_row(&row)
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
+    async fn set_member_suspended(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        suspended: bool,
+    ) -> Result<(), Error> {
+        let result = sqlx::query(
+            "UPDATE hekatekey_memberships \
+             SET suspended_at = CASE WHEN $3 THEN COALESCE(suspended_at, now()) ELSE NULL END \
+             WHERE org_id = $1 AND user_id = $2",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .bind(suspended)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if result.rows_affected() == 0 {
+            return Err(Error::not_found("Membership", user_id.to_string()));
+        }
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn count_usable_owners(&self, org_id: Uuid) -> Result<u32, Error> {
+        let count: i64 = sqlx::query(
+            "SELECT COUNT(*) AS owners \
+             FROM hekatekey_memberships m \
+             JOIN hekatekey_users u ON u.user_id = m.user_id \
+             WHERE m.org_id = $1 AND m.role = 'owner' AND m.status = 'active' \
+               AND m.suspended_at IS NULL AND u.disabled_at IS NULL",
+        )
+        .bind(org_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?
+        .try_get("owners")
+        .map_err(db_err)?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id))]
+    async fn set_user_disabled(&self, user_id: Uuid, disabled: bool) -> Result<(), Error> {
+        let result = sqlx::query(
+            "UPDATE hekatekey_users \
+             SET disabled_at = CASE WHEN $2 THEN COALESCE(disabled_at, now()) ELSE NULL END, \
+                 updated_at = now() \
+             WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .bind(disabled)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if result.rows_affected() == 0 {
+            return Err(Error::not_found("User", user_id.to_string()));
+        }
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn set_organization_suspended(&self, org_id: Uuid, suspended: bool) -> Result<(), Error> {
+        let result = sqlx::query(
+            "UPDATE hekatekey_organizations \
+             SET suspended_at = CASE WHEN $2 THEN COALESCE(suspended_at, now()) ELSE NULL END, \
+                 updated_at = now() \
+             WHERE org_id = $1",
+        )
+        .bind(org_id)
+        .bind(suspended)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if result.rows_affected() == 0 {
+            return Err(Error::not_found("Organization", org_id.to_string()));
+        }
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn access_state(
+        &self,
+        user_id: Option<Uuid>,
+        org_id: Uuid,
+    ) -> Result<AccessState, Error> {
+        // One round trip; every lookup is by primary key. With no user,
+        // the two user-level sub-selects read NULL.
+        let row = sqlx::query(
+            "SELECT \
+               (SELECT suspended_at FROM hekatekey_organizations \
+                  WHERE org_id = $1) AS organization_suspended_at, \
+               (SELECT suspended_at FROM hekatekey_memberships \
+                  WHERE org_id = $1 AND user_id = $2) AS membership_suspended_at, \
+               (SELECT disabled_at FROM hekatekey_users \
+                  WHERE user_id = $2) AS user_disabled_at",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(AccessState {
+            user_disabled_at: row.try_get("user_disabled_at").map_err(db_err)?,
+            membership_suspended_at: row.try_get("membership_suspended_at").map_err(db_err)?,
+            organization_suspended_at: row.try_get("organization_suspended_at").map_err(db_err)?,
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id))]
+    async fn is_platform_admin(&self, user_id: Uuid) -> Result<bool, Error> {
+        sqlx::query(
+            "SELECT EXISTS (SELECT 1 FROM hekatekey_platform_admins WHERE user_id = $1) \
+             AS admin",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?
+        .try_get("admin")
+        .map_err(db_err)
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id))]
+    async fn grant_platform_admin(&self, user_id: Uuid) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO hekatekey_platform_admins (user_id) VALUES ($1) \
+             ON CONFLICT (user_id) DO NOTHING",
+        )
+        .bind(user_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id))]
+    async fn revoke_platform_admin(&self, user_id: Uuid) -> Result<(), Error> {
+        sqlx::query("DELETE FROM hekatekey_platform_admins WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SessionAdminStore for PgAdminStore {
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn list_active_sessions_for_org(
+        &self,
+        org_id: Uuid,
+        user_id: Option<Uuid>,
+    ) -> Result<Vec<Session>, Error> {
+        let rows = sqlx::query(&format!(
+            "SELECT {SESSION_COLUMNS} FROM hekatekey_sessions \
+             WHERE org_id = $1 AND ($2::uuid IS NULL OR user_id = $2) \
+               AND revoked_at IS NULL AND expires_at > now() \
+             ORDER BY created_at DESC"
+        ))
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.iter().map(session_from_row).collect()
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
+    async fn revoke_sessions_for_user_in_org(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<u64, Error> {
+        let result = sqlx::query(
+            "UPDATE hekatekey_sessions SET revoked_at = now() \
+             WHERE org_id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > now()",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected())
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn revoke_all_sessions_for_org(&self, org_id: Uuid) -> Result<u64, Error> {
+        let result = sqlx::query(
+            "UPDATE hekatekey_sessions SET revoked_at = now() \
+             WHERE org_id = $1 AND revoked_at IS NULL AND expires_at > now()",
+        )
+        .bind(org_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected())
+    }
+}

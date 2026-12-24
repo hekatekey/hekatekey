@@ -1,0 +1,1486 @@
+spec: RFC 7644
+title: 'System for Cross-domain Identity Management: Protocol'
+version: RFC 7644
+date: 2015-09
+source_url: https://www.rfc-editor.org/rfc/rfc7644.txt
+requirements:
+- id: rfc7644-1.3-a
+  spec: RFC 7644
+  section: '1.3'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Serve the SCIM base URI without a query string.
+  quote: The Base URI MUST NOT contain a query string, as clients MAY append additional path information and query parameters as part of forming the request.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-2-a
+  spec: RFC 7644
+  section: '2'
+  level: MAY
+  role: authorization_server
+  requirement: May request TLS client authentication (mTLS).
+  quote: The SCIM service provider MAY request TLS client authentication (also known as mutual authentication).
+  testable: true
+  ui: false
+  notes: SCIM service provider; optional auth scheme
+- id: rfc7644-2-b
+  spec: RFC 7644
+  section: '2'
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Not accept tokens issued from weak/no authentication except single-use cases.
+  quote: Tokens that are issued based on weak or no authentication of authorizing users and/or OAuth clients SHOULD NOT be used, unless, for example, they are being used as single-use tokens to permit one-time requests such as anonymous registration (see Section 3.3).
+  testable: false
+  ui: false
+  notes: SCIM service provider; policy
+- id: rfc7644-2-c
+  spec: RFC 7644
+  section: '2'
+  level: SHALL
+  role: authorization_server
+  requirement: Indicate supported HTTP auth schemes via WWW-Authenticate.
+  quote: As per Section 4.1 of [RFC7235], a SCIM service provider SHALL indicate supported HTTP authentication schemes via the "WWW-Authenticate" header.
+  testable: true
+  ui: false
+  notes: 'SCIM service provider; test: unauthenticated request → 401 with WWW-Authenticate'
+- id: rfc7644-2-d
+  spec: RFC 7644
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Map every authenticated client to an access-control policy.
+  quote: Regardless of methodology, the SCIM service provider MUST be able to map the authenticated client to an access control policy in order to determine the client's authorization to retrieve and update SCIM resources.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-2-e
+  spec: RFC 7644
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Map the authenticated client to a security subject.
+  quote: For example, while a browser session may have been established via HTTP cookie or TLS client authentication, the unique client MUST be mapped to a security subject (e.g., User).
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-2-f
+  spec: RFC 7644
+  section: '2'
+  level: SHOULD
+  role: authorization_server
+  requirement: Authorize each request based on subject and affected resource.
+  quote: When processing requests, the service provider SHOULD consider the subject performing the request and whether or not the action is appropriate given the subject and the resource affected by the request.
+  testable: true
+  ui: false
+  notes: SCIM service provider; e.g. user can only read/update own User
+- id: rfc7644-2.1-a
+  spec: RFC 7644
+  section: '2.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: Honor token grant type, scopes and mapped subject in access control.
+  quote: When using bearer tokens or PoP tokens that represent an authorization grant, such as a grant issued by OAuth (see [RFC6749]), implementers SHOULD consider the type of authorization granted, any authorized scopes (see Section 3.3 of [RFC6749]), and the security subject(s) that SHOULD be mapped from the authorization when considering local access control rules.
+  testable: true
+  ui: false
+  notes: SCIM service provider; scope enforcement
+- id: rfc7644-2.1-b
+  spec: RFC 7644
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Apply RFC 7521 section 8 countermeasures when using OAuth tokens.
+  quote: When using OAuth authorization tokens, implementers MUST take into account the threats and countermeasures related to the use of client authorizations, as documented in Section 8 of [RFC7521].
+  testable: false
+  ui: false
+  notes: SCIM service provider; design review
+- id: rfc7644-2.2-a
+  spec: RFC 7644
+  section: '2.2'
+  level: MAY
+  role: authorization_server
+  requirement: May permit anonymous requests (e.g. self-registration).
+  quote: In some SCIM deployments, it MAY be acceptable to permit unauthenticated (anonymous) requests -- for example, a user self-registration request where the service provider chooses to accept a SCIM Create request (see Section 3.3) from an anonymous client.
+  testable: true
+  ui: false
+  notes: 'SCIM service provider; optional feature: anonymous create'
+- id: rfc7644-3.1-a
+  spec: RFC 7644
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: 'Use urn:ietf:params:scim:api: prefix for SCIM message schemas.'
+  quote: As with a SCIM resource, a SCIM message is a JSON object [RFC7159] that contains a "schemas" attribute with a URI whose namespace prefix MUST begin with "urn:ietf:params:scim:api:".
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.1-b
+  spec: RFC 7644
+  section: '3.1'
+  level: SHALL NOT
+  role: authorization_server
+  requirement: Not expose SCIM API message schemas via /Schemas.
+  quote: As SCIM protocol messages are fixed and defined by SCIM specifications and registered extensions, SCIM message schemas using the above prefix URN SHALL NOT be discoverable using the "/Schemas" endpoint.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.1-c
+  spec: RFC 7644
+  section: '3.1'
+  level: SHALL
+  role: authorization_server
+  requirement: Return resource state as interpreted by the SP.
+  quote: SCIM responses SHALL reflect resource state as interpreted by the SCIM service provider.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.2-a
+  spec: RFC 7644
+  section: '3.2'
+  level: SHOULD
+  role: authorization_server
+  requirement: Name extended resource endpoints by pluralizing the resource name.
+  quote: Service providers that support extended resources SHOULD define resource endpoints using the convention of pluralizing the resource name defined in the extended schema, by appending an 's'.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if extended resources supported
+- id: rfc7644-3.2-b
+  spec: RFC 7644
+  section: '3.2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never create resources via PUT.
+  quote: PUT MUST NOT be used to create new resources.
+  testable: true
+  ui: false
+  notes: 'SCIM service provider; test: PUT to non-existent id → 404, not creation'
+- id: rfc7644-3.2-c
+  spec: RFC 7644
+  section: '3.2'
+  level: SHOULD
+  role: authorization_server
+  requirement: Transmit errors both as HTTP status and in the response body.
+  quote: Error status codes SHOULD be transmitted via the HTTP status code of the response (if possible) and SHOULD also be specified in the body of the response (see Section 3.12).
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.3-a
+  spec: RFC 7644
+  section: '3.3'
+  level: SHALL
+  role: authorization_server
+  requirement: Ignore readOnly attributes in POST request bodies.
+  quote: o In the request body, attributes whose mutability is "readOnly" (see Sections 2.2 and 7 of [RFC7643]) SHALL be ignored.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.3-b
+  spec: RFC 7644
+  section: '3.3'
+  level: MAY
+  role: authorization_server
+  requirement: May assign defaults to non-asserted attributes on create.
+  quote: The service provider MAY assign a default value to non-asserted attributes in the final resource representation.
+  testable: true
+  ui: false
+  notes: SCIM service provider; optional
+- id: rfc7644-3.3-c
+  spec: RFC 7644
+  section: '3.3'
+  level: SHALL
+  role: authorization_server
+  requirement: Return 201 Created on successful resource creation.
+  quote: When the service provider successfully creates the new resource, an HTTP response SHALL be returned with HTTP status code 201 (Created).
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.3-d
+  spec: RFC 7644
+  section: '3.3'
+  level: SHOULD
+  role: authorization_server
+  requirement: Return the SP representation of the newly created resource in the 201 body.
+  quote: The response body SHOULD contain the service provider's representation of the newly created resource.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.3-e
+  spec: RFC 7644
+  section: '3.3'
+  level: SHALL
+  role: authorization_server
+  requirement: Include the created resource URI in the Location header and meta.location.
+  quote: The URI of the created resource SHALL include, in the HTTP "Location" header and the HTTP body, a JSON representation [RFC7159] with the attribute "meta.location".
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.3-f
+  spec: RFC 7644
+  section: '3.3'
+  level: MUST
+  role: authorization_server
+  requirement: Return 409 with scimType "uniqueness" on create conflicts (e.g. duplicate userName).
+  quote: If the service provider determines that the creation of the requested resource conflicts with existing resources (e.g., a "User" resource with a duplicate "userName"), the service provider MUST return HTTP status code 409 (Conflict) with a "scimType" error code of "uniqueness", as per Section 3.12.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.3.1-a
+  spec: RFC 7644
+  section: 3.3.1
+  level: SHALL
+  role: authorization_server
+  requirement: Set meta.resourceType from the endpoint the resource was created at.
+  quote: When adding a resource to a specific endpoint, the meta attribute "resourceType" SHALL be set by the HTTP service provider to the corresponding resource type for the endpoint.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.4.1-a
+  spec: RFC 7644
+  section: 3.4.1
+  level: MUST
+  role: authorization_server
+  requirement: Return 200 with the resource body on GET of an existing resource.
+  quote: If the resource exists, the server responds with HTTP status code 200 (OK) and includes the result in the body of the response.
+  testable: true
+  ui: false
+  notes: SCIM service provider; descriptive (no BCP14 keyword); cataloged as MUST for GET semantics
+- id: rfc7644-3.4.2-a
+  spec: RFC 7644
+  section: 3.4.2
+  level: SHOULD
+  role: authorization_server
+  requirement: Ignore unrecognized query parameters instead of rejecting.
+  quote: SCIM service providers MAY support additional query parameters not specified here and SHOULD ignore any query parameters they do not recognize instead of rejecting the query for versioning compatibility reasons.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.4.2-b
+  spec: RFC 7644
+  section: 3.4.2
+  level: MUST
+  role: authorization_server
+  requirement: Identify query responses with the ListResponse schema URI.
+  quote: 'Responses MUST be identified using the following URI: "urn:ietf:params:scim:api:messages:2.0:ListResponse".'
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.4.2-c
+  spec: RFC 7644
+  section: 3.4.2
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include totalResults in every ListResponse.
+  quote: The value may be larger than the number of resources returned, such as when returning a single page (see Section 3.4.2.4) of results where multiple pages are available. REQUIRED.
+  testable: true
+  ui: false
+  notes: SCIM service provider; totalResults
+- id: rfc7644-3.4.2-d
+  spec: RFC 7644
+  section: 3.4.2
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include Resources when totalResults is non-zero.
+  quote: REQUIRED if "totalResults" is non-zero.
+  testable: true
+  ui: false
+  notes: SCIM service provider; Resources
+- id: rfc7644-3.4.2-e
+  spec: RFC 7644
+  section: 3.4.2
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include startIndex and itemsPerPage when returning partial (paged) results.
+  quote: REQUIRED when partial results are returned due to pagination.
+  testable: true
+  ui: false
+  notes: SCIM service provider; startIndex, itemsPerPage
+- id: rfc7644-3.4.2-f
+  spec: RFC 7644
+  section: 3.4.2
+  level: SHALL
+  role: authorization_server
+  requirement: Return 200 with totalResults=0 for queries with no matches.
+  quote: A query that does not return any matches SHALL return success (HTTP status code 200) with "totalResults" set to a value of 0.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.4.2.1-a
+  spec: RFC 7644
+  section: 3.4.2.1
+  level: SHALL
+  role: authorization_server
+  requirement: Include all resource types in server-root queries, subject to filter.
+  quote: A query against a server root indicates that all resources within the server SHALL be included, subject to filtering.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if root query supported
+- id: rfc7644-3.4.2.1-b
+  spec: RFC 7644
+  section: 3.4.2.1
+  level: SHALL
+  role: authorization_server
+  requirement: Reject over-broad queries with 400 scimType "tooMany".
+  quote: If a SCIM service provider determines that too many results would be returned (e.g., because a client queried a resource type endpoint or the server base URI), the server SHALL reject the request by returning an HTTP response with HTTP status code 400 (Bad Request) and JSON attribute "scimType" set to "tooMany" (see Table 9).
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.4.2.1-c
+  spec: RFC 7644
+  section: 3.4.2.1
+  level: MUST
+  role: authorization_server
+  requirement: Process filters per 3.4.2.2 on multi-resource-type endpoints.
+  quote: When processing query operations using endpoints that include more than one SCIM resource type (e.g., a query from the server root endpoint), filters MUST be processed as outlined in Section 3.4.2.2.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.4.2.1-d
+  spec: RFC 7644
+  section: 3.4.2.1
+  level: SHALL
+  role: authorization_server
+  requirement: Treat filtered attributes absent from a resource type as having no value.
+  quote: For filtered attributes that are not part of a particular resource type, the service provider SHALL treat the attribute as if there is no attribute value.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.4.2.2-a
+  spec: RFC 7644
+  section: 3.4.2.2
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Filtering support is optional and advertised via ServiceProviderConfig filter.
+  quote: Filtering is an OPTIONAL parameter for SCIM service providers.
+  testable: true
+  ui: false
+  notes: 'SCIM service provider; optional feature: filter'
+- id: rfc7644-3.4.2.2-b
+  spec: RFC 7644
+  section: 3.4.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: Return only resources matching the filter expression.
+  quote: When specified, only those resources matching the filter expression SHALL be returned.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if filter supported per ServiceProviderConfig
+- id: rfc7644-3.4.2.2-c
+  spec: RFC 7644
+  section: 3.4.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: Return 400 invalidFilter for gt/ge/lt/le on Boolean or Binary attributes.
+  quote: Boolean and Binary attributes SHALL cause a failed response (HTTP status code 400) with "scimType" of "invalidFilter".
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if filter supported; quote from Table 3 cell
+- id: rfc7644-3.4.2.2-d
+  spec: RFC 7644
+  section: 3.4.2.2
+  level: MUST
+  role: authorization_server
+  requirement: Apply complex-attribute filter ([ ]) expressions to the same value of the parent attribute.
+  quote: Service providers MAY support complex filters where expressions MUST be applied to the same value of a parent attribute specified immediately before the left square bracket ("[").
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if complex filters supported; quote from Table 5 cell
+- id: rfc7644-3.4.2.2-e
+  spec: RFC 7644
+  section: 3.4.2.2
+  level: MUST
+  role: authorization_server
+  requirement: Accept filters conforming to the SCIM filter ABNF.
+  quote: 'SCIM filters MUST conform to the following ABNF [RFC5234] rules as specified below:'
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if filter supported
+- id: rfc7644-3.4.2.2-f
+  spec: RFC 7644
+  section: 3.4.2.2
+  level: MUST
+  role: authorization_server
+  requirement: 'Evaluate filters with precedence: grouping, not, and, or.'
+  quote: 'Filters MUST be evaluated using the following order of operations, in order of precedence:'
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if filter supported
+- id: rfc7644-3.4.2.2-g
+  spec: RFC 7644
+  section: 3.4.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: For defaulted attributes, filter against the value last returned to the client.
+  quote: When applying a comparison (e.g., "eq") or presence filter (e.g., "pr") to a defaulted attribute, the service provider SHALL use the value that was returned to the client that last created or modified the attribute.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.4.2.2-h
+  spec: RFC 7644
+  section: 3.4.2.2
+  level: MUST
+  role: authorization_server
+  requirement: Reject unrecognized filter operators with 400 invalidFilter.
+  quote: Providers MUST decline to filter results if the specified filter operation is not recognized and return an HTTP 400 error with a "scimType" error of "invalidFilter" and an appropriate human-readable response as per Section 3.12.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.4.2.2-i
+  spec: RFC 7644
+  section: 3.4.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: Determine string comparison case-sensitivity from the attribute's caseExact.
+  quote: When comparing attributes of type String, the case sensitivity for String type attributes SHALL be determined by the attribute's "caseExact" characteristic (see Section 2.2 of [RFC7643]).
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.4.2.3-a
+  spec: RFC 7644
+  section: 3.4.2.3
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Sorting support is optional and advertised via ServiceProviderConfig sort.
+  quote: Sort is OPTIONAL.
+  testable: true
+  ui: false
+  notes: 'SCIM service provider; optional feature: sort'
+- id: rfc7644-3.4.2.3-b
+  spec: RFC 7644
+  section: 3.4.2.3
+  level: SHALL
+  role: authorization_server
+  requirement: Order results by the sortBy attribute.
+  quote: sortBy The "sortBy" parameter specifies the attribute whose value SHALL be used to order the returned responses.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if sort supported per ServiceProviderConfig
+- id: rfc7644-3.4.2.3-c
+  spec: RFC 7644
+  section: 3.4.2.3
+  level: SHALL
+  role: authorization_server
+  requirement: Default sortOrder to ascending when sortBy given without sortOrder.
+  quote: If a value for "sortBy" is provided and no "sortOrder" is specified, "sortOrder" SHALL default to ascending.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if sort supported per ServiceProviderConfig
+- id: rfc7644-3.4.2.3-d
+  spec: RFC 7644
+  section: 3.4.2.3
+  level: MUST
+  role: authorization_server
+  requirement: Sort case-insensitively or case-sensitively according to attribute caseExact.
+  quote: '"sortOrder" MUST sort according to the attribute type; i.e., for case-insensitive attributes, sort the result using case-insensitive Unicode alphabetic sort order with no specific locale implied, and for case-exact attribute types, sort the result using case-sensitive Unicode alphabetic sort order.'
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if sort supported per ServiceProviderConfig
+- id: rfc7644-3.4.2.4-a
+  spec: RFC 7644
+  section: 3.4.2.4
+  level: SHALL
+  role: authorization_server
+  requirement: Interpret startIndex < 1 as 1.
+  quote: A value less than 1 SHALL be interpreted as 1.
+  testable: true
+  ui: false
+  notes: SCIM service provider; quote from Table 6
+- id: rfc7644-3.4.2.4-b
+  spec: RFC 7644
+  section: 3.4.2.4
+  level: SHALL
+  role: authorization_server
+  requirement: Interpret negative count as 0 (return only totalResults).
+  quote: A negative value SHALL be interpreted as "0".
+  testable: true
+  ui: false
+  notes: SCIM service provider; quote from Table 6
+- id: rfc7644-3.4.2.4-c
+  spec: RFC 7644
+  section: 3.4.2.4
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never return more results than the requested count.
+  quote: When specified, the service provider MUST NOT return more results than specified, although it MAY return fewer results.
+  testable: true
+  ui: false
+  notes: SCIM service provider; quote from Table 6
+- id: rfc7644-3.4.2.5-a
+  spec: RFC 7644
+  section: 3.4.2.5
+  level: MUST
+  role: authorization_server
+  requirement: Support the attributes and excludedAttributes query parameters.
+  quote: 'SCIM clients MAY use one of these two OPTIONAL parameters, which MUST be supported by SCIM service providers:'
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.4.2.5-b
+  spec: RFC 7644
+  section: 3.4.2.5
+  level: SHALL
+  role: authorization_server
+  requirement: Always return returned=always attributes regardless of excludedAttributes.
+  quote: This parameter SHALL have no effect on attributes whose schema "returned" setting is "always" (see Sections 2.2 and 7 of [RFC7643]).
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.4.3-a
+  spec: RFC 7644
+  section: 3.4.3
+  level: SHALL
+  role: authorization_server
+  requirement: Treat POST to <endpoint>/.search as a query operation.
+  quote: The inclusion of "/.search" on the end of a valid SCIM endpoint SHALL be used to indicate that the HTTP POST verb is intended to be a query operation.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if /.search supported
+- id: rfc7644-3.4.3-b
+  spec: RFC 7644
+  section: 3.4.3
+  level: MUST
+  role: authorization_server
+  requirement: Require SearchRequest schema URI in /.search bodies.
+  quote: 'Query requests MUST be identified using the following URI: "urn:ietf:params:scim:api:messages:2.0:SearchRequest".'
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if /.search supported
+- id: rfc7644-3.5-a
+  spec: RFC 7644
+  section: '3.5'
+  level: MUST
+  role: authorization_server
+  requirement: Support HTTP PUT for resource replacement.
+  quote: Implementers MUST support HTTP PUT as specified in Section 4.3 of [RFC7231].
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.5-b
+  spec: RFC 7644
+  section: '3.5'
+  level: SHOULD
+  role: authorization_server
+  requirement: Support HTTP PATCH for partial modification.
+  quote: Resources such as Groups may be very large; hence, implementers SHOULD support HTTP PATCH [RFC5789] to enable partial resource modifications.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.5.1-a
+  spec: RFC 7644
+  section: 3.5.1
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never create new resources via PUT.
+  quote: Because SCIM resource identifiers are assigned by the service provider, HTTP PUT MUST NOT be used to create new resources.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.5.1-b
+  spec: RFC 7644
+  section: 3.5.1
+  level: SHALL
+  role: authorization_server
+  requirement: On PUT, replace existing readWrite/writeOnly values with provided values.
+  quote: readWrite, writeOnly Any values provided SHALL replace the existing attribute values.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.5.1-c
+  spec: RFC 7644
+  section: 3.5.1
+  level: MUST
+  role: authorization_server
+  requirement: On PUT, require immutable attribute inputs to match existing values (else 400 mutability).
+  quote: immutable If one or more values are already set for the attribute, the input value(s) MUST match, or HTTP status code 400 SHOULD be returned with a "scimType" error code of "mutability".
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.5.1-d
+  spec: RFC 7644
+  section: 3.5.1
+  level: SHALL
+  role: authorization_server
+  requirement: On PUT, apply immutable values when none exist yet.
+  quote: If the service provider has no existing values, the new value(s) SHALL be applied.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.5.1-e
+  spec: RFC 7644
+  section: 3.5.1
+  level: SHALL
+  role: authorization_server
+  requirement: On PUT, ignore provided readOnly values.
+  quote: readOnly Any values provided SHALL be ignored.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.5.1-f
+  spec: RFC 7644
+  section: 3.5.1
+  level: MUST
+  role: authorization_server
+  requirement: Reject PUT requests missing required attributes.
+  quote: If an attribute is "required", clients MUST specify the attribute in the PUT request.
+  testable: true
+  ui: false
+  notes: SCIM service provider; AS must enforce (400)
+- id: rfc7644-3.5.2-a
+  spec: RFC 7644
+  section: 3.5.2
+  level: OPTIONAL
+  role: authorization_server
+  requirement: PATCH support is optional and advertised via ServiceProviderConfig patch.
+  quote: HTTP PATCH is an OPTIONAL server function that enables clients to update one or more attributes of a SCIM resource using a sequence of operations to "add", "remove", or "replace" values.
+  testable: true
+  ui: false
+  notes: 'SCIM service provider; optional feature: patch'
+- id: rfc7644-3.5.2-b
+  spec: RFC 7644
+  section: 3.5.2
+  level: MUST
+  role: authorization_server
+  requirement: Require PatchOp schema URI in PATCH bodies.
+  quote: The body of each request MUST contain the "schemas" attribute with the URI value of "urn:ietf:params:scim:api:messages:2.0:PatchOp".
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2-c
+  spec: RFC 7644
+  section: 3.5.2
+  level: MUST
+  role: authorization_server
+  requirement: Require a non-empty "Operations" array in PATCH bodies.
+  quote: The body of an HTTP PATCH request MUST contain the attribute "Operations", whose value is an array of one or more PATCH operations.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2-d
+  spec: RFC 7644
+  section: 3.5.2
+  level: MUST
+  role: authorization_server
+  requirement: Require exactly one op (add/remove/replace) per PATCH operation.
+  quote: Each PATCH operation object MUST have exactly one "op" member, whose value indicates the operation to perform and MAY be one of "add", "remove", or "replace".
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2-e
+  spec: RFC 7644
+  section: 3.5.2
+  level: REQUIRED
+  role: authorization_server
+  requirement: Require "path" for remove operations.
+  quote: The "path" attribute is OPTIONAL for "add" and "replace" and is REQUIRED for "remove" operations.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported; missing path on remove → 400 noTarget
+- id: rfc7644-3.5.2-f
+  spec: RFC 7644
+  section: 3.5.2
+  level: MUST
+  role: authorization_server
+  requirement: Enforce attribute mutability and schema on each PATCH operation.
+  quote: Each operation against an attribute MUST be compatible with the attribute's mutability and schema as defined in Sections 2.2 and 2.3 of [RFC7643].
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2-g
+  spec: RFC 7644
+  section: 3.5.2
+  level: SHALL
+  role: authorization_server
+  requirement: Return an error status and SCIM error body for PATCH ops incompatible with mutability/schema.
+  quote: An operation that is not compatible with an attribute's mutability or schema SHALL return the appropriate HTTP response status code and a JSON detail error response as defined in Section 3.12.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2-h
+  spec: RFC 7644
+  section: 3.5.2
+  level: SHALL
+  role: authorization_server
+  requirement: Assume the SP's current "schemas" value by default for PATCH ops.
+  quote: For all operations, the value of the "schemas" attribute on the SCIM service provider's representation of the resource SHALL be assumed by default.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2-i
+  spec: RFC 7644
+  section: 3.5.2
+  level: SHALL
+  role: authorization_server
+  requirement: Let later PATCH operations see a modified "schemas" state.
+  quote: If one of the PATCH operations modifies the "schemas" attribute, subsequent operations SHALL assume the modified state of the "schemas" attribute.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2-j
+  spec: RFC 7644
+  section: 3.5.2
+  level: SHALL
+  role: authorization_server
+  requirement: Auto-clear primary on other values when a PATCH sets primary=true.
+  quote: For multi-valued attributes, a PATCH operation that sets a value's "primary" sub-attribute to "true" SHALL cause the server to automatically set "primary" to "false" for any other values in the array.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2-k
+  spec: RFC 7644
+  section: 3.5.2
+  level: SHALL
+  role: authorization_server
+  requirement: Treat PATCH requests as atomic.
+  quote: A PATCH request, regardless of the number of operations, SHALL be treated as atomic.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2-l
+  spec: RFC 7644
+  section: 3.5.2
+  level: MUST
+  role: authorization_server
+  requirement: Restore the original resource and return failure if any PATCH operation errors.
+  quote: If a single operation encounters an error condition, the original SCIM resource MUST be restored, and a failure status SHALL be returned.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2-m
+  spec: RFC 7644
+  section: 3.5.2
+  level: SHALL
+  role: authorization_server
+  requirement: Return HTTP status + SCIM error body on failed PATCH.
+  quote: If a request fails, the server SHALL return an HTTP response status code and a JSON detail error response as defined in Section 3.12.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2-n
+  spec: RFC 7644
+  section: 3.5.2
+  level: MUST
+  role: authorization_server
+  requirement: On PATCH success return 200 with full resource (or MAY 204).
+  quote: On successful completion, the server either MUST return a 200 OK response code and the entire resource within the response body, subject to the "attributes" query parameter (see Section 3.9), or MAY return HTTP status code 204 (No Content) and the appropriate response headers for a successful PATCH request.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2-o
+  spec: RFC 7644
+  section: 3.5.2
+  level: MUST
+  role: authorization_server
+  requirement: Return 200 (not 204) for PATCH when "attributes" param given.
+  quote: The server MUST return a 200 OK if the "attributes" parameter is specified in the request.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2.1-a
+  spec: RFC 7644
+  section: 3.5.2.1
+  level: MUST
+  role: authorization_server
+  requirement: Require a "value" member in PATCH add operations.
+  quote: The operation MUST contain a "value" member whose content specifies the value to be added.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2.1-b
+  spec: RFC 7644
+  section: 3.5.2.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Treat add of an already-present value as a no-op success.
+  quote: o If the target location already contains the value specified, no changes SHOULD be made to the resource, and a success response SHOULD be returned.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2.1-c
+  spec: RFC 7644
+  section: 3.5.2.1
+  level: SHALL NOT
+  role: authorization_server
+  requirement: Not change meta.lastModified for a no-op add.
+  quote: Unless other operations change the resource, this operation SHALL NOT change the modify timestamp of the resource.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2.2-a
+  spec: RFC 7644
+  section: 3.5.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: Consider single-valued attributes unassigned after PATCH remove.
+  quote: o If the target location is a single-value attribute, the attribute and its associated value is removed, and the attribute SHALL be considered unassigned.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2.2-b
+  spec: RFC 7644
+  section: 3.5.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: Remove all values of a multi-valued attribute on unfiltered remove.
+  quote: o If the target location is a multi-valued attribute and no filter is specified, the attribute and all values are removed, and the attribute SHALL be considered unassigned.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2.2-c
+  spec: RFC 7644
+  section: 3.5.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: Consider a multi-valued attribute unassigned when filtered remove empties it.
+  quote: If no other values remain after removal of the selected values, the multi-valued attribute SHALL be considered unassigned.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2.2-d
+  spec: RFC 7644
+  section: 3.5.2.2
+  level: SHALL
+  role: authorization_server
+  requirement: Return error with scimType "mutability" when remove targets required or readOnly attributes.
+  quote: If an attribute is removed or becomes unassigned and is defined as a required attribute or a read-only attribute, the server SHALL return an HTTP response status code and a JSON detail error response as defined in Section 3.12, with a "scimType" error code of "mutability".
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2.3-a
+  spec: RFC 7644
+  section: 3.5.2.3
+  level: SHALL
+  role: authorization_server
+  requirement: Treat PATCH replace of a non-existent attribute as add.
+  quote: o If the target location path specifies an attribute that does not exist, the service provider SHALL treat the operation as an "add".
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2.3-b
+  spec: RFC 7644
+  section: 3.5.2.3
+  level: SHALL
+  role: authorization_server
+  requirement: Replace all matching records for valuePath-filtered replace.
+  quote: o If the target location is a multi-valued attribute and a value selection ("valuePath") filter is specified that matches one or more values of the multi-valued attribute, then all matching record values SHALL be replaced.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.5.2.3-c
+  spec: RFC 7644
+  section: 3.5.2.3
+  level: SHALL
+  role: authorization_server
+  requirement: Return 400 noTarget when a valuePath-filtered replace matches nothing.
+  quote: o If the target location is a multi-valued attribute for which a value selection filter ("valuePath") has been supplied and no record match was made, the service provider SHALL indicate failure by returning HTTP status code 400 and a "scimType" error code of "noTarget".
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if patch supported per ServiceProviderConfig
+- id: rfc7644-3.6-a
+  spec: RFC 7644
+  section: '3.6'
+  level: MUST
+  role: authorization_server
+  requirement: Return 404 for all operations on a deleted resource.
+  quote: Service providers MAY choose not to permanently delete the resource but MUST return a 404 (Not Found) error code for all operations associated with the previously deleted resource.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.6-b
+  spec: RFC 7644
+  section: '3.6'
+  level: MUST
+  role: authorization_server
+  requirement: Omit deleted resources from future query results.
+  quote: Service providers MUST omit the resource from future query results.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.6-c
+  spec: RFC 7644
+  section: '3.6'
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Not count deleted resources in uniqueness conflict checks.
+  quote: In addition, the service provider SHOULD NOT consider the deleted resource in conflict calculation.
+  testable: true
+  ui: false
+  notes: SCIM service provider; re-create same userName after delete should succeed
+- id: rfc7644-3.6-d
+  spec: RFC 7644
+  section: '3.6'
+  level: SHALL
+  role: authorization_server
+  requirement: Return 204 on successful DELETE.
+  quote: In response to a successful DELETE, the server SHALL return a successful HTTP status code 204 (No Content).
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.7-a
+  spec: RFC 7644
+  section: '3.7'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Bulk support is optional and advertised via ServiceProviderConfig bulk.
+  quote: The SCIM bulk operation is an optional server feature that enables clients to send a potentially large collection of resource operations in a single request.
+  testable: true
+  ui: false
+  notes: 'SCIM service provider; optional feature: bulk (lowercase ''optional'' in text)'
+- id: rfc7644-3.7-b
+  spec: RFC 7644
+  section: '3.7'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include location in each bulk response operation except failed POSTs.
+  quote: location The resource endpoint URL. REQUIRED in a response, except in the event of a POST failure.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if bulk supported per ServiceProviderConfig
+- id: rfc7644-3.7-c
+  spec: RFC 7644
+  section: '3.7'
+  level: MUST
+  role: authorization_server
+  requirement: Include the response body for non-2xx bulk operation results.
+  quote: When indicating a response with an HTTP status other than a 200-series response, the response body MUST be included.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if bulk supported per ServiceProviderConfig
+- id: rfc7644-3.7-d
+  spec: RFC 7644
+  section: '3.7'
+  level: MUST
+  role: authorization_server
+  requirement: Put a SCIM error detail in bulk "response" for errored operations.
+  quote: When indicating an error, the "response" attribute MUST contain the detail error response as per Section 3.12.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if bulk supported per ServiceProviderConfig
+- id: rfc7644-3.7-e
+  spec: RFC 7644
+  section: '3.7'
+  level: MUST
+  role: authorization_server
+  requirement: Return 200 for a processed bulk job, otherwise an appropriate error code.
+  quote: If a bulk job is processed successfully, HTTP response code 200 OK MUST be returned; otherwise, an appropriate HTTP error code MUST be returned.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if bulk supported per ServiceProviderConfig
+- id: rfc7644-3.7-f
+  spec: RFC 7644
+  section: '3.7'
+  level: MUST
+  role: authorization_server
+  requirement: Continue past partial bulk failures unless failOnErrors is reached.
+  quote: The service provider MUST continue performing as many changes as possible and disregard partial failures.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if bulk supported per ServiceProviderConfig; failOnErrors override
+- id: rfc7644-3.7-g
+  spec: RFC 7644
+  section: '3.7'
+  level: MUST
+  role: authorization_server
+  requirement: Echo the client's bulkId with each newly created resource.
+  quote: The service provider MUST return the same "bulkId" together with the newly created resource.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if bulk supported per ServiceProviderConfig
+- id: rfc7644-3.7-h
+  spec: RFC 7644
+  section: '3.7'
+  level: MUST
+  role: authorization_server
+  requirement: Preserve client intent and final state when reordering bulk operations.
+  quote: When doing so, the service provider MUST ensure that the client's intent is preserved and the same stateful result is achieved as for non-optimized processing.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if bulk supported per ServiceProviderConfig
+- id: rfc7644-3.7.1-a
+  spec: RFC 7644
+  section: 3.7.1
+  level: MUST
+  role: authorization_server
+  requirement: Attempt to resolve circular bulkId references (MAY return 409 after a failed attempt).
+  quote: The service provider MUST try to resolve circular cross-references between resources in a single bulk job but MAY stop after a failed attempt and instead return HTTP status code 409 (Conflict).
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if bulk supported per ServiceProviderConfig
+- id: rfc7644-3.7.2-a
+  spec: RFC 7644
+  section: 3.7.2
+  level: MUST
+  role: authorization_server
+  requirement: Replace bulkId:<id> references with permanent resource ids.
+  quote: The service provider MUST replace the string "bulkId:qwerty" with the permanent resource id once created.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if bulk supported per ServiceProviderConfig
+- id: rfc7644-3.7.2-b
+  spec: RFC 7644
+  section: 3.7.2
+  level: MUST
+  role: authorization_server
+  requirement: Resolve bulkId references inside extension attributes too.
+  quote: Extensions that include references to other resources MUST be handled in the same way by the service provider.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if bulk supported per ServiceProviderConfig
+- id: rfc7644-3.7.3-a
+  spec: RFC 7644
+  section: 3.7.3
+  level: MUST
+  role: authorization_server
+  requirement: Include results of all processed operations in the bulk response.
+  quote: The service provider response MUST include the result of all processed operations.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if bulk supported per ServiceProviderConfig
+- id: rfc7644-3.7.3-b
+  spec: RFC 7644
+  section: 3.7.3
+  level: MUST
+  role: authorization_server
+  requirement: Return location for every bulk operation except failed POSTs.
+  quote: A "location" attribute that includes the resource's endpoint MUST be returned for all operations except for failed POST operations (which have no location).
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if bulk supported per ServiceProviderConfig
+- id: rfc7644-3.7.3-c
+  spec: RFC 7644
+  section: 3.7.3
+  level: MUST
+  role: authorization_server
+  requirement: Put the equivalent single-request HTTP status code in each bulk operation status.
+  quote: The status attribute MUST include the code attribute that holds the HTTP response code that would have been returned if a single HTTP request would have been used.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if bulk supported per ServiceProviderConfig
+- id: rfc7644-3.7.3-d
+  spec: RFC 7644
+  section: 3.7.3
+  level: MUST
+  role: authorization_server
+  requirement: Include a human-readable description in errored bulk operation status.
+  quote: If an error occurred, the status MUST also include the description attribute containing a human-readable explanation of the error.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if bulk supported per ServiceProviderConfig
+- id: rfc7644-3.7.4-a
+  spec: RFC 7644
+  section: 3.7.4
+  level: MUST
+  role: authorization_server
+  requirement: Define maximum bulk operations and payload size.
+  quote: The service provider MUST define the maximum number of operations and maximum payload size a client may send in a single request.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if bulk supported per ServiceProviderConfig
+- id: rfc7644-3.7.4-b
+  spec: RFC 7644
+  section: 3.7.4
+  level: MUST
+  role: authorization_server
+  requirement: Return 413 when bulk maxOperations or maxPayloadSize is exceeded.
+  quote: If either limit is exceeded, the service provider MUST return HTTP response code 413 (Payload Too Large).
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if bulk supported per ServiceProviderConfig
+- id: rfc7644-3.7.4-c
+  spec: RFC 7644
+  section: 3.7.4
+  level: MUST
+  role: authorization_server
+  requirement: State the exceeded limit in the 413 error body.
+  quote: The returned response MUST specify the limit exceeded in the body of the error response.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if bulk supported per ServiceProviderConfig
+- id: rfc7644-3.8-a
+  spec: RFC 7644
+  section: '3.8'
+  level: MUST
+  role: authorization_server
+  requirement: Accept and return UTF-8 JSON.
+  quote: Servers MUST accept requests and be able to return JSON-structured responses using UTF-8 encoding [RFC3629].
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.8-b
+  spec: RFC 7644
+  section: '3.8'
+  level: SHALL
+  role: authorization_server
+  requirement: Default to UTF-8 encoding.
+  quote: UTF-8 SHALL be the default encoding format.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.8-c
+  spec: RFC 7644
+  section: '3.8'
+  level: MUST
+  role: authorization_server
+  requirement: 'Support Accept: application/scim+json (SHOULD also application/json).'
+  quote: 'Service providers MUST support the "Accept" header "Accept: application/scim+json" and SHOULD support the header "Accept: application/json", both of which specify JSON documents conforming to [RFC7159].'
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.9-a
+  spec: RFC 7644
+  section: '3.9'
+  level: MUST
+  role: authorization_server
+  requirement: With "attributes", return only the minimum set plus requested attributes.
+  quote: attributes When specified, the default list of attributes SHALL be overridden, and each resource returned MUST contain the minimum set of resource attributes and any attributes or sub-attributes explicitly requested by the "attributes" parameter.
+  testable: true
+  ui: false
+  notes: SCIM service provider; applies to all operations returning resources
+- id: rfc7644-3.9-b
+  spec: RFC 7644
+  section: '3.9'
+  level: MUST
+  role: authorization_server
+  requirement: With "excludedAttributes", return minimum set plus defaults minus excluded.
+  quote: excludedAttributes When specified, each resource returned MUST contain the minimum set of resource attributes.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.11-a
+  spec: RFC 7644
+  section: '3.11'
+  level: SHOULD
+  role: authorization_server
+  requirement: Return 501 for /Me when the alias is unsupported.
+  quote: o A service provider that does NOT support this feature SHOULD respond with HTTP status code 501 (Not Implemented).
+  testable: true
+  ui: false
+  notes: SCIM service provider; /Me
+- id: rfc7644-3.11-b
+  spec: RFC 7644
+  section: '3.11'
+  level: MAY
+  role: authorization_server
+  requirement: Support /Me via 308 redirect or direct processing.
+  quote: o A service provider MAY choose to redirect the client using HTTP status code 308 (Permanent Redirect) to the resource associated with the authenticated subject.
+  testable: true
+  ui: false
+  notes: 'SCIM service provider; optional feature: /Me'
+- id: rfc7644-3.11-c
+  spec: RFC 7644
+  section: '3.11'
+  level: MUST
+  role: authorization_server
+  requirement: Set Location to the permanent URI of the aliased resource in /Me responses.
+  quote: In any response, the HTTP "Location" header MUST be the permanent location of the aliased resource associated with the authenticated subject.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if /Me supported
+- id: rfc7644-3.12-a
+  spec: RFC 7644
+  section: '3.12'
+  level: MUST
+  role: authorization_server
+  requirement: Return errors in a JSON body in addition to the HTTP status code.
+  quote: In addition to returning an HTTP response code, implementers MUST return the errors in the body of the response in a JSON format, using the attributes described below.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.12-b
+  spec: RFC 7644
+  section: '3.12'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include "status" (as JSON string) in every error body, with the Error schema URI.
+  quote: The HTTP status code (see Section 6 of [RFC7231]) expressed as a JSON string. REQUIRED.
+  testable: true
+  ui: false
+  notes: SCIM service provider; schemas urn:ietf:params:scim:api:messages:2.0:Error
+- id: rfc7644-3.12-c
+  spec: RFC 7644
+  section: '3.12'
+  level: SHOULD
+  role: authorization_server
+  requirement: Use the Table 8 status codes as described (400/401/403/404/409/412/413/500/501).
+  quote: Implementers SHOULD handle the identified HTTP status codes as described below.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.12-d
+  spec: RFC 7644
+  section: '3.12'
+  level: SHALL NOT
+  role: authorization_server
+  requirement: Not accept personal information in request URIs (sensitive filter → 403).
+  quote: For example, personal information SHALL NOT be transmitted over request URIs.
+  testable: true
+  ui: false
+  notes: SCIM service provider; quote from Table 9 'sensitive' cell; see 7.5.2
+- id: rfc7644-3.13-a
+  spec: RFC 7644
+  section: '3.13'
+  level: MUST
+  role: authorization_server
+  requirement: Serve the requested version when /vN is in the path, or reject.
+  quote: When specified, service providers MUST perform the operation using the desired version or reject the request.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.13-b
+  spec: RFC 7644
+  section: '3.13'
+  level: SHOULD
+  role: authorization_server
+  requirement: Use the most recent supported SCIM version when no version given.
+  quote: When omitted, service providers SHOULD perform the operation using the most recent SCIM protocol version supported by the service provider.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-3.14-a
+  spec: RFC 7644
+  section: '3.14'
+  level: MAY
+  role: authorization_server
+  requirement: ETag support is optional and advertised via ServiceProviderConfig etag.
+  quote: Service providers MAY support weak ETags as the preferred mechanism for performing conditional retrievals and ensuring that clients do not inadvertently overwrite each other's changes, respectively.
+  testable: true
+  ui: false
+  notes: 'SCIM service provider; optional feature: etag'
+- id: rfc7644-3.14-b
+  spec: RFC 7644
+  section: '3.14'
+  level: MUST
+  role: authorization_server
+  requirement: Send ETags in the HTTP ETag header (SHOULD also in meta.version).
+  quote: When supported, SCIM ETags MUST be specified as an HTTP header and SHOULD be specified within the 'version' attribute contained in the resource's 'meta' attribute.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if etag supported per ServiceProviderConfig
+- id: rfc7644-3.14-c
+  spec: RFC 7644
+  section: '3.14'
+  level: MUST
+  role: authorization_server
+  requirement: Return 304 with empty body for If-None-Match on an unchanged resource.
+  quote: If the resource has not changed, the service provider simply returns an empty body with a 304 (Not Modified) response code.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if etag supported; descriptive text, no BCP14 keyword
+- id: rfc7644-4-a
+  spec: RFC 7644
+  section: '4'
+  level: SHALL
+  role: authorization_server
+  requirement: Return ServiceProviderConfig with the ServiceProviderConfig schema URI.
+  quote: This endpoint SHALL return responses with a JSON object using a "schemas" attribute of "urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig".
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-4-b
+  spec: RFC 7644
+  section: '4'
+  level: SHALL
+  role: authorization_server
+  requirement: Return all supported schemas on GET /Schemas as ListResponse.
+  quote: An HTTP GET to the endpoint "/Schemas" SHALL return all supported schemas in ListResponse format (see Figure 3).
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-4-c
+  spec: RFC 7644
+  section: '4'
+  level: SHALL
+  role: authorization_server
+  requirement: Use ListResponse when returning multiple ResourceTypes or Schemas.
+  quote: When returning multiple ResourceTypes or Schemas, the message form described by the "urn:ietf:params:scim:api:messages:2.0:ListResponse" (ListResponse) form SHALL be used as shown in Figure 3 and in Figure 9 below.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-4-d
+  spec: RFC 7644
+  section: '4'
+  level: SHALL
+  role: authorization_server
+  requirement: Ignore filter/sort/pagination params on discovery endpoints.
+  quote: Query parameters described in Section 3.4.2, such as filtering, sorting, and pagination, SHALL be ignored.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-4-e
+  spec: RFC 7644
+  section: '4'
+  level: SHOULD
+  role: authorization_server
+  requirement: Respond 403 when a filter is supplied to a discovery endpoint.
+  quote: If a "filter" is provided, the service provider SHOULD respond with HTTP status code 403 (Forbidden) to ensure that clients cannot incorrectly assume that any matching conditions specified in a filter are true.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-5-a
+  spec: RFC 7644
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Apply PRECIS preparation/comparison to userName and password before comparison or uniqueness checks.
+  quote: Before comparing or evaluating the uniqueness of a "userName" or "password" attribute, service providers MUST use the preparation, enforcement, and comparison of internationalized strings (PRECIS) preparation and comparison rules described in Sections 3 and 4, respectively, of [RFC7613], which is based on the PRECIS framework specification [RFC7564].
+  testable: true
+  ui: false
+  notes: SCIM service provider; e.g. fullwidth/case variants of userName collide
+- id: rfc7644-6-a
+  spec: RFC 7644
+  section: '6'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Multi-tenancy is optional.
+  quote: Multi-tenancy is OPTIONAL.
+  testable: true
+  ui: false
+  notes: 'SCIM service provider; optional feature: multi-tenancy'
+- id: rfc7644-7.2-a
+  spec: RFC 7644
+  section: '7.2'
+  level: MUST
+  role: authorization_server
+  requirement: Require TLS for all SCIM communication.
+  quote: Therefore, SCIM clients and service providers MUST require the use of a transport-layer security mechanism when communicating with SCIM service providers.
+  testable: false
+  ui: false
+  notes: SCIM service provider; deployment
+- id: rfc7644-7.2-b
+  spec: RFC 7644
+  section: '7.2'
+  level: MUST
+  role: authorization_server
+  requirement: Support TLS 1.2.
+  quote: The SCIM service provider MUST support TLS 1.2 [RFC5246] and MAY support additional transport-layer mechanisms meeting its security requirements.
+  testable: false
+  ui: false
+  notes: SCIM service provider; deployment
+- id: rfc7644-7.3-a
+  spec: RFC 7644
+  section: '7.3'
+  level: MUST
+  role: authorization_server
+  requirement: Apply RFC 7521 section 8 countermeasures for OAuth tokens.
+  quote: When using authorization tokens such as those issued by OAuth 2.0 [RFC6749], implementers MUST take into account threats and countermeasures as documented in Section 8 of [RFC7521].
+  testable: false
+  ui: false
+  notes: SCIM service provider; design review
+- id: rfc7644-7.4-a
+  spec: RFC 7644
+  section: '7.4'
+  level: MUST
+  role: authorization_server
+  requirement: Use bearer tokens/cookies with sufficient entropy.
+  quote: Since the possession of a bearer token or cookie MAY authorize the holder to potentially read, modify, or delete resources, bearer tokens and cookies MUST contain sufficient entropy to prevent a random guessing attack; for example, see Section 5.2 of [RFC6750] and Section 5.1.4.2.2 of [RFC6819].
+  testable: true
+  ui: false
+  notes: SCIM service provider; token entropy check
+- id: rfc7644-7.4-b
+  spec: RFC 7644
+  section: '7.4'
+  level: MUST
+  role: authorization_server
+  requirement: Exchange bearer tokens and cookies only over TLS.
+  quote: As with all SCIM communications, bearer tokens and HTTP cookies MUST be exchanged using TLS.
+  testable: false
+  ui: false
+  notes: SCIM service provider; deployment
+- id: rfc7644-7.4-c
+  spec: RFC 7644
+  section: '7.4'
+  level: MUST
+  role: authorization_server
+  requirement: Enforce a limited, SP-determinable bearer token lifetime.
+  quote: Bearer tokens MUST have a limited lifetime that can be determined directly or indirectly (e.g., by checking with a validation service) by the service provider.
+  testable: true
+  ui: false
+  notes: SCIM service provider; expired token → 401
+- id: rfc7644-7.4-d
+  spec: RFC 7644
+  section: '7.4'
+  level: SHOULD
+  role: authorization_server
+  requirement: Limit cookie lifetime to the browser session.
+  quote: As with bearer tokens, an HTTP cookie SHOULD last no longer than the lifetime of a browser session.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if cookie auth supported
+- id: rfc7644-7.5.1-a
+  spec: RFC 7644
+  section: 7.5.1
+  level: MUST
+  role: authorization_server
+  requirement: Apply RFC 7643 privacy considerations.
+  quote: The privacy considerations in the Security Considerations section of [RFC7643] MUST be considered.
+  testable: false
+  ui: false
+  notes: SCIM service provider; design review
+- id: rfc7644-7.5.2-a
+  spec: RFC 7644
+  section: 7.5.2
+  level: SHOULD
+  role: authorization_server
+  requirement: Respond 403 to GET filters containing sensitive personal information.
+  quote: Servers that receive HTTP GET requests using filters that contain sensitive or confidential personal information SHOULD respond with HTTP status code 403 to indicate that the operation is forbidden.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-7.6-a
+  spec: RFC 7644
+  section: '7.6'
+  level: MAY
+  role: authorization_server
+  requirement: May rate-limit requests per client (DoS countermeasures).
+  quote: o Limit the number of requests that any particular client MAY make in a period of time.
+  testable: true
+  ui: false
+  notes: 'SCIM service provider; optional feature: rate limiting'
+- id: rfc7644-7.7-a
+  spec: RFC 7644
+  section: '7.7'
+  level: SHOULD
+  role: authorization_server
+  requirement: Protect credential storage per RFC 6819 5.1.4.1.
+  quote: Administrators should undertake industry best practices to protect the storage of credentials and, in particular, SHOULD follow recommendations outlined in Section 5.1.4.1 of [RFC6819].
+  testable: false
+  ui: false
+  notes: SCIM service provider; deployment
+- id: rfc7644-7.7-b
+  spec: RFC 7644
+  section: '7.7'
+  level: SHOULD
+  role: authorization_server
+  requirement: Apply online-attack countermeasures on secrets (RFC 6819 5.1.4.2).
+  quote: 'As outlined in Section 5.1.4.2 of [RFC6819], administrators SHOULD take countermeasures such as the following, to prevent online attacks on secrets:'
+  testable: false
+  ui: false
+  notes: SCIM service provider; deployment
+- id: rfc7644-7.7-c
+  spec: RFC 7644
+  section: '7.7'
+  level: SHOULD
+  role: authorization_server
+  requirement: Define an access-control model distinguishing client apps and user self-service.
+  quote: Service providers SHOULD define an access control model that differentiates between individual client applications and their specific need to access information, and any User self-service rights to review and update personal profile information.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-7.8-a
+  spec: RFC 7644
+  section: '7.8'
+  level: MUST
+  role: authorization_server
+  requirement: Prepare Unicode strings before filter comparison and uniqueness tests.
+  quote: When comparing Unicode strings such as those in query filters or testing for uniqueness of usernames and passwords, strings MUST be appropriately prepared before comparison.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7644-8.1-a
+  spec: RFC 7644
+  section: '8.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: Use the application/scim+json media type.
+  quote: Applications intending to use the SCIM protocol SHOULD use the "application/scim+json" media type.
+  testable: true
+  ui: false
+  notes: SCIM service provider; response Content-Type

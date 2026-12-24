@@ -1,0 +1,26 @@
+[package]
+name = "hekatekey-postgres"
+description = "Postgres storage for Hekatekey: every hekatekey-identity storage trait, the schema and its migrations, settings and the sealed root key."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["oauth2", "oidc", "postgres", "identity", "authentication"]
+categories = ["authentication", "database"]
+
+[dependencies]
+hekatekey-core = { workspace = true }
+hekatekey-identity = { workspace = true }
+sqlx = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

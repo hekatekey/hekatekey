@@ -1,0 +1,551 @@
+//! Importing a real Keycloak export into real Postgres.
+//!
+//! `fixtures/keycloak/acme-realm.json` was written by Keycloak 26.8.4's
+//! `kc.sh export --realm acme --users realm_file` (only the realm's own
+//! signing keys were replaced by placeholders). Its users' passwords were
+//! hashed by Keycloak itself: alice and dave with Argon2 (the default),
+//! bob with `pbkdf2-sha256` (27,500 iterations), carol with
+//! `pbkdf2-sha512` (210,000). Dave has a TOTP credential; erin is
+//! disabled; frank has no email. See docs/migrating-from-keycloak.md for
+//! how the fixture is produced. Skipped when `HEKATEKEY_TEST_DATABASE_URL`
+//! is not set.
+
+use std::collections::BTreeMap;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use hekatekey_identity::credential::{
+    hash_password, password_needs_rehash, Authenticator, CredentialStore, PasswordAuthenticator,
+};
+use hekatekey_identity::keycloak_import::{
+    parse_realm_export, plan_import, ImportOptions, ImportPlan, Severity,
+};
+use hekatekey_identity::oauth_client::RegistrationPolicy;
+use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::role::Role;
+use hekatekey_postgres::keycloak_import::{import, ImportRun};
+use hekatekey_postgres::keycloak_store::{hekatekey_client_id, role_claims};
+use hekatekey_postgres::{PgCredentialStore, PgOrganizationStore};
+use sqlx::postgres::PgConnectOptions;
+use sqlx::ConnectOptions;
+use uuid::Uuid;
+
+const FIXTURE: &[u8] = include_bytes!("fixtures/keycloak/acme-realm.json");
+
+const PASSWORDS: [(&str, &str); 4] = [
+    ("alice@acme.example.test", "Alice-Argon2-Passw0rd!"),
+    ("bob@acme.example.test", "Bob-Pbkdf2-256-Passw0rd!"),
+    ("carol@acme.example.test", "Carol-Pbkdf2-512-Passw0rd!"),
+    ("dave@acme.example.test", "Dave-Totp-Passw0rd!"),
+];
+
+struct TestDb {
+    admin: PgConnectOptions,
+    name: String,
+}
+
+impl TestDb {
+    async fn cleanup(self) {
+        if let Ok(mut conn) = self.admin.connect().await {
+            let _ = sqlx::query(&format!(
+                "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
+                self.name
+            ))
+            .execute(&mut conn)
+            .await;
+        }
+    }
+}
+
+async fn isolated_pool(label: &str) -> Option<(sqlx::PgPool, TestDb)> {
+    let base = std::env::var("HEKATEKEY_TEST_DATABASE_URL").ok()?;
+    let opts = PgConnectOptions::from_str(&base).expect("valid HEKATEKEY_TEST_DATABASE_URL");
+    let admin = opts.clone().database("postgres");
+    let name = format!("kc2_{label}_{}", Uuid::new_v4().simple());
+    let mut conn = admin.clone().connect().await.expect("admin connection");
+    sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+        .execute(&mut conn)
+        .await
+        .expect("create scratch database");
+    let pool = hekatekey_postgres::connect_and_migrate_with_options(
+        hekatekey_postgres::PgPoolOptions::new().max_connections(5),
+        opts.database(&name),
+    )
+    .await
+    .expect("connect + migrate");
+    Some((pool, TestDb { admin, name }))
+}
+
+fn plan(options: ImportOptions) -> ImportPlan {
+    let export = parse_realm_export(FIXTURE).expect("the fixture parses");
+    plan_import(&export, &options, &mut || "generated-secret".to_string())
+}
+
+fn options() -> ImportOptions {
+    let mut role_map = BTreeMap::new();
+    role_map.insert("app-admin".to_string(), Role::Admin);
+    ImportOptions {
+        drop_wildcard_redirects: true,
+        role_map,
+        slug: None,
+    }
+}
+
+async fn stored_hash(pool: &sqlx::PgPool, email: &str) -> String {
+    sqlx::query_scalar(
+        "SELECT c.password_hash FROM hekatekey_credentials c JOIN hekatekey_users u USING (user_id) \
+         WHERE lower(u.email) = lower($1)",
+    )
+    .bind(email)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn count(pool: &sqlx::PgPool, sql: &str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn the_fixture_with_a_wildcard_redirect_is_refused_by_default() {
+    let plan = plan(ImportOptions::default());
+    assert!(plan.is_blocked());
+    assert!(plan.findings.iter().any(|f| f.severity == Severity::Error
+        && f.subject == "client:spa"
+        && f.message.contains("http://localhost:3000/*")));
+    let Some((pool, db)) = isolated_pool("blocked").await else {
+        return;
+    };
+    let err = import(
+        &pool,
+        &plan,
+        &RegistrationPolicy::default(),
+        &ImportRun::default(),
+    )
+    .await;
+    assert!(err.is_err());
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM hekatekey_organizations").await,
+        0
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed() {
+    let Some((pool, db)) = isolated_pool("signin").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let plan = plan(options());
+    assert!(!plan.is_blocked(), "{:#?}", plan.findings);
+    let summary = import(
+        &pool,
+        &plan,
+        &RegistrationPolicy::default(),
+        &ImportRun::default(),
+    )
+    .await
+    .expect("import");
+    assert!(summary.organization_created);
+    assert_eq!(summary.clients_created, 2);
+    assert_eq!(summary.users_created, 5, "alice, bob, carol, dave, erin");
+    assert_eq!(summary.passwords_imported, 4);
+    assert_eq!(summary.totp_imported, 1);
+
+    // The hashes are Keycloak's, as PHC strings.
+    assert!(stored_hash(&pool, "alice@acme.example.test")
+        .await
+        .starts_with("$argon2id$v=19$m=7168,t=5,p=1$"));
+    assert!(stored_hash(&pool, "bob@acme.example.test")
+        .await
+        .starts_with("$pbkdf2-sha256$i=27500$"));
+    assert!(stored_hash(&pool, "carol@acme.example.test")
+        .await
+        .starts_with("$pbkdf2-sha512$i=210000$"));
+
+    let orgs = Arc::new(PgOrganizationStore::new(pool.clone()));
+    let credentials = Arc::new(PgCredentialStore::new(pool.clone()));
+    let auth = PasswordAuthenticator::new(orgs.clone(), credentials.clone());
+    for (email, password) in PASSWORDS {
+        assert!(
+            auth.authenticate(email, "not the password").await.is_err(),
+            "{email}"
+        );
+        assert!(
+            password_needs_rehash(&stored_hash(&pool, email).await),
+            "{email}: still Keycloak's hash after a failed attempt"
+        );
+        let user = auth
+            .authenticate(email, password)
+            .await
+            .unwrap_or_else(|_| panic!("{email} signs in with the password Keycloak hashed"));
+        assert_eq!(user.email, email);
+        let rehashed = stored_hash(&pool, email).await;
+        assert!(rehashed.starts_with("$argon2id$"), "{email}: {rehashed}");
+        assert!(!password_needs_rehash(&rehashed), "{email}");
+        // And again, against the new hash.
+        assert!(auth.authenticate(email, password).await.is_ok(), "{email}");
+    }
+    // Unknown accounts still take the dummy-hash path and fail.
+    assert!(auth
+        .authenticate("nobody@acme.example.test", "x")
+        .await
+        .is_err());
+
+    // Organization, membership, roles, groups, profile.
+    let org_id = summary.org_id;
+    let slug: String =
+        sqlx::query_scalar("SELECT slug FROM hekatekey_organizations WHERE org_id = $1")
+            .bind(org_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(slug, "acme");
+    let alice = orgs
+        .get_user_by_email("alice@acme.example.test")
+        .await
+        .unwrap();
+    assert_eq!(alice.display_name.as_deref(), Some("Alice Anders"));
+    let role: String = sqlx::query_scalar(
+        "SELECT role FROM hekatekey_memberships WHERE org_id = $1 AND user_id = $2",
+    )
+    .bind(org_id)
+    .bind(alice.user_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(role, "admin", "app-admin was mapped to admin");
+    let bob_role: String = sqlx::query_scalar(
+        "SELECT m.role FROM hekatekey_memberships m JOIN hekatekey_users u USING (user_id) \
+         WHERE m.org_id = $1 AND u.email = 'bob@acme.example.test'",
+    )
+    .bind(org_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(bob_role, "member");
+    // Role mappings land in the Keycloak role model the Admin API uses.
+    let claims = role_claims(&pool, org_id, alice.user_id).await.unwrap();
+    assert!(claims.realm.contains(&"app-admin".to_string()));
+    assert!(
+        claims.realm.contains(&"app-user".to_string()),
+        "app-user directly and through /engineering"
+    );
+    assert!(!claims.realm.iter().any(|r| r.starts_with("default-roles-")));
+    assert_eq!(claims.clients["webapp"], ["editor"]);
+    let bob = orgs
+        .get_user_by_email("bob@acme.example.test")
+        .await
+        .unwrap();
+    let bob_claims = role_claims(&pool, org_id, bob.user_id).await.unwrap();
+    assert_eq!(bob_claims.realm, ["app-user"]);
+    // Keycloak 26's user profile dropped the unmanaged user attributes the
+    // fixture's setup sent; group attributes survive the export.
+    let group_attributes: serde_json::Value = sqlx::query_scalar(
+        "SELECT a.attributes FROM hekatekey_keycloak_group_attributes a \
+         JOIN hekatekey_groups g USING (group_id) \
+         WHERE g.org_id = $1 AND g.name = 'engineering' AND g.parent_group_id IS NULL",
+    )
+    .bind(org_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(group_attributes["cost-center"][0], "42");
+    let backend_members = count(
+        &pool,
+        "SELECT count(*) FROM hekatekey_group_members gm JOIN hekatekey_groups g USING (group_id) \
+         JOIN hekatekey_groups p ON p.group_id = g.parent_group_id \
+         WHERE g.name = 'backend' AND p.name = 'engineering'",
+    )
+    .await;
+    assert_eq!(backend_members, 1, "bob is in /engineering/backend");
+    let erin_disabled = count(
+        &pool,
+        "SELECT count(*) FROM hekatekey_users WHERE email = 'erin@acme.example.test' AND disabled_at IS NOT NULL",
+    )
+    .await;
+    assert_eq!(erin_disabled, 1);
+    let totp_confirmed = count(
+        &pool,
+        "SELECT count(*) FROM hekatekey_mfa m JOIN hekatekey_users u USING (user_id) \
+         WHERE u.email = 'dave@acme.example.test' AND m.confirmed_at IS NOT NULL",
+    )
+    .await;
+    assert_eq!(totp_confirmed, 1);
+
+    // Clients: Keycloak ids resolve to Hekatekey ones; the secret is Keycloak's.
+    let webapp = hekatekey_client_id(&pool, org_id, "webapp")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        webapp,
+        hekatekey_identity::keycloak_import::hekatekey_client_id("acme", "webapp")
+    );
+    let secret_hash: String = sqlx::query_scalar(
+        "SELECT secret_hash FROM hekatekey_oauth_client_secrets WHERE client_id = $1",
+    )
+    .bind(&webapp)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(hekatekey_identity::client::verify_client_secret_hash(
+        "webapp-test-secret-not-real",
+        &secret_hash
+    ));
+    let metadata: serde_json::Value =
+        sqlx::query_scalar("SELECT metadata FROM hekatekey_oauth_clients WHERE client_id = $1")
+            .bind(&webapp)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        metadata["redirect_uris"][0],
+        "https://app.example.test/callback"
+    );
+    assert_eq!(
+        metadata["backchannel_logout_uri"],
+        "https://app.example.test/backchannel-logout"
+    );
+    assert_eq!(
+        metadata["frontchannel_logout_uri"],
+        "https://app.example.test/frontchannel-logout"
+    );
+    assert_eq!(
+        metadata["post_logout_redirect_uris"][0],
+        "https://app.example.test/bye"
+    );
+    let grants: Vec<String> = serde_json::from_value(metadata["grant_types"].clone()).unwrap();
+    assert!(grants.contains(&"client_credentials".to_string()));
+    let spa = hekatekey_client_id(&pool, org_id, "spa")
+        .await
+        .unwrap()
+        .unwrap();
+    let spa_metadata: serde_json::Value =
+        sqlx::query_scalar("SELECT metadata FROM hekatekey_oauth_clients WHERE client_id = $1")
+            .bind(&spa)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        spa_metadata["redirect_uris"],
+        serde_json::json!(["https://spa.example.test/callback"])
+    );
+    assert_eq!(spa_metadata["token_endpoint_auth_method"], "none");
+    let settings: serde_json::Value =
+        sqlx::query_scalar("SELECT document FROM hekatekey_settings WHERE org_id = $1")
+            .bind(org_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(settings["accessTokenTtlSeconds"], 600);
+    assert_eq!(settings["sessionTtlHours"], 10);
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn re_import_is_idempotent_and_keeps_changed_passwords() {
+    let Some((pool, db)) = isolated_pool("rerun").await else {
+        return;
+    };
+    let plan = plan(options());
+    let policy = RegistrationPolicy::default();
+    let first = import(&pool, &plan, &policy, &ImportRun::default())
+        .await
+        .unwrap();
+
+    // Bob signs in (rehash); carol changes her password in Hekatekey.
+    let orgs = Arc::new(PgOrganizationStore::new(pool.clone()));
+    let credentials = Arc::new(PgCredentialStore::new(pool.clone()));
+    let auth = PasswordAuthenticator::new(orgs.clone(), credentials.clone());
+    auth.authenticate("bob@acme.example.test", "Bob-Pbkdf2-256-Passw0rd!")
+        .await
+        .unwrap();
+    let carol = orgs
+        .get_user_by_email("carol@acme.example.test")
+        .await
+        .unwrap();
+    credentials
+        .set_password_hash(
+            carol.user_id,
+            &hash_password("carol's new password").unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let tables = [
+        "hekatekey_organizations",
+        "hekatekey_users",
+        "hekatekey_memberships",
+        "hekatekey_groups",
+        "hekatekey_group_members",
+        "hekatekey_oauth_clients",
+        "hekatekey_keycloak_roles",
+        "hekatekey_mfa",
+    ];
+    let mut before = Vec::new();
+    for t in tables {
+        before.push(count(&pool, &format!("SELECT count(*) FROM {t}")).await);
+    }
+    let second = import(&pool, &plan, &policy, &ImportRun::default())
+        .await
+        .unwrap();
+    let mut after = Vec::new();
+    for t in tables {
+        after.push(count(&pool, &format!("SELECT count(*) FROM {t}")).await);
+    }
+    assert_eq!(before, after, "nothing duplicated");
+    assert_eq!(second.org_id, first.org_id);
+    assert!(!second.organization_created);
+    assert_eq!((second.clients_created, second.clients_updated), (0, 2));
+    assert_eq!((second.users_created, second.users_updated), (0, 5));
+    // alice and dave unchanged -> refreshed; bob (rehashed) and carol (changed) kept.
+    assert_eq!((second.passwords_imported, second.passwords_kept), (2, 2));
+    assert!(auth
+        .authenticate("bob@acme.example.test", "Bob-Pbkdf2-256-Passw0rd!")
+        .await
+        .is_ok());
+    assert!(auth
+        .authenticate("carol@acme.example.test", "carol's new password")
+        .await
+        .is_ok());
+    assert!(
+        auth.authenticate("carol@acme.example.test", "Carol-Pbkdf2-512-Passw0rd!")
+            .await
+            .is_err(),
+        "the re-import did not bring the old password back"
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn dry_run_reports_real_counts_and_writes_nothing() {
+    let Some((pool, db)) = isolated_pool("dryrun").await else {
+        return;
+    };
+    let plan = plan(options());
+    let summary = import(
+        &pool,
+        &plan,
+        &RegistrationPolicy::default(),
+        &ImportRun {
+            dry_run: true,
+            apply_global_settings: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(summary.dry_run);
+    assert_eq!((summary.users_created, summary.clients_created), (5, 2));
+    for t in [
+        "hekatekey_organizations",
+        "hekatekey_users",
+        "hekatekey_oauth_clients",
+        "hekatekey_credentials",
+    ] {
+        assert_eq!(
+            count(&pool, &format!("SELECT count(*) FROM {t}")).await,
+            0,
+            "{t}"
+        );
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_existing_account_joins_without_its_password_being_replaced() {
+    let Some((pool, db)) = isolated_pool("existing").await else {
+        return;
+    };
+    let orgs = Arc::new(PgOrganizationStore::new(pool.clone()));
+    let credentials = Arc::new(PgCredentialStore::new(pool.clone()));
+    let existing = orgs
+        .upsert_user(
+            Uuid::now_v7(),
+            "alice@acme.example.test",
+            Some("Alice (Hekatekey)"),
+        )
+        .await
+        .unwrap();
+    credentials
+        .set_password_hash(
+            existing.user_id,
+            &hash_password("hekatekey password").unwrap(),
+        )
+        .await
+        .unwrap();
+    let summary = import(
+        &pool,
+        &plan(options()),
+        &RegistrationPolicy::default(),
+        &ImportRun::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.users_linked, 1);
+    assert!(summary
+        .findings
+        .iter()
+        .any(|f| f.subject == "user:alice" && f.severity == Severity::Changed));
+    let auth = PasswordAuthenticator::new(orgs.clone(), credentials.clone());
+    assert!(auth
+        .authenticate("alice@acme.example.test", "hekatekey password")
+        .await
+        .is_ok());
+    assert!(auth
+        .authenticate("alice@acme.example.test", "Alice-Argon2-Passw0rd!")
+        .await
+        .is_err());
+    let alice = orgs
+        .get_user_by_email("alice@acme.example.test")
+        .await
+        .unwrap();
+    assert_eq!(alice.display_name.as_deref(), Some("Alice (Hekatekey)"));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_partial_export_with_masked_secrets_gets_a_fresh_secret_once() {
+    let Some((pool, db)) = isolated_pool("partial").await else {
+        return;
+    };
+    // What the admin console's "Partial export" writes: no users, masked
+    // secrets.
+    let mut export: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
+    export.as_object_mut().unwrap().remove("users");
+    for client in export["clients"].as_array_mut().unwrap() {
+        if client.get("secret").is_some() {
+            client["secret"] = serde_json::json!("**********");
+        }
+    }
+    let export = parse_realm_export(export.to_string().as_bytes()).unwrap();
+    let plan = plan_import(&export, &options(), &mut || {
+        "fresh-secret-value".to_string()
+    });
+    let summary = import(
+        &pool,
+        &plan,
+        &RegistrationPolicy::default(),
+        &ImportRun::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.users_created, 0);
+    assert_eq!(summary.generated_secrets.len(), 1);
+    assert_eq!(summary.generated_secrets[0].keycloak_client_id, "webapp");
+    let again = import(
+        &pool,
+        &plan,
+        &RegistrationPolicy::default(),
+        &ImportRun::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        again.generated_secrets.is_empty(),
+        "the secret is not rotated by a re-run"
+    );
+    db.cleanup().await;
+}

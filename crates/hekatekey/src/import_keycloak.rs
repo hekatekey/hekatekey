@@ -1,0 +1,234 @@
+//! `hekatekey import-keycloak`: migrate one Keycloak realm (the file
+//! `kc.sh export --realm <realm> --users realm_file` writes, or the admin
+//! console's partial export) into an organization of an initialized
+//! database. See docs/migrating-from-keycloak.md.
+
+use std::collections::BTreeMap;
+use std::process::ExitCode;
+
+use hekatekey_identity::keycloak_import::{
+    parse_realm_export, plan_import, Finding, ImportOptions, ImportPlan, Severity,
+};
+use hekatekey_identity::role::Role;
+use hekatekey_postgres::keycloak_import::{generate_secret, import, ImportRun, ImportSummary};
+use hekatekey_server::setup::{self, NotReady};
+
+use crate::cli::{ImportKeycloakArgs, ReportFormat};
+use crate::config::{connect, database_url};
+
+/// Exit status when the report has errors (nothing was written).
+pub const EXIT_BLOCKED: u8 = 3;
+
+fn parse_role_map(raw: &[String]) -> Result<BTreeMap<String, Role>, String> {
+    let mut map = BTreeMap::new();
+    for entry in raw {
+        let (keycloak, hekatekey) = entry.split_once('=').ok_or_else(|| {
+            format!("--map-role {entry:?}: expected <keycloak-role>=<hekatekey-role>")
+        })?;
+        let role = match hekatekey.trim() {
+            "owner" => Role::Owner,
+            "admin" => Role::Admin,
+            "member" => Role::Member,
+            "viewer" => Role::Viewer,
+            other => {
+                return Err(format!(
+                    "--map-role {entry:?}: {other:?} is not owner, admin, member or viewer"
+                ))
+            }
+        };
+        map.insert(keycloak.trim().to_string(), role);
+    }
+    Ok(map)
+}
+
+fn severity_label(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Error => "ERROR",
+        Severity::Skipped => "skipped",
+        Severity::Unmapped => "unmapped",
+        Severity::Changed => "changed",
+        Severity::Info => "info",
+    }
+}
+
+fn print_findings(findings: &[Finding]) {
+    let mut sorted: Vec<&Finding> = findings.iter().collect();
+    sorted.sort_by_key(|f| f.severity);
+    for f in sorted {
+        println!(
+            "  [{}] {}: {}",
+            severity_label(f.severity),
+            f.subject,
+            f.message
+        );
+    }
+}
+
+fn print_plan(plan: &ImportPlan) {
+    println!(
+        "Keycloak realm {:?} -> organization {:?} (slug {:?})",
+        plan.realm, plan.display_name, plan.slug
+    );
+    println!(
+        "  {} client(s), {} user(s), {} group(s), {} role(s)",
+        plan.clients.len(),
+        plan.users.len(),
+        plan.groups.len(),
+        plan.roles.len()
+    );
+    for client in &plan.clients {
+        println!(
+            "  client {} -> {}",
+            client.keycloak_client_id, client.client_id
+        );
+    }
+}
+
+fn print_summary(summary: &ImportSummary) {
+    let verb = if summary.dry_run {
+        "Would import"
+    } else {
+        "Imported"
+    };
+    println!(
+        "{verb} into organization {}{}:",
+        summary.org_id,
+        if summary.organization_created {
+            " (new)"
+        } else {
+            ""
+        }
+    );
+    println!(
+        "  clients: {} created, {} updated",
+        summary.clients_created, summary.clients_updated
+    );
+    println!(
+        "  users: {} created, {} updated, {} existing accounts linked",
+        summary.users_created, summary.users_updated, summary.users_linked
+    );
+    println!(
+        "  passwords: {} imported (rehashed to Argon2id at first sign-in), {} kept (changed since the last import)",
+        summary.passwords_imported, summary.passwords_kept
+    );
+    println!("  TOTP: {} imported", summary.totp_imported);
+    println!("  groups: {}, roles: {}", summary.groups, summary.roles);
+    if summary.dry_run {
+        println!("Dry run: nothing was written.");
+    }
+    for secret in &summary.generated_secrets {
+        println!(
+            "  new secret for {} ({}): {}   <- shown once",
+            secret.keycloak_client_id, secret.client_id, secret.secret
+        );
+    }
+}
+
+pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, String> {
+    let raw = std::fs::read(&args.realm_file)
+        .map_err(|e| format!("reading {}: {e}", args.realm_file.display()))?;
+    let export = parse_realm_export(&raw)?;
+    let options = ImportOptions {
+        drop_wildcard_redirects: args.drop_wildcard_redirects,
+        role_map: parse_role_map(&args.map_role)?,
+        slug: args.slug.clone(),
+    };
+    let plan = plan_import(&export, &options, &mut generate_secret);
+
+    let (_, config) = crate::config::load(args.database.config.as_deref())?;
+    let url = database_url(args.database.database_url.as_deref(), &config)?;
+    let pool = connect(&url, 2).await?;
+    match setup::ensure_initialized(&pool).await {
+        Ok(()) => {}
+        Err(NotReady::NotInitialized) => return Err(NotReady::NotInitialized.to_string()),
+        Err(e) => return Err(e.to_string()),
+    }
+
+    if plan.is_blocked() {
+        match args.format {
+            ReportFormat::Json => println!(
+                "{}",
+                serde_json::json!({ "blocked": true, "findings": plan.findings })
+            ),
+            ReportFormat::Text => {
+                print_plan(&plan);
+                println!("Refused: nothing was written.");
+                print_findings(&plan.findings);
+            }
+        }
+        return Ok(ExitCode::from(EXIT_BLOCKED));
+    }
+
+    let settings = hekatekey_server::settings::SettingsCache::new(pool.clone())
+        .snapshot()
+        .await
+        .map_err(|e| format!("reading the settings: {e}"))?
+        .global();
+    let policy = hekatekey_server::clients::registration_policy(&settings);
+    let summary = import(
+        &pool,
+        &plan,
+        &policy,
+        &ImportRun {
+            dry_run: args.dry_run,
+            apply_global_settings: args.apply_global_settings,
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut findings = plan.findings.clone();
+    findings.extend(summary.findings.iter().cloned());
+    match args.format {
+        ReportFormat::Json => {
+            let secrets: Vec<serde_json::Value> = summary
+                .generated_secrets
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "keycloakClientId": s.keycloak_client_id,
+                        "clientId": s.client_id,
+                        "secret": s.secret,
+                    })
+                })
+                .collect();
+            let clients: Vec<serde_json::Value> = plan
+                .clients
+                .iter()
+                .map(|c| serde_json::json!({ "keycloakClientId": c.keycloak_client_id, "clientId": c.client_id }))
+                .collect();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "blocked": false,
+                    "realm": plan.realm,
+                    "slug": plan.slug,
+                    "summary": summary,
+                    "clients": clients,
+                    "generatedSecrets": secrets,
+                    "findings": findings,
+                })
+            );
+        }
+        ReportFormat::Text => {
+            print_plan(&plan);
+            print_summary(&summary);
+            println!("Report:");
+            print_findings(&findings);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_map_parses_and_refuses_super_admin() {
+        let map = parse_role_map(&["app-admin=admin".to_string()]).unwrap();
+        assert_eq!(map.get("app-admin"), Some(&Role::Admin));
+        assert!(parse_role_map(&["x=super_admin".to_string()]).is_err());
+        assert!(parse_role_map(&["x".to_string()]).is_err());
+    }
+}

@@ -1,0 +1,334 @@
+oidcc-basic-certification-test-plan	OIDCCServerTest	OP-Response-code
+oidcc-basic-certification-test-plan	OIDCCResponseTypeMissing	OP-Response-Missing
+oidcc-basic-certification-test-plan	OIDCCIdTokenSignature	OP-IDToken-Signature & OP-IDToken-kid
+oidcc-basic-certification-test-plan	OIDCCIdTokenUnsigned	OP-IDToken-none
+oidcc-basic-certification-test-plan	OIDCCUserInfoGet	OP-UserInfo-Endpoint
+oidcc-basic-certification-test-plan	OIDCCUserInfoPostHeader	OP-UserInfo-Header
+oidcc-basic-certification-test-plan	OIDCCUserInfoPostBody	OP-UserInfo-Body
+oidcc-basic-certification-test-plan	OIDCCEnsureRequestWithoutNonceSucceedsForCodeFlow	OP-nonce-NoReq-code
+oidcc-basic-certification-test-plan	OIDCCScopeEmail	OP-scope-email
+oidcc-basic-certification-test-plan	OIDCCScopeAddress	OP-scope-address
+oidcc-basic-certification-test-plan	OIDCCScopePhone	OP-scope-phone
+oidcc-basic-certification-test-plan	OIDCCScopeAll	OP-scope-All
+oidcc-basic-certification-test-plan	OIDCCAlternateHappyFlow	new test in java suite
+oidcc-basic-certification-test-plan	OIDCCDisplayPage	OP-display-page
+oidcc-basic-certification-test-plan	OIDCCDisplayPopup	OP-display-popup
+oidcc-basic-certification-test-plan	OIDCCPromptLogin	OP-prompt-login
+oidcc-basic-certification-test-plan	OIDCCPromptNoneNotLoggedIn	OP-prompt-none-NotLoggedIn
+oidcc-basic-certification-test-plan	OIDCCPromptNoneLoggedIn	OP-prompt-none-LoggedIn
+oidcc-basic-certification-test-plan	OIDCCMaxAge1	3 x OP-Req-max_age=1
+oidcc-basic-certification-test-plan	OIDCCMaxAge10000	OP-Req-max_age=10000
+oidcc-basic-certification-test-plan	OIDCCEnsureRequestWithUnknownParameterSucceeds	OP-Req-NotUnderstood
+oidcc-basic-certification-test-plan	OIDCCIdTokenHint	OP-Req-id_token_hint
+oidcc-basic-certification-test-plan	OIDCCLoginHint	OP-Req-login_hint
+oidcc-basic-certification-test-plan	OIDCCUiLocales	OP-Req-ui_locales
+oidcc-basic-certification-test-plan	OIDCCClaimsLocales	OP-Req-claims_locales
+oidcc-basic-certification-test-plan	OIDCCEnsureRequestWithAcrValuesSucceeds	OP-Req-acr_values
+oidcc-basic-certification-test-plan	OIDCCAuthCodeReuse	OP-OAuth-2nd
+oidcc-basic-certification-test-plan	OIDCCAuthCodeReuseAfter30Seconds	OP-OAuth-2nd-30s
+oidcc-basic-certification-test-plan	OIDCCEnsureRegisteredRedirectUri	OP-redirect_uri-NotReg
+oidcc-basic-certification-test-plan	OIDCCEnsurePostRequestSucceeds	
+oidcc-basic-certification-test-plan	OIDCCServerTestClientSecretPost	
+oidcc-basic-certification-test-plan	OIDCCRequestUriUnsignedSupportedCorrectlyOrRejectedAsUnsupported	OP-request_uri-Unsigned
+oidcc-basic-certification-test-plan	OIDCCUnsignedRequestObjectSupportedCorrectlyOrRejectedAsUnsupported	OP-request-Unsigned
+oidcc-basic-certification-test-plan	OIDCCClaimsEssential	OP-claims-essential
+oidcc-basic-certification-test-plan	OIDCCEnsureRequestObjectWithRedirectUri	new test that ensures OP is processing the request object when passing OIDCCUnsignedRequestObjectSupportedCorrectlyOrRejectedAsUnsupported
+oidcc-basic-certification-test-plan	OIDCCRefreshToken	new test; skipped if refresh tokens not supported
+oidcc-basic-certification-test-plan	OIDCCEnsureRequestWithValidPkceSucceeds	new test
+oidcc-config-certification-test-plan	OIDCCDiscoveryEndpointVerification	OP-Discovery-Config
+oidcc-dynamic-certification-test-plan	OIDCCIdTokenRS256	OP-IDToken-RS256
+oidcc-dynamic-certification-test-plan	OIDCCIdTokenUnsigned	OP-IDToken-none
+oidcc-dynamic-certification-test-plan	OIDCCUserInfoRS256	OP-UserInfo-RS256
+oidcc-dynamic-certification-test-plan	OIDCCEnsureRedirectUriInAuthorizationRequest	OP-redirect_uri-Missing
+oidcc-dynamic-certification-test-plan	OIDCCRedirectUriQueryOK	OP-redirect_uri-Query-OK
+oidcc-dynamic-certification-test-plan	OIDCCRedirectUriQueryMismatch	OP-redirect_uri-Query-Mismatch
+oidcc-dynamic-certification-test-plan	OIDCCRedirectUriQueryAdded	OP-redirect_uri-Query-Added
+oidcc-dynamic-certification-test-plan	OIDCCRedirectUriRegFrag	OP-redirect_uri-RegFrag
+oidcc-dynamic-certification-test-plan	OIDCCDiscoveryEndpointVerification	OP-Discovery-Config
+oidcc-dynamic-certification-test-plan	OIDCCServerTest	OP-Registration-Endpoint
+oidcc-dynamic-certification-test-plan	OIDCCRegistrationLogoUri	OP-Registration-logo_uri
+oidcc-dynamic-certification-test-plan	OIDCCRegistrationPolicyUri	OP-Registration-policy_uri
+oidcc-dynamic-certification-test-plan	OIDCCRegistrationTosUri	OP-Registration-tos_uri
+oidcc-dynamic-certification-test-plan	OIDCCRegistrationJwksUri	OP-Registration-jwks_uri
+oidcc-dynamic-certification-test-plan	OIDCCRegistrationSectorUri	not in pdf/python - positive test for sectoruri, without which OIDCCRegistrationSectorBad could pass for any number of reasons
+oidcc-dynamic-certification-test-plan	OIDCCRegistrationSectorBad	OP-Registration-Sector-Bad
+oidcc-dynamic-certification-test-plan	OIDCCServerRotateKeys	OP-Rotation-OP-Sig
+oidcc-dynamic-certification-test-plan	OIDCCRefreshTokenRPKeyRotation	OP-Rotation-RP-Sig
+oidcc-dynamic-certification-test-plan	OIDCCRequestUriUnsigned	OP-request_uri-Unsigned-Dynamic
+oidcc-dynamic-certification-test-plan	OIDCCRequestUriSignedRS256	OP-request_uri-Sig
+oidcc-dynamic-certification-test-plan	OIDCCEnsureRequestObjectWithRedirectUri	new test that ensures OP is processing the request object when passing OIDCCRequestUriUnsigned
+oidcc-dynamic-certification-test-plan	OIDCCRefreshToken	extra test not in python (skipped if refresh tokens not supported)
+oidcc-dynamic-certification-test-plan	OIDCCEnsureClientAssertionWithIssAudSucceeds	extra test not in python (warnings only if failed)
+oidcc-rp-initiated-logout-certification-test-plan	OIDCCRpInitiatedLogoutDiscoveryEndpointVerification	
+oidcc-rp-initiated-logout-certification-test-plan	OIDCCRpInitiatedLogout	
+oidcc-rp-initiated-logout-certification-test-plan	OIDCCRpInitiatedLogoutBadLogoutRedirectUri	
+oidcc-rp-initiated-logout-certification-test-plan	OIDCCRpInitiatedLogoutModifiedIdTokenHint	
+oidcc-rp-initiated-logout-certification-test-plan	OIDCCRpInitiatedLogoutNoIdTokenHint	
+oidcc-rp-initiated-logout-certification-test-plan	OIDCCRpInitiatedLogoutNoParams	
+oidcc-rp-initiated-logout-certification-test-plan	OIDCCRpInitiatedLogoutNoPostLogoutRedirectUri	
+oidcc-rp-initiated-logout-certification-test-plan	OIDCCRpInitiatedLogoutNoState	
+oidcc-rp-initiated-logout-certification-test-plan	OIDCCRpInitiatedLogoutOnlyState	
+oidcc-rp-initiated-logout-certification-test-plan	OIDCCRpInitiatedLogoutQueryAddedToLogoutRedirectUri	
+oidcc-rp-initiated-logout-certification-test-plan	OIDCCRpInitiatedLogoutBadIdTokenHint	
+oidcc-backchannel-rp-initiated-logout-certification-test-plan	OIDCCBackchannelLogoutDiscoveryEndpointVerification	
+oidcc-backchannel-rp-initiated-logout-certification-test-plan	OIDCCBackChannelRpInitiatedLogout	
+oidcc-frontchannel-rp-initiated-logout-certification-test-plan	OIDCCFrontchannelLogoutDiscoveryEndpointVerification	
+oidcc-frontchannel-rp-initiated-logout-certification-test-plan	OIDCCFrontChannelRpInitiatedLogout	
+oidcc-session-management-certification-test-plan	OIDCCSessionManagementDiscoveryEndpointVerification	
+oidcc-session-management-certification-test-plan	OIDCCSessionManagementRpInitiatedLogout	
+oidcc-3rdparty-init-login-certification-test-plan	OIDCC3rdPartyInitLogin	OP-3rd_party-init-login
+oidcc-3rdparty-init-login-certification-test-plan	OIDCC3rdPartyInitLoginNonHttps	OP-3rd_party-init-login-nohttps
+oidcc-implicit-certification-test-plan	OIDCCServerTest	OP-Response-id_token
+oidcc-implicit-certification-test-plan	OIDCCResponseTypeMissing	OP-Response-Missing - run just once below instead
+oidcc-implicit-certification-test-plan	OIDCCIdTokenSignature	OP-IDToken-Signature & OP-IDToken-kid
+oidcc-implicit-certification-test-plan	OIDCCEnsureRequestWithoutNonceFails	OP-nonce-NoReq-noncode
+oidcc-implicit-certification-test-plan	OIDCCScopeEmail	OP-scope-email
+oidcc-implicit-certification-test-plan	OIDCCScopeAddress	OP-scope-address
+oidcc-implicit-certification-test-plan	OIDCCScopePhone	OP-scope-phone
+oidcc-implicit-certification-test-plan	OIDCCScopeAll	OP-scope-All
+oidcc-implicit-certification-test-plan	OIDCCAlternateHappyFlow	new test in java suite
+oidcc-implicit-certification-test-plan	OIDCCDisplayPage	OP-display-page
+oidcc-implicit-certification-test-plan	OIDCCDisplayPopup	OP-display-popup
+oidcc-implicit-certification-test-plan	OIDCCPromptLogin	OP-prompt-login
+oidcc-implicit-certification-test-plan	OIDCCPromptNoneNotLoggedIn	OP-prompt-none-NotLoggedIn
+oidcc-implicit-certification-test-plan	OIDCCPromptNoneLoggedIn	OP-prompt-none-LoggedIn
+oidcc-implicit-certification-test-plan	OIDCCMaxAge1	3 x OP-Req-max_age=1
+oidcc-implicit-certification-test-plan	OIDCCMaxAge10000	OP-Req-max_age=10000
+oidcc-implicit-certification-test-plan	OIDCCEnsureRequestWithUnknownParameterSucceeds	OP-Req-NotUnderstood
+oidcc-implicit-certification-test-plan	OIDCCIdTokenHint	OP-Req-id_token_hint
+oidcc-implicit-certification-test-plan	OIDCCLoginHint	OP-Req-login_hint
+oidcc-implicit-certification-test-plan	OIDCCUiLocales	OP-Req-ui_locales
+oidcc-implicit-certification-test-plan	OIDCCClaimsLocales	OP-Req-claims_locales
+oidcc-implicit-certification-test-plan	OIDCCEnsureRequestWithAcrValuesSucceeds	OP-Req-acr_values
+oidcc-implicit-certification-test-plan	OIDCCEnsureRegisteredRedirectUri	OP-redirect_uri-NotReg
+oidcc-implicit-certification-test-plan	OIDCCRequestUriUnsignedSupportedCorrectlyOrRejectedAsUnsupported	OP-request_uri-Unsigned
+oidcc-implicit-certification-test-plan	OIDCCUnsignedRequestObjectSupportedCorrectlyOrRejectedAsUnsupported	OP-request-Unsigned
+oidcc-implicit-certification-test-plan	OIDCCEnsureRequestObjectWithRedirectUri	new test that ensures OP is processing the request object when passing OIDCCUnsignedRequestObjectSupportedCorrectlyOrRejectedAsUnsupported
+oidcc-implicit-certification-test-plan	OIDCCClaimsEssential	OP-claims-essential
+oidcc-implicit-certification-test-plan	OIDCCUserInfoGet	OP-UserInfo-Endpoint
+oidcc-implicit-certification-test-plan	OIDCCUserInfoPostHeader	OP-UserInfo-Header
+oidcc-implicit-certification-test-plan	OIDCCUserInfoPostBody	OP-UserInfo-Body
+oidcc-hybrid-certification-test-plan	OIDCCServerTest	OP-Response-code+id_token / OP-Response-code+token / OP-Response-code+id_token+token
+oidcc-hybrid-certification-test-plan	OIDCCResponseTypeMissing	OP-Response-Missing
+oidcc-hybrid-certification-test-plan	OIDCCIdTokenSignature	OP-IDToken-Signature & OP-IDToken-kid
+oidcc-hybrid-certification-test-plan	OIDCCUserInfoGet	OP-UserInfo-Endpoint
+oidcc-hybrid-certification-test-plan	OIDCCUserInfoPostHeader	OP-UserInfo-Header
+oidcc-hybrid-certification-test-plan	OIDCCUserInfoPostBody	OP-UserInfo-Body
+oidcc-hybrid-certification-test-plan	OIDCCEnsureRequestWithoutNonceFails	OP-nonce-NoReq-noncode
+oidcc-hybrid-certification-test-plan	OIDCCScopeEmail	OP-scope-email
+oidcc-hybrid-certification-test-plan	OIDCCScopeAddress	OP-scope-address
+oidcc-hybrid-certification-test-plan	OIDCCScopePhone	OP-scope-phone
+oidcc-hybrid-certification-test-plan	OIDCCScopeAll	OP-scope-All
+oidcc-hybrid-certification-test-plan	OIDCCAlternateHappyFlow	new test in java suite
+oidcc-hybrid-certification-test-plan	OIDCCDisplayPage	OP-display-page
+oidcc-hybrid-certification-test-plan	OIDCCDisplayPopup	OP-display-popup
+oidcc-hybrid-certification-test-plan	OIDCCPromptLogin	OP-prompt-login
+oidcc-hybrid-certification-test-plan	OIDCCPromptNoneNotLoggedIn	OP-prompt-none-NotLoggedIn
+oidcc-hybrid-certification-test-plan	OIDCCPromptNoneLoggedIn	OP-prompt-none-LoggedIn
+oidcc-hybrid-certification-test-plan	OIDCCMaxAge1	3 x OP-Req-max_age=1
+oidcc-hybrid-certification-test-plan	OIDCCMaxAge10000	OP-Req-max_age=10000
+oidcc-hybrid-certification-test-plan	OIDCCEnsureRequestWithUnknownParameterSucceeds	OP-Req-NotUnderstood
+oidcc-hybrid-certification-test-plan	OIDCCIdTokenHint	OP-Req-id_token_hint
+oidcc-hybrid-certification-test-plan	OIDCCLoginHint	OP-Req-login_hint
+oidcc-hybrid-certification-test-plan	OIDCCUiLocales	OP-Req-ui_locales
+oidcc-hybrid-certification-test-plan	OIDCCClaimsLocales	OP-Req-claims_locales
+oidcc-hybrid-certification-test-plan	OIDCCEnsureRequestWithAcrValuesSucceeds	OP-Req-acr_values
+oidcc-hybrid-certification-test-plan	OIDCCAuthCodeReuse	OP-OAuth-2nd
+oidcc-hybrid-certification-test-plan	OIDCCAuthCodeReuseAfter30Seconds	OP-OAuth-2nd-30s
+oidcc-hybrid-certification-test-plan	OIDCCEnsureRegisteredRedirectUri	OP-redirect_uri-NotReg
+oidcc-hybrid-certification-test-plan	OIDCCServerTestClientSecretPost	
+oidcc-hybrid-certification-test-plan	OIDCCRequestUriUnsignedSupportedCorrectlyOrRejectedAsUnsupported	OP-request_uri-Unsigned
+oidcc-hybrid-certification-test-plan	OIDCCUnsignedRequestObjectSupportedCorrectlyOrRejectedAsUnsupported	OP-request-Unsigned
+oidcc-hybrid-certification-test-plan	OIDCCClaimsEssential	OP-claims-essential
+oidcc-hybrid-certification-test-plan	OIDCCEnsureRequestObjectWithRedirectUri	new test that ensures OP is processing the request object when passing OIDCCUnsignedRequestObjectSupportedCorrectlyOrRejectedAsUnsupported
+oidcc-hybrid-certification-test-plan	OIDCCRefreshToken	new test; skipped if refresh tokens not supported
+oidcc-hybrid-certification-test-plan	OIDCCEnsureRequestWithValidPkceSucceeds	new test
+oidcc-hybrid-certification-test-plan	OIDCCEnsureRequestWithoutNonceSucceedsForCodeFlow	OP-nonce-NoReq-noncode - sort of; a request without nonce should succeed for code token
+fapi2-security-profile-final-test-plan	FAPI2SPFinalEnsureServerAcceptsRequestObjectWithMultipleAud	
+fapi2-security-profile-final-test-plan	FAPI2SPFinalEnsureRequestObjectWithoutExpFails	
+fapi2-security-profile-final-test-plan	FAPI2SPFinalEnsureRequestObjectWithoutNbfFails	
+fapi2-security-profile-final-test-plan	FAPI2SPFinalEnsureExpiredRequestObjectFails	
+fapi2-security-profile-final-test-plan	FAPI2SPFinalEnsureRequestObjectWithBadAudFails	
+fapi2-security-profile-final-test-plan	FAPI2SPFinalEnsureRequestObjectWithExpOver60Fails	
+fapi2-security-profile-final-test-plan	FAPI2SPFinalAustraliaConnectIdRequestObjectWithExpOver10Fails	
+fapi2-security-profile-final-test-plan	FAPI2SPFinalEnsureRequestObjectWithNbfOver60Fails	
+fapi2-security-profile-final-test-plan	FAPI2SPFinalAustraliaConnectIdEnsureRequestObjectWithNbfOver15Fails	
+fapi2-security-profile-final-test-plan	FAPI2SPFinalKsaEnsureRequestObjectWithExpOver10Fails	
+fapi2-security-profile-final-test-plan	FAPI2SPFinalKsaEnsureRequestObjectWithNbfOver10Fails	
+fapi2-security-profile-final-test-plan	FAPI2SPFinalEnsureRequestObjectWithNbf8SecondsInTheFutureIsAccepted	
+fapi2-security-profile-final-test-plan	FAPI2SPFinalEnsureSignedRequestObjectWithRS256Fails	
+fapi2-security-profile-final-test-plan	FAPI2SPFinalEnsureRequestObjectSignatureAlgorithmIsNotNone	
+fapi2-security-profile-final-test-plan	FAPI2SPFinalEnsureRequestObjectWithInvalidSignatureFails	
+fapi2-security-profile-final-test-plan	FAPI2SPFinalEnsureMatchingKeyInAuthorizationRequest	
+fapi2-security-profile-final-test-plan	FAPI2SPFinalEnsureUnsignedRequestAtParEndpointFails	
+fapi2-security-profile-final-test-plan	FAPI2SPFinalPARRejectRequestUriInParAuthorizationRequest	
+fapi2-security-profile-final-test-plan	FAPI2AuthRequestMethod	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalDiscoveryEndpointVerification	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalHappyFlow	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalUserRejectsAuthentication	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureServerAcceptsRequestObjectWithMultipleAud	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureAuthorizationRequestWithoutStateSuccess	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureAuthorizationRequestWithoutNonceSuccess	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureAuthorizationRequestWith64CharNonceSuccess	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureOtherScopeOrderSucceeds	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalTestClaimsParameterIdentityClaims	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalAccessTokenTypeHeaderCaseSensitivity	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureRequestObjectWithNbf8SecondsInTheFutureIsAccepted	DPoP tests
+fapi2-message-signing-final-test-plan	FAPI2SPFinalCheckDpopProofNbfExp	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureDpopProofWithIat10SecondsBeforeSucceeds	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureDpopProofWithIat10SecondsAfterSucceeds	DPop Authorization Code Binding negative tests
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureMismatchedDpopJktFails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureTokenEndpointFailsWithMismatchedDpopProofJkt	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureTokenEndpointFailsWithMismatchedDpopJkt	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureDpopProofAtParEndpointBindingSuccess	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureDpopAuthCodeBindingSuccess	Possible failure case
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureDifferentNonceInsideAndOutsideRequestObject	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureDifferentStateInsideAndOutsideRequestObject	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureAuthorizationRequestWithLongNonce	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureAuthorizationRequestWithLongState	Negative tests for request objects
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureRequestObjectWithoutExpFails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureRequestObjectWithoutNbfFails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalStateOnlyOutsideRequestObjectNotUsed	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureRequestObjectWithoutRedirectUriFails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureExpiredRequestObjectFails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureRequestObjectWithBadAudFails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureRequestObjectWithExpOver60Fails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalAustraliaConnectIdRequestObjectWithExpOver10Fails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureRequestObjectWithNbfOver60Fails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalAustraliaConnectIdEnsureRequestObjectWithNbfOver15Fails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalKsaEnsureRequestObjectWithExpOver10Fails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalKsaEnsureRequestObjectWithNbfOver10Fails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureSignedRequestObjectWithRS256Fails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureRequestObjectSignatureAlgorithmIsNotNone	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureRequestObjectWithInvalidSignatureFails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureMatchingKeyInAuthorizationRequest	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureUnsignedRequestAtParEndpointFails	Negative tests for authorization request
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureRegisteredRedirectUri	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalTolerateUnregisteredRedirectUri	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureUnsignedAuthorizationRequestWithoutUsingParFails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureRedirectUriInAuthorizationRequest	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureResponseTypeCodeIdTokenFails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalAustraliaConnectIdEnsureInvalidPurposeFails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureResponseTypeTokenFails	Negative tests for token endpoint
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureClientIdInTokenEndpoint	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureHolderOfKeyRequired	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureAuthorizationCodeIsBoundToClient	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalAttemptReuseAuthorizationCodeAfterOneSecond	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalAttemptToUseExpiredAuthCode	Private key specific tests
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureSignedClientAssertionWithRS256Fails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureClientAssertionInTokenEndpoint	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureClientAssertionWithExpIs5MinutesInPastFails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureClientAssertionWithWrongAudFails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureClientAssertionWithNoSubFails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalEnsureInvalidClientAssertionsFail	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalDpopNegativeTests	Refresh token tests
+fapi2-message-signing-final-test-plan	FAPI2SPFinalRefreshToken	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalCdrEnsureSharingDurationZeroGivesNoRefreshToken	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalCdrEnsureNegativeSharingDurationFails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalCdrRefreshTokenIntrospectionExpiry	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalCdrArrangementAmendmentRevokesOldTokens	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalCdrEnsureUnrecognisedArrangementIdFails	OB Brazil specific tests
+fapi2-message-signing-final-test-plan	FAPI2SPFinalBrazilEnsureBadPaymentSignatureFails	ConnectID specific tests
+fapi2-message-signing-final-test-plan	FAPI2SPFinalAustraliaConnectIdTestClaimsParameterIdTokenIdentityClaims	PAR tests
+fapi2-message-signing-final-test-plan	FAPI2SPFinalPAREnsureServerAcceptsReusedRequestUriBeforeAuthenticationCompletion	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalPARAttemptReuseRequestUri	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalPARAttemptToUseExpiredRequestUri	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalPAREnsureRequestUriIsBoundToClient	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalPARRejectRequestUriInParAuthorizationFormParams	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalPARRejectInvalidHttpVerb	PKCE tests
+fapi2-message-signing-final-test-plan	FAPI2SPFinalPAREnsurePKCERequired	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalPAREnsurePKCECodeVerifierRequired	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalPARIncorrectPKCECodeVerifierRejected	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalPAREnsurePlainPKCERejected	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalPARRejectRequestUriInParAuthorizationRequest	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalParWithoutDuplicateParameters	Grant Management tests
+fapi2-message-signing-final-test-plan	FAPI2SPFinalGrantManagementQueryAndRevoke	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalGrantManagementMerge	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalGrantManagementReplace	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalGrantManagementEnsureInvalidGrantIdFails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalGrantManagementEnsureQueryNonExistentGrantFails	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalGrantManagementEnsureWrongClientCannotQueryGrant	
+fapi2-message-signing-final-test-plan	FAPI2SPFinalGrantManagementEnsureWrongClientCannotRevokeGrant	
+openid-ssf-transmitter-test-plan	OIDSSFTransmitterMetadataTest	
+openid-ssf-transmitter-test-plan	OIDSSFStreamControlHappyPathTest	
+openid-ssf-transmitter-test-plan	OIDSSFStreamControlNegativeTestCreateStreamWithBrokenInput	
+openid-ssf-transmitter-test-plan	OIDSSFStreamControlNegativeTestCreateStreamWithInvalidAccessToken	
+openid-ssf-transmitter-test-plan	OIDSSFStreamControlNegativeTestCreateStreamWithDuplicateConfig	
+openid-ssf-transmitter-test-plan	OIDSSFStreamControlNegativeTestReadStreamWithInvalidAccessToken	
+openid-ssf-transmitter-test-plan	OIDSSFStreamControlNegativeTestReadUnknownStream	
+openid-ssf-transmitter-test-plan	OIDSSFStreamControlNegativeTestUpdateStreamWithInvalidToken	
+openid-ssf-transmitter-test-plan	OIDSSFStreamControlNegativeTestUpdateStreamWithInvalidBody	
+openid-ssf-transmitter-test-plan	OIDSSFStreamControlNegativeTestUpdateUnknownStream	
+openid-ssf-transmitter-test-plan	OIDSSFStreamControlNegativeTestReplaceStreamWithInvalidBody	
+openid-ssf-transmitter-test-plan	OIDSSFStreamControlNegativeTestReplaceStreamWithInvalidToken	
+openid-ssf-transmitter-test-plan	OIDSSFStreamControlNegativeTestReplaceUnknownStream	
+openid-ssf-transmitter-test-plan	OIDSSFStreamControlNegativeTestDeleteStreamWithInvalidAccessToken	
+openid-ssf-transmitter-test-plan	OIDSSFStreamControlNegativeTestDeleteUnknownStream	
+openid-ssf-transmitter-test-plan	OIDSSFStreamSubjectControlHappyPathTest	
+openid-ssf-transmitter-test-plan	OIDSSFTransmitterStreamVerificationPushTest	
+openid-ssf-transmitter-test-plan	OIDSSFTransmitterStreamVerificationPollOnlyTest	
+openid-ssf-transmitter-test-plan	OIDSSFTransmitterStreamVerificationPollAndAckTest	
+openid-ssf-transmitter-test-plan	OIDSSFTransmitterStreamVerificationAckOnlyTest	
+openid-ssf-transmitter-test-plan	OIDSSFTransmitterStreamVerificationPushNoAuthTest	
+openid-ssf-transmitter-caep-test-plan	OIDSSFTransmitterStreamCaepInteropTest	
+openid-ssf-transmitter-caep-test-plan	OIDSSFStreamControlNegativeTestUpdateStreamWithInvalidToken	
+openid-ssf-transmitter-caep-test-plan	OIDSSFStreamControlNegativeTestUpdateStreamWithInvalidBody	
+openid-ssf-transmitter-caep-test-plan	OIDSSFStreamControlNegativeTestUpdateUnknownStream	
+openid-ssf-transmitter-caep-test-plan	OIDSSFStreamControlNegativeTestReplaceStreamWithInvalidBody	
+openid-ssf-transmitter-caep-test-plan	OIDSSFStreamControlNegativeTestReplaceStreamWithInvalidToken	
+openid-ssf-transmitter-caep-test-plan	OIDSSFStreamControlNegativeTestReplaceUnknownStream	
+openid-ssf-transmitter-caep-test-plan	OIDSSFStreamSubjectControlHappyPathTest	
+oidcc-test-plan	OIDCCDiscoveryEndpointVerification	Dynamic registration tests
+oidcc-test-plan	OIDCCRegistrationJwksUri	
+oidcc-test-plan	OIDCCRegistrationLogoUri	
+oidcc-test-plan	OIDCCRegistrationPolicyUri	
+oidcc-test-plan	OIDCCRegistrationSectorUri	
+oidcc-test-plan	OIDCCRegistrationTosUri	Positive tests
+oidcc-test-plan	OIDCCServerTest	
+oidcc-test-plan	OIDCCRefreshToken	
+oidcc-test-plan	OIDCCEnsureRequestWithoutNonceSucceedsForCodeFlow	
+oidcc-test-plan	OIDCCIdTokenRS256	
+oidcc-test-plan	OIDCCIdTokenSignature	
+oidcc-test-plan	OIDCCIdTokenUnsigned	
+oidcc-test-plan	OIDCCClaimsEssential	
+oidcc-test-plan	OIDCCScopeAddress	
+oidcc-test-plan	OIDCCScopeAll	
+oidcc-test-plan	OIDCCScopeEmail	
+oidcc-test-plan	OIDCCScopePhone	
+oidcc-test-plan	OIDCCAlternateHappyFlow	
+oidcc-test-plan	OIDCCPromptLogin	
+oidcc-test-plan	OIDCCPromptNoneLoggedIn	
+oidcc-test-plan	OIDCCPromptNoneNotLoggedIn	
+oidcc-test-plan	OIDCCRedirectUriQueryOK	
+oidcc-test-plan	OIDCCClaimsLocales	
+oidcc-test-plan	OIDCCIdTokenHint	
+oidcc-test-plan	OIDCCLoginHint	
+oidcc-test-plan	OIDCCMaxAge1	
+oidcc-test-plan	OIDCCMaxAge10000	
+oidcc-test-plan	OIDCCUserInfoGet	
+oidcc-test-plan	OIDCCUserInfoPostBody	
+oidcc-test-plan	OIDCCUserInfoPostHeader	
+oidcc-test-plan	OIDCCUserInfoRS256	
+oidcc-test-plan	OIDCCEnsureRequestWithAcrValuesSucceeds	
+oidcc-test-plan	OIDCCEnsureRequestWithUnknownParameterSucceeds	
+oidcc-test-plan	OIDCCUiLocales	
+oidcc-test-plan	OIDCCDisplayPage	
+oidcc-test-plan	OIDCCDisplayPopup	
+oidcc-test-plan	OIDCCUnsignedRequestObjectSupportedCorrectlyOrRejectedAsUnsupported	
+oidcc-test-plan	OIDCCRequestUriUnsigned	
+oidcc-test-plan	OIDCCRequestUriSignedRS256	
+oidcc-test-plan	OIDCCRefreshTokenRPKeyRotation	
+oidcc-test-plan	OIDCCServerRotateKeys	
+oidcc-test-plan	OIDCCEnsureRequestWithValidPkceSucceeds	
+oidcc-test-plan	OIDCCEnsureClientAssertionWithIssAudSucceeds	negative tests
+oidcc-test-plan	OIDCCAuthCodeReuse	
+oidcc-test-plan	OIDCCAuthCodeReuseAfter30Seconds	
+oidcc-test-plan	OIDCCEnsureRedirectUriInAuthorizationRequest	
+oidcc-test-plan	OIDCCEnsureRegisteredRedirectUri	
+oidcc-test-plan	OIDCCEnsureRequestObjectWithRedirectUri	
+oidcc-test-plan	OIDCCEnsureRequestWithoutNonceFails	
+oidcc-test-plan	OIDCCRedirectUriQueryAdded	
+oidcc-test-plan	OIDCCRedirectUriQueryMismatch	
+oidcc-test-plan	OIDCCRedirectUriRegFrag	
+oidcc-test-plan	OIDCCRegistrationSectorBad	
+oidcc-test-plan	OIDCCResponseTypeMissing	

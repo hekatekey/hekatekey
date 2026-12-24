@@ -1,0 +1,769 @@
+//! `/admin/realms/{realm}/users`: the organization's members, written
+//! through the SCIM service (see the module doc comment of `super`).
+
+use std::collections::HashMap;
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::Json;
+use hekatekey_identity::admin::{session_ref, SessionAdminStore};
+use hekatekey_identity::group::GroupStore;
+use hekatekey_identity::scim::store::{ScimStore, ScimUserRecord};
+use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
+use hekatekey_postgres::{PgAdminStore, PgGroupStore, PgOidcStore, PgScimStore};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use uuid::Uuid;
+
+use super::groups::{group_brief, group_paths};
+use super::{created, db, millis, object, page, search_term, Admin, KcError, KcResult, Realm};
+use crate::auth::login_hardening::ClientContext;
+use crate::scim::service;
+use crate::HekatekeyState;
+
+const USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
+const PATCH_OP: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
+
+// ── reading ──────────────────────────────────────────────────────────────
+
+/// What a UserRepresentation adds to the SCIM record.
+#[derive(Default)]
+pub(super) struct Extras {
+    verified: HashMap<Uuid, bool>,
+    attributes: HashMap<Uuid, Map<String, Value>>,
+}
+
+pub(super) async fn extras(state: &HekatekeyState, org_id: Uuid, ids: &[Uuid]) -> KcResult<Extras> {
+    let verified: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT user_id, email_verified FROM hekatekey_users WHERE user_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(db("reading users"))?;
+    let attributes: Vec<(Uuid, Value)> = sqlx::query_as(
+        "SELECT user_id, attributes FROM hekatekey_keycloak_user_attributes \
+         WHERE org_id = $1 AND user_id = ANY($2)",
+    )
+    .bind(org_id)
+    .bind(ids)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(db("reading user attributes"))?;
+    Ok(Extras {
+        verified: verified.into_iter().collect(),
+        attributes: attributes
+            .into_iter()
+            .filter_map(|(id, v)| match v {
+                Value::Object(map) if !map.is_empty() => Some((id, map)),
+                _ => None,
+            })
+            .collect(),
+    })
+}
+
+fn text<'a>(document: &'a Map<String, Value>, path: &[&str]) -> Option<&'a str> {
+    let mut value = document.get(path[0])?;
+    for key in &path[1..] {
+        value = value.get(*key)?;
+    }
+    value.as_str()
+}
+
+/// The username a member has in this realm.
+pub(super) fn username(record: &ScimUserRecord) -> String {
+    record
+        .provisioned
+        .as_ref()
+        .map(|p| p.user_name.clone())
+        .unwrap_or_else(|| record.email.clone())
+}
+
+/// The member's email in this realm: the provisioned primary email, else
+/// the account's.
+fn email(record: &ScimUserRecord) -> String {
+    record
+        .provisioned
+        .as_ref()
+        .and_then(|p| p.document.get("emails"))
+        .and_then(Value::as_array)
+        .and_then(|emails| {
+            emails
+                .iter()
+                .find(|e| e.get("primary") == Some(&Value::Bool(true)))
+                .or_else(|| emails.first())
+        })
+        .and_then(|e| e.get("value"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| record.email.clone())
+}
+
+/// A UserRepresentation.
+pub(super) fn representation(record: &ScimUserRecord, extras: &Extras) -> Value {
+    let document = record.provisioned.as_ref().map(|p| &p.document);
+    let first = document.and_then(|d| text(d, &["name", "givenName"]));
+    let last = document.and_then(|d| text(d, &["name", "familyName"]));
+    let mut user = json!({
+        "id": record.user_id,
+        "username": username(record),
+        "email": email(record),
+        "emailVerified": extras.verified.get(&record.user_id).copied().unwrap_or(false),
+        "enabled": record.is_active() && record.disabled_at.is_none(),
+        "createdTimestamp": millis(record.member_since),
+        "totp": false,
+        "disableableCredentialTypes": [],
+        "requiredActions": [],
+        "notBefore": 0,
+        "access": {
+            "manageGroupMembership": true,
+            "view": true,
+            "mapRoles": true,
+            "impersonate": false,
+            "manage": true
+        }
+    });
+    if let Some(first) = first {
+        user["firstName"] = Value::String(first.to_string());
+    }
+    if let Some(last) = last {
+        user["lastName"] = Value::String(last.to_string());
+    }
+    if let Some(attributes) = extras.attributes.get(&record.user_id) {
+        user["attributes"] = Value::Object(attributes.clone());
+    }
+    user
+}
+
+pub(super) async fn all_records(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> KcResult<Vec<ScimUserRecord>> {
+    let mut records = PgScimStore::new(state.pool.clone())
+        .list_users(org_id, DEFAULT_PROVISIONING_DOMAIN)
+        .await?;
+    records.sort_by_key(|r| username(r).to_lowercase());
+    Ok(records)
+}
+
+pub(super) async fn record(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    raw_id: &str,
+) -> KcResult<ScimUserRecord> {
+    let not_found = || KcError::not_found("User not found");
+    let id = Uuid::parse_str(raw_id).map_err(|_| not_found())?;
+    PgScimStore::new(state.pool.clone())
+        .get_user(org_id, DEFAULT_PROVISIONING_DOMAIN, id)
+        .await?
+        .ok_or_else(not_found)
+}
+
+pub(super) async fn representations(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    records: &[ScimUserRecord],
+) -> KcResult<Vec<Value>> {
+    let ids: Vec<Uuid> = records.iter().map(|r| r.user_id).collect();
+    let extras = extras(state, org_id, &ids).await?;
+    Ok(records.iter().map(|r| representation(r, &extras)).collect())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct UserQuery {
+    search: Option<String>,
+    username: Option<String>,
+    email: Option<String>,
+    first_name: Option<String>,
+    last_name: Option<String>,
+    #[serde(default, deserialize_with = "super::lenient_bool")]
+    enabled: Option<bool>,
+    #[serde(default, deserialize_with = "super::lenient_bool")]
+    exact: Option<bool>,
+    first: Option<i64>,
+    max: Option<i64>,
+    #[serde(rename = "emailVerified")]
+    #[serde(default, deserialize_with = "super::lenient_bool")]
+    email_verified: Option<bool>,
+}
+
+fn matches(record: &ScimUserRecord, extras: &Extras, q: &UserQuery) -> bool {
+    let exact = q.exact.unwrap_or(false);
+    let user = representation(record, extras);
+    let field = |name: &str| {
+        user.get(name)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_lowercase()
+    };
+    let test = |value: String, wanted: &str| {
+        let wanted = search_term(wanted);
+        if exact {
+            value == wanted
+        } else {
+            value.contains(&wanted)
+        }
+    };
+    if let Some(search) = q.search.as_deref() {
+        if !search_matches(&user, search, exact) {
+            return false;
+        }
+    }
+    for (name, wanted) in [
+        ("username", &q.username),
+        ("email", &q.email),
+        ("firstName", &q.first_name),
+        ("lastName", &q.last_name),
+    ] {
+        if let Some(wanted) = wanted {
+            if !test(field(name), wanted) {
+                return false;
+            }
+        }
+    }
+    if let Some(enabled) = q.enabled {
+        if user["enabled"] != Value::Bool(enabled) {
+            return false;
+        }
+    }
+    if let Some(verified) = q.email_verified {
+        if user["emailVerified"] != Value::Bool(verified) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Keycloak's `search`: prefix by default (`foo`, `foo*`), infix with
+/// `*foo*`, exact with `"foo"` or `exact=true`, over the username, email,
+/// first and last name; also the id itself.
+fn search_matches(user: &Value, raw: &str, exact: bool) -> bool {
+    let raw = raw.trim();
+    if raw.is_empty() || raw == "*" {
+        return true;
+    }
+    if user["id"].as_str() == Some(raw) {
+        return true;
+    }
+    let quoted = raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"');
+    let infix = raw.starts_with('*');
+    let term = search_term(raw.trim_matches('"'));
+    ["username", "email", "firstName", "lastName"]
+        .iter()
+        .any(|name| {
+            let value = user
+                .get(*name)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_lowercase();
+            if quoted || exact {
+                value == term
+            } else if infix {
+                value.contains(&term)
+            } else {
+                value.starts_with(&term)
+            }
+        })
+}
+
+async fn filtered(state: &HekatekeyState, realm: &Realm, q: &UserQuery) -> KcResult<Vec<Value>> {
+    let records = all_records(state, realm.org_id).await?;
+    let ids: Vec<Uuid> = records.iter().map(|r| r.user_id).collect();
+    let extras = extras(state, realm.org_id, &ids).await?;
+    Ok(records
+        .iter()
+        .filter(|r| matches(r, &extras, q))
+        .map(|r| representation(r, &extras))
+        .collect())
+}
+
+pub(super) async fn list(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path(realm): Path<String>,
+    Query(q): Query<UserQuery>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let users = filtered(&state, &realm, &q).await?;
+    Ok(Json(Value::Array(page(
+        users,
+        q.first,
+        q.max.or(Some(100)),
+    ))))
+}
+
+pub(super) async fn count(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path(realm): Path<String>,
+    Query(q): Query<UserQuery>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    Ok(Json(json!(filtered(&state, &realm, &q).await?.len())))
+}
+
+pub(super) async fn get(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let record = record(&state, realm.org_id, &id).await?;
+    let extras = extras(&state, realm.org_id, &[record.user_id]).await?;
+    Ok(Json(representation(&record, &extras)))
+}
+
+// ── writing ──────────────────────────────────────────────────────────────
+
+/// The password among a representation's `credentials`.
+fn password(body: &Map<String, Value>) -> KcResult<Option<String>> {
+    let Some(credentials) = body.get("credentials").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    for credential in credentials {
+        let kind = credential
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("password");
+        if kind != "password" {
+            return Err(KcError::not_implemented(format!(
+                "credentials of type {kind:?} are not supported: only password"
+            )));
+        }
+        if let Some(value) = credential.get("value").and_then(Value::as_str) {
+            return Ok(Some(value.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+fn conflict(e: KcError) -> KcError {
+    if e.status() == StatusCode::CONFLICT {
+        KcError::conflict("User exists with same username or email")
+    } else {
+        e
+    }
+}
+
+async fn set_email_verified(state: &HekatekeyState, user_id: Uuid, verified: bool) -> KcResult<()> {
+    // Only the account's own flag: a member whose account another
+    // organization shares keeps what that account has.
+    PgOidcStore::new(state.pool.clone())
+        .set_email_verified(user_id, verified)
+        .await?;
+    Ok(())
+}
+
+async fn set_attributes(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+    attributes: &Value,
+) -> KcResult<()> {
+    let Value::Object(map) = attributes else {
+        return Err(KcError::bad_request(
+            "attributes is an object of attribute names to lists of values",
+        ));
+    };
+    let mut normalized = Map::new();
+    for (name, value) in map {
+        let values = match value {
+            Value::Array(items) => items
+                .iter()
+                .map(|v| match v {
+                    Value::String(s) => Value::String(s.clone()),
+                    other => Value::String(other.to_string()),
+                })
+                .collect(),
+            Value::String(s) => vec![Value::String(s.clone())],
+            Value::Null => continue,
+            other => vec![Value::String(other.to_string())],
+        };
+        normalized.insert(name.clone(), Value::Array(values));
+    }
+    sqlx::query(
+        "INSERT INTO hekatekey_keycloak_user_attributes (org_id, user_id, attributes) \
+         VALUES ($1, $2, $3) \
+         ON CONFLICT (org_id, user_id) DO UPDATE SET attributes = EXCLUDED.attributes",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .bind(Value::Object(normalized))
+    .execute(&state.pool)
+    .await
+    .map_err(db("storing user attributes"))?;
+    Ok(())
+}
+
+/// What a representation sets beyond the SCIM attributes.
+async fn apply_extras(
+    state: &HekatekeyState,
+    realm: &Realm,
+    user_id: Uuid,
+    body: &Map<String, Value>,
+) -> KcResult<()> {
+    if let Some(verified) = body.get("emailVerified").and_then(Value::as_bool) {
+        set_email_verified(state, user_id, verified).await?;
+    }
+    if let Some(attributes) = body.get("attributes").filter(|v| !v.is_null()) {
+        set_attributes(state, realm.org_id, user_id, attributes).await?;
+    }
+    Ok(())
+}
+
+fn string_field<'a>(body: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
+    body.get(name).and_then(Value::as_str)
+}
+
+pub(super) async fn create(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    client: ClientContext,
+    Path(realm): Path<String>,
+    Json(body): Json<Value>,
+) -> KcResult<Response> {
+    let realm = admin.realm(&state, &realm).await?;
+    let body = object(body)?;
+    let username = string_field(&body, "username")
+        .map(|u| u.trim().to_lowercase())
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| KcError::bad_request("User name is missing"))?;
+    let mut scim = json!({ "schemas": [USER_SCHEMA], "userName": username });
+    let mut name = Map::new();
+    if let Some(first) = string_field(&body, "firstName") {
+        name.insert("givenName".into(), first.into());
+    }
+    if let Some(last) = string_field(&body, "lastName") {
+        name.insert("familyName".into(), last.into());
+    }
+    if !name.is_empty() {
+        scim["name"] = Value::Object(name);
+    }
+    if let Some(email) = string_field(&body, "email").filter(|e| !e.trim().is_empty()) {
+        scim["emails"] = json!([{ "value": email.trim(), "primary": true, "type": "work" }]);
+    } else if !username.contains('@') {
+        return Err(KcError::bad_request(
+            "a Hekatekey account needs an email: give email, or a username that is one",
+        ));
+    }
+    if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+        scim["active"] = Value::Bool(enabled);
+    }
+    if let Some(password) = password(&body)? {
+        scim["password"] = Value::String(password);
+    }
+    let ctx = admin.scim(&state, &realm, client).await?;
+    let outcome = service::create_user(&ctx, &scim)
+        .await
+        .map_err(|e| conflict(e.into()))?;
+    let user_id = outcome
+        .resource
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .ok_or_else(|| KcError::internal("creating a user", "no id in the result"))?;
+    apply_extras(&state, &realm, user_id, &body).await?;
+    if let Some(paths) = body.get("groups").and_then(Value::as_array) {
+        let wanted: Vec<&str> = paths.iter().filter_map(Value::as_str).collect();
+        let by_path = group_paths(&state, realm.org_id).await?;
+        let store = PgGroupStore::new(state.pool.clone());
+        for path in wanted {
+            let group = by_path
+                .iter()
+                .find(|(p, _)| p == path || p.trim_start_matches('/') == path)
+                .map(|(_, g)| g.group_id)
+                .ok_or_else(|| KcError::bad_request(format!("Group {path} not found")))?;
+            store.add_group_member(realm.org_id, group, user_id).await?;
+        }
+    }
+    Ok(created(
+        &state,
+        &format!("/admin/realms/{}/users/{user_id}", realm.name),
+    )
+    .await)
+}
+
+fn replace(path: &str, value: Value) -> Value {
+    json!({ "op": "replace", "path": path, "value": value })
+}
+
+async fn patch(ctx: &service::Ctx, id: Uuid, operations: Vec<Value>) -> KcResult<()> {
+    if operations.is_empty() {
+        return Ok(());
+    }
+    let body = json!({ "schemas": [PATCH_OP], "Operations": operations });
+    service::patch_user(ctx, &id.to_string(), &body, None)
+        .await
+        .map_err(|e| conflict(e.into()))?;
+    Ok(())
+}
+
+/// Update a user: the fields present change, the others stay.
+pub(super) async fn update(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    client: ClientContext,
+    Path((realm, id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    let current = record(&state, realm.org_id, &id).await?;
+    let body = object(body)?;
+    let mut operations = Vec::new();
+    if let Some(username) = string_field(&body, "username").map(|u| u.trim().to_lowercase()) {
+        if !username.is_empty() && username != username_of(&current) {
+            operations.push(replace("userName", Value::String(username)));
+        }
+    }
+    if let Some(first) = string_field(&body, "firstName") {
+        operations.push(replace("name.givenName", first.into()));
+    }
+    if let Some(last) = string_field(&body, "lastName") {
+        operations.push(replace("name.familyName", last.into()));
+    }
+    if let Some(email) = string_field(&body, "email").filter(|e| !e.trim().is_empty()) {
+        operations.push(replace(
+            "emails",
+            json!([{ "value": email.trim(), "primary": true, "type": "work" }]),
+        ));
+    }
+    if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
+        operations.push(replace("active", Value::Bool(enabled)));
+    }
+    if let Some(password) = password(&body)? {
+        operations.push(replace("password", Value::String(password)));
+    }
+    let ctx = admin.scim(&state, &realm, client).await?;
+    if current.provisioned.is_none() && !operations.is_empty() {
+        // A member no identity provider wrote yet: the SCIM view starts
+        // from the account (its email as the userName).
+        operations.insert(0, replace("userName", Value::String(username_of(&current))));
+    }
+    patch(&ctx, current.user_id, operations).await?;
+    apply_extras(&state, &realm, current.user_id, &body).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn username_of(record: &ScimUserRecord) -> String {
+    username(record)
+}
+
+pub(super) async fn delete(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    client: ClientContext,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    let current = record(&state, realm.org_id, &id).await?;
+    let ctx = admin.scim(&state, &realm, client).await?;
+    service::delete_user(&ctx, &current.user_id.to_string(), None).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub(super) struct Credential {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    value: Option<String>,
+}
+
+/// `PUT /users/{id}/reset-password`: set the password. `temporary` is not
+/// supported (Hekatekey has no required actions) and is ignored.
+pub(super) async fn reset_password(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    client: ClientContext,
+    Path((realm, id)): Path<(String, String)>,
+    Json(credential): Json<Credential>,
+) -> KcResult<StatusCode> {
+    if credential.kind.as_deref().is_some_and(|k| k != "password") {
+        return Err(KcError::bad_request("only a password can be reset"));
+    }
+    let value = credential
+        .value
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| KcError::bad_request("Password is missing"))?;
+    let realm = admin.realm(&state, &realm).await?;
+    let current = record(&state, realm.org_id, &id).await?;
+    let ctx = admin.scim(&state, &realm, client).await?;
+    let mut operations = vec![replace("password", Value::String(value))];
+    if current.provisioned.is_none() {
+        operations.insert(0, replace("userName", Value::String(username(&current))));
+    }
+    patch(&ctx, current.user_id, operations).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /users/{id}/execute-actions-email`: `UPDATE_PASSWORD` sends the
+/// Hekatekey password-reset email; other actions have no equivalent.
+pub(super) async fn execute_actions_email(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+    Json(actions): Json<Vec<String>>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    let current = record(&state, realm.org_id, &id).await?;
+    if let Some(other) = actions.iter().find(|a| a.as_str() != "UPDATE_PASSWORD") {
+        return Err(KcError::not_implemented(format!(
+            "required action {other:?} is not supported: only UPDATE_PASSWORD, which sends \
+             the password-reset email"
+        )));
+    }
+    if actions.is_empty() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    crate::auth::password_reset_routes::issue_password_reset(&state, &current.email).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn send_verify_email(
+    State(_state): State<HekatekeyState>,
+    _admin: Admin,
+    Path(_path): Path<(String, String)>,
+) -> KcResult<StatusCode> {
+    Err(KcError::not_implemented(
+        "Hekatekey does not send verification emails through the admin API",
+    ))
+}
+
+/// `GET /users/{id}/sessions`: the member's active sessions in this
+/// organization. A session's `id` is its reference, never the session id
+/// itself (which is a bearer credential).
+pub(super) async fn sessions(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let current = record(&state, realm.org_id, &id).await?;
+    let sessions = PgAdminStore::new(state.pool.clone())
+        .list_active_sessions_for_org(realm.org_id, Some(current.user_id))
+        .await?;
+    let name = username(&current);
+    Ok(Json(Value::Array(
+        sessions
+            .iter()
+            .map(|s| {
+                json!({
+                    "id": session_ref(s.session_id),
+                    "username": name,
+                    "userId": s.user_id,
+                    "ipAddress": s.ip_address,
+                    "start": millis(s.created_at),
+                    "lastAccess": millis(s.last_seen_at),
+                    "rememberMe": false,
+                    "clients": {}
+                })
+            })
+            .collect(),
+    )))
+}
+
+/// `POST /users/{id}/logout`: end the member's sessions (and their refresh
+/// tokens) in this organization.
+pub(super) async fn logout(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    client: ClientContext,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    let current = record(&state, realm.org_id, &id).await?;
+    let ctx = admin.scim(&state, &realm, client).await?;
+    service::end_member_access(&ctx, current.user_id).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct Paging {
+    first: Option<i64>,
+    max: Option<i64>,
+    search: Option<String>,
+}
+
+pub(super) async fn groups(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+    Query(q): Query<Paging>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let current = record(&state, realm.org_id, &id).await?;
+    let mine = PgGroupStore::new(state.pool.clone())
+        .list_groups_for_user(realm.org_id, current.user_id)
+        .await?;
+    let paths = group_paths(&state, realm.org_id).await?;
+    let term = q.search.as_deref().map(search_term);
+    let mut groups: Vec<Value> = paths
+        .iter()
+        .filter(|(_, g)| mine.iter().any(|m| m.group_id == g.group_id))
+        .filter(|(_, g)| {
+            term.as_deref()
+                .is_none_or(|t| g.name.to_lowercase().contains(t))
+        })
+        .map(|(path, g)| group_brief(g, path))
+        .collect();
+    groups.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    Ok(Json(Value::Array(page(groups, q.first, q.max))))
+}
+
+pub(super) async fn groups_count(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    let current = record(&state, realm.org_id, &id).await?;
+    let mine = PgGroupStore::new(state.pool.clone())
+        .list_groups_for_user(realm.org_id, current.user_id)
+        .await?;
+    Ok(Json(json!({ "count": mine.len() })))
+}
+
+async fn group_in_realm(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<Uuid> {
+    let not_found = || KcError::not_found("Could not find group by id");
+    let id = Uuid::parse_str(raw).map_err(|_| not_found())?;
+    PgGroupStore::new(state.pool.clone())
+        .get_group(realm.org_id, id)
+        .await
+        .map_err(|e| {
+            if e.is_not_found() {
+                not_found()
+            } else {
+                KcError::internal("loading a group", e)
+            }
+        })
+        .map(|g| g.group_id)
+}
+
+pub(super) async fn join_group(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id, group_id)): Path<(String, String, String)>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    let current = record(&state, realm.org_id, &id).await?;
+    let group = group_in_realm(&state, &realm, &group_id).await?;
+    PgGroupStore::new(state.pool.clone())
+        .add_group_member(realm.org_id, group, current.user_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn leave_group(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id, group_id)): Path<(String, String, String)>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    let current = record(&state, realm.org_id, &id).await?;
+    let group = group_in_realm(&state, &realm, &group_id).await?;
+    PgGroupStore::new(state.pool.clone())
+        .remove_group_member(realm.org_id, group, current.user_id)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}

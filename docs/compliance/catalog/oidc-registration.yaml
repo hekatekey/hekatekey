@@ -1,0 +1,876 @@
+spec: OpenID Connect Dynamic Client Registration 1.0
+title: OpenID Connect Dynamic Client Registration 1.0
+version: 1.0 incorporating errata set 2
+date: '2023-12-15'
+source_url: https://openid.net/specs/openid-connect-registration-1_0.html
+requirements:
+- id: oidc-registration-2-a
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Require redirect_uris in registration requests (reject with invalid_redirect_uri/invalid_client_metadata when missing).
+  quote: redirect_uris REQUIRED. Array of Redirection URI values used by the Client.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oidc-registration-2-b
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Only accept an authorization request redirect_uri that exactly (simple string comparison) matches a registered value.
+  quote: One of these registered Redirection URI values MUST exactly match the redirect_uri parameter value used in each Authorization Request, with the matching performed as described in Section 6.2.1 of [RFC3986] (Simple String Comparison).
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oidc-registration-2-c
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Default response_types to ["code"] when omitted.
+  quote: If omitted, the default is that the Client will use only the code Response Type.
+  testable: true
+  ui: false
+  notes: normative behaviour stated without an explicit BCP 14 keyword; level inferred
+- id: oidc-registration-2-d
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Require grant_types to contain the grant types corresponding to the registered response_types (e.g. code -> authorization_code).
+  quote: 'The following table lists the correspondence between response_type values that the Client will use and grant_type values that MUST be included in the registered grant_types list:'
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement; reject or correct inconsistent registrations
+- id: oidc-registration-2-e
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Default application_type to "web" when omitted.
+  quote: The default, if omitted, is web.
+  testable: true
+  ui: false
+  notes: normative behaviour stated without an explicit BCP 14 keyword; level inferred
+- id: oidc-registration-2-f
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: For web clients using the implicit grant, only accept https redirect URIs not using localhost.
+  quote: Web Clients using the OAuth Implicit Grant Type MUST only register URLs using the https scheme as redirect_uris; they MUST NOT use localhost as the hostname.
+  testable: true
+  ui: false
+  notes: 'AS enforcement of client requirement; excluded: OAuth 2.1 (implicit grant); relevant only if implicit/hybrid is supported'
+- id: oidc-registration-2-g
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: For native clients, only accept custom-scheme or http loopback (localhost/127.0.0.1/[::1]) redirect URIs.
+  quote: Native Clients MUST only register redirect_uris using custom URI schemes or loopback URLs using the http scheme; loopback URLs use localhost or the IP loopback literals 127.0.0.1 or [::1] as the hostname.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oidc-registration-2-h
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MAY
+  role: openid_provider
+  requirement: Place additional constraints on native clients and reject non-loopback http redirect URIs.
+  quote: Authorization Servers MAY place additional constraints on Native Clients. Authorization Servers MAY reject Redirection URI values using the http scheme, other than the loopback case for Native Clients.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-2-i
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Verify that all registered redirect_uris conform to the application_type constraints.
+  quote: The Authorization Server MUST verify that all the registered redirect_uris conform to these constraints.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-2-j
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: SHOULD
+  role: openid_provider
+  requirement: Display logo_uri to the End-User during approval when present.
+  quote: If present, the server SHOULD display this image to the End-User during approval.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-registration-2-k
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: SHOULD
+  role: openid_provider
+  requirement: Display client_uri to the End-User in a followable fashion when present.
+  quote: If present, the server SHOULD display this URL to the End-User in a followable fashion.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-registration-2-l
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: SHOULD
+  role: openid_provider
+  requirement: Display policy_uri and tos_uri to the End-User when given.
+  quote: The OpenID Provider SHOULD display this URL to the End-User if it is given.
+  testable: true
+  ui: true
+  notes: sentence appears for both policy_uri and tos_uri
+- id: oidc-registration-2-m
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Reject a jwks_uri that does not use the https scheme.
+  quote: URL for the Client's JWK Set [JWK] document, which MUST use the https scheme.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oidc-registration-2-n
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Reject client JWK Sets that mix signing and encryption keys without a "use" parameter on every key.
+  quote: When both signing and encryption keys are made available, a use (public key use) parameter value is REQUIRED for all keys in the referenced JWK Set to indicate each key's intended usage.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oidc-registration-2-o
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Reject client JWK Sets containing private or symmetric key values.
+  quote: The JWK Set MUST NOT contain private or symmetric key values.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oidc-registration-2-p
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Reject registrations that include both jwks_uri and jwks.
+  quote: The jwks_uri and jwks parameters MUST NOT be used together.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oidc-registration-2-q
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: SHOULD
+  role: openid_provider
+  requirement: When issuing pairwise sub values, use the host of sector_identifier_uri in the pairwise calculation.
+  quote: Providers that use pairwise sub (subject) values SHOULD utilize the sector_identifier_uri value provided in the Subject Identifier calculation for pairwise identifiers.
+  testable: true
+  ui: false
+  notes: only if pairwise subject type supported
+- id: oidc-registration-2-r
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Honor the subject_type client metadata (public / pairwise) among those in subject_types_supported.
+  quote: subject_type OPTIONAL. subject_type requested for responses to this Client.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oidc-registration-2-s
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Reject id_token_signed_response_alg=none unless the client only uses response types that return no ID Token from the authorization endpoint.
+  quote: The value none MUST NOT be used as the ID Token alg value unless the Client uses only Response Types that return no ID Token from the Authorization Endpoint (such as when only using the Authorization Code Flow).
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oidc-registration-2-t
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Default id_token_signed_response_alg to RS256.
+  quote: The default, if omitted, is RS256.
+  testable: true
+  ui: false
+  notes: normative behaviour stated without an explicit BCP 14 keyword; level inferred
+- id: oidc-registration-2-u
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Support ID Token encryption (id_token_encrypted_response_alg/enc; enc defaults to A128CBC-HS256; signed-then-encrypted Nested JWT).
+  quote: id_token_encrypted_response_alg OPTIONAL. JWE alg algorithm [JWA] REQUIRED for encrypting the ID Token issued to this Client.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oidc-registration-2-v
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Reject id_token_encrypted_response_enc when id_token_encrypted_response_alg is absent.
+  quote: When id_token_encrypted_response_enc is included, id_token_encrypted_response_alg MUST also be provided.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oidc-registration-2-w
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Return UserInfo as application/json by default; as a signed JWT when userinfo_signed_response_alg is registered.
+  quote: If this is specified, the response will be JWT [JWT] serialized, and signed using JWS. The default, if omitted, is for the UserInfo Response to return the Claims as a UTF-8 [RFC3629] encoded JSON object using the application/json content-type.
+  testable: true
+  ui: false
+  notes: normative behaviour stated without an explicit BCP 14 keyword; level inferred
+- id: oidc-registration-2-x
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Support UserInfo encryption (userinfo_encrypted_response_alg/enc; enc defaults to A128CBC-HS256).
+  quote: userinfo_encrypted_response_alg OPTIONAL. JWE [JWE] alg algorithm [JWA] REQUIRED for encrypting UserInfo Responses.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oidc-registration-2-y
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Reject userinfo_encrypted_response_enc when userinfo_encrypted_response_alg is absent.
+  quote: When userinfo_encrypted_response_enc is included, userinfo_encrypted_response_alg MUST also be provided.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oidc-registration-2-z
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Reject Request Objects (by value or by reference) not signed with the registered request_object_signing_alg.
+  quote: All Request Objects from this Client MUST be rejected, if not signed with this algorithm.
+  testable: true
+  ui: false
+  notes: only if request objects supported
+- id: oidc-registration-2-aa
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: SHOULD
+  role: openid_provider
+  requirement: Support RS256 for Request Object signatures.
+  quote: Request Objects are described in Section 6.1 of OpenID Connect Core 1.0 [OpenID.Core]. This algorithm MUST be used both when the Request Object is passed by value (using the request parameter) and when it is passed by reference (using the request_uri parameter). Servers SHOULD support RS256.
+  testable: true
+  ui: false
+  notes: only if request objects supported
+- id: oidc-registration-2-ab
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Reject request_object_encryption_enc when request_object_encryption_alg is absent.
+  quote: When request_object_encryption_enc is included, request_object_encryption_alg MUST also be provided.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oidc-registration-2-ac
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Default token_endpoint_auth_method to client_secret_basic.
+  quote: If omitted, the default is client_secret_basic -- the HTTP Basic Authentication Scheme specified in Section 2.3.1 of OAuth 2.0 [RFC6749].
+  testable: true
+  ui: false
+  notes: normative behaviour stated without an explicit BCP 14 keyword; level inferred
+- id: oidc-registration-2-ad
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Reject private_key_jwt/client_secret_jwt token requests whose assertion is not signed with the registered token_endpoint_auth_signing_alg.
+  quote: All Token Requests using these authentication methods from this Client MUST be rejected, if the JWT is not signed with this algorithm.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-2-ae
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: SHOULD
+  role: openid_provider
+  requirement: Support RS256 for client authentication JWTs.
+  quote: All Token Requests using these authentication methods from this Client MUST be rejected, if the JWT is not signed with this algorithm. Servers SHOULD support RS256.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-2-af
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Reject token_endpoint_auth_signing_alg=none.
+  quote: Servers SHOULD support RS256. The value none MUST NOT be used. The default, if omitted, is that any algorithm supported by the OP and the RP MAY be used.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oidc-registration-2-ag
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Force active re-authentication when the last authentication is older than the registered default_max_age (unless overridden by max_age).
+  quote: Specifies that the End-User MUST be actively authenticated if the End-User was authenticated longer ago than the specified number of seconds.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-registration-2-ah
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Include auth_time in ID Tokens when require_auth_time is true.
+  quote: Boolean value specifying whether the auth_time Claim in the ID Token is REQUIRED. It is REQUIRED when the value is true.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-registration-2-ai
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Apply default_acr_values as voluntary acr requests when the request carries none.
+  quote: default_acr_values OPTIONAL. Default requested Authentication Context Class Reference values.
+  testable: true
+  ui: true
+  notes: optional feature
+- id: oidc-registration-2-aj
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Reject non-https request_uris unless the referenced Request Object is signed verifiably.
+  quote: These URLs MUST use the https scheme unless the target Request Object is signed in a way that is verifiable by the OP.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oidc-registration-2-ak
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MAY
+  role: openid_provider
+  requirement: Cache pre-registered request_uri contents (invalidate on fragment change).
+  quote: Servers MAY cache the contents of the files referenced by these URIs and not retrieve them at the time they are used in a request.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oidc-registration-2-al
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2'
+  level: MAY
+  role: openid_provider
+  requirement: Accept additional client metadata defined by other specifications.
+  quote: Additional Client Metadata parameters MAY also be used.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-2.1-a
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2.1'
+  level: MUST
+  role: openid_provider
+  requirement: Use human-readable values without language tags as-is, without assuming language/charset/script.
+  quote: If such a human-readable field is sent without a language tag, parties using it MUST NOT make any assumptions about the language, character set, or script of the string value, and the string value MUST be used as-is wherever it is presented in a user interface.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-registration-2.1-b
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '2.1'
+  level: MAY
+  role: openid_provider
+  requirement: Accept multi-language human-readable metadata via "#<tag>" suffixes.
+  quote: Human-readable Client Metadata values and Client Metadata values that reference human-readable values MAY be represented in multiple languages and scripts.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oidc-registration-3-a
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3'
+  level: MAY
+  role: openid_provider
+  requirement: Require an out-of-band Initial Access Token for registration.
+  quote: The OpenID Provider MAY require an Initial Access Token that is provisioned out-of-band (in a manner that is out of scope for this specification) to restrict registration requests to only authorized Clients or developers.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oidc-registration-3-b
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3'
+  level: SHOULD
+  role: openid_provider
+  requirement: Support CORS on the registration endpoint.
+  quote: The Client Registration Endpoint SHOULD support the use of Cross-Origin Resource Sharing (CORS) [CORS] and/or other methods as appropriate to enable JavaScript Clients and other Browser-Based Clients to access it.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-3-c
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3'
+  level: SHOULD
+  role: openid_provider
+  requirement: Accept open registration requests without an access token.
+  quote: To support open Dynamic Registration, the Client Registration Endpoint SHOULD accept registration requests without OAuth 2.0 Access Tokens.
+  testable: true
+  ui: false
+  notes: policy; testable when open registration is claimed
+- id: oidc-registration-3-d
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3'
+  level: MAY
+  role: openid_provider
+  requirement: Rate-limit open registration requests.
+  quote: These requests MAY be rate-limited or otherwise limited to prevent a denial-of-service attack on the Client Registration Endpoint.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-3-e
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3'
+  level: MUST
+  role: openid_provider
+  requirement: When an Initial Access Token is required, accept it per RFC 6750 bearer usage.
+  quote: If an Initial Access Token is required for Client registration, the Client Registration Endpoint MUST be able to accept these Access Tokens in the manner described in the OAuth 2.0 Bearer Token Usage [RFC6750] specification.
+  testable: true
+  ui: false
+  notes: only if initial access tokens required
+- id: oidc-registration-3.1-a
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3.1'
+  level: MAY
+  role: openid_provider
+  requirement: Provision default values for omitted metadata.
+  quote: The Authorization Server MAY provision default values for any items omitted in the Client Metadata.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-3.2-a
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3.2'
+  level: MAY
+  role: openid_provider
+  requirement: Replace requested metadata values with suitable ones, except redirect_uris which must not be substituted.
+  quote: The Authorization Server MAY reject or replace any of the Client's requested field values, other than the redirect_uris value, and substitute them with suitable values.
+  testable: true
+  ui: false
+  notes: 'test: redirect_uris echoed exactly as requested'
+- id: oidc-registration-3.2-b
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3.2'
+  level: MUST
+  role: openid_provider
+  requirement: Include any replaced/defaulted fields in the registration response.
+  quote: If this happens, the Authorization Server MUST include these fields in the response to the Client.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-3.2-c
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3.2'
+  level: MUST
+  role: openid_provider
+  requirement: Ignore unknown fields sent by the client.
+  quote: An Authorization Server MAY ignore values provided by the client and MUST ignore any fields sent by the Client that it does not understand.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-3.2-d
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3.2'
+  level: MAY
+  role: openid_provider
+  requirement: Return a Registration Access Token for subsequent operations.
+  quote: The response MAY contain a Registration Access Token that can be used by the Client to perform subsequent operations upon the resulting Client registration.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oidc-registration-3.2-e
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3.2'
+  level: SHOULD
+  role: openid_provider
+  requirement: Respond with HTTP 201 Created and application/json with metadata as top-level members.
+  quote: 'A successful response SHOULD use the HTTP 201 Created status code and return a JSON document [RFC8259] using the application/json content type with the following fields and the Client Metadata parameters as top-level members of the root JSON object:'
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-3.2-f
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3.2'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Issue a client_id that is not currently valid for any other client.
+  quote: client_id REQUIRED. Unique Client Identifier. It MUST NOT be currently valid for any other registered Client.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-3.2-g
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3.2'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Never assign the same client_secret to multiple clients.
+  quote: The same Client Secret value MUST NOT be assigned to multiple Clients.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-3.2-h
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3.2'
+  level: MUST
+  role: openid_provider
+  requirement: Use the https scheme for registration_client_uri.
+  quote: This URL MUST use the https scheme.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-3.2-i
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3.2'
+  level: MUST
+  role: openid_provider
+  requirement: Return both registration_client_uri and registration_access_token, or neither.
+  quote: Implementations MUST either return both a Client Configuration Endpoint and a Registration Access Token or neither of them.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-3.2-j
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3.2'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Include client_id_issued_at in the registration response.
+  quote: client_id_issued_at OPTIONAL. Time at which the Client Identifier was issued.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-3.2-k
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3.2'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Include client_secret_expires_at (0 = never) when a client_secret is issued.
+  quote: client_secret_expires_at REQUIRED if client_secret is issued. Time at which the client_secret will expire or 0 if it will not expire.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-3.3-a
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3.3'
+  level: MUST
+  role: openid_provider
+  requirement: Return OAuth errors (e.g. bad initial access token) as RFC 6750 error responses.
+  quote: When an OAuth error condition occurs, the Client Registration Endpoint returns an Error Response as defined in Section 3 of the OAuth 2.0 Bearer Token Usage [RFC6750] specification.
+  testable: true
+  ui: false
+  notes: normative behaviour stated without an explicit BCP 14 keyword; level inferred
+- id: oidc-registration-3.3-b
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3.3'
+  level: MUST
+  role: openid_provider
+  requirement: Return registration errors as HTTP 400 with a JSON body containing error (invalid_redirect_uri / invalid_client_metadata) and error_description.
+  quote: When a registration error condition occurs, the Client Registration Endpoint returns a HTTP 400 Bad Request status code including a JSON object describing the error in the response body.
+  testable: true
+  ui: false
+  notes: normative behaviour stated without an explicit BCP 14 keyword; level inferred
+- id: oidc-registration-3.3-c
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '3.3'
+  level: MAY
+  role: openid_provider
+  requirement: Substitute valid values for invalid metadata instead of failing.
+  quote: Note that an Authorization Server MAY choose to substitute a valid value for any requested parameter of a Client's Metadata.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-4-a
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '4'
+  level: MAY
+  role: openid_provider
+  requirement: Provision a Client Configuration Endpoint for reading registered information.
+  quote: The Client Configuration Endpoint is an OAuth 2.0 Protected Resource that MAY be provisioned by the server for a specific Client to be able to view and update its registered information.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: oidc-registration-4-b
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '4'
+  level: MUST
+  role: openid_provider
+  requirement: Require the Registration Access Token as a bearer token on all Client Configuration Endpoint calls.
+  quote: The Client MUST use its Registration Access Token in all calls to this endpoint as an OAuth 2.0 Bearer Token [RFC6750].
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oidc-registration-4-c
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '4'
+  level: SHOULD
+  role: openid_provider
+  requirement: Support CORS on the Client Configuration Endpoint.
+  quote: The Client Configuration Endpoint SHOULD support the use of Cross-Origin Resource Sharing (CORS) [CORS] and/or other methods as appropriate to enable JavaScript Clients and other Browser-Based Clients to access it.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-4.1-a
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '4.1'
+  level: MUST
+  role: openid_provider
+  requirement: Provide the fully qualified Client Configuration Endpoint URL in registration_client_uri.
+  quote: If a Client Configuration Endpoint and a Registration Access Token are returned by the initial registration of the Client, the Authorization Server MUST provide the Client with the fully qualified URL in the registration_client_uri element of the Client Registration Response, per Section 3.2.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-4.1-b
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '4.1'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Do not expect the client to construct or discover the configuration URL.
+  quote: The Authorization Server MUST NOT expect the Client to construct or discover this URL on its own.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-4.1-c
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '4.1'
+  level: RECOMMENDED
+  role: openid_provider
+  requirement: Form the configuration URL from the registration endpoint URL plus the client_id.
+  quote: It is RECOMMENDED that this endpoint URL be formed through the use of a server-constructed URL string which combines the Client Registration Endpoint's URL and the issued Client ID for this Client, with the latter as either a path parameter or a query parameter.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-4.1-d
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '4.1'
+  level: MUST
+  role: openid_provider
+  requirement: Match the addressed client against the client the Registration Access Token was issued to.
+  quote: These common patterns can help the Server to more easily determine the Client to which the request pertains, which MUST be matched against the Client to which the Registration Access Token was issued.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-4.1-e
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '4.1'
+  level: MAY
+  role: openid_provider
+  requirement: Return the registration endpoint URL itself as the configuration URL.
+  quote: If desired, the Server MAY simply return the Client Registration Endpoint URL as the Client Configuration Endpoint URL and change behavior based on the authentication context provided by the Registration Access Token.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-4.2-a
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '4.2'
+  level: SHOULD
+  role: openid_provider
+  requirement: Make client read (GET) idempotent.
+  quote: This operation SHOULD be idempotent -- not causing changes to the Client configuration.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-4.3-a
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '4.3'
+  level: SHOULD
+  role: openid_provider
+  requirement: Return all registered metadata, including server-provisioned fields, on read.
+  quote: Upon a successful read operation, the Authorization Server SHOULD return all registered Metadata about this Client, including any fields provisioned by the Authorization Server itself.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-4.3-b
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '4.3'
+  level: SHOULD NOT
+  role: openid_provider
+  requirement: Do not change registered metadata as a result of a read.
+  quote: However, since Read operations are intended to be idempotent, the Client Read Request itself SHOULD NOT cause changes to the Client's registered Metadata values.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-4.3-c
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '4.3'
+  level: SHOULD
+  role: openid_provider
+  requirement: Respond to read with 200 OK and application/json metadata.
+  quote: A successful response SHOULD use the HTTP 200 OK status code and return a JSON document [RFC8259] using the application/json content type with the Client Metadata values as top-level members of the root JSON object.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-4.4-a
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '4.4'
+  level: MUST
+  role: openid_provider
+  requirement: Reject invalid Registration Access Tokens with an RFC 6750 error.
+  quote: If the Registration Access Token used to make this request is not valid, the server MUST respond with an error as described in OAuth Bearer Token Usage [RFC6750].
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-4.4-b
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '4.4'
+  level: MUST
+  role: openid_provider
+  requirement: Respond 401 when the client does not exist, is invalid, or the token is invalid.
+  quote: If the Client does not exist on this server, the Client is invalid, or the Registration Access Token used is invalid, the server MUST respond with the HTTP 401 Unauthorized status code.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-4.4-c
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '4.4'
+  level: MUST
+  role: openid_provider
+  requirement: Respond 403 when the client lacks permission to read its record.
+  quote: If the Client does not have permission to read its record, the server MUST return an HTTP 403 Forbidden.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-4.4-d
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '4.4'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Never return 404 from the Client Configuration Endpoint.
+  quote: Note that for security reasons, to inhibit brute force attacks, endpoints MUST NOT return the HTTP 404 Not Found status code.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-5-a
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '5'
+  level: MUST
+  role: openid_provider
+  requirement: Reject a sector_identifier_uri that does not use https.
+  quote: The value of the sector_identifier_uri MUST be a URL using the https scheme that references a JSON file containing an array of redirect_uri values.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: oidc-registration-5-b
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '5'
+  level: MUST
+  role: openid_provider
+  requirement: Fail registration unless every registered redirect_uri appears in the sector_identifier_uri JSON array.
+  quote: The values registered in redirect_uris MUST be included in the elements of the array, or registration MUST fail.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-5-c
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '5'
+  level: MUST
+  role: openid_provider
+  requirement: Fetch and validate sector_identifier_uri at registration time.
+  quote: This MUST be validated at registration time; there is no requirement for the OP to retain the contents of this JSON file or to retrieve or revalidate its contents in the future.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-6-a
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '6'
+  level: MUST
+  role: openid_provider
+  requirement: Compare JSON strings by Unicode code point without normalization.
+  quote: Comparisons between the two strings MUST be performed as a Unicode code point to code point equality comparison.
+  testable: true
+  ui: false
+  notes: 'also: Unicode Normalization MUST NOT be applied'
+- id: oidc-registration-6-b
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '6'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Do not apply Unicode normalization when comparing strings.
+  quote: Unicode Normalization [USA15] MUST NOT be applied at any point to either the JSON string or to the string it is to be compared against.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-7-a
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '7'
+  level: MUST
+  role: openid_provider
+  requirement: Abort operations and discard information when any validation procedure fails.
+  quote: If any of the validation procedures defined in this specification fail, any operations requiring the information that failed to correctly validate MUST be aborted and the information that failed to validate MUST NOT be used.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-9-a
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '9'
+  level: MUST
+  role: openid_provider
+  requirement: Use TLS for all communication with the Registration Endpoint.
+  quote: all communication with the Registration Endpoint MUST utilize TLS.
+  testable: false
+  ui: false
+  notes: deployment
+- id: oidc-registration-9.1-a
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '9.1'
+  level: SHOULD
+  role: openid_provider
+  requirement: Check that logo_uri and policy_uri share the host of registered redirect_uris.
+  quote: The Authorization Server SHOULD check to see if the logo_uri and policy_uri have the same host as the hosts defined in the array of redirect_uris.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-registration-9.3-a
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '9.3'
+  level: MUST
+  role: openid_provider
+  requirement: Support TLS.
+  quote: Implementations MUST support TLS.
+  testable: false
+  ui: false
+  notes: deployment
+- id: oidc-registration-9.3-b
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '9.3'
+  level: SHOULD
+  role: openid_provider
+  requirement: Follow BCP 195 TLS guidance.
+  quote: Implementations SHOULD follow the guidance in BCP 195 [RFC8996] [RFC9325], which provides recommendations and requirements for improving the security of deployed services that use TLS.
+  testable: false
+  ui: false
+  notes: deployment
+- id: oidc-registration-9.3-c
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  section: '9.3'
+  level: MUST
+  role: openid_provider
+  requirement: Use TLS ciphersuites providing confidentiality and integrity.
+  quote: To protect against information disclosure and tampering, confidentiality protection MUST be applied using TLS with a ciphersuite that provides confidentiality and integrity protection.
+  testable: false
+  ui: false
+  notes: deployment

@@ -1,0 +1,22 @@
+Hekatekey
+Copyright 2026 The Hekatekey Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+This product includes third-party material:
+
+- keycloak-js 26.2.5 (Copyright Red Hat, Inc. and other contributors),
+  vendored unmodified as a test fixture in
+  crates/hekatekey-server/tests/fixtures/keycloak-js, licensed under the
+  Apache License, Version 2.0 (see LICENSE.txt in that directory).
+- The attribute set of Keycloak's default declarative user profile
+  (keycloak-default-user-profile.json, Copyright Red Hat, Inc. and other
+  contributors, Apache License, Version 2.0), reproduced for API
+  compatibility in crates/hekatekey-server/src/keycloak.
+
+Keycloak is a trademark of Red Hat, Inc. Hekatekey is not affiliated with
+or endorsed by Red Hat or the Keycloak project.

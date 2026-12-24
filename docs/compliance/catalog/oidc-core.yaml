@@ -1,0 +1,3107 @@
+spec: OpenID Connect Core 1.0
+title: OpenID Connect Core 1.0 incorporating errata set 2
+version: 1.0 incorporating errata set 2
+date: '2023-12-15'
+source_url: https://openid.net/specs/openid-connect-core-1_0.html
+scope_notes: 'OP-side requirements only. Section 4 (Initiating Login from a Third Party) omitted: subject is the RP login-initiation endpoint. Section 7 (Self-Issued OpenID Provider, 28 normative sentences) omitted: out of scope (SIOP). Pure RP-side validation rules omitted except where they constrain what the OP issues (noted "RP-side validation rule"). Implicit flow entries retained and marked "excluded: OAuth 2.1". Quotes strip the hidden inline citation text that the HTML renders only as a tooltip.'
+requirements:
+- id: oidc-core-1.2-a
+  spec: OpenID Connect Core 1.0
+  section: '1.2'
+  level: MUST
+  role: openid_provider
+  requirement: Request URI contents referenced by request_uri must be retrievable by the OP (OP fetches request_uri content).
+  quote: The Request URI contents MUST be retrievable by the Authorization Server.
+  testable: true
+  ui: false
+  notes: only if request_uri supported
+- id: oidc-core-1.2-b
+  spec: OpenID Connect Core 1.0
+  section: '1.2'
+  level: MUST
+  role: openid_provider
+  requirement: UserInfo Endpoint URL must use the https scheme.
+  quote: The UserInfo Endpoint URL MUST use the https scheme and MAY contain port, path, and query parameter components.
+  testable: true
+  ui: false
+  notes: check discovery userinfo_endpoint
+- id: oidc-core-2-a
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: REQUIRED
+  role: openid_provider
+  requirement: 'ID Token must contain iss: https URL with scheme, host, optional port/path, no query or fragment.'
+  quote: REQUIRED. Issuer Identifier for the Issuer of the response. The iss value is a case-sensitive URL using the https scheme that contains scheme, host, and optionally, port number and path components and no query or fragment components.
+  testable: true
+  ui: false
+  notes: claim iss
+- id: oidc-core-2-b
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: REQUIRED
+  role: openid_provider
+  requirement: ID Token must contain sub, a locally unique, never-reassigned identifier for the End-User.
+  quote: REQUIRED. Subject Identifier. A locally unique and never reassigned identifier within the Issuer for the End-User, which is intended to be consumed by the Client
+  testable: true
+  ui: false
+  notes: claim sub; stability across logins testable
+- id: oidc-core-2-c
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: MUST NOT
+  role: openid_provider
+  requirement: sub value must not exceed 255 ASCII characters.
+  quote: It MUST NOT exceed 255 ASCII [RFC20] characters in length.
+  testable: true
+  ui: false
+  notes: claim sub
+- id: oidc-core-2-d
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: REQUIRED
+  role: openid_provider
+  requirement: ID Token must contain aud.
+  quote: REQUIRED. Audience(s) that this ID Token is intended for.
+  testable: true
+  ui: false
+  notes: claim aud
+- id: oidc-core-2-e
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: aud must contain the RP's client_id.
+  quote: It MUST contain the OAuth 2.0 client_id of the Relying Party as an audience value.
+  testable: true
+  ui: false
+  notes: claim aud
+- id: oidc-core-2-f
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: MAY
+  role: openid_provider
+  requirement: aud may contain other audiences and may be a single string when there is one audience.
+  quote: In the common special case when there is one audience, the aud value MAY be a single case-sensitive string.
+  testable: true
+  ui: false
+  notes: 'optional feature: aud as string vs array'
+- id: oidc-core-2-g
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: REQUIRED
+  role: openid_provider
+  requirement: ID Token must contain exp (JSON number, seconds since epoch).
+  quote: REQUIRED. Expiration time on or after which the ID Token MUST NOT be accepted by the RP when performing authentication with the OP.
+  testable: true
+  ui: false
+  notes: claim exp; exp must be in the future at issuance
+- id: oidc-core-2-h
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: REQUIRED
+  role: openid_provider
+  requirement: ID Token must contain iat (JSON number, seconds since epoch).
+  quote: REQUIRED. Time at which the JWT was issued.
+  testable: true
+  ui: false
+  notes: claim iat
+- id: oidc-core-2-i
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: REQUIRED
+  role: openid_provider
+  requirement: ID Token must contain auth_time when max_age was requested or auth_time requested as Essential Claim; otherwise optional.
+  quote: When a max_age request is made or when auth_time is requested as an Essential Claim, then this Claim is REQUIRED; otherwise, its inclusion is OPTIONAL.
+  testable: true
+  ui: false
+  notes: claim auth_time
+- id: oidc-core-2-j
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: If nonce present in the Authentication Request, the OP must include nonce claim in ID Token with identical value.
+  quote: If present in the Authentication Request, Authorization Servers MUST include a nonce Claim in the ID Token with the Claim Value being the nonce value sent in the Authentication Request.
+  testable: true
+  ui: false
+  notes: claim nonce
+- id: oidc-core-2-k
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: SHOULD
+  role: openid_provider
+  requirement: OP should perform no other processing on nonce values (pass through unmodified).
+  quote: Authorization Servers SHOULD perform no other processing on nonce values used.
+  testable: true
+  ui: false
+  notes: claim nonce; test with unusual characters
+- id: oidc-core-2-l
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: ID Token may contain acr claim.
+  quote: OPTIONAL. Authentication Context Class Reference.
+  testable: true
+  ui: false
+  notes: claim acr
+- id: oidc-core-2-m
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: SHOULD NOT
+  role: openid_provider
+  requirement: Authentication with acr level 0 should not authorize access to resources of monetary value.
+  quote: Authentications with level 0 SHOULD NOT be used to authorize access to any resource of any monetary value.
+  testable: false
+  ui: false
+  notes: policy
+- id: oidc-core-2-n
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: SHOULD
+  role: openid_provider
+  requirement: acr value should be an absolute URI or RFC 6711 registered name.
+  quote: An absolute URI or an RFC 6711 [RFC6711] registered name SHOULD be used as the acr value; registered names MUST NOT be used with a different meaning than that which is registered.
+  testable: true
+  ui: false
+  notes: claim acr format
+- id: oidc-core-2-o
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Registered acr names must not be used with a different meaning than registered.
+  quote: registered names MUST NOT be used with a different meaning than that which is registered.
+  testable: false
+  ui: false
+  notes: semantic; not mechanically testable
+- id: oidc-core-2-p
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: ID Token may contain amr claim (JSON array of strings).
+  quote: OPTIONAL. Authentication Methods References. JSON array of strings that are identifiers for authentication methods used in the authentication.
+  testable: true
+  ui: false
+  notes: claim amr; if present must be array
+- id: oidc-core-2-q
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: SHOULD
+  role: openid_provider
+  requirement: amr values should come from the IANA Authentication Method Reference Values registry.
+  quote: Values used in the amr Claim SHOULD be from those registered in the IANA Authentication Method Reference Values registry [IANA.AMR] established by [RFC8176]
+  testable: true
+  ui: false
+  notes: claim amr
+- id: oidc-core-2-r
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: ID Token may contain azp claim.
+  quote: OPTIONAL. Authorized party - the party to which the ID Token was issued.
+  testable: true
+  ui: false
+  notes: claim azp
+- id: oidc-core-2-s
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: If azp present, it must contain the Client ID of the authorized party.
+  quote: If present, it MUST contain the OAuth 2.0 Client ID of this party.
+  testable: true
+  ui: false
+  notes: claim azp
+- id: oidc-core-2-t
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: MAY
+  role: openid_provider
+  requirement: ID Tokens may contain other claims.
+  quote: ID Tokens MAY contain other Claims.
+  testable: true
+  ui: false
+  notes: optional
+- id: oidc-core-2-u
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: ID Tokens must be signed using JWS.
+  quote: ID Tokens MUST be signed using JWS [JWS] and optionally both signed and then encrypted using JWS [JWS] and JWE [JWE] respectively
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-2-v
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: Encrypted ID Tokens must be signed then encrypted (Nested JWT).
+  quote: If the ID Token is encrypted, it MUST be signed then encrypted, with the result being a Nested JWT, as defined in [JWT].
+  testable: true
+  ui: false
+  notes: only if ID Token encryption supported
+- id: oidc-core-2-w
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: MUST NOT
+  role: openid_provider
+  requirement: ID Tokens must not use alg none unless no ID Token is returned from the authorization endpoint and the client registered for none.
+  quote: ID Tokens MUST NOT use none as the alg value unless the Response Type used returns no ID Token from the Authorization Endpoint (such as when using the Authorization Code Flow) and the Client explicitly requested the use of none at Registration time.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-2-x
+  spec: OpenID Connect Core 1.0
+  section: '2'
+  level: SHOULD NOT
+  role: openid_provider
+  requirement: ID Tokens should not use x5u, x5c, jku, or jwk JOSE header parameters.
+  quote: ID Tokens SHOULD NOT use the JWS or JWE x5u, x5c, jku, or jwk Header Parameter fields.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-3.1.2-a
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2
+  level: MUST
+  role: openid_provider
+  requirement: Authorization endpoint communication must use TLS.
+  quote: Communication with the Authorization Endpoint MUST utilize TLS.
+  testable: true
+  ui: false
+  notes: deployment; testable as https scheme in discovery / http rejected
+- id: oidc-core-3.1.2.1-a
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: MUST
+  role: openid_provider
+  requirement: Authorization endpoint must support both HTTP GET and POST.
+  quote: Authorization Servers MUST support the use of the HTTP GET and POST methods defined in RFC 7231 [RFC7231] at the Authorization Endpoint.
+  testable: true
+  ui: true
+  notes: POST uses form serialization
+- id: oidc-core-3.1.2.1-b
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: MUST
+  role: openid_provider
+  requirement: OP must require redirect_uri to exactly match (simple string comparison) a pre-registered redirect URI.
+  quote: This URI MUST exactly match one of the Redirection URI values for the Client pre-registered at the OpenID Provider, with the matching performed as described in Section 6.2.1 of [RFC3986] (Simple String Comparison).
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement
+- id: oidc-core-3.1.2.1-c
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: SHOULD
+  role: openid_provider
+  requirement: Redirect URIs for code flow should use https; http only for confidential clients if OP allows, or loopback for native apps.
+  quote: When using this flow, the Redirection URI SHOULD use the https scheme; however, it MAY use the http scheme, provided that the Client Type is confidential, as defined in Section 2.1 of OAuth 2.0, and provided the OP allows the use of http Redirection URIs in this case.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; registration-time check
+- id: oidc-core-3.1.2.1-d
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: MAY
+  role: openid_provider
+  requirement: OP may permit http loopback redirect URIs for native apps and custom schemes.
+  quote: Also, if the Client is a native application, it MAY use the http scheme with localhost or the IP loopback literals 127.0.0.1 or [::1] as the hostname.
+  testable: true
+  ui: false
+  notes: 'optional feature: native loopback / private-use scheme redirects'
+- id: oidc-core-3.1.2.1-e
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: OPTIONAL
+  role: openid_provider
+  requirement: OP may support the response_mode request parameter.
+  quote: OPTIONAL. Informs the Authorization Server of the mechanism to be used for returning parameters from the Authorization Endpoint.
+  testable: true
+  ui: false
+  notes: 'optional feature: response_mode'
+- id: oidc-core-3.1.2.1-f
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: SHOULD
+  role: openid_provider
+  requirement: 'display=page: OP should render full page UI (default).'
+  quote: The Authorization Server SHOULD display the authentication and consent UI consistent with a full User Agent page view.
+  testable: true
+  ui: true
+  notes: 'optional feature: display'
+- id: oidc-core-3.1.2.1-g
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: SHOULD
+  role: openid_provider
+  requirement: 'display=popup: OP should render popup-sized UI.'
+  quote: The Authorization Server SHOULD display the authentication and consent UI consistent with a popup User Agent window.
+  testable: true
+  ui: true
+  notes: 'optional feature: display'
+- id: oidc-core-3.1.2.1-h
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: SHOULD
+  role: openid_provider
+  requirement: 'display=touch: OP should render touch-oriented UI.'
+  quote: The Authorization Server SHOULD display the authentication and consent UI consistent with a device that leverages a touch interface.
+  testable: true
+  ui: true
+  notes: 'optional feature: display'
+- id: oidc-core-3.1.2.1-i
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: SHOULD
+  role: openid_provider
+  requirement: 'display=wap: OP should render feature-phone UI.'
+  quote: The Authorization Server SHOULD display the authentication and consent UI consistent with a "feature phone" type display.
+  testable: true
+  ui: true
+  notes: 'optional feature: display'
+- id: oidc-core-3.1.2.1-j
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: MAY
+  role: openid_provider
+  requirement: OP may return an error or ignore unknown display values.
+  quote: If an OP receives a display value outside the set defined above that it does not understand, it MAY return an error or it MAY ignore it
+  testable: true
+  ui: false
+  notes: record behaviour
+- id: oidc-core-3.1.2.1-k
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: MUST NOT
+  role: openid_provider
+  requirement: 'prompt=none: OP must not display any authentication or consent UI.'
+  quote: The Authorization Server MUST NOT display any authentication or consent user interface pages.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-3.1.2.1-l
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: SHOULD
+  role: openid_provider
+  requirement: 'prompt=login: OP should prompt the End-User for reauthentication.'
+  quote: The Authorization Server SHOULD prompt the End-User for reauthentication.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-3.1.2.1-m
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: MUST
+  role: openid_provider
+  requirement: 'prompt=login: if OP cannot reauthenticate, it must return an error (typically login_required).'
+  quote: If it cannot reauthenticate the End-User, it MUST return an error, typically login_required.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-3.1.2.1-n
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: SHOULD
+  role: openid_provider
+  requirement: 'prompt=consent: OP should prompt for consent before returning information.'
+  quote: The Authorization Server SHOULD prompt the End-User for consent before returning information to the Client.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-3.1.2.1-o
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: MUST
+  role: openid_provider
+  requirement: 'prompt=consent: if OP cannot obtain consent, it must return an error (typically consent_required).'
+  quote: If it cannot obtain consent, it MUST return an error, typically consent_required.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-3.1.2.1-p
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: SHOULD
+  role: openid_provider
+  requirement: 'prompt=select_account: OP should prompt the End-User to select an account.'
+  quote: The Authorization Server SHOULD prompt the End-User to select a user account.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-3.1.2.1-q
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: MUST
+  role: openid_provider
+  requirement: 'prompt=select_account: if no selection can be obtained, OP must return an error (typically account_selection_required).'
+  quote: If it cannot obtain an account selection choice made by the End-User, it MUST return an error, typically account_selection_required.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-3.1.2.1-r
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: MAY
+  role: openid_provider
+  requirement: OP may return an error or ignore unknown prompt values.
+  quote: If an OP receives a prompt value outside the set defined above that it does not understand, it MAY return an error or it MAY ignore it
+  testable: true
+  ui: false
+  notes: 'record behaviour; note: prompt containing none with any other value returns an error (non-BCP14 text)'
+- id: oidc-core-3.1.2.1-s
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: MUST
+  role: openid_provider
+  requirement: 'max_age: if elapsed time since last active authentication exceeds max_age, OP must attempt to actively re-authenticate.'
+  quote: If the elapsed time is greater than this value, the OP MUST attempt to actively re-authenticate the End-User.
+  testable: true
+  ui: true
+  notes: max_age=0 equivalent to prompt=login
+- id: oidc-core-3.1.2.1-t
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: MUST
+  role: openid_provider
+  requirement: When max_age is used, the returned ID Token must include auth_time.
+  quote: When max_age is used, the ID Token returned MUST include an auth_time Claim Value.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-3.1.2.1-u
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: SHOULD NOT
+  role: openid_provider
+  requirement: Unsupported ui_locales should not cause an error.
+  quote: An error SHOULD NOT result if some or all of the requested locales are not supported by the OpenID Provider.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-3.1.2.1-v
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: MUST
+  role: openid_provider
+  requirement: 'id_token_hint: if the identified End-User is not logged in (and not logged in as result of request), OP must return an error such as login_required.'
+  quote: If the End-User identified by the ID Token is already logged in or is logged in as a result of the request (with the OP possibly evaluating other information beyond the ID Token in this decision), then the Authorization Server returns a positive response; otherwise, it MUST return an error, such as login_required.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-3.1.2.1-w
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: MAY
+  role: openid_provider
+  requirement: OP may return invalid_request when prompt=none is used without id_token_hint.
+  quote: When possible, an id_token_hint SHOULD be present when prompt=none is used and an invalid_request error MAY be returned if it is not
+  testable: true
+  ui: false
+  notes: record behaviour
+- id: oidc-core-3.1.2.1-x
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: SHOULD
+  role: openid_provider
+  requirement: OP should respond successfully to prompt=none when possible even without id_token_hint.
+  quote: however, the server SHOULD respond successfully when possible, even if it is not present.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-3.1.2.1-y
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: OPTIONAL
+  role: openid_provider
+  requirement: OP may support login_hint (use at OP's discretion), including phone number format.
+  quote: OPTIONAL. Hint to the Authorization Server about the login identifier the End-User might use to log in (if necessary).
+  testable: true
+  ui: true
+  notes: 'optional feature: login_hint'
+- id: oidc-core-3.1.2.1-z
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.1
+  level: OPTIONAL
+  role: openid_provider
+  requirement: OP may support acr_values; satisfied class returned in acr claim (Voluntary Claim).
+  quote: OPTIONAL. Requested Authentication Context Class Reference values.
+  testable: true
+  ui: false
+  notes: 'optional feature: acr_values'
+- id: oidc-core-3.1.2.2-a
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.2
+  level: MUST
+  role: openid_provider
+  requirement: OP must validate the authentication request per the listed steps.
+  quote: 'The Authorization Server MUST validate the request received as follows:'
+  testable: true
+  ui: false
+  notes: umbrella; see following entries
+- id: oidc-core-3.1.2.2-b
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.2
+  level: MUST
+  role: openid_provider
+  requirement: OP must validate all OAuth 2.0 parameters according to OAuth 2.0.
+  quote: The Authorization Server MUST validate all the OAuth 2.0 parameters according to the OAuth 2.0 specification.
+  testable: true
+  ui: false
+  notes: e.g. unknown client_id, unsupported response_type
+- id: oidc-core-3.1.2.2-c
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.2
+  level: MUST
+  role: openid_provider
+  requirement: OP must verify scope is present and contains openid (otherwise not an OIDC request, no ID Token).
+  quote: Verify that a scope parameter is present and contains the openid scope value.
+  testable: true
+  ui: false
+  notes: list item under the MUST umbrella
+- id: oidc-core-3.1.2.2-d
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.2
+  level: MUST
+  role: openid_provider
+  requirement: OP must verify all REQUIRED parameters are present and conform (e.g. redirect_uri, response_type, client_id).
+  quote: The Authorization Server MUST verify that all the REQUIRED parameters are present and their usage conforms to this specification.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-3.1.2.2-e
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.2
+  level: MUST
+  role: openid_provider
+  requirement: If sub is requested with a specific value, OP must only respond positively if that End-User has an active session or authenticates.
+  quote: If the sub (subject) Claim is requested with a specific value for the ID Token, the Authorization Server MUST only send a positive response if the End-User identified by that sub value has an active session with the Authorization Server or has been Authenticated as a result of the request.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-3.1.2.2-f
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.2
+  level: MUST NOT
+  role: openid_provider
+  requirement: OP must not reply with an ID Token or Access Token for a different user than the requested sub.
+  quote: The Authorization Server MUST NOT reply with an ID Token or Access Token for a different user, even if they have an active session with the Authorization Server.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-3.1.2.2-g
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.2
+  level: MUST
+  role: openid_provider
+  requirement: OP must validate that it issued the ID Token passed in id_token_hint.
+  quote: When an id_token_hint is present, the OP MUST validate that it was the issuer of the ID Token.
+  testable: true
+  ui: false
+  notes: foreign-issuer / tampered hint must be rejected
+- id: oidc-core-3.1.2.2-h
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.2
+  level: SHOULD
+  role: openid_provider
+  requirement: OP should accept expired id_token_hint when the RP has a current or recent session.
+  quote: The OP SHOULD accept ID Tokens when the RP identified by the ID Token has a current session or had a recent session at the OP, even when the exp time has passed.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-3.1.2.2-i
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.2
+  level: SHOULD
+  role: openid_provider
+  requirement: OP should ignore unrecognized request parameters.
+  quote: As specified in OAuth 2.0 [RFC6749], Authorization Servers SHOULD ignore unrecognized request parameters.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-3.1.2.2-j
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.2
+  level: MUST
+  role: openid_provider
+  requirement: On any validation error, OP must return an error response per 3.1.2.6.
+  quote: If the Authorization Server encounters any error, it MUST return an error response, per Section 3.1.2.6 (Authentication Error Response).
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-3.1.2.3-a
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.3
+  level: MUST
+  role: openid_provider
+  requirement: OP must attempt to authenticate the End-User when not already authenticated.
+  quote: 'The Authorization Server MUST attempt to Authenticate the End-User in the following cases:'
+  testable: true
+  ui: true
+  notes: 'case: End-User not already Authenticated'
+- id: oidc-core-3.1.2.3-b
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.3
+  level: MUST
+  role: openid_provider
+  requirement: 'prompt=login: OP must reauthenticate even if the End-User is already authenticated.'
+  quote: In this case, the Authorization Server MUST reauthenticate the End-User even if the End-User is already authenticated.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-3.1.2.3-c
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.3
+  level: MUST NOT
+  role: openid_provider
+  requirement: 'prompt=none: OP must not interact with the End-User.'
+  quote: 'The Authorization Server MUST NOT interact with the End-User in the following case:'
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-3.1.2.3-d
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.3
+  level: MUST
+  role: openid_provider
+  requirement: 'prompt=none: OP must return an error if the End-User is not authenticated / cannot be silently authenticated.'
+  quote: In this case, the Authorization Server MUST return an error if an End-User is not already Authenticated or could not be silently Authenticated.
+  testable: true
+  ui: false
+  notes: 'testable without session: expect login_required'
+- id: oidc-core-3.1.2.3-e
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.3
+  level: MUST
+  role: openid_provider
+  requirement: OP must employ CSRF and clickjacking protections on interactive pages (RFC 6749 10.12/10.13).
+  quote: When interacting with the End-User, the Authorization Server MUST employ appropriate measures against Cross-Site Request Forgery and Clickjacking as, described in Sections 10.12 and 10.13 of OAuth 2.0 [RFC6749].
+  testable: true
+  ui: true
+  notes: check X-Frame-Options / CSP frame-ancestors, CSRF tokens on login/consent forms
+- id: oidc-core-3.1.2.4-a
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.4
+  level: MUST
+  role: openid_provider
+  requirement: OP must obtain an authorization decision before releasing information to the RP.
+  quote: Once the End-User is authenticated, the Authorization Server MUST obtain an authorization decision before releasing information to the Relying Party.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-3.1.2.4-b
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.4
+  level: MAY
+  role: openid_provider
+  requirement: Consent may be interactive or established via conditions/prior administrative consent.
+  quote: When permitted by the request parameters used, this MAY be done through an interactive dialogue with the End-User that makes it clear what is being consented to or by establishing consent via conditions for processing the request or other means (for example, via previous administrative consent).
+  testable: true
+  ui: true
+  notes: 'optional feature: pre-consented clients'
+- id: oidc-core-3.1.2.5-a
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.5
+  level: MUST
+  role: openid_provider
+  requirement: 'Code flow: authorization response must return RFC 6749 4.1.2 parameters as query parameters on redirect_uri unless another response_mode was requested.'
+  quote: When using the Authorization Code Flow, the Authorization Response MUST return the parameters defined in Section 4.1.2 of OAuth 2.0 [RFC6749] by adding them as query parameters to the redirect_uri specified in the Authorization Request using the application/x-www-form-urlencoded format, unless a different Response Mode was specified.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-3.1.2.6-a
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.6
+  level: SHOULD NOT
+  role: openid_provider
+  requirement: Error redirects should not include parameters other than error, error_description, error_uri, state.
+  quote: Other parameters SHOULD NOT be returned.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-3.1.2.6-b
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.6
+  level: MUST NOT
+  role: openid_provider
+  requirement: If redirect_uri is invalid, OP must not redirect the User Agent to it.
+  quote: If the Redirection URI is invalid, the Authorization Server MUST NOT redirect the User Agent to the invalid Redirection URI.
+  testable: true
+  ui: false
+  notes: open-redirect check
+- id: oidc-core-3.1.2.6-c
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.6
+  level: MAY
+  role: openid_provider
+  requirement: OP may return interaction_required when prompt=none cannot complete without UI.
+  quote: This error MAY be returned when the prompt parameter value in the Authentication Request is none, but the Authentication Request cannot be completed without displaying a user interface for End-User interaction.
+  testable: true
+  ui: false
+  notes: 'error code catalogue: interaction_required / login_required / account_selection_required / consent_required'
+- id: oidc-core-3.1.2.6-d
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.6
+  level: MAY
+  role: openid_provider
+  requirement: OP may return login_required when prompt=none cannot complete without authentication UI.
+  quote: This error MAY be returned when the prompt parameter value in the Authentication Request is none, but the Authentication Request cannot be completed without displaying a user interface for End-User authentication.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-3.1.2.6-e
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.6
+  level: MAY
+  role: openid_provider
+  requirement: OP may return account_selection_required when prompt=none cannot complete without account selection UI.
+  quote: This error MAY be returned when the prompt parameter value in the Authentication Request is none, but the Authentication Request cannot be completed without displaying a user interface to prompt for a session to use.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-3.1.2.6-f
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.6
+  level: MAY
+  role: openid_provider
+  requirement: OP may return consent_required when prompt=none cannot complete without consent UI.
+  quote: This error MAY be returned when the prompt parameter value in the Authentication Request is none, but the Authentication Request cannot be completed without displaying a user interface for End-User consent.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-3.1.2.6-g
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.6
+  level: REQUIRED
+  role: openid_provider
+  requirement: Error response must include error parameter.
+  quote: REQUIRED. Error code.
+  testable: true
+  ui: false
+  notes: param error
+- id: oidc-core-3.1.2.6-h
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.6
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Error response may include error_description (ASCII) and error_uri.
+  quote: OPTIONAL. Human-readable ASCII encoded text description of the error.
+  testable: true
+  ui: false
+  notes: param error_description / error_uri
+- id: oidc-core-3.1.2.6-i
+  spec: OpenID Connect Core 1.0
+  section: 3.1.2.6
+  level: REQUIRED
+  role: openid_provider
+  requirement: Error response must include state if the request included state, set to the received value.
+  quote: REQUIRED if the Authorization Request included the state parameter.
+  testable: true
+  ui: false
+  notes: param state
+- id: oidc-core-3.1.3-a
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3
+  level: MUST
+  role: openid_provider
+  requirement: Token endpoint communication must use TLS.
+  quote: Communication with the Token Endpoint MUST utilize TLS.
+  testable: true
+  ui: false
+  notes: deployment; testable as https scheme in discovery
+- id: oidc-core-3.1.3.1-a
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.1
+  level: MUST
+  role: openid_provider
+  requirement: OP must require confidential clients to authenticate at the token endpoint using their registered authentication method.
+  quote: If the Client is a Confidential Client, then it MUST authenticate to the Token Endpoint using the authentication method registered for its client_id, as described in Section 9 (Client Authentication).
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; use of a non-registered auth method must be rejected
+- id: oidc-core-3.1.3.2-a
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.2
+  level: MUST
+  role: openid_provider
+  requirement: OP must validate the token request per the listed steps.
+  quote: 'The Authorization Server MUST validate the Token Request as follows:'
+  testable: true
+  ui: false
+  notes: umbrella; see following entries
+- id: oidc-core-3.1.3.2-b
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.2
+  level: MUST
+  role: openid_provider
+  requirement: 'Token request validation: authenticate the client if it was issued credentials or uses another auth method.'
+  quote: Authenticate the Client if it was issued Client Credentials or if it uses another Client Authentication method, per Section 9 (Client Authentication).
+  testable: true
+  ui: false
+  notes: list item under MUST umbrella
+- id: oidc-core-3.1.3.2-c
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.2
+  level: MUST
+  role: openid_provider
+  requirement: 'Token request validation: ensure the authorization code was issued to the authenticated client.'
+  quote: Ensure the Authorization Code was issued to the authenticated Client.
+  testable: true
+  ui: false
+  notes: list item under MUST umbrella; code theft across clients
+- id: oidc-core-3.1.3.2-d
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.2
+  level: MUST
+  role: openid_provider
+  requirement: 'Token request validation: verify the authorization code is valid (exists, unexpired).'
+  quote: Verify that the Authorization Code is valid.
+  testable: true
+  ui: false
+  notes: list item under MUST umbrella
+- id: oidc-core-3.1.3.2-e
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.2
+  level: MUST
+  role: openid_provider
+  requirement: 'Token request validation: if possible, verify the authorization code has not been previously used.'
+  quote: If possible, verify that the Authorization Code has not been previously used.
+  testable: true
+  ui: false
+  notes: list item under MUST umbrella ('if possible'); see also 16.11 and RFC 6749 4.1.2
+- id: oidc-core-3.1.3.2-f
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.2
+  level: MUST
+  role: openid_provider
+  requirement: 'Token request validation: ensure redirect_uri is identical to that in the initial authorization request.'
+  quote: Ensure that the redirect_uri parameter value is identical to the redirect_uri parameter value that was included in the initial Authorization Request.
+  testable: true
+  ui: false
+  notes: list item under MUST umbrella
+- id: oidc-core-3.1.3.2-g
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.2
+  level: MAY
+  role: openid_provider
+  requirement: If redirect_uri is omitted and only one is registered, OP may error or proceed.
+  quote: If the redirect_uri parameter value is not present when there is only one registered redirect_uri value, the Authorization Server MAY return an error (since the Client should have included the parameter) or MAY proceed without an error (since OAuth 2.0 permits the parameter to be omitted in this case).
+  testable: true
+  ui: false
+  notes: record behaviour
+- id: oidc-core-3.1.3.2-h
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.2
+  level: MUST
+  role: openid_provider
+  requirement: 'Token request validation: verify the code was issued in response to an OpenID Connect request (so ID Token is returned).'
+  quote: Verify that the Authorization Code used was issued in response to an OpenID Connect Authentication Request (so that an ID Token will be returned from the Token Endpoint).
+  testable: true
+  ui: false
+  notes: list item under MUST umbrella; code from non-openid request yields no id_token
+- id: oidc-core-3.1.3.3-a
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.3
+  level: MUST
+  role: openid_provider
+  requirement: token_type must be Bearer unless another type was negotiated with the client.
+  quote: The OAuth 2.0 token_type response parameter value MUST be Bearer, as specified in OAuth 2.0 Bearer Token Usage [RFC6750], unless another Token Type has been negotiated with the Client.
+  testable: true
+  ui: false
+  notes: DPoP-bound tokens use token_type DPoP (negotiated)
+- id: oidc-core-3.1.3.3-b
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.3
+  level: SHOULD
+  role: openid_provider
+  requirement: OP should support the Bearer token type.
+  quote: Servers SHOULD support the Bearer Token Type; use of other Token Types is outside the scope of this specification.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-3.1.3.3-c
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.3
+  level: MUST
+  role: openid_provider
+  requirement: Successful token response to an OIDC code grant must include id_token.
+  quote: 'In addition to the response parameters specified by OAuth 2.0, the following parameters MUST be included in the response:'
+  testable: true
+  ui: false
+  notes: 'parameter: id_token; response is application/json'
+- id: oidc-core-3.1.3.3-d
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.3
+  level: MUST
+  role: openid_provider
+  requirement: 'Token responses containing tokens/secrets must include Cache-Control: no-store.'
+  quote: 'All Token Responses that contain tokens, secrets, or other sensitive information MUST include the following HTTP response header fields and values:'
+  testable: true
+  ui: false
+  notes: 'header Cache-Control: no-store'
+- id: oidc-core-3.1.3.6-a
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.6
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Code flow ID Token may include at_hash; if present it must be base64url(left half of hash(access_token)) with alg's hash.
+  quote: OPTIONAL. Access Token hash value. Its value is the base64url encoding of the left-most half of the hash of the octets of the ASCII representation of the access_token value, where the hash algorithm used is the hash algorithm used in the alg Header Parameter of the ID Token's JOSE Header.
+  testable: true
+  ui: false
+  notes: if present, value correctness is testable
+- id: oidc-core-3.1.3.7-a
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.7
+  level: MUST
+  role: openid_provider
+  requirement: iss in ID Token must exactly match the OP Issuer Identifier (from Discovery).
+  quote: The Issuer Identifier for the OpenID Provider (which is typically obtained during Discovery) MUST exactly match the value of the iss (issuer) Claim.
+  testable: true
+  ui: false
+  notes: RP-side validation rule; OP must issue tokens that pass it
+- id: oidc-core-3.1.3.7-b
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.7
+  level: MUST
+  role: openid_provider
+  requirement: ID Token signature must verify using keys provided by the Issuer (published JWKS).
+  quote: The Client MUST use the keys provided by the Issuer.
+  testable: true
+  ui: false
+  notes: RP-side validation rule; OP must issue tokens that pass it
+- id: oidc-core-3.1.3.7-c
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.7
+  level: SHOULD
+  role: openid_provider
+  requirement: ID Token alg should be RS256 default or the client's registered id_token_signed_response_alg.
+  quote: The alg value SHOULD be the default of RS256 or the algorithm sent by the Client in the id_token_signed_response_alg parameter during Registration.
+  testable: true
+  ui: false
+  notes: RP-side validation rule; OP must issue tokens that pass it
+- id: oidc-core-3.1.3.7-d
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.7
+  level: MUST
+  role: openid_provider
+  requirement: MAC-signed ID Tokens (HS256/384/512) must be keyed with the UTF-8 octets of the client_secret of the aud client.
+  quote: If the JWT alg Header Parameter uses a MAC based algorithm such as HS256, HS384, or HS512, the octets of the UTF-8 [RFC3629] representation of the client_secret corresponding to the client_id contained in the aud (audience) Claim are used as the key to validate the signature.
+  testable: true
+  ui: false
+  notes: RP-side validation rule; OP must issue tokens that pass it; level implied (descriptive); only if HS* supported
+- id: oidc-core-3.1.3.7-e
+  spec: OpenID Connect Core 1.0
+  section: 3.1.3.7
+  level: SHOULD
+  role: openid_provider
+  requirement: If encryption was negotiated at registration, OP must encrypt the ID Token (RP should reject unencrypted).
+  quote: If encryption was negotiated with the OP at Registration time and the ID Token is not encrypted, the RP SHOULD reject it.
+  testable: true
+  ui: false
+  notes: RP-side validation rule; OP must issue tokens that pass it; only if ID Token encryption supported
+- id: oidc-core-3.2.2.1-a
+  spec: OpenID Connect Core 1.0
+  section: 3.2.2.1
+  level: MUST NOT
+  role: openid_provider
+  requirement: 'Implicit flow: OP must reject http redirect URIs unless native app loopback.'
+  quote: When using this flow, the Redirection URI MUST NOT use the http scheme unless the Client is a native application, in which case it MAY use the http scheme with localhost or the IP loopback literals 127.0.0.1 or [::1] as the hostname.
+  testable: true
+  ui: false
+  notes: 'excluded: OAuth 2.1 (implicit flow: response_type id_token / id_token token); OP enforcement of client requirement'
+- id: oidc-core-3.2.2.1-b
+  spec: OpenID Connect Core 1.0
+  section: 3.2.2.1
+  level: REQUIRED
+  role: openid_provider
+  requirement: 'Implicit flow: nonce is required; OP must reject requests without nonce.'
+  quote: REQUIRED. String value used to associate a Client session with an ID Token, and to mitigate replay attacks.
+  testable: true
+  ui: false
+  notes: 'excluded: OAuth 2.1 (implicit flow: response_type id_token / id_token token); OP enforcement of client requirement'
+- id: oidc-core-3.2.2.5-a
+  spec: OpenID Connect Core 1.0
+  section: 3.2.2.5
+  level: MUST
+  role: openid_provider
+  requirement: 'Implicit flow: token_type must be Bearer or a negotiated type.'
+  quote: The value MUST be Bearer or another token_type value that the Client has negotiated with the Authorization Server.
+  testable: true
+  ui: true
+  notes: 'excluded: OAuth 2.1 (implicit flow: response_type id_token / id_token token)'
+- id: oidc-core-3.2.2.5-b
+  spec: OpenID Connect Core 1.0
+  section: 3.2.2.5
+  level: REQUIRED
+  role: openid_provider
+  requirement: 'Implicit flow: authorization response must include id_token.'
+  quote: REQUIRED. ID Token.
+  testable: true
+  ui: true
+  notes: 'excluded: OAuth 2.1 (implicit flow: response_type id_token / id_token token)'
+- id: oidc-core-3.2.2.5-c
+  spec: OpenID Connect Core 1.0
+  section: 3.2.2.5
+  level: REQUIRED
+  role: openid_provider
+  requirement: 'Implicit flow: response must include state if present in the request.'
+  quote: REQUIRED if the state parameter is present in the Authorization Request.
+  testable: true
+  ui: true
+  notes: 'excluded: OAuth 2.1 (implicit flow: response_type id_token / id_token token)'
+- id: oidc-core-3.2.2.6-a
+  spec: OpenID Connect Core 1.0
+  section: 3.2.2.6
+  level: MUST
+  role: openid_provider
+  requirement: 'Implicit flow: error responses must be returned in the fragment unless a different response_mode was specified.'
+  quote: Whenever Error Response parameters are returned, such as when End-User denies the authorization or the End-User authentication fails, the Authorization Server MUST return the error Authorization Response in the fragment component of the Redirection URI, as defined in Section 4.2.2.1 of OAuth 2.0 [RFC6749] and OAuth 2.0 Multiple Response Type Encoding Practices [OAuth.Responses], unless a different Response Mode was specified.
+  testable: true
+  ui: true
+  notes: 'excluded: OAuth 2.1 (implicit flow: response_type id_token / id_token token); same sentence in 3.3.2.6 for hybrid'
+- id: oidc-core-3.2.2.9-a
+  spec: OpenID Connect Core 1.0
+  section: 3.2.2.9
+  level: MUST
+  role: openid_provider
+  requirement: at_hash must equal base64url(left half of hash(access_token)).
+  quote: The value of at_hash in the ID Token MUST match the value produced in the previous step.
+  testable: true
+  ui: true
+  notes: 'excluded: OAuth 2.1 (implicit flow: response_type id_token / id_token token); RP-side validation rule; OP must issue tokens that pass it'
+- id: oidc-core-3.2.2.10-a
+  spec: OpenID Connect Core 1.0
+  section: 3.2.2.10
+  level: REQUIRED
+  role: openid_provider
+  requirement: 'Implicit flow: ID Token must contain nonce.'
+  quote: Use of the nonce Claim is REQUIRED for this flow.
+  testable: true
+  ui: true
+  notes: 'excluded: OAuth 2.1 (implicit flow: response_type id_token / id_token token)'
+- id: oidc-core-3.2.2.10-b
+  spec: OpenID Connect Core 1.0
+  section: 3.2.2.10
+  level: REQUIRED
+  role: openid_provider
+  requirement: 'Implicit flow: at_hash required when ID Token issued with access_token (id_token token); not used for id_token.'
+  quote: If the ID Token is issued from the Authorization Endpoint with an access_token value, which is the case for the response_type value id_token token, this is REQUIRED; it MAY NOT be used when no Access Token is issued, which is the case for the response_type value id_token.
+  testable: true
+  ui: true
+  notes: 'excluded: OAuth 2.1 (implicit flow: response_type id_token / id_token token); ''MAY NOT'' is not a BCP14 keyword'
+- id: oidc-core-3.3.2.1-a
+  spec: OpenID Connect Core 1.0
+  section: 3.3.2.1
+  level: REQUIRED
+  role: openid_provider
+  requirement: 'Hybrid flow: nonce required for code id_token and code id_token token; OP must reject requests lacking it.'
+  quote: REQUIRED if the Response Type of the request is code id_token or code id_token token and OPTIONAL when the Response Type of the request is code token.
+  testable: true
+  ui: false
+  notes: 'optional feature: hybrid flow; response types code token / code id_token token excluded: OAuth 2.1 (access token from authorization endpoint); OP enforcement of client requirement'
+- id: oidc-core-3.3.2.6-a
+  spec: OpenID Connect Core 1.0
+  section: 3.3.2.6
+  level: MUST
+  role: openid_provider
+  requirement: 'Hybrid flow: error responses must be returned in the fragment unless a different response_mode was specified.'
+  quote: Whenever Error Response parameters are returned, such as when End-User denies the authorization or the End-User authentication fails, the Authorization Server MUST return the error Authorization Response in the fragment component of the Redirection URI
+  testable: true
+  ui: true
+  notes: 'optional feature: hybrid flow; response types code token / code id_token token excluded: OAuth 2.1 (access token from authorization endpoint)'
+- id: oidc-core-3.3.2.10-a
+  spec: OpenID Connect Core 1.0
+  section: 3.3.2.10
+  level: MUST
+  role: openid_provider
+  requirement: c_hash, if present, must equal base64url(left half of hash(code)).
+  quote: The value of c_hash in the ID Token MUST match the value produced in the previous step if c_hash is present in the ID Token.
+  testable: true
+  ui: true
+  notes: 'optional feature: hybrid flow; response types code token / code id_token token excluded: OAuth 2.1 (access token from authorization endpoint); RP-side validation rule; OP must issue tokens that pass it'
+- id: oidc-core-3.3.2.11-a
+  spec: OpenID Connect Core 1.0
+  section: 3.3.2.11
+  level: MUST
+  role: openid_provider
+  requirement: 'Hybrid flow: ID Token from the authorization endpoint must include nonce if nonce was in the request.'
+  quote: If a nonce parameter is present in the Authentication Request, Authorization Servers MUST include a nonce Claim in the ID Token.
+  testable: true
+  ui: true
+  notes: 'optional feature: hybrid flow; response types code token / code id_token token excluded: OAuth 2.1 (access token from authorization endpoint)'
+- id: oidc-core-3.3.2.11-b
+  spec: OpenID Connect Core 1.0
+  section: 3.3.2.11
+  level: REQUIRED
+  role: openid_provider
+  requirement: 'Hybrid flow: at_hash required in authorization-endpoint ID Token for code id_token token.'
+  quote: If the ID Token is issued from the Authorization Endpoint with an access_token value, which is the case for the response_type value code id_token token, this is REQUIRED; otherwise, its inclusion is OPTIONAL.
+  testable: true
+  ui: true
+  notes: 'optional feature: hybrid flow; response types code token / code id_token token excluded: OAuth 2.1 (access token from authorization endpoint)'
+- id: oidc-core-3.3.2.11-c
+  spec: OpenID Connect Core 1.0
+  section: 3.3.2.11
+  level: REQUIRED
+  role: openid_provider
+  requirement: 'Hybrid flow: c_hash required in authorization-endpoint ID Token for code id_token and code id_token token.'
+  quote: If the ID Token is issued from the Authorization Endpoint with a code, which is the case for the response_type values code id_token and code id_token token, this is REQUIRED; otherwise, its inclusion is OPTIONAL.
+  testable: true
+  ui: true
+  notes: 'optional feature: hybrid flow; response types code token / code id_token token excluded: OAuth 2.1 (access token from authorization endpoint)'
+- id: oidc-core-3.3.3.6-a
+  spec: OpenID Connect Core 1.0
+  section: 3.3.3.6
+  level: MUST
+  role: openid_provider
+  requirement: 'Hybrid flow: iss and sub must be identical in the authorization-endpoint and token-endpoint ID Tokens.'
+  quote: If an ID Token is returned from both the Authorization Endpoint and from the Token Endpoint, which is the case for the response_type values code id_token and code id_token token, the iss and sub Claim Values MUST be identical in both ID Tokens.
+  testable: true
+  ui: true
+  notes: 'optional feature: hybrid flow; response types code token / code id_token token excluded: OAuth 2.1 (access token from authorization endpoint)'
+- id: oidc-core-3.3.3.6-b
+  spec: OpenID Connect Core 1.0
+  section: 3.3.3.6
+  level: SHOULD
+  role: openid_provider
+  requirement: 'Hybrid flow: authentication-event claims should be present in both ID Tokens.'
+  quote: All Claims about the Authentication event present in either SHOULD be present in both.
+  testable: true
+  ui: true
+  notes: 'optional feature: hybrid flow; response types code token / code id_token token excluded: OAuth 2.1 (access token from authorization endpoint)'
+- id: oidc-core-3.3.3.6-c
+  spec: OpenID Connect Core 1.0
+  section: 3.3.3.6
+  level: SHOULD
+  role: openid_provider
+  requirement: 'Hybrid flow: End-User claims present in both ID Tokens should have the same values.'
+  quote: If either ID Token contains Claims about the End-User, any that are present in both SHOULD have the same values in both.
+  testable: true
+  ui: true
+  notes: 'optional feature: hybrid flow; response types code token / code id_token token excluded: OAuth 2.1 (access token from authorization endpoint)'
+- id: oidc-core-3.3.3.6-d
+  spec: OpenID Connect Core 1.0
+  section: 3.3.3.6
+  level: MAY
+  role: openid_provider
+  requirement: 'Hybrid flow: OP may return fewer End-User claims from the authorization endpoint and omit at_hash/c_hash from the token-endpoint ID Token.'
+  quote: Note that the OP MAY choose to return fewer Claims about the End-User from the Authorization Endpoint, for instance, for privacy reasons.
+  testable: true
+  ui: true
+  notes: 'optional feature: hybrid flow; response types code token / code id_token token excluded: OAuth 2.1 (access token from authorization endpoint)'
+- id: oidc-core-3.3.3.8-a
+  spec: OpenID Connect Core 1.0
+  section: 3.3.3.8
+  level: MAY
+  role: openid_provider
+  requirement: 'Hybrid flow: access tokens from authorization and token endpoints may be the same or different.'
+  quote: If an Access Token is returned from both the Authorization Endpoint and from the Token Endpoint, which is the case for the response_type values code token and code id_token token, their values MAY be the same or they MAY be different.
+  testable: true
+  ui: true
+  notes: 'optional feature: hybrid flow; response types code token / code id_token token excluded: OAuth 2.1 (access token from authorization endpoint)'
+- id: oidc-core-5.1-a
+  spec: OpenID Connect Core 1.0
+  section: '5.1'
+  level: MUST
+  role: openid_provider
+  requirement: email claim value must conform to RFC 5322 addr-spec.
+  quote: End-User's preferred e-mail address. Its value MUST conform to the RFC 5322 [RFC5322] addr-spec syntax.
+  testable: true
+  ui: false
+  notes: standard claim email
+- id: oidc-core-5.1-b
+  spec: OpenID Connect Core 1.0
+  section: '5.1'
+  level: SHOULD
+  role: openid_provider
+  requirement: profile claim URL content should be about the End-User.
+  quote: URL of the End-User's profile page. The contents of this Web page SHOULD be about the End-User.
+  testable: false
+  ui: false
+  notes: data quality; not mechanically testable
+- id: oidc-core-5.1-c
+  spec: OpenID Connect Core 1.0
+  section: '5.1'
+  level: MUST
+  role: openid_provider
+  requirement: picture claim URL must refer to an image file, not a web page.
+  quote: This URL MUST refer to an image file (for example, a PNG, JPEG, or GIF image file), rather than to a Web page containing an image.
+  testable: true
+  ui: false
+  notes: standard claim picture; fetch and check content-type image/*
+- id: oidc-core-5.1-d
+  spec: OpenID Connect Core 1.0
+  section: '5.1'
+  level: SHOULD
+  role: openid_provider
+  requirement: picture should reference a profile photo suitable for display.
+  quote: Note that this URL SHOULD specifically reference a profile photo of the End-User suitable for displaying when describing the End-User, rather than an arbitrary photo taken by the End-User.
+  testable: false
+  ui: false
+  notes: data quality
+- id: oidc-core-5.1-e
+  spec: OpenID Connect Core 1.0
+  section: '5.1'
+  level: SHOULD
+  role: openid_provider
+  requirement: website claim page should contain information published by the End-User or affiliated organization.
+  quote: This Web page SHOULD contain information published by the End-User or an organization that the End-User is affiliated with.
+  testable: false
+  ui: false
+  notes: data quality
+- id: oidc-core-5.1-f
+  spec: OpenID Connect Core 1.0
+  section: '5.1'
+  level: MAY
+  role: openid_provider
+  requirement: gender may use values other than female/male; birthdate year may be 0000 or YYYY-only.
+  quote: Other values MAY be used when neither of the defined values are applicable.
+  testable: true
+  ui: false
+  notes: standard claim format flexibility
+- id: oidc-core-5.1-g
+  spec: OpenID Connect Core 1.0
+  section: '5.1'
+  level: RECOMMENDED
+  role: openid_provider
+  requirement: phone_number should use E.164 format with RFC 3966 extension syntax.
+  quote: E.164 [E.164] is RECOMMENDED as the format of this Claim
+  testable: true
+  ui: false
+  notes: standard claim phone_number
+- id: oidc-core-5.1-h
+  spec: OpenID Connect Core 1.0
+  section: '5.1'
+  level: MUST
+  role: openid_provider
+  requirement: When phone_number_verified is true, phone_number must be E.164 and extensions in RFC 3966 format.
+  quote: When true, the phone_number Claim MUST be in E.164 format and any extensions MUST be represented in RFC 3966 format.
+  testable: true
+  ui: false
+  notes: standard claim phone_number_verified
+- id: oidc-core-5.1.1-a
+  spec: OpenID Connect Core 1.0
+  section: 5.1.1
+  level: MAY
+  role: openid_provider
+  requirement: address claim may return a subset of fields, formatted only, components only, or both.
+  quote: Implementations MAY return just the full address as a single string in the formatted sub-field, or they MAY return just the individual component fields using the other sub-fields, or they MAY return both.
+  testable: true
+  ui: false
+  notes: 'optional feature: address claim'
+- id: oidc-core-5.1.1-b
+  spec: OpenID Connect Core 1.0
+  section: 5.1.1
+  level: SHOULD
+  role: openid_provider
+  requirement: If both formatted and component address fields are returned, they should represent the same address.
+  quote: If both variants are returned, they SHOULD represent the same address, with the formatted address indicating how the component fields are combined.
+  testable: true
+  ui: false
+  notes: address claim
+- id: oidc-core-5.1.2-a
+  spec: OpenID Connect Core 1.0
+  section: 5.1.2
+  level: RECOMMENDED
+  role: openid_provider
+  requirement: Additional (non-standard) claims should use collision-resistant names.
+  quote: When using such Claims, it is RECOMMENDED that collision-resistant names be used for the Claim Names, as described in the JSON Web Token (JWT) [JWT] specification.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-5.2-a
+  spec: OpenID Connect Core 1.0
+  section: '5.2'
+  level: MAY
+  role: openid_provider
+  requirement: 'OP may return claims in multiple languages/scripts using #-delimited BCP47 tags in claim names.'
+  quote: Human-readable Claim Values and Claim Values that reference human-readable values MAY be represented in multiple languages and scripts.
+  testable: true
+  ui: false
+  notes: 'optional feature: localized claims'
+- id: oidc-core-5.2-b
+  spec: OpenID Connect Core 1.0
+  section: '5.2'
+  level: RECOMMENDED
+  role: openid_provider
+  requirement: Language tags in claim names should use IANA-registered casing.
+  quote: Since Claim Names are case sensitive, it is strongly RECOMMENDED that language tag values used in Claim Names be spelled using the character case with which they are registered in the IANA "Language Subtag Registry" [IANA.Language].
+  testable: true
+  ui: false
+  notes: localized claims
+- id: oidc-core-5.2-c
+  spec: OpenID Connect Core 1.0
+  section: '5.2'
+  level: SHOULD
+  role: openid_provider
+  requirement: OP should interpret supplied language tags case-insensitively.
+  quote: However, since BCP47 language tag values are case insensitive, implementations SHOULD interpret the language tag values supplied in a case-insensitive manner.
+  testable: true
+  ui: false
+  notes: localized claims / claims_locales
+- id: oidc-core-5.2-d
+  spec: OpenID Connect Core 1.0
+  section: '5.2'
+  level: SHOULD
+  role: openid_provider
+  requirement: Language tags in claims should be only as specific as necessary.
+  quote: Per the recommendations in BCP47, language tag values for Claims SHOULD only be as specific as necessary.
+  testable: true
+  ui: false
+  notes: localized claims
+- id: oidc-core-5.2-e
+  spec: OpenID Connect Core 1.0
+  section: '5.2'
+  level: SHOULD
+  role: openid_provider
+  requirement: OP should try to match requested claim locales with claims it has (e.g. de -> de-CH).
+  quote: Where possible, OPs SHOULD try to match requested Claim locales with Claims it has.
+  testable: true
+  ui: false
+  notes: localized claims
+- id: oidc-core-5.2-f
+  spec: OpenID Connect Core 1.0
+  section: '5.2'
+  level: SHOULD NOT
+  role: openid_provider
+  requirement: Unsupported claims_locales should not cause an error.
+  quote: An error SHOULD NOT result if some or all of the requested locales are not supported by the OpenID Provider.
+  testable: true
+  ui: false
+  notes: claims_locales parameter
+- id: oidc-core-5.2-g
+  spec: OpenID Connect Core 1.0
+  section: '5.2'
+  level: RECOMMENDED
+  role: openid_provider
+  requirement: When only one language set is requested and used, OP should return claims without language tags.
+  quote: When the OP determines, either through the claims_locales parameter, or by other means, that the End-User and Client are requesting Claims in only one set of languages and scripts, it is RECOMMENDED that OPs return Claims without language tags when they employ this language and script.
+  testable: true
+  ui: false
+  notes: localized claims
+- id: oidc-core-5.3-a
+  spec: OpenID Connect Core 1.0
+  section: '5.3'
+  level: MUST
+  role: openid_provider
+  requirement: UserInfo endpoint communication must use TLS.
+  quote: Communication with the UserInfo Endpoint MUST utilize TLS.
+  testable: true
+  ui: false
+  notes: deployment; testable as https scheme
+- id: oidc-core-5.3-b
+  spec: OpenID Connect Core 1.0
+  section: '5.3'
+  level: MUST
+  role: openid_provider
+  requirement: UserInfo endpoint must support HTTP GET and POST.
+  quote: The UserInfo Endpoint MUST support the use of the HTTP GET and HTTP POST methods defined in RFC 7231 [RFC7231].
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-5.3-c
+  spec: OpenID Connect Core 1.0
+  section: '5.3'
+  level: MUST
+  role: openid_provider
+  requirement: UserInfo endpoint must accept access tokens per RFC 6750 bearer usage.
+  quote: The UserInfo Endpoint MUST accept Access Tokens as OAuth 2.0 Bearer Token Usage [RFC6750].
+  testable: true
+  ui: false
+  notes: Authorization header; form body for POST; RFC 6750 error responses on invalid token
+- id: oidc-core-5.3-d
+  spec: OpenID Connect Core 1.0
+  section: '5.3'
+  level: SHOULD
+  role: openid_provider
+  requirement: UserInfo endpoint should support CORS for browser-based clients.
+  quote: The UserInfo Endpoint SHOULD support the use of Cross-Origin Resource Sharing (CORS) [CORS] and/or other methods as appropriate to enable JavaScript Clients and other Browser-Based Clients to access it.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-5.3.1-a
+  spec: OpenID Connect Core 1.0
+  section: 5.3.1
+  level: MUST
+  role: openid_provider
+  requirement: UserInfo endpoint must accept only access tokens obtained from an OpenID Connect request, sent as bearer tokens.
+  quote: The Access Token obtained from an OpenID Connect Authentication Request MUST be sent as a Bearer Token, per Section 2 of OAuth 2.0 Bearer Token Usage [RFC6750].
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; token without openid scope should be rejected (insufficient_scope)
+- id: oidc-core-5.3.2-a
+  spec: OpenID Connect Core 1.0
+  section: 5.3.2
+  level: MUST
+  role: openid_provider
+  requirement: UserInfo claims must be returned as members of a JSON object unless signed/encrypted response was registered.
+  quote: The UserInfo Claims MUST be returned as the members of a JSON object unless a signed or encrypted response was requested during Client Registration.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-5.3.2-b
+  spec: OpenID Connect Core 1.0
+  section: 5.3.2
+  level: MAY
+  role: openid_provider
+  requirement: OP may elect not to return some requested claims (not an error).
+  quote: For privacy reasons, OpenID Providers MAY elect to not return values for some requested Claims.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-5.3.2-c
+  spec: OpenID Connect Core 1.0
+  section: 5.3.2
+  level: SHOULD
+  role: openid_provider
+  requirement: Claims not returned should be omitted from the JSON object.
+  quote: If a Claim is not returned, that Claim Name SHOULD be omitted from the JSON object representing the Claims; it SHOULD NOT be present with a null or empty string value.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-5.3.2-d
+  spec: OpenID Connect Core 1.0
+  section: 5.3.2
+  level: SHOULD NOT
+  role: openid_provider
+  requirement: Unreturned claims should not appear with null or empty string values.
+  quote: it SHOULD NOT be present with a null or empty string value.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-5.3.2-e
+  spec: OpenID Connect Core 1.0
+  section: 5.3.2
+  level: MUST
+  role: openid_provider
+  requirement: sub claim must always be returned in the UserInfo response.
+  quote: The sub (subject) Claim MUST always be returned in the UserInfo Response.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-5.3.2-f
+  spec: OpenID Connect Core 1.0
+  section: 5.3.2
+  level: MUST
+  role: openid_provider
+  requirement: UserInfo sub must exactly match the ID Token sub for the same authentication.
+  quote: The sub Claim in the UserInfo Response MUST be verified to exactly match the sub Claim in the ID Token; if they do not match, the UserInfo Response values MUST NOT be used.
+  testable: true
+  ui: false
+  notes: RP-side validation rule; OP must issue responses that pass it
+- id: oidc-core-5.3.2-g
+  spec: OpenID Connect Core 1.0
+  section: 5.3.2
+  level: MUST
+  role: openid_provider
+  requirement: UserInfo endpoint must return JSON serialization unless a different format was registered.
+  quote: Upon receipt of the UserInfo Request, the UserInfo Endpoint MUST return the JSON Serialization of the UserInfo Response as in Section 13.3 (JSON Serialization) in the HTTP response body unless a different format was specified during Registration [OpenID.Registration].
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-5.3.2-h
+  spec: OpenID Connect Core 1.0
+  section: 5.3.2
+  level: MUST
+  role: openid_provider
+  requirement: UserInfo endpoint must return a content-type header indicating the format.
+  quote: The UserInfo Endpoint MUST return a content-type header to indicate which format is being returned.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-5.3.2-i
+  spec: OpenID Connect Core 1.0
+  section: 5.3.2
+  level: MUST
+  role: openid_provider
+  requirement: Content-type must be application/json for a plain JSON body.
+  quote: The content-type of the HTTP response MUST be application/json if the response body is a text JSON object; the response body SHOULD be encoded using UTF-8.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-5.3.2-j
+  spec: OpenID Connect Core 1.0
+  section: 5.3.2
+  level: SHOULD
+  role: openid_provider
+  requirement: UserInfo JSON body should be UTF-8 encoded.
+  quote: the response body SHOULD be encoded using UTF-8.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-5.3.2-k
+  spec: OpenID Connect Core 1.0
+  section: 5.3.2
+  level: MUST
+  role: openid_provider
+  requirement: Signed and/or encrypted UserInfo responses must use content-type application/jwt.
+  quote: If the UserInfo Response is signed and/or encrypted, then the Claims are returned in a JWT and the content-type MUST be application/jwt.
+  testable: true
+  ui: false
+  notes: only if signed/encrypted UserInfo supported
+- id: oidc-core-5.3.2-l
+  spec: OpenID Connect Core 1.0
+  section: 5.3.2
+  level: MAY
+  role: openid_provider
+  requirement: UserInfo response may be encrypted without being signed.
+  quote: The response MAY be encrypted without also being signed.
+  testable: true
+  ui: false
+  notes: 'optional feature: encrypted UserInfo'
+- id: oidc-core-5.3.2-m
+  spec: OpenID Connect Core 1.0
+  section: 5.3.2
+  level: MUST
+  role: openid_provider
+  requirement: If both signing and encryption requested, UserInfo must be signed then encrypted (Nested JWT).
+  quote: If both signing and encryption are requested, the response MUST be signed then encrypted, with the result being a Nested JWT, as defined in [JWT].
+  testable: true
+  ui: false
+  notes: only if signed+encrypted UserInfo supported
+- id: oidc-core-5.3.2-n
+  spec: OpenID Connect Core 1.0
+  section: 5.3.2
+  level: MUST
+  role: openid_provider
+  requirement: Signed UserInfo responses must contain iss and aud.
+  quote: If signed, the UserInfo Response MUST contain the Claims iss (issuer) and aud (audience) as members.
+  testable: true
+  ui: false
+  notes: only if signed UserInfo supported
+- id: oidc-core-5.3.2-o
+  spec: OpenID Connect Core 1.0
+  section: 5.3.2
+  level: MUST
+  role: openid_provider
+  requirement: Signed UserInfo iss must be the OP's Issuer Identifier.
+  quote: The iss value MUST be the OP's Issuer Identifier URL.
+  testable: true
+  ui: false
+  notes: only if signed UserInfo supported
+- id: oidc-core-5.3.2-p
+  spec: OpenID Connect Core 1.0
+  section: 5.3.2
+  level: MUST
+  role: openid_provider
+  requirement: Signed UserInfo aud must be or include the RP's client_id.
+  quote: The aud value MUST be or include the RP's Client ID value.
+  testable: true
+  ui: false
+  notes: only if signed UserInfo supported
+- id: oidc-core-5.4-a
+  spec: OpenID Connect Core 1.0
+  section: '5.4'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: OP may support profile, email, address, phone scopes mapping to the defined claim sets.
+  quote: 'OPTIONAL. This scope value requests access to the End-User''s default profile Claims, which are:'
+  testable: true
+  ui: false
+  notes: 'optional feature: standard scopes profile/email/address/phone'
+- id: oidc-core-5.5-a
+  spec: OpenID Connect Core 1.0
+  section: '5.5'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Support for the claims request parameter is optional (advertise via claims_parameter_supported).
+  quote: Support for the claims parameter is OPTIONAL.
+  testable: true
+  ui: false
+  notes: 'optional feature: claims parameter'
+- id: oidc-core-5.5-b
+  spec: OpenID Connect Core 1.0
+  section: '5.5'
+  level: SHOULD
+  role: openid_provider
+  requirement: If claims parameter unsupported, OP should return a useful set of claims instead of erroring.
+  quote: Should an OP not support this parameter and an RP uses it, the OP SHOULD return a set of Claims to the RP that it believes would be useful to the RP and the End-User using whatever heuristics it believes are appropriate.
+  testable: true
+  ui: false
+  notes: only if claims parameter NOT supported
+- id: oidc-core-5.5-c
+  spec: OpenID Connect Core 1.0
+  section: '5.5'
+  level: MUST
+  role: openid_provider
+  requirement: claims.userinfo requires a response_type that issues an access token.
+  quote: When the userinfo member is used, the request MUST also use a response_type value that results in an Access Token being issued to the Client for use at the UserInfo Endpoint.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; only if claims parameter supported
+- id: oidc-core-5.5-d
+  spec: OpenID Connect Core 1.0
+  section: '5.5'
+  level: MUST
+  role: openid_provider
+  requirement: Unknown members of the claims object must be ignored.
+  quote: Other members MAY be present. Any members used that are not understood MUST be ignored.
+  testable: true
+  ui: false
+  notes: only if claims parameter supported
+- id: oidc-core-5.5.1-a
+  spec: OpenID Connect Core 1.0
+  section: 5.5.1
+  level: MUST NOT
+  role: openid_provider
+  requirement: OP must not error when requested claims (essential or voluntary) are not returned.
+  quote: Note that even if the Claims are not available because the End-User did not authorize their release or they are not present, the Authorization Server MUST NOT generate an error when Claims are not returned, whether they are Essential or Voluntary, unless otherwise specified in the description of the specific claim.
+  testable: true
+  ui: false
+  notes: only if claims parameter supported
+- id: oidc-core-5.5.1-b
+  spec: OpenID Connect Core 1.0
+  section: 5.5.1
+  level: MUST
+  role: openid_provider
+  requirement: If the claims value/values request for sub does not match, authentication must fail.
+  quote: If the Claim was sub, a mismatch MUST cause the authentication to fail, as described in Section 3.1.2.2 (Authentication Request Validation).
+  testable: true
+  ui: true
+  notes: only if claims parameter supported
+- id: oidc-core-5.5.1-c
+  spec: OpenID Connect Core 1.0
+  section: 5.5.1
+  level: MUST
+  role: openid_provider
+  requirement: Unknown members in individual claim requests must be ignored.
+  quote: Other members MAY be defined to provide additional information about the requested Claims. Any members used that are not understood MUST be ignored.
+  testable: true
+  ui: false
+  notes: only if claims parameter supported
+- id: oidc-core-5.5.1.1-a
+  spec: OpenID Connect Core 1.0
+  section: 5.5.1.1
+  level: MUST
+  role: openid_provider
+  requirement: 'Essential acr with value(s): OP must return an acr matching one of the requested values.'
+  quote: If the acr Claim is requested as an Essential Claim for the ID Token with a value or values parameter requesting specific Authentication Context Class Reference values and the implementation supports the claims parameter, the Authorization Server MUST return an acr Claim Value that matches one of the requested values.
+  testable: true
+  ui: true
+  notes: only if claims parameter supported
+- id: oidc-core-5.5.1.1-b
+  spec: OpenID Connect Core 1.0
+  section: 5.5.1.1
+  level: MAY
+  role: openid_provider
+  requirement: OP may ask the End-User to re-authenticate with additional factors to satisfy acr.
+  quote: The Authorization Server MAY ask the End-User to re-authenticate with additional factors to meet this requirement.
+  testable: true
+  ui: true
+  notes: only if claims parameter supported
+- id: oidc-core-5.5.1.1-c
+  spec: OpenID Connect Core 1.0
+  section: 5.5.1.1
+  level: MUST
+  role: openid_provider
+  requirement: If an essential acr requirement cannot be met, OP must treat it as a failed authentication.
+  quote: If this is an Essential Claim and the requirement cannot be met, then the Authorization Server MUST treat that outcome as a failed authentication attempt.
+  testable: true
+  ui: true
+  notes: only if claims parameter supported
+- id: oidc-core-5.5.1.1-d
+  spec: OpenID Connect Core 1.0
+  section: 5.5.1.1
+  level: SHOULD
+  role: openid_provider
+  requirement: 'Voluntary acr request that cannot be met: OP should return the session''s current acr.'
+  quote: If the Claim is not Essential and a requested value cannot be provided, the Authorization Server SHOULD return the session's current acr as the value of the acr Claim.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-5.5.2-a
+  spec: OpenID Connect Core 1.0
+  section: 5.5.2
+  level: SHOULD
+  role: openid_provider
+  requirement: Claims returned in a language other than the requested one should carry a language tag.
+  quote: If an OP receives a request for human-readable Claims in a language and script that it does not have, any versions of those Claims returned that do not use the requested language and script SHOULD use a language tag in the Claim Name.
+  testable: true
+  ui: false
+  notes: localized claims
+- id: oidc-core-5.6-a
+  spec: OpenID Connect Core 1.0
+  section: '5.6'
+  level: MUST
+  role: openid_provider
+  requirement: OP must support Normal Claims.
+  quote: Normal Claims MUST be supported.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-5.6-b
+  spec: OpenID Connect Core 1.0
+  section: '5.6'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Support for Aggregated and Distributed Claims is optional.
+  quote: Support for Aggregated Claims and Distributed Claims is OPTIONAL.
+  testable: true
+  ui: false
+  notes: 'optional feature: aggregated/distributed claims'
+- id: oidc-core-5.6.2-a
+  spec: OpenID Connect Core 1.0
+  section: 5.6.2
+  level: MUST
+  role: openid_provider
+  requirement: Aggregated claim sources must contain a JWT containing all referenced claims.
+  quote: JSON object that MUST contain the JWT member whose value is a JWT [JWT] that MUST contain all the Claims in the _claim_names object that references the corresponding _claim_sources member.
+  testable: true
+  ui: false
+  notes: only if aggregated claims supported
+- id: oidc-core-5.6.2-b
+  spec: OpenID Connect Core 1.0
+  section: 5.6.2
+  level: REQUIRED
+  role: openid_provider
+  requirement: Distributed claim sources must contain endpoint, which must return the claim as a JWT.
+  quote: REQUIRED. OAuth 2.0 resource endpoint from which the associated Claim can be retrieved. The endpoint URL MUST return the Claim as a JWT.
+  testable: true
+  ui: false
+  notes: only if distributed claims supported
+- id: oidc-core-5.6.2-c
+  spec: OpenID Connect Core 1.0
+  section: 5.6.2
+  level: SHOULD NOT
+  role: openid_provider
+  requirement: Aggregated/distributed claim JWTs should not contain sub unless it is the Claims Provider's identifier.
+  quote: The JWT SHOULD NOT contain a sub (subject) Claim unless its value is an identifier for the End-User at the Claims Provider (and not for the OpenID Provider or another party); this typically means that a sub Claim SHOULD NOT be provided.
+  testable: true
+  ui: false
+  notes: only if aggregated/distributed claims supported
+- id: oidc-core-5.7-a
+  spec: OpenID Connect Core 1.0
+  section: '5.7'
+  level: MUST
+  role: openid_provider
+  requirement: sub must be locally unique and never reassigned within the Issuer.
+  quote: since the sub Claim MUST be locally unique and never reassigned within the Issuer for a particular End-User
+  testable: true
+  ui: false
+  notes: stability across sessions; reassignment not fully testable
+- id: oidc-core-5.7-b
+  spec: OpenID Connect Core 1.0
+  section: '5.7'
+  level: MAY
+  role: openid_provider
+  requirement: OP may reuse email values across users over time (non-unique claims).
+  quote: For instance, an Issuer MAY re-use an email Claim Value across different End-Users at different points in time, and the claimed email address for a given End-User MAY change over time.
+  testable: false
+  ui: false
+  notes: policy
+- id: oidc-core-6-a
+  spec: OpenID Connect Core 1.0
+  section: '6'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: OP may support the request parameter (Request Object by value).
+  quote: OPTIONAL. This parameter enables OpenID Connect requests to be passed in a single, self-contained parameter and to be optionally signed and/or encrypted.
+  testable: true
+  ui: false
+  notes: 'optional feature: request parameter'
+- id: oidc-core-6-b
+  spec: OpenID Connect Core 1.0
+  section: '6'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: OP may support the request_uri parameter (Request Object by reference).
+  quote: OPTIONAL. This parameter enables OpenID Connect requests to be passed by reference, rather than by value.
+  testable: true
+  ui: false
+  notes: 'optional feature: request_uri parameter'
+- id: oidc-core-6-c
+  spec: OpenID Connect Core 1.0
+  section: '6'
+  level: MUST
+  role: openid_provider
+  requirement: request_uri must use https unless the Request Object is signed verifiably by the OP.
+  quote: This URL MUST use the https scheme unless the target Request Object is signed in a way that is verifiable by the OP.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; only if request objects (request / request_uri) supported
+- id: oidc-core-6-d
+  spec: OpenID Connect Core 1.0
+  section: '6'
+  level: MUST NOT
+  role: openid_provider
+  requirement: request and request_uri must not both be used in the same request; OP should reject.
+  quote: If one of these parameters is used, the other MUST NOT be used in the same request.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; only if request objects (request / request_uri) supported
+- id: oidc-core-6.1-a
+  spec: OpenID Connect Core 1.0
+  section: '6.1'
+  level: MUST
+  role: openid_provider
+  requirement: If request parameter unsupported, OP must return request_not_supported.
+  quote: Should an OP not support this parameter and an RP uses it, the OP MUST return the request_not_supported error.
+  testable: true
+  ui: false
+  notes: only if request parameter NOT supported
+- id: oidc-core-6.1-b
+  spec: OpenID Connect Core 1.0
+  section: '6.1'
+  level: MUST
+  role: openid_provider
+  requirement: response_type and client_id must be present as OAuth parameters and match the Request Object values if present.
+  quote: The values for these parameters MUST match those in the Request Object, if present.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; only if request objects (request / request_uri) supported
+- id: oidc-core-6.1-c
+  spec: OpenID Connect Core 1.0
+  section: '6.1'
+  level: MUST
+  role: openid_provider
+  requirement: scope containing openid must always be passed as an OAuth parameter even when in the Request Object.
+  quote: Even if a scope parameter is present in the Request Object value, a scope parameter MUST always be passed using the OAuth 2.0 request syntax containing the openid scope value to indicate to the underlying OAuth 2.0 logic that this is an OpenID Connect request.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; only if request objects (request / request_uri) supported; see also 3.1.2.2
+- id: oidc-core-6.1-d
+  spec: OpenID Connect Core 1.0
+  section: '6.1'
+  level: MAY
+  role: openid_provider
+  requirement: Request Object may be unsigned (alg none), signed, and/or encrypted.
+  quote: The Request Object MAY be signed or unsigned (unsecured).
+  testable: true
+  ui: false
+  notes: only if request objects (request / request_uri) supported; record which variants accepted
+- id: oidc-core-6.1-e
+  spec: OpenID Connect Core 1.0
+  section: '6.1'
+  level: SHOULD
+  role: openid_provider
+  requirement: Signed Request Object should contain iss (client_id) and aud (OP issuer).
+  quote: If signed, the Request Object SHOULD contain the Claims iss (issuer) and aud (audience) as members.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; only if request objects (request / request_uri) supported
+- id: oidc-core-6.1-f
+  spec: OpenID Connect Core 1.0
+  section: '6.1'
+  level: MUST
+  role: openid_provider
+  requirement: Signed-and-encrypted Request Object must be signed then encrypted (Nested JWT).
+  quote: If both signing and encryption are performed, it MUST be signed then encrypted, with the result being a Nested JWT, as defined in [JWT].
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; only if request objects (request / request_uri) supported
+- id: oidc-core-6.1-g
+  spec: OpenID Connect Core 1.0
+  section: '6.1'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Request Objects must not contain request or request_uri.
+  quote: request and request_uri parameters MUST NOT be included in Request Objects.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; only if request objects (request / request_uri) supported
+- id: oidc-core-6.2-a
+  spec: OpenID Connect Core 1.0
+  section: '6.2'
+  level: MUST
+  role: openid_provider
+  requirement: If request_uri unsupported, OP must return request_uri_not_supported.
+  quote: Should an OP not support this parameter and an RP uses it, the OP MUST return the request_uri_not_supported error.
+  testable: true
+  ui: false
+  notes: only if request_uri NOT supported
+- id: oidc-core-6.2-b
+  spec: OpenID Connect Core 1.0
+  section: '6.2'
+  level: MUST
+  role: openid_provider
+  requirement: 'request_uri requests: response_type/client_id present as OAuth params and matching the Request Object.'
+  quote: So that the request is a valid OAuth 2.0 Authorization Request, values for the response_type and client_id parameters MUST be included using the OAuth 2.0 request syntax, since they are REQUIRED by OAuth 2.0.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; only if request objects (request / request_uri) supported
+- id: oidc-core-6.2-c
+  spec: OpenID Connect Core 1.0
+  section: '6.2'
+  level: MAY
+  role: openid_provider
+  requirement: OP may cache request_uri contents; a changed fragment invalidates the cache.
+  quote: Servers MAY cache the contents of the resources referenced by Request URIs.
+  testable: true
+  ui: false
+  notes: only if request objects (request / request_uri) supported; if fragment (SHA-256 hash) changes, cached value invalid
+- id: oidc-core-6.2-d
+  spec: OpenID Connect Core 1.0
+  section: '6.2'
+  level: MUST
+  role: openid_provider
+  requirement: Content referenced by request_uri must be a Request Object.
+  quote: The contents of the resource referenced by the URL MUST be a Request Object.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; only if request objects (request / request_uri) supported
+- id: oidc-core-6.2-e
+  spec: OpenID Connect Core 1.0
+  section: '6.2'
+  level: MUST
+  role: openid_provider
+  requirement: request_uri scheme must be https unless signed verifiably by the AS.
+  quote: The scheme used in the request_uri value MUST be https, unless the target Request Object is signed in a way that is verifiable by the Authorization Server.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; only if request objects (request / request_uri) supported
+- id: oidc-core-6.2-f
+  spec: OpenID Connect Core 1.0
+  section: '6.2'
+  level: SHOULD NOT
+  role: openid_provider
+  requirement: request_uri should not exceed 512 ASCII characters.
+  quote: The entire Request URI SHOULD NOT exceed 512 ASCII characters.
+  testable: true
+  ui: false
+  notes: only if request objects (request / request_uri) supported; OP may reject longer
+- id: oidc-core-6.2.3-a
+  spec: OpenID Connect Core 1.0
+  section: 6.2.3
+  level: MUST
+  role: openid_provider
+  requirement: OP must fetch request_uri via HTTP GET (unless cached) and parse it into request parameters.
+  quote: Upon receipt of the Request, the Authorization Server MUST send an HTTP GET request to the request_uri to retrieve the referenced Request Object, unless it is already cached, and parse it to recreate the Authorization Request parameters.
+  testable: true
+  ui: false
+  notes: only if request objects (request / request_uri) supported; SSRF protections recommended
+- id: oidc-core-6.3.1-a
+  spec: OpenID Connect Core 1.0
+  section: 6.3.1
+  level: MUST
+  role: openid_provider
+  requirement: OP must decrypt encrypted Request Objects per JWE.
+  quote: The Authorization Server MUST decrypt the JWT in accordance with the JSON Web Encryption [JWE] specification.
+  testable: true
+  ui: false
+  notes: only if request object encryption supported
+- id: oidc-core-6.3.1-b
+  spec: OpenID Connect Core 1.0
+  section: 6.3.1
+  level: MUST
+  role: openid_provider
+  requirement: Decrypted signed Request Objects must have their signature validated.
+  quote: In the former case, signature validation MUST be performed as defined in Section 6.3.2 (Signed Request Object).
+  testable: true
+  ui: false
+  notes: only if request object encryption supported
+- id: oidc-core-6.3.1-c
+  spec: OpenID Connect Core 1.0
+  section: 6.3.1
+  level: MUST
+  role: openid_provider
+  requirement: OP must return an error if Request Object decryption fails.
+  quote: The Authorization Server MUST return an error if decryption fails.
+  testable: true
+  ui: false
+  notes: only if request object encryption supported; error invalid_request_object
+- id: oidc-core-6.3.2-a
+  spec: OpenID Connect Core 1.0
+  section: 6.3.2
+  level: MUST
+  role: openid_provider
+  requirement: Request Object alg must match the client's registered request_object_signing_alg.
+  quote: To perform Signature Validation, the alg Header Parameter in the JOSE Header MUST match the value of the request_object_signing_alg set during Client Registration [OpenID.Registration] or a value that was pre-registered by other means.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; only if request objects (request / request_uri) supported
+- id: oidc-core-6.3.2-b
+  spec: OpenID Connect Core 1.0
+  section: 6.3.2
+  level: MUST
+  role: openid_provider
+  requirement: Request Object signature must be validated against the client's key for that algorithm.
+  quote: The signature MUST be validated against the appropriate key for that client_id and algorithm.
+  testable: true
+  ui: false
+  notes: only if request objects (request / request_uri) supported
+- id: oidc-core-6.3.2-c
+  spec: OpenID Connect Core 1.0
+  section: 6.3.2
+  level: MUST
+  role: openid_provider
+  requirement: OP must return an error if Request Object signature validation fails.
+  quote: The Authorization Server MUST return an error if signature validation fails.
+  testable: true
+  ui: false
+  notes: only if request objects (request / request_uri) supported; error invalid_request_object
+- id: oidc-core-6.3.3-a
+  spec: OpenID Connect Core 1.0
+  section: 6.3.3
+  level: MUST
+  role: openid_provider
+  requirement: OP must assemble parameters from the Request Object and OAuth params, Request Object taking precedence, then validate normally.
+  quote: The Authorization Server MUST assemble the set of Authorization Request parameters to be used from the Request Object value and the OAuth 2.0 Authorization Request parameters (minus the request or request_uri parameters).
+  testable: true
+  ui: false
+  notes: 'only if request objects (request / request_uri) supported; conflicting parameter: Request Object value wins'
+- id: oidc-core-8-a
+  spec: OpenID Connect Core 1.0
+  section: '8'
+  level: MUST
+  role: openid_provider
+  requirement: Discovery document must list supported subject types in subject_types_supported.
+  quote: The OpenID Provider's Discovery document MUST list its supported Subject Identifier types in the subject_types_supported element.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-8.1-a
+  spec: OpenID Connect Core 1.0
+  section: '8.1'
+  level: MUST
+  role: openid_provider
+  requirement: 'Pairwise: OP must calculate a unique sub per Sector Identifier.'
+  quote: When pairwise Subject Identifiers are used, the OpenID Provider MUST calculate a unique sub (subject) value for each Sector Identifier.
+  testable: true
+  ui: false
+  notes: only if pairwise subject type supported
+- id: oidc-core-8.1-b
+  spec: OpenID Connect Core 1.0
+  section: '8.1'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Pairwise sub must not be reversible by any party other than the OP.
+  quote: The Subject Identifier value MUST NOT be reversible by any party other than the OpenID Provider.
+  testable: false
+  ui: false
+  notes: only if pairwise subject type supported; algorithm property, verify by review
+- id: oidc-core-8.1-c
+  spec: OpenID Connect Core 1.0
+  section: '8.1'
+  level: SHOULD
+  role: openid_provider
+  requirement: OPs with pairwise subs and dynamic registration should use sector_identifier_uri.
+  quote: Providers that use pairwise sub values and support Dynamic Client Registration [OpenID.Registration] SHOULD use the sector_identifier_uri parameter.
+  testable: true
+  ui: false
+  notes: only if pairwise subject type supported
+- id: oidc-core-8.1-d
+  spec: OpenID Connect Core 1.0
+  section: '8.1'
+  level: MUST
+  role: openid_provider
+  requirement: Client with multiple redirect_uri hosts must register a sector_identifier_uri (OP rejects otherwise).
+  quote: If there are multiple hostnames in the registered redirect_uris, the Client MUST register a sector_identifier_uri.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; only if pairwise subject type supported
+- id: oidc-core-8.1-e
+  spec: OpenID Connect Core 1.0
+  section: '8.1'
+  level: MUST
+  role: openid_provider
+  requirement: sector_identifier_uri must be https and point to a JSON array of redirect_uris.
+  quote: The value of the sector_identifier_uri MUST be a URL using the https scheme that points to a JSON file containing an array of redirect_uri values.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; only if pairwise subject type supported
+- id: oidc-core-8.1-f
+  spec: OpenID Connect Core 1.0
+  section: '8.1'
+  level: MUST
+  role: openid_provider
+  requirement: Registered redirect_uris must be included in the sector_identifier_uri array (OP must verify).
+  quote: The values of the registered redirect_uris MUST be included in the elements of the array.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; only if pairwise subject type supported
+- id: oidc-core-8.1-g
+  spec: OpenID Connect Core 1.0
+  section: '8.1'
+  level: MUST
+  role: openid_provider
+  requirement: Distinct Sector Identifiers must yield distinct pairwise sub values.
+  quote: Distinct Sector Identifier values MUST result in distinct Subject Identifier values.
+  testable: true
+  ui: false
+  notes: only if pairwise subject type supported
+- id: oidc-core-8.1-h
+  spec: OpenID Connect Core 1.0
+  section: '8.1'
+  level: MUST
+  role: openid_provider
+  requirement: Pairwise algorithm must be deterministic (same sector + user -> same sub).
+  quote: The algorithm MUST be deterministic.
+  testable: true
+  ui: false
+  notes: only if pairwise subject type supported
+- id: oidc-core-9-a
+  spec: OpenID Connect Core 1.0
+  section: '9'
+  level: MAY
+  role: openid_provider
+  requirement: Clients may register a token endpoint auth method; default is client_secret_basic.
+  quote: During Client Registration, the RP (Client) MAY register a Client Authentication method.
+  testable: true
+  ui: false
+  notes: OP must apply client_secret_basic default when none registered
+- id: oidc-core-9-b
+  spec: OpenID Connect Core 1.0
+  section: '9'
+  level: MUST
+  role: openid_provider
+  requirement: 'client_secret_jwt: iss must be the client_id.'
+  quote: REQUIRED. Issuer. This MUST contain the client_id of the OAuth Client.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; client_secret_jwt
+- id: oidc-core-9-c
+  spec: OpenID Connect Core 1.0
+  section: '9'
+  level: MUST
+  role: openid_provider
+  requirement: 'client_secret_jwt: sub must be the client_id.'
+  quote: REQUIRED. Subject. This MUST contain the client_id of the OAuth Client.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; client_secret_jwt
+- id: oidc-core-9-d
+  spec: OpenID Connect Core 1.0
+  section: '9'
+  level: MUST
+  role: openid_provider
+  requirement: 'client_secret_jwt: OP must verify it is an intended audience.'
+  quote: The Authorization Server MUST verify that it is an intended audience for the token.
+  testable: true
+  ui: false
+  notes: client_secret_jwt
+- id: oidc-core-9-e
+  spec: OpenID Connect Core 1.0
+  section: '9'
+  level: SHOULD
+  role: openid_provider
+  requirement: 'client_secret_jwt: audience should be the token endpoint URL (OP should accept it).'
+  quote: The Audience SHOULD be the URL of the Authorization Server's Token Endpoint.
+  testable: true
+  ui: false
+  notes: client_secret_jwt
+- id: oidc-core-9-f
+  spec: OpenID Connect Core 1.0
+  section: '9'
+  level: MUST
+  role: openid_provider
+  requirement: 'client_secret_jwt: assertion (jti) must only be used once; OP must reject replays.'
+  quote: These tokens MUST only be used once, unless conditions for reuse were negotiated between the parties; any such negotiation is beyond the scope of this specification.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; client_secret_jwt
+- id: oidc-core-9-g
+  spec: OpenID Connect Core 1.0
+  section: '9'
+  level: MUST NOT
+  role: openid_provider
+  requirement: 'client_secret_jwt: expired assertion must not be accepted.'
+  quote: REQUIRED. Expiration time on or after which the JWT MUST NOT be accepted for processing.
+  testable: true
+  ui: false
+  notes: client_secret_jwt
+- id: oidc-core-9-h
+  spec: OpenID Connect Core 1.0
+  section: '9'
+  level: MUST
+  role: openid_provider
+  requirement: 'client_secret_jwt: unknown claims in the assertion must be ignored.'
+  quote: The JWT MAY contain other Claims. Any Claims used that are not understood MUST be ignored.
+  testable: true
+  ui: false
+  notes: client_secret_jwt
+- id: oidc-core-9-i
+  spec: OpenID Connect Core 1.0
+  section: '9'
+  level: MUST
+  role: openid_provider
+  requirement: 'client_secret_jwt: assertion is in client_assertion with client_assertion_type jwt-bearer.'
+  quote: The value of the [OAuth.Assertions] client_assertion_type parameter MUST be "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", per [OAuth.JWT].
+  testable: true
+  ui: false
+  notes: 'OP enforcement of client requirement; client_secret_jwt; also: The authentication token MUST be sent as the value of the client_assertion parameter'
+- id: oidc-core-9-j
+  spec: OpenID Connect Core 1.0
+  section: '9'
+  level: MUST
+  role: openid_provider
+  requirement: 'client_secret_jwt: HMAC key is the UTF-8 octets of client_secret.'
+  quote: The HMAC (Hash-based Message Authentication Code) is calculated using the octets of the UTF-8 representation of the client_secret as the shared key.
+  testable: true
+  ui: false
+  notes: client_secret_jwt; descriptive (no BCP14 keyword), level inferred
+- id: oidc-core-9-k
+  spec: OpenID Connect Core 1.0
+  section: '9'
+  level: MUST
+  role: openid_provider
+  requirement: 'private_key_jwt: iss must be the client_id.'
+  quote: REQUIRED. Issuer. This MUST contain the client_id of the OAuth Client.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; private_key_jwt
+- id: oidc-core-9-l
+  spec: OpenID Connect Core 1.0
+  section: '9'
+  level: MUST
+  role: openid_provider
+  requirement: 'private_key_jwt: sub must be the client_id.'
+  quote: REQUIRED. Subject. This MUST contain the client_id of the OAuth Client.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; private_key_jwt
+- id: oidc-core-9-m
+  spec: OpenID Connect Core 1.0
+  section: '9'
+  level: MUST
+  role: openid_provider
+  requirement: 'private_key_jwt: OP must verify it is an intended audience.'
+  quote: The Authorization Server MUST verify that it is an intended audience for the token.
+  testable: true
+  ui: false
+  notes: private_key_jwt
+- id: oidc-core-9-n
+  spec: OpenID Connect Core 1.0
+  section: '9'
+  level: SHOULD
+  role: openid_provider
+  requirement: 'private_key_jwt: audience should be the token endpoint URL (OP should accept it).'
+  quote: The Audience SHOULD be the URL of the Authorization Server's Token Endpoint.
+  testable: true
+  ui: false
+  notes: private_key_jwt
+- id: oidc-core-9-o
+  spec: OpenID Connect Core 1.0
+  section: '9'
+  level: MUST
+  role: openid_provider
+  requirement: 'private_key_jwt: assertion (jti) must only be used once; OP must reject replays.'
+  quote: These tokens MUST only be used once, unless conditions for reuse were negotiated between the parties; any such negotiation is beyond the scope of this specification.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; private_key_jwt
+- id: oidc-core-9-p
+  spec: OpenID Connect Core 1.0
+  section: '9'
+  level: MUST NOT
+  role: openid_provider
+  requirement: 'private_key_jwt: expired assertion must not be accepted.'
+  quote: REQUIRED. Expiration time on or after which the JWT MUST NOT be accepted for processing.
+  testable: true
+  ui: false
+  notes: private_key_jwt
+- id: oidc-core-9-q
+  spec: OpenID Connect Core 1.0
+  section: '9'
+  level: MUST
+  role: openid_provider
+  requirement: 'private_key_jwt: unknown claims in the assertion must be ignored.'
+  quote: The JWT MAY contain other Claims. Any Claims used that are not understood MUST be ignored.
+  testable: true
+  ui: false
+  notes: private_key_jwt
+- id: oidc-core-9-r
+  spec: OpenID Connect Core 1.0
+  section: '9'
+  level: MUST
+  role: openid_provider
+  requirement: 'private_key_jwt: assertion is in client_assertion with client_assertion_type jwt-bearer.'
+  quote: The value of the [OAuth.Assertions] client_assertion_type parameter MUST be "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", per [OAuth.JWT].
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; private_key_jwt; signature verified with the client's registered public key
+- id: oidc-core-10-a
+  spec: OpenID Connect Core 1.0
+  section: '10'
+  level: MUST
+  role: openid_provider
+  requirement: Messages both signed and encrypted must be signed first, then encrypted (Nested JWT).
+  quote: When the message is both signed and encrypted, it MUST be signed first and then encrypted, per Section 16.14 (Signing and Encryption Order), with the result being a Nested JWT, as specified in [JWT].
+  testable: true
+  ui: false
+  notes: applies to ID Token, UserInfo, etc.
+- id: oidc-core-10.1-a
+  spec: OpenID Connect Core 1.0
+  section: '10.1'
+  level: MUST
+  role: openid_provider
+  requirement: OP must select a signature algorithm supported by the recipient (registered alg).
+  quote: The signing party MUST select a signature algorithm based on the algorithms supported by the recipient.
+  testable: true
+  ui: false
+  notes: e.g. id_token_signed_response_alg / userinfo_signed_response_alg honored
+- id: oidc-core-10.1-b
+  spec: OpenID Connect Core 1.0
+  section: '10.1'
+  level: MUST
+  role: openid_provider
+  requirement: RSA/ECDSA signatures must use an appropriate JWA alg value.
+  quote: When using RSA or ECDSA Signatures, the alg Header Parameter value of the JOSE Header MUST be set to an appropriate algorithm as defined in JSON Web Algorithms [JWA].
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-10.1-c
+  spec: OpenID Connect Core 1.0
+  section: '10.1'
+  level: MUST
+  role: openid_provider
+  requirement: Signing private key must correspond to a public key published in the OP's JWK Set.
+  quote: The private key used to sign the content MUST be associated with a public key used for signature verification published by the sender in its JWK Set document.
+  testable: true
+  ui: false
+  notes: verify ID Token with jwks_uri keys
+- id: oidc-core-10.1-d
+  spec: OpenID Connect Core 1.0
+  section: '10.1'
+  level: MUST
+  role: openid_provider
+  requirement: If the JWK Set has multiple keys, the JOSE header must include kid.
+  quote: If there are multiple keys in the referenced JWK Set document, a kid value MUST be provided in the JOSE Header.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-10.1-e
+  spec: OpenID Connect Core 1.0
+  section: '10.1'
+  level: MUST
+  role: openid_provider
+  requirement: Signing keys' usage must support signing (use=sig / key_ops).
+  quote: The key usage of the respective keys MUST support signing.
+  testable: true
+  ui: false
+  notes: check published JWK use/key_ops
+- id: oidc-core-10.1-f
+  spec: OpenID Connect Core 1.0
+  section: '10.1'
+  level: MUST
+  role: openid_provider
+  requirement: MAC-based signatures must use a JWA MAC alg keyed with client_secret UTF-8 octets.
+  quote: When using MAC-based signatures, the alg Header Parameter value of the JOSE Header MUST be set to a MAC algorithm, as defined in JSON Web Algorithms [JWA].
+  testable: true
+  ui: false
+  notes: only if HS* supported
+- id: oidc-core-10.1-g
+  spec: OpenID Connect Core 1.0
+  section: '10.1'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Symmetric signatures must not be used by public clients (OP must not allow HS* for public clients).
+  quote: Symmetric signatures MUST NOT be used by public (non-confidential) Clients because of their inability to keep secrets.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; e.g. reject HS256 request objects / id_token alg for token_endpoint_auth_method=none
+- id: oidc-core-10.1.1-a
+  spec: OpenID Connect Core 1.0
+  section: 10.1.1
+  level: SHOULD
+  role: openid_provider
+  requirement: JWKS should retain recently decommissioned signing keys for a reasonable period.
+  quote: The JWK Set document at the jwks_uri SHOULD retain recently decommissioned signing keys for a reasonable period of time to facilitate a smooth transition.
+  testable: true
+  ui: false
+  notes: key rotation test
+- id: oidc-core-10.2-a
+  spec: OpenID Connect Core 1.0
+  section: '10.2'
+  level: MUST
+  role: openid_provider
+  requirement: OP must select an encryption algorithm supported by the recipient (registered enc alg).
+  quote: The encrypting party MUST select an encryption algorithm based on the algorithms supported by the recipient.
+  testable: true
+  ui: false
+  notes: only if encryption supported
+- id: oidc-core-10.2-b
+  spec: OpenID Connect Core 1.0
+  section: '10.2'
+  level: MUST
+  role: openid_provider
+  requirement: RSA encryption must use a recipient (client) public key published in its JWK Set with kid when multiple keys.
+  quote: The public key to which the content was encrypted MUST be a public key used for encryption published by the recipient in its JWK Set document.
+  testable: true
+  ui: false
+  notes: only if encryption supported
+- id: oidc-core-10.2-c
+  spec: OpenID Connect Core 1.0
+  section: '10.2'
+  level: MUST
+  role: openid_provider
+  requirement: 'Encryption: kid must be present in JOSE header when the recipient JWK Set has multiple keys.'
+  quote: If there are multiple keys in the referenced JWK Set document, a kid value MUST be provided in the JOSE Header.
+  testable: true
+  ui: false
+  notes: only if encryption supported
+- id: oidc-core-10.2-d
+  spec: OpenID Connect Core 1.0
+  section: '10.2'
+  level: MUST
+  role: openid_provider
+  requirement: Encryption keys used must have key usage including encryption.
+  quote: The key usage of the respective keys MUST include encryption.
+  testable: true
+  ui: false
+  notes: only if encryption supported
+- id: oidc-core-10.2-e
+  spec: OpenID Connect Core 1.0
+  section: '10.2'
+  level: MUST
+  role: openid_provider
+  requirement: 'ECDH-ES: the static public key must be one published by the recipient.'
+  quote: The other public key used for the key agreement computation MUST be a public key published by the recipient in its JWK Set document.
+  testable: true
+  ui: false
+  notes: only if ECDH-ES supported
+- id: oidc-core-10.2-f
+  spec: OpenID Connect Core 1.0
+  section: '10.2'
+  level: MUST
+  role: openid_provider
+  requirement: 'Symmetric encryption key derived from client_secret: SHA-2 hash truncated to left-most bits.'
+  quote: The hash value MUST be truncated retaining the left-most bits to the appropriate bit length for the AES key wrapping or direct encryption algorithm used, for instance, truncating the SHA-256 hash to 128 bits for A128KW.
+  testable: true
+  ui: false
+  notes: only if symmetric encryption supported
+- id: oidc-core-10.2-g
+  spec: OpenID Connect Core 1.0
+  section: '10.2'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Symmetric encryption must not be used for public clients.
+  quote: Symmetric encryption MUST NOT be used by public (non-confidential) Clients because of their inability to keep secrets.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement
+- id: oidc-core-10.2.1-a
+  spec: OpenID Connect Core 1.0
+  section: 10.2.1
+  level: SHOULD
+  role: openid_provider
+  requirement: jwks_uri response should include Cache-Control with max-age.
+  quote: The jwks_uri SHOULD include a Cache-Control header in the response that contains a max-age directive, as defined in RFC 7234 [RFC7234], which enables the encrypting party to safely cache the JWK Set and not have to re-retrieve the document for every encryption event.
+  testable: true
+  ui: false
+  notes: OP's own jwks_uri
+- id: oidc-core-10.2.1-b
+  spec: OpenID Connect Core 1.0
+  section: 10.2.1
+  level: SHOULD
+  role: openid_provider
+  requirement: Decommissioned encryption keys should be removed from JWKS but retained internally for a while.
+  quote: The decrypting party SHOULD remove decommissioned keys from the JWK Set referenced by jwks_uri but retain them internally for some reasonable period of time, coordinated with the cache duration, to facilitate a smooth transition between keys by allowing the encrypting party some time to obtain the new keys.
+  testable: true
+  ui: false
+  notes: only if OP accepts encrypted request objects
+- id: oidc-core-10.2.1-c
+  spec: OpenID Connect Core 1.0
+  section: 10.2.1
+  level: SHOULD
+  role: openid_provider
+  requirement: Cache duration should be coordinated with signing key issuance.
+  quote: The cache duration SHOULD also be coordinated with the issuance of new signing keys, as described in Section 10.1.1 (Rotation of Asymmetric Signing Keys).
+  testable: false
+  ui: false
+  notes: deployment
+- id: oidc-core-11-a
+  spec: OpenID Connect Core 1.0
+  section: '11'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: OP may support the offline_access scope.
+  quote: OPTIONAL. This scope value requests that an OAuth 2.0 Refresh Token be issued that can be used to obtain an Access Token that grants access to the End-User's UserInfo Endpoint even when the End-User is not present (not logged in).
+  testable: true
+  ui: false
+  notes: 'optional feature: offline_access'
+- id: oidc-core-11-b
+  spec: OpenID Connect Core 1.0
+  section: '11'
+  level: MUST
+  role: openid_provider
+  requirement: offline_access requires prompt=consent unless other conditions permit offline access.
+  quote: When offline access is requested, a prompt parameter value of consent MUST be used unless other conditions for processing the request permitting offline access to the requested resources are in place.
+  testable: true
+  ui: true
+  notes: OP enforcement of client requirement; offline_access
+- id: oidc-core-11-c
+  spec: OpenID Connect Core 1.0
+  section: '11'
+  level: MUST
+  role: openid_provider
+  requirement: OP must always obtain consent before returning a refresh token enabling offline access.
+  quote: The OP MUST always obtain consent to returning a Refresh Token that enables offline access to the requested resources.
+  testable: true
+  ui: true
+  notes: offline_access
+- id: oidc-core-11-d
+  spec: OpenID Connect Core 1.0
+  section: '11'
+  level: MUST
+  role: openid_provider
+  requirement: OP must ignore offline_access unless prompt contains consent or other permitting conditions exist.
+  quote: MUST ensure that the prompt parameter contains consent unless other conditions for processing the request permitting offline access to the requested resources are in place; unless one or both of these conditions are fulfilled, then it MUST ignore the offline_access request,
+  testable: true
+  ui: true
+  notes: offline_access; no refresh token without prompt=consent
+- id: oidc-core-11-e
+  spec: OpenID Connect Core 1.0
+  section: '11'
+  level: MUST
+  role: openid_provider
+  requirement: OP must ignore offline_access unless the response_type returns an authorization code.
+  quote: MUST ignore the offline_access request unless the Client is using a response_type value that would result in an Authorization Code being returned,
+  testable: true
+  ui: false
+  notes: offline_access
+- id: oidc-core-11-f
+  spec: OpenID Connect Core 1.0
+  section: '11'
+  level: MUST
+  role: openid_provider
+  requirement: OP must explicitly receive or have consent for offline access for web clients.
+  quote: MUST explicitly receive or have consent for offline access when the registered application_type is web,
+  testable: true
+  ui: true
+  notes: offline_access
+- id: oidc-core-11-g
+  spec: OpenID Connect Core 1.0
+  section: '11'
+  level: SHOULD
+  role: openid_provider
+  requirement: OP should explicitly receive or have consent for offline access for native clients.
+  quote: SHOULD explicitly receive or have consent for offline access when the registered application_type is native.
+  testable: true
+  ui: true
+  notes: offline_access
+- id: oidc-core-11-h
+  spec: OpenID Connect Core 1.0
+  section: '11'
+  level: MAY
+  role: openid_provider
+  requirement: OP may issue refresh tokens in other contexts.
+  quote: The Authorization Server MAY grant Refresh Tokens in other contexts that are beyond the scope of this specification.
+  testable: true
+  ui: false
+  notes: 'optional feature: refresh tokens'
+- id: oidc-core-12.1-a
+  spec: OpenID Connect Core 1.0
+  section: '12.1'
+  level: MUST
+  role: openid_provider
+  requirement: 'Refresh: OP must require client authentication using the registered method.'
+  quote: To refresh an Access Token, the Client MUST authenticate to the Token Endpoint using the authentication method registered for its client_id, as documented in Section 9 (Client Authentication).
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; only if refresh tokens issued
+- id: oidc-core-12.1-b
+  spec: OpenID Connect Core 1.0
+  section: '12.1'
+  level: MUST
+  role: openid_provider
+  requirement: 'Refresh: OP must validate the refresh token and verify it was issued to the client.'
+  quote: The Authorization Server MUST validate the Refresh Token, MUST verify that it was issued to the Client, and must verify that the Client successfully authenticated it has a Client Authentication method.
+  testable: true
+  ui: false
+  notes: only if refresh tokens issued
+- id: oidc-core-12.2-a
+  spec: OpenID Connect Core 1.0
+  section: '12.2'
+  level: MUST
+  role: openid_provider
+  requirement: Refreshed ID Token iss must equal the original ID Token's iss.
+  quote: its iss Claim Value MUST be the same as in the ID Token issued when the original authentication occurred,
+  testable: true
+  ui: false
+  notes: only if refresh tokens issued
+- id: oidc-core-12.2-b
+  spec: OpenID Connect Core 1.0
+  section: '12.2'
+  level: MUST
+  role: openid_provider
+  requirement: Refreshed ID Token sub must equal the original ID Token's sub.
+  quote: its sub Claim Value MUST be the same as in the ID Token issued when the original authentication occurred,
+  testable: true
+  ui: false
+  notes: only if refresh tokens issued
+- id: oidc-core-12.2-c
+  spec: OpenID Connect Core 1.0
+  section: '12.2'
+  level: MUST
+  role: openid_provider
+  requirement: Refreshed ID Token iat must be the new issuance time.
+  quote: its iat Claim MUST represent the time that the new ID Token is issued,
+  testable: true
+  ui: false
+  notes: only if refresh tokens issued
+- id: oidc-core-12.2-d
+  spec: OpenID Connect Core 1.0
+  section: '12.2'
+  level: MUST
+  role: openid_provider
+  requirement: Refreshed ID Token aud must equal the original ID Token's aud.
+  quote: its aud Claim Value MUST be the same as in the ID Token issued when the original authentication occurred,
+  testable: true
+  ui: false
+  notes: only if refresh tokens issued
+- id: oidc-core-12.2-e
+  spec: OpenID Connect Core 1.0
+  section: '12.2'
+  level: MUST
+  role: openid_provider
+  requirement: Refreshed ID Token auth_time, if present, must be the original authentication time.
+  quote: if the ID Token contains an auth_time Claim, its value MUST represent the time of the original authentication - not the time that the new ID token is issued,
+  testable: true
+  ui: false
+  notes: only if refresh tokens issued
+- id: oidc-core-12.2-f
+  spec: OpenID Connect Core 1.0
+  section: '12.2'
+  level: MUST
+  role: openid_provider
+  requirement: Refreshed ID Token azp (extensions) must match the original; absent if originally absent.
+  quote: those extensions might specify that its azp Claim Value MUST be the same as in the ID Token issued when the original authentication occurred; likewise, they might specify that if no azp Claim was present in the original ID Token, one MUST NOT be present in the new ID Token,
+  testable: true
+  ui: false
+  notes: only if refresh tokens issued; only if azp-using extensions
+- id: oidc-core-12.2-g
+  spec: OpenID Connect Core 1.0
+  section: '12.2'
+  level: SHOULD NOT
+  role: openid_provider
+  requirement: Refreshed ID Token should not contain nonce.
+  quote: it SHOULD NOT have a nonce Claim, even when the ID Token issued at the time of the original authentication contained nonce;
+  testable: true
+  ui: false
+  notes: only if refresh tokens issued
+- id: oidc-core-12.2-h
+  spec: OpenID Connect Core 1.0
+  section: '12.2'
+  level: MUST
+  role: openid_provider
+  requirement: If a refreshed ID Token contains nonce, it must equal the original nonce.
+  quote: however, if it is present, its value MUST be the same as in the ID Token issued at the time of the original authentication, and
+  testable: true
+  ui: false
+  notes: only if refresh tokens issued
+- id: oidc-core-13.3-a
+  spec: OpenID Connect Core 1.0
+  section: '13.3'
+  level: SHOULD
+  role: openid_provider
+  requirement: JSON responses should omit parameters without values rather than using null.
+  quote: Omitted parameters and parameters with no value SHOULD be omitted from the object and not represented by a JSON null value, unless otherwise specified.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-14-a
+  spec: OpenID Connect Core 1.0
+  section: '14'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Unicode normalization must not be applied when comparing strings.
+  quote: Unicode Normalization [USA15] MUST NOT be applied at any point to either the JSON string or to the string it is to be compared against.
+  testable: true
+  ui: false
+  notes: e.g. redirect_uri / nonce / client_id comparison
+- id: oidc-core-14-b
+  spec: OpenID Connect Core 1.0
+  section: '14'
+  level: MUST
+  role: openid_provider
+  requirement: String comparisons must be code-point equality.
+  quote: Comparisons between the two strings MUST be performed as a Unicode code point to code point equality comparison.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-14-c
+  spec: OpenID Connect Core 1.0
+  section: '14'
+  level: MUST
+  role: openid_provider
+  requirement: Space-delimited lists must use a single ASCII space (0x20).
+  quote: In several places, this specification uses space-delimited lists of strings. In all such cases, a single ASCII space character (0x20) MUST be used as the delimiter.
+  testable: true
+  ui: false
+  notes: scope in token response, etc.
+- id: oidc-core-15.1-a
+  spec: OpenID Connect Core 1.0
+  section: '15.1'
+  level: MUST
+  role: openid_provider
+  requirement: OP must implement the mandatory-to-implement features for all OPs.
+  quote: All OpenID Providers MUST implement the following features defined in this specification.
+  testable: true
+  ui: false
+  notes: umbrella
+- id: oidc-core-15.1-b
+  spec: OpenID Connect Core 1.0
+  section: '15.1'
+  level: MUST
+  role: openid_provider
+  requirement: OP must support RS256 ID Token signing (unless code-only with alg none only).
+  quote: OPs MUST support signing ID Tokens with the RSA SHA-256 algorithm (an alg value of RS256), unless the OP only supports returning ID Tokens from the Token Endpoint (as is the case for the Authorization Code Flow) and only allows Clients to register specifying none as the requested ID Token signing algorithm.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-15.1-c
+  spec: OpenID Connect Core 1.0
+  section: '15.1'
+  level: MUST
+  role: openid_provider
+  requirement: OP must support the prompt parameter including none and login behaviors.
+  quote: OPs MUST support the prompt parameter, as defined in Section 3.1.2 (Authorization Endpoint), including the specified user interface behaviors such as none and login.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-15.1-d
+  spec: OpenID Connect Core 1.0
+  section: '15.1'
+  level: MUST
+  role: openid_provider
+  requirement: 'OP must support the display parameter (minimum: no error).'
+  quote: OPs MUST support the display parameter, as defined in Section 3.1.2 (Authorization Endpoint).
+  testable: true
+  ui: false
+  notes: 'minimum support: use must not result in an error'
+- id: oidc-core-15.1-e
+  spec: OpenID Connect Core 1.0
+  section: '15.1'
+  level: MUST
+  role: openid_provider
+  requirement: 'OP must support ui_locales and claims_locales (minimum: no error).'
+  quote: OPs MUST support requests for preferred languages and scripts for the user interface and for Claims via the ui_locales and claims_locales request parameters, as defined in Section 3.1.2 (Authorization Endpoint).
+  testable: true
+  ui: false
+  notes: 'minimum support: use must not result in errors'
+- id: oidc-core-15.1-f
+  spec: OpenID Connect Core 1.0
+  section: '15.1'
+  level: MUST
+  role: openid_provider
+  requirement: OP must support returning auth_time when requested.
+  quote: OPs MUST support returning the time at which the End-User authenticated via the auth_time Claim, when requested, as defined in Section 2 (ID Token).
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-15.1-g
+  spec: OpenID Connect Core 1.0
+  section: '15.1'
+  level: MUST
+  role: openid_provider
+  requirement: OP must support enforcing max_age.
+  quote: OPs MUST support enforcing a maximum authentication age via the max_age parameter, as defined in Section 3.1.2 (Authorization Endpoint).
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-15.1-h
+  spec: OpenID Connect Core 1.0
+  section: '15.1'
+  level: MUST
+  role: openid_provider
+  requirement: 'OP must support acr_values (minimum: no error).'
+  quote: OPs MUST support requests for specific Authentication Context Class Reference values via the acr_values parameter, as defined in Section 3.1.2 (Authorization Endpoint).
+  testable: true
+  ui: false
+  notes: 'minimum support: use must not result in an error'
+- id: oidc-core-15.2-a
+  spec: OpenID Connect Core 1.0
+  section: '15.2'
+  level: MUST
+  role: openid_provider
+  requirement: Dynamic OPs must implement the additional mandatory features.
+  quote: In addition to the features listed above, OpenID Providers supporting dynamic establishment of relationships with RPs that they do not have a pre-configured relationship with MUST also implement the following features defined in this and related specifications.
+  testable: true
+  ui: false
+  notes: only if dynamic OP profile claimed
+- id: oidc-core-15.2-b
+  spec: OpenID Connect Core 1.0
+  section: '15.2'
+  level: MUST
+  role: openid_provider
+  requirement: Dynamic OPs must support id_token response type, and code and id_token token.
+  quote: These OpenID Providers MUST support the id_token Response Type and all that are not Self-Issued OPs MUST also support the code and id_token token Response Types.
+  testable: true
+  ui: true
+  notes: only if dynamic OP profile claimed; conflicts with OAuth 2.1 (implicit excluded) - dynamic profile cannot be claimed under OAuth 2.1-only posture
+- id: oidc-core-15.2-c
+  spec: OpenID Connect Core 1.0
+  section: '15.2'
+  level: MUST
+  role: openid_provider
+  requirement: Dynamic OPs must support OpenID Connect Discovery.
+  quote: These OPs MUST support Discovery, as defined in OpenID Connect Discovery 1.0 [OpenID.Discovery].
+  testable: true
+  ui: false
+  notes: only if dynamic OP profile claimed
+- id: oidc-core-15.2-d
+  spec: OpenID Connect Core 1.0
+  section: '15.2'
+  level: MUST
+  role: openid_provider
+  requirement: Dynamic OPs must support Dynamic Client Registration.
+  quote: These OPs MUST support Dynamic Client Registration, as defined in OpenID Connect Dynamic Client Registration 1.0 [OpenID.Registration].
+  testable: true
+  ui: false
+  notes: only if dynamic OP profile claimed
+- id: oidc-core-15.2-e
+  spec: OpenID Connect Core 1.0
+  section: '15.2'
+  level: MUST
+  role: openid_provider
+  requirement: Dynamic OPs issuing access tokens must support the UserInfo endpoint.
+  quote: All dynamic OPs that issue Access Tokens MUST support the UserInfo Endpoint, as defined in Section 5.3 (UserInfo Endpoint).
+  testable: true
+  ui: false
+  notes: only if dynamic OP profile claimed
+- id: oidc-core-15.2-f
+  spec: OpenID Connect Core 1.0
+  section: '15.2'
+  level: MUST
+  role: openid_provider
+  requirement: Dynamic OPs must publish public keys as bare JWKs (optionally with X.509).
+  quote: These OPs MUST publish their public keys as bare JWK keys (which MAY also be accompanied by X.509 representations of those keys).
+  testable: true
+  ui: false
+  notes: only if dynamic OP profile claimed
+- id: oidc-core-15.2-g
+  spec: OpenID Connect Core 1.0
+  section: '15.2'
+  level: MUST
+  role: openid_provider
+  requirement: Dynamic OPs must support request_uri.
+  quote: These OPs MUST support requests made using a Request Object value that is retrieved from a Request URI that is provided with the request_uri parameter, as defined in Section 6.2 (Passing a Request Object by Reference).
+  testable: true
+  ui: false
+  notes: only if dynamic OP profile claimed
+- id: oidc-core-15.3-a
+  spec: OpenID Connect Core 1.0
+  section: '15.3'
+  level: SHOULD
+  role: openid_provider
+  requirement: Unanticipated RP/OP interactions should be supported via Discovery and Dynamic Registration.
+  quote: However, if installations choose to support unanticipated interactions between Relying Parties and OpenID Providers that do not have pre-configured relationships, they SHOULD accomplish this by implementing the facilities defined in the OpenID Connect Discovery 1.0 [OpenID.Discovery] and OpenID Connect Dynamic Client Registration 1.0 [OpenID.Registration] specifications.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-16.4-a
+  spec: OpenID Connect Core 1.0
+  section: '16.4'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Access tokens must not be exposed to unauthorized parties.
+  quote: Access Tokens represent an End-User's authorization and MUST NOT be exposed to unauthorized parties.
+  testable: false
+  ui: false
+  notes: deployment/policy (e.g. no tokens in logs/URLs)
+- id: oidc-core-16.6-a
+  spec: OpenID Connect Core 1.0
+  section: '16.6'
+  level: MAY
+  role: openid_provider
+  requirement: OP may sign responses with a non-repudiation key.
+  quote: To mitigate this threat, the response MAY be digitally signed by the Server using a key that supports non-repudiation.
+  testable: true
+  ui: false
+  notes: 'optional feature: signed UserInfo/ID Token'
+- id: oidc-core-16.7-a
+  spec: OpenID Connect Core 1.0
+  section: '16.7'
+  level: MAY
+  role: openid_provider
+  requirement: OP may require signed requests from clients.
+  quote: To mitigate this threat, the Server MAY require that the request be digitally signed by the Client using a key that supports non-repudiation.
+  testable: true
+  ui: false
+  notes: 'optional feature: require_signed_request_object'
+- id: oidc-core-16.7-b
+  spec: OpenID Connect Core 1.0
+  section: '16.7'
+  level: SHOULD
+  role: openid_provider
+  requirement: OP should validate the digital signature of signed requests.
+  quote: The Server SHOULD validate the digital signature to verify that it was issued by a legitimate Client and its integrity is intact.
+  testable: true
+  ui: false
+  notes: only if request objects supported
+- id: oidc-core-16.8-a
+  spec: OpenID Connect Core 1.0
+  section: '16.8'
+  level: SHOULD
+  role: openid_provider
+  requirement: Access tokens should be audience- and scope-restricted.
+  quote: To mitigate this threat, the Access Token SHOULD be audience and scope restricted.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-16.9-a
+  spec: OpenID Connect Core 1.0
+  section: '16.9'
+  level: SHOULD
+  role: openid_provider
+  requirement: One-time tokens (authorization codes) should carry a timestamp and short validity lifetime.
+  quote: To mitigate this threat, the token SHOULD include a timestamp and a short validity lifetime.
+  testable: true
+  ui: false
+  notes: authorization code expiry
+- id: oidc-core-16.9-b
+  spec: OpenID Connect Core 1.0
+  section: '16.9'
+  level: MAY
+  role: openid_provider
+  requirement: Server may record token use state and check it per request (replay detection).
+  quote: Alternatively, the server MAY record the state of the use of the token and check the status for each request.
+  testable: true
+  ui: false
+  notes: authorization code reuse detection
+- id: oidc-core-16.12-a
+  spec: OpenID Connect Core 1.0
+  section: '16.12'
+  level: SHOULD NOT
+  role: openid_provider
+  requirement: Signature/MAC validation should not terminate early on error (timing attacks).
+  quote: Implementations SHOULD NOT terminate the validation process at the instant of the finding an error but SHOULD continue running until all the octets have been processed to avoid this attack.
+  testable: false
+  ui: false
+  notes: constant-time comparison; code review / timing analysis
+- id: oidc-core-16.15-a
+  spec: OpenID Connect Core 1.0
+  section: '16.15'
+  level: MUST
+  role: openid_provider
+  requirement: Issuer returned by discovery must exactly match iss in ID Tokens.
+  quote: The issuer returned by discovery MUST exactly match the value of iss in the ID Token.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-core-16.15-b
+  spec: OpenID Connect Core 1.0
+  section: '16.15'
+  level: RECOMMENDED
+  role: openid_provider
+  requirement: Single Issuer per host is recommended.
+  quote: It is RECOMMENDED that only a single Issuer per host be used.
+  testable: false
+  ui: false
+  notes: deployment
+- id: oidc-core-16.17-a
+  spec: OpenID Connect Core 1.0
+  section: '16.17'
+  level: MUST
+  role: openid_provider
+  requirement: Implementations must support TLS.
+  quote: Implementations MUST support TLS.
+  testable: true
+  ui: false
+  notes: deployment
+- id: oidc-core-16.17-b
+  spec: OpenID Connect Core 1.0
+  section: '16.17'
+  level: SHOULD
+  role: openid_provider
+  requirement: TLS configuration should follow BCP 195.
+  quote: Implementations SHOULD follow the guidance in BCP 195 [RFC8996] [RFC9325], which provides recommendations and requirements for improving the security of deployed services that use TLS.
+  testable: true
+  ui: false
+  notes: deployment; TLS scan
+- id: oidc-core-16.17-c
+  spec: OpenID Connect Core 1.0
+  section: '16.17'
+  level: MUST
+  role: openid_provider
+  requirement: TLS must use ciphersuites providing confidentiality and integrity.
+  quote: To protect against information disclosure and tampering, confidentiality protection MUST be applied using TLS with a ciphersuite that provides confidentiality and integrity protection.
+  testable: true
+  ui: false
+  notes: deployment; TLS scan
+- id: oidc-core-16.17-d
+  spec: OpenID Connect Core 1.0
+  section: '16.17'
+  level: MUST
+  role: openid_provider
+  requirement: OP must perform TLS server certificate checks (RFC 6125) on outbound TLS (e.g. request_uri, jwks_uri, sector_identifier_uri fetches).
+  quote: Whenever TLS is used, a TLS server certificate check MUST be performed, per RFC 6125 [RFC6125].
+  testable: true
+  ui: false
+  notes: test with self-signed request_uri host
+- id: oidc-core-16.18-a
+  spec: OpenID Connect Core 1.0
+  section: '16.18'
+  level: SHOULD
+  role: openid_provider
+  requirement: Access token lifetimes should be single-use or very short.
+  quote: Access Token lifetimes SHOULD therefore be kept to single use or very short lifetimes.
+  testable: true
+  ui: false
+  notes: check expires_in
+- id: oidc-core-16.18-b
+  spec: OpenID Connect Core 1.0
+  section: '16.18'
+  level: SHOULD
+  role: openid_provider
+  requirement: OP should clearly identify long-term grants to the user during authorization.
+  quote: The Authorization Server SHOULD clearly identify long-term grants to the User during Authorization.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-16.18-c
+  spec: OpenID Connect Core 1.0
+  section: '16.18'
+  level: SHOULD
+  role: openid_provider
+  requirement: OP should provide End-Users a mechanism to revoke access and refresh tokens granted to a client.
+  quote: The Authorization Server SHOULD provide a mechanism for the End-User to revoke Access Tokens and Refresh Tokens granted to a Client.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-core-16.19-a
+  spec: OpenID Connect Core 1.0
+  section: '16.19'
+  level: MUST
+  role: openid_provider
+  requirement: client_secret values used for symmetric operations must contain sufficient entropy (OP-generated secrets).
+  quote: Thus, when used with symmetric signing or encryption operations, client_secret values MUST contain sufficient entropy to generate cryptographically strong keys.
+  testable: true
+  ui: false
+  notes: OP issues client_secret
+- id: oidc-core-16.19-b
+  spec: OpenID Connect Core 1.0
+  section: '16.19'
+  level: MUST
+  role: openid_provider
+  requirement: client_secret must be at least the MAC key length for the algorithm (e.g. >=32 octets for HS256).
+  quote: So for instance, for HS256, the client_secret value MUST contain at least 32 octets (and almost certainly SHOULD contain more, since client_secret values are likely to use a restricted alphabet).
+  testable: true
+  ui: false
+  notes: OP issues client_secret; check length of issued secrets
+- id: oidc-core-16.22-a
+  spec: OpenID Connect Core 1.0
+  section: '16.22'
+  level: MUST NOT
+  role: openid_provider
+  requirement: OP must not use HTTP 307 redirects to the redirection URI.
+  quote: Therefore, HTTP 307 redirects MUST NOT be used when redirecting to the Redirection URI.
+  testable: true
+  ui: true
+  notes: 303 preferred
+- id: oidc-core-17.2-a
+  spec: OpenID Connect Core 1.0
+  section: '17.2'
+  level: SHOULD
+  role: openid_provider
+  requirement: UserInfo access logs should be made available to End-Users.
+  quote: The Resource Server SHOULD make End-Users' UserInfo access logs available to them so that they can monitor who accessed their data.
+  testable: true
+  ui: true
+  notes: privacy
+- id: oidc-core-17.3-a
+  spec: OpenID Connect Core 1.0
+  section: '17.3'
+  level: SHOULD
+  role: openid_provider
+  requirement: Use of pairwise identifiers should be considered to prevent correlation.
+  quote: To protect the End-User from possible correlation among Clients, the use of a Pairwise Pseudonymous Identifier (PPID) as the sub (subject) SHOULD be considered.
+  testable: false
+  ui: false
+  notes: policy

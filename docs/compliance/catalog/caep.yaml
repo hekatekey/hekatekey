@@ -1,0 +1,286 @@
+spec: OpenID CAEP 1.0
+title: OpenID Continuous Access Evaluation Profile 1.0
+version: '1.0'
+date: '2025-08-29'
+source_url: https://openid.net/specs/openid-caep-1_0.html
+requirements:
+- id: caep-2-a
+  spec: OpenID CAEP 1.0
+  section: '2'
+  level: OPTIONAL
+  role: jwt_issuer
+  requirement: Optionally include event_timestamp (JSON number, seconds since epoch) in CAEP events.
+  quote: 'OPTIONAL, JSON number: the time at which the event described by this SET occurred.'
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-2-b
+  spec: OpenID CAEP 1.0
+  section: '2'
+  level: MUST
+  role: jwt_issuer
+  requirement: If initiating_entity is present, use one of admin, user, policy, system.
+  quote: 'OPTIONAL, JSON string: describes the entity that invoked the event. This MUST be one of the following strings:'
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-2-c
+  spec: OpenID CAEP 1.0
+  section: '2'
+  level: MUST
+  role: jwt_issuer
+  requirement: If reason_admin is present, make it an object with ≥1 entries keyed by BCP 47 language tag.
+  quote: The object MUST contain one or more key/value pairs, with a BCP47 [RFC5646] language tag as the key and the locale-specific administrative message as the value.
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-2-d
+  spec: OpenID CAEP 1.0
+  section: '2'
+  level: MUST
+  role: jwt_issuer
+  requirement: If reason_user is present, make it an object with ≥1 entries keyed by BCP 47 language tag.
+  quote: The object MUST contain one or more key/value pairs, with a BCP47 [RFC5646] language tag as the key and the locale-specific end-user message as the value.
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-3.1.1-a
+  spec: OpenID CAEP 1.0
+  section: 3.1.1
+  level: MUST
+  role: jwt_issuer
+  requirement: For session-revoked, event_timestamp (if present) is the time the session was revoked.
+  quote: When event_timestamp is included, its value MUST represent the time at which the session revocation occurred.
+  testable: true
+  ui: false
+  notes: 'SSF transmitter (CAEP events); feature: session-revoked event'
+- id: caep-3.2.1-a
+  spec: OpenID CAEP 1.0
+  section: 3.2.1
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include "claims" (JSON object of changed claims with new values) in token-claims-change events.
+  quote: 'REQUIRED, JSON object: one or more claims with their new value(s)'
+  testable: true
+  ui: false
+  notes: 'SSF transmitter (CAEP events); feature: token-claims-change event'
+- id: caep-3.2.1-b
+  spec: OpenID CAEP 1.0
+  section: 3.2.1
+  level: MUST
+  role: jwt_issuer
+  requirement: For token-claims-change, event_timestamp (if present) is when the claim values changed.
+  quote: When event_timestamp is included, its value MUST represent the time at which the claim value(s) changed.
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-3.3.1-a
+  spec: OpenID CAEP 1.0
+  section: 3.3.1
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include credential_type in credential-change events, using a listed value (password, pin, x509, fido2-platform, fido2-roaming, fido-u2f, verifiable-credential, phone-voice, phone-sms, app) or a mutually agreed one.
+  quote: 'REQUIRED, JSON string: This MUST be one of the following strings, or any other credential type supported mutually by the Transmitter and the Receiver.'
+  testable: true
+  ui: false
+  notes: 'SSF transmitter (CAEP events); feature: credential-change event'
+- id: caep-3.3.1-b
+  spec: OpenID CAEP 1.0
+  section: 3.3.1
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include change_type in credential-change events with value create, revoke, update or delete.
+  quote: 'REQUIRED, JSON string: This MUST be one of the following strings:'
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-3.3.1-c
+  spec: OpenID CAEP 1.0
+  section: 3.3.1
+  level: OPTIONAL
+  role: jwt_issuer
+  requirement: Optionally include friendly_name, x509_issuer, x509_serial, fido2_aaguid in credential-change events.
+  quote: 'OPTIONAL, JSON string: credential friendly name'
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-3.3.1-d
+  spec: OpenID CAEP 1.0
+  section: 3.3.1
+  level: MUST
+  role: jwt_issuer
+  requirement: For credential-change, event_timestamp (if present) is when the credential change occurred.
+  quote: When event_timestamp is included, its value MUST represent the time at which the credential change occurred.
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-3.4.1-a
+  spec: OpenID CAEP 1.0
+  section: 3.4.1
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include namespace in assurance-level-change events (RFC8176, RFC6711, ISO-IEC-29115, NIST-IAL, NIST-AAL, NIST-FAL, or agreed custom alias).
+  quote: 'REQUIRED, JSON string: the namespace of the values in the current_level and previous_level claims. This string MAY be one of the following strings:'
+  testable: true
+  ui: false
+  notes: 'SSF transmitter (CAEP events); feature: assurance-level-change event'
+- id: caep-3.4.1-b
+  spec: OpenID CAEP 1.0
+  section: 3.4.1
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include current_level in assurance-level-change events.
+  quote: 'REQUIRED, JSON string: The current assurance level, as defined in the specified namespace'
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-3.4.1-c
+  spec: OpenID CAEP 1.0
+  section: 3.4.1
+  level: OPTIONAL
+  role: jwt_issuer
+  requirement: Optionally include previous_level (omission means unknown).
+  quote: 'OPTIONAL, JSON string: the previous assurance level, as defined in the specified namespace'
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-3.4.1-d
+  spec: OpenID CAEP 1.0
+  section: 3.4.1
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Include change_direction when previous_level is provided.
+  quote: If the Transmitter has specified the previous_level, then the Transmitter SHOULD provide a value for this claim.
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-3.4.1-e
+  spec: OpenID CAEP 1.0
+  section: 3.4.1
+  level: MUST
+  role: jwt_issuer
+  requirement: If change_direction is present, use "increase" or "decrease".
+  quote: 'If present, this MUST be one of the following strings:'
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-3.4.1-f
+  spec: OpenID CAEP 1.0
+  section: 3.4.1
+  level: MUST
+  role: jwt_issuer
+  requirement: For assurance-level-change, event_timestamp (if present) is when the assurance level changed.
+  quote: When event_timestamp is included, its value MUST represent the time at which the assurance level changed.
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-3.5.1-a
+  spec: OpenID CAEP 1.0
+  section: 3.5.1
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include previous_status in device-compliance-change events, value compliant or not-compliant.
+  quote: 'REQUIRED, JSON string: the compliance status prior to the change that triggered the event. This MUST be one of the following strings:'
+  testable: true
+  ui: false
+  notes: 'SSF transmitter (CAEP events); feature: device-compliance-change event'
+- id: caep-3.5.1-b
+  spec: OpenID CAEP 1.0
+  section: 3.5.1
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include current_status in device-compliance-change events, value compliant or not-compliant.
+  quote: 'REQUIRED, JSON string: the current status that triggered the event. This MUST be one of the following strings:'
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-3.5.1-c
+  spec: OpenID CAEP 1.0
+  section: 3.5.1
+  level: MUST
+  role: jwt_issuer
+  requirement: For device-compliance-change, event_timestamp (if present) is when the compliance status changed.
+  quote: When event_timestamp is included, its value MUST represent the time at which the device compliance status changed.
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-3.6.1-a
+  spec: OpenID CAEP 1.0
+  section: 3.6.1
+  level: MAY
+  role: jwt_issuer
+  requirement: Optionally include fp_ua, acr, amr, ext_id in session-established events.
+  quote: 'The following optional claims MAY be included in the Session Established event:'
+  testable: true
+  ui: false
+  notes: 'SSF transmitter (CAEP events); feature: session-established event'
+- id: caep-3.6.1-b
+  spec: OpenID CAEP 1.0
+  section: 3.6.1
+  level: MUST
+  role: jwt_issuer
+  requirement: Use acr/amr in session-established with the same semantics as in an OIDC ID Token; amr is an array of strings.
+  quote: The value of this field MUST be an array of strings, each of which MUST be interpreted in the same way as the corresponding field in an OpenID Connect ID Token [OpenID.Core]
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-3.7.1-a
+  spec: OpenID CAEP 1.0
+  section: 3.7.1
+  level: MAY
+  role: jwt_issuer
+  requirement: Optionally include fp_ua and ext_id in session-presented events.
+  quote: 'The following optional claims MAY be present in a Session Presented event:'
+  testable: true
+  ui: false
+  notes: 'SSF transmitter (CAEP events); feature: session-presented event'
+- id: caep-3.8.1-a
+  spec: OpenID CAEP 1.0
+  section: 3.8.1
+  level: RECOMMENDED
+  role: jwt_issuer
+  requirement: Include risk_reason in risk-level-change events.
+  quote: 'RECOMMENDED, JSON string: indicates the reason that contributed to the risk level changes by the Transmitter.'
+  testable: true
+  ui: false
+  notes: 'SSF transmitter (CAEP events); feature: risk-level-change event'
+- id: caep-3.8.1-b
+  spec: OpenID CAEP 1.0
+  section: 3.8.1
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include principal (USER, DEVICE, SESSION, TENANT, ORG_UNIT, GROUP or other SSF principal) in risk-level-change events.
+  quote: 'REQUIRED, JSON string: representing the principal entity involved in the observed risk event, as identified by the Transmitter.'
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-3.8.1-c
+  spec: OpenID CAEP 1.0
+  section: 3.8.1
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include current_level in risk-level-change events with value LOW, MEDIUM or HIGH.
+  quote: 'REQUIRED, JSON string: indicates the current level of the risk for the subject. Value MUST be one of LOW, MEDIUM, HIGH.'
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-3.8.1-d
+  spec: OpenID CAEP 1.0
+  section: 3.8.1
+  level: MUST
+  role: jwt_issuer
+  requirement: If previous_level is present in risk-level-change, use LOW, MEDIUM or HIGH.
+  quote: Value MUST be one of LOW, MEDIUM, HIGH.
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events)
+- id: caep-4-a
+  spec: OpenID CAEP 1.0
+  section: '4'
+  level: SHOULD
+  role: authorization_server
+  requirement: Transmit CAEP events in compliance with the Shared Signals Framework.
+  quote: Any implementations of events described in this document SHOULD comply with the Shared Signals Framework [SSF].
+  testable: true
+  ui: false
+  notes: SSF transmitter (CAEP events); covered by ssf.yaml tests

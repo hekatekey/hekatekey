@@ -1,0 +1,880 @@
+//! Migration from Keycloak: the writing half. [`import`] applies a
+//! [`hekatekey_identity::keycloak_import::ImportPlan`] in ONE transaction:
+//! the organization (by slug), its settings, roles, groups, clients and
+//! users with their password hashes and TOTP secrets. A dry run does
+//! exactly the same work and rolls back, so its counts are the real ones.
+//!
+//! Re-running an import is idempotent: everything is found again through
+//! the organization's slug and the `hekatekey_keycloak_*` tables of
+//! [`crate::keycloak_store`] (Keycloak clientId → Hekatekey client id,
+//! username → account), and updated in place. Roles, composites, role
+//! mappings and attributes land in the same tables the Keycloak Admin REST
+//! API manages, so imported roles show there and in tokens. Two things a re-run never undoes:
+//!
+//! - a password changed (or rehashed at sign-in) since the last import —
+//!   the hash written last time is remembered by fingerprint, and only a
+//!   credential still equal to it is replaced;
+//! - an account that existed before the import (same email): it joins the
+//!   organization, but its password, MFA and profile are left alone.
+
+use std::collections::BTreeMap;
+
+use hekatekey_core::Error;
+use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
+use hekatekey_identity::keycloak_import::{
+    Finding, ImportPlan, PlannedClient, PlannedUser, Severity,
+};
+use hekatekey_identity::oauth_client::{
+    validate_metadata, ClientSource, NewOAuthClient, RegistrationPolicy,
+};
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use sqlx::types::Json;
+use sqlx::{PgPool, Postgres, Row, Transaction};
+use uuid::Uuid;
+
+use crate::keycloak_store;
+use crate::oidc_store::{put_client_policy, StoredClientPolicy};
+
+/// Hekatekey's membership roles, realm roles of every realm already.
+const MEMBERSHIP_ROLES: [&str; 4] = ["owner", "admin", "member", "viewer"];
+
+fn db_err(e: sqlx::Error) -> Error {
+    Error::Internal(format!("keycloak import: {e}"))
+}
+
+/// What [`import`] did (or, in a dry run, would do).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ImportSummary {
+    pub org_id: Uuid,
+    pub organization_created: bool,
+    pub clients_created: usize,
+    pub clients_updated: usize,
+    pub users_created: usize,
+    pub users_updated: usize,
+    /// Accounts that existed (same email) and only joined.
+    pub users_linked: usize,
+    pub passwords_imported: usize,
+    /// Passwords left alone because they changed since the last import.
+    pub passwords_kept: usize,
+    pub totp_imported: usize,
+    pub groups: usize,
+    pub roles: usize,
+    /// Secrets generated for clients the export masked. Shown once.
+    #[serde(skip)]
+    pub generated_secrets: Vec<GeneratedSecret>,
+    /// Findings only the database could tell (validation, existing data).
+    pub findings: Vec<Finding>,
+    pub dry_run: bool,
+}
+
+#[derive(Clone)]
+pub struct GeneratedSecret {
+    pub keycloak_client_id: String,
+    pub client_id: String,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for GeneratedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratedSecret")
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How [`import`] runs.
+#[derive(Clone, Debug, Default)]
+pub struct ImportRun {
+    /// Roll back at the end.
+    pub dry_run: bool,
+    /// Also write the deployment-wide settings (lockout, signup, secure
+    /// cookies), which affect every organization.
+    pub apply_global_settings: bool,
+}
+
+fn fingerprint(hash: &str) -> String {
+    format!("{:x}", Sha256::digest(hash.as_bytes()))
+}
+
+fn finding(summary: &mut ImportSummary, severity: Severity, subject: String, message: String) {
+    summary.findings.push(Finding {
+        severity,
+        subject,
+        message,
+    });
+}
+
+/// Apply `plan`. Clients are validated with `policy` (the deployment's
+/// registration policy, as the admin API validates them). Refuses a
+/// blocked plan.
+pub async fn import(
+    pool: &PgPool,
+    plan: &ImportPlan,
+    policy: &RegistrationPolicy,
+    run: &ImportRun,
+) -> Result<ImportSummary, Error> {
+    if plan.is_blocked() {
+        return Err(Error::Validation {
+            field: String::new(),
+            message: "the import is blocked by the errors in its report".to_string(),
+        });
+    }
+    let mut tx = pool.begin().await.map_err(db_err)?;
+    // One import of a realm at a time.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('hekatekey-keycloak-import:' || $1))")
+        .bind(&plan.slug)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    let mut summary = ImportSummary {
+        dry_run: run.dry_run,
+        ..ImportSummary::default()
+    };
+
+    // The organization.
+    let existing: Option<Uuid> = sqlx::query_scalar(
+        "SELECT org_id FROM hekatekey_organizations WHERE lower(slug) = lower($1)",
+    )
+    .bind(&plan.slug)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let org_id = match existing {
+        Some(org_id) => {
+            sqlx::query(
+                "UPDATE hekatekey_organizations SET name = $2, updated_at = now() WHERE org_id = $1",
+            )
+            .bind(org_id)
+            .bind(&plan.display_name)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            org_id
+        }
+        None => {
+            let org_id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO hekatekey_organizations (org_id, name, timezone, slug) VALUES ($1, $2, 'UTC', $3)",
+            )
+            .bind(org_id)
+            .bind(&plan.display_name)
+            .bind(&plan.slug)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            summary.organization_created = true;
+            org_id
+        }
+    };
+    summary.org_id = org_id;
+
+    write_settings(&mut tx, org_id, plan, run, &mut summary).await?;
+
+    let mut clients: BTreeMap<&str, String> = BTreeMap::new();
+    for client in &plan.clients {
+        if let Some(id) = write_client(&mut tx, org_id, client, policy, &mut summary).await? {
+            clients.insert(client.keycloak_client_id.as_str(), id);
+        }
+    }
+    let roles = write_roles(&mut tx, org_id, plan, &clients, &mut summary).await?;
+    let group_ids = write_groups(&mut tx, org_id, plan, &roles, &clients, &mut summary).await?;
+    for user in &plan.users {
+        write_user(
+            &mut tx,
+            org_id,
+            user,
+            &group_ids,
+            &roles,
+            &clients,
+            &mut summary,
+        )
+        .await?;
+    }
+
+    let owners: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM hekatekey_memberships WHERE org_id = $1 AND role = 'owner' AND status = 'active'",
+    )
+    .bind(org_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if owners == 0 {
+        finding(
+            &mut summary,
+            Severity::Info,
+            "organization".to_string(),
+            "the organization has no owner: map a realm role to owner (--map-role) or have a \
+             platform operator assign one"
+                .to_string(),
+        );
+    }
+
+    if run.dry_run {
+        tx.rollback().await.map_err(db_err)?;
+    } else {
+        tx.commit().await.map_err(db_err)?;
+    }
+    Ok(summary)
+}
+
+async fn write_settings(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    plan: &ImportPlan,
+    run: &ImportRun,
+    summary: &mut ImportSummary,
+) -> Result<(), Error> {
+    let org_patch = serde_json::to_value(&plan.organization_settings)
+        .map_err(|e| Error::Internal(e.to_string()))?;
+    if org_patch.as_object().is_some_and(|o| !o.is_empty()) {
+        // Merged over the organization's existing overrides.
+        sqlx::query(
+            "INSERT INTO hekatekey_settings (id, org_id, document) VALUES ($1, $2, $3) \
+             ON CONFLICT (id) DO UPDATE SET document = hekatekey_settings.document || EXCLUDED.document, \
+                 version = hekatekey_settings.version + 1, updated_at = now()",
+        )
+        .bind(format!("org:{org_id}"))
+        .bind(org_id)
+        .bind(&org_patch)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    }
+    let global_patch =
+        serde_json::to_value(&plan.global_settings).map_err(|e| Error::Internal(e.to_string()))?;
+    let has_global = global_patch.as_object().is_some_and(|o| !o.is_empty());
+    if has_global && run.apply_global_settings {
+        let updated = sqlx::query(
+            "UPDATE hekatekey_settings SET document = document || $1, version = version + 1, \
+             updated_at = now() WHERE id = 'global'",
+        )
+        .bind(&global_patch)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?
+        .rows_affected();
+        if updated == 0 {
+            return Err(Error::Validation {
+                field: String::new(),
+                message: "--apply-global-settings needs an initialized database (hekatekey init)"
+                    .to_string(),
+            });
+        }
+        finding(
+            summary,
+            Severity::Info,
+            "settings".to_string(),
+            format!("deployment-wide settings written: {global_patch}"),
+        );
+    } else if has_global {
+        finding(
+            summary,
+            Severity::Unmapped,
+            "settings".to_string(),
+            format!(
+                "deployment-wide settings not written (they affect every organization; pass \
+                 --apply-global-settings): {global_patch}"
+            ),
+        );
+    }
+    Ok(())
+}
+
+async fn write_client(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    client: &PlannedClient,
+    policy: &RegistrationPolicy,
+    summary: &mut ImportSummary,
+) -> Result<Option<String>, Error> {
+    // A client the realm already has under this clientId (created through
+    // the Admin API, or by an earlier import) keeps its Hekatekey id.
+    let client_id =
+        keycloak_store::hekatekey_client_id(&mut **tx, org_id, &client.keycloak_client_id)
+            .await?
+            .unwrap_or_else(|| client.client_id.clone());
+    let subject = format!("client:{}", client.keycloak_client_id);
+    let metadata = match validate_metadata(client.metadata.clone(), policy) {
+        Ok(metadata) => metadata,
+        Err(e) => {
+            finding(
+                summary,
+                Severity::Skipped,
+                subject,
+                format!("refused by the registration policy: {}", e.description),
+            );
+            return Ok(None);
+        }
+    };
+    let asked: Vec<&str> = client
+        .metadata
+        .scope
+        .as_deref()
+        .unwrap_or("")
+        .split(' ')
+        .collect();
+    let kept: Vec<&str> = metadata.scope.as_deref().unwrap_or("").split(' ').collect();
+    let dropped: Vec<&str> = asked
+        .iter()
+        .filter(|s| !s.is_empty() && !kept.contains(s))
+        .copied()
+        .collect();
+    if !dropped.is_empty() {
+        finding(
+            summary,
+            Severity::Changed,
+            subject.clone(),
+            format!(
+                "scopes not in the deployment's scope catalog dropped: {}",
+                dropped.join(", ")
+            ),
+        );
+    }
+
+    let current_owner: Option<Uuid> =
+        sqlx::query_scalar("SELECT org_id FROM hekatekey_oauth_clients WHERE client_id = $1")
+            .bind(&client_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
+    match current_owner {
+        Some(owner) if owner != org_id => {
+            finding(
+                summary,
+                Severity::Skipped,
+                subject,
+                format!("{client_id} belongs to another organization"),
+            );
+            return Ok(None);
+        }
+        Some(_) => {
+            sqlx::query(
+                "UPDATE hekatekey_oauth_clients SET metadata = $2, updated_at = now() WHERE client_id = $1",
+            )
+            .bind(&client_id)
+            .bind(Json(&metadata))
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            if let Some(secret) = client
+                .secret
+                .as_deref()
+                .filter(|_| !client.secret_generated)
+            {
+                let stored: Option<String> = sqlx::query_scalar(
+                    "SELECT secret_hash FROM hekatekey_oauth_client_secrets WHERE client_id = $1",
+                )
+                .bind(&client_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db_err)?;
+                if !stored.is_some_and(|h| verify_client_secret_hash(secret, &h)) {
+                    let hash = hash_client_secret(secret)?;
+                    sqlx::query(
+                        "INSERT INTO hekatekey_oauth_client_secrets (client_id, secret_hash) VALUES ($1, $2) \
+                         ON CONFLICT (client_id) DO UPDATE SET secret_hash = EXCLUDED.secret_hash, \
+                             rotated_at = now()",
+                    )
+                    .bind(&client_id)
+                    .bind(hash)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(db_err)?;
+                }
+            } else if client.secret_generated {
+                finding(
+                    summary,
+                    Severity::Info,
+                    subject.clone(),
+                    "already imported: its Hekatekey secret is kept".to_string(),
+                );
+            }
+            summary.clients_updated += 1;
+        }
+        None => {
+            let secret_hash = client
+                .secret
+                .as_deref()
+                .map(hash_client_secret)
+                .transpose()?;
+            crate::oauth_client_store::insert_in(
+                tx,
+                &NewOAuthClient {
+                    client_id: client_id.clone(),
+                    org_id,
+                    metadata,
+                    source: ClientSource::Admin,
+                    secret_hash,
+                    sealed_secret: None,
+                    secret_expires_at: None,
+                    registration_token_hash: None,
+                    created_by: None,
+                },
+            )
+            .await?;
+            if client.secret_generated {
+                if let Some(secret) = &client.secret {
+                    summary.generated_secrets.push(GeneratedSecret {
+                        keycloak_client_id: client.keycloak_client_id.clone(),
+                        client_id: client_id.clone(),
+                        secret: secret.clone(),
+                    });
+                }
+            }
+            summary.clients_created += 1;
+        }
+    }
+    put_client_policy(
+        &mut **tx,
+        &client_id,
+        &StoredClientPolicy {
+            first_party: client.first_party,
+            require_pkce: client.require_pkce,
+            web_origins: client.web_origins.clone(),
+            ..StoredClientPolicy::default()
+        },
+        None,
+    )
+    .await?;
+    if !keycloak_store::set_keycloak_client_id(
+        &mut **tx,
+        org_id,
+        &client.keycloak_client_id,
+        &client_id,
+    )
+    .await?
+    {
+        return Err(Error::Validation {
+            field: String::new(),
+            message: format!(
+                "client {} already exists in the organization under another Hekatekey id",
+                client.keycloak_client_id
+            ),
+        });
+    }
+    Ok(Some(client_id))
+}
+
+async fn write_user(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    user: &PlannedUser,
+    group_ids: &BTreeMap<&str, Uuid>,
+    roles: &RoleIds,
+    clients: &BTreeMap<&str, String>,
+    summary: &mut ImportSummary,
+) -> Result<(), Error> {
+    let subject = format!("user:{}", user.username);
+    let known = sqlx::query(
+        "SELECT user_id, owned, imported_hash_sha256 FROM hekatekey_keycloak_users \
+         WHERE org_id = $1 AND username = $2",
+    )
+    .bind(org_id)
+    .bind(&user.username)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    let (user_id, owned, last_hash): (Uuid, bool, Option<String>) = match known {
+        Some(row) => {
+            summary.users_updated += 1;
+            (
+                row.try_get("user_id").map_err(db_err)?,
+                row.try_get("owned").map_err(db_err)?,
+                row.try_get("imported_hash_sha256").map_err(db_err)?,
+            )
+        }
+        None => {
+            let by_email: Option<Uuid> = sqlx::query_scalar(
+                "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1)",
+            )
+            .bind(&user.email)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            match by_email {
+                Some(existing) => {
+                    summary.users_linked += 1;
+                    finding(
+                        summary,
+                        Severity::Changed,
+                        subject.clone(),
+                        format!(
+                            "an account with {} already exists: it joins the organization, its \
+                             password, MFA and profile are left as they are",
+                            user.email
+                        ),
+                    );
+                    (existing, false, None)
+                }
+                None => {
+                    // Keycloak's user id, unless an account already has it.
+                    let kept = match user.account_id() {
+                        Some(id) => sqlx::query_scalar::<_, bool>(
+                            "SELECT NOT EXISTS (SELECT 1 FROM hekatekey_users WHERE user_id = $1)",
+                        )
+                        .bind(id)
+                        .fetch_one(&mut **tx)
+                        .await
+                        .map_err(db_err)?
+                        .then_some(id),
+                        None => None,
+                    };
+                    let id = kept.unwrap_or_else(Uuid::now_v7);
+                    sqlx::query(
+                        "INSERT INTO hekatekey_users (user_id, email, display_name) VALUES ($1, $2, $3)",
+                    )
+                    .bind(id)
+                    .bind(&user.email)
+                    .bind(&user.display_name)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(db_err)?;
+                    summary.users_created += 1;
+                    (id, true, None)
+                }
+            }
+        }
+    };
+
+    let mut new_fingerprint = last_hash.clone();
+    if owned {
+        sqlx::query(
+            "UPDATE hekatekey_users SET email = $2, display_name = $3, email_verified = $5, \
+                 updated_at = now(), \
+                 disabled_at = CASE WHEN $4 THEN NULL ELSE coalesce(disabled_at, now()) END \
+             WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .bind(&user.email)
+        .bind(&user.display_name)
+        .bind(user.enabled)
+        .bind(user.email_verified)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+
+        if let Some(hash) = &user.password_hash {
+            let current: Option<String> = sqlx::query_scalar(
+                "SELECT password_hash FROM hekatekey_credentials WHERE user_id = $1",
+            )
+            .bind(user_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?;
+            let replace = match &current {
+                None => true,
+                // Unchanged since the last import: safe to refresh.
+                Some(current) => last_hash.as_deref() == Some(fingerprint(current).as_str()),
+            };
+            if replace {
+                sqlx::query(
+                    "INSERT INTO hekatekey_credentials (user_id, password_hash) VALUES ($1, $2) \
+                     ON CONFLICT (user_id) DO UPDATE SET password_hash = EXCLUDED.password_hash, \
+                         updated_at = now()",
+                )
+                .bind(user_id)
+                .bind(hash)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+                new_fingerprint = Some(fingerprint(hash));
+                summary.passwords_imported += 1;
+            } else {
+                summary.passwords_kept += 1;
+            }
+        }
+        if let Some(secret) = &user.totp_secret_base32 {
+            let inserted = sqlx::query(
+                "INSERT INTO hekatekey_mfa (user_id, org_id, secret_base32, confirmed_at) \
+                 VALUES ($1, $2, $3, now()) ON CONFLICT (user_id) DO NOTHING",
+            )
+            .bind(user_id)
+            .bind(org_id)
+            .bind(secret)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?
+            .rows_affected();
+            summary.totp_imported += inserted as usize;
+        }
+    }
+
+    sqlx::query(
+        "INSERT INTO hekatekey_memberships (org_id, user_id, role, status, joined_at) \
+         VALUES ($1, $2, $3, 'active', now()) \
+         ON CONFLICT (org_id, user_id) DO UPDATE SET role = EXCLUDED.role",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .bind(user.role.as_str())
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
+
+    for path in &user.groups {
+        if let Some(group_id) = group_ids.get(path.as_str()) {
+            sqlx::query(
+                "INSERT INTO hekatekey_group_members (org_id, group_id, user_id) VALUES ($1, $2, $3) \
+                 ON CONFLICT (group_id, user_id) DO NOTHING",
+            )
+            .bind(org_id)
+            .bind(group_id)
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        }
+    }
+
+    sqlx::query(
+        "INSERT INTO hekatekey_keycloak_users (org_id, user_id, keycloak_id, username, \
+             first_name, last_name, owned, imported_hash_sha256) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         ON CONFLICT (org_id, user_id) DO UPDATE SET keycloak_id = EXCLUDED.keycloak_id, \
+             username = EXCLUDED.username, first_name = EXCLUDED.first_name, \
+             last_name = EXCLUDED.last_name, \
+             imported_hash_sha256 = EXCLUDED.imported_hash_sha256, imported_at = now()",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .bind(&user.keycloak_id)
+    .bind(&user.username)
+    .bind(&user.first_name)
+    .bind(&user.last_name)
+    .bind(owned)
+    .bind(new_fingerprint)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    sqlx::query(
+        "INSERT INTO hekatekey_keycloak_user_attributes (org_id, user_id, attributes) \
+         VALUES ($1, $2, $3) ON CONFLICT (org_id, user_id) DO UPDATE \
+         SET attributes = hekatekey_keycloak_user_attributes.attributes || EXCLUDED.attributes",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .bind(Json(&user.attributes))
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    let held = roles.mapped(&user.realm_roles, &user.client_roles, clients);
+    sqlx::query(
+        "INSERT INTO hekatekey_keycloak_user_roles (org_id, user_id, role_id) \
+         SELECT $1, $2, unnest($3::uuid[]) ON CONFLICT DO NOTHING",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .bind(&held)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+/// Role ids by (Hekatekey client id, or `None` for the realm, name).
+#[derive(Default)]
+struct RoleIds(BTreeMap<(Option<String>, String), Uuid>);
+
+impl RoleIds {
+    fn get(&self, client: Option<&str>, name: &str) -> Option<Uuid> {
+        self.0
+            .get(&(client.map(str::to_string), name.to_string()))
+            .copied()
+    }
+
+    /// The ids of Keycloak role mappings (realm role names, Keycloak
+    /// clientId to role names); built-in and unknown roles are left out.
+    fn mapped(
+        &self,
+        realm_roles: &[String],
+        client_roles: &BTreeMap<String, Vec<String>>,
+        clients: &BTreeMap<&str, String>,
+    ) -> Vec<Uuid> {
+        let mut ids: Vec<Uuid> = realm_roles
+            .iter()
+            .filter_map(|name| self.get(None, name))
+            .collect();
+        for (client, names) in client_roles {
+            if let Some(client_id) = clients.get(client.as_str()) {
+                ids.extend(names.iter().filter_map(|n| self.get(Some(client_id), n)));
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+}
+
+/// Realm and client roles, then their composites. A realm role named like
+/// one of Hekatekey's membership roles is left out (those are realm roles
+/// already; map it with --map-role); a client role of a client not
+/// imported is too.
+async fn write_roles(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    plan: &ImportPlan,
+    clients: &BTreeMap<&str, String>,
+    summary: &mut ImportSummary,
+) -> Result<RoleIds, Error> {
+    let mut ids = RoleIds::default();
+    for role in &plan.roles {
+        let client_id = match role.client.as_deref() {
+            None => {
+                if MEMBERSHIP_ROLES.contains(&role.name.as_str()) {
+                    finding(
+                        summary,
+                        Severity::Skipped,
+                        format!("role:{}", role.name),
+                        "a Hekatekey membership role of the same name exists: map the realm role \
+                         with --map-role instead"
+                            .to_string(),
+                    );
+                    continue;
+                }
+                None
+            }
+            Some(client) => match clients.get(client) {
+                Some(id) => Some(id.clone()),
+                None => continue,
+            },
+        };
+        let role_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO hekatekey_keycloak_roles (role_id, org_id, client_id, name, description) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (org_id, coalesce(client_id, ''), name) DO UPDATE \
+             SET description = EXCLUDED.description RETURNING role_id",
+        )
+        .bind(Uuid::now_v7())
+        .bind(org_id)
+        .bind(&client_id)
+        .bind(&role.name)
+        .bind(&role.description)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        ids.0.insert((client_id, role.name.clone()), role_id);
+        summary.roles += 1;
+    }
+    // Composites, now that every role has an id: Keycloak's
+    // `{"realm": [names], "client": {clientId: [names]}}`.
+    for role in &plan.roles {
+        let Some(composites) = &role.composites else {
+            continue;
+        };
+        let client_id = role.client.as_deref().and_then(|c| clients.get(c));
+        let Some(parent) = ids.get(client_id.map(String::as_str), &role.name) else {
+            continue;
+        };
+        let names = |v: Option<&Value>| -> Vec<String> {
+            v.and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let realm_names = names(composites.get("realm"));
+        let mut client_names: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if let Some(by_client) = composites.get("client").and_then(Value::as_object) {
+            for (client, list) in by_client {
+                client_names.insert(client.clone(), names(Some(list)));
+            }
+        }
+        let children = ids.mapped(&realm_names, &client_names, clients);
+        sqlx::query("DELETE FROM hekatekey_keycloak_role_composites WHERE parent_id = $1")
+            .bind(parent)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+        sqlx::query(
+            "INSERT INTO hekatekey_keycloak_role_composites (parent_id, child_id) \
+             SELECT $1, child FROM unnest($2::uuid[]) AS child WHERE child <> $1 \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(parent)
+        .bind(&children)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    }
+    Ok(ids)
+}
+
+/// Groups, parents first (the plan lists them depth-first), with their
+/// attributes and role mappings. A group is found again by its name under
+/// its parent.
+async fn write_groups<'p>(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    plan: &'p ImportPlan,
+    roles: &RoleIds,
+    clients: &BTreeMap<&str, String>,
+    summary: &mut ImportSummary,
+) -> Result<BTreeMap<&'p str, Uuid>, Error> {
+    let mut group_ids: BTreeMap<&str, Uuid> = BTreeMap::new();
+    for group in &plan.groups {
+        let parent = group
+            .parent_path
+            .as_deref()
+            .and_then(|p| group_ids.get(p).copied());
+        let known: Option<Uuid> = sqlx::query_scalar(
+            "SELECT group_id FROM hekatekey_groups \
+             WHERE org_id = $1 AND name = $2 AND parent_group_id IS NOT DISTINCT FROM $3",
+        )
+        .bind(org_id)
+        .bind(&group.name)
+        .bind(parent)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let group_id = match known {
+            Some(id) => id,
+            None => {
+                let id = Uuid::now_v7();
+                sqlx::query(
+                    "INSERT INTO hekatekey_groups (group_id, org_id, name, parent_group_id) \
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind(id)
+                .bind(org_id)
+                .bind(&group.name)
+                .bind(parent)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+                id
+            }
+        };
+        sqlx::query(
+            "INSERT INTO hekatekey_keycloak_group_attributes (group_id, attributes) VALUES ($1, $2) \
+             ON CONFLICT (group_id) DO UPDATE SET attributes = EXCLUDED.attributes",
+        )
+        .bind(group_id)
+        .bind(Json(&group.attributes))
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        let held = roles.mapped(&group.realm_roles, &group.client_roles, clients);
+        sqlx::query(
+            "INSERT INTO hekatekey_keycloak_group_roles (group_id, role_id) \
+             SELECT $1, unnest($2::uuid[]) ON CONFLICT DO NOTHING",
+        )
+        .bind(group_id)
+        .bind(&held)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        group_ids.insert(group.path.as_str(), group_id);
+    }
+    summary.groups = plan.groups.len();
+    Ok(group_ids)
+}
+
+/// A random secret for clients whose export masked theirs.
+pub fn generate_secret() -> String {
+    hekatekey_identity::oauth_client::generate_client_secret()
+}

@@ -1,0 +1,27 @@
+{
+  "alias": "hekatekey-ssf",
+  "description": "hekatekey Shared Signals transmitter (credentials filled in by ssf-setup.sh)",
+  "server": {
+    "discoveryUrl": "https://hekatekey-ssf.test/.well-known/oauth-authorization-server",
+    "token_endpoint": "https://hekatekey-ssf.test/oauth/token"
+  },
+  "client": {
+    "client_id": "filled in by ssf-setup.sh",
+    "client_secret": "filled in by ssf-setup.sh",
+    "scope": "ssf.read ssf.manage"
+  },
+  "ssf": {
+    "subjects": {
+      "valid": { "format": "email", "email": "member@hekatekey-ssf.test" },
+      "invalid": { "format": "email", "email": "nobody@hekatekey-ssf.test" }
+    },
+    "transmitter": {
+      "issuer": "https://hekatekey-ssf.test",
+      "access_token": "filled in by ssf-setup.sh",
+      "push_endpoint_authorization_header": "Bearer hekatekey-conformance-push"
+    },
+    "receiver": {
+      "base_url_override": "https://localhost:9443/test/a/hekatekey-ssf"
+    }
+  }
+}

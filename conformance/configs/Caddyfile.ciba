@@ -1,0 +1,27 @@
+# https://hekatekey-ciba.test for the FAPI-CIBA plan (ciba-setup.sh):
+# TLS with Caddy's internal CA, asking for (never requiring) a client
+# certificate and forwarding it to hekatekey as base64 DER in X-Client-Cert
+# (hekatekey's mtls.clientCertificateHeader), and /ciba-sim/ to the
+# automated-approval simulator (ciba-approver.py) the suite calls.
+{
+	local_certs
+}
+
+hekatekey-ciba.test {
+	tls internal {
+		# FAPI 1 (FAPI-RW §8.5) allows only four TLS 1.2 cipher suites,
+		# all RSA; the internal certificate is ECDSA, so TLS 1.3 only.
+		protocols tls1.3
+		client_auth {
+			mode request
+		}
+	}
+	handle_path /ciba-sim/* {
+		reverse_proxy host.docker.internal:{$CIBA_APPROVER_PORT:8093}
+	}
+	handle {
+		reverse_proxy host.docker.internal:{$HEKATEKEY_CIBA_PORT:8082} {
+			header_up X-Client-Cert {http.request.tls.client.certificate_der_base64}
+		}
+	}
+}

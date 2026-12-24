@@ -1,0 +1,496 @@
+spec: RFC 7592
+title: OAuth 2.0 Dynamic Client Registration Management Protocol (Experimental)
+version: RFC 7592
+date: 2015-07
+source_url: https://www.rfc-editor.org/rfc/rfc7592.txt
+requirements:
+- id: rfc7592-2-a
+  spec: RFC 7592
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Protect the client configuration endpoint with TLS.
+  quote: The client configuration endpoint MUST be protected by a transport- layer security mechanism, as described in Section 5.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc7592-2-b
+  spec: RFC 7592
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Respond with an appropriate error code for unsupported HTTP methods on the configuration endpoint.
+  quote: If an authorization server does not support a particular method on the client configuration endpoint, it MUST respond with the appropriate error code.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2-c
+  spec: RFC 7592
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Require the registration access token as an RFC 6750 bearer token on every configuration-endpoint call.
+  quote: The client MUST use its registration access token in all calls to this endpoint as an OAuth 2.0 Bearer Token [RFC6750].
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc7592-2.1-a
+  spec: RFC 7592
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Answer a successful read with HTTP 200 and an application/json client information response.
+  quote: Upon successful read of the information for a currently active client, the authorization server responds with an HTTP 200 OK with content type of "application/json" and a payload as described in Section 3.
+  testable: true
+  ui: false
+  notes: normative behaviour stated without an explicit BCP 14 keyword; level inferred
+- id: rfc7592-2.1-b
+  spec: RFC 7592
+  section: '2.1'
+  level: MAY
+  role: authorization_server
+  requirement: Return a rotated client_secret and/or registration_access_token on read.
+  quote: Some values in the response, including the "client_secret" and "registration_access_token", MAY be different from those in the initial registration response.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc7592-2.1-c
+  spec: RFC 7592
+  section: '2.1'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never change client_id in a read response.
+  quote: The value of the "client_id" MUST NOT change from the initial registration response.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.1-d
+  spec: RFC 7592
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Reject invalid registration access tokens on read with an RFC 6750 error.
+  quote: If the registration access token used to make this request is not valid, the server MUST respond with an error as described in the OAuth Bearer Token Usage specification [RFC6750].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.1-e
+  spec: RFC 7592
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Respond 401 on read when the client does not exist.
+  quote: If the client does not exist on this server, the server MUST respond with HTTP 401 Unauthorized and the registration access token used to make this request SHOULD be immediately revoked.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.1-f
+  spec: RFC 7592
+  section: '2.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: Immediately revoke the registration access token used to read a non-existent client.
+  quote: If the client does not exist on this server, the server MUST respond with HTTP 401 Unauthorized and the registration access token used to make this request SHOULD be immediately revoked.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.1-g
+  spec: RFC 7592
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Return 403 when the client lacks permission to read its record.
+  quote: If the client does not have permission to read its record, the server MUST return an HTTP 403 Forbidden.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.2-a
+  spec: RFC 7592
+  section: '2.2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject update requests containing registration_access_token, registration_client_uri, client_secret_expires_at or client_id_issued_at.
+  quote: The updated client metadata fields request MUST NOT include the "registration_access_token", "registration_client_uri", "client_secret_expires_at", or "client_id_issued_at" fields described in Section 3.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc7592-2.2-b
+  spec: RFC 7592
+  section: '2.2'
+  level: MUST
+  role: authorization_server
+  requirement: On update, replace (not augment) previously registered metadata values.
+  quote: Valid values of client metadata fields in this request MUST replace, not augment, the values previously associated with this client.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.2-c
+  spec: RFC 7592
+  section: '2.2'
+  level: MUST
+  role: authorization_server
+  requirement: Treat fields omitted from an update request as null/empty (deleted).
+  quote: Omitted fields MUST be treated as null or empty values by the server, indicating the client's request to delete them from the client's registration.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.2-d
+  spec: RFC 7592
+  section: '2.2'
+  level: MAY
+  role: authorization_server
+  requirement: Ignore null or empty values in an update request.
+  quote: The authorization server MAY ignore any null or empty value in the request just as any other value.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.2-e
+  spec: RFC 7592
+  section: '2.2'
+  level: MUST
+  role: authorization_server
+  requirement: Require client_id in update requests and reject a value that differs from the issued client_id.
+  quote: The client MUST include its "client_id" field in the request, and it MUST be the same as its currently issued client identifier.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc7592-2.2-f
+  spec: RFC 7592
+  section: '2.2'
+  level: MUST
+  role: authorization_server
+  requirement: Reject an update whose client_secret does not match the currently issued secret.
+  quote: If the client includes the "client_secret" field in the request, the value of this field MUST match the currently issued client secret for that client.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc7592-2.2-g
+  spec: RFC 7592
+  section: '2.2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never let a client overwrite its client_secret with a self-chosen value.
+  quote: The client MUST NOT be allowed to overwrite its existing client secret with its own chosen value.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.2-h
+  spec: RFC 7592
+  section: '2.2'
+  level: MUST
+  role: authorization_server
+  requirement: Return any server-substituted default values to the client in the update response.
+  quote: For all metadata fields, the authorization server MAY replace any invalid values with suitable default values, and it MUST return any such fields to the client in the response.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.2-i
+  spec: RFC 7592
+  section: '2.2'
+  level: MUST
+  role: authorization_server
+  requirement: Answer a successful update with HTTP 200 and an application/json client information response.
+  quote: Upon successful update, the authorization server responds with an HTTP 200 OK message with content type "application/json" and a payload as described in Section 3.
+  testable: true
+  ui: false
+  notes: normative behaviour stated without an explicit BCP 14 keyword; level inferred
+- id: rfc7592-2.2-j
+  spec: RFC 7592
+  section: '2.2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never change client_id in an update response.
+  quote: If the authorization server includes a new client secret and/or registration access token in its response, the client MUST immediately discard its previous client secret and/or registration access token. The value of the "client_id" MUST NOT change from the initial registration response.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.2-k
+  spec: RFC 7592
+  section: '2.2'
+  level: MUST
+  role: authorization_server
+  requirement: Reject invalid registration access tokens on update with an RFC 6750 error.
+  quote: If the registration access token used to make this request is not valid, the server MUST respond with an error as described in the OAuth Bearer Token Usage specification [RFC6750].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.2-l
+  spec: RFC 7592
+  section: '2.2'
+  level: MUST
+  role: authorization_server
+  requirement: Respond 401 on update when the client does not exist, and SHOULD revoke the token used.
+  quote: If the client does not exist on this server, the server MUST respond with HTTP 401 Unauthorized, and the registration access token used to make this request SHOULD be immediately revoked.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.2-m
+  spec: RFC 7592
+  section: '2.2'
+  level: MUST
+  role: authorization_server
+  requirement: Respond 403 when the client is not allowed to update its record.
+  quote: If the client is not allowed to update its records, the server MUST respond with HTTP 403 Forbidden.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.3-a
+  spec: RFC 7592
+  section: '2.3'
+  level: MUST
+  role: authorization_server
+  requirement: On successful delete, invalidate client_id, client_secret and registration_access_token so the client_id is unusable at authorization and token endpoints.
+  quote: A successful delete action will invalidate the "client_id", "client_secret", and "registration_access_token" for this client, thereby preventing the "client_id" from being used at either the authorization endpoint or token endpoint of the authorization server.
+  testable: true
+  ui: false
+  notes: normative behaviour stated without an explicit BCP 14 keyword; level inferred
+- id: rfc7592-2.3-b
+  spec: RFC 7592
+  section: '2.3'
+  level: SHOULD
+  role: authorization_server
+  requirement: On delete, immediately invalidate all grants, access tokens and refresh tokens of the client.
+  quote: If possible, the authorization server SHOULD immediately invalidate all existing authorization grants and currently active access tokens, all refresh tokens, and all other tokens associated with this client.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.3-c
+  spec: RFC 7592
+  section: '2.3'
+  level: MUST
+  role: authorization_server
+  requirement: Respond 204 No Content after successfully deprovisioning a client.
+  quote: If a client has been successfully deprovisioned, the authorization server MUST respond with an HTTP 204 No Content message.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.3-d
+  spec: RFC 7592
+  section: '2.3'
+  level: MUST
+  role: authorization_server
+  requirement: Respond 405 when DELETE is not supported.
+  quote: If the server does not support the delete method, the server MUST respond with HTTP 405 Not Supported.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.3-e
+  spec: RFC 7592
+  section: '2.3'
+  level: MUST
+  role: authorization_server
+  requirement: Reject invalid registration access tokens on delete with an RFC 6750 error.
+  quote: If the registration access token used to make this request is not valid, the server MUST respond with an error as described in the OAuth Bearer Token Usage specification [RFC6750].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.3-f
+  spec: RFC 7592
+  section: '2.3'
+  level: MUST
+  role: authorization_server
+  requirement: Respond 401 on delete when the client does not exist, and SHOULD revoke the token used if possible.
+  quote: If the client does not exist on this server, the server MUST respond with HTTP 401 Unauthorized and the registration access token used to make this request SHOULD be immediately revoked, if possible.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-2.3-g
+  spec: RFC 7592
+  section: '2.3'
+  level: MUST
+  role: authorization_server
+  requirement: Respond 403 when the client is not allowed to delete itself.
+  quote: If the client is not allowed to delete itself, the server MUST respond with HTTP 403 Forbidden.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-3-a
+  spec: RFC 7592
+  section: '3'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include registration_client_uri (fully qualified URL) in client information responses.
+  quote: registration_client_uri REQUIRED. String containing the fully qualified URL of the client configuration endpoint for this client.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-3-b
+  spec: RFC 7592
+  section: '3'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include registration_access_token in client information responses.
+  quote: registration_access_token REQUIRED. String containing the access token to be used at the client configuration endpoint to perform subsequent operations upon the client registration.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-3-c
+  spec: RFC 7592
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Return all registered metadata, including server-provisioned fields, in client information responses.
+  quote: Additionally, the authorization server MUST return all registered metadata about this client, including any fields provisioned by the authorization server itself.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-3-d
+  spec: RFC 7592
+  section: '3'
+  level: MAY
+  role: authorization_server
+  requirement: Reject or replace requested metadata values during registration or update.
+  quote: The authorization server MAY reject or replace any of the client's requested metadata values submitted during the registration or update requests and substitute them with suitable values.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-5-a
+  spec: RFC 7592
+  section: '5'
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Do not expire the registration access token while the client remains registered.
+  quote: While the client secret can expire, the registration access token SHOULD NOT expire while a client is still actively registered.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-5-b
+  spec: RFC 7592
+  section: '5'
+  level: MAY
+  role: authorization_server
+  requirement: Rotate the registration access token on read or update.
+  quote: However, to limit the exposure surface of the registration access token, the registration access token MAY be rotated when the developer or client does a read or update operation on the client's client configuration endpoint.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc7592-5-c
+  spec: RFC 7592
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Require TLS for all requests to the client configuration endpoint.
+  quote: the authorization server MUST require the use of a transport-layer security mechanism when sending requests to the endpoint.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc7592-5-d
+  spec: RFC 7592
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Support TLS 1.2 on the client configuration endpoint.
+  quote: The server MUST support TLS 1.2 [RFC5246] and MAY support additional transport-layer security mechanisms meeting its security requirements.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc7592-5-e
+  spec: RFC 7592
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Generate registration access tokens with enough entropy to resist guessing.
+  quote: the registration access token MUST contain sufficient entropy to prevent a random guessing attack of this token
+  testable: true
+  ui: false
+  notes: heuristic test (length/uniqueness)
+- id: rfc7592-5-f
+  spec: RFC 7592
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Invalidate all outstanding registration access tokens when a client is deprovisioned.
+  quote: If a client is deprovisioned from a server, any outstanding registration access token for that client MUST be invalidated at the same time.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-5-g
+  spec: RFC 7592
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Treat requests with a deprovisioned client's registration access token as invalid-token (401).
+  quote: The authorization server MUST treat all such requests as if the registration access token was invalid by returning an HTTP 401 Unauthorized error, as described.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-7-a
+  spec: RFC 7592
+  section: '7'
+  level: MUST
+  role: authorization_server
+  requirement: Include the current registration access token and client credentials in read/update responses.
+  quote: The client's current registration access token and client credentials (if applicable) MUST be included in the client information response.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-7-b
+  spec: RFC 7592
+  section: '7'
+  level: SHOULD
+  role: authorization_server
+  requirement: Rotate the registration access token only in response to a read or update request.
+  quote: The registration access token SHOULD be rotated only in response to a read or update request to the client configuration endpoint.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-7-c
+  spec: RFC 7592
+  section: '7'
+  level: SHOULD
+  role: authorization_server
+  requirement: Discard (invalidate) the old registration access token after rotation.
+  quote: the old registration access token MUST be discarded by the client, and it SHOULD be discarded by the server, if possible.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-7-d
+  spec: RFC 7592
+  section: '7'
+  level: MUST
+  role: authorization_server
+  requirement: Provide the fully qualified configuration URL in registration_client_uri.
+  quote: The authorization server MUST provide the client with the fully qualified URL in the "registration_client_uri" element of the Client Information Response, as specified in Section 3.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-7-e
+  spec: RFC 7592
+  section: '7'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not require the client to construct or discover the configuration endpoint URL.
+  quote: The authorization server MUST NOT expect the client to construct or discover this URL on its own.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-7-f
+  spec: RFC 7592
+  section: '7'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Form the configuration URL from the registration endpoint URL plus client_id (path or query).
+  quote: It is RECOMMENDED that this endpoint URL be formed through the use of a server-constructed URL string that combines the client registration endpoint's URL and the issued "client_id" for this client, with the latter as either a path parameter or a query parameter.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7592-7-g
+  spec: RFC 7592
+  section: '7'
+  level: MUST
+  role: authorization_server
+  requirement: Match the client addressed by the configuration URL against the client the registration access token was issued to.
+  quote: These common patterns can help the server to more easily determine the client to which the request pertains, which MUST be matched against the client to which the registration access token was issued.
+  testable: true
+  ui: false
+  notes: 'test: use client A token on client B URL -> reject'
+- id: rfc7592-7-h
+  spec: RFC 7592
+  section: '7'
+  level: MAY
+  role: authorization_server
+  requirement: Use the registration endpoint URL itself as the configuration URL, switching on the token.
+  quote: If desired, the server MAY simply return the client registration endpoint URL as the client configuration endpoint URL and change behavior based on the authentication context provided by the registration access token.
+  testable: true
+  ui: false
+  notes: ''

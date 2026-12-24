@@ -1,0 +1,326 @@
+spec: RFC 8417
+title: Security Event Token (SET)
+version: RFC 8417
+date: 2018-07
+source_url: https://www.rfc-editor.org/rfc/rfc8417.txt
+requirements:
+- id: rfc8417-1.1-a
+  spec: RFC 8417
+  section: '1.1'
+  level: MUST
+  role: jwt_issuer
+  requirement: Percent-encode URLs appearing in SETs (e.g. event identifier URIs) per RFC 3986 Section 2.1.
+  quote: Implementers MUST percent-encode URLs as described in Section 2.1 of [RFC3986].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8417-1.2-a
+  spec: RFC 8417
+  section: '1.2'
+  level: MUST
+  role: jwt_issuer
+  requirement: Use a URI as the member name of each entry in the "events" claim (event identifier).
+  quote: This member name MUST be a URI.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8417-1.2-b
+  spec: RFC 8417
+  section: '1.2'
+  level: MUST
+  role: jwt_issuer
+  requirement: Use a JSON object as the value (event payload) of each entry in the "events" claim.
+  quote: This member value MUST be a JSON object.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8417-2-a
+  spec: RFC 8417
+  section: '2'
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Only put envelope claims that are IANA-registered JWT claims, Public Claims or Private Claims.
+  quote: Claims in the envelope SHOULD be registered in the "JSON Web Token Claims" registry [IANA.JWT.Claims] or be Public Claims or Private Claims, as defined in [RFC7519].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8417-2-b
+  spec: RFC 8417
+  section: '2'
+  level: MUST
+  role: jwt_issuer
+  requirement: Emit an "events" claim whose value is a JSON object with at least one member.
+  quote: The "events" claim value MUST be a JSON object that contains at least one member.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8417-2-c
+  spec: RFC 8417
+  section: '2'
+  level: SHALL
+  role: jwt_issuer
+  requirement: Represent an event with no payload claims as the empty JSON object {}.
+  quote: An event with no payload claims SHALL be represented as the empty JSON object ("{}").
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8417-2.2-a
+  spec: RFC 8417
+  section: '2.2'
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include the "iss" claim identifying the SET issuer.
+  quote: this claim contains a string identifying the service provider publishing the SET (the issuer). [...] This claim is REQUIRED.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8417-2.2-b
+  spec: RFC 8417
+  section: '2.2'
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include the "iat" claim with the time the SET was issued.
+  quote: this claim contains a value representing when the SET was issued. This claim is REQUIRED.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8417-2.2-c
+  spec: RFC 8417
+  section: '2.2'
+  level: REQUIRED
+  role: jwt_issuer
+  requirement: Include the "jti" claim in every SET.
+  quote: this claim contains a unique identifier for the SET. [...] This claim is REQUIRED.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8417-2.2-d
+  spec: RFC 8417
+  section: '2.2'
+  level: MUST
+  role: jwt_issuer
+  requirement: Make "jti" unique within the event feed (never reuse a jti on the same stream).
+  quote: The identifier MUST be unique within a particular event feed and MAY be used by clients to track whether a particular SET has already been received.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8417-2.2-e
+  spec: RFC 8417
+  section: '2.2'
+  level: RECOMMENDED
+  role: jwt_issuer
+  requirement: Include the "aud" claim identifying the SET recipient(s).
+  quote: this claim contains one or more audience identifiers for the SET. This claim is RECOMMENDED.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8417-2.2-f
+  spec: RFC 8417
+  section: '2.2'
+  level: OPTIONAL
+  role: jwt_issuer
+  requirement: Optionally include "sub" with profile-defined semantics.
+  quote: This claim is OPTIONAL, as the principal for any given profile may already be identified without the inclusion of a subject claim.
+  testable: true
+  ui: false
+  notes: SSF profile forbids "sub" (ssf-4.1.2-a)
+- id: rfc8417-2.2-g
+  spec: RFC 8417
+  section: '2.2'
+  level: NOT RECOMMENDED
+  role: jwt_issuer
+  requirement: Do not include an "exp" claim in SETs.
+  quote: Therefore, its use is NOT RECOMMENDED.
+  testable: true
+  ui: false
+  notes: SSF upgrades this to MUST NOT (ssf-4.1.7-a); OIDC Back-Channel logout tokens also forbid exp
+- id: rfc8417-2.2-h
+  spec: RFC 8417
+  section: '2.2'
+  level: MUST NOT
+  role: jwt_issuer
+  requirement: Never repeat the same event identifier (duplicate member name) inside the "events" object.
+  quote: Multiple event identifiers with the same value MUST NOT be used.
+  testable: true
+  ui: false
+  notes: check raw JSON for duplicate keys
+- id: rfc8417-2.2-i
+  spec: RFC 8417
+  section: '2.2'
+  level: MUST NOT
+  role: jwt_issuer
+  requirement: Never use a single SET's "events" claim to express multiple independent logical events.
+  quote: The "events" claim MUST NOT be used to express multiple independent logical events.
+  testable: true
+  ui: false
+  notes: semantic; test by triggering two unrelated events and asserting two SETs
+- id: rfc8417-2.2-j
+  spec: RFC 8417
+  section: '2.2'
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Use stable event identifier URIs (e.g. permanent spec URLs).
+  quote: Event identifiers SHOULD be stable values (e.g., a permanent URL for an event specification).
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8417-2.2-k
+  spec: RFC 8417
+  section: '2.2'
+  level: OPTIONAL
+  role: jwt_issuer
+  requirement: Optionally include "txn" (string transaction identifier) and "toe" (NumericDate time of event).
+  quote: An OPTIONAL string value that represents a unique transaction identifier. [...] This claim is OPTIONAL.
+  testable: true
+  ui: false
+  notes: 'feature: txn / toe claims; toe must be a NumericDate when present'
+- id: rfc8417-2.3-a
+  spec: RFC 8417
+  section: '2.3'
+  level: MUST
+  role: jwt_issuer
+  requirement: Include typ=secevent+jwt in the JOSE header whenever the SET could be confused with other kinds of JWTs.
+  quote: This MUST be included if the SET could be used in an application context in which it could be confused with other kinds of JWTs.
+  testable: true
+  ui: false
+  notes: an AS/OP issuing ID tokens and access tokens with the same keys always has this risk
+- id: rfc8417-2.3-b
+  spec: RFC 8417
+  section: '2.3'
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Use "secevent+jwt" (without the application/ prefix) as the typ value.
+  quote: Therefore, the "typ" value used SHOULD be "secevent+jwt".
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8417-2.3-c
+  spec: RFC 8417
+  section: '2.3'
+  level: MAY
+  role: jwt_issuer
+  requirement: Explicitly type SETs with the application/secevent+jwt media type in the typ header.
+  quote: SETs MAY include this media type in the "typ" header parameter of the JWT representing the SET to explicitly declare that the JWT is a SET.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8417-2.4-a
+  spec: RFC 8417
+  section: '2.4'
+  level: MUST
+  role: jwt_issuer
+  requirement: When SETs are unsigned/unencrypted, deliver them only over a channel (e.g. TLS) that provides integrity, confidentiality and issuer authenticity.
+  quote: When SETs are not signed or encrypted, other mechanisms such as TLS MUST be employed to provide integrity protection, confidentiality, and issuer authenticity, as needed by the application.
+  testable: true
+  ui: false
+  notes: only if unsecured SETs (alg=none) are ever emitted
+- id: rfc8417-2.4-b
+  spec: RFC 8417
+  section: '2.4'
+  level: MAY
+  role: jwt_issuer
+  requirement: Sign (JWS) and/or encrypt (JWE) SETs.
+  quote: When validation (i.e., auditing) or additional transmission security is required, JWS signing and/or JWE encryption MAY be used.
+  testable: true
+  ui: false
+  notes: 'feature: signed / encrypted SETs'
+- id: rfc8417-4.1-a
+  spec: RFC 8417
+  section: '4.1'
+  level: MUST
+  role: jwt_issuer
+  requirement: Omit "exp" from any SET that could otherwise validate as an ID Token (same iss/aud/required claims).
+  quote: If a SET could otherwise be interpreted as a valid ID Token (because it includes the required claims for an ID Token and valid issuer and audience claim values for an ID Token), then that SET profile MUST require that the "exp" claim not be present in the SET.
+  testable: true
+  ui: false
+  notes: stated as a profile requirement; applies to an OP that issues SETs to its RPs
+- id: rfc8417-5.1-a
+  spec: RFC 8417
+  section: '5.1'
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Require transport-layer security when distributing SETs.
+  quote: Therefore, methods for distribution of events SHOULD require the use of a transport-layer security mechanism when distributing events.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc8417-5.1-b
+  spec: RFC 8417
+  section: '5.1'
+  level: MUST
+  role: jwt_issuer
+  requirement: Support TLS 1.2 or higher for SET distribution.
+  quote: Parties MUST support TLS 1.2 [RFC5246] or a higher version and MAY support additional transport-layer mechanisms meeting its security requirements.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc8417-5.1-c
+  spec: RFC 8417
+  section: '5.1'
+  level: MUST
+  role: jwt_issuer
+  requirement: When acting as the TLS client (e.g. pushing SETs), validate the receiver's TLS server certificate per RFC 6125.
+  quote: When using TLS, the client MUST perform a TLS server certificate check, per [RFC6125].
+  testable: true
+  ui: false
+  notes: 'test: push to an endpoint with an invalid/untrusted certificate must fail'
+- id: rfc8417-5.1-d
+  spec: RFC 8417
+  section: '5.1'
+  level: MUST
+  role: jwt_issuer
+  requirement: Encrypt (JWE or equivalent) SETs that carry PII or are distributed through third parties.
+  quote: Security events distributed through third parties or that carry personally identifiable information MUST be encrypted using JWE [RFC7516] or secured for confidentiality by other means.
+  testable: false
+  ui: false
+  notes: 'deployment/policy: depends on data classification and topology'
+- id: rfc8417-5.1-e
+  spec: RFC 8417
+  section: '5.1'
+  level: MUST
+  role: jwt_issuer
+  requirement: Sign SETs with JWS unless integrity is ensured by other means.
+  quote: Unless integrity of the JWT is ensured by other means, it MUST be signed using JWS [RFC7515] by an issuer that is trusted to do so for the use case so that the SET can be authenticated and validated by the SET recipient.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8417-5.3-a
+  spec: RFC 8417
+  section: '5.3'
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Do not rely on timestamps such as iat alone to convey event ordering.
+  quote: Profiling specifications and implementers SHOULD take caution when using timestamps such as "iat" to define order.
+  testable: false
+  ui: false
+  notes: design guidance
+- id: rfc8417-6-a
+  spec: RFC 8417
+  section: '6'
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Target SET content to the specific needs of the intended recipients (data minimization).
+  quote: SET issuers SHOULD attempt to specialize SETs so that their content is targeted to the specific business and protocol needs of the intended SET recipients.
+  testable: false
+  ui: false
+  notes: policy
+- id: rfc8417-6-b
+  spec: RFC 8417
+  section: '6'
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Avoid propagating subject identifiers (e.g. use salted hashes) where possible.
+  quote: Where possible, SET issuers and recipients SHOULD devise approaches that prevent propagation -- for example, the passing of a salted hash value that requires the SET recipient to know the subject.
+  testable: false
+  ui: false
+  notes: policy
+- id: rfc8417-6-c
+  spec: RFC 8417
+  section: '6'
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Minimize event correlation (e.g. approximate toe, delayed issuance) where correlation would violate privacy.
+  quote: SET issuers SHOULD take steps to minimize the chance of event correlation, when such correlation would constitute a privacy violation.
+  testable: false
+  ui: false
+  notes: policy

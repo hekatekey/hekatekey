@@ -1,0 +1,91 @@
+# The OpenID Foundation conformance suite plus a TLS front for a hekatekey
+# running on the host. Inside this network hekatekey is https://hekatekey.test
+# (and a second one, for the Shared Signals plans, https://hekatekey-ssf.test;
+# a third, for the FAPI 2.0 plans, https://hekatekey-fapi.test).
+#
+#   docker compose -f conformance/docker-compose.yml up -d
+#   conformance/run.sh <plan> [<plan> ...]
+services:
+  mongodb:
+    image: mongo:6.0.13
+  server:
+    image: registry.gitlab.com/openid/conformance-suite:${SUITE_TAG:-latest}
+    environment:
+      BASE_URL: https://localhost.emobix.co.uk:8443
+      BASE_MTLS_URL: https://localhost.emobix.co.uk:8444
+      MONGODB_HOST: mongodb
+      SPRING_PROFILES_ACTIVE: dev
+      # Current suite images refuse to start without these (the login
+      # providers of the hosted suite); placeholders are enough locally.
+      OIDC_GOOGLE_CLIENTID: google-client
+      OIDC_GOOGLE_SECRET: google-secret
+      OIDC_GITLAB_CLIENTID: gitlab-client
+      OIDC_GITLAB_SECRET: gitlab-secret
+    depends_on: [mongodb]
+  nginx:
+    image: registry.gitlab.com/openid/conformance-suite/nginx:${SUITE_TAG:-latest}
+    ports: ["8443:8443", "8444:8444"]
+    depends_on: [server]
+    networks:
+      default:
+        aliases: [localhost.emobix.co.uk]
+  hekatekey-tls:
+    # Terminates TLS for hekatekey.test with Caddy's internal CA and forwards
+    # to the hekatekey process on the host (default port 8080).
+    image: caddy:2
+    command: caddy reverse-proxy --from hekatekey.test --to host.docker.internal:${HEKATEKEY_PORT:-8080} --internal-certs
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    networks:
+      default:
+        aliases: [hekatekey.test]
+  hekatekey-ssf-tls:
+    # The same for a second hekatekey on the host (default port 8081), as
+    # https://hekatekey-ssf.test — the Shared Signals transmitter runs, which
+    # need their own settings and database next to an OpenID Provider run.
+    image: caddy:2
+    command: caddy reverse-proxy --from hekatekey-ssf.test --to host.docker.internal:${HEKATEKEY_SSF_PORT:-8081} --internal-certs
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    networks:
+      default:
+        aliases: [hekatekey-ssf.test]
+  hekatekey-ciba-tls:
+    # https://hekatekey-ciba.test for the FAPI-CIBA plan: a third hekatekey on
+    # the host (default port 8082, ciba-setup.sh), with mutual TLS — the
+    # client certificate is forwarded in X-Client-Cert — and the automated
+    # CIBA approval simulator under /ciba-sim/ (see configs/Caddyfile.ciba).
+    image: caddy:2
+    command: caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    volumes: ["./configs/Caddyfile.ciba:/etc/caddy/Caddyfile:ro"]
+    environment:
+      HEKATEKEY_CIBA_PORT: ${HEKATEKEY_CIBA_PORT:-8082}
+      CIBA_APPROVER_PORT: ${CIBA_APPROVER_PORT:-8093}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    networks:
+      default:
+        aliases: [hekatekey-ciba.test]
+  hekatekey-fapi-tls:
+    # The FAPI 2.0 plans' hekatekey (default host port 8083) as
+    # https://hekatekey-fapi.test: TLS 1.2/1.3, client certificates
+    # requested and forwarded to hekatekey (see caddy/hekatekey-fapi.Caddyfile).
+    image: caddy:2
+    command: caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    environment:
+      HEKATEKEY_FAPI_PORT: ${HEKATEKEY_FAPI_PORT:-8083}
+      HEKATEKEY_FAPI_API_PORT: ${HEKATEKEY_FAPI_API_PORT:-8084}
+    volumes:
+      - ./caddy/hekatekey-fapi.Caddyfile:/etc/caddy/Caddyfile:ro
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    networks:
+      default:
+        aliases: [hekatekey-fapi.test]
+  ssf-push-relay:
+    # SSF push tests: the suite's receiver endpoint sits behind its nginx,
+    # whose certificate names no host (CN=localhost, no subjectAltName), so
+    # a transmitter that verifies TLS (RFC 8417 §5.1) cannot push to it.
+    # This relay serves https://localhost:9443 with a certificate from
+    # Caddy's internal CA (trusted by hekatekey through
+    # ssf.push.trustedCertificates) and forwards to the suite.
+    image: caddy:2
+    command: caddy reverse-proxy --from localhost:9443 --to https://localhost.emobix.co.uk:8443 --insecure --change-host-header --internal-certs
+    ports: ["127.0.0.1:9443:9443"]
+    depends_on: [nginx]

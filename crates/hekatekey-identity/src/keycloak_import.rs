@@ -1,0 +1,1855 @@
+//! Migration from Keycloak: the pure half. Parses the realm representation
+//! `kc.sh export --realm <realm> --users realm_file` writes (and the admin
+//! console's partial export, which has no users and masks secrets) and
+//! turns it into an [`ImportPlan`]: what Hekatekey creates, and a
+//! [`Finding`] for every Keycloak setting, client, user or credential that
+//! is not carried over unchanged. `hekatekey-postgres`'s `keycloak_import`
+//! applies a plan in one transaction. Zero I/O here.
+//!
+//! # Rules this module keeps
+//!
+//! - **Never silently widen.** A Keycloak redirect URI wildcard
+//!   (`https://app/*`) has no OAuth 2.1 equivalent (exact matching, RFC
+//!   9700 §2.1). It is a blocking [`Severity::Error`] unless the operator
+//!   passes [`ImportOptions::drop_wildcard_redirects`], which drops it and
+//!   reports it; it is never turned into a prefix match.
+//! - **Never escalate.** Every imported user joins the organization as
+//!   [`Role::Member`]. A Keycloak realm role grants a Hekatekey
+//!   organization role only through an explicit
+//!   [`ImportOptions::role_map`] entry, and never `super_admin`.
+//! - **Passwords keep working, without a reset.** Keycloak's PBKDF2
+//!   (`pbkdf2`, `pbkdf2-sha256`, `pbkdf2-sha512`) and Argon2 hashes become
+//!   PHC strings [`crate::credential::verify_password`] checks in constant
+//!   time; the first successful sign-in replaces them with Hekatekey's
+//!   Argon2id (see [`crate::credential::PasswordAuthenticator`]).
+//! - **Grants OAuth 2.1 removed stay removed.** The implicit flow and the
+//!   resource owner password grant (Keycloak's "direct access grants") are
+//!   reported, not enabled.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::credential::MAX_PBKDF2_ITERATIONS;
+use crate::oauth_client::{
+    ClientMetadata, CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE, GRANT_CLIENT_CREDENTIALS,
+    GRANT_REFRESH_TOKEN,
+};
+use crate::role::Role;
+
+// ── the export ───────────────────────────────────────────────────────────
+
+/// The parts of Keycloak's `RealmRepresentation` the import reads. Unknown
+/// members are ignored (Keycloak adds some in every release).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RealmExport {
+    pub realm: String,
+    pub display_name: Option<String>,
+    pub enabled: Option<bool>,
+    pub access_token_lifespan: Option<i64>,
+    pub sso_session_max_lifespan: Option<i64>,
+    pub sso_session_idle_timeout: Option<i64>,
+    pub offline_session_idle_timeout: Option<i64>,
+    pub client_session_idle_timeout: Option<i64>,
+    pub client_session_max_lifespan: Option<i64>,
+    pub ssl_required: Option<String>,
+    pub registration_allowed: Option<bool>,
+    pub registration_email_as_username: Option<bool>,
+    pub verify_email: Option<bool>,
+    pub reset_password_allowed: Option<bool>,
+    pub remember_me: Option<bool>,
+    pub login_with_email_allowed: Option<bool>,
+    pub duplicate_emails_allowed: Option<bool>,
+    pub password_policy: Option<String>,
+    pub brute_force_protected: Option<bool>,
+    pub permanent_lockout: Option<bool>,
+    pub failure_factor: Option<i64>,
+    pub max_failure_wait_seconds: Option<i64>,
+    pub wait_increment_seconds: Option<i64>,
+    pub max_delta_time_seconds: Option<i64>,
+    pub otp_policy_type: Option<String>,
+    pub otp_policy_algorithm: Option<String>,
+    pub otp_policy_digits: Option<i64>,
+    pub otp_policy_period: Option<i64>,
+    pub default_signature_algorithm: Option<String>,
+    pub roles: RolesExport,
+    pub groups: Vec<GroupExport>,
+    pub clients: Vec<ClientExport>,
+    pub users: Vec<UserExport>,
+    pub identity_providers: Vec<Value>,
+    pub smtp_server: BTreeMap<String, Value>,
+    pub authentication_flows: Vec<FlowExport>,
+    pub components: BTreeMap<String, Vec<Value>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RolesExport {
+    pub realm: Vec<RoleExport>,
+    pub client: BTreeMap<String, Vec<RoleExport>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RoleExport {
+    pub name: String,
+    pub description: Option<String>,
+    pub composite: bool,
+    pub composites: Option<Value>,
+    pub attributes: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GroupExport {
+    pub name: String,
+    pub path: Option<String>,
+    pub sub_groups: Vec<GroupExport>,
+    pub attributes: BTreeMap<String, Vec<String>>,
+    pub realm_roles: Vec<String>,
+    pub client_roles: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FlowExport {
+    pub alias: String,
+    pub top_level: bool,
+    pub built_in: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClientExport {
+    pub id: Option<String>,
+    pub client_id: String,
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    pub protocol: Option<String>,
+    pub root_url: Option<String>,
+    pub client_authenticator_type: Option<String>,
+    pub secret: Option<String>,
+    pub public_client: bool,
+    pub bearer_only: bool,
+    pub consent_required: bool,
+    pub standard_flow_enabled: Option<bool>,
+    pub implicit_flow_enabled: bool,
+    pub direct_access_grants_enabled: bool,
+    pub service_accounts_enabled: bool,
+    pub frontchannel_logout: bool,
+    pub redirect_uris: Vec<String>,
+    pub web_origins: Vec<String>,
+    pub attributes: BTreeMap<String, Value>,
+    pub default_client_scopes: Vec<String>,
+    pub optional_client_scopes: Vec<String>,
+    pub protocol_mappers: Vec<Value>,
+}
+
+impl ClientExport {
+    fn attribute(&self, name: &str) -> Option<&str> {
+        self.attributes
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UserExport {
+    pub id: Option<String>,
+    pub username: String,
+    pub email: Option<String>,
+    pub email_verified: bool,
+    pub enabled: Option<bool>,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub attributes: BTreeMap<String, Vec<String>>,
+    pub credentials: Vec<CredentialExport>,
+    pub required_actions: Vec<String>,
+    pub realm_roles: Vec<String>,
+    pub client_roles: BTreeMap<String, Vec<String>>,
+    pub groups: Vec<String>,
+    pub federation_link: Option<String>,
+    pub service_account_client_id: Option<String>,
+    pub federated_identities: Vec<Value>,
+    pub totp: bool,
+}
+
+/// One Keycloak credential. `secretData` and `credentialData` are JSON
+/// documents serialized as strings.
+#[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CredentialExport {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub secret_data: Option<String>,
+    pub credential_data: Option<String>,
+    pub priority: Option<i64>,
+}
+
+impl std::fmt::Debug for CredentialExport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialExport")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Parse an export file's bytes.
+pub fn parse_realm_export(json: &[u8]) -> Result<RealmExport, String> {
+    let export: RealmExport =
+        serde_json::from_slice(json).map_err(|e| format!("not a Keycloak realm export: {e}"))?;
+    if export.realm.trim().is_empty() {
+        return Err("not a Keycloak realm export: `realm` is missing".to_string());
+    }
+    Ok(export)
+}
+
+// ── the plan ─────────────────────────────────────────────────────────────
+
+/// How serious a [`Finding`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// Blocks the import: nothing is written.
+    Error,
+    /// The item (client, user, credential) is not imported.
+    Skipped,
+    /// A setting with no Hekatekey equivalent; nothing is written for it.
+    Unmapped,
+    /// Imported, but not exactly as Keycloak had it.
+    Changed,
+    /// For the record.
+    Info,
+}
+
+/// One thing the operator should know about the import.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Finding {
+    pub severity: Severity,
+    /// `realm`, `client:<clientId>`, `user:<username>`, `role:<name>` ...
+    pub subject: String,
+    pub message: String,
+}
+
+/// What the operator chose.
+#[derive(Clone, Debug, Default)]
+pub struct ImportOptions {
+    /// Drop redirect URIs with a `*` (and report them) instead of refusing
+    /// the import.
+    pub drop_wildcard_redirects: bool,
+    /// Keycloak realm role → Hekatekey organization role. A user gets the
+    /// highest role any of their realm roles maps to; `member` otherwise.
+    pub role_map: BTreeMap<String, Role>,
+    /// The organization's slug when the realm name is not a valid one.
+    pub slug: Option<String>,
+}
+
+/// Hekatekey's organization slug rule: 2 to 63 characters of `a-z`, `0-9`
+/// and `-`, not starting or ending with `-`, and not a UUID (the server's
+/// `is_valid_slug`).
+pub fn is_valid_slug(slug: &str) -> bool {
+    (2..=63).contains(&slug.len())
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && uuid::Uuid::parse_str(slug).is_err()
+}
+
+/// Organization-level settings (Hekatekey's `OrganizationSettings`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrganizationSettingsPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_ttl_hours: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_token_ttl_seconds: Option<i64>,
+}
+
+/// Settings that are deployment-wide in Hekatekey (`GlobalSettings`). The
+/// import writes them only when the operator asks, since they affect every
+/// organization.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalSettingsPatch {
+    /// `lockout`: `{maxFailures, windowSeconds, lockSeconds}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lockout: Option<LockoutPatch>,
+    /// `signup`: `open` or `invite-only`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signup: Option<String>,
+    /// `secureCookies`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secure_cookies: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockoutPatch {
+    pub max_failures: u32,
+    pub window_seconds: i64,
+    pub lock_seconds: i64,
+}
+
+/// A client to create (or update on a re-run).
+#[derive(Clone, PartialEq, Eq)]
+pub struct PlannedClient {
+    /// Keycloak's `clientId`, kept as an alias.
+    pub keycloak_client_id: String,
+    /// The Hekatekey id, derived from the realm and `clientId` so a re-run
+    /// and a dry run name the same client ([`hekatekey_client_id`]).
+    pub client_id: String,
+    /// Not yet validated against the deployment's registration policy.
+    pub metadata: ClientMetadata,
+    /// The plaintext secret, for hashing. `None` for a public client.
+    pub secret: Option<String>,
+    /// Whether [`Self::secret`] was generated because the export masked
+    /// Keycloak's.
+    pub secret_generated: bool,
+    /// No consent screen (Keycloak's `consentRequired: false`).
+    pub first_party: bool,
+    pub require_pkce: bool,
+    /// CORS origins besides the redirect URIs' own.
+    pub web_origins: Vec<String>,
+}
+
+impl std::fmt::Debug for PlannedClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlannedClient")
+            .field("keycloak_client_id", &self.keycloak_client_id)
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A realm or client role, kept for the realm-compatibility layer
+/// (`realm_access` / `resource_access` claims).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlannedRole {
+    /// `None` for a realm role; the Keycloak `clientId` for a client role.
+    pub client: Option<String>,
+    pub name: String,
+    pub description: Option<String>,
+    /// Keycloak's composite definition, as exported.
+    pub composites: Option<Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PlannedGroup {
+    /// `/parent/child`.
+    pub path: String,
+    pub name: String,
+    pub parent_path: Option<String>,
+    pub attributes: BTreeMap<String, Vec<String>>,
+    pub realm_roles: Vec<String>,
+    pub client_roles: BTreeMap<String, Vec<String>>,
+}
+
+/// A user to create (or update on a re-run).
+#[derive(Clone, PartialEq, Eq)]
+pub struct PlannedUser {
+    pub keycloak_id: Option<String>,
+    pub username: String,
+    pub email: String,
+    pub email_verified: bool,
+    pub enabled: bool,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub display_name: Option<String>,
+    pub attributes: BTreeMap<String, Vec<String>>,
+    pub realm_roles: Vec<String>,
+    pub client_roles: BTreeMap<String, Vec<String>>,
+    /// Group paths.
+    pub groups: Vec<String>,
+    pub role: Role,
+    /// A PHC string [`crate::credential::verify_password`] accepts.
+    pub password_hash: Option<String>,
+    /// The TOTP secret, base32 (Hekatekey's `hekatekey_mfa` form).
+    pub totp_secret_base32: Option<String>,
+}
+
+impl std::fmt::Debug for PlannedUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlannedUser")
+            .field("username", &self.username)
+            .field("email", &self.email)
+            .field("has_password", &self.password_hash.is_some())
+            .field("has_totp", &self.totp_secret_base32.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Everything the import writes, and everything it reports.
+#[derive(Clone, Debug)]
+pub struct ImportPlan {
+    /// The realm name.
+    pub realm: String,
+    /// The organization's slug: the realm name, or [`ImportOptions::slug`].
+    /// `/realms/{slug}/...` serves it.
+    pub slug: String,
+    pub display_name: String,
+    pub organization_settings: OrganizationSettingsPatch,
+    pub global_settings: GlobalSettingsPatch,
+    pub roles: Vec<PlannedRole>,
+    pub groups: Vec<PlannedGroup>,
+    pub clients: Vec<PlannedClient>,
+    pub users: Vec<PlannedUser>,
+    pub findings: Vec<Finding>,
+}
+
+impl PlannedUser {
+    /// The account id an import creates for this user: Keycloak's own user
+    /// id when it is a UUID (Keycloak's default), so the `sub` of their
+    /// tokens, which migrated applications key their data on, stays the
+    /// same (Keycloak `DefaultTokenManager` sets `sub` to the user id).
+    /// `None` for any other id: the account gets a fresh one.
+    pub fn account_id(&self) -> Option<uuid::Uuid> {
+        self.keycloak_id
+            .as_deref()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .filter(|id| !id.is_nil())
+    }
+}
+
+impl ImportPlan {
+    /// Whether a [`Severity::Error`] finding blocks the import.
+    pub fn is_blocked(&self) -> bool {
+        self.findings.iter().any(|f| f.severity == Severity::Error)
+    }
+}
+
+/// Keycloak's own clients, which every realm has and Hekatekey replaces
+/// with its own console and APIs.
+pub const BUILT_IN_CLIENTS: [&str; 6] = [
+    "account",
+    "account-console",
+    "admin-cli",
+    "broker",
+    "realm-management",
+    "security-admin-console",
+];
+
+/// Realm roles every Keycloak realm has.
+fn is_built_in_realm_role(realm: &str, name: &str) -> bool {
+    name == "offline_access"
+        || name == "uma_authorization"
+        || name == format!("default-roles-{realm}")
+}
+
+/// Keycloak client scopes that are standard OpenID Connect / OAuth scopes
+/// and keep their meaning in Hekatekey.
+const STANDARD_SCOPES: [&str; 5] = ["profile", "email", "address", "phone", "offline_access"];
+
+/// The Hekatekey client id for Keycloak client `client_id` of `realm`:
+/// `wsc_` + 128 bits of SHA-256 over both, base64url — the shape
+/// [`crate::oauth_client::looks_like_client_id`] accepts, stable across
+/// runs.
+pub fn hekatekey_client_id(realm: &str, client_id: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"hekatekey keycloak import\0");
+    digest.update(realm.as_bytes());
+    digest.update(b"\0");
+    digest.update(client_id.as_bytes());
+    let bytes = digest.finalize();
+    format!("{CLIENT_ID_PREFIX}{}", URL_SAFE_NO_PAD.encode(&bytes[..16]))
+}
+
+struct Report(Vec<Finding>);
+
+impl Report {
+    fn push(&mut self, severity: Severity, subject: impl Into<String>, message: impl Into<String>) {
+        self.0.push(Finding {
+            severity,
+            subject: subject.into(),
+            message: message.into(),
+        });
+    }
+}
+
+/// Turn `export` into a plan. Never fails: what cannot be imported becomes
+/// a finding ([`ImportPlan::is_blocked`] tells whether anything blocks).
+/// `generate_secret` supplies a fresh client secret where the export masked
+/// one (the admin console's partial export).
+pub fn plan_import(
+    export: &RealmExport,
+    options: &ImportOptions,
+    generate_secret: &mut dyn FnMut() -> String,
+) -> ImportPlan {
+    let mut report = Report(Vec::new());
+    let realm = export.realm.clone();
+    let display_name = export
+        .display_name
+        .clone()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| realm.clone());
+    if export.enabled == Some(false) {
+        report.push(
+            Severity::Unmapped,
+            "realm",
+            "the realm is disabled in Keycloak; the organization is created active",
+        );
+    }
+    let slug = options.slug.clone().unwrap_or_else(|| realm.clone());
+    if !is_valid_slug(&slug) {
+        report.push(
+            Severity::Error,
+            "realm",
+            format!(
+                "{slug:?} is not a valid organization slug (2 to 63 of a-z, 0-9 and -): pass \
+                 --slug"
+            ),
+        );
+    }
+    let (organization_settings, global_settings) = plan_settings(export, &mut report);
+    let roles = plan_roles(export, options, &mut report);
+    let mut groups = Vec::new();
+    for group in &export.groups {
+        plan_group(group, None, &mut groups);
+    }
+    let clients = export
+        .clients
+        .iter()
+        .filter_map(|client| plan_client(&realm, client, options, generate_secret, &mut report))
+        .collect();
+    let users = plan_users(export, options, &groups, &mut report);
+    ImportPlan {
+        realm,
+        slug,
+        display_name,
+        organization_settings,
+        global_settings,
+        roles,
+        groups,
+        clients,
+        users,
+        findings: report.0,
+    }
+}
+
+// ── realm settings ───────────────────────────────────────────────────────
+
+fn plan_settings(
+    export: &RealmExport,
+    report: &mut Report,
+) -> (OrganizationSettingsPatch, GlobalSettingsPatch) {
+    let mut org = OrganizationSettingsPatch::default();
+    let mut global = GlobalSettingsPatch::default();
+
+    if let Some(seconds) = export.access_token_lifespan.filter(|s| *s > 0) {
+        let clamped = seconds.clamp(60, 3600);
+        org.access_token_ttl_seconds = Some(clamped);
+        if clamped != seconds {
+            report.push(
+                Severity::Changed,
+                "realm.accessTokenLifespan",
+                format!("{seconds} s is outside Hekatekey's 60 to 3600 s; set to {clamped} s"),
+            );
+        }
+    }
+    if let Some(seconds) = export.sso_session_max_lifespan.filter(|s| *s > 0) {
+        let hours = ((seconds + 3599) / 3600).clamp(1, 8760);
+        org.session_ttl_hours = Some(hours);
+        if hours * 3600 != seconds {
+            report.push(
+                Severity::Changed,
+                "realm.ssoSessionMaxLifespan",
+                format!("{seconds} s becomes {hours} h: Hekatekey sessions last whole hours"),
+            );
+        }
+    }
+    for (field, value) in [
+        ("ssoSessionIdleTimeout", export.sso_session_idle_timeout),
+        (
+            "clientSessionIdleTimeout",
+            export.client_session_idle_timeout,
+        ),
+        (
+            "clientSessionMaxLifespan",
+            export.client_session_max_lifespan,
+        ),
+        (
+            "offlineSessionIdleTimeout",
+            export.offline_session_idle_timeout,
+        ),
+    ] {
+        if value.is_some_and(|v| v > 0) {
+            report.push(
+                Severity::Unmapped,
+                format!("realm.{field}"),
+                "no per-organization equivalent: refresh-token idle and absolute lifetimes are \
+                 deployment-wide (tokens.refreshIdleTimeoutSeconds, \
+                 tokens.refreshAbsoluteLifetimeSeconds)",
+            );
+        }
+    }
+    match export.ssl_required.as_deref() {
+        Some("none") => report.push(
+            Severity::Unmapped,
+            "realm.sslRequired",
+            "`none` is not carried over: Hekatekey expects HTTPS (secure cookies, https redirect \
+             URIs except loopback)",
+        ),
+        Some(mode) => {
+            global.secure_cookies = Some(true);
+            report.push(
+                Severity::Info,
+                "realm.sslRequired",
+                format!("`{mode}` maps to the deployment-wide secureCookies: true"),
+            );
+        }
+        None => {}
+    }
+    if let Some(allowed) = export.registration_allowed {
+        global.signup = Some(if allowed { "open" } else { "invite-only" }.to_string());
+    }
+    if export.brute_force_protected == Some(true) {
+        let max_failures = export.failure_factor.unwrap_or(30).clamp(1, 100) as u32;
+        let lock_seconds = export
+            .max_failure_wait_seconds
+            .or(export.wait_increment_seconds)
+            .unwrap_or(900)
+            .clamp(60, 86_400);
+        let window_seconds = export
+            .max_delta_time_seconds
+            .unwrap_or(43_200)
+            .clamp(60, 86_400);
+        global.lockout = Some(LockoutPatch {
+            max_failures,
+            window_seconds,
+            lock_seconds,
+        });
+        report.push(
+            Severity::Info,
+            "realm.bruteForceProtected",
+            format!(
+                "maps to lockout: {max_failures} failures within {window_seconds} s lock for \
+                 {lock_seconds} s (Keycloak's growing wait increments become one fixed lock)"
+            ),
+        );
+        if export.permanent_lockout == Some(true) {
+            report.push(
+                Severity::Unmapped,
+                "realm.permanentLockout",
+                "Hekatekey locks for a fixed time, never permanently",
+            );
+        }
+    }
+    if let Some(policy) = export
+        .password_policy
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+    {
+        for rule in policy
+            .split(" and ")
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+        {
+            let name = rule.split('(').next().unwrap_or(rule);
+            let message = match name {
+                "hashAlgorithm" | "hashIterations" => {
+                    "Hekatekey hashes new passwords with Argon2id; imported hashes are verified \
+                     as they are and rehashed at the first sign-in"
+                        .to_string()
+                }
+                "length" => "Hekatekey enforces its own minimum of 8 characters on new passwords"
+                    .to_string(),
+                _ => format!("password policy rule `{rule}` has no Hekatekey equivalent"),
+            };
+            report.push(
+                Severity::Unmapped,
+                format!("realm.passwordPolicy.{name}"),
+                message,
+            );
+        }
+    }
+    let otp_default = export.otp_policy_type.as_deref().unwrap_or("totp") == "totp"
+        && export.otp_policy_algorithm.as_deref().unwrap_or("HmacSHA1") == "HmacSHA1"
+        && export.otp_policy_digits.unwrap_or(6) == 6
+        && export.otp_policy_period.unwrap_or(30) == 30;
+    if !otp_default {
+        report.push(
+            Severity::Unmapped,
+            "realm.otpPolicy",
+            "Hekatekey's TOTP is SHA-1, 6 digits, 30 s; OTP credentials with other parameters \
+             are not imported",
+        );
+    }
+    for (flag, value, message) in [
+        (
+            "verifyEmail",
+            export.verify_email == Some(true),
+            "Hekatekey does not hold sign-in until the email is verified",
+        ),
+        (
+            "rememberMe",
+            export.remember_me == Some(true),
+            "no remember-me sessions; sessions last the organization's session lifetime",
+        ),
+        (
+            "loginWithEmailAllowed",
+            export.login_with_email_allowed == Some(false),
+            "Hekatekey signs in by email; users who used their username now use their email",
+        ),
+        (
+            "duplicateEmailsAllowed",
+            export.duplicate_emails_allowed == Some(true),
+            "Hekatekey needs one account per email; duplicates are skipped",
+        ),
+        (
+            "registrationEmailAsUsername",
+            export.registration_email_as_username == Some(true),
+            "Hekatekey always identifies accounts by email",
+        ),
+        (
+            "resetPasswordAllowed",
+            export.reset_password_allowed == Some(false),
+            "Hekatekey always offers password reset when a mailer is configured",
+        ),
+    ] {
+        if value {
+            report.push(Severity::Unmapped, format!("realm.{flag}"), message);
+        }
+    }
+    if let Some(alg) = &export.default_signature_algorithm {
+        report.push(
+            Severity::Info,
+            "realm.defaultSignatureAlgorithm",
+            format!(
+                "Keycloak signed with {alg}; Hekatekey signs with its deployment's \
+                 tokens.signingAlgorithm"
+            ),
+        );
+    }
+    if !export.identity_providers.is_empty() {
+        report.push(
+            Severity::Unmapped,
+            "realm.identityProviders",
+            format!(
+                "{} identity provider(s) not imported: brokering is configured separately",
+                export.identity_providers.len()
+            ),
+        );
+    }
+    if export
+        .components
+        .get("org.keycloak.storage.UserStorageProvider")
+        .is_some_and(|c| !c.is_empty())
+    {
+        report.push(
+            Severity::Unmapped,
+            "realm.userFederation",
+            "user federation (LDAP/Kerberos) is not imported; federated users' passwords stay in \
+             the directory",
+        );
+    }
+    if !export.smtp_server.is_empty() {
+        report.push(
+            Severity::Unmapped,
+            "realm.smtpServer",
+            "SMTP is configured in hekatekey.toml ([smtp]), not per organization",
+        );
+    }
+    let custom_flows: Vec<&str> = export
+        .authentication_flows
+        .iter()
+        .filter(|f| f.top_level && !f.built_in)
+        .map(|f| f.alias.as_str())
+        .collect();
+    if !custom_flows.is_empty() {
+        report.push(
+            Severity::Unmapped,
+            "realm.authenticationFlows",
+            format!(
+                "custom authentication flows are not imported: {}",
+                custom_flows.join(", ")
+            ),
+        );
+    }
+    (org, global)
+}
+
+// ── roles and groups ─────────────────────────────────────────────────────
+
+fn plan_roles(
+    export: &RealmExport,
+    options: &ImportOptions,
+    report: &mut Report,
+) -> Vec<PlannedRole> {
+    let mut roles = Vec::new();
+    for role in &export.roles.realm {
+        if is_built_in_realm_role(&export.realm, &role.name) {
+            continue;
+        }
+        if role.composite {
+            report.push(
+                Severity::Info,
+                format!("role:{}", role.name),
+                "composite role kept: its holders also hold every role it contains",
+            );
+        }
+        roles.push(PlannedRole {
+            client: None,
+            name: role.name.clone(),
+            description: role.description.clone(),
+            composites: role.composites.clone(),
+        });
+    }
+    for (client, client_roles) in &export.roles.client {
+        if BUILT_IN_CLIENTS.contains(&client.as_str()) {
+            continue;
+        }
+        for role in client_roles {
+            roles.push(PlannedRole {
+                client: Some(client.clone()),
+                name: role.name.clone(),
+                description: role.description.clone(),
+                composites: role.composites.clone(),
+            });
+        }
+    }
+    for (keycloak, hekatekey) in &options.role_map {
+        if !export.roles.realm.iter().any(|r| &r.name == keycloak) {
+            report.push(
+                Severity::Error,
+                format!("role:{keycloak}"),
+                "--map-role names a realm role the export does not have",
+            );
+        }
+        if *hekatekey == Role::SuperAdmin {
+            report.push(
+                Severity::Error,
+                format!("role:{keycloak}"),
+                "a realm role never maps to super_admin (a platform operator)",
+            );
+        }
+    }
+    roles
+}
+
+fn plan_group(group: &GroupExport, parent: Option<&str>, out: &mut Vec<PlannedGroup>) {
+    let path = group
+        .path
+        .clone()
+        .unwrap_or_else(|| format!("{}/{}", parent.unwrap_or(""), group.name));
+    out.push(PlannedGroup {
+        path: path.clone(),
+        name: group.name.clone(),
+        parent_path: parent.map(str::to_string),
+        attributes: group.attributes.clone(),
+        realm_roles: group.realm_roles.clone(),
+        client_roles: group.client_roles.clone(),
+    });
+    for child in &group.sub_groups {
+        plan_group(child, Some(&path), out);
+    }
+}
+
+// ── clients ──────────────────────────────────────────────────────────────
+
+/// Masked secrets in the admin console's partial export.
+fn is_masked(secret: &str) -> bool {
+    !secret.is_empty() && secret.chars().all(|c| c == '*')
+}
+
+fn resolve_uri(client: &ClientExport, raw: &str) -> Result<String, String> {
+    if raw.starts_with('/') {
+        match client.root_url.as_deref() {
+            Some(root) if root.starts_with("http") => {
+                Ok(format!("{}{raw}", root.trim_end_matches('/')))
+            }
+            _ => Err(format!(
+                "{raw:?} is relative and the client has no absolute rootUrl"
+            )),
+        }
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
+/// Exact URIs from a Keycloak URI list; wildcards are refused or dropped.
+fn plan_uris(
+    client: &ClientExport,
+    subject: &str,
+    field: &str,
+    raw: &[String],
+    options: &ImportOptions,
+    report: &mut Report,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for uri in raw {
+        if uri.contains('*') {
+            if options.drop_wildcard_redirects {
+                report.push(
+                    Severity::Changed,
+                    subject,
+                    format!(
+                        "{field} {uri:?} dropped: wildcards have no OAuth 2.1 equivalent (exact \
+                         matching); register each exact URI"
+                    ),
+                );
+            } else {
+                report.push(
+                    Severity::Error,
+                    subject,
+                    format!(
+                        "{field} {uri:?} is a wildcard, which OAuth 2.1 does not allow (exact \
+                         matching). Replace it with exact URIs in Keycloak and export again, or \
+                         pass --drop-wildcard-redirects to import without it"
+                    ),
+                );
+            }
+            continue;
+        }
+        match resolve_uri(client, uri) {
+            Ok(uri) if !out.contains(&uri) => out.push(uri),
+            Ok(_) => {}
+            Err(e) => report.push(Severity::Changed, subject, format!("{field} dropped: {e}")),
+        }
+    }
+    out
+}
+
+fn origin_of(uri: &str) -> Option<String> {
+    let url = url::Url::parse(uri).ok()?;
+    match url.origin() {
+        url::Origin::Tuple(..) => Some(url.origin().ascii_serialization()),
+        url::Origin::Opaque(_) => None,
+    }
+}
+
+fn plan_client(
+    realm: &str,
+    client: &ClientExport,
+    options: &ImportOptions,
+    generate_secret: &mut dyn FnMut() -> String,
+    report: &mut Report,
+) -> Option<PlannedClient> {
+    let subject = format!("client:{}", client.client_id);
+    if BUILT_IN_CLIENTS.contains(&client.client_id.as_str()) {
+        report.push(
+            Severity::Info,
+            subject,
+            "Keycloak built-in client, not imported (Hekatekey has its own console and APIs)",
+        );
+        return None;
+    }
+    if client
+        .protocol
+        .as_deref()
+        .is_some_and(|p| p != "openid-connect")
+    {
+        report.push(
+            Severity::Skipped,
+            subject,
+            "only OpenID Connect clients are imported",
+        );
+        return None;
+    }
+    if client.bearer_only {
+        report.push(
+            Severity::Skipped,
+            subject,
+            "bearer-only: register the API as a Hekatekey resource server (RFC 8707) instead",
+        );
+        return None;
+    }
+    if client.enabled == Some(false) {
+        report.push(Severity::Skipped, subject, "disabled in Keycloak");
+        return None;
+    }
+
+    let mut metadata = ClientMetadata {
+        client_name: client
+            .name
+            .clone()
+            .filter(|n| !n.is_empty() && !n.starts_with("${")),
+        ..ClientMetadata::default()
+    };
+
+    // Authentication.
+    let mut secret = None;
+    let mut secret_generated = false;
+    if client.public_client {
+        metadata.token_endpoint_auth_method = Some("none".to_string());
+    } else {
+        match client
+            .client_authenticator_type
+            .as_deref()
+            .unwrap_or("client-secret")
+        {
+            "client-secret" => {
+                metadata.token_endpoint_auth_method = Some("client_secret_basic".to_string());
+                report.push(
+                    Severity::Info,
+                    subject.clone(),
+                    "client secret: registered for client_secret_basic (Keycloak also accepted \
+                     client_secret_post)",
+                );
+                match client.secret.as_deref() {
+                    Some(s) if !s.is_empty() && !is_masked(s) => secret = Some(s.to_string()),
+                    _ => {
+                        secret = Some(generate_secret());
+                        secret_generated = true;
+                        report.push(
+                            Severity::Changed,
+                            subject.clone(),
+                            "the export has no readable secret (a partial export masks it): a \
+                             new one was generated and is printed once",
+                        );
+                    }
+                }
+            }
+            "client-jwt" => {
+                metadata.token_endpoint_auth_method = Some("private_key_jwt".to_string());
+                match client.attribute("jwks.url") {
+                    Some(url) if client.attribute("use.jwks.url") != Some("false") => {
+                        metadata.jwks_uri = Some(url.to_string())
+                    }
+                    _ => match client
+                        .attribute("jwks.string")
+                        .map(serde_json::from_str::<Value>)
+                    {
+                        Some(Ok(jwks)) => metadata.jwks = Some(jwks),
+                        _ => {
+                            report.push(
+                                Severity::Skipped,
+                                subject,
+                                "signed-JWT authentication with a certificate attribute only: \
+                                 register its JWKS in Hekatekey",
+                            );
+                            return None;
+                        }
+                    },
+                }
+            }
+            other => {
+                report.push(
+                    Severity::Skipped,
+                    subject,
+                    format!(
+                        "client authenticator `{other}` is not imported (client_secret_jwt needs \
+                         a sealed secret and mTLS a certificate subject: register it in Hekatekey)"
+                    ),
+                );
+                return None;
+            }
+        }
+    }
+
+    // Grants.
+    let mut grants = Vec::new();
+    if client.standard_flow_enabled.unwrap_or(true) {
+        grants.push(GRANT_AUTHORIZATION_CODE.to_string());
+        if client.attribute("use.refresh.tokens") != Some("false") {
+            grants.push(GRANT_REFRESH_TOKEN.to_string());
+        }
+    }
+    if client.service_accounts_enabled {
+        if client.public_client {
+            report.push(
+                Severity::Unmapped,
+                subject.clone(),
+                "service accounts on a public client: client_credentials needs a confidential \
+                 client",
+            );
+        } else {
+            grants.push(GRANT_CLIENT_CREDENTIALS.to_string());
+        }
+    }
+    if client.implicit_flow_enabled {
+        report.push(
+            Severity::Unmapped,
+            subject.clone(),
+            "implicit flow not enabled: OAuth 2.1 removed it; use the authorization code flow \
+             with PKCE",
+        );
+    }
+    if client.direct_access_grants_enabled {
+        report.push(
+            Severity::Unmapped,
+            subject.clone(),
+            "direct access grants (resource owner password) not enabled: OAuth 2.1 removed them",
+        );
+    }
+    if client.attribute("oauth2.device.authorization.grant.enabled") == Some("true") {
+        report.push(
+            Severity::Unmapped,
+            subject.clone(),
+            "device authorization grant: enable it for the client in Hekatekey after import",
+        );
+    }
+    if client.attribute("oidc.ciba.grant.enabled") == Some("true") {
+        report.push(
+            Severity::Unmapped,
+            subject.clone(),
+            "CIBA: register the client's backchannel settings in Hekatekey after import",
+        );
+    }
+    if grants.is_empty() {
+        report.push(
+            Severity::Skipped,
+            subject,
+            "no grant type OAuth 2.1 keeps is enabled",
+        );
+        return None;
+    }
+    let code_flow = grants.iter().any(|g| g == GRANT_AUTHORIZATION_CODE);
+    metadata.response_types = Some(if code_flow {
+        vec!["code".to_string()]
+    } else {
+        Vec::new()
+    });
+    metadata.grant_types = Some(grants);
+
+    // Redirect URIs.
+    metadata.redirect_uris = plan_uris(
+        client,
+        &subject,
+        "redirect URI",
+        &client.redirect_uris,
+        options,
+        report,
+    );
+    if code_flow && metadata.redirect_uris.is_empty() {
+        // An Error already explains a refused wildcard; otherwise say why.
+        if !report
+            .0
+            .iter()
+            .any(|f| f.subject == subject && f.severity == Severity::Error)
+        {
+            report.push(
+                Severity::Skipped,
+                subject,
+                "the authorization code flow is enabled but no exact redirect URI remains",
+            );
+        }
+        return None;
+    }
+
+    // PKCE.
+    let pkce = client.attribute("pkce.code.challenge.method");
+    let require_pkce = client.public_client || pkce == Some("S256");
+    match pkce {
+        Some("S256") => {}
+        Some(other) => report.push(
+            Severity::Changed,
+            subject.clone(),
+            format!("PKCE method {other:?}: Hekatekey accepts S256 only"),
+        ),
+        None if client.public_client => report.push(
+            Severity::Changed,
+            subject.clone(),
+            "PKCE (S256) becomes required: Hekatekey requires it from every public client",
+        ),
+        None => {}
+    }
+
+    // Logout.
+    if client.frontchannel_logout {
+        if let Some(url) = client.attribute("frontchannel.logout.url") {
+            metadata.frontchannel_logout_uri = Some(url.to_string());
+            metadata.frontchannel_logout_session_required = Some(true);
+        }
+    }
+    if let Some(url) = client.attribute("backchannel.logout.url") {
+        metadata.backchannel_logout_uri = Some(url.to_string());
+        metadata.backchannel_logout_session_required =
+            Some(client.attribute("backchannel.logout.session.required") != Some("false"));
+    }
+    if let Some(raw) = client.attribute("post.logout.redirect.uris") {
+        let mut listed: Vec<String> = Vec::new();
+        for uri in raw.split("##").filter(|u| !u.is_empty()) {
+            if uri == "+" {
+                listed.extend(metadata.redirect_uris.iter().cloned());
+            } else {
+                listed.push(uri.to_string());
+            }
+        }
+        let uris = plan_uris(
+            client,
+            &subject,
+            "post-logout redirect URI",
+            &listed,
+            options,
+            report,
+        );
+        if !uris.is_empty() {
+            metadata.post_logout_redirect_uris = Some(uris);
+        }
+    }
+
+    // Scopes.
+    let mut scopes = vec!["openid".to_string()];
+    let mut keycloak_only = BTreeSet::new();
+    for scope in client
+        .default_client_scopes
+        .iter()
+        .chain(&client.optional_client_scopes)
+    {
+        if STANDARD_SCOPES.contains(&scope.as_str()) {
+            if !scopes.contains(scope) {
+                scopes.push(scope.clone());
+            }
+        } else {
+            keycloak_only.insert(scope.as_str());
+        }
+    }
+    metadata.scope = Some(scopes.join(" "));
+    if !keycloak_only.is_empty() {
+        report.push(
+            Severity::Unmapped,
+            subject.clone(),
+            format!(
+                "Keycloak client scopes without a standard meaning are not registered: {}",
+                keycloak_only.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+        );
+    }
+    if !client.protocol_mappers.is_empty() {
+        report.push(
+            Severity::Unmapped,
+            subject.clone(),
+            format!(
+                "{} protocol mapper(s) not imported: custom claims are configured in Hekatekey",
+                client.protocol_mappers.len()
+            ),
+        );
+    }
+
+    // CORS.
+    let redirect_origins: BTreeSet<String> = metadata
+        .redirect_uris
+        .iter()
+        .filter_map(|u| origin_of(u))
+        .collect();
+    let mut web_origins = Vec::new();
+    for origin in &client.web_origins {
+        if origin == "+" {
+            continue; // the redirect URIs' origins, which Hekatekey always allows
+        }
+        if origin.contains('*') {
+            report.push(
+                Severity::Changed,
+                subject.clone(),
+                format!("web origin {origin:?} dropped: wildcards are not allowed"),
+            );
+            continue;
+        }
+        match origin_of(origin) {
+            Some(canonical) if !redirect_origins.contains(&canonical) => {
+                if !web_origins.contains(&canonical) {
+                    web_origins.push(canonical)
+                }
+            }
+            Some(_) => {}
+            None => report.push(
+                Severity::Changed,
+                subject.clone(),
+                format!("web origin {origin:?} dropped: not an origin"),
+            ),
+        }
+    }
+    if client.consent_required {
+        report.push(
+            Severity::Info,
+            subject.clone(),
+            "consent required: Hekatekey shows its consent screen",
+        );
+    }
+
+    Some(PlannedClient {
+        keycloak_client_id: client.client_id.clone(),
+        client_id: hekatekey_client_id(realm, &client.client_id),
+        metadata,
+        secret,
+        secret_generated,
+        first_party: !client.consent_required,
+        require_pkce,
+        web_origins,
+    })
+}
+
+// ── users and credentials ────────────────────────────────────────────────
+
+fn role_rank(role: Role) -> u8 {
+    match role {
+        Role::Viewer => 0,
+        Role::Member => 1,
+        Role::Admin => 2,
+        Role::Owner => 3,
+        Role::SuperAdmin => 4,
+    }
+}
+
+fn plan_users(
+    export: &RealmExport,
+    options: &ImportOptions,
+    groups: &[PlannedGroup],
+    report: &mut Report,
+) -> Vec<PlannedUser> {
+    let mut users: Vec<PlannedUser> = Vec::new();
+    let mut emails = BTreeSet::new();
+    let group_paths: BTreeSet<&str> = groups.iter().map(|g| g.path.as_str()).collect();
+    for user in &export.users {
+        let subject = format!("user:{}", user.username);
+        if let Some(client) = &user.service_account_client_id {
+            report.push(
+                Severity::Info,
+                subject,
+                format!(
+                    "service account of {client}: Hekatekey clients use client_credentials directly"
+                ),
+            );
+            continue;
+        }
+        let Some(email) = user
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| e.contains('@'))
+            .map(str::to_string)
+        else {
+            report.push(
+                Severity::Skipped,
+                subject,
+                "no email address: Hekatekey accounts are identified by email",
+            );
+            continue;
+        };
+        if !emails.insert(email.to_lowercase()) {
+            report.push(
+                Severity::Skipped,
+                subject,
+                format!("{email} is used by another user of the realm"),
+            );
+            continue;
+        }
+        if !user.required_actions.is_empty() {
+            report.push(
+                Severity::Unmapped,
+                subject.clone(),
+                format!(
+                    "required actions not carried over: {}",
+                    user.required_actions.join(", ")
+                ),
+            );
+        }
+        if !user.federated_identities.is_empty() {
+            report.push(
+                Severity::Unmapped,
+                subject.clone(),
+                "linked identity-provider accounts are not imported",
+            );
+        }
+        let mut password_hash = None;
+        let mut totp_secret_base32 = None;
+        if user.federation_link.is_some() {
+            report.push(
+                Severity::Skipped,
+                subject.clone(),
+                "password lives in a federated user store; not imported",
+            );
+        } else {
+            let mut passwords: Vec<&CredentialExport> = user
+                .credentials
+                .iter()
+                .filter(|c| c.kind == "password")
+                .collect();
+            passwords.sort_by_key(|c| c.priority.unwrap_or(0));
+            if let Some(credential) = passwords.first() {
+                match password_hash_from_keycloak(credential) {
+                    Ok(hash) => password_hash = Some(hash),
+                    Err(e) => report.push(
+                        Severity::Skipped,
+                        subject.clone(),
+                        format!("password not imported ({e}); the user resets it"),
+                    ),
+                }
+            }
+            let otps: Vec<&CredentialExport> = user
+                .credentials
+                .iter()
+                .filter(|c| c.kind == "otp")
+                .collect();
+            if let Some(credential) = otps.first() {
+                match totp_secret_from_keycloak(credential) {
+                    Ok(secret) => totp_secret_base32 = Some(secret),
+                    Err(e) => report.push(
+                        Severity::Skipped,
+                        subject.clone(),
+                        format!("OTP credential not imported ({e}); the user enrolls again"),
+                    ),
+                }
+                if otps.len() > 1 {
+                    report.push(
+                        Severity::Changed,
+                        subject.clone(),
+                        "several OTP devices: Hekatekey keeps one (the first)",
+                    );
+                }
+            }
+            for other in user
+                .credentials
+                .iter()
+                .filter(|c| c.kind != "password" && c.kind != "otp")
+            {
+                report.push(
+                    Severity::Skipped,
+                    subject.clone(),
+                    format!("credential type `{}` is not imported", other.kind),
+                );
+            }
+        }
+        let mut role = Role::Member;
+        for realm_role in &user.realm_roles {
+            if let Some(mapped) = options.role_map.get(realm_role) {
+                if *mapped != Role::SuperAdmin && role_rank(*mapped) > role_rank(role) {
+                    role = *mapped;
+                }
+            }
+        }
+        let user_groups: Vec<String> = user
+            .groups
+            .iter()
+            .filter(|path| {
+                let known = group_paths.contains(path.as_str());
+                if !known {
+                    report.push(
+                        Severity::Skipped,
+                        subject.clone(),
+                        format!("group {path} is not in the export"),
+                    );
+                }
+                known
+            })
+            .cloned()
+            .collect();
+        let display_name = match (&user.first_name, &user.last_name) {
+            (Some(f), Some(l)) => Some(format!("{f} {l}")),
+            (Some(n), None) | (None, Some(n)) => Some(n.clone()),
+            (None, None) => None,
+        };
+        users.push(PlannedUser {
+            keycloak_id: user.id.clone(),
+            username: user.username.clone(),
+            email,
+            email_verified: user.email_verified,
+            enabled: user.enabled.unwrap_or(true),
+            first_name: user.first_name.clone(),
+            last_name: user.last_name.clone(),
+            display_name,
+            attributes: user.attributes.clone(),
+            realm_roles: user
+                .realm_roles
+                .iter()
+                .filter(|r| !is_built_in_realm_role(&export.realm, r))
+                .cloned()
+                .collect(),
+            client_roles: user.client_roles.clone(),
+            groups: user_groups,
+            role,
+            password_hash,
+            totp_secret_base32,
+        });
+    }
+    users
+}
+
+#[derive(Deserialize)]
+struct SecretData {
+    value: String,
+    #[serde(default)]
+    salt: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct PasswordCredentialData {
+    hash_iterations: Option<u32>,
+    algorithm: Option<String>,
+    additional_parameters: BTreeMap<String, Vec<String>>,
+}
+
+fn decode_b64(raw: &str, what: &str) -> Result<Vec<u8>, String> {
+    STANDARD
+        .decode(raw.trim())
+        .or_else(|_| STANDARD_NO_PAD.decode(raw.trim().trim_end_matches('=')))
+        .map_err(|_| format!("{what} is not base64"))
+}
+
+/// A Keycloak `password` credential as a PHC string
+/// [`crate::credential::verify_password`] accepts:
+/// `$pbkdf2-sha256$i=27500$<salt>$<hash>` for PBKDF2, `$argon2id$v=19$...`
+/// for Argon2.
+pub fn password_hash_from_keycloak(credential: &CredentialExport) -> Result<String, String> {
+    let secret: SecretData = serde_json::from_str(credential.secret_data.as_deref().unwrap_or(""))
+        .map_err(|_| "unreadable secretData".to_string())?;
+    let data: PasswordCredentialData =
+        serde_json::from_str(credential.credential_data.as_deref().unwrap_or("{}"))
+            .map_err(|_| "unreadable credentialData".to_string())?;
+    let hash = decode_b64(&secret.value, "the hash")?;
+    let salt = decode_b64(secret.salt.as_deref().unwrap_or(""), "the salt")?;
+    if salt.is_empty() || hash.len() < 16 {
+        return Err("salt or hash missing".to_string());
+    }
+    let algorithm = data.algorithm.as_deref().unwrap_or("pbkdf2-sha256");
+    let iterations = data.hash_iterations.unwrap_or(0);
+    let param = |name: &str| {
+        data.additional_parameters
+            .get(name)
+            .and_then(|v| v.first())
+            .map(String::as_str)
+    };
+    let phc = match algorithm {
+        "pbkdf2" | "pbkdf2-sha256" | "pbkdf2-sha512" => {
+            let name = match algorithm {
+                "pbkdf2" => "pbkdf2-sha1",
+                other => other,
+            };
+            if iterations == 0 || iterations > MAX_PBKDF2_ITERATIONS {
+                return Err(format!(
+                    "{iterations} iterations is outside 1 to {MAX_PBKDF2_ITERATIONS}"
+                ));
+            }
+            format!(
+                "${name}$i={iterations}${}${}",
+                STANDARD_NO_PAD.encode(&salt),
+                STANDARD_NO_PAD.encode(&hash)
+            )
+        }
+        "argon2" => {
+            let variant = match param("type").unwrap_or("id") {
+                "id" => "argon2id",
+                "i" => "argon2i",
+                "d" => "argon2d",
+                other => return Err(format!("Argon2 type {other:?}")),
+            };
+            let version = match param("version").unwrap_or("1.3") {
+                "1.3" => 19,
+                "1.0" => 16,
+                other => return Err(format!("Argon2 version {other:?}")),
+            };
+            let memory: u32 = param("memory")
+                .unwrap_or("7168")
+                .parse()
+                .map_err(|_| "Argon2 memory".to_string())?;
+            let parallelism: u32 = param("parallelism")
+                .unwrap_or("1")
+                .parse()
+                .map_err(|_| "Argon2 parallelism".to_string())?;
+            let iterations = if iterations == 0 { 5 } else { iterations };
+            // Bounds of what the verifier is asked to spend per attempt.
+            if memory > 1_048_576 || iterations > 100 || parallelism > 16 {
+                return Err("Argon2 parameters beyond what a sign-in may cost".to_string());
+            }
+            let phc = format!(
+                "${variant}$v={version}$m={memory},t={iterations},p={parallelism}${}${}",
+                STANDARD_NO_PAD.encode(&salt),
+                STANDARD_NO_PAD.encode(&hash)
+            );
+            argon2::password_hash::PasswordHash::new(&phc)
+                .map_err(|e| format!("Argon2 parameters: {e}"))?;
+            phc
+        }
+        other => return Err(format!("hash algorithm {other:?} is not supported")),
+    };
+    Ok(phc)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct OtpCredentialData {
+    sub_type: Option<String>,
+    digits: Option<i64>,
+    period: Option<i64>,
+    algorithm: Option<String>,
+}
+
+/// A Keycloak `otp` credential's secret as base32. Keycloak keys the HMAC
+/// with the secret string's bytes (its QR code shows their base32), so the
+/// same authenticator app keeps working.
+pub fn totp_secret_from_keycloak(credential: &CredentialExport) -> Result<String, String> {
+    let secret: SecretData = serde_json::from_str(credential.secret_data.as_deref().unwrap_or(""))
+        .map_err(|_| "unreadable secretData".to_string())?;
+    let data: OtpCredentialData =
+        serde_json::from_str(credential.credential_data.as_deref().unwrap_or("{}"))
+            .map_err(|_| "unreadable credentialData".to_string())?;
+    if data.sub_type.as_deref().unwrap_or("totp") != "totp" {
+        return Err("HOTP (counter-based) is not supported".to_string());
+    }
+    if data.digits.unwrap_or(6) != 6
+        || data.period.unwrap_or(30) != 30
+        || data.algorithm.as_deref().unwrap_or("HmacSHA1") != "HmacSHA1"
+    {
+        return Err("only SHA-1, 6 digits, 30 s".to_string());
+    }
+    let bytes = secret.value.into_bytes();
+    if bytes.len() < 16 {
+        return Err("the secret is shorter than 128 bits".to_string());
+    }
+    Ok(totp_rs::Secret::new(bytes.into_boxed_slice()).to_base32())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::credential::{password_needs_rehash, verify_password};
+
+    fn credential(kind: &str, secret: Value, data: Value) -> CredentialExport {
+        CredentialExport {
+            kind: kind.to_string(),
+            secret_data: Some(secret.to_string()),
+            credential_data: Some(data.to_string()),
+            priority: None,
+        }
+    }
+
+    fn keycloak_pbkdf2(
+        algorithm: aws_lc_rs::pbkdf2::Algorithm,
+        name: &str,
+        len: usize,
+        iterations: u32,
+        password: &str,
+    ) -> CredentialExport {
+        let salt = b"keycloak-salt-16";
+        let mut out = vec![0u8; len];
+        aws_lc_rs::pbkdf2::derive(
+            algorithm,
+            std::num::NonZeroU32::new(iterations).unwrap(),
+            salt,
+            password.as_bytes(),
+            &mut out,
+        );
+        credential(
+            "password",
+            serde_json::json!({"value": STANDARD.encode(&out), "salt": STANDARD.encode(salt), "additionalParameters": {}}),
+            serde_json::json!({"hashIterations": iterations, "algorithm": name, "additionalParameters": {}}),
+        )
+    }
+
+    #[test]
+    fn keycloak_pbkdf2_credentials_verify_with_the_original_password() {
+        for (alg, name, len) in [
+            (aws_lc_rs::pbkdf2::PBKDF2_HMAC_SHA256, "pbkdf2-sha256", 32),
+            (aws_lc_rs::pbkdf2::PBKDF2_HMAC_SHA512, "pbkdf2-sha512", 64),
+            (aws_lc_rs::pbkdf2::PBKDF2_HMAC_SHA1, "pbkdf2", 64),
+        ] {
+            let hash =
+                password_hash_from_keycloak(&keycloak_pbkdf2(alg, name, len, 1000, "pässwörd"))
+                    .unwrap();
+            assert!(verify_password("pässwörd", &hash), "{name}: {hash}");
+            assert!(!verify_password("passwörd", &hash), "{name}");
+            assert!(password_needs_rehash(&hash));
+        }
+    }
+
+    #[test]
+    fn keycloak_argon2_credential_verifies() {
+        use argon2::password_hash::{PasswordHasher, SaltString};
+        let params = argon2::Params::new(7168, 5, 1, Some(32)).unwrap();
+        let salt = b"0123456789abcdef";
+        let salt_string = SaltString::encode_b64(salt).unwrap();
+        let argon =
+            argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+        let phc = argon.hash_password(b"secret pw", &salt_string).unwrap();
+        let raw = phc.hash.unwrap();
+        let cred = credential(
+            "password",
+            serde_json::json!({"value": STANDARD.encode(raw.as_bytes()), "salt": STANDARD.encode(salt)}),
+            serde_json::json!({"hashIterations": 5, "algorithm": "argon2", "additionalParameters": {"hashLength": ["32"], "memory": ["7168"], "type": ["id"], "version": ["1.3"], "parallelism": ["1"]}}),
+        );
+        let hash = password_hash_from_keycloak(&cred).unwrap();
+        assert!(verify_password("secret pw", &hash));
+        assert!(!verify_password("secret pW", &hash));
+        assert!(password_needs_rehash(&hash));
+    }
+
+    #[test]
+    fn unsupported_or_abusive_hashes_are_refused() {
+        let md5 = credential(
+            "password",
+            serde_json::json!({"value": STANDARD.encode([0u8; 32]), "salt": "c2FsdA=="}),
+            serde_json::json!({"hashIterations": 1, "algorithm": "md5"}),
+        );
+        assert!(password_hash_from_keycloak(&md5).is_err());
+        let huge = credential(
+            "password",
+            serde_json::json!({"value": STANDARD.encode([0u8; 32]), "salt": "c2FsdA=="}),
+            serde_json::json!({"hashIterations": 50_000_000, "algorithm": "pbkdf2-sha256"}),
+        );
+        assert!(password_hash_from_keycloak(&huge).is_err());
+    }
+
+    #[test]
+    fn totp_secret_is_the_base32_of_keycloaks_secret_bytes() {
+        let cred = credential(
+            "otp",
+            serde_json::json!({"value": "JBSWY3DPEHPK3PXPJBSW"}),
+            serde_json::json!({"subType": "totp", "digits": 6, "period": 30, "algorithm": "HmacSHA1"}),
+        );
+        let b32 = totp_secret_from_keycloak(&cred).unwrap();
+        let back = totp_rs::Secret::try_from_base32(&b32).unwrap();
+        assert_eq!(back.as_bytes(), b"JBSWY3DPEHPK3PXPJBSW");
+        let sha256 = credential(
+            "otp",
+            serde_json::json!({"value": "JBSWY3DPEHPK3PXPJBSW"}),
+            serde_json::json!({"algorithm": "HmacSHA256"}),
+        );
+        assert!(totp_secret_from_keycloak(&sha256).is_err());
+    }
+
+    fn export(json: Value) -> RealmExport {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn wildcard_redirects_block_unless_dropped_and_are_never_widened() {
+        let e = export(serde_json::json!({
+            "realm": "test",
+            "clients": [{"clientId": "spa", "publicClient": true,
+                "redirectUris": ["https://spa.test/cb", "https://spa.test/*"]}]
+        }));
+        let mut gen = || "x".to_string();
+        let plan = plan_import(&e, &ImportOptions::default(), &mut gen);
+        assert!(plan.is_blocked());
+        let plan = plan_import(
+            &e,
+            &ImportOptions {
+                drop_wildcard_redirects: true,
+                ..ImportOptions::default()
+            },
+            &mut gen,
+        );
+        assert!(!plan.is_blocked());
+        assert_eq!(
+            plan.clients[0].metadata.redirect_uris,
+            vec!["https://spa.test/cb"]
+        );
+        assert!(plan.clients[0].require_pkce);
+    }
+
+    #[test]
+    fn grants_follow_keycloak_flags_and_removed_grants_are_reported() {
+        let e = export(serde_json::json!({
+            "realm": "test",
+            "clients": [{"clientId": "web", "secret": "s", "serviceAccountsEnabled": true,
+                "implicitFlowEnabled": true, "directAccessGrantsEnabled": true,
+                "redirectUris": ["https://w.test/cb"], "webOrigins": ["+", "https://other.test"]}]
+        }));
+        let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
+        let c = &plan.clients[0];
+        assert_eq!(
+            c.metadata.grant_types.as_deref().unwrap(),
+            ["authorization_code", "refresh_token", "client_credentials"]
+        );
+        assert_eq!(c.secret.as_deref(), Some("s"));
+        assert_eq!(c.web_origins, vec!["https://other.test"]);
+        assert!(c.client_id.starts_with("wsc_"));
+        assert!(crate::oauth_client::looks_like_client_id(&c.client_id));
+        assert_eq!(c.client_id, hekatekey_client_id("test", "web"));
+        let unmapped: Vec<&str> = plan
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Unmapped)
+            .map(|f| f.message.as_str())
+            .collect();
+        assert!(unmapped.iter().any(|m| m.contains("implicit")));
+        assert!(unmapped
+            .iter()
+            .any(|m| m.contains("resource owner password")));
+    }
+
+    #[test]
+    fn masked_secret_is_regenerated_and_reported() {
+        let e = export(serde_json::json!({
+            "realm": "test",
+            "clients": [{"clientId": "web", "secret": "**********", "redirectUris": ["https://w.test/cb"]}]
+        }));
+        let plan = plan_import(&e, &ImportOptions::default(), &mut || "fresh".to_string());
+        assert_eq!(plan.clients[0].secret.as_deref(), Some("fresh"));
+        assert!(plan.clients[0].secret_generated);
+    }
+
+    #[test]
+    fn roles_never_escalate_without_an_explicit_map() {
+        let e = export(serde_json::json!({
+            "realm": "test",
+            "roles": {"realm": [{"name": "admin"}, {"name": "ops"}]},
+            "users": [{"username": "a", "email": "a@x.test", "realmRoles": ["admin", "ops"]}]
+        }));
+        let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
+        assert_eq!(plan.users[0].role, Role::Member);
+        let mut role_map = BTreeMap::new();
+        role_map.insert("ops".to_string(), Role::Admin);
+        let plan = plan_import(
+            &e,
+            &ImportOptions {
+                role_map: role_map.clone(),
+                ..ImportOptions::default()
+            },
+            &mut || "x".to_string(),
+        );
+        assert_eq!(plan.users[0].role, Role::Admin);
+        role_map.insert("admin".to_string(), Role::SuperAdmin);
+        let plan = plan_import(
+            &e,
+            &ImportOptions {
+                role_map,
+                ..ImportOptions::default()
+            },
+            &mut || "x".to_string(),
+        );
+        assert!(plan.is_blocked());
+    }
+
+    #[test]
+    fn realm_settings_map_or_are_reported() {
+        let e = export(serde_json::json!({
+            "realm": "test", "accessTokenLifespan": 30, "ssoSessionMaxLifespan": 36000,
+            "bruteForceProtected": true, "failureFactor": 5, "maxFailureWaitSeconds": 900,
+            "registrationAllowed": true, "sslRequired": "external",
+            "passwordPolicy": "length(12) and digits(1)"
+        }));
+        let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
+        assert_eq!(
+            plan.organization_settings.access_token_ttl_seconds,
+            Some(60)
+        );
+        assert_eq!(plan.organization_settings.session_ttl_hours, Some(10));
+        let lockout = plan.global_settings.lockout.as_ref().unwrap();
+        assert_eq!((lockout.max_failures, lockout.lock_seconds), (5, 900));
+        assert_eq!(plan.global_settings.signup.as_deref(), Some("open"));
+        assert!(plan
+            .findings
+            .iter()
+            .any(|f| f.subject == "realm.passwordPolicy.digits"));
+    }
+
+    #[test]
+    fn a_realm_name_that_is_not_a_slug_needs_one() {
+        let e = export(serde_json::json!({"realm": "My_Realm"}));
+        let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
+        assert!(plan.is_blocked());
+        let plan = plan_import(
+            &e,
+            &ImportOptions {
+                slug: Some("my-realm".to_string()),
+                ..ImportOptions::default()
+            },
+            &mut || "x".to_string(),
+        );
+        assert!(!plan.is_blocked());
+        assert_eq!(
+            (plan.realm.as_str(), plan.slug.as_str()),
+            ("My_Realm", "my-realm")
+        );
+    }
+}

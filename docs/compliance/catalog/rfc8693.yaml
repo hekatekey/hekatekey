@@ -1,0 +1,276 @@
+spec: RFC 8693
+title: OAuth 2.0 Token Exchange
+version: RFC 8693
+date: 2020-01
+source_url: https://www.rfc-editor.org/rfc/rfc8693.txt
+requirements:
+- id: rfc8693-2.1-a
+  spec: RFC 8693
+  section: '2.1'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Accept grant_type=urn:ietf:params:oauth:grant-type:token-exchange at the token endpoint.
+  quote: grant_type REQUIRED. The value "urn:ietf:params:oauth:grant-type:token- exchange" indicates that a token exchange is being performed.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8693-2.1-b
+  spec: RFC 8693
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Reject a 'resource' parameter that is not an absolute URI.
+  quote: The value of the "resource" parameter MUST be an absolute URI, as specified by Section 4.3 of [RFC3986], that MAY include a query component and MUST NOT include a fragment component.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc8693-2.1-c
+  spec: RFC 8693
+  section: '2.1'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject a 'resource' parameter that contains a fragment component.
+  quote: The value of the "resource" parameter MUST be an absolute URI, as specified by Section 4.3 of [RFC3986], that MAY include a query component and MUST NOT include a fragment component.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc8693-2.1-d
+  spec: RFC 8693
+  section: '2.1'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: 'Feature: honor optional request parameters resource (multiple), audience (multiple), scope and requested_token_type.'
+  quote: audience OPTIONAL. The logical name of the target service where the client intends to use the requested security token.
+  testable: true
+  ui: false
+  notes: Record which of resource/audience/scope/requested_token_type/actor_token are supported.
+- id: rfc8693-2.1-e
+  spec: RFC 8693
+  section: '2.1'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Reject token exchange requests missing 'subject_token'.
+  quote: subject_token REQUIRED. A security token that represents the identity of the party on behalf of whom the request is being made.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc8693-2.1-f
+  spec: RFC 8693
+  section: '2.1'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Reject token exchange requests missing 'subject_token_type'.
+  quote: subject_token_type REQUIRED. An identifier, as described in Section 3, that indicates the type of the security token in the "subject_token" parameter.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc8693-2.1-g
+  spec: RFC 8693
+  section: '2.1'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Reject requests that include 'actor_token' without 'actor_token_type'.
+  quote: This is REQUIRED when the "actor_token" parameter is present in the request but MUST NOT be included otherwise.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc8693-2.1-h
+  spec: RFC 8693
+  section: '2.1'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject requests that include 'actor_token_type' without 'actor_token'.
+  quote: This is REQUIRED when the "actor_token" parameter is present in the request but MUST NOT be included otherwise.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc8693-2.1-i
+  spec: RFC 8693
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Validate the subject_token according to its indicated token type (signature, expiry, issuer, revocation, etc.).
+  quote: In processing the request, the authorization server MUST perform the appropriate validation procedures for the indicated token type and, if the actor token is present, also perform the appropriate validation procedures for its indicated token type.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8693-2.1-j
+  spec: RFC 8693
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: When actor_token is present, validate it according to its indicated token type.
+  quote: In processing the request, the authorization server MUST perform the appropriate validation procedures for the indicated token type and, if the actor token is present, also perform the appropriate validation procedures for its indicated token type.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8693-2.2.1-a
+  spec: RFC 8693
+  section: 2.2.1
+  level: MUST
+  role: authorization_server
+  requirement: Return a successful token exchange response as application/json with HTTP 200.
+  quote: a successful token response is constructed by adding the following parameters to the entity-body of the HTTP response using the "application/json" media type, as specified by [RFC8259], and an HTTP 200 status code.
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: rfc8693-2.2.1-b
+  spec: RFC 8693
+  section: 2.2.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include 'access_token' (the issued security token) in the response.
+  quote: access_token REQUIRED. The security token issued by the authorization server in response to the token exchange request.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8693-2.2.1-c
+  spec: RFC 8693
+  section: 2.2.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include 'issued_token_type' in the response.
+  quote: issued_token_type REQUIRED. An identifier, as described in Section 3, for the representation of the issued security token.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8693-2.2.1-d
+  spec: RFC 8693
+  section: 2.2.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include 'token_type' in the response; use 'N_A' when the issued token is not usable as an access token.
+  quote: token_type REQUIRED. A case-insensitive value specifying the method of using the access token issued, as specified in Section 7.1 of [RFC6749].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8693-2.2.1-e
+  spec: RFC 8693
+  section: 2.2.1
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Include 'expires_in' with the issued token's lifetime.
+  quote: expires_in RECOMMENDED. The validity lifetime, in seconds, of the token issued by the authorization server.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8693-2.2.1-f
+  spec: RFC 8693
+  section: 2.2.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include 'scope' in the response when the issued scope differs from the requested scope.
+  quote: scope OPTIONAL if the scope of the issued security token is identical to the scope requested by the client; otherwise, it is REQUIRED.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8693-2.2.1-g
+  spec: RFC 8693
+  section: 2.2.1
+  level: OPTIONAL
+  role: authorization_server
+  requirement: 'Feature: issue a refresh_token in token exchange responses.'
+  quote: refresh_token OPTIONAL. A refresh token will typically not be issued when the exchange is of one temporary credential (the subject_token) for a different temporary credential (the issued token) for use in some other context.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8693-2.2.2-a
+  spec: RFC 8693
+  section: 2.2.2
+  level: MUST
+  role: authorization_server
+  requirement: Return an RFC 6749 Section 5.2 error when the request or the subject/actor token is invalid or unacceptable.
+  quote: If the request itself is not valid or if either the "subject_token" or "actor_token" are invalid for any reason, or are unacceptable based on policy, the authorization server MUST construct an error response, as specified in Section 5.2 of [RFC6749].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8693-2.2.2-b
+  spec: RFC 8693
+  section: 2.2.2
+  level: MUST
+  role: authorization_server
+  requirement: Use error=invalid_request for invalid token exchange requests or invalid subject/actor tokens.
+  quote: The value of the "error" parameter MUST be the "invalid_request" error code.
+  testable: true
+  ui: false
+  notes: 'Ambiguous: RFC 6749 would suggest invalid_grant for invalid grants; this RFC mandates invalid_request.'
+- id: rfc8693-2.2.2-c
+  spec: RFC 8693
+  section: 2.2.2
+  level: SHOULD
+  role: authorization_server
+  requirement: Use error=invalid_target when unwilling/unable to issue a token for a requested resource or audience.
+  quote: If the authorization server is unwilling or unable to issue a token for any target service indicated by the "resource" or "audience" parameters, the "invalid_target" error code SHOULD be used in the error response.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8693-2.2.2-d
+  spec: RFC 8693
+  section: 2.2.2
+  level: MAY
+  role: authorization_server
+  requirement: Include error_description with additional details on the failure.
+  quote: The authorization server MAY include additional information regarding the reasons for the error using the "error_description" as discussed in Section 5.2 of [RFC6749].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8693-3-a
+  spec: RFC 8693
+  section: '3'
+  level: MAY
+  role: authorization_server
+  requirement: 'Feature: accept/issue token types beyond access_token, refresh_token, id_token, saml1, saml2, jwt using other URIs.'
+  quote: The following token type identifiers are defined by this specification. Other URIs MAY be used to indicate other token types.
+  testable: true
+  ui: false
+  notes: Record the set of supported subject/actor/requested token types.
+- id: rfc8693-4.1-a
+  spec: RFC 8693
+  section: '4.1'
+  level: MUST
+  role: authorization_server
+  requirement: When consuming tokens with 'act' claims (e.g. subject_token), base access-control decisions only on top-level claims and the current (outermost) actor; ignore nested prior actors.
+  quote: For the purpose of applying access control policy, the consumer of a token MUST only consider the token's top-level claims and the party identified as the current actor by the "act" claim.
+  testable: true
+  ui: false
+  notes: Also applies to the RS helper library (role resource_server).
+- id: rfc8693-4.1-b
+  spec: RFC 8693
+  section: '4.1'
+  level: OPTIONAL
+  role: jwt_issuer
+  requirement: 'Feature: express delegation in issued JWTs / introspection responses via ''act'' (nested for chains) and honor ''may_act'' in subject tokens.'
+  quote: The "act" (actor) claim provides a means within a JWT to express that delegation has occurred and identify the acting party to whom authority has been delegated.
+  testable: true
+  ui: false
+  notes: Covers 4.1 act, 4.4 may_act; no BCP 14 keyword.
+- id: rfc8693-6-a
+  spec: RFC 8693
+  section: '6'
+  level: MUST
+  role: authorization_server
+  requirement: Transmit tokens only over encrypted channels such as TLS.
+  quote: Tokens employed in the context of the functionality described herein may contain privacy-sensitive information and, to prevent disclosure of such information to unintended parties, MUST only be transmitted over encrypted channels, such as Transport Layer Security (TLS).
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc8693-6-b
+  spec: RFC 8693
+  section: '6'
+  level: MUST
+  role: jwt_issuer
+  requirement: Where information must be hidden from the client, encrypt the issued token to its intended recipient.
+  quote: In cases where it is desirable to prevent disclosure of certain information to the client, the token MUST be encrypted to its intended recipient.
+  testable: false
+  ui: false
+  notes: Conditional on deployment policy; testable only if JWE-encrypted issued tokens are claimed.
+- id: rfc8693-6-c
+  spec: RFC 8693
+  section: '6'
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Minimize data included in issued tokens.
+  quote: Deployments SHOULD determine the minimally necessary amount of data and only include such information in issued tokens.
+  testable: false
+  ui: false
+  notes: deployment

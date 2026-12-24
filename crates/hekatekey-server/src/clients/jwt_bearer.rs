@@ -1,0 +1,614 @@
+//! The token endpoint for OAuth clients, and the JWT-bearer authorization
+//! grant (RFC 7523 §2.1) with the Identity Assertion JWT Authorization
+//! Grant profile (ID-JAG).
+//!
+//! [`oauth_client_grant`] is what `POST /oauth/token` hands a request whose
+//! client is an OAuth client (or whose grant is the JWT-bearer grant):
+//!
+//! - the client authenticates ([`super::authenticator`]);
+//! - it must have registered the grant type (`unauthorized_client`
+//!   otherwise);
+//! - `client_credentials`: a confidential client gets an access token for
+//!   its organization, with the scopes it registered (or the subset it
+//!   asks for). `sub` is a UUID derived from the client id
+//!   ([`super::client_subject_uuid`]); `client_id` is the client id.
+//! - `refresh_token`: delegated to the existing refresh grant.
+//! - An agent's client (`crate::auth::agent_routes`) gets the agent's own
+//!   token from `client_credentials` instead, within the agent's ceilings,
+//!   and only while the agent is live.
+//!
+//! A client registered with `dpop_bound_access_tokens` must send a DPoP
+//! proof with every token request (`invalid_dpop_proof` otherwise); with a
+//! proof, whatever access token is issued is bound to its key (RFC 9449).
+//! A client registered with `tls_client_certificate_bound_access_tokens`
+//! must make every token request over mutual TLS (`invalid_request`
+//! otherwise), and every access token it gets is bound to that
+//! certificate (`cnf.x5t#S256`, RFC 8705 §3).
+//! - `urn:ietf:params:oauth:grant-type:jwt-bearer`: see below.
+//!
+//! # The JWT-bearer grant
+//!
+//! A client of an organization exchanges an assertion issued by one of
+//! the organization's trusted issuers (the `jwtBearerIssuers` organization
+//! setting) for an access token of the user the assertion names:
+//!
+//! 1. The client must authenticate — this server requires client
+//!    authentication for the grant (RFC 7523 §3.1 lets it), because the
+//!    client's organization is what decides which issuers are trusted. A
+//!    metadata document client belongs to no organization and cannot use
+//!    it.
+//! 2. The assertion must be exactly one JWT from a trusted issuer (exact
+//!    `iss`), signed with its keys (inline or fetched from its `jwks_uri`,
+//!    refetched once for rotation), in one of its algorithms, with `sub`,
+//!    an `aud` of this server's issuer or token endpoint, a valid
+//!    `exp`/`nbf`, and a `jti` never used before when it carries one (an
+//!    ID-JAG must). An ID-JAG (`typ: oauth-id-jag+jwt`) must name the
+//!    authenticated client in `client_id`.
+//! 3. Account linking: the `(issuer, sub)` pair already linked to a user
+//!    of the organization, else — when the issuer allows it — the active
+//!    member whose email equals the assertion's `email` with
+//!    `email_verified: true`, which links the pair for next time.
+//! 4. The user must be an active, unblocked member. The token carries
+//!    what the member's role grants (narrowed by the client's registered
+//!    `scope`, and by the request's `scope`, which must be a subset).
+//! 5. The access token is backed by a server-side session and refresh
+//!    family (so every revocation path applies), lasting as long as the
+//!    access token; no refresh token is returned.
+//!
+//! Any problem with the assertion is `invalid_grant` (RFC 7523 §3.1).
+
+use axum::http::StatusCode;
+use axum::response::Response;
+use chrono::{DateTime, Duration, Utc};
+use hekatekey_identity::client::ScopeSet;
+use hekatekey_identity::client_assertion::{
+    grant_issuer, single_jwt, verify_authorization_grant, AssertionError, AssertionRules,
+};
+use hekatekey_identity::jose::{JwsError, TimeRules, VerificationKeys};
+use hekatekey_identity::oauth_client::{
+    OAuthClient, TokenEndpointAuthMethod, GRANT_AUTHORIZATION_CODE, GRANT_CLIENT_CREDENTIALS,
+    GRANT_JWT_BEARER, GRANT_REFRESH_TOKEN,
+};
+use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::refresh::{
+    family_absolute_expiry, generate_refresh_token, hash_refresh_token, next_idle_expiry,
+    NewRefreshFamily, RefreshTokenStore,
+};
+use hekatekey_identity::role::MemberStatus;
+use hekatekey_identity::session::SessionStore;
+use hekatekey_identity::token::{parse_scope_string, AccessTokenGrant, TokenSubjectKind};
+
+use super::authenticator::{
+    authenticate, AuthEndpoint, AuthenticatedClient, ClientAuthError, PresentedCredentials,
+};
+use super::settings::{IssuerKeys, TrustedAssertionIssuer};
+use crate::auth::token_routes::{
+    org_config, role_scopes, token_response, token_type_of, ClaimExtras, OAuthError, TokenRequest,
+    TokenResponse,
+};
+use crate::state::HekatekeyState;
+use hekatekey_resource::dpop::VerifiedProof;
+
+/// A [`ClientAuthError`] as the RFC 6749 §5.2 error the endpoints answer.
+pub(crate) fn client_auth_error(e: ClientAuthError) -> OAuthError {
+    match e {
+        ClientAuthError::InvalidRequest(description) => OAuthError::invalid_request(description),
+        ClientAuthError::InvalidClient { description, basic } => {
+            let mut error = OAuthError::invalid_client(basic);
+            error.description = description;
+            error
+        }
+        ClientAuthError::Server {
+            description,
+            sealed,
+        } => OAuthError::new(
+            if sealed {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            },
+            if sealed {
+                "temporarily_unavailable"
+            } else {
+                "server_error"
+            },
+            description,
+        ),
+    }
+}
+
+/// The scopes a client registered (its `scope` metadata), as far as they
+/// are well-formed scope names.
+pub(crate) fn registered_scopes(client: &OAuthClient) -> ScopeSet {
+    ScopeSet::from_stored(
+        &client
+            .metadata
+            .scope
+            .as_deref()
+            .unwrap_or_default()
+            .split(' ')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn unauthorized_client(description: impl Into<String>) -> OAuthError {
+    OAuthError::new(StatusCode::BAD_REQUEST, "unauthorized_client", description)
+}
+
+/// A client registered for certificate-bound tokens asked without a TLS
+/// client certificate.
+pub(crate) fn missing_certificate() -> OAuthError {
+    OAuthError::invalid_request(
+        "this client must make token requests over mutual TLS \
+         (tls_client_certificate_bound_access_tokens)",
+    )
+}
+
+/// `POST /oauth/token` for an OAuth client. See the module doc comment.
+pub(crate) async fn oauth_client_grant(
+    state: &HekatekeyState,
+    client_ctx: &crate::auth::login_hardening::ClientContext,
+    credentials: &PresentedCredentials,
+    request: &TokenRequest,
+    proof: Option<&VerifiedProof>,
+) -> Result<Response, OAuthError> {
+    let grant_type = request
+        .grant_type
+        .as_deref()
+        .ok_or_else(|| OAuthError::invalid_request("grant_type is required"))?;
+    let client = authenticate(state, credentials, AuthEndpoint::Token)
+        .await
+        .map_err(client_auth_error)?;
+    let device = hekatekey_identity::device::GRANT_DEVICE_CODE;
+    let ciba = hekatekey_identity::backchannel::GRANT_CIBA;
+    match grant_type {
+        GRANT_AUTHORIZATION_CODE
+        | GRANT_CLIENT_CREDENTIALS
+        | GRANT_JWT_BEARER
+        | GRANT_REFRESH_TOKEN => {}
+        g if g == device || g == ciba => {}
+        _ => {
+            return Err(OAuthError::new(
+                StatusCode::BAD_REQUEST,
+                "unsupported_grant_type",
+                format!("grant type {grant_type:?} is not supported for this client"),
+            ))
+        }
+    }
+    // CIBA: an agent's client may poll for the requests its agent made
+    // without registering the grant (see `crate::oauth::ciba`).
+    let agent_polls = grant_type == ciba
+        && crate::auth::agent_routes::agent_for_client(state, &client.client)
+            .await?
+            .is_some();
+    if !client.client.allows_grant(grant_type) && !agent_polls {
+        return Err(unauthorized_client(format!(
+            "this client is not registered for the {grant_type} grant"
+        )));
+    }
+    // RFC 9449 §5.2.
+    if client.client.metadata.requires_dpop() && proof.is_none() {
+        return Err(OAuthError::dpop_required(
+            "this client must send a DPoP proof (dpop_bound_access_tokens)",
+        ));
+    }
+    // RFC 8705 §3.4.
+    if client.missing_bound_certificate() {
+        return Err(missing_certificate());
+    }
+    // FAPI 2.0 §5.3.2.1-4, -5, §5.4.1: every access token sender-constrained,
+    // by a DPoP proof signed with PS256, ES256 or EdDSA, or else by the
+    // TLS client certificate.
+    if client.profile.is_fapi() {
+        match proof {
+            Some(proof) if !crate::fapi::is_fapi_algorithm_name(proof.alg.as_str()) => {
+                return Err(OAuthError::dpop_required(
+                    "under the FAPI 2.0 profile DPoP proofs are signed with PS256, ES256 or EdDSA",
+                ))
+            }
+            Some(_) => {}
+            None if client.certificate.is_none() => {
+                return Err(OAuthError::invalid_request(
+                    "under the FAPI 2.0 profile access tokens are sender-constrained: \
+                     send a DPoP proof or make the request over mutual TLS",
+                ))
+            }
+            None => {}
+        }
+    }
+    let agent = crate::auth::agent_routes::agent_for_client(state, &client.client).await?;
+    if grant_type == device {
+        return crate::oauth::device::device_code_grant(state, client_ctx, &client, request, proof)
+            .await;
+    }
+    if grant_type == ciba {
+        return crate::oauth::ciba::ciba_grant(state, client_ctx, &client, request, proof).await;
+    }
+    match (grant_type, agent) {
+        (GRANT_CLIENT_CREDENTIALS, Some(agent)) => {
+            crate::auth::agent_routes::agent_client_credentials(
+                state, &agent, &client, request, proof,
+            )
+            .await
+        }
+        (GRANT_CLIENT_CREDENTIALS, None) => {
+            client_credentials(state, &client, request, proof).await
+        }
+        // The authorization-code grant and refresh tokens bound to this
+        // client belong to the OpenID Provider (`crate::oauth::code_grant`).
+        (GRANT_AUTHORIZATION_CODE, None) => {
+            crate::oauth::code_grant::authorization_code_grant(
+                state, client_ctx, &client, request, proof,
+            )
+            .await
+        }
+        (GRANT_REFRESH_TOKEN, None) => {
+            crate::oauth::code_grant::oauth_client_refresh(
+                state, client_ctx, &client, request, proof,
+            )
+            .await
+        }
+        (_, Some(_)) => Err(unauthorized_client(
+            "an agent obtains tokens with client_credentials and token exchange only",
+        )),
+        (_, None) => jwt_bearer(state, &client, request, proof).await,
+    }
+}
+
+async fn client_credentials(
+    state: &HekatekeyState,
+    client: &AuthenticatedClient,
+    request: &TokenRequest,
+    proof: Option<&VerifiedProof>,
+) -> Result<Response, OAuthError> {
+    if client.method == TokenEndpointAuthMethod::None {
+        return Err(unauthorized_client(
+            "a public client cannot use the client_credentials grant",
+        ));
+    }
+    let org_id = client
+        .client
+        .org_id
+        .ok_or_else(|| unauthorized_client("this client belongs to no organization"))?;
+    let config = org_config(state, org_id).await?;
+    let catalog = state
+        .org_settings(org_id)
+        .await
+        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?
+        .scope_catalog
+        .scopes()
+        .clone();
+    let granted = registered_scopes(&client.client).intersect(&catalog);
+    let scopes = match request.scope.as_deref() {
+        None => granted,
+        Some(raw) => {
+            let requested = parse_scope_string(raw)
+                .filter(|scopes| !scopes.is_empty())
+                .ok_or_else(|| OAuthError::invalid_scope("malformed or empty scope"))?;
+            if !requested.is_subset_of(&granted) {
+                return Err(OAuthError::invalid_scope(
+                    "the requested scope exceeds what this client is registered for",
+                ));
+            }
+            requested
+        }
+    };
+    let audience = crate::auth::token_routes::requested_audience(
+        state,
+        &config,
+        Some(org_id),
+        &request.resource,
+    )
+    .await?;
+    let (access_token, claims) = state
+        .tokens
+        .mint_with(
+            config.access_token_alg(),
+            AccessTokenGrant {
+                issuer: config.issuer.clone(),
+                audience: config.audience(),
+                kind: TokenSubjectKind::Client,
+                subject: super::client_subject_uuid(&client.client.client_id),
+                org_id,
+                scopes,
+                client_id: client.client.client_id.clone(),
+                role: None,
+                family_id: None,
+                ttl: config.access_token_ttl(),
+                more_audiences: Vec::new(),
+                auth_time: None,
+                acr: None,
+                amr: None,
+            },
+            ClaimExtras {
+                cnf_jkt: proof.map(|p| p.jkt.clone()),
+                cnf_x5t: client.certificate_binding_with(proof.is_some()),
+                audience: Some(audience),
+                ..ClaimExtras::default()
+            },
+        )
+        .await
+        .map_err(|e| OAuthError::server("minting an access token", e))?;
+    Ok(token_response(TokenResponse {
+        access_token,
+        token_type: token_type_of(&claims),
+        expires_in: claims.exp - claims.iat,
+        refresh_token: None,
+        scope: claims.scope,
+        issued_token_type: None,
+        id_token: None,
+    }))
+}
+
+fn grant_error(e: AssertionError) -> OAuthError {
+    OAuthError::invalid_grant(format!("the assertion is invalid: {e}"))
+}
+
+async fn jwt_bearer(
+    state: &HekatekeyState,
+    client: &AuthenticatedClient,
+    request: &TokenRequest,
+    proof: Option<&VerifiedProof>,
+) -> Result<Response, OAuthError> {
+    let org_id = client.client.org_id.ok_or_else(|| {
+        unauthorized_client("a client ID metadata document client cannot use the jwt-bearer grant")
+    })?;
+    let raw = request
+        .assertion
+        .as_deref()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| OAuthError::invalid_request("assertion is required"))?;
+    let jws = single_jwt(raw).map_err(grant_error)?;
+    let settings = state
+        .org_settings(org_id)
+        .await
+        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
+    let issuer_name =
+        grant_issuer(&jws).ok_or_else(|| grant_error(AssertionError::UntrustedIssuer))?;
+    let issuer: &TrustedAssertionIssuer = settings
+        .clients
+        .jwt_bearer_issuers
+        .iter()
+        .find(|trusted| trusted.issuer == issuer_name)
+        .ok_or_else(|| grant_error(AssertionError::UntrustedIssuer))?;
+    if !issuer.allowed_clients.is_empty()
+        && !issuer
+            .allowed_clients
+            .iter()
+            .any(|allowed| allowed == &client.client.client_id)
+    {
+        return Err(unauthorized_client(
+            "this client may not present assertions from that issuer",
+        ));
+    }
+    let config = org_config(state, org_id).await?;
+    let now = Utc::now();
+    let mut audiences = vec![config.issuer.clone(), config.endpoint("/oauth/token")];
+    if let Some(alias) = &config.settings.mtls.base_url {
+        audiences.push(format!("{alias}/oauth/token"));
+    }
+    let rules = AssertionRules {
+        audiences,
+        allowed_algs: issuer.algorithms.clone(),
+        time: TimeRules {
+            now,
+            leeway_seconds: config.clock_leeway().num_seconds(),
+            require_exp: true,
+            max_lifetime_seconds: Some(settings.clients.assertion_max_lifetime.num_seconds()),
+        },
+        require_jti: false,
+        audience_as_string: false,
+    };
+    let presenting = Some(client.client.client_id.as_str());
+    let grant = match &issuer.keys {
+        IssuerKeys::Inline(keys) => verify_authorization_grant(
+            &jws,
+            &issuer.issuer,
+            VerificationKeys::Public(keys),
+            &rules,
+            presenting,
+        ),
+        IssuerKeys::Remote(uri) => {
+            let mut result = Err(AssertionError::Jws(JwsError::NoMatchingKey));
+            for force in [false, true] {
+                let keys = state
+                    .oauth
+                    .remote_keys
+                    .get(
+                        state.oauth.fetcher.as_ref(),
+                        uri,
+                        force,
+                        settings.clients.jwks_fetch_timeout,
+                    )
+                    .await
+                    .map_err(|e| OAuthError::invalid_grant(format!("the issuer's keys: {e}")))?;
+                result = verify_authorization_grant(
+                    &jws,
+                    &issuer.issuer,
+                    VerificationKeys::Public(&keys),
+                    &rules,
+                    presenting,
+                );
+                if !matches!(
+                    result,
+                    Err(AssertionError::Jws(
+                        JwsError::NoMatchingKey | JwsError::BadSignature
+                    ))
+                ) {
+                    break;
+                }
+            }
+            result
+        }
+    }
+    .map_err(grant_error)?;
+    if grant.id_jag && !issuer.id_jag {
+        return Err(OAuthError::invalid_grant(
+            "identity assertion grants from this issuer are not accepted",
+        ));
+    }
+    if let Some(jti) = &grant.jti {
+        let first_use = state
+            .oauth
+            .replay
+            .record(
+                &format!("grant:{}", grant.issuer),
+                jti,
+                DateTime::from_timestamp(grant.exp, 0).unwrap_or(now),
+            )
+            .await
+            .map_err(|e| OAuthError::server("recording an assertion", e))?;
+        if !first_use {
+            return Err(grant_error(AssertionError::Replayed));
+        }
+    }
+
+    // Account linking: the linked subject, else a verified email.
+    let federation = &state.oauth.federation;
+    let linked = federation
+        .find(org_id, &grant.issuer, &grant.subject)
+        .await
+        .map_err(|e| OAuthError::server("looking up a linked account", e))?;
+    let user_id = match linked {
+        Some(user_id) => user_id,
+        None => {
+            let email = grant
+                .email
+                .as_deref()
+                .filter(|_| issuer.link_by_email && grant.email_verified)
+                .ok_or_else(|| {
+                    OAuthError::invalid_grant(
+                        "no account of this organization is linked to the assertion's subject",
+                    )
+                })?;
+            let user_id = federation
+                .member_by_email(org_id, email)
+                .await
+                .map_err(|e| OAuthError::server("looking up a member", e))?
+                .ok_or_else(|| {
+                    OAuthError::invalid_grant(
+                        "no member of this organization has the assertion's email",
+                    )
+                })?;
+            federation
+                .link(org_id, &grant.issuer, &grant.subject, user_id)
+                .await
+                .map_err(|e| OAuthError::server("linking an account", e))?
+        }
+    };
+    let membership = state
+        .orgs
+        .get_membership(org_id, user_id)
+        .await
+        .ok()
+        .filter(|m| m.status == MemberStatus::Active)
+        .ok_or_else(|| OAuthError::invalid_grant("the user is not an active member"))?;
+    if crate::auth::admin_routes::access_blocked(state, Some(user_id), org_id)
+        .await
+        .map_err(|_| OAuthError::server("checking access", "access check failed"))?
+    {
+        return Err(OAuthError::invalid_grant(
+            "the user may not act in this organization",
+        ));
+    }
+
+    // Scopes: the role's, narrowed by the client's registration and the
+    // request.
+    let mut granted = role_scopes(state, org_id, membership.role)
+        .await
+        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
+    if client.client.metadata.scope.is_some() {
+        granted = granted.intersect(&registered_scopes(&client.client));
+    }
+    let requested = request.scope.as_deref().or(grant.scope.as_deref());
+    let scopes = match requested {
+        None => granted,
+        Some(raw) => {
+            let requested = parse_scope_string(raw)
+                .ok_or_else(|| OAuthError::invalid_scope("malformed scope"))?;
+            if !requested.is_subset_of(&granted) {
+                return Err(OAuthError::invalid_scope(
+                    "the requested scope exceeds what the user and client may hold",
+                ));
+            }
+            requested
+        }
+    };
+
+    // A session and family behind the token, as long as the token.
+    let ttl = config.access_token_ttl();
+    let session = state
+        .sessions
+        .create_session(user_id, org_id, ttl, None, Some("jwt-bearer grant"))
+        .await
+        .map_err(|e| OAuthError::server("starting a session", e))?;
+    let policy = config.refresh_policy();
+    let absolute = family_absolute_expiry(now, policy, session.expires_at);
+    let unreturned = generate_refresh_token();
+    let family = state
+        .tokens
+        .refresh
+        .create_family(
+            NewRefreshFamily {
+                org_id,
+                user_id,
+                session_id: session.session_id,
+                scopes: scopes.clone(),
+                absolute_expires_at: absolute,
+                // Bound to the client that exchanged the assertion.
+                client_id: client.client.client_id.clone(),
+                offline: false,
+                context: None,
+            },
+            &hash_refresh_token(&unreturned),
+            next_idle_expiry(now, Duration::zero(), absolute),
+        )
+        .await
+        .map_err(|e| OAuthError::server("starting a token family", e))?;
+    let audience = crate::auth::token_routes::requested_audience(
+        state,
+        &config,
+        Some(org_id),
+        &request.resource,
+    )
+    .await?;
+    let (access_token, claims) = state
+        .tokens
+        .mint_with(
+            config.access_token_alg(),
+            AccessTokenGrant {
+                issuer: config.issuer.clone(),
+                audience: config.audience(),
+                kind: TokenSubjectKind::User,
+                subject: user_id,
+                org_id,
+                scopes,
+                client_id: client.client.client_id.clone(),
+                role: Some(membership.role),
+                family_id: Some(family.family_id),
+                ttl,
+                more_audiences: Vec::new(),
+                auth_time: None,
+                acr: None,
+                amr: None,
+            },
+            ClaimExtras {
+                cnf_jkt: proof.map(|p| p.jkt.clone()),
+                cnf_x5t: client.certificate_binding_with(proof.is_some()),
+                audience: Some(audience),
+                ..ClaimExtras::default()
+            },
+        )
+        .await
+        .map_err(|e| OAuthError::server("minting an access token", e))?;
+    Ok(token_response(TokenResponse {
+        access_token,
+        token_type: token_type_of(&claims),
+        expires_in: claims.exp - claims.iat,
+        refresh_token: None,
+        scope: claims.scope,
+        issued_token_type: None,
+        id_token: None,
+    }))
+}

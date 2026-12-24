@@ -1,0 +1,326 @@
+spec: OpenID Connect Back-Channel Logout 1.0
+title: OpenID Connect Back-Channel Logout 1.0
+version: 1.0 incorporating errata set 1
+date: '2023-12-15'
+source_url: https://openid.net/specs/openid-connect-backchannel-1_0.html
+requirements:
+- id: oidc-backchannel-logout-2.1-a
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.1'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: OP advertises backchannel_logout_supported (boolean, default false) in discovery.
+  quote: backchannel_logout_supported OPTIONAL. Boolean value specifying whether the OP supports back-channel logout, with true indicating support.
+  testable: true
+  ui: false
+  notes: 'optional feature: back-channel logout; all other entries only if supported'
+- id: oidc-backchannel-logout-2.1-b
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.1'
+  level: SHOULD
+  role: openid_provider
+  requirement: An OP supporting back-channel logout should also publish backchannel_logout_session_supported.
+  quote: 'It SHOULD also register this related metadata value: backchannel_logout_session_supported OPTIONAL.'
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-backchannel-logout-2.1-c
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.1'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: If backchannel_logout_session_supported is true, the OP includes sid in Logout Tokens and in ID Tokens.
+  quote: If supported, the sid Claim is also included in ID Tokens issued by the OP.
+  testable: true
+  ui: false
+  notes: 'test: when claimed, ID Tokens carry sid and it matches Logout Token sid'
+- id: oidc-backchannel-logout-2.2-a
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.2'
+  level: MUST
+  role: openid_provider
+  requirement: OP must validate that a registered backchannel_logout_uri is an absolute URI.
+  quote: The back-channel logout URI MUST be an absolute URI as defined by Section 4.3 of [RFC3986]
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement (registration validation)
+- id: oidc-backchannel-logout-2.2-b
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.2'
+  level: MUST
+  role: openid_provider
+  requirement: When POSTing to a backchannel_logout_uri with a query component, the OP must retain that query component.
+  quote: 'The back-channel logout URI MAY include an application/x-www-form-urlencoded formatted query component, per Section 3.4 of [RFC3986] (Berners-Lee, T., Fielding, R., and L. Masinter, “Uniform Resource Identifier (URI): Generic Syntax,” January 2005.), which MUST be retained when adding additional query parameters.'
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-backchannel-logout-2.2-c
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.2'
+  level: MUST NOT
+  role: openid_provider
+  requirement: OP must reject a backchannel_logout_uri that contains a fragment component.
+  quote: The back-channel logout URI MUST NOT include a fragment component.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement (registration validation)
+- id: oidc-backchannel-logout-2.2-d
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.2'
+  level: SHOULD
+  role: openid_provider
+  requirement: backchannel_logout_uri should be https; http allowed only for confidential clients and only if the OP permits http RP URIs.
+  quote: This URL SHOULD use the https scheme and MAY contain port, path, and query parameter components; however, it MAY use the http scheme, provided that the Client Type is confidential
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement
+- id: oidc-backchannel-logout-2.2-e
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.2'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: OP accepts backchannel_logout_session_required client metadata; when true the OP must include sid in Logout Tokens for that RP.
+  quote: backchannel_logout_session_required OPTIONAL. Boolean value specifying whether the RP requires that a sid (session ID) Claim be included in the Logout Token to identify the RP session with the OP when the backchannel_logout_uri is used.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-backchannel-logout-2.4-a
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.4'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Logout Token must contain iss (Issuer Identifier).
+  quote: iss REQUIRED. Issuer Identifier, as specified in Section 2 of [OpenID.Core]
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-backchannel-logout-2.4-b
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.4'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Logout Token must contain aud (the RP client_id).
+  quote: aud REQUIRED. Audience(s), as specified in Section 2 of [OpenID.Core]
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-backchannel-logout-2.4-c
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.4'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Logout Token must contain iat.
+  quote: iat REQUIRED. Issued at time, as specified in Section 2 of [OpenID.Core]
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-backchannel-logout-2.4-d
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.4'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Logout Token must contain exp.
+  quote: exp REQUIRED. Expiration time, as specified in Section 2 of [OpenID.Core]
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-backchannel-logout-2.4-e
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.4'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Logout Token must contain a unique jti.
+  quote: jti REQUIRED. Unique identifier for the token, as specified in Section 9 of [OpenID.Core]
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-backchannel-logout-2.4-f
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.4'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Logout Token must contain an events claim with member http://schemas.openid.net/event/backchannel-logout.
+  quote: events REQUIRED. Claim whose value is a JSON object containing the member name http://schemas.openid.net/event/backchannel-logout.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-backchannel-logout-2.4-g
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.4'
+  level: MUST
+  role: openid_provider
+  requirement: The backchannel-logout events member value must be a JSON object.
+  quote: The corresponding member value MUST be a JSON object and SHOULD be the empty JSON object {}.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-backchannel-logout-2.4-h
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.4'
+  level: SHOULD
+  role: openid_provider
+  requirement: The backchannel-logout events member value should be the empty object {}.
+  quote: The corresponding member value MUST be a JSON object and SHOULD be the empty JSON object {}.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-backchannel-logout-2.4-i
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.4'
+  level: MUST
+  role: openid_provider
+  requirement: Logout Token must contain sub, sid, or both.
+  quote: A Logout Token MUST contain either a sub or a sid Claim, and MAY contain both.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-backchannel-logout-2.4-j
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.4'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Logout Token must not contain a nonce claim.
+  quote: A nonce Claim MUST NOT be present.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-backchannel-logout-2.4-k
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.4'
+  level: MUST
+  role: openid_provider
+  requirement: Logout Token must be signed (never alg=none), using the same keys as ID Tokens.
+  quote: A Logout Token MUST be signed and MAY also be encrypted.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-backchannel-logout-2.4-l
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.4'
+  level: MAY
+  role: openid_provider
+  requirement: OP may encrypt Logout Tokens (with the RP's ID Token encryption keys/algs).
+  quote: A Logout Token MUST be signed and MAY also be encrypted. The same keys are used to sign and encrypt Logout Tokens as are used for ID Tokens.
+  testable: true
+  ui: false
+  notes: 'test: if RP registered id_token_encrypted_response_alg, Logout Token is encrypted with same alg/enc'
+- id: oidc-backchannel-logout-2.4-m
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.4'
+  level: SHOULD
+  role: openid_provider
+  requirement: An encrypted Logout Token should replicate iss in the JWE header.
+  quote: If the Logout Token is encrypted, it SHOULD replicate the iss (issuer) claim in the JWT Header Parameters
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-backchannel-logout-2.4-n
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.4'
+  level: RECOMMENDED
+  role: openid_provider
+  requirement: Logout Tokens should be explicitly typed with typ=logout+jwt.
+  quote: It is RECOMMENDED that Logout Tokens be explicitly typed. This is accomplished by including a typ (type) Header Parameter with a value of logout+jwt in the Logout Token.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-backchannel-logout-2.5-a
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.5'
+  level: MUST
+  role: openid_provider
+  requirement: OP sends the logout request as HTTP POST, application/x-www-form-urlencoded, with a logout_token parameter, to the registered backchannel_logout_uri.
+  quote: The OP uses an HTTP POST to the registered back-channel logout URI to trigger the logout actions by the RP. The POST body uses the application/x-www-form-urlencoded encoding and must include a logout_token parameter
+  testable: true
+  ui: false
+  notes: lowercase 'must' in text; recorded as MUST since it defines the wire format
+- id: oidc-backchannel-logout-2.5-b
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.5'
+  level: SHOULD
+  role: openid_provider
+  requirement: On suspected recoverable failure, the OP should delay retransmission to avoid overwhelming the RP.
+  quote: In this case, the OP SHOULD delay retransmission for an appropriate amount of time to avoid overwhelming the RP.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-backchannel-logout-2.5-c
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.5'
+  level: SHOULD NOT
+  role: openid_provider
+  requirement: The OP should not retransmit a back-channel logout request except on suspected recoverable failures.
+  quote: In all other cases, the OP SHOULD NOT retransmit a Back-Channel Logout Request.
+  testable: true
+  ui: false
+  notes: 'test: RP returns 200/400 -> no retry'
+- id: oidc-backchannel-logout-2.6-a
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.6'
+  level: MUST NOT
+  role: openid_provider
+  requirement: The OP must not sign Logout Tokens with alg=none.
+  quote: Additionally, an alg with the value none MUST NOT be used for Logout Tokens.
+  testable: true
+  ui: false
+  notes: stated as RP validation rule; OP must not emit such tokens
+- id: oidc-backchannel-logout-2.6-b
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.6'
+  level: SHOULD
+  role: openid_provider
+  requirement: Logout Token signing alg follows id_token_signed_response_alg / id_token_signing_alg_values_supported, defaulting to RS256.
+  quote: otherwise, the value SHOULD be the default of RS256.
+  testable: true
+  ui: false
+  notes: derived from RP validation rules; OP must produce tokens RP can validate
+- id: oidc-backchannel-logout-2.7-a
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.7'
+  level: SHOULD
+  role: openid_provider
+  requirement: When a session is logged out, refresh tokens issued to it without offline_access should be revoked.
+  quote: Refresh tokens issued without the offline_access property to a session being logged out SHOULD be revoked.
+  testable: true
+  ui: false
+  notes: stated in RP logout actions but applies to the OP's refresh token store when the OP logs out a session (also applies when OP itself terminates session)
+- id: oidc-backchannel-logout-2.7-b
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.7'
+  level: SHOULD NOT
+  role: openid_provider
+  requirement: Refresh tokens issued with offline_access should normally not be revoked on logout.
+  quote: Refresh tokens issued with the offline_access property normally SHOULD NOT be revoked.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-backchannel-logout-2.8-a
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '2.8'
+  level: SHOULD
+  role: openid_provider
+  requirement: OP should treat HTTP 204 No Content from the RP as success in addition to 200.
+  quote: Therefore, OPs should be prepared to also process an HTTP 204 No Content response as a successful response.
+  testable: true
+  ui: false
+  notes: lowercase 'should'
+- id: oidc-backchannel-logout-3-a
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '3'
+  level: MUST
+  role: openid_provider
+  requirement: An OP implementing Back-Channel Logout must implement all REQUIRED/MUST features.
+  quote: All of these Relying Parties and OpenID Providers MUST implement the features that are listed in this specification as being "REQUIRED" or are described with a "MUST".
+  testable: false
+  ui: false
+  notes: umbrella conformance statement
+- id: oidc-backchannel-logout-4-a
+  spec: OpenID Connect Back-Channel Logout 1.0
+  section: '4'
+  level: SHOULD
+  role: openid_provider
+  requirement: Logout Tokens should have short expiration (preferably at most two minutes).
+  quote: OPs are encouraged to use short expiration times in Logout Tokens, preferably at most two minutes in the future, to prevent captured Logout Tokens from being replayable.
+  testable: true
+  ui: false
+  notes: non-BCP14 'encouraged'; test exp - iat <= 120

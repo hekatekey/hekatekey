@@ -1,0 +1,266 @@
+spec: RFC 7523
+title: JSON Web Token (JWT) Profile for OAuth 2.0 Client Authentication and Authorization Grants
+version: RFC 7523
+date: 2015-05
+source_url: https://www.rfc-editor.org/rfc/rfc7523.txt
+requirements:
+- id: rfc7523-2.1-a
+  spec: RFC 7523
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Reject a jwt-bearer grant whose 'assertion' parameter does not contain exactly one JWT.
+  quote: The value of the "assertion" parameter MUST contain a single JWT.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc7523-2.1-b
+  spec: RFC 7523
+  section: '2.1'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: 'Feature: support grant_type urn:ietf:params:oauth:grant-type:jwt-bearer (JWT authorization grant), with optional client authentication and ''scope''.'
+  quote: The value of the "grant_type" is "urn:ietf:params:oauth:grant- type:jwt-bearer".
+  testable: true
+  ui: false
+  notes: Feature claim; client authentication for this grant is optional per RFC 6749 3.2.1.
+- id: rfc7523-2.2-a
+  spec: RFC 7523
+  section: '2.2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject a 'client_assertion' that contains more than one JWT.
+  quote: It MUST NOT contain more than one JWT.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc7523-2.2-b
+  spec: RFC 7523
+  section: '2.2'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: 'Feature: support client_assertion_type urn:ietf:params:oauth:client-assertion-type:jwt-bearer for client authentication.'
+  quote: The value of the "client_assertion_type" is "urn:ietf:params:oauth:client-assertion-type:jwt-bearer".
+  testable: true
+  ui: false
+  notes: Feature claim (private_key_jwt / client_secret_jwt).
+- id: rfc7523-3-a
+  spec: RFC 7523
+  section: '3'
+  level: MUST
+  role: jwt_verifier
+  requirement: Validate every JWT used as a grant or for client authentication against all Section 3 criteria before issuing a token or accepting client authentication.
+  quote: In order to issue an access token response as described in OAuth 2.0 [RFC6749] or to rely on a JWT for client authentication, the authorization server MUST validate the JWT according to the criteria below.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7523-3-b
+  spec: RFC 7523
+  section: '3'
+  level: MUST
+  role: jwt_verifier
+  requirement: Reject JWTs that lack an 'iss' claim.
+  quote: The JWT MUST contain an "iss" (issuer) claim that contains a unique identifier for the entity that issued the JWT.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc7523-3-c
+  spec: RFC 7523
+  section: '3'
+  level: MUST
+  role: jwt_verifier
+  requirement: Compare 'iss' values using RFC 3986 Simple String Comparison (no normalization).
+  quote: In the absence of an application profile specifying otherwise, compliant applications MUST compare issuer values using the Simple String Comparison method defined in Section 6.2.1 of RFC 3986 [RFC3986].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7523-3-d
+  spec: RFC 7523
+  section: '3'
+  level: MUST
+  role: jwt_verifier
+  requirement: Reject JWTs that lack a 'sub' claim.
+  quote: The JWT MUST contain a "sub" (subject) claim identifying the principal that is the subject of the JWT.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc7523-3-e
+  spec: RFC 7523
+  section: '3'
+  level: MUST
+  role: jwt_verifier
+  requirement: For client authentication, reject a client assertion whose 'sub' is not the client_id of the authenticating client.
+  quote: For client authentication, the subject MUST be the "client_id" of the OAuth client.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc7523-3-f
+  spec: RFC 7523
+  section: '3'
+  level: MUST
+  role: jwt_verifier
+  requirement: Reject JWTs that lack an 'aud' claim identifying the AS.
+  quote: The JWT MUST contain an "aud" (audience) claim containing a value that identifies the authorization server as an intended audience.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc7523-3-g
+  spec: RFC 7523
+  section: '3'
+  level: MAY
+  role: jwt_verifier
+  requirement: Accept the token endpoint URL as an 'aud' value identifying the AS.
+  quote: The token endpoint URL of the authorization server MAY be used as a value for an "aud" element to identify the authorization server as an intended audience of the JWT.
+  testable: true
+  ui: false
+  notes: Record which audience values are accepted (issuer, token endpoint).
+- id: rfc7523-3-h
+  spec: RFC 7523
+  section: '3'
+  level: MUST
+  role: jwt_verifier
+  requirement: Reject any JWT whose audience does not contain the AS's own identity.
+  quote: The authorization server MUST reject any JWT that does not contain its own identity as the intended audience.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7523-3-i
+  spec: RFC 7523
+  section: '3'
+  level: MUST
+  role: jwt_verifier
+  requirement: Compare 'aud' values using RFC 3986 Simple String Comparison.
+  quote: In the absence of an application profile specifying otherwise, compliant applications MUST compare the audience values using the Simple String Comparison method defined in Section 6.2.1 of RFC 3986 [RFC3986].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7523-3-j
+  spec: RFC 7523
+  section: '3'
+  level: MUST
+  role: jwt_verifier
+  requirement: Reject JWTs that lack an 'exp' claim.
+  quote: The JWT MUST contain an "exp" (expiration time) claim that limits the time window during which the JWT can be used.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc7523-3-k
+  spec: RFC 7523
+  section: '3'
+  level: MUST
+  role: jwt_verifier
+  requirement: Reject JWTs whose 'exp' has passed (allowing only bounded clock skew).
+  quote: The authorization server MUST reject any JWT with an expiration time that has passed, subject to allowable clock skew between systems.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7523-3-l
+  spec: RFC 7523
+  section: '3'
+  level: MUST NOT
+  role: jwt_verifier
+  requirement: Do not accept a JWT before its 'nbf' time.
+  quote: The JWT MAY contain an "nbf" (not before) claim that identifies the time before which the token MUST NOT be accepted for processing.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7523-3-m
+  spec: RFC 7523
+  section: '3'
+  level: MAY
+  role: jwt_verifier
+  requirement: 'Feature: replay protection by tracking used ''jti'' values until ''exp''.'
+  quote: The authorization server MAY ensure that JWTs are not replayed by maintaining the set of used "jti" values for the length of time for which the JWT would be considered valid based on the applicable "exp" instant.
+  testable: true
+  ui: false
+  notes: Optional; see also Section 6 (replay protection not mandated).
+- id: rfc7523-3-n
+  spec: RFC 7523
+  section: '3'
+  level: MUST
+  role: jwt_verifier
+  requirement: Reject JWTs that are neither signed nor MACed (e.g. alg=none).
+  quote: The JWT MUST be digitally signed or have a Message Authentication Code (MAC) applied by the issuer.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc7523-3-o
+  spec: RFC 7523
+  section: '3'
+  level: MUST
+  role: jwt_verifier
+  requirement: Reject JWTs with an invalid signature or MAC.
+  quote: The authorization server MUST reject JWTs with an invalid signature or MAC.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7523-3-p
+  spec: RFC 7523
+  section: '3'
+  level: MUST
+  role: jwt_verifier
+  requirement: Reject JWTs that are otherwise invalid per RFC 7519.
+  quote: The authorization server MUST reject a JWT that is not valid in all other respects per "JSON Web Token (JWT)" [JWT].
+  testable: true
+  ui: false
+  notes: Cross-reference rfc7519 catalog entries.
+- id: rfc7523-3.1-a
+  spec: RFC 7523
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: When client credentials accompany a JWT grant request, validate them.
+  quote: However, if client credentials are present in the request, the authorization server MUST validate them.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7523-3.1-b
+  spec: RFC 7523
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Return error=invalid_grant when a JWT authorization grant is invalid or outside its validity window.
+  quote: The value of the "error" parameter MUST be the "invalid_grant" error code.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7523-3.1-c
+  spec: RFC 7523
+  section: '3.1'
+  level: MAY
+  role: authorization_server
+  requirement: Include error_description / error_uri explaining why the JWT grant was rejected.
+  quote: The authorization server MAY include additional information regarding the reasons the JWT was considered invalid using the "error_description" or "error_uri" parameters.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7523-3.2-a
+  spec: RFC 7523
+  section: '3.2'
+  level: MUST
+  role: authorization_server
+  requirement: Return error=invalid_client when a client authentication JWT is invalid.
+  quote: The value of the "error" parameter MUST be the "invalid_client" error code.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7523-3.2-b
+  spec: RFC 7523
+  section: '3.2'
+  level: MAY
+  role: authorization_server
+  requirement: Include error_description / error_uri explaining why the client assertion was rejected.
+  quote: The authorization server MAY include additional information regarding the reasons the JWT was considered invalid using the "error_description" or "error_uri" parameters.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7523-5-a
+  spec: RFC 7523
+  section: '5'
+  level: MUST
+  role: jwt_verifier
+  requirement: Support RS256 for verifying JWT grants and client assertions (mandatory-to-implement).
+  quote: The "RS256" algorithm, from [JWA], is a mandatory-to-implement JSON Web Signature algorithm for this profile.
+  testable: true
+  ui: false
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword (''mandatory-to-implement'').'

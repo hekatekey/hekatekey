@@ -1,0 +1,96 @@
+spec: RFC 9470
+title: OAuth 2.0 Step Up Authentication Challenge Protocol
+version: RFC 9470
+date: 2023-09
+source_url: https://www.rfc-editor.org/rfc/rfc9470.txt
+requirements:
+- id: rfc9470-3-a
+  spec: RFC 9470
+  section: '3'
+  level: MAY
+  role: resource_server
+  requirement: Include both acr_values and max_age in an insufficient_user_authentication challenge.
+  quote: The auth-params max_age and acr_values MAY both occur in the same challenge if the resource server needs to express requirements about both recency and authentication level.
+  testable: true
+  ui: false
+  notes: RS helper must be able to emit 401 error=insufficient_user_authentication with acr_values/max_age (Section 3; no keyword on the base error code)
+- id: rfc9470-3-b
+  spec: RFC 9470
+  section: '3'
+  level: MAY
+  role: resource_server
+  requirement: Include the scope attribute in the step-up challenge when scopes are also lacking.
+  quote: If the resource server determines that the request is also lacking the scopes required by the requested resource, it MAY include the scope attribute with the value necessary to access the protected resource, as described in Section 3.1 of [RFC6750].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9470-5-a
+  spec: RFC 9470
+  section: '5'
+  level: SHOULD
+  role: authorization_server
+  requirement: Treat requested acr_values as mandatory for access tokens; fail with unmet_authentication_requirements if not met.
+  quote: Although [OIDC] leaves the authorization server free to decide how to handle the inclusion of acr in the ID Token when requested via acr_values, when it comes to access tokens in this specification, the authorization server SHOULD consider the requested acr value as necessary for successfully fulfilling the request.
+  testable: true
+  ui: true
+  notes: failure response uses error unmet_authentication_requirements (OIDCUAR)
+- id: rfc9470-5-b
+  spec: RFC 9470
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Include auth_time when the request includes max_age (restated from OIDC Core 3.1.2.1); spec expects acr and auth_time in the access token.
+  quote: Furthermore, Section 3.1.2.1 [OIDC] states that if a request includes the max_age parameter, the authorization server MUST include the auth_time claim in the issued ID Token.
+  testable: true
+  ui: true
+  notes: restated OIDC Core requirement; access-token acr/auth_time inclusion ('will react ... by including acr and auth_time in the access token') has no BCP14 keyword
+- id: rfc9470-5-c
+  spec: RFC 9470
+  section: '5'
+  level: SHOULD
+  role: authorization_server
+  requirement: When the requested acr cannot be met, report the current session's level in acr (restated from OIDC Core 5.5.1.1).
+  quote: The same section also establishes that, in case the desired authentication level cannot be met, the authorization server SHOULD include a value reflecting the authentication level of the current session (if any) in the acr claim.
+  testable: true
+  ui: true
+  notes: restated OIDC Core requirement
+- id: rfc9470-5-d
+  spec: RFC 9470
+  section: '5'
+  level: MAY
+  role: authorization_server
+  requirement: Attempt to authenticate the user to satisfy acr_values (restated from OIDC Core 5.5.1.1).
+  quote: Section 5.5.1.1 of [OIDC] establishes that an authorization server receiving a request containing the acr_values parameter MAY attempt to authenticate the user in a manner that satisfies the requested authentication context class reference and include the corresponding value in the acr claim in the resulting ID Token.
+  testable: true
+  ui: true
+  notes: restated OIDC Core requirement
+- id: rfc9470-6-a
+  spec: RFC 9470
+  section: '6'
+  level: MAY
+  role: authorization_server
+  requirement: Convey acr/auth_time via other encodings than JWT AT (6.1) or introspection (6.2).
+  quote: Authorization servers and resource servers MAY elect to use other encoding and validation methods; however, those are out of scope for this document.
+  testable: true
+  ui: false
+  notes: Sections 6.1/6.2 (acr, auth_time in JWT AT and introspection) carry no BCP14 keyword but are the testable core
+- id: rfc9470-9-a
+  spec: RFC 9470
+  section: '9'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not position OAuth as an authentication protocol.
+  quote: This document MUST NOT be used to position OAuth as an authentication protocol.
+  testable: false
+  ui: false
+  notes: editorial/policy
+- id: rfc9470-9-b
+  spec: RFC 9470
+  section: '9'
+  level: MAY
+  role: resource_server
+  requirement: Return a step-up challenge without verifying the presented token (information leak trade-off).
+  quote: The resource server MAY return a challenge without verifying the client presented a valid token.
+  testable: true
+  ui: false
+  notes: ''

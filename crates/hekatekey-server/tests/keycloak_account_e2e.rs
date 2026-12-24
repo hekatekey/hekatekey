@@ -1,0 +1,587 @@
+//! Keycloak's Account REST API (`/realms/{realm}/account`,
+//! `AccountRestService.java`) and application-initiated actions
+//! (`kc_action`, `Constants.java:119`) over real HTTP, as Keycloak answers
+//! them. Skipped without `HEKATEKEY_TEST_DATABASE_URL`.
+
+use hekatekey_server::testing;
+
+use serde_json::{json, Value};
+use testing::oidc::*;
+use testing::{isolated_pool, spawn, App};
+
+const REDIRECT: &str = "https://app.example.test/callback";
+
+async fn realm(app: &App, email: &str, realm: &str) -> (User, String, String) {
+    let user = signup(app, email, realm).await;
+    let response = user
+        .api
+        .put(app.url("/organizations/current/slug"))
+        .json(&json!({ "slug": realm }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let (client_id, secret) = register(app, &user, web_client(REDIRECT)).await;
+    (user, client_id, secret.unwrap())
+}
+
+fn base(app: &App, realm: &str) -> String {
+    app.url(&format!("/realms/{realm}"))
+}
+
+/// Start a realm authorization with `extra` parameters and sign in: the
+/// page after the login form, and the request (for its PKCE verifier).
+async fn start(
+    app: &App,
+    browser: &Browser,
+    realm: &str,
+    email: &str,
+    password: &str,
+    client_id: &str,
+    extra: &[(&str, &str)],
+) -> (Landing, Authorize) {
+    let mut request = Authorize::new(client_id, REDIRECT).set("scope", "openid profile email");
+    for (name, value) in extra {
+        request = request.set(name, value);
+    }
+    let url = request
+        .url(&base(app, realm))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let login = browser.open(&url).await.page();
+    (browser.login(&login, email, password).await, request)
+}
+
+/// Approve consent if asked, and land at the client.
+async fn to_client(browser: &Browser, landing: Landing) -> Landing {
+    match landing {
+        Landing::Page(page) if page.has("button#consent-approve") => browser.approve(&page).await,
+        other => other,
+    }
+}
+
+async fn token(
+    app: &App,
+    realm: &str,
+    client: (&str, &str),
+    landing: &Landing,
+    request: &Authorize,
+) -> Value {
+    let code = landing.param("code").expect("a code");
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/protocol/openid-connect/token",
+            base(app, realm)
+        ))
+        .basic_auth(client.0, Some(client.1))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", REDIRECT),
+            ("code_verifier", request.verifier.as_deref().unwrap()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    response.json().await.unwrap()
+}
+
+async fn access_token(app: &App, realm: &str, user: &User, client: (&str, &str)) -> String {
+    let browser = Browser::new(app);
+    let (landing, request) =
+        start(app, &browser, realm, &user.email, PASSWORD, client.0, &[]).await;
+    let landing = to_client(&browser, landing).await;
+    let tokens = token(app, realm, client, &landing, &request).await;
+    tokens["access_token"].as_str().unwrap().to_string()
+}
+
+/// A member of `owner`'s realm with [`PASSWORD`], created through the
+/// Keycloak Admin API; their id.
+async fn member(app: &App, owner: &User, email: &str) -> String {
+    let token: Value = owner
+        .api
+        .post(app.url("/auth/token"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let response = reqwest::Client::new()
+        .post(app.url("/admin/realms/acme/users"))
+        .bearer_auth(token["access_token"].as_str().unwrap())
+        .json(&json!({
+            "username": email, "email": email, "firstName": "Bob", "lastName": "Smith",
+            "credentials": [{ "type": "password", "value": PASSWORD }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 201);
+    let location = response.headers()["location"].to_str().unwrap().to_string();
+    location.rsplit('/').next().unwrap().to_string()
+}
+
+fn account(app: &App, realm: &str, path: &str) -> String {
+    format!("{}/account{path}", base(app, realm))
+}
+
+async fn get_json(url: &str, token: &str) -> (u16, Value) {
+    let response = reqwest::Client::new()
+        .get(url)
+        .bearer_auth(token)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap_or(Value::Null))
+}
+
+// req: keycloak-account-api
+#[tokio::test(flavor = "multi_thread")]
+async fn the_account_api_reads_and_updates_the_signed_in_user() {
+    let Some((pool, _db)) = isolated_pool("kc_account_api").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let (user, client_id, secret) = realm(&app, "ada@example.com", "acme").await;
+    let token = access_token(&app, "acme", &user, (&client_id, &secret)).await;
+    let http = reqwest::Client::new();
+
+    // `AccountLoader.getAccountRestService`: a bearer token is required…
+    let anonymous = http
+        .get(account(&app, "acme", "/"))
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status().as_u16(), 401);
+    // …and only JSON reaches the REST service (else the account console).
+    let html = http
+        .get(account(&app, "acme", "/"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html.status().as_u16(), 404);
+
+    // `GET /account`: the UserRepresentation with the profile metadata.
+    let (status, me) = get_json(&account(&app, "acme", "/"), &token).await;
+    assert_eq!(status, 200, "{me}");
+    assert_eq!(me["id"], user.user_id.as_str());
+    assert_eq!(me["username"], "ada@example.com");
+    assert_eq!(me["email"], "ada@example.com");
+    assert!(me["userProfileMetadata"]["attributes"].is_array());
+    let (_, bare) = get_json(
+        &account(&app, "acme", "/?userProfileMetadata=false"),
+        &token,
+    )
+    .await;
+    assert!(bare.get("userProfileMetadata").is_none());
+
+    // `POST /account`: 204, and the profile changed.
+    let update = http
+        .post(account(&app, "acme", "/"))
+        .bearer_auth(&token)
+        .json(&json!({ "email": "ada@example.com", "firstName": "Ada", "lastName": "Lovelace" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update.status().as_u16(), 204);
+    let (_, me) = get_json(&account(&app, "acme", ""), &token).await;
+    assert_eq!(me["firstName"], "Ada");
+    assert_eq!(me["lastName"], "Lovelace");
+    // A validation failure: 400 with Keycloak's ErrorRepresentation.
+    let invalid = http
+        .post(account(&app, "acme", "/"))
+        .bearer_auth(&token)
+        .json(&json!({ "email": "not-an-email", "firstName": "Ada", "lastName": "Lovelace" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status().as_u16(), 400);
+    let errors: Value = invalid.json().await.unwrap();
+    assert_eq!(errors["field"], "email");
+    assert_eq!(errors["errorMessage"], "error-invalid-email");
+    assert_eq!(errors["errors"][0]["field"], "email");
+
+    // `GET /account/credentials`: the password and OTP containers.
+    let (_, credentials) = get_json(&account(&app, "acme", "/credentials"), &token).await;
+    assert_eq!(credentials[0]["type"], "password");
+    assert_eq!(credentials[0]["category"], "basic-authentication");
+    assert_eq!(credentials[0]["updateAction"], "UPDATE_PASSWORD");
+    assert_eq!(
+        credentials[0]["userCredentialMetadatas"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(credentials[1]["type"], "otp");
+    assert_eq!(credentials[1]["createAction"], "CONFIGURE_TOTP");
+    assert_eq!(credentials[1]["userCredentialMetadatas"], json!([]));
+
+    // `GET /account/applications`: the client the user consented to.
+    let (_, applications) = get_json(&account(&app, "acme", "/applications"), &token).await;
+    assert_eq!(applications[0]["clientId"], client_id.as_str());
+    assert!(applications[0]["consent"]["grantedScopes"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({ "name": "openid" })));
+
+    let (status, linked) = get_json(&account(&app, "acme", "/linked-accounts"), &token).await;
+    assert_eq!((status, linked), (200, json!([])));
+
+    // `GET /account/sessions` and `/sessions/devices`, then sign one out.
+    let (_, sessions) = get_json(&account(&app, "acme", "/sessions"), &token).await;
+    let sessions = sessions.as_array().unwrap().clone();
+    assert!(!sessions.is_empty());
+    assert!(sessions.iter().any(|s| s["current"] == true));
+    assert!(sessions[0]["started"].as_i64().unwrap() > 1_600_000_000);
+    let (_, devices) = get_json(&account(&app, "acme", "/sessions/devices"), &token).await;
+    assert!(devices[0]["sessions"].is_array());
+    let other = access_token(&app, "acme", &user, (&client_id, &secret)).await;
+    let (_, now) = get_json(&account(&app, "acme", "/sessions"), &token).await;
+    let not_current = now
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["current"] == false)
+        .expect("the second sign-in's session")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let signed_out = http
+        .delete(account(&app, "acme", &format!("/sessions/{not_current}")))
+        .bearer_auth(&token)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signed_out.status().as_u16(), 204);
+    let (status, _) = get_json(&account(&app, "acme", "/"), &other).await;
+    assert_eq!(status, 401, "the signed-out session's token stops working");
+    let (status, _) = get_json(&account(&app, "acme", "/"), &token).await;
+    assert_eq!(status, 200);
+}
+
+// req: keycloak-kc-action
+#[tokio::test(flavor = "multi_thread")]
+async fn kc_action_runs_a_required_action_and_reports_its_status() {
+    let Some((pool, _db)) = isolated_pool("kc_action").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let (user, client_id, secret) = realm(&app, "ada@example.com", "acme").await;
+    let client = (client_id.as_str(), secret.as_str());
+
+    // UPDATE_PASSWORD: the page after sign-in, then the redirect carries
+    // `kc_action` and `kc_action_status=success` (OIDCLoginProtocol.java:277-284).
+    let browser = Browser::new(&app);
+    let (landing, request) = start(
+        &app,
+        &browser,
+        "acme",
+        &user.email,
+        PASSWORD,
+        &client_id,
+        &[("kc_action", "UPDATE_PASSWORD")],
+    )
+    .await;
+    let page = landing.page();
+    assert!(
+        page.url
+            .starts_with(&format!("{}/login/action?", base(&app, "acme"))),
+        "{}",
+        page.url
+    );
+    assert_eq!(
+        page.attr("#kc-action", "data-action").as_deref(),
+        Some("UPDATE_PASSWORD")
+    );
+    // The two fields must match.
+    let again = browser
+        .submit(
+            &page,
+            &[
+                ("password-new", "a brand new passphrase"),
+                ("password-confirm", "something else"),
+            ],
+            None,
+        )
+        .await
+        .page();
+    assert!(again.has("#action-error"));
+    let landing = browser
+        .submit(
+            &again,
+            &[
+                ("password-new", "a brand new passphrase"),
+                ("password-confirm", "a brand new passphrase"),
+            ],
+            None,
+        )
+        .await;
+    let landing = to_client(&browser, landing).await;
+    assert_eq!(
+        landing.param("kc_action").as_deref(),
+        Some("UPDATE_PASSWORD")
+    );
+    assert_eq!(
+        landing.param("kc_action_status").as_deref(),
+        Some("success")
+    );
+    let tokens = token(&app, "acme", client, &landing, &request).await;
+    assert!(tokens["access_token"].is_string());
+    // The new password signs in.
+    let fresh = Browser::new(&app);
+    let (landing, _) = start(
+        &app,
+        &fresh,
+        "acme",
+        &user.email,
+        "a brand new passphrase",
+        &client_id,
+        &[],
+    )
+    .await;
+    assert!(to_client(&fresh, landing).await.param("code").is_some());
+
+    // `cancel-aia`: `cancelled`, and still a code.
+    let (landing, _) = start(
+        &app,
+        &fresh,
+        "acme",
+        &user.email,
+        "a brand new passphrase",
+        &client_id,
+        &[("kc_action", "UPDATE_PROFILE"), ("prompt", "login")],
+    )
+    .await;
+    let page = landing.page();
+    assert!(page.has("input[name=firstName]"));
+    let landing = to_client(
+        &fresh,
+        fresh.submit(&page, &[], Some(("cancel-aia", "true"))).await,
+    )
+    .await;
+    assert_eq!(
+        landing.param("kc_action").as_deref(),
+        Some("UPDATE_PROFILE")
+    );
+    assert_eq!(
+        landing.param("kc_action_status").as_deref(),
+        Some("cancelled")
+    );
+    assert!(landing.param("code").is_some());
+
+    // An alias the realm does not have: `error`, no page
+    // (AuthenticationManager.java:1522-1528).
+    let other = Browser::new(&app);
+    let (landing, _) = start(
+        &app,
+        &other,
+        "acme",
+        &user.email,
+        "a brand new passphrase",
+        &client_id,
+        &[("kc_action", "no_such_action")],
+    )
+    .await;
+    let landing = to_client(&other, landing).await;
+    assert_eq!(landing.param("kc_action_status").as_deref(), Some("error"));
+    assert_eq!(landing.param("kc_action"), None);
+    assert!(landing.param("code").is_some());
+
+    // UPDATE_PROFILE: the names land in the account.
+    let (landing, request) = start(
+        &app,
+        &other,
+        "acme",
+        &user.email,
+        "a brand new passphrase",
+        &client_id,
+        &[("kc_action", "UPDATE_PROFILE"), ("prompt", "login")],
+    )
+    .await;
+    let page = landing.page();
+    let landing = to_client(
+        &other,
+        other
+            .submit(
+                &page,
+                &[
+                    ("email", "ada@example.com"),
+                    ("firstName", "Ada"),
+                    ("lastName", "Byron"),
+                ],
+                None,
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(
+        landing.param("kc_action_status").as_deref(),
+        Some("success")
+    );
+    let tokens = token(&app, "acme", client, &landing, &request).await;
+    let access = tokens["access_token"].as_str().unwrap();
+    let (_, me) = get_json(&account(&app, "acme", "/"), access).await;
+    assert_eq!(me["lastName"], "Byron");
+
+    // VERIFY_EMAIL on an unverified address: Hekatekey sends no
+    // verification mail, so the action ends `error` without a page.
+    let (landing, _) = start(
+        &app,
+        &other,
+        "acme",
+        &user.email,
+        "a brand new passphrase",
+        &client_id,
+        &[("kc_action", "VERIFY_EMAIL"), ("prompt", "login")],
+    )
+    .await;
+    let landing = to_client(&other, landing).await;
+    assert_eq!(landing.param("kc_action").as_deref(), Some("VERIFY_EMAIL"));
+    assert!(landing.param("kc_action_status").is_some());
+
+    // TERMS_AND_CONDITIONS: accepting records the time in the attribute…
+    let (landing, request) = start(
+        &app,
+        &other,
+        "acme",
+        &user.email,
+        "a brand new passphrase",
+        &client_id,
+        &[("kc_action", "TERMS_AND_CONDITIONS"), ("prompt", "login")],
+    )
+    .await;
+    let page = landing.page();
+    let landing = to_client(
+        &other,
+        other.submit(&page, &[], Some(("accept", "on"))).await,
+    )
+    .await;
+    assert_eq!(
+        landing.param("kc_action_status").as_deref(),
+        Some("success")
+    );
+    let tokens = token(&app, "acme", client, &landing, &request).await;
+    let access = tokens["access_token"].as_str().unwrap();
+    let (_, me) = get_json(&account(&app, "acme", "/"), access).await;
+    assert!(me["attributes"]["terms_and_conditions"][0]
+        .as_str()
+        .is_some_and(|t| t.parse::<i64>().is_ok()));
+    // …declining fails the request (TermsAndConditions.processAction).
+    let (landing, _) = start(
+        &app,
+        &other,
+        "acme",
+        &user.email,
+        "a brand new passphrase",
+        &client_id,
+        &[("kc_action", "TERMS_AND_CONDITIONS"), ("prompt", "login")],
+    )
+    .await;
+    let page = landing.page();
+    let landing = other.submit(&page, &[], Some(("cancel", "on"))).await;
+    assert_eq!(landing.param("error").as_deref(), Some("access_denied"));
+
+    // delete_account: the owner must hand over first (the page again,
+    // with the error)…
+    let (landing, _) = start(
+        &app,
+        &other,
+        "acme",
+        &user.email,
+        "a brand new passphrase",
+        &client_id,
+        &[("kc_action", "delete_account"), ("prompt", "login")],
+    )
+    .await;
+    let page = landing.page();
+    assert!(page.has("#delete-warning"));
+    let refused = other.submit(&page, &[], None).await.page();
+    assert!(refused.has("#action-error"), "{}", refused.body);
+
+    // …a member's account is gone, the page says so, no redirect.
+    let bob = member(&app, &user, "bob@example.com").await;
+    let other = Browser::new(&app);
+    let (landing, request) = start(
+        &app,
+        &other,
+        "acme",
+        "bob@example.com",
+        PASSWORD,
+        &client_id,
+        &[],
+    )
+    .await;
+    let landing = to_client(&other, landing).await;
+    let tokens = token(&app, "acme", client, &landing, &request).await;
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    let (_, me) = get_json(&account(&app, "acme", "/"), &access).await;
+    assert_eq!(me["id"], bob.as_str());
+    let (landing, _) = start(
+        &app,
+        &other,
+        "acme",
+        "bob@example.com",
+        PASSWORD,
+        &client_id,
+        &[("kc_action", "delete_account"), ("prompt", "login")],
+    )
+    .await;
+    let page = landing.page();
+    let done = other.submit(&page, &[], None).await.page();
+    assert!(done.has("#account-deleted"), "{}", done.body);
+    let (status, _) = get_json(&account(&app, "acme", "/"), &access).await;
+    assert_eq!(status, 401, "the deleted member's tokens stop working");
+
+    member(&app, &user, "carol@example.com").await;
+    let other = Browser::new(&app);
+    // CONFIGURE_TOTP: the secret on the page, the first code turns it on;
+    // the credentials list then has an OTP credential.
+    let (landing, request) = start(
+        &app,
+        &other,
+        "acme",
+        "carol@example.com",
+        PASSWORD,
+        &client_id,
+        &[("kc_action", "CONFIGURE_TOTP")],
+    )
+    .await;
+    let page = landing.page();
+    assert!(page.has("#totp-secret"));
+    let wrong = other
+        .submit(&page, &[("totp", "000000")], None)
+        .await
+        .page();
+    assert!(wrong.has("#action-error"));
+    let secret_again = wrong.text("#totp-secret").expect("a new secret");
+    let code = hekatekey_identity::mfa::generate_current_totp_code(
+        secret_again.trim(),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    let landing = to_client(&other, other.submit(&wrong, &[("totp", &code)], None).await).await;
+    assert_eq!(
+        landing.param("kc_action_status").as_deref(),
+        Some("success")
+    );
+    let tokens = token(&app, "acme", client, &landing, &request).await;
+    let (_, credentials) = get_json(
+        &account(&app, "acme", "/credentials"),
+        tokens["access_token"].as_str().unwrap(),
+    )
+    .await;
+    assert_eq!(
+        credentials[1]["userCredentialMetadatas"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}

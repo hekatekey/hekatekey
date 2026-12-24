@@ -1,0 +1,506 @@
+spec: RFC 9101
+title: 'The OAuth 2.0 Authorization Framework: JWT-Secured Authorization Request (JAR)'
+version: RFC 9101
+date: 2021-08
+source_url: https://www.rfc-editor.org/rfc/rfc9101.txt
+requirements:
+- id: rfc9101-4-a
+  spec: RFC 9101
+  section: '4'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject Request Objects that contain 'request' or 'request_uri' claims.
+  quote: '"request" and "request_uri" parameters MUST NOT be included in Request Objects.'
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc9101-4-b
+  spec: RFC 9101
+  section: '4'
+  level: SHOULD
+  role: jwt_verifier
+  requirement: Expect 'iss' and 'aud' in signed Request Objects; aud should be the AS issuer.
+  quote: If signed, the Authorization Request Object SHOULD contain the Claims "iss" (issuer) and "aud" (audience) as members with their semantics being the same as defined in the JWT [RFC7519] specification.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement; AS may validate aud equals its issuer.
+- id: rfc9101-4-c
+  spec: RFC 9101
+  section: '4'
+  level: MUST
+  role: jwt_verifier
+  requirement: For encrypted Request Objects, require a Nested JWT that was signed then encrypted.
+  quote: When both signature and encryption are being applied, the JWT MUST be signed, then encrypted, as described in Section 11.2 of [RFC7519].
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc9101-4-d
+  spec: RFC 9101
+  section: '4'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: 'Feature: advertise request_object_signing_alg_values_supported / request_object_encryption_alg_values_supported / request_object_encryption_enc_values_supported.'
+  quote: Likewise, the authorization server can inform the client of the algorithms that it supports in its authorization server metadata [RFC8414], specifically, the metadata values "request_object_signing_alg_values_supported", "request_object_encryption_alg_values_supported", and "request_object_encryption_enc_values_supported".
+  testable: true
+  ui: false
+  notes: No BCP 14 keyword.
+- id: rfc9101-4-e
+  spec: RFC 9101
+  section: '4'
+  level: MAY
+  role: authorization_server
+  requirement: 'Feature: accept Request Objects by value (''request'') and/or by reference (''request_uri'').'
+  quote: The Request Object MAY be sent by value, as described in Section 5.1, or by reference, as described in Section 5.2.
+  testable: true
+  ui: true
+  notes: Record which of request / request_uri are supported.
+- id: rfc9101-5-a
+  spec: RFC 9101
+  section: '5'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject authorization requests that contain both 'request' and 'request_uri'.
+  quote: If this parameter is present in the authorization request, "request_uri" MUST NOT be present.
+  testable: true
+  ui: true
+  notes: AS enforcement of client requirement
+- id: rfc9101-5-b
+  spec: RFC 9101
+  section: '5'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Require the 'client_id' query parameter on JAR authorization requests.
+  quote: client_id REQUIRED. OAuth 2.0 [RFC6749] "client_id".
+  testable: true
+  ui: true
+  notes: AS enforcement of client requirement
+- id: rfc9101-5-c
+  spec: RFC 9101
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Reject JAR requests whose client_id parameter does not match the Request Object's client_id claim.
+  quote: The value MUST match the "request" or "request_uri" Request Object's (Section 2.1) "client_id".
+  testable: true
+  ui: true
+  notes: AS enforcement of client requirement
+- id: rfc9101-5-d
+  spec: RFC 9101
+  section: '5'
+  level: MUST
+  role: jwt_verifier
+  requirement: Accept only Request Objects that are JWS-signed or JWS-signed-then-JWE-encrypted.
+  quote: 'The Authorization Request Object MUST be one of the following: (a) JWS signed (b) JWS signed and JWE encrypted'
+  testable: true
+  ui: true
+  notes: AS enforcement of client requirement
+- id: rfc9101-5-e
+  spec: RFC 9101
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Use only parameters from the Request Object, ignoring duplicates in the query string.
+  quote: However, the authorization server supporting this specification MUST only use the parameters included in the Request Object.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9101-5.2-a
+  spec: RFC 9101
+  section: '5.2'
+  level: MUST
+  role: authorization_server
+  requirement: Require client-hosted request_uri values to be https URIs and AS-issued ones to be URNs; content must be a Request Object.
+  quote: The contents of the resource referenced by the "request_uri" MUST be a Request Object and MUST be reachable by the authorization server unless the URI was provided to the client by the authorization server. In the first case, the "request_uri" MUST be an "https" URI, as specified in Section 2.7.2 of [RFC7230]. In the second case, it MUST be a URN, as specified in [RFC8141].
+  testable: true
+  ui: true
+  notes: AS enforcement of client requirement; AS-issued request_uri must be a URN (direct AS requirement).
+- id: rfc9101-5.2.1-a
+  spec: RFC 9101
+  section: 5.2.1
+  level: MUST
+  role: authorization_server
+  requirement: When the AS hosts/issues request_uri values, give them enough entropy to be unguessable.
+  quote: As such, the "request_uri" MUST have appropriate entropy for its lifetime so that the URI is not guessable if publicly retrievable.
+  testable: true
+  ui: false
+  notes: Only if AS provides a request_uri issuing service (e.g. PAR).
+- id: rfc9101-5.2.1-b
+  spec: RFC 9101
+  section: 5.2.1
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Remove hosted request_uri resources after a reasonable timeout.
+  quote: It is RECOMMENDED that the "request_uri" be removed after a reasonable timeout unless access control measures are taken.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9101-5.2.3-a
+  spec: RFC 9101
+  section: 5.2.3
+  level: MUST
+  role: authorization_server
+  requirement: Retrieve the Request Object with HTTP GET on the request_uri (unless stored internally).
+  quote: Upon receipt of the Request, the authorization server MUST send an HTTP "GET" request to the "request_uri" to retrieve the referenced Request Object unless the Request Object is stored in a way so that the server can retrieve it through other mechanisms securely and parse it to recreate the authorization request parameters.
+  testable: true
+  ui: true
+  notes: Only if request_uri by reference supported.
+- id: rfc9101-6.1-a
+  spec: RFC 9101
+  section: '6.1'
+  level: MUST
+  role: authorization_server
+  requirement: Decrypt JWE-encrypted Request Objects per RFC 7516.
+  quote: If the Request Object is encrypted, the authorization server MUST decrypt the JWT in accordance with the JSON Web Encryption [RFC7516] specification.
+  testable: true
+  ui: true
+  notes: Only if encrypted Request Objects supported.
+- id: rfc9101-6.1-b
+  spec: RFC 9101
+  section: '6.1'
+  level: MUST
+  role: authorization_server
+  requirement: Return invalid_request_object when Request Object decryption fails.
+  quote: If decryption fails, the authorization server MUST return an "invalid_request_object" error to the client in response to the authorization request.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9101-6.2-a
+  spec: RFC 9101
+  section: '6.2'
+  level: MUST
+  role: jwt_verifier
+  requirement: Validate the signature of the JWS-signed Request Object.
+  quote: The authorization server MUST validate the signature of the JWS- signed [RFC7515] Request Object.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9101-6.2-b
+  spec: RFC 9101
+  section: '6.2'
+  level: MUST
+  role: jwt_verifier
+  requirement: If 'kid' is present, use exactly that key, and it must belong to the client.
+  quote: If a "kid" Header Parameter is present, the key identified MUST be the key used and MUST be a key associated with the client.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9101-6.2-c
+  spec: RFC 9101
+  section: '6.2'
+  level: MUST
+  role: jwt_verifier
+  requirement: Verify with a key associated with the client and the 'alg' in the header.
+  quote: The signature MUST be validated using a key associated with the client and the algorithm specified in the "alg" Header Parameter.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9101-6.2-d
+  spec: RFC 9101
+  section: '6.2'
+  level: MUST
+  role: jwt_verifier
+  requirement: Perform algorithm verification per RFC 8725 3.1/3.2 (e.g. reject alg=none, alg confusion).
+  quote: Algorithm verification MUST be performed, as specified in Sections 3.1 and 3.2 of [RFC8725].
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9101-6.2-e
+  spec: RFC 9101
+  section: '6.2'
+  level: MUST
+  role: authorization_server
+  requirement: Return invalid_request_object when the key is not the client's or signature validation fails.
+  quote: If the key is not associated with the client or if signature validation fails, the authorization server MUST return an "invalid_request_object" error to the client in response to the authorization request.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9101-6.3-a
+  spec: RFC 9101
+  section: '6.3'
+  level: MUST
+  role: authorization_server
+  requirement: Extract the authorization request parameters from the Request Object.
+  quote: The authorization server MUST extract the set of authorization request parameters from the Request Object value.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9101-6.3-b
+  spec: RFC 9101
+  section: '6.3'
+  level: MUST
+  role: authorization_server
+  requirement: Use only Request Object parameters even if the same parameter appears in the query.
+  quote: The authorization server MUST only use the parameters in the Request Object, even if the same parameter is provided in the query parameter.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9101-6.3-c
+  spec: RFC 9101
+  section: '6.3'
+  level: MUST
+  role: authorization_server
+  requirement: Require the client_id request parameter and the Request Object client_id claim to be identical.
+  quote: The client ID values in the "client_id" request parameter and in the Request Object "client_id" claim MUST be identical.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9101-6.3-d
+  spec: RFC 9101
+  section: '6.3'
+  level: MUST
+  role: authorization_server
+  requirement: Return an RFC 6749 authorization error when the client ID check or request validation fails.
+  quote: If the Client ID check or the request validation fails, then the authorization server MUST return an error to the client in response to the authorization request, as specified in Section 5.2 of [RFC6749] (OAuth 2.0).
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9101-7-a
+  spec: RFC 9101
+  section: '7'
+  level: MUST
+  role: authorization_server
+  requirement: Return invalid_request_uri when the request_uri returns an error or invalid data.
+  quote: invalid_request_uri The "request_uri" in the authorization request returns an error or contains invalid data.
+  testable: true
+  ui: true
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: rfc9101-7-b
+  spec: RFC 9101
+  section: '7'
+  level: MUST
+  role: authorization_server
+  requirement: Return request_not_supported when the 'request' parameter is not supported.
+  quote: request_not_supported The authorization server does not support the use of the "request" parameter.
+  testable: true
+  ui: true
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: rfc9101-7-c
+  spec: RFC 9101
+  section: '7'
+  level: MUST
+  role: authorization_server
+  requirement: Return request_uri_not_supported when the 'request_uri' parameter is not supported.
+  quote: request_uri_not_supported The authorization server does not support the use of the "request_uri" parameter.
+  testable: true
+  ui: true
+  notes: 'implicit requirement: normative behavior stated without a BCP 14 keyword'
+- id: rfc9101-8-a
+  spec: RFC 9101
+  section: '8'
+  level: MUST
+  role: authorization_server
+  requirement: Fetch request_uri only over TLS with a confidentiality- and integrity-protecting cipher suite.
+  quote: To protect against information disclosure and tampering, confidentiality protection MUST be applied using TLS with a cipher suite that provides confidentiality and integrity protection.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc9101-8-b
+  spec: RFC 9101
+  section: '8'
+  level: MUST
+  role: authorization_server
+  requirement: When fetching request_uri, verify the TLS server certificate using DNS-ID.
+  quote: HTTP clients MUST also verify the TLS server certificate, using DNS- ID [RFC6125], to avoid man-in-the-middle attacks.
+  testable: true
+  ui: false
+  notes: AS acts as HTTP client when fetching request_uri; test with invalid/mismatched cert.
+- id: rfc9101-8-c
+  spec: RFC 9101
+  section: '8'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not authenticate the request_uri host using the certificate CN field.
+  quote: Clients MUST NOT use CN-ID identifiers; a Common Name field (CN field) may be present in the server certificate's subject name but MUST NOT be used for authentication within the rules described in [RFC7525].
+  testable: true
+  ui: false
+  notes: AS as HTTP client of request_uri.
+- id: rfc9101-8-d
+  spec: RFC 9101
+  section: '8'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not use SRV-ID or URI-ID for certificate comparison when fetching request_uri.
+  quote: SRV-ID and URI-ID as described in Section 6.5 of [RFC6125] MUST NOT be used for comparison.
+  testable: true
+  ui: false
+  notes: AS as HTTP client of request_uri.
+- id: rfc9101-10.1-a
+  spec: RFC 9101
+  section: '10.1'
+  level: MUST
+  role: jwt_verifier
+  requirement: Accept a 'request' Request Object only if signed, or signed-then-encrypted, with appropriate algorithms.
+  quote: When sending the Authorization Request Object through the "request" parameter, it MUST be either signed using JWS [RFC7515] or signed and then encrypted using JWS [RFC7515] and JWE [RFC7516], respectively, with algorithms considered appropriate at the time.
+  testable: true
+  ui: true
+  notes: AS enforcement of client requirement
+- id: rfc9101-10.2-a
+  spec: RFC 9101
+  section: '10.2'
+  level: MUST
+  role: authorization_server
+  requirement: Always verify the source of the authorization request (signature, symmetric JWE key, or trusted request_uri).
+  quote: The source of the authorization request MUST always be verified.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9101-10.2-b
+  spec: RFC 9101
+  section: '10.2'
+  level: MUST
+  role: authorization_server
+  requirement: If relying on TLS server identity of the request_uri host, know out-of-band that only that client is covered by the certificate.
+  quote: In this case, the authorization server MUST know out-of-band that the client uses the Request Object URI and only the client is covered by the TLS certificate.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc9101-10.2-c
+  spec: RFC 9101
+  section: '10.2'
+  level: MUST
+  role: authorization_server
+  requirement: When the AS issues request_uri values for Request Objects, authenticate the client and bind the client_id to the request_uri.
+  quote: When an authorization server implements a service that returns a Request Object URI in exchange for a Request Object, the authorization server MUST perform client authentication to accept the Request Object and bind the client identifier to the Request Object URI it is providing.
+  testable: true
+  ui: false
+  notes: E.g. PAR endpoint.
+- id: rfc9101-10.2-d
+  spec: RFC 9101
+  section: '10.2'
+  level: MUST
+  role: authorization_server
+  requirement: When the AS issues request_uri values, validate the Request Object signature at submission.
+  quote: It MUST validate the signature, per (a).
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9101-10.2-e
+  spec: RFC 9101
+  section: '10.2'
+  level: MUST
+  role: authorization_server
+  requirement: Keep AS-issued request_uri lifetimes short (preferably one-time use).
+  quote: Since the Request Object URI can be replayed, the lifetime of the Request Object URI MUST be short and preferably one-time use.
+  testable: true
+  ui: false
+  notes: 'Guidance: < 1 minute.'
+- id: rfc9101-10.2-f
+  spec: RFC 9101
+  section: '10.2'
+  level: MUST
+  role: authorization_server
+  requirement: Give AS-issued request_uri values sufficiently large entropy (>=128 bits guidance).
+  quote: The entropy of the Request Object URI MUST be sufficiently large.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9101-10.2-g
+  spec: RFC 9101
+  section: '10.2'
+  level: MUST
+  role: authorization_server
+  requirement: When using a trusted third-party request_uri service, the AS must be trusted by it and know out-of-band that the client is trusted.
+  quote: In addition, the authorization server MUST be trusted by the third-party service and MUST know out-of-band that the client is also trusted by it.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc9101-10.5-a
+  spec: RFC 9101
+  section: '10.5'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: 'Feature: support ''require_signed_request_object'' as AS metadata and client metadata (default false).'
+  quote: To prevent this kind of attack, this specification defines new client metadata and server metadata values, both named "require_signed_request_object", whose values are both booleans.
+  testable: true
+  ui: false
+  notes: No BCP 14 keyword.
+- id: rfc9101-10.5-b
+  spec: RFC 9101
+  section: '10.5'
+  level: MUST
+  role: authorization_server
+  requirement: When client metadata require_signed_request_object=true, reject that client's non-JAR authorization requests.
+  quote: When the value of it as client metadata is "true", then the server MUST reject the authorization request from the client that does not conform to this specification.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9101-10.5-c
+  spec: RFC 9101
+  section: '10.5'
+  level: MUST
+  role: authorization_server
+  requirement: When client metadata require_signed_request_object=true, reject Request Objects with alg=none.
+  quote: It MUST also reject the request if the Request Object uses an "alg" value of "none" when this server metadata value is "true".
+  testable: true
+  ui: true
+  notes: Spec text says 'server metadata' in the client-metadata paragraph — likely erratum; treat as applying to the client setting.
+- id: rfc9101-10.5-d
+  spec: RFC 9101
+  section: '10.5'
+  level: MUST
+  role: authorization_server
+  requirement: When AS metadata require_signed_request_object=true, reject non-JAR authorization requests from any client.
+  quote: When the value of it as server metadata is "true", then the server MUST reject the authorization request from any client that does not conform to this specification.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9101-10.5-e
+  spec: RFC 9101
+  section: '10.5'
+  level: MUST
+  role: authorization_server
+  requirement: When AS metadata require_signed_request_object=true, reject Request Objects with alg=none.
+  quote: It MUST also reject the request if the Request Object uses an "alg" value of "none". If omitted, the default value is "false".
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9101-11.1-a
+  spec: RFC 9101
+  section: '11.1'
+  level: MUST
+  role: authorization_server
+  requirement: When fetching a Request Object from a trusted third-party request_uri, verify the TLS server identity is legitimate for that URI.
+  quote: Upon connecting, the authorization server MUST verify that the server identity represented in the TLS certificate is legitimate for the Request Object URI.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9101-11.1-b
+  spec: RFC 9101
+  section: '11.1'
+  level: MUST
+  role: authorization_server
+  requirement: The consent screen must identify the client.
+  quote: The Consent screen MUST indicate the client and SHOULD indicate that the request has been vetted by the trusted third-party service for the adherence to the collection limitation principle.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9101-11.1-c
+  spec: RFC 9101
+  section: '11.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: The consent screen should indicate the request was vetted by the trusted third-party service.
+  quote: The Consent screen MUST indicate the client and SHOULD indicate that the request has been vetted by the trusted third-party service for the adherence to the collection limitation principle.
+  testable: true
+  ui: true
+  notes: Only with trusted third-party request_uri service.
+- id: rfc9101-11.2.1-a
+  spec: RFC 9101
+  section: 11.2.1
+  level: SHOULD
+  role: authorization_server
+  requirement: request_uri values referencing sensitive Request Objects should be single-use and short-lived.
+  quote: Where the Request Object URI method is being used, if the Request Object contains personally identifiable or sensitive information, the "request_uri" SHOULD be used only once and have a short validity period, and it MUST have sufficient entropy for the applicable security policies unless the Request Object itself is encrypted using JWE [RFC7516].
+  testable: true
+  ui: false
+  notes: Applies to the party hosting request_uri (AS when AS-issued).
+- id: rfc9101-11.2.1-b
+  spec: RFC 9101
+  section: 11.2.1
+  level: MUST
+  role: authorization_server
+  requirement: request_uri values referencing unencrypted sensitive Request Objects must have sufficient entropy.
+  quote: and it MUST have sufficient entropy for the applicable security policies unless the Request Object itself is encrypted using JWE [RFC7516].
+  testable: true
+  ui: false
+  notes: Applies to the party hosting request_uri (AS when AS-issued).

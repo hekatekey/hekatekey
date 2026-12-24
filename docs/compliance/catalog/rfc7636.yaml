@@ -1,0 +1,176 @@
+spec: RFC 7636
+title: Proof Key for Code Exchange by OAuth Public Clients
+version: RFC 7636
+date: 2015-09
+source_url: https://www.rfc-editor.org/rfc/rfc7636.txt
+requirements:
+- id: rfc7636-4.2-a
+  spec: RFC 7636
+  section: '4.2'
+  level: MUST
+  role: authorization_server
+  requirement: Implement the S256 code_challenge_method (mandatory to implement on the server).
+  quote: If the client is capable of using "S256", it MUST use "S256", as "S256" is Mandatory To Implement (MTI) on the server.
+  testable: true
+  ui: false
+  notes: server MTI inferred from the rationale clause
+- id: rfc7636-4.2-b
+  spec: RFC 7636
+  section: '4.2'
+  level: MUST
+  role: authorization_server
+  requirement: Reject code_challenge values that do not match 43*128 unreserved characters.
+  quote: code-challenge = 43*128unreserved
+  testable: true
+  ui: false
+  notes: ABNF constraint; enforcement is implied, not explicit
+- id: rfc7636-4.3-a
+  spec: RFC 7636
+  section: '4.3'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Treat a missing code_challenge_method as "plain".
+  quote: code_challenge_method OPTIONAL, defaults to "plain" if not present in the request.
+  testable: true
+  ui: false
+  notes: OAuth 2.1 / RFC 9700 servers may reject plain entirely
+- id: rfc7636-4.4-a
+  spec: RFC 7636
+  section: '4.4'
+  level: MUST
+  role: authorization_server
+  requirement: Associate code_challenge and code_challenge_method with the issued authorization code.
+  quote: When the server issues the authorization code in the authorization response, it MUST associate the "code_challenge" and "code_challenge_method" values with the authorization code so it can be verified later.
+  testable: true
+  ui: true
+  notes: verified indirectly via token exchange
+- id: rfc7636-4.4-b
+  spec: RFC 7636
+  section: '4.4'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not expose code_challenge in the code (or elsewhere) in an extractable form.
+  quote: The server MUST NOT include the "code_challenge" value in client requests in a form that other entities can extract.
+  testable: true
+  ui: true
+  notes: inspect code value for embedded challenge
+- id: rfc7636-4.4.1-a
+  spec: RFC 7636
+  section: 4.4.1
+  level: MUST
+  role: authorization_server
+  requirement: When PKCE is required and code_challenge is missing, return authorization error invalid_request.
+  quote: If the server requires Proof Key for Code Exchange (PKCE) by OAuth public clients and the client does not send the "code_challenge" in the request, the authorization endpoint MUST return the authorization error response with the "error" value set to "invalid_request".
+  testable: true
+  ui: false
+  notes: redirect-based error; can be tested without login
+- id: rfc7636-4.4.1-b
+  spec: RFC 7636
+  section: 4.4.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Explain the missing code_challenge in error_description or error_uri.
+  quote: The "error_description" or the response of "error_uri" SHOULD explain the nature of error, e.g., code challenge required.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7636-4.4.1-c
+  spec: RFC 7636
+  section: 4.4.1
+  level: MUST
+  role: authorization_server
+  requirement: When the requested code_challenge_method is unsupported, return authorization error invalid_request.
+  quote: If the server supporting PKCE does not support the requested transformation, the authorization endpoint MUST return the authorization error response with "error" value set to "invalid_request".
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7636-4.4.1-d
+  spec: RFC 7636
+  section: 4.4.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Explain the unsupported transformation in error_description or error_uri.
+  quote: The "error_description" or the response of "error_uri" SHOULD explain the nature of error, e.g., transform algorithm not supported.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7636-4.5-a
+  spec: RFC 7636
+  section: '4.5'
+  level: MUST
+  role: authorization_server
+  requirement: Verify code_verifier using the code_challenge_method bound to the code at issuance.
+  quote: The "code_challenge_method" is bound to the Authorization Code when the Authorization Code is issued. That is the method that the token endpoint MUST use to verify the "code_verifier".
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc7636-4.5-b
+  spec: RFC 7636
+  section: '4.5'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Require code_verifier at the token endpoint for codes issued with a code_challenge.
+  quote: code_verifier REQUIRED. Code verifier
+  testable: true
+  ui: true
+  notes: missing verifier -> invalid_grant/invalid_request
+- id: rfc7636-4.6-a
+  spec: RFC 7636
+  section: '4.6'
+  level: MUST
+  role: authorization_server
+  requirement: Compute BASE64URL(SHA256(ASCII(code_verifier))) for S256 (or direct compare for plain) against the stored challenge.
+  quote: Upon receipt of the request at the token endpoint, the server verifies it by calculating the code challenge from the received "code_verifier" and comparing it with the previously associated "code_challenge", after first transforming it according to the "code_challenge_method" method specified by the client.
+  testable: true
+  ui: true
+  notes: descriptive statement (no BCP14 keyword)
+- id: rfc7636-4.6-b
+  spec: RFC 7636
+  section: '4.6'
+  level: MUST
+  role: authorization_server
+  requirement: When code_verifier matches, continue normal token processing.
+  quote: If the values are equal, the token endpoint MUST continue processing as normal (as defined by OAuth 2.0 [RFC6749]).
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc7636-4.6-c
+  spec: RFC 7636
+  section: '4.6'
+  level: MUST
+  role: authorization_server
+  requirement: When code_verifier does not match, return invalid_grant.
+  quote: If the values are not equal, an error response indicating "invalid_grant" as described in Section 5.2 of [RFC6749] MUST be returned.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc7636-5-a
+  spec: RFC 7636
+  section: '5'
+  level: MAY
+  role: authorization_server
+  requirement: Optionally accept clients that do not use PKCE (backwards compatibility).
+  quote: Server implementations of this specification MAY accept OAuth2.0 clients that do not implement this extension.
+  testable: true
+  ui: true
+  notes: OAuth 2.1 requires PKCE; claim-dependent
+- id: rfc7636-7.2-a
+  spec: RFC 7636
+  section: '7.2'
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Do not use/offer the plain method in new implementations unless S256 is technically impossible.
+  quote: The "plain" method SHOULD NOT be used in new implementations, unless they cannot support "S256" for some technical reason.
+  testable: true
+  ui: false
+  notes: check code_challenge_methods_supported excludes plain
+- id: rfc7636-7.2-b
+  spec: RFC 7636
+  section: '7.2'
+  level: MUST
+  role: authorization_server
+  requirement: If plain challenges are embedded in a stateless code, encrypt them so only the server can extract them.
+  quote: If the code challenge method is "plain" and the code challenge is to be returned inside authorization "code" to achieve a stateless server, it MUST be encrypted in such a manner that only the server can decrypt and extract it.
+  testable: true
+  ui: true
+  notes: only if plain supported and stateless codes

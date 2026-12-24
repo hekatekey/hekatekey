@@ -1,0 +1,39 @@
+[package]
+name = "hekatekey-resource"
+description = "What an API or MCP server links to accept Hekatekey access tokens: RFC 9068 JWT and RFC 7662 introspection verification, DPoP (RFC 9449) proofs, RFC 6750/9449/9470 challenges and RFC 9728 protected resource metadata, with an optional axum layer."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["oauth2", "dpop", "mtls", "mcp", "axum"]
+categories = ["authentication", "web-programming::http-server"]
+
+[features]
+default = ["axum"]
+# The axum middleware, extractor and metadata route.
+axum = ["dep:axum", "dep:tower"]
+
+[dependencies]
+async-trait = { workspace = true }
+base64 = { workspace = true }
+hmac = { workspace = true }
+http = { workspace = true }
+hekatekey-identity = { workspace = true }
+rand_core = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+axum = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

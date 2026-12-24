@@ -1,0 +1,313 @@
+use super::*;
+
+// ── handlers ─────────────────────────────────────────────────────────────
+
+/// The URL of the page for `step` in interaction `id`.
+pub(crate) fn step_url(
+    config: &TokenConfig,
+    policy: &ClientPolicy,
+    step: &Step,
+    id: Uuid,
+) -> Option<String> {
+    let path = match step {
+        Step::Login => {
+            if let Some(own) = &policy.headless_login_uri {
+                return Some(super::super::append_query(
+                    own,
+                    &[("interaction", &id.to_string())],
+                ));
+            }
+            "/login"
+        }
+        Step::SecondFactor => "/login/mfa",
+        Step::Organization { .. } => "/login/organization",
+        Step::Consent { .. } => "/consent",
+        Step::RequiredAction { .. } => "/login/action",
+        Step::Resume => "/oauth/authorize/resume",
+        Step::Done(_) => return None,
+    };
+    Some(format!("{}{path}?interaction={id}", config.issuer))
+}
+
+/// Run the flow for a fresh request (no interaction yet): answer directly,
+/// or store an interaction and send the browser to its first page.
+pub(super) async fn start(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    client_ctx: &ClientContext,
+    params: Params,
+) -> Response {
+    let config = match token_config(state, None).await {
+        Ok(Some(config)) => config,
+        Ok(None) => return not_configured(),
+        Err(e) => return e.into_response(),
+    };
+    if state.is_sealed() {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this server is sealed; an operator must unseal it before tokens can be issued",
+        )
+        .into_response();
+    }
+    let ui_locales: Vec<String> = params
+        .get("ui_locales")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .split(' ')
+        .map(str::to_string)
+        .collect();
+    let locale = crate::ui::render::locale_for(headers, &ui_locales, None);
+    let (request, client, policy) =
+        match parse_request(state, &config, params, headers, Origin::Front).await {
+            Ok(parsed) => parsed,
+            Err(rejection) => {
+                return rejection_response(state, headers, client_ctx, rejection, locale).await
+            }
+        };
+    let browser = match interaction::browser_session(state, headers).await {
+        Ok(browser) => browser,
+        Err(e) => return e.into_response(),
+    };
+    let mut flow = Flow {
+        request,
+        client,
+        policy,
+        config,
+        interaction: None,
+        browser,
+        cookies: Vec::new(),
+        in_browser: true,
+    };
+    let step = match advance(state, headers, client_ctx, &mut flow).await {
+        Ok(step) => step,
+        Err(rejection) => {
+            return rejection_response(state, headers, client_ctx, rejection, locale).await
+        }
+    };
+    if let Step::Done(response) = step {
+        return response;
+    }
+    // A page is needed: store the interaction, bound to this browser.
+    let secure = match state.global_settings().await {
+        Ok(settings) => settings.auth.secure_cookies,
+        Err(e) => return e.into_response(),
+    };
+    let (secret, binding_cookie) = interaction::browser_binding(headers, secure);
+    let ttl = match state.global_settings().await {
+        Ok(settings) => settings.oauth.interaction_ttl,
+        Err(e) => return e.into_response(),
+    };
+    let created = match interaction::create(state, &secret, flow.request.clone(), ttl).await {
+        Ok(created) => created,
+        Err(e) => return e.into_response(),
+    };
+    let Some(location) = step_url(&flow.config, &flow.policy, &step, created.id) else {
+        return ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "no page for this step")
+            .into_response();
+    };
+    let mut cookies = std::mem::take(&mut flow.cookies);
+    cookies.extend(binding_cookie);
+    interaction::with_cookies(super::super::see_other(&location), cookies)
+}
+
+/// The authorization endpoint (RFC 6749 §3.1), `GET`. Parameters in the
+/// query; see the module doc comment for what is accepted.
+#[utoipa::path(get, path = "/oauth/authorize", security(()), tag = "oauth",
+    params(("client_id" = String, Query, description = "The client"),
+           ("response_type" = String, Query, description = "`code`"),
+           ("redirect_uri" = Option<String>, Query, description = "A registered redirect URI"),
+           ("scope" = Option<String>, Query, description = "Space-separated scopes"),
+           ("state" = Option<String>, Query, description = "Returned unchanged"),
+           ("code_challenge" = Option<String>, Query, description = "PKCE S256 challenge"),
+           ("code_challenge_method" = Option<String>, Query, description = "`S256`")),
+    responses((status = 303, description = "To the client (code or error) or to a sign-in page"),
+              (status = 400, description = "Error page: unknown client or redirect URI")))]
+pub async fn authorize_get(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let params = Params::parse(query.unwrap_or_default().as_bytes());
+    start(&state, &headers, &client_ctx, params).await
+}
+
+/// The authorization endpoint, `POST` with a form body (OpenID Connect
+/// Core §3.1.2.1). Same parameters as `GET`.
+#[utoipa::path(post, path = "/oauth/authorize", security(()), tag = "oauth",
+    request_body(content = String, content_type = "application/x-www-form-urlencoded"),
+    responses((status = 303, description = "To the client (code or error) or to a sign-in page"),
+              (status = 400, description = "Error page: unknown client or redirect URI")))]
+pub async fn authorize_post(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let form = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/x-www-form-urlencoded"));
+    if !form {
+        let locale = crate::ui::render::locale_for(&headers, &[], None);
+        return crate::ui::render::error_page(
+            &state,
+            &headers,
+            None,
+            locale,
+            "invalid_request",
+            "error.invalid_request",
+        )
+        .await;
+    }
+    start(&state, &headers, &client_ctx, Params::parse(&body)).await
+}
+
+#[derive(Deserialize)]
+pub struct InteractionQuery {
+    pub interaction: Uuid,
+    /// A language picked on the page.
+    #[serde(default)]
+    pub lang: Option<String>,
+}
+
+/// Continue an interaction in the browser (after the headless API, or any
+/// page): runs the flow and redirects to the next page or the client.
+#[utoipa::path(get, path = "/oauth/authorize/resume", security(()), tag = "oauth",
+    params(("interaction" = String, Query, description = "The interaction id")),
+    responses((status = 303, description = "To the next page or the client"),
+              (status = 400, description = "Unknown or expired interaction")))]
+pub async fn authorize_resume(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    Query(query): Query<InteractionQuery>,
+) -> Response {
+    continue_in_browser(&state, &headers, &client_ctx, query.interaction).await
+}
+
+/// Load interaction `id` (bound to this browser) and advance it.
+pub(crate) async fn continue_in_browser(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    client_ctx: &ClientContext,
+    id: Uuid,
+) -> Response {
+    let locale = crate::ui::render::locale_for(headers, &[], None);
+    let interaction = match interaction::load(state, id, headers).await {
+        Ok(Some(interaction)) => interaction,
+        Ok(None) => {
+            return crate::ui::render::error_page(
+                state,
+                headers,
+                None,
+                locale,
+                "invalid_request",
+                "error.interaction_expired",
+            )
+            .await
+        }
+        Err(e) => return e.into_response(),
+    };
+    run_interaction(state, headers, client_ctx, interaction).await
+}
+
+/// Advance a loaded interaction in the browser and answer with the next
+/// page's redirect, the client response, or an error.
+pub(crate) async fn run_interaction(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    client_ctx: &ClientContext,
+    interaction: Interaction,
+) -> Response {
+    let locale = crate::ui::render::locale_for(
+        headers,
+        &interaction.state.request.ui_locales,
+        interaction.state.locale.as_deref(),
+    );
+    let mut flow = match flow_for(state, headers, interaction, true).await {
+        Ok(flow) => flow,
+        Err(rejection) => {
+            return rejection_response(state, headers, client_ctx, rejection, locale).await
+        }
+    };
+    let id = flow.interaction.as_ref().map(|i| i.id).unwrap_or_default();
+    match advance(state, headers, client_ctx, &mut flow).await {
+        Ok(Step::Done(response)) => response,
+        Ok(step) => match step_url(&flow.config, &flow.policy, &step, id) {
+            Some(location) => interaction::with_cookies(
+                super::super::see_other(&location),
+                std::mem::take(&mut flow.cookies),
+            ),
+            None => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "no page for this step")
+                .into_response(),
+        },
+        Err(rejection) => {
+            // Whatever failed, this interaction is over.
+            if let Some(interaction) = &flow.interaction {
+                let _ = state
+                    .provider
+                    .oidc
+                    .complete_interaction(interaction.id, Utc::now())
+                    .await;
+            }
+            let response = rejection_response(state, headers, client_ctx, rejection, locale).await;
+            interaction::with_cookies(response, std::mem::take(&mut flow.cookies))
+        }
+    }
+}
+
+/// A flow over a loaded interaction.
+pub(crate) async fn flow_for(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    interaction: Interaction,
+    in_browser: bool,
+) -> Result<Flow, Rejection> {
+    let config = token_config(state, None).await?.ok_or_else(|| {
+        Rejection::Server(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "OAuth is not configured",
+        ))
+    })?;
+    let client = crate::clients::lookup_client(state, &interaction.state.request.client_id, None)
+        .await
+        .map_err(|_| page("invalid_request", "error.invalid_client"))?;
+    let policy = super::super::resources::client_policy(state, &client).await?;
+    let browser = if in_browser {
+        interaction::browser_session(state, headers).await?
+    } else {
+        None
+    };
+    Ok(Flow {
+        request: interaction.state.request.clone(),
+        client,
+        policy,
+        config,
+        interaction: Some(interaction),
+        browser,
+        cookies: Vec::new(),
+        in_browser,
+    })
+}
+
+/// Descriptions for the consent screen, per scope.
+pub(crate) fn scope_descriptions(
+    scopes: &[String],
+    strings: &BTreeMap<String, String>,
+) -> Vec<Value> {
+    scopes
+        .iter()
+        .map(|scope| {
+            let key = format!("scope.{scope}");
+            let description = strings.get(&key).cloned().unwrap_or_else(|| {
+                format!(
+                    "{} `{scope}`",
+                    strings.get("scope.api").cloned().unwrap_or_default()
+                )
+            });
+            serde_json::json!({ "name": scope, "description": description })
+        })
+        .collect()
+}

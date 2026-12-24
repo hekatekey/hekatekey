@@ -1,0 +1,491 @@
+# Configuration
+
+Hekatekey reads **no environment variables**. Everything it needs at runtime
+lives in the database, in the `hekatekey_settings` table, and is changed
+through the platform-operator API. The only inputs from outside the
+database are:
+
+| Input | How | Notes |
+|---|---|---|
+| Database connection | `--database-url <url>` or `database_url` in `hekatekey.toml` | `--config <path>` points at another file. The flag wins over the file. |
+| SMTP mailer | `[smtp]` in `hekatekey.toml` | Optional built-in SMTP mailer (STARTTLS, implicit TLS via `aws-lc-rs`, or plain local relay). |
+| Listen address | `hekatekey serve --bind <addr:port>` | Default `127.0.0.1:8080`. |
+| TLS | `hekatekey serve --tls-cert <pem> --tls-key <pem> [--tls-client-ca <pem>]` | Terminate TLS 1.3 (AWS-LC with post-quantum hybrid `X25519MLKEM768` key exchange) in hekatekey itself, requesting (never requiring) client certificates for mutual TLS; `--tls-client-ca` adds CAs for `tls_client_auth`. Without these flags hekatekey speaks HTTP to a TLS-terminating proxy. See [mtls.md](mtls.md). |
+| Unseal passphrase | `--unseal-passphrase-file <path>`, or `POST /admin/unseal` | See [Sealing](#sealing). |
+| Initial data | `hekatekey init --seed <file>` or interactive prompts | Only at initialization. |
+| Logging | `--log-level`, `--log-format text\|json` | Defaults `info`, `text`. |
+
+## The configuration file
+
+`hekatekey.toml` (in the working directory, or `--config <path>`) holds only
+what cannot live in the database: how to reach PostgreSQL and the optional
+SMTP relay. Any other key is refused, and so is an unknown key inside a
+section.
+
+```toml
+database_url = "postgres://hekatekey@db.internal/hekatekey?sslmode=verify-full"
+
+[smtp]                                 # optional; without it, mail logs to stdout
+host = "smtp.example.com"
+port = 587
+from = "Hekatekey <auth@example.com>"
+tls = "starttls"                       # "starttls" | "implicit" | "none"
+username = "smtp-user"
+password = "smtp-password"
+```
+
+The binary also clears libpq's `PG*` variables (`PGHOST`, `PGPASSWORD`, …) at start, so the driver cannot fill in what the URL leaves out: put host, user, password, database and `sslmode` in the URL.
+
+## How settings are stored
+
+- **One global document** (`id = 'global'`) holds every setting below.
+- **At most one override document per organization** (`id = 'org:<uuid>'`)
+  may override the settings marked *organization* in the tables below. An
+  absent field follows the global value. Deleting the organization deletes
+  its overrides.
+- Every write is validated in full first; all problems are reported in one
+  400 response and nothing is stored. Unknown fields are refused (a typo is
+  an error, not a silently ignored key).
+- Each document has a `version` that increments on every write, plus
+  `updatedAt` and `updatedBy` (the operator's user id).
+- Every server keeps the parsed settings in memory and re-reads them at most
+  every **10 seconds**, and immediately after a write it handled itself. A
+  change made through one instance reaches the others within that interval.
+- A stored document that no longer parses is an error, never a silent
+  fallback to defaults: requests needing settings answer 500 and
+  `hekatekey serve` refuses to start.
+
+## API
+
+All routes need a signed-in **platform operator** (created by
+`hekatekey init`). Owners of organizations are not operators.
+
+| Route | Purpose |
+|---|---|
+| `GET /admin/settings` | The global settings with every default filled in, plus `version`, `updatedAt`, `updatedBy`. |
+| `PUT /admin/settings` | Replace the global document. Omitted fields take their default. |
+| `GET /admin/organizations/{id}/settings` | One organization's overrides (`version` 0 when there are none). |
+| `PUT /admin/organizations/{id}/settings` | Replace one organization's overrides. |
+| `DELETE /admin/organizations/{id}/settings` | Remove them; the organization follows the global settings again. |
+| `GET /admin/seal` | Whether this process is sealed, and the seal provider. |
+| `POST /admin/unseal` | Unseal this process with `{"passphrase": "..."}`. |
+
+Field names are camelCase JSON. URLs (`publicUrl`, `issuer`) are stored
+normalized: trimmed, without a trailing slash.
+
+## Settings reference
+
+### Accounts and sessions
+
+| Field | Type | Default | Scope | Meaning |
+|---|---|---|---|---|
+| `publicUrl` | URL or `null` | `null` | global | Absolute `http(s)` URL of the web application people use. Password-reset and invitation emails link here (`/reset-password?token=…`, `/invite/{token}`); links are never built from request headers. `null`: those emails are not sent (the invitation token is still returned to the inviter). |
+| `signup` | string | `"invite-only"` | global | `open` (anyone may create an account and organization), `first-account-only` (only while no account exists — after `hekatekey init` this means invitation only), `invite-only` (accounts are created only by accepting an invitation). An identity provider on the internet should not let strangers create organizations; opt into `open` deliberately. |
+| `mailer` | string | `"log"` | global | `log` writes each email to the log (recipient redacted at `info`, full body only at `debug`); `none` drops them. Production deployments supply their own delivery provider through the library (`HekatekeyState::with_mailer`); an SMTP mailer is not built yet. |
+| `secureCookies` | bool | `false` | global | Add `Secure` to the session cookie. Turn on whenever the server is reached over HTTPS. |
+| `sessionTtlHours` | integer 1–8760 | `168` | global, **organization** | Lifetime of a sign-in session in that organization. |
+
+### Brute-force protection
+
+| Field | Type | Default | Scope | Meaning |
+|---|---|---|---|---|
+| `lockout.maxFailures` | integer 1–100 | `5` | global | Failed sign-ins (password or second factor) within the window that lock the account. A locked account answers exactly like a wrong password. |
+| `lockout.windowSeconds` | integer 60–86400 | `1800` | global | How far back failures are counted. |
+| `lockout.lockSeconds` | integer 60–86400 | `900` | global | How long a lock lasts. |
+| `rateLimit.maxRequests` | integer 1–100000 | `30` | global | Requests per client address per window on each sign-in endpoint (sign-up, login, MFA verification, unseal). Over the limit: 429 with `Retry-After`. If the limiter's storage fails, requests are refused (503), never let through. |
+| `rateLimit.windowSeconds` | integer 1–86400 | `300` | global | The window. The same limit applies to `POST /auth/password/forgot`. |
+| `trustedProxies` | list of CIDR / addresses | `[]` | global | This deployment's own reverse proxies. Empty: the TCP peer address is always the client. When the peer is in this list, `X-Forwarded-For` is read from the right, skipping trusted hops; the first untrusted entry is the client. Never list networks untrusted parties can connect from. |
+
+Lockout and rate limiting are deliberately global: an account can belong to
+several organizations, and the weakest organization's policy must not
+decide for all of them.
+
+### Multi-factor authentication
+
+| Field | Type | Default | Scope | Meaning |
+|---|---|---|---|---|
+| `mfa.challengeTtlSeconds` | integer 30–1800 | `300` | global, **organization** (`mfaChallengeTtlSeconds`) | How long a sign-in waits for its second factor. |
+| `mfa.totpIssuer` | string, 1–64 chars, no `:` | `"Hekatekey"` | global | The name authenticator apps show above the account. |
+
+### Tokens and signing keys
+
+| Field | Type | Default | Scope | Meaning |
+|---|---|---|---|---|
+| `issuer` | URL or `null` | `null` (→ `publicUrl`) | global | `iss` of every token and the base of every URL in the metadata document: the absolute URL this server's API is reached at, including any path prefix. It must be `https` (plain `http` only on a loopback host, for development) and have no query or fragment: every endpoint URL the metadata publishes is built from it (RFC 8414 §2, RFC 7009 §2). The same applies to `publicUrl` when it stands in for a missing `issuer`. With neither `issuer` nor `publicUrl` the token routes answer 404. When it has a path (`https://id.example.com/tenant`), the RFC 8414 metadata is also served at `/.well-known/oauth-authorization-server/tenant`. |
+| `tokens.audience` | string or `null` | `null` (→ issuer) | global | `aud` of every access token. |
+| `tokens.accessTokenTtlSeconds` | integer 60–3600 | `600` | global, **organization** (`accessTokenTtlSeconds`) | Access-token lifetime. An organization may shorten it, never lengthen it: a longer override is capped at the global value, because signing keys are retired on the global lifetime's schedule. |
+| `tokens.refreshIdleTimeoutSeconds` | integer 300–31536000 | `1209600` (14 days) | global | A refresh token unused this long expires. |
+| `tokens.refreshAbsoluteLifetimeSeconds` | integer ≥ idle timeout, ≤ 31536000 | `2592000` (30 days) | global | Hard limit of a refresh-token family; never past the session it came from. |
+| `tokens.signingAlgorithm` | string | `"ML-DSA-65"` | global | `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the algorithm access tokens are signed with. A key for each always exists and is published in the JWKS. |
+| `tokens.responseSigningAlgorithm` | string | `"ML-DSA-65"` | global | Same values: the algorithm of ID tokens, JARM responses, back-channel logout tokens and JWT introspection responses for a client that registered none, and what a newly registered client gets as `id_token_signed_response_alg`. A client whose library cannot verify ML-DSA registers `ES256`, `PS256` or `RS256` (OpenID Connect Registration and RFC 9701 name RS256 as the default; Hekatekey deliberately does not). FAPI 2.0 clients always get PS256 or ES256. |
+| `tokens.keyRetireGraceSeconds` | integer 0–86400 | `90` | global | How much longer than the access-token lifetime a rotated-out key stays in the JWKS. A safe floor (lifetime + key cache + clock leeway) always applies. |
+| `tokens.clockLeewaySeconds` | integer 0–300 | `30` | global | Clock-skew tolerance on `exp`/`nbf`/`iat`. |
+| `tokens.keyAdminOrg` | UUID or `null` | `null` | global | Owners of this organization may list and rotate signing keys, besides platform operators. |
+| `tokens.resources` | — | — | — | Removed: resources live in the resource registry (see [Resources](#resources-rfc-8707)). A stored list is moved into the registry as global entries when the server migrates its schema; a settings document naming it is refused. |
+
+### DPoP (sender-constrained tokens)
+
+| Field | Type | Default | Scope | Meaning |
+|---|---|---|---|---|
+| `dpop.signingAlgValues` | list | every asymmetric algorithm: `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `EdDSA` | global | Algorithms accepted on DPoP proofs (RFC 9449); advertised as `dpop_signing_alg_values_supported`. Asymmetric only — `none` and HMAC are not accepted values. (Client assertions, including agents', follow the client's registration; see the OAuth client settings.) |
+| `dpop.requireNonce` | bool | `false` | global | Require a server-provided nonce in every DPoP proof at the token endpoint. A proof without one (or with a stale one) is answered `400 use_dpop_nonce` with the nonce to use in `DPoP-Nonce`; every token-endpoint response carries a fresh one while this is on. Nonces are derived from the root key, so every unsealed instance accepts every other's. |
+| `dpop.nonceRotationSeconds` | integer 10–3600 | `120` | global | How often the nonce changes; a nonce is accepted for one to two periods. |
+| `dpop.proofMaxAgeSeconds` | integer 5–300 | `60` | global | How old a proof's `iat` may be. A proof is also single-use: its `jti` is remembered (in `hekatekey_seen_jtis`) for that long. |
+
+A request to `POST /oauth/token` or `POST /auth/token` with a valid `DPoP`
+proof gets a DPoP-bound access token (`token_type: DPoP`, `cnf.jkt`); a
+refresh family issued or refreshed with a proof is bound to that key, and
+every later refresh must prove it. An OAuth client is required to use DPoP
+by registering `dpop_bound_access_tokens: true` (RFC 9449 §5.2 client
+metadata); an API key with
+`PUT /organizations/current/api-keys/{id}/token-settings`
+(`{"dpopBoundAccessTokens": true}`); agents' clients have it on by default.
+
+### Mutual TLS (RFC 8705)
+
+See [mtls.md](mtls.md) for the deployments (behind a proxy, or with
+`hekatekey serve --tls-cert`) and client registration.
+
+| Field | Type | Default | Scope | Meaning |
+|---|---|---|---|---|
+| `mtls.enabled` | bool | `false` | global | Offer `tls_client_auth` and `self_signed_tls_client_auth` (registration and metadata) and certificate-bound access tokens, and read client certificates at all. |
+| `mtls.clientCertificateHeader` | header name or `null` | `null` | global | The header the deployment's TLS-terminating proxy forwards the client certificate in (`X-Client-Cert`, `Client-Cert`, `x-forwarded-client-cert`, …). Read only from a peer in `trustedProxies` — from anyone else it is ignored — and from such a peer only it counts. `null`: certificates come only from TLS hekatekey terminates itself. |
+| `mtls.clientCertificateHeaderFormat` | string | `"pem"` | global | `pem` (PEM, URL-encoded or not, or bare base64 DER), `rfc9440` (`:base64:`) or `xfcc` (Envoy). |
+| `mtls.trustedCaCertificates` | list of PEM strings | `[]` | global | Certificate authorities `tls_client_auth` certificates must chain to (together with `--tls-client-ca`). An issuing intermediate may be listed on its own. At most 100 entries; each must parse. |
+| `mtls.bindSessionTokens` | bool | `false` | global | Bind the tokens `POST /auth/token` issues to the TLS client certificate the request presents, when it presents one: the access token carries `cnf.x5t#S256` and every refresh must present the same certificate (RFC 8705 §4). |
+| `fapiProfile` | string | `"none"` | global, **organization** | The FAPI 2.0 profile clients are held to: `none`, `fapi2-security` (FAPI 2.0 Security Profile) or `fapi2-message-signing` (plus signed requests and responses). An organization's value applies to its clients when it is stricter than the global one; a client's policy can raise it further. See [FAPI 2.0](#fapi-20). |
+| `mtlsBaseUrl` | URL or `null` | `null` | global | Where clients reach the token, introspection and revocation endpoints with mutual TLS when that is another host than the issuer; published as `mtls_endpoint_aliases`. Same rules as `issuer` (https, no query or fragment). Needs `mtls.enabled`. |
+
+An OAuth client registers `tls_client_certificate_bound_access_tokens:
+true` (RFC 8705 §3.4) to have every access token bound to its certificate
+(`cnf.x5t#S256`); its token requests must then come over mutual TLS.
+
+### Token exchange and agents
+
+| Field | Type | Default | Scope | Meaning |
+|---|---|---|---|---|
+| `tokenExchange.enabled` | bool | `true` | global, **organization** (`tokenExchangeEnabled`) | Offer the RFC 8693 token-exchange grant. |
+| `tokenExchange.allowImpersonation` | bool | `false` | global, **organization** (`allowImpersonation`) | Allow an exchange that issues a token for another subject without recording the caller in `act`. Delegation (with `act`) does not need this. |
+| `tokenExchange.maxDelegationDepth` | integer 1–10 | `3` | global | Longest chain of actors (`act` nesting) a token may carry: user → agent → sub-agent → … |
+| `tokenExchange.acceptRefreshTokens` | bool | `false` | global | Accept refresh tokens as `subject_token`. |
+
+Who an agent may act for is set per agent (`mayActFor`: `none`, `sponsor`
+or `members`) by its organization's owners and admins, and a subject
+token's `may_act` claim, when present, must also name the agent.
+
+### Device authorization, CIBA and rich authorization requests
+
+The Device Authorization Grant (RFC 8628), Client-Initiated Backchannel
+Authentication (CIBA Core 1.0) and the types of `authorization_details`
+(RFC 9396) accepted. See [human-approval.md](human-approval.md) for an
+agent asking a person to approve a payment with the three together.
+
+| Field | Type | Default | Scope | Meaning |
+|---|---|---|---|---|
+| `deviceAuthorization.enabled` | bool | `true` | global | Offer the device grant: `POST /oauth/device_authorization`, the `/device` page, and the grant type in metadata (`device_authorization_endpoint`) and registration. Only clients registered for `urn:ietf:params:oauth:grant-type:device_code` use it. |
+| `deviceAuthorization.codeTtlSeconds` | integer 60–3600 | `600` | global | Lifetime of a device code and its user code. |
+| `deviceAuthorization.intervalSeconds` | integer 1–60 | `5` | global | Seconds a device waits between polls; polling faster answers `slow_down` and adds 5 seconds for good. |
+| `deviceAuthorization.userCodeRateLimit.maxRequests` / `.windowSeconds` | integers 1–1000 / 1–86400 | `10` / `300` | global | Codes one client address may submit on `/device` per window (found or not); over it, 429. User codes are 8 characters of `BCDFGHJKLMNPQRSTVWXZ` (34.5 bits); with this limit, guessing a live one is infeasible (RFC 8628 §5.1). |
+| `ciba.enabled` | bool | `false` | global | Offer CIBA: `POST /oauth/bc-authorize`, the `/approve/{id}` page, the inbox (`GET /auth/approvals`, `POST /auth/approvals/{id}`), and the grant type and `backchannel_*` metadata. Off by default: it lets clients make this server contact users. |
+| `ciba.defaultExpirySeconds` | integer 30–3600 | `300` | global | Lifetime of a request without `requested_expiry`. |
+| `ciba.maxExpirySeconds` | integer ≥ default, ≤ 86400 | `1800` | global | The longest `requested_expiry` honored; longer ones are shortened (the response's `expires_in` says by how much). |
+| `ciba.intervalSeconds` | integer 1–60 | `5` | global | `interval` for poll and ping clients. |
+| `ciba.notifyByEmail` | bool | `true` | global | Email the user a link to the approval page (through the mailer, like password resets). A host plugs in other notifiers — a push to its own app — with `HekatekeyState::with_approval_notifier`; the inbox API works either way. |
+| `ciba.notification.timeoutMs` | integer 100–30000 | `5000` | global | Timeout of a ping or push callback to a client. Callbacks go only to the `https` endpoint the client registered, with its certificate verified, never follow redirects and never reach a private or special-use address unless its host is allowed below. |
+| `ciba.notification.allowedPrivateHosts` | list of host names | `[]` | global | Notification endpoint hosts (exact, lower case) allowed to resolve to private, loopback or other special-use addresses — clients inside the deployment's own network. Empty: none. |
+| `ciba.notification.trustedCertificates` | list of PEM certificates | `[]` | global | Certificate authorities notification endpoints may chain to besides the public Web PKI. |
+| `authorizationDetails.types` | list | `[]` | global | The `authorization_details` types every organization accepts (see below). Advertised as `authorization_details_types_supported`. |
+
+Organizations add their own types with `authorizationDetailsTypes` in their
+document; a type named in both uses the organization's.
+
+Each type is:
+
+| Field | Meaning |
+|---|---|
+| `type` | The `type` value entries carry (a URI is recommended for types shared across deployments, RFC 9396 §2.1). |
+| `name`, `description` | What people see: "Payment". |
+| `schema` | A JSON Schema every entry must satisfy. Supported keywords: `type`, `properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `uniqueItems`, `enum`, `const`, `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, and the annotations `title`, `description`, `$comment`, `examples`, `default`, `$schema`. Any other keyword (`pattern`, `format`, `$ref`, ...) is refused when the type is stored — a constraint that would silently not be enforced is worse than none. At the top level of an entry, a field the schema does not declare is refused unless it says `"additionalProperties": true`; `type` and the common fields (`locations`, `actions`, `datatypes`, `identifier`, `privileges`) are always allowed. |
+| `locations` | The resource servers the type is for: added to a granted entry that names none, and used to give each access token only the entries for its audience. |
+| `display.title` | A one-line summary template over the entry (minijinja, sandboxed): `Pay {{ instructedAmount.currency }} {{ instructedAmount.amount }} to {{ creditorName }}`. Rendered as plain text; the pages escape it. |
+| `display.fields` | `[{label, pointer}]`: values shown under the title, by JSON Pointer (`/creditorAccount/iban`). Without a display definition, an entry is shown as its flattened fields. |
+
+A request with an unknown type, an entry that fails its schema, or a type
+the client did not register (when it registered
+`authorization_details_types`) is `invalid_authorization_details`.
+
+### OAuth endpoint rate limit
+
+| Field | Type | Default | Scope | Meaning |
+|---|---|---|---|---|
+| `oauthRateLimit.maxRequests` | integer 1–1000000 | `1200` | global | Requests per client address per window on each of `POST /oauth/token`, `/oauth/introspect` and `/oauth/revoke`. Over the limit: 429 with `Retry-After`; if the limiter's storage fails, 503. Separate from, and much higher than, the sign-in limit, because machines call these endpoints. |
+| `oauthRateLimit.windowSeconds` | integer 1–86400 | `60` | global | The window. |
+
+### OpenID Provider and hosted pages
+
+| Field | Type | Default | Scope | Meaning |
+|---|---|---|---|---|
+| `oauth.authorizationCodeTtlSeconds` | integer 10–600 | `60` | global | Lifetime of an authorization code. Codes are single-use; a second presentation revokes everything the first one produced. |
+| `oauth.interactionTtlSeconds` | integer 60–3600 | `900` | global | How long a sign-in started at `/oauth/authorize` may take (login, second factor, organization choice, consent). |
+| `oauth.idTokenTtlSeconds` | integer 60–86400 | `3600` | global | Lifetime of an ID token. |
+| `oauth.pushedRequestTtlSeconds` | integer 10–599 | `60` | global | Lifetime of a pushed authorization request's `request_uri` (`expires_in` of `POST /oauth/par`, RFC 9126). It only has to cover the redirect to `/oauth/authorize`: once the browser arrives, the sign-in has `oauth.interactionTtlSeconds`. A `request_uri` authorizes once. |
+| `oauth.requirePushedAuthorizationRequests` | boolean | `false` | global | Refuse every authorization request that does not come through `POST /oauth/par` (published as `require_pushed_authorization_requests`). A client can require it for itself with the `require_pushed_authorization_requests` metadata. |
+| `oauth.allowLoopbackHttpRedirects` | boolean | `false` | global | **Development only.** Web clients may receive authorization responses at the `http` redirect URIs on a loopback host (`localhost`, `127.0.0.1`, `[::1]`) that registration accepts — an application running on the developer's machine. Off, plain `http` is used only for a native app's loopback redirect (RFC 9700 §2.6, RFC 8252 §7.3). Never enable it on a server other machines reach. |
+| `theme` | object | `{}` | global, **organization** | The hosted pages' look: name, logos, colors, font, layout, footer links, text overrides. An organization's theme is laid over the global one field by field. See [ui-customization.md](ui-customization.md). |
+| `customDomain` | host name or `null` | `null` | **organization** only | Requests whose `Host` is this name are this organization's: its theme, and its organization preselected at sign-in (as if the request named `organization`). TLS and routing for the name are the reverse proxy's job, and the proxy must pass the original `Host`. The issuer does not change. |
+
+What only the provider decides about a client — never the client itself,
+so dynamic registration cannot set it — is the **client policy**, managed
+by platform operators at `GET|PUT /admin/oauth-clients/{client_id}/policy`:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `firstParty` | `false` | A client the deployment operates itself: no consent screen (except under `prompt=consent`). |
+| `requirePkce` | `true` | `false` lets a *confidential* client make OpenID Connect requests without PKCE (OpenID Connect Core has no PKCE; certification test clients need this). Public clients always need PKCE. Even with `true`, a confidential client may omit PKCE on an OpenID Connect request that carries a `nonce` (OAuth 2.1 §7.5.1.1). |
+| `allOrganizations` | `false` | Members of any organization may authorize the client (they choose, or the `organization` parameter names, which one). Otherwise only members of the client's own organization. |
+| `headlessLoginUri` | `null` | First-party clients only: sign-in is sent here to the client's own UI, which drives the headless interaction API (see [integration.md](integration.md#headless-sign-in)). |
+| `headlessOrigins` | `[]` | Origins allowed to call the headless API from a browser (CORS). |
+| `webOrigins` | `[]` | Origins (`https://host[:port]`, `http` only on loopback) a browser-based client may call the token, PAR, UserInfo, introspection and revocation endpoints from (CORS), besides the origins of its `http(s)` redirect URIs. |
+| `fapiProfile` | `null` | Hold this client to a FAPI 2.0 profile (`fapi2-security` or `fapi2-message-signing`, see [FAPI 2.0](#fapi-20)) whatever its organization's. It can raise the client's profile, never lower the organization's or deployment's. |
+
+Resources (RFC 8707 resource indicators, which become the access token's
+`aud`) are registered globally by operators (`/admin/resources`) or per
+organization by its owners and admins (`/organizations/current/resources`).
+
+### Logout
+
+OpenID Connect RP-Initiated, Front-Channel and Back-Channel Logout (see
+[integration.md](integration.md#signing-out-openid-connect-logout)).
+Global only.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `logout.skipConfirmationWithIdTokenHint` | bool | `false` | Sign out at the end-session endpoint without asking when the request carries a valid `id_token_hint` for the browser's own session and user (and a matching `logout_hint`, if any). Otherwise the user always confirms. |
+| `logout.revokeOfflineTokens` | bool | `false` | Also revoke the ended session's `offline_access` refresh tokens at the end-session endpoint. Other refresh tokens always end with their session. |
+| `logout.requestTtlSeconds` | integer 60–3600 | `600` | How long the sign-out question waits for an answer. |
+| `logout.backchannel.timeoutMs` | integer 100–60000 | `5000` | Timeout of one back-channel logout request, response included. |
+| `logout.backchannel.maxAttempts` | integer 1–50 | `5` | Attempts per logout (exponential backoff from 2 s) when the RP does not answer, or answers 5xx or 429. A 400, or any other status, is final. |
+| `logout.backchannel.tokenTtlSeconds` | integer 30–600 | `120` | Lifetime of a Logout Token (signed anew at each attempt). |
+| `logout.backchannel.trustedCertificates` | list of PEM certificates | `[]` | Certificate authorities RPs' logout endpoints may chain to, besides the public Web PKI. The certificate is always verified. |
+| `logout.backchannel.allowedPrivateHosts` | list of host names | `[]` | Logout endpoint hosts (exact, lower case) allowed to resolve to private, loopback, link-local or other special-use addresses. Empty: none is. |
+
+Back-channel logout requests are sent over `https` only, never through a
+proxy, never following redirects. Every instance runs the delivery worker;
+a session ended through any instance is noticed within two seconds.
+
+### Scopes
+
+| Field | Type | Default | Scope | Meaning |
+|---|---|---|---|---|
+| `scopeCatalog` | list of scope names | `[]` | global | The scopes API keys may be minted with, and what the metadata document lists as `scopes_supported`. Empty: no key can carry any scope. |
+| `roleScopes` | map role → list of scope names | `{}` | global | Scopes a signed-in member holds by role (`owner`, `admin`, `member`, `viewer`); every name must be in `scopeCatalog`. A role without an entry holds none. Changing it applies to every session and live access token on its next request. |
+
+A scope name is 1–64 characters of `a-z`, `0-9`, `:`, `.`, `_`, `-`.
+Hekatekey attaches no meaning to scopes: it validates them, checks them
+against the catalog when a key is minted, and carries them into tokens.
+What a scope allows is up to the resource server that receives the token.
+
+Removing a scope from the catalog stops it from being granted to new keys;
+keys that already hold it keep it until they are revoked.
+
+### OAuth clients
+
+OAuth 2.0 / OpenID Connect clients (distinct from API keys): dynamic
+registration (`POST /oauth/register`, RFC 7591/7592), client ID metadata
+documents (`https://` client ids), request objects (RFC 9101) and client
+assertions (RFC 7523). Global fields live under `clients`; the fields marked
+*organization* are overridden by the organization document fields named in
+the last table.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `clients.registration.policy` | string | `"initial-access-token"` | `open` (anyone may register, into `openRegistrationOrganization`), `initial-access-token` (only with a token an owner or admin minted at `POST /admin/organizations/{id}/initial-access-tokens`), or `disabled`. **Organization** (`registrationPolicy`). |
+| `clients.registration.openRegistrationOrganization` | UUID or `null` | `null` | Where registrations without an initial access token land. `null`: open registration is refused whatever the policy. That organization's own policy must be `open`. |
+| `clients.registration.allowPublicClients` | bool | `true` | Whether clients with `token_endpoint_auth_method: none` may register. |
+| `clients.registration.displayUrisOnRedirectHost` | bool | `true` | `logo_uri`, `client_uri`, `policy_uri` and `tos_uri` must be on the host of a registered redirect URI (RFC 7591 §5). |
+| `clients.registration.secretTtlSeconds` | integer, 0 or 3600–315360000 | `0` | Lifetime of issued client secrets (`client_secret_expires_at`); `0`: they never expire. |
+| `clients.registration.abandonedAfterDays` | integer 0–3650 | `90` | Dynamically registered clients unused this long are deleted (checked at most hourly, on registration); `0`: never. Clients created by administrators are never deleted this way. |
+| `clients.registration.initialAccessTokenTtlSeconds` | integer 300–31536000 | `86400` | Default lifetime of an initial access token. |
+| `clients.registration.rateLimit.maxRequests` / `.windowSeconds` | integers | `20` / `3600` | Registrations per client address per window; over it, 429 with `Retry-After`. Fails closed like the sign-in limit. |
+| `clients.registration.requireSoftwareStatement` | bool | `false` | Refuse registrations without a software statement from a trusted issuer (`unapproved_software_statement`). |
+| `clients.registration.softwareStatementIssuers` | list of `{issuer, jwks}` | `[]` | Parties whose software statements are trusted; their values override the JSON body (RFC 7591 §2.3). A statement from anyone else is `unapproved_software_statement`. |
+| `clients.metadataDocuments.enabled` | bool | `false` | Accept `https://` client ids and fetch their metadata documents (draft-ietf-oauth-client-id-metadata-document). Off by default: it makes the server fetch URLs chosen by anyone. Advertised as `client_id_metadata_document_supported`. |
+| `clients.metadataDocuments.allowedDomains` | list of host patterns | `[]` | Hosts documents are accepted from: `app.example.com` or `*.example.com` (subdomains only). Empty: any host not denied. **Organization** (`metadataDocumentAllowedDomains`). |
+| `clients.metadataDocuments.deniedDomains` | list of host patterns | `[]` | Hosts never accepted; wins over the allow list. **Organization** (`metadataDocumentDeniedDomains`). |
+| `clients.metadataDocuments.cacheMinSeconds` / `cacheMaxSeconds` / `cacheDefaultSeconds` | integers | `60` / `86400` / `900` | A valid document is reused as long as its `Cache-Control: max-age` says, clamped to these bounds (`cacheDefaultSeconds` without `max-age`); `no-store`/`no-cache` documents are not kept. Errors and invalid documents are never cached. |
+| `clients.metadataDocuments.maxDocumentBytes` | integer 512–65536 | `5120` | Larger documents are refused. |
+| `clients.metadataDocuments.fetchTimeoutMs` | integer 100–30000 | `5000` | Timeout of one fetch (also used for `sector_identifier_uri`). |
+| `clients.requestObjects.byValue` / `byReference` | bool | `true` / `true` | Accept `request` / `request_uri` (advertised as `request_parameter_supported` / `request_uri_parameter_supported`). A `request_uri` is fetched only when it is registered in the client's `request_uris`. |
+| `clients.requestObjects.requireSigned` | bool | `false` | Every authorization request must be a signed request object (`require_signed_request_object`). A client can also require it for itself with the client metadata of the same name. |
+| `clients.requestObjects.requireAudience` | bool | `false` | Refuse request objects without an `aud` naming the issuer (an `aud` that names something else is always refused). |
+| `clients.requestObjects.rejectReplayedJti` | bool | `true` | Refuse a request object whose `jti` was already used by the same client. |
+| `clients.requestObjects.fetchTimeoutMs` / `maxBytes` | integers | `5000` / `65536` | Bounds on fetching a `request_uri`. |
+| `clients.assertions.maxLifetimeSeconds` | integer 60–86400 | `3600` | How far in the future a client assertion's or JWT grant's `exp` may be; bounds how long a used `jti` is remembered. |
+| `clients.assertions.jwksFetchTimeoutMs` | integer 100–30000 | `5000` | Timeout of fetching a client's or trusted issuer's `jwks_uri`. |
+
+Organization document fields for clients:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `registrationPolicy` | string | Overrides `clients.registration.policy` for registrations into this organization. |
+| `metadataDocumentAllowedDomains`, `metadataDocumentDeniedDomains` | lists | Replace the global lists when this organization is involved. |
+| `authorizationDetailsTypes` | list | RFC 9396 types this organization accepts besides the global ones (same shape as `authorizationDetails.types`). |
+| `jwtBearerIssuers` | list | Issuers whose JWT authorization grants (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, RFC 7523) this organization's clients may exchange for a member's access token. Each entry: `issuer` (the exact `iss`), exactly one of `jwks` (a JWK Set) and `jwksUri` (https), `algorithms` (default: every asymmetric one), `linkByEmail` (default `true`: an unknown `sub` is linked to the active member with the assertion's `email` when `email_verified` is `true`), `allowedClients` (default: any client of the organization registered for the grant), `idJag` (default `true`: accept Identity Assertion JWT Authorization Grants, `typ: oauth-id-jag+jwt`, which must name the presenting client). |
+
+Clients also register, for the grants above: `grant_types` with
+`urn:ietf:params:oauth:grant-type:device_code` (a device client needs no
+redirect URI: register `"response_types": []`) or
+`urn:openid:params:grant-type:ciba`; for CIBA, `backchannel_token_delivery_mode`
+(`poll`, `ping` or `push`), `backchannel_client_notification_endpoint`
+(`https`, required for ping and push),
+`backchannel_authentication_request_signing_alg` (an asymmetric algorithm;
+registering it makes signed authentication requests mandatory) — CIBA needs
+client authentication, so a public client cannot use it, and
+`backchannel_user_code_parameter` is not supported; and
+`authorization_details_types` (RFC 9396 §10) to restrict the types it may
+ask for. A pairwise poll or ping CIBA client without redirect URIs needs a
+`jwks_uri`, whose host is its sector (CIBA §4).
+
+Every URL a client supplies (metadata documents, `jwks_uri`, `request_uri`,
+`sector_identifier_uri`, trusted issuers' `jwksUri`) is fetched over `https`
+only, never through a proxy, never following redirects, and never to a
+special-use address (loopback, private, link-local and cloud-metadata
+addresses, IPv4 and IPv6): the name is resolved once, every address checked,
+and the connection made to a checked address. There is no setting that
+relaxes this.
+
+### SCIM provisioning
+
+Global only. See [scim.md](scim.md) for the protocol and the model.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `scim.maxResults` | integer 1–1000 | `200` | Most resources one list or search response returns (`/ServiceProviderConfig` `filter.maxResults`). |
+| `scim.maxFilterResults` | integer 1–1000000 | `10000` | A filtered or server-root query matching more resources is refused with `400 tooMany`. |
+| `scim.bulk.maxOperations` | integer 0–1000 | `100` | Most operations in one `/Bulk` request; `0` turns bulk off (advertised as `bulk.supported: false`, requests answer 501). |
+| `scim.bulk.maxPayloadBytes` | integer 1024–10485760 | `1048576` | Largest `/Bulk` body; beyond it, or beyond `maxOperations`, 413 naming the limit. |
+| `scim.tokenMaxLifetimeDays` | integer 1–3650 | `366` | Default and longest lifetime of a SCIM token (`POST /admin/organizations/{id}/scim-tokens`, `expiresInDays`). |
+
+To let access tokens and API keys provision (besides SCIM tokens), add the
+`scim` scope to `scopeCatalog` and give it to the owner and admin roles in
+`roleScopes` (a user's token also needs one of those roles).
+
+### Shared Signals
+
+The OpenID Shared Signals transmitter (SSF 1.0, CAEP 1.0, RISC 1.0) — see
+[shared-signals.md](shared-signals.md). Deployment-wide; no organization
+overrides.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `ssf.enabled` | bool | `false` | Serve `/.well-known/ssf-configuration`, the SET key set and the Stream Management API, and deliver security events. Requires an `https` issuer (`issuer`, or `publicUrl`). While `false`, events are not recorded at all. |
+| `ssf.defaultSubjects` | string | `"ALL"` | `ALL`: a stream carries events about every account of its organization, except subjects the receiver removed. `NONE`: only about subjects the receiver added. Advertised as `default_subjects`. |
+| `ssf.subjectFormat` | string | `"iss_sub"` | How SETs name an account: `iss_sub` (the issuer and the user id — the `sub` of its tokens), `email`, or `complex` (user as `iss_sub`, plus the session's public reference and the organization id when the event has them). |
+| `ssf.minVerificationIntervalSeconds` | integer 0–3600 | `10` | Least time between two verification requests on one stream; sooner ones answer 429 with `Retry-After`. Advertised as each stream's `min_verification_interval`. |
+| `ssf.maxStreamsPerReceiver` | integer 1–100 | `5` | Streams one receiver credential may hold; one more answers 409. |
+| `ssf.push.timeoutMs` | integer 100–60000 | `10000` | Timeout of one push attempt, response included. |
+| `ssf.push.maxAttempts` | integer 1–100 | `10` | Attempts per SET (exponential backoff from 2 s, up to 10 min between attempts) before it is given up. |
+| `ssf.push.trustedCertificates` | list of PEM certificates | `[]` | Certificate authorities push receivers' certificates may chain to, besides the public Web PKI. The certificate is always verified; this only adds trust anchors. |
+| `ssf.push.allowedPrivateHosts` | list of host names | `[]` | Push endpoint hosts (exact, lower case) allowed to resolve to private, loopback, link-local or other special-use addresses. Empty: none is — a receiver cannot point the transmitter at this deployment's own network. |
+| `ssf.poll.maxEvents` | integer 1–1000 | `100` | Most SETs one poll returns, whatever `maxEvents` asks. |
+| `ssf.poll.maxWaitSeconds` | integer 0–60 | `20` | How long a poll with `"returnImmediately": false` waits for a SET before answering empty. |
+
+Receivers authenticate with a client of their organization holding the
+`ssf.manage` or `ssf.read` scope: add both to `scopeCatalog` so API keys
+and OAuth clients can be granted them.
+
+## Sealing
+
+The key that encrypts every signing key is derived from a 32-byte **root
+key** generated at `hekatekey init`. The root key is stored only wrapped
+under a key derived from the operator's **unseal passphrase** (Argon2id,
+64 MiB, 3 passes, random salt); the salt, the wrapped key and a verifier
+are in `hekatekey_seal`, the passphrase is nowhere.
+
+A server starts **sealed**: sign-in, sessions, API keys, the metadata
+document, the JWKS, introspection and revocation work, but minting tokens
+(`POST /auth/token`, `POST /oauth/token`) and rotating signing keys answer
+**503** until it is unsealed, with `--unseal-passphrase-file` at start or
+`POST /admin/unseal` by a platform operator. Every instance is unsealed
+separately. A wrong passphrase is refused (403); unseal attempts share the
+per-address sign-in rate limit.
+
+The passphrase cannot be recovered. Losing it means issuing no more tokens
+from the existing signing keys; re-initializing is the only way back.
+
+The seal goes through a `KeyProvider` trait (`hekatekey_identity::seal`).
+Both the Argon2id passphrase provider (`PassphraseKeyProvider`) and the
+post-quantum hybrid ML-KEM-768 + Argon2id provider
+(`HybridMlKem768KeyProvider`, FIPS 203) are built in; a cloud KMS provider
+can store a KMS-wrapped root key in the same row.
+
+## Per-API-key token settings
+
+Owners and admins set, per API key, with
+`PUT /organizations/current/api-keys/{id}/token-settings`:
+
+| Field | Meaning |
+|---|---|
+| `dpopBoundAccessTokens` | Refuse token requests from this key's client without a DPoP proof (`400 invalid_dpop_proof`). |
+| `resource` | The registered resource this key belongs to. Introspection with this key reports tokens issued for that resource as active, and tokens issued for other resources as inactive; tokens for the default audience are visible to every key of the organization. |
+
+## Not configurable yet
+
+- An SMTP (or other) mailer — plug one in through the library.
+- A KMS key provider.
+- Rotating the root key or changing the unseal passphrase.
+- Per-organization lockout, password policy or MFA enforcement.
+- Encrypted request objects, ID tokens or UserInfo responses (JWE).
+
+## Resources (RFC 8707)
+
+The APIs and MCP servers tokens can be issued for are kept in one
+registry, used by every grant (`client_credentials` for OAuth clients and
+API keys, the authorization-code grant, refresh, the JWT-bearer grant,
+token exchange, agents, API-key token settings). A `resource` (or, in
+token exchange, `audience`) must name the default audience or a
+registered resource available to the organization the token is for; the
+token carries it as `aud`, and only that resource accepts it.
+
+- Platform operators register global resources (every organization's
+  tokens may name them) or any organization's:
+  `POST|GET|DELETE /admin/resources` (`organizationId` to scope one).
+- Owners and admins register their own organization's:
+  `POST|GET|DELETE /organizations/current/resources`.
+- A resource indicator is an absolute `https` URL without a fragment
+  (`http` only on a loopback host, for development), at most 512
+  characters. The global ones are advertised as `protected_resources` in
+  the metadata document.
+
+## FAPI 2.0
+
+`fapiProfile` (global, per organization, and per client in its policy)
+holds clients to the [FAPI 2.0 Security
+Profile](https://openid.net/specs/fapi-security-profile-2_0-final.html)
+(`fapi2-security`) or to it plus [FAPI 2.0 Message
+Signing](https://openid.net/specs/fapi-message-signing-2_0-final.html)
+(`fapi2-message-signing`). A client gets the strictest of the three
+values. What changes for such a client:
+
+| | `fapi2-security` | `fapi2-message-signing` |
+|---|---|---|
+| Client authentication | `private_key_jwt` (PS256, ES256 or EdDSA; `aud` the issuer, as a string), `tls_client_auth` or `self_signed_tls_client_auth` — at every endpoint | same |
+| Authorization requests | only a `request_uri` from `POST /oauth/par`; the push must carry `redirect_uri`; PKCE `S256` always | the push must be a signed request object (`aud` the issuer, `nbf` at most 60 minutes old, `exp` at most 60 minutes after it, PS256/ES256/EdDSA) |
+| Authorization responses | `iss` in every response | JARM only (`jwt`, `query.jwt`, `form_post.jwt`) |
+| Access tokens | sender-constrained: a DPoP proof (PS256, ES256, EdDSA) or mutual TLS at every token request; bound to the proof's key, else to the TLS certificate | same |
+| Codes | at most 60 seconds, whatever `oauth.authorizationCodeTtlSeconds` says | same |
+| Consent | asked on every authorization (a remembered grant is not reused), unless the client is first party | same |
+| Refresh tokens | not rotated: a refresh returns the same refresh token | same |
+| Signed JWTs | ID tokens, signed UserInfo, JARM and JWT introspection in the client's registered PS256/ES256, PS256 otherwise | same |
+| Clock skew | JWTs `iat`/`nbf` up to 10 s ahead accepted, over 60 s refused (`tokens.clockLeewaySeconds` held to 10–60 s) | same |
+
+Registration into a deployment or organization under a FAPI profile
+refuses other authentication methods, public clients, and algorithms other
+than PS256, ES256 and EdDSA (PS256 or ES256 for what the server signs; ID
+tokens default to PS256). A deployment whose global profile is FAPI
+advertises only what FAPI allows in its metadata, and
+`require_pushed_authorization_requests: true`.
+
+The TLS requirements (TLS 1.2+, BCP 195 cipher suites, HSTS) are the
+proxy's; see [compliance/fapi2-gap.md](compliance/fapi2-gap.md).
+

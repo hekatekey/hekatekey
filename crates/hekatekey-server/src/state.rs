@@ -1,0 +1,374 @@
+//! [`HekatekeyState`]: the stores, the settings cache and the unseal state
+//! every route shares.
+
+use std::sync::Arc;
+
+use hekatekey_identity::mailer::Mailer;
+use hekatekey_identity::seal::{KeyProvider, RootKey, SealError};
+use hekatekey_identity::security_event::{SecurityEvent, SecurityEventSink};
+use hekatekey_identity::signing_key::KeyEncryptionKeyRing;
+use hekatekey_postgres::{
+    PgAgentStore, PgClientStore, PgCredentialStore, PgInvitationStore, PgOrganizationStore,
+    PgPasswordResetStore, PgProvisioner, PgSealStore, PgSessionStore,
+};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::auth::dpop::DpopService;
+
+use crate::auth::login_hardening::LoginHardening;
+use crate::auth::token_routes::TokenService;
+use crate::clients::fetch::Fetcher;
+use crate::clients::OAuthClients;
+use crate::oauth::OAuthService;
+use crate::settings::{EffectiveSettings, SettingsCache, SettingsSnapshot};
+use crate::{internal_error, ApiError};
+
+/// Everything the routes and the authentication middleware need. Cheap to
+/// clone (every field is shared).
+#[derive(Clone)]
+pub struct HekatekeyState {
+    pub(crate) pool: PgPool,
+    pub(crate) orgs: Arc<PgOrganizationStore>,
+    pub(crate) sessions: Arc<PgSessionStore>,
+    pub(crate) credentials: Arc<PgCredentialStore>,
+    pub(crate) clients: Arc<PgClientStore>,
+    pub(crate) invitations: Arc<PgInvitationStore>,
+    pub(crate) provisioner: Arc<PgProvisioner>,
+    pub(crate) password_resets: Arc<PgPasswordResetStore>,
+    /// Replaces the mailer the `mailer` setting selects (tests, or a
+    /// deployment with its own delivery provider).
+    pub(crate) mailer_override: Option<Arc<dyn Mailer>>,
+    /// Tokens, signing keys, and whether this process is unsealed.
+    pub(crate) tokens: Arc<TokenService>,
+    /// DPoP proofs: replay cache, server nonces, per-client settings.
+    pub(crate) dpop: Arc<DpopService>,
+    /// Agents (see `hekatekey_identity::agent`).
+    pub(crate) agents: Arc<PgAgentStore>,
+    /// Lockout, per-source rate limit, MFA and audit stores.
+    pub(crate) hardening: Arc<LoginHardening>,
+    pub(crate) settings: Arc<SettingsCache>,
+    /// The OpenID Provider: codes, consent, interactions, hosted-UI
+    /// customization, and its extension seams (see [`crate::oauth`]).
+    pub(crate) provider: Arc<OAuthService>,
+    /// OAuth / OpenID Connect clients (see [`crate::clients`]).
+    pub(crate) oauth: Arc<OAuthClients>,
+    /// The Shared Signals transmitter (see [`crate::ssf`]).
+    pub(crate) ssf: Arc<crate::ssf::SsfService>,
+    /// OpenID Connect logout (see [`crate::logout`]).
+    pub(crate) logout: Arc<crate::logout::LogoutService>,
+    /// Replaces the security event outbox (see [`Self::with_event_sink`]).
+    pub(crate) event_sink: Option<Arc<dyn SecurityEventSink>>,
+    /// Certificate authorities `tls_client_auth` certificates may chain to
+    /// besides the `mtls.trustedCaCertificates` setting: those of
+    /// `hekatekey serve --tls-client-ca` (see [`crate::mtls`]).
+    pub(crate) client_cas: Arc<hekatekey_identity::mtls::TrustAnchors>,
+    /// Components sealed by the same root key (see
+    /// [`Self::with_root_key_consumer`]).
+    pub(crate) root_key_consumers: Arc<Vec<Arc<dyn RootKeyConsumer>>>,
+}
+
+/// A component sealed by the same root key as the signing keys. When the
+/// process is unsealed, every consumer is handed the root key once, derives
+/// what it needs under its own label (see `hekatekey_identity::seal::RootKey`)
+/// and must not keep the root key itself.
+pub trait RootKeyConsumer: Send + Sync {
+    /// Called on every unseal, with the unwrapped root key.
+    fn install_root_key(&self, root: &RootKey);
+}
+
+/// Why an unseal attempt failed.
+#[derive(Debug, thiserror::Error)]
+pub enum UnsealError {
+    /// No seal is stored: the database was never initialized.
+    #[error("this database has no sealed root key; run `hekatekey init`")]
+    NotInitialized,
+    #[error(transparent)]
+    Seal(#[from] SealError),
+    #[error("reading the seal: {0}")]
+    Storage(hekatekey_core::Error),
+}
+
+impl HekatekeyState {
+    /// State over `pool`, sealed, with settings read from the database.
+    pub fn new(pool: PgPool) -> Self {
+        HekatekeyState {
+            orgs: Arc::new(PgOrganizationStore::new(pool.clone())),
+            sessions: Arc::new(PgSessionStore::new(pool.clone())),
+            credentials: Arc::new(PgCredentialStore::new(pool.clone())),
+            clients: Arc::new(PgClientStore::new(pool.clone())),
+            invitations: Arc::new(PgInvitationStore::new(pool.clone())),
+            provisioner: Arc::new(PgProvisioner::new(pool.clone())),
+            password_resets: Arc::new(PgPasswordResetStore::new(pool.clone())),
+            mailer_override: None,
+            tokens: Arc::new(TokenService::new(pool.clone())),
+            dpop: Arc::new(DpopService::new(pool.clone())),
+            agents: Arc::new(PgAgentStore::new(pool.clone())),
+            hardening: Arc::new(LoginHardening::new(pool.clone())),
+            settings: Arc::new(SettingsCache::new(pool.clone())),
+            provider: Arc::new(OAuthService::new(pool.clone())),
+            oauth: Arc::new(OAuthClients::new(pool.clone())),
+            ssf: Arc::new(crate::ssf::SsfService::new(pool.clone())),
+            logout: Arc::new(crate::logout::LogoutService::new(pool.clone())),
+            event_sink: None,
+            client_cas: Arc::new(hekatekey_identity::mtls::TrustAnchors::default()),
+            root_key_consumers: Arc::new(Vec::new()),
+            pool,
+        }
+    }
+
+    /// Hand the root key to `consumer` too whenever this process is
+    /// unsealed. Register consumers before unsealing: the root key is not
+    /// kept, so one registered afterwards gets it at the next unseal only.
+    pub fn with_root_key_consumer(mut self, consumer: Arc<dyn RootKeyConsumer>) -> Self {
+        let mut consumers = self.root_key_consumers.as_ref().clone();
+        consumers.push(consumer);
+        self.root_key_consumers = Arc::new(consumers);
+        self
+    }
+
+    /// Also trust `anchors` for `tls_client_auth` client certificates
+    /// (RFC 8705 §2.1) — the CAs a natively terminated TLS listener was
+    /// given (`crate::mtls::tls::NativeTls::client_cas`).
+    pub fn with_client_cas(mut self, anchors: hekatekey_identity::mtls::TrustAnchors) -> Self {
+        self.client_cas = Arc::new(anchors);
+        self
+    }
+
+    /// Deliver every email through `mailer` instead of the one the `mailer`
+    /// setting selects.
+    pub fn with_mailer(mut self, mailer: Arc<dyn Mailer>) -> Self {
+        self.mailer_override = Some(mailer);
+        self
+    }
+
+    /// Fetch client-supplied URLs (metadata documents, `jwks_uri`,
+    /// `request_uri`, `sector_identifier_uri`) with `fetcher` instead of the
+    /// SSRF-safe default (`clients::fetch::SafeFetcher`). For tests, or a
+    /// deployment that routes egress through its own proxy.
+    pub fn with_fetcher(mut self, fetcher: Arc<dyn Fetcher>) -> Self {
+        self.oauth = Arc::new(OAuthClients::new(self.pool.clone()).with_fetcher(fetcher));
+        self
+    }
+
+    /// Tell users of backchannel (CIBA) requests through `notifier` too —
+    /// a push to a first-party app, a chat message — besides the email the
+    /// `ciba.notifyByEmail` setting sends and the inbox API.
+    pub fn with_approval_notifier(
+        self,
+        notifier: Arc<dyn hekatekey_identity::backchannel::ApprovalNotifier>,
+    ) -> Self {
+        self.provider.notifiers.add_approval_notifier(notifier);
+        self
+    }
+
+    /// Deliver CIBA ping and push callbacks with `sender` instead of the
+    /// SSRF-safe default (`crate::oauth::ciba::SafeNotificationSender`) —
+    /// for tests, or a deployment with its own egress path.
+    pub fn with_ciba_notification_sender(
+        self,
+        sender: Arc<dyn crate::oauth::ciba::ClientNotificationSender>,
+    ) -> Self {
+        self.provider.notifiers.set_client_sender(sender);
+        self
+    }
+
+    /// Send every security event (see `hekatekey_identity::security_event`
+    /// — the one seam through which features announce what happened to
+    /// accounts, sessions, credentials and agents) to `sink` instead of the
+    /// Shared Signals outbox: a host that forwards events elsewhere, or a
+    /// test. Events then reach `sink` whether or not the transmitter is
+    /// enabled.
+    pub fn with_event_sink(mut self, sink: Arc<dyn SecurityEventSink>) -> Self {
+        self.event_sink = Some(sink);
+        self
+    }
+
+    /// Emit a security event (see `hekatekey_identity::security_event`):
+    /// into the Shared Signals outbox when the transmitter is enabled (and
+    /// nowhere otherwise), or into the sink given to
+    /// [`Self::with_event_sink`]. Never fails: the action that
+    /// caused the event has already happened, so a failure to record it is
+    /// logged, not returned.
+    pub async fn emit_security_event(&self, event: SecurityEvent) {
+        let event_type = event.event_type();
+        let result = match &self.event_sink {
+            Some(sink) => sink.emit(event).await,
+            None => {
+                let enabled = match self.settings.snapshot().await {
+                    Ok(settings) => settings.global().ssf.enabled,
+                    Err(e) => {
+                        tracing::error!(error = %e, event_type, "security event dropped: settings unavailable");
+                        return;
+                    }
+                };
+                if !enabled {
+                    return;
+                }
+                let result = self.ssf.outbox.emit(event).await;
+                self.ssf.wake();
+                result
+            }
+        };
+        if let Err(e) = result {
+            tracing::error!(error = %e, event_type, "security event could not be recorded");
+        }
+    }
+
+    /// Start the Shared Signals delivery worker on the current runtime (see
+    /// [`crate::ssf::worker`]). `hekatekey serve` starts one per process.
+    pub fn spawn_ssf_worker(&self) -> tokio::task::JoinHandle<()> {
+        crate::ssf::worker::spawn(self.clone())
+    }
+
+    /// One pass of the delivery worker, now — for tests and tools that do
+    /// not run [`Self::spawn_ssf_worker`].
+    pub async fn run_ssf_worker_once(
+        &self,
+    ) -> Result<crate::ssf::worker::PassReport, hekatekey_core::Error> {
+        crate::ssf::worker::run_once(self).await
+    }
+
+    /// Start the back-channel logout worker on the current runtime (see
+    /// [`crate::logout::backchannel`]). `hekatekey serve` starts one per
+    /// process.
+    pub fn spawn_logout_worker(&self) -> tokio::task::JoinHandle<()> {
+        crate::logout::backchannel::spawn(self.clone())
+    }
+
+    /// One pass of the back-channel logout worker, now — for tests and
+    /// tools that do not run [`Self::spawn_logout_worker`].
+    pub async fn run_logout_worker_once(
+        &self,
+    ) -> Result<crate::logout::backchannel::PassReport, hekatekey_core::Error> {
+        crate::logout::backchannel::run_once(self).await
+    }
+
+    /// OAuth / OpenID Connect clients: lookup, authentication, request
+    /// objects, subjects (see [`crate::clients`]).
+    pub fn oauth_clients(&self) -> &OAuthClients {
+        &self.oauth
+    }
+
+    /// Re-read settings at most this often (default
+    /// [`crate::settings::SETTINGS_REFRESH`]).
+    pub fn with_settings_refresh(mut self, refresh: std::time::Duration) -> Self {
+        self.settings = Arc::new(SettingsCache::new(self.pool.clone()).with_refresh(refresh));
+        self
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// Whether organization `org_id` exists.
+    pub(crate) async fn orgs_exists(&self, org_id: Uuid) -> Result<bool, ApiError> {
+        use hekatekey_identity::org_store::OrganizationStore as _;
+        match self.orgs.get_organization(org_id).await {
+            Ok(_) => Ok(true),
+            Err(e) if e.status_code() == 404 => Ok(false),
+            Err(e) => Err(internal_error("organization lookup", e)),
+        }
+    }
+
+    /// The current settings.
+    pub async fn settings(&self) -> Result<Arc<SettingsSnapshot>, ApiError> {
+        self.settings
+            .snapshot()
+            .await
+            .map_err(|e| internal_error("loading settings", e))
+    }
+
+    /// Re-read the settings now instead of at the next refresh (after
+    /// writing them some other way than the settings routes).
+    pub async fn reload_settings(&self) -> Result<(), ApiError> {
+        self.settings
+            .reload()
+            .await
+            .map(|_| ())
+            .map_err(|e| internal_error("loading settings", e))
+    }
+
+    pub(crate) async fn global_settings(&self) -> Result<Arc<EffectiveSettings>, ApiError> {
+        Ok(self.settings().await?.global())
+    }
+
+    pub(crate) async fn org_settings(
+        &self,
+        org_id: Uuid,
+    ) -> Result<Arc<EffectiveSettings>, ApiError> {
+        Ok(self.settings().await?.for_org(org_id))
+    }
+
+    /// The mailer to send with under `settings`.
+    pub(crate) fn mailer(&self, settings: &EffectiveSettings) -> Arc<dyn Mailer> {
+        self.mailer_override
+            .clone()
+            .unwrap_or_else(|| settings.auth.mailer.build())
+    }
+
+    /// Verify `token`, an access token presented as a `Bearer` credential
+    /// outside an HTTP request — by a component in this same process (the
+    /// in-process transport of the internal API): the same checks as the
+    /// authentication middleware runs, including revocation, the agents in
+    /// its delegation chain, and the audience (this server's own API). A
+    /// DPoP- or certificate-bound token is refused: there is no proof or
+    /// certificate to check it against here.
+    pub async fn verify_access_token(
+        &self,
+        token: &str,
+    ) -> Result<
+        (
+            crate::Principal,
+            hekatekey_identity::token::AccessTokenClaims,
+        ),
+        ApiError,
+    > {
+        if !hekatekey_identity::token::looks_like_jwt(token) {
+            return Err(ApiError::invalid_token());
+        }
+        crate::auth::token_routes::principal_from_presented_token(
+            self,
+            token,
+            None,
+            &crate::mtls::PresentedCertificate::default(),
+        )
+        .await
+        .map(|resolved| (resolved.principal, resolved.claims))
+    }
+
+    /// Whether this process still lacks its root key (token minting and
+    /// signing-key routes answer 503 until it is unsealed).
+    pub fn is_sealed(&self) -> bool {
+        self.tokens.is_sealed()
+    }
+
+    /// Unseal with `provider`: read the stored seal, unwrap the root key,
+    /// derive the key-encryption key and start signing. Unsealing an
+    /// unsealed process again with the right input is harmless.
+    pub async fn unseal(&self, provider: &dyn KeyProvider) -> Result<(), UnsealError> {
+        let sealed = PgSealStore::new(self.pool.clone())
+            .get()
+            .await
+            .map_err(UnsealError::Storage)?
+            .ok_or(UnsealError::NotInitialized)?;
+        let root = provider.unseal(&sealed).await?;
+        self.install_root_key(&root);
+        tracing::info!(provider = provider.kind(), "unsealed");
+        Ok(())
+    }
+
+    /// Start signing with keys protected by `root`. [`Self::unseal`] calls
+    /// this after unwrapping the stored root key; a caller that obtained
+    /// the root key another way (a test, a future key provider) may call it
+    /// directly. Installing a key other than the stored one makes existing
+    /// signing keys unopenable, so outside tests use [`Self::unseal`].
+    pub fn install_root_key(&self, root: &RootKey) {
+        self.tokens
+            .install_keys(KeyEncryptionKeyRing::new(root.key_encryption_key()));
+        self.dpop.install_nonce_key(root.dpop_nonce_key());
+        for consumer in self.root_key_consumers.iter() {
+            consumer.install_root_key(root);
+        }
+    }
+}

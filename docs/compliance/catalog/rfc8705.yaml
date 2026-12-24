@@ -1,0 +1,176 @@
+spec: RFC 8705
+title: OAuth 2.0 Mutual-TLS Client Authentication and Certificate-Bound Access Tokens
+version: RFC 8705
+date: 2020-02
+source_url: https://www.rfc-editor.org/rfc/rfc8705.txt
+requirements:
+- id: rfc8705-2-a
+  spec: RFC 8705
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Require an actual mutual-TLS handshake (client Certificate + CertificateVerify) for mTLS client auth.
+  quote: In order to utilize TLS for OAuth client authentication, the TLS connection between the client and the authorization server MUST have been established or re-established with mutual-TLS X.509 certificate authentication (i.e., the client Certificate and CertificateVerify messages are sent during the TLS handshake).
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8705-2-b
+  spec: RFC 8705
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Require client_id on all requests using mTLS client authentication.
+  quote: For all requests to the authorization server utilizing mutual-TLS client authentication, the client MUST include the "client_id" parameter described in Section 2.2 of OAuth 2.0 [RFC6749].
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc8705-2-c
+  spec: RFC 8705
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Enforce the client-to-certificate binding (PKI subject or registered self-signed cert); otherwise invalid_client.
+  quote: The authorization server MUST enforce the binding between client and certificate, as described in either Section 2.1 or 2.2 below. If no certificate is presented, or that which is presented doesn't match that which is expected for the given "client_id", the authorization server returns a normal OAuth 2.0 error response per Section 5.2 of [RFC6749] with the "invalid_client" error code to indicate failed client authentication.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8705-2.1.2-a
+  spec: RFC 8705
+  section: 2.1.2
+  level: MUST
+  role: authorization_server
+  requirement: Require exactly one tls_client_auth_* subject metadata value for tls_client_auth clients.
+  quote: A client using the "tls_client_auth" authentication method MUST use exactly one of the below metadata parameters to indicate the certificate subject value that the authorization server is to expect when authenticating the respective client.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement (registration validation)
+- id: rfc8705-3-a
+  spec: RFC 8705
+  section: '3'
+  level: MUST
+  role: resource_server
+  requirement: Obtain the TLS client certificate and verify it matches the token's bound certificate.
+  quote: The protected resource MUST obtain, from its TLS implementation layer, the client certificate used for mutual TLS and MUST verify that the certificate matches the certificate associated with the access token.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8705-3-b
+  spec: RFC 8705
+  section: '3'
+  level: MUST
+  role: resource_server
+  requirement: Reject certificate mismatch with HTTP 401 and invalid_token.
+  quote: If they do not match, the resource access attempt MUST be rejected with an error, per [RFC6750], using an HTTP 401 status code and the "invalid_token" error code.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8705-3-c
+  spec: RFC 8705
+  section: '3'
+  level: MUST
+  role: resource_server
+  requirement: Require resource requests to use mTLS with the same certificate used at the token endpoint.
+  quote: Within the scope of a mutual-TLS-protected resource-access flow, the client makes protected resource requests, as described in [RFC6750], however, those requests MUST be made over a mutually authenticated TLS connection using the same certificate that was used for mutual TLS at the token endpoint.
+  testable: true
+  ui: false
+  notes: RS enforcement of client requirement
+- id: rfc8705-3.1-a
+  spec: RFC 8705
+  section: '3.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: Represent certificate binding in JWT access tokens as cnf.x5t#S256.
+  quote: When access tokens are represented as JSON Web Tokens (JWT) [RFC7519], the certificate hash information SHOULD be represented using the "x5t#S256" confirmation method member defined herein.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8705-3.1-b
+  spec: RFC 8705
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Encode x5t#S256 as unpadded base64url SHA-256 of the DER certificate.
+  quote: The base64url-encoded value MUST omit all trailing pad '=' characters and MUST NOT include any line breaks, whitespace, or other additional characters.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8705-3.3-a
+  spec: RFC 8705
+  section: '3.3'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Advertise tls_client_certificate_bound_access_tokens in AS metadata.
+  quote: tls_client_certificate_bound_access_tokens OPTIONAL. Boolean value indicating server support for mutual-TLS client certificate-bound access tokens. If omitted, the default value is "false".
+  testable: true
+  ui: false
+  notes: optional feature; also tls_client_auth / self_signed_tls_client_auth in token_endpoint_auth_methods_supported
+- id: rfc8705-3.4-a
+  spec: RFC 8705
+  section: '3.4'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Accept tls_client_certificate_bound_access_tokens client metadata (default false).
+  quote: tls_client_certificate_bound_access_tokens OPTIONAL. Boolean value used to indicate the client's intention to use mutual-TLS client certificate-bound access tokens. If omitted, the default value is "false".
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8705-4-a
+  spec: RFC 8705
+  section: '4'
+  level: SHOULD
+  role: authorization_server
+  requirement: Bind refresh tokens issued to public clients with certificate-bound tokens to the certificate and check on refresh.
+  quote: When the authorization server issues a refresh token to such a client, it SHOULD also bind the refresh token to the respective certificate and check the binding when the refresh token is presented to get new access tokens.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8705-5-a
+  spec: RFC 8705
+  section: '5'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Publish mtls_endpoint_aliases in AS metadata for mTLS-specific endpoints.
+  quote: mtls_endpoint_aliases OPTIONAL. A JSON object containing alternative authorization server endpoints that, when present, an OAuth client intending to do mutual TLS uses in preference to the conventional endpoints.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc8705-5-b
+  spec: RFC 8705
+  section: '5'
+  level: MAY
+  role: authorization_server
+  requirement: Isolate mTLS behavior to clients intending to use mTLS (separate hosts/ports).
+  quote: Authorization servers supporting both clients using mutual TLS and conventional clients MAY chose to isolate the server side mutual-TLS behavior to only clients intending to do mutual TLS, thus avoiding any undesirable effects it might have on conventional clients.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc8705-6.5-a
+  spec: RFC 8705
+  section: '6.5'
+  level: MAY
+  role: authorization_server
+  requirement: Terminate TLS at an intermediary that securely forwards client certificate info.
+  quote: An authorization server or resource server MAY choose to terminate TLS connections at a load balancer, reverse proxy, or other network intermediary.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc8705-7.4-a
+  spec: RFC 8705
+  section: '7.4'
+  level: SHOULD
+  role: authorization_server
+  requirement: Limit trusted CAs for the PKI method to those with acceptable issuance policy.
+  quote: To cope with that threat, the authorization server SHOULD only accept, as trust anchors, a limited number of CAs whose certificate issuance policy meets its security requirements.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc8705-7.5-a
+  spec: RFC 8705
+  section: '7.5'
+  level: SHOULD
+  role: authorization_server
+  requirement: Use an established X.509 library for certificate chain validation.
+  quote: For these reasons, implementors SHOULD use an established and well- tested X.509 library (such as one used by an established TLS library) for validation of X.509 certificate chains and SHOULD NOT attempt to write their own X.509 certificate validation procedures.
+  testable: false
+  ui: false
+  notes: implementation/code-review

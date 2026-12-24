@@ -1,0 +1,1201 @@
+# Hekatekey AS/OP normative requirements catalog - index
+generated: '2026-09-26'
+schema:
+- id
+- spec
+- section
+- level
+- role
+- requirement
+- quote
+- testable
+- ui
+- notes
+totals:
+  files: 49
+  requirements: 2525
+  by_level:
+    MAY: 246
+    MUST: 1182
+    MUST NOT: 197
+    NOT RECOMMENDED: 8
+    OPTIONAL: 116
+    RECOMMENDED: 68
+    REQUIRED: 179
+    SHALL: 100
+    SHALL NOT: 14
+    SHOULD: 359
+    SHOULD NOT: 56
+  by_role:
+    authorization_server: 1471
+    jwt_issuer: 214
+    jwt_verifier: 78
+    openid_provider: 630
+    resource_server: 132
+specs:
+- file: caep.yaml
+  spec: OpenID CAEP 1.0
+  title: OpenID Continuous Access Evaluation Profile 1.0
+  version: '1.0'
+  date: '2025-08-29'
+  source_url: https://openid.net/specs/openid-caep-1_0.html
+  total: 28
+  by_level:
+    MAY: 2
+    MUST: 11
+    OPTIONAL: 3
+    RECOMMENDED: 1
+    REQUIRED: 9
+    SHOULD: 2
+  by_role:
+    authorization_server: 1
+    jwt_issuer: 27
+  testable: 28
+  ui: 0
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: cimd.yaml
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  title: OAuth Client ID Metadata Document
+  version: draft-ietf-oauth-client-id-metadata-document-02
+  date: '2026-07-06'
+  source_url: https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/02/
+  total: 42
+  by_level:
+    MAY: 6
+    MUST: 10
+    MUST NOT: 11
+    SHOULD: 14
+    SHOULD NOT: 1
+  by_role:
+    authorization_server: 42
+  testable: 37
+  ui: 6
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: fapi2-ms.yaml
+  spec: FAPI 2.0 Message Signing
+  title: FAPI 2.0 Message Signing
+  version: final
+  date: '2025-09-25'
+  source_url: https://openid.net/specs/fapi-message-signing-2_0-final.html
+  total: 12
+  by_level:
+    MUST: 1
+    OPTIONAL: 1
+    SHALL: 9
+    SHOULD: 1
+  by_role:
+    authorization_server: 11
+    openid_provider: 1
+  testable: 12
+  ui: 0
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: fapi2-sp.yaml
+  spec: FAPI 2.0 Security Profile
+  title: FAPI 2.0 Security Profile
+  version: final
+  date: '2025-02-22'
+  source_url: https://openid.net/specs/fapi-security-profile-2_0-final.html
+  total: 55
+  by_level:
+    MAY: 2
+    OPTIONAL: 1
+    SHALL: 39
+    SHALL NOT: 7
+    SHOULD: 4
+    SHOULD NOT: 2
+  by_role:
+    authorization_server: 43
+    jwt_issuer: 5
+    jwt_verifier: 2
+    resource_server: 5
+  testable: 48
+  ui: 1
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: jarm.yaml
+  spec: JARM
+  title: JWT Secured Authorization Response Mode for OAuth 2.0 (JARM)
+  version: final
+  date: '2022-11-09'
+  source_url: https://openid.net/specs/oauth-v2-jarm-final.html
+  total: 24
+  by_level:
+    MAY: 4
+    MUST: 15
+    MUST NOT: 2
+    RECOMMENDED: 1
+    SHOULD: 2
+  by_role:
+    authorization_server: 24
+  testable: 24
+  ui: 1
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: oauth-2.1.yaml
+  spec: draft-ietf-oauth-v2-1-16
+  title: The OAuth 2.1 Authorization Framework
+  version: draft-ietf-oauth-v2-1-16
+  date: '2026-09-03'
+  source_url: https://datatracker.ietf.org/doc/draft-ietf-oauth-v2-1/16/
+  total: 240
+  by_level:
+    MAY: 22
+    MUST: 101
+    MUST NOT: 25
+    OPTIONAL: 11
+    RECOMMENDED: 7
+    REQUIRED: 21
+    SHOULD: 47
+    SHOULD NOT: 6
+  by_role:
+    authorization_server: 212
+    resource_server: 28
+  testable: 220
+  ui: 41
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: oidc-backchannel-logout.yaml
+  spec: OpenID Connect Back-Channel Logout 1.0
+  title: OpenID Connect Back-Channel Logout 1.0
+  version: 1.0 incorporating errata set 1
+  date: '2023-12-15'
+  source_url: https://openid.net/specs/openid-connect-backchannel-1_0.html
+  total: 32
+  by_level:
+    MAY: 1
+    MUST: 7
+    MUST NOT: 3
+    OPTIONAL: 3
+    RECOMMENDED: 1
+    REQUIRED: 6
+    SHOULD: 9
+    SHOULD NOT: 2
+  by_role:
+    openid_provider: 32
+  testable: 31
+  ui: 0
+  level_inferred: 3
+  excluded_oauth21: 0
+- file: oidc-ciba.yaml
+  spec: OpenID CIBA Core 1.0
+  title: OpenID Connect Client-Initiated Backchannel Authentication Flow - Core 1.0
+  version: '1.0'
+  date: '2021-09-01'
+  source_url: https://openid.net/specs/openid-client-initiated-backchannel-authentication-core-1_0.html
+  total: 75
+  by_level:
+    MAY: 2
+    MUST: 43
+    MUST NOT: 7
+    OPTIONAL: 5
+    RECOMMENDED: 2
+    REQUIRED: 9
+    SHOULD: 7
+  by_role:
+    openid_provider: 75
+  testable: 70
+  ui: 8
+  level_inferred: 12
+  excluded_oauth21: 0
+- file: oidc-core.yaml
+  spec: OpenID Connect Core 1.0
+  title: OpenID Connect Core 1.0 incorporating errata set 2
+  version: 1.0 incorporating errata set 2
+  date: '2023-12-15'
+  source_url: https://openid.net/specs/openid-connect-core-1_0.html
+  total: 310
+  by_level:
+    MAY: 28
+    MUST: 165
+    MUST NOT: 19
+    OPTIONAL: 14
+    RECOMMENDED: 5
+    REQUIRED: 17
+    SHOULD: 52
+    SHOULD NOT: 10
+  by_role:
+    openid_provider: 310
+  testable: 298
+  ui: 62
+  level_inferred: 13
+  excluded_oauth21: 20
+- file: oidc-discovery.yaml
+  spec: OpenID Connect Discovery 1.0
+  title: OpenID Connect Discovery 1.0
+  version: 1.0 incorporating errata set 2
+  date: '2023-12-15'
+  source_url: https://openid.net/specs/openid-connect-discovery-1_0.html
+  total: 63
+  by_level:
+    MAY: 2
+    MUST: 20
+    MUST NOT: 3
+    NOT RECOMMENDED: 2
+    OPTIONAL: 15
+    RECOMMENDED: 4
+    REQUIRED: 9
+    SHOULD: 8
+  by_role:
+    openid_provider: 63
+  testable: 59
+  ui: 3
+  level_inferred: 0
+  excluded_oauth21: 2
+- file: oidc-form-post.yaml
+  spec: OAuth 2.0 Form Post Response Mode
+  title: OAuth 2.0 Form Post Response Mode
+  version: '1.0'
+  date: '2015-04-27'
+  source_url: https://openid.net/specs/oauth-v2-form-post-response-mode-1_0.html
+  total: 4
+  by_level:
+    MAY: 1
+    MUST: 3
+  by_role:
+    openid_provider: 4
+  testable: 4
+  ui: 0
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: oidc-frontchannel-logout.yaml
+  spec: OpenID Connect Front-Channel Logout 1.0
+  title: OpenID Connect Front-Channel Logout 1.0
+  version: '1.0'
+  date: '2022-09-12'
+  source_url: https://openid.net/specs/openid-connect-frontchannel-1_0.html
+  total: 14
+  by_level:
+    MAY: 1
+    MUST: 5
+    MUST NOT: 1
+    OPTIONAL: 4
+    SHOULD: 3
+  by_role:
+    openid_provider: 14
+  testable: 13
+  ui: 4
+  level_inferred: 1
+  excluded_oauth21: 0
+- file: oidc-registration.yaml
+  spec: OpenID Connect Dynamic Client Registration 1.0
+  title: OpenID Connect Dynamic Client Registration 1.0
+  version: 1.0 incorporating errata set 2
+  date: '2023-12-15'
+  source_url: https://openid.net/specs/openid-connect-registration-1_0.html
+  total: 87
+  by_level:
+    MAY: 12
+    MUST: 40
+    MUST NOT: 9
+    OPTIONAL: 5
+    RECOMMENDED: 1
+    REQUIRED: 4
+    SHOULD: 15
+    SHOULD NOT: 1
+  by_role:
+    openid_provider: 87
+  testable: 83
+  ui: 7
+  level_inferred: 7
+  excluded_oauth21: 1
+- file: oidc-rp-initiated-logout.yaml
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  title: OpenID Connect RP-Initiated Logout 1.0
+  version: '1.0'
+  date: '2022-09-12'
+  source_url: https://openid.net/specs/openid-connect-rpinitiated-1_0.html
+  total: 21
+  by_level:
+    MAY: 2
+    MUST: 10
+    MUST NOT: 3
+    OPTIONAL: 1
+    REQUIRED: 1
+    SHOULD: 3
+    SHOULD NOT: 1
+  by_role:
+    openid_provider: 21
+  testable: 20
+  ui: 4
+  level_inferred: 2
+  excluded_oauth21: 0
+- file: rfc6238.yaml
+  spec: RFC 6238
+  title: 'TOTP: Time-Based One-Time Password Algorithm'
+  version: RFC 6238
+  date: 2011-05
+  source_url: https://www.rfc-editor.org/rfc/rfc6238.txt
+  total: 20
+  by_level:
+    MAY: 1
+    MUST: 7
+    MUST NOT: 1
+    RECOMMENDED: 5
+    SHOULD: 6
+  by_role:
+    authorization_server: 20
+  testable: 15
+  ui: 0
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: rfc6749.yaml
+  spec: RFC 6749
+  title: The OAuth 2.0 Authorization Framework
+  version: RFC 6749
+  date: 2012-10
+  source_url: https://www.rfc-editor.org/rfc/rfc6749.txt
+  total: 179
+  by_level:
+    MAY: 13
+    MUST: 81
+    MUST NOT: 22
+    OPTIONAL: 7
+    RECOMMENDED: 4
+    REQUIRED: 26
+    SHOULD: 22
+    SHOULD NOT: 4
+  by_role:
+    authorization_server: 177
+    resource_server: 2
+  testable: 156
+  ui: 7
+  level_inferred: 3
+  excluded_oauth21: 23
+- file: rfc6750.yaml
+  spec: RFC 6750
+  title: 'The OAuth 2.0 Authorization Framework: Bearer Token Usage'
+  version: RFC 6750
+  date: 2012-10
+  source_url: https://www.rfc-editor.org/rfc/rfc6750.txt
+  total: 36
+  by_level:
+    MAY: 6
+    MUST: 11
+    MUST NOT: 8
+    OPTIONAL: 1
+    RECOMMENDED: 1
+    SHOULD: 7
+    SHOULD NOT: 2
+  by_role:
+    authorization_server: 9
+    resource_server: 27
+  testable: 35
+  ui: 0
+  level_inferred: 1
+  excluded_oauth21: 0
+- file: rfc7009.yaml
+  spec: RFC 7009
+  title: OAuth 2.0 Token Revocation
+  version: RFC 7009
+  date: 2013-08
+  source_url: https://www.rfc-editor.org/rfc/rfc7009.txt
+  total: 22
+  by_level:
+    MAY: 5
+    MUST: 12
+    MUST NOT: 1
+    REQUIRED: 1
+    SHOULD: 3
+  by_role:
+    authorization_server: 22
+  testable: 18
+  ui: 0
+  level_inferred: 5
+  excluded_oauth21: 0
+- file: rfc7515.yaml
+  spec: RFC 7515
+  title: JSON Web Signature (JWS)
+  version: RFC 7515
+  date: 2015-05
+  source_url: https://www.rfc-editor.org/rfc/rfc7515.txt
+  total: 33
+  by_level:
+    MAY: 1
+    MUST: 24
+    MUST NOT: 3
+    OPTIONAL: 1
+    RECOMMENDED: 1
+    SHOULD: 3
+  by_role:
+    jwt_issuer: 10
+    jwt_verifier: 23
+  testable: 31
+  ui: 0
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: rfc7517.yaml
+  spec: RFC 7517
+  title: JSON Web Key (JWK)
+  version: RFC 7517
+  date: 2015-05
+  source_url: https://www.rfc-editor.org/rfc/rfc7517.txt
+  total: 26
+  by_level:
+    MUST: 20
+    MUST NOT: 1
+    OPTIONAL: 1
+    SHOULD: 2
+    SHOULD NOT: 2
+  by_role:
+    jwt_issuer: 20
+    jwt_verifier: 6
+  testable: 25
+  ui: 0
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: rfc7518.yaml
+  spec: RFC 7518
+  title: JSON Web Algorithms (JWA)
+  version: RFC 7518
+  date: 2015-05
+  source_url: https://www.rfc-editor.org/rfc/rfc7518.txt
+  total: 50
+  by_level:
+    MUST: 28
+    MUST NOT: 6
+    OPTIONAL: 3
+    RECOMMENDED: 7
+    REQUIRED: 4
+    SHOULD: 2
+  by_role:
+    jwt_issuer: 41
+    jwt_verifier: 9
+  testable: 47
+  ui: 0
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: rfc7519.yaml
+  spec: RFC 7519
+  title: JSON Web Token (JWT)
+  version: RFC 7519
+  date: 2015-05
+  source_url: https://www.rfc-editor.org/rfc/rfc7519.txt
+  total: 31
+  by_level:
+    MAY: 2
+    MUST: 19
+    MUST NOT: 2
+    NOT RECOMMENDED: 1
+    OPTIONAL: 2
+    RECOMMENDED: 3
+    SHOULD: 2
+  by_role:
+    jwt_issuer: 19
+    jwt_verifier: 12
+  testable: 30
+  ui: 0
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: rfc7523.yaml
+  spec: RFC 7523
+  title: JSON Web Token (JWT) Profile for OAuth 2.0 Client Authentication and Authorization Grants
+  version: RFC 7523
+  date: 2015-05
+  source_url: https://www.rfc-editor.org/rfc/rfc7523.txt
+  total: 26
+  by_level:
+    MAY: 4
+    MUST: 18
+    MUST NOT: 2
+    OPTIONAL: 2
+  by_role:
+    authorization_server: 9
+    jwt_verifier: 17
+  testable: 26
+  ui: 0
+  level_inferred: 1
+  excluded_oauth21: 0
+- file: rfc7591.yaml
+  spec: RFC 7591
+  title: OAuth 2.0 Dynamic Client Registration Protocol
+  version: RFC 7591
+  date: 2015-07
+  source_url: https://www.rfc-editor.org/rfc/rfc7591.txt
+  total: 61
+  by_level:
+    MAY: 17
+    MUST: 26
+    MUST NOT: 1
+    OPTIONAL: 2
+    REQUIRED: 3
+    SHOULD: 10
+    SHOULD NOT: 2
+  by_role:
+    authorization_server: 61
+  testable: 54
+  ui: 8
+  level_inferred: 6
+  excluded_oauth21: 0
+- file: rfc7592.yaml
+  spec: RFC 7592
+  title: OAuth 2.0 Dynamic Client Registration Management Protocol (Experimental)
+  version: RFC 7592
+  date: 2015-07
+  source_url: https://www.rfc-editor.org/rfc/rfc7592.txt
+  total: 49
+  by_level:
+    MAY: 5
+    MUST: 31
+    MUST NOT: 5
+    RECOMMENDED: 1
+    REQUIRED: 2
+    SHOULD: 4
+    SHOULD NOT: 1
+  by_role:
+    authorization_server: 49
+  testable: 46
+  ui: 0
+  level_inferred: 3
+  excluded_oauth21: 0
+- file: rfc7636.yaml
+  spec: RFC 7636
+  title: Proof Key for Code Exchange by OAuth Public Clients
+  version: RFC 7636
+  date: 2015-09
+  source_url: https://www.rfc-editor.org/rfc/rfc7636.txt
+  total: 17
+  by_level:
+    MAY: 1
+    MUST: 10
+    MUST NOT: 1
+    OPTIONAL: 1
+    REQUIRED: 1
+    SHOULD: 2
+    SHOULD NOT: 1
+  by_role:
+    authorization_server: 17
+  testable: 17
+  ui: 9
+  level_inferred: 2
+  excluded_oauth21: 0
+- file: rfc7638.yaml
+  spec: RFC 7638
+  title: JSON Web Key (JWK) Thumbprint
+  version: RFC 7638
+  date: 2015-09
+  source_url: https://www.rfc-editor.org/rfc/rfc7638.txt
+  total: 4
+  by_level:
+    MUST: 4
+  by_role:
+    jwt_issuer: 3
+    jwt_verifier: 1
+  testable: 2
+  ui: 0
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: rfc7643.yaml
+  spec: RFC 7643
+  title: 'System for Cross-domain Identity Management: Core Schema'
+  version: RFC 7643
+  date: 2015-09
+  source_url: https://www.rfc-editor.org/rfc/rfc7643.txt
+  total: 99
+  by_level:
+    MAY: 8
+    MUST: 40
+    MUST NOT: 12
+    OPTIONAL: 1
+    REQUIRED: 12
+    SHALL: 9
+    SHALL NOT: 4
+    SHOULD: 12
+    SHOULD NOT: 1
+  by_role:
+    authorization_server: 99
+  testable: 94
+  ui: 0
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: rfc7644.yaml
+  spec: RFC 7644
+  title: 'System for Cross-domain Identity Management: Protocol'
+  version: RFC 7644
+  date: 2015-09
+  source_url: https://www.rfc-editor.org/rfc/rfc7644.txt
+  total: 148
+  by_level:
+    MAY: 6
+    MUST: 62
+    MUST NOT: 4
+    OPTIONAL: 5
+    REQUIRED: 6
+    SHALL: 42
+    SHALL NOT: 3
+    SHOULD: 18
+    SHOULD NOT: 2
+  by_role:
+    authorization_server: 148
+  testable: 139
+  ui: 0
+  level_inferred: 3
+  excluded_oauth21: 0
+- file: rfc7662.yaml
+  spec: RFC 7662
+  title: OAuth 2.0 Token Introspection
+  version: RFC 7662
+  date: 2015-10
+  source_url: https://www.rfc-editor.org/rfc/rfc7662.txt
+  total: 29
+  by_level:
+    MAY: 4
+    MUST: 17
+    MUST NOT: 1
+    OPTIONAL: 1
+    REQUIRED: 2
+    SHOULD: 2
+    SHOULD NOT: 2
+  by_role:
+    authorization_server: 28
+    resource_server: 1
+  testable: 26
+  ui: 0
+  level_inferred: 2
+  excluded_oauth21: 0
+- file: rfc8252.yaml
+  spec: RFC 8252
+  title: OAuth 2.0 for Native Apps (BCP 212) - authorization server requirements
+  version: RFC 8252
+  date: 2017-10
+  source_url: https://www.rfc-editor.org/rfc/rfc8252.txt
+  total: 20
+  by_level:
+    MAY: 3
+    MUST: 8
+    NOT RECOMMENDED: 3
+    REQUIRED: 1
+    SHOULD: 4
+    SHOULD NOT: 1
+  by_role:
+    authorization_server: 20
+  testable: 17
+  ui: 9
+  level_inferred: 0
+  excluded_oauth21: 1
+- file: rfc8414.yaml
+  spec: RFC 8414
+  title: OAuth 2.0 Authorization Server Metadata
+  version: RFC 8414
+  date: 2018-06
+  source_url: https://www.rfc-editor.org/rfc/rfc8414.txt
+  total: 31
+  by_level:
+    MAY: 3
+    MUST: 15
+    MUST NOT: 3
+    OPTIONAL: 1
+    RECOMMENDED: 1
+    REQUIRED: 5
+    SHOULD: 2
+    SHOULD NOT: 1
+  by_role:
+    authorization_server: 29
+    jwt_issuer: 2
+  testable: 29
+  ui: 1
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: rfc8417.yaml
+  spec: RFC 8417
+  title: Security Event Token (SET)
+  version: RFC 8417
+  date: 2018-07
+  source_url: https://www.rfc-editor.org/rfc/rfc8417.txt
+  total: 32
+  by_level:
+    MAY: 2
+    MUST: 12
+    MUST NOT: 2
+    NOT RECOMMENDED: 1
+    OPTIONAL: 2
+    RECOMMENDED: 1
+    REQUIRED: 3
+    SHALL: 1
+    SHOULD: 8
+  by_role:
+    jwt_issuer: 32
+  testable: 25
+  ui: 0
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: rfc8628.yaml
+  spec: RFC 8628
+  title: OAuth 2.0 Device Authorization Grant
+  version: RFC 8628
+  date: 2019-08
+  source_url: https://www.rfc-editor.org/rfc/rfc8628.txt
+  total: 34
+  by_level:
+    MAY: 3
+    MUST: 11
+    MUST NOT: 1
+    NOT RECOMMENDED: 1
+    OPTIONAL: 4
+    RECOMMENDED: 2
+    REQUIRED: 8
+    SHOULD: 4
+  by_role:
+    authorization_server: 34
+  testable: 32
+  ui: 8
+  level_inferred: 8
+  excluded_oauth21: 0
+- file: rfc8693.yaml
+  spec: RFC 8693
+  title: OAuth 2.0 Token Exchange
+  version: RFC 8693
+  date: 2020-01
+  source_url: https://www.rfc-editor.org/rfc/rfc8693.txt
+  total: 27
+  by_level:
+    MAY: 2
+    MUST: 9
+    MUST NOT: 2
+    OPTIONAL: 3
+    RECOMMENDED: 1
+    REQUIRED: 8
+    SHOULD: 2
+  by_role:
+    authorization_server: 24
+    jwt_issuer: 3
+  testable: 24
+  ui: 0
+  level_inferred: 2
+  excluded_oauth21: 0
+- file: rfc8705.yaml
+  spec: RFC 8705
+  title: OAuth 2.0 Mutual-TLS Client Authentication and Certificate-Bound Access Tokens
+  version: RFC 8705
+  date: 2020-02
+  source_url: https://www.rfc-editor.org/rfc/rfc8705.txt
+  total: 17
+  by_level:
+    MAY: 2
+    MUST: 8
+    OPTIONAL: 3
+    SHOULD: 4
+  by_role:
+    authorization_server: 14
+    resource_server: 3
+  testable: 13
+  ui: 0
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: rfc8707.yaml
+  spec: RFC 8707
+  title: Resource Indicators for OAuth 2.0
+  version: RFC 8707
+  date: 2020-02
+  source_url: https://www.rfc-editor.org/rfc/rfc8707.txt
+  total: 10
+  by_level:
+    MAY: 3
+    MUST: 1
+    MUST NOT: 1
+    SHOULD: 4
+    SHOULD NOT: 1
+  by_role:
+    authorization_server: 10
+  testable: 10
+  ui: 3
+  level_inferred: 2
+  excluded_oauth21: 0
+- file: rfc9068.yaml
+  spec: RFC 9068
+  title: JSON Web Token (JWT) Profile for OAuth 2.0 Access Tokens
+  version: RFC 9068
+  date: 2021-10
+  source_url: https://www.rfc-editor.org/rfc/rfc9068.txt
+  total: 44
+  by_level:
+    MAY: 3
+    MUST: 17
+    MUST NOT: 2
+    RECOMMENDED: 2
+    REQUIRED: 7
+    SHOULD: 13
+  by_role:
+    authorization_server: 10
+    jwt_issuer: 22
+    resource_server: 12
+  testable: 44
+  ui: 6
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: rfc9101.yaml
+  spec: RFC 9101
+  title: 'The OAuth 2.0 Authorization Framework: JWT-Secured Authorization Request (JAR)'
+  version: RFC 9101
+  date: 2021-08
+  source_url: https://www.rfc-editor.org/rfc/rfc9101.txt
+  total: 50
+  by_level:
+    MAY: 1
+    MUST: 38
+    MUST NOT: 4
+    OPTIONAL: 2
+    RECOMMENDED: 1
+    REQUIRED: 1
+    SHOULD: 3
+  by_role:
+    authorization_server: 42
+    jwt_verifier: 8
+  testable: 47
+  ui: 30
+  level_inferred: 5
+  excluded_oauth21: 0
+- file: rfc9126.yaml
+  spec: RFC 9126
+  title: OAuth 2.0 Pushed Authorization Requests
+  version: RFC 9126
+  date: 2021-09
+  source_url: https://www.rfc-editor.org/rfc/rfc9126.txt
+  total: 35
+  by_level:
+    MAY: 8
+    MUST: 21
+    MUST NOT: 1
+    OPTIONAL: 2
+    SHOULD: 3
+  by_role:
+    authorization_server: 35
+  testable: 34
+  ui: 9
+  level_inferred: 5
+  excluded_oauth21: 0
+- file: rfc9207.yaml
+  spec: RFC 9207
+  title: OAuth 2.0 Authorization Server Issuer Identification
+  version: RFC 9207
+  date: 2022-03
+  source_url: https://www.rfc-editor.org/rfc/rfc9207.txt
+  total: 7
+  by_level:
+    MAY: 1
+    MUST: 6
+  by_role:
+    authorization_server: 6
+    openid_provider: 1
+  testable: 6
+  ui: 4
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: rfc9396.yaml
+  spec: RFC 9396
+  title: OAuth 2.0 Rich Authorization Requests
+  version: RFC 9396
+  date: 2023-05
+  source_url: https://www.rfc-editor.org/rfc/rfc9396.txt
+  total: 20
+  by_level:
+    MAY: 6
+    MUST: 10
+    RECOMMENDED: 3
+    REQUIRED: 1
+  by_role:
+    authorization_server: 20
+  testable: 18
+  ui: 3
+  level_inferred: 1
+  excluded_oauth21: 0
+- file: rfc9449.yaml
+  spec: RFC 9449
+  title: OAuth 2.0 Demonstrating Proof of Possession (DPoP)
+  version: RFC 9449
+  date: 2023-09
+  source_url: https://www.rfc-editor.org/rfc/rfc9449.txt
+  total: 68
+  by_level:
+    MAY: 9
+    MUST: 43
+    MUST NOT: 7
+    OPTIONAL: 2
+    RECOMMENDED: 1
+    SHOULD: 4
+    SHOULD NOT: 2
+  by_role:
+    authorization_server: 49
+    resource_server: 19
+  testable: 67
+  ui: 2
+  level_inferred: 2
+  excluded_oauth21: 0
+- file: rfc9470.yaml
+  spec: RFC 9470
+  title: OAuth 2.0 Step Up Authentication Challenge Protocol
+  version: RFC 9470
+  date: 2023-09
+  source_url: https://www.rfc-editor.org/rfc/rfc9470.txt
+  total: 9
+  by_level:
+    MAY: 5
+    MUST: 1
+    MUST NOT: 1
+    SHOULD: 2
+  by_role:
+    authorization_server: 6
+    resource_server: 3
+  testable: 8
+  ui: 4
+  level_inferred: 3
+  excluded_oauth21: 0
+- file: rfc9700.yaml
+  spec: RFC 9700
+  title: Best Current Practice for OAuth 2.0 Security (BCP 240) - authorization server requirements
+  version: RFC 9700
+  date: 2025-01
+  source_url: https://www.rfc-editor.org/rfc/rfc9700.txt
+  total: 75
+  by_level:
+    MAY: 9
+    MUST: 31
+    MUST NOT: 9
+    RECOMMENDED: 5
+    SHOULD: 17
+    SHOULD NOT: 4
+  by_role:
+    authorization_server: 71
+    resource_server: 4
+  testable: 66
+  ui: 37
+  level_inferred: 0
+  excluded_oauth21: 2
+- file: rfc9701.yaml
+  spec: RFC 9701
+  title: JSON Web Token (JWT) Response for OAuth Token Introspection
+  version: RFC 9701
+  date: 2025-01
+  source_url: https://www.rfc-editor.org/rfc/rfc9701.txt
+  total: 20
+  by_level:
+    MAY: 1
+    MUST: 15
+    MUST NOT: 1
+    SHOULD: 2
+    SHOULD NOT: 1
+  by_role:
+    authorization_server: 20
+  testable: 18
+  ui: 0
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: rfc9728.yaml
+  spec: RFC 9728
+  title: OAuth 2.0 Protected Resource Metadata
+  version: RFC 9728
+  date: 2025-04
+  source_url: https://www.rfc-editor.org/rfc/rfc9728.txt
+  total: 31
+  by_level:
+    MAY: 7
+    MUST: 11
+    MUST NOT: 1
+    OPTIONAL: 3
+    RECOMMENDED: 4
+    REQUIRED: 2
+    SHOULD: 1
+    SHOULD NOT: 2
+  by_role:
+    authorization_server: 3
+    resource_server: 28
+  testable: 31
+  ui: 0
+  level_inferred: 0
+  excluded_oauth21: 0
+- file: ssf.yaml
+  spec: OpenID SSF 1.0
+  title: OpenID Shared Signals Framework Specification 1.0
+  version: '1.0'
+  date: '2025-08-29'
+  source_url: https://openid.net/specs/openid-sharedsignals-framework-1_0.html
+  total: 136
+  by_level:
+    MAY: 20
+    MUST: 73
+    MUST NOT: 8
+    OPTIONAL: 4
+    RECOMMENDED: 2
+    REQUIRED: 8
+    SHOULD: 17
+    SHOULD NOT: 4
+  by_role:
+    authorization_server: 106
+    jwt_issuer: 30
+  testable: 123
+  ui: 0
+  level_inferred: 11
+  excluded_oauth21: 0
+- file: oidc-session-management.yaml
+  spec: OpenID Connect Session Management 1.0
+  title: OpenID Connect Session Management 1.0
+  version: '1.0'
+  date: '2022-09-12'
+  source_url: https://openid.net/specs/openid-connect-session-1_0.html
+  total: 22
+  by_level:
+    MUST: 11
+    MUST NOT: 1
+    RECOMMENDED: 1
+    REQUIRED: 2
+    SHOULD: 7
+  by_role:
+    openid_provider: 22
+  testable: 21
+  ui: 0
+  level_inferred: 0
+  excluded_oauth21: 0
+level_inferred_ids:
+  description: entries whose level is not a literal uppercase BCP14 keyword in the source (lowercase must/should,
+    descriptive status codes, list items under a MUST lead-in, non-standard 'MAY NOT'); see each entry's
+    notes
+  oidc-backchannel-logout:
+  - oidc-backchannel-logout-2.5-a
+  - oidc-backchannel-logout-2.8-a
+  - oidc-backchannel-logout-3-a
+  oidc-ciba:
+  - oidc-ciba-4-e
+  - oidc-ciba-4-f
+  - oidc-ciba-4-m
+  - oidc-ciba-5-a
+  - oidc-ciba-7.1.1-a
+  - oidc-ciba-9-b
+  - oidc-ciba-10.1-b
+  - oidc-ciba-10.1-d
+  - oidc-ciba-10.1.1-b
+  - oidc-ciba-10.2-a
+  - oidc-ciba-11-a
+  - oidc-ciba-14-b
+  oidc-core:
+  - oidc-core-3.1.2.2-a
+  - oidc-core-3.1.2.2-c
+  - oidc-core-3.1.3.2-a
+  - oidc-core-3.1.3.2-b
+  - oidc-core-3.1.3.2-c
+  - oidc-core-3.1.3.2-d
+  - oidc-core-3.1.3.2-e
+  - oidc-core-3.1.3.2-f
+  - oidc-core-3.1.3.2-h
+  - oidc-core-3.1.3.7-d
+  - oidc-core-3.2.2.10-b
+  - oidc-core-9-j
+  - oidc-core-15.1-a
+  oidc-frontchannel-logout:
+  - oidc-frontchannel-logout-4-a
+  oidc-registration:
+  - oidc-registration-2-c
+  - oidc-registration-2-e
+  - oidc-registration-2-t
+  - oidc-registration-2-w
+  - oidc-registration-2-ac
+  - oidc-registration-3.3-a
+  - oidc-registration-3.3-b
+  oidc-rp-initiated-logout:
+  - oidc-rp-initiated-logout-4-b
+  - oidc-rp-initiated-logout-5-a
+  rfc6749:
+  - rfc6749-5.1-a
+  - rfc6749-5.1-b
+  - rfc6749-5.2-a
+  rfc6750:
+  - rfc6750-2.1-b
+  rfc7009:
+  - rfc7009-2.1-d
+  - rfc7009-2.1-e
+  - rfc7009-2.2-a
+  - rfc7009-2.2-b
+  - rfc7009-2.2.1-a
+  rfc7523:
+  - rfc7523-5-a
+  rfc7591:
+  - rfc7591-2-b
+  - rfc7591-2-c
+  - rfc7591-2-d
+  - rfc7591-3.2.1-a
+  - rfc7591-3.2.2-a
+  - rfc7591-3.2.2-b
+  rfc7592:
+  - rfc7592-2.1-a
+  - rfc7592-2.2-i
+  - rfc7592-2.3-a
+  rfc7636:
+  - rfc7636-4.2-a
+  - rfc7636-4.6-a
+  rfc7644:
+  - rfc7644-3.4.1-a
+  - rfc7644-3.7-a
+  - rfc7644-3.14-c
+  rfc7662:
+  - rfc7662-2.1-b
+  - rfc7662-2.3-a
+  rfc8628:
+  - rfc8628-3.2-a
+  - rfc8628-3.2-h
+  - rfc8628-3.5-a
+  - rfc8628-3.5-b
+  - rfc8628-3.5-d
+  - rfc8628-3.5-e
+  - rfc8628-5.1-a
+  - rfc8628-6.1-b
+  rfc8693:
+  - rfc8693-2.2.1-a
+  - rfc8693-4.1-b
+  rfc8707:
+  - rfc8707-2.1-c
+  - rfc8707-2.2-b
+  rfc9101:
+  - rfc9101-4-d
+  - rfc9101-7-a
+  - rfc9101-7-b
+  - rfc9101-7-c
+  - rfc9101-10.5-a
+  rfc9126:
+  - rfc9126-2.2-b
+  - rfc9126-2.3-a
+  - rfc9126-2.3-d
+  - rfc9126-5-a
+  - rfc9126-6-a
+  rfc9396:
+  - rfc9396-10-a
+  rfc9449:
+  - rfc9449-5.1-a
+  - rfc9449-9-a
+  rfc9470:
+  - rfc9470-3-a
+  - rfc9470-5-b
+  - rfc9470-6-a
+  ssf:
+  - ssf-8.1.1.1-a
+  - ssf-8.1.1.2-a
+  - ssf-8.1.1.3-f
+  - ssf-8.1.1.4-e
+  - ssf-8.1.1.5-b
+  - ssf-8.1.2.1-l
+  - ssf-8.1.2.2-a
+  - ssf-8.1.3.2-b
+  - ssf-8.1.3.3-a
+  - ssf-8.1.4.2-a
+  - ssf-8.1.4.2-c
+reconstructed_quote_ids:
+  description: quotes rebuilt from table cells that wrap across columns/lines in the RFC text; faithful
+    but not contiguous in the .txt
+  rfc7518:
+  - rfc7518-3.1-b
+  - rfc7518-3.1-d
+  - rfc7518-4.1-a
+  - rfc7518-4.1-b
+  - rfc7518-4.1-c
+  - rfc7518-4.1-e
+  rfc7644:
+  - rfc7644-3.4.2.2-d
+  - rfc7644-3.4.2.4-b
+  - rfc7644-3.4.2.4-c
+excluded_from_catalog:
+- OIDC Core section 7 (Self-Issued OP) - out of scope
+- OIDC Core section 4 (third-party initiated login) - RP-side only
+- OAuth 2.1 sections 6 and 9 - extension-author rules / placeholder
+- RFC 6749 sections 8 and 11, RFC 8417 section 3, RFC 7643 section 10 - extension/IANA/profile-author
+  rules
+- 'JOSE: JWS JSON serialization production, PBES2, private-key JWK members, IANA text'

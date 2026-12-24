@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="{{ locale }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>{% block title %}{{ theme.name }}{% endblock %} · {{ theme.name }}</title>
+  {% for sheet in urls.stylesheets %}<link rel="stylesheet" href="{{ sheet }}">
+  {% endfor %}{% if theme.favicon_url %}<link rel="icon" href="{{ theme.favicon_url }}">{% else %}<link rel="icon" type="image/svg+xml" href="/console/icon.svg">{% endif %}
+</head>
+<body class="ws-body ws-layout-{{ theme.layout }} ws-page-{{ page }}">
+  <div class="ws-shell">
+    {% if theme.layout != "centered" %}
+    <aside class="ws-hero" aria-hidden="true">
+      <div class="ws-hero-inner">
+        <p class="ws-hero-name">{{ theme.name }}</p>
+        {% if theme.social_proof %}<p class="ws-hero-quote">{{ theme.social_proof }}</p>{% endif %}
+      </div>
+    </aside>
+    {% endif %}
+    <main class="ws-main" id="main">
+      <div class="ws-card">
+        <header class="ws-brand">
+          {% if theme.logo_url %}
+          <picture>
+            {% if theme.logo_dark_url %}<source srcset="{{ theme.logo_dark_url }}" media="(prefers-color-scheme: dark)">{% endif %}
+            <img class="ws-logo" src="{{ theme.logo_url }}" alt="{{ theme.name }}">
+          </picture>
+          {% else %}
+          <span class="ws-wordmark">{{ theme.name }}</span>
+          {% endif %}
+        </header>
+        {% block content %}{% endblock %}
+      </div>
+      <footer class="ws-footer">
+        {% if theme.social_proof and theme.layout == "centered" %}<p class="ws-social">{{ theme.social_proof }}</p>{% endif %}
+        {% if theme.footer_links or urls.languages %}
+        <nav class="ws-links" aria-label="{{ t['common.language'] }}">
+          {% for link in theme.footer_links %}<a href="{{ link.url }}" rel="noopener noreferrer">{{ link.label }}</a>{% endfor %}
+          {% for language in urls.languages %}{% if language.current %}<span class="ws-lang ws-lang-current" aria-current="true">{{ language.label }}</span>{% else %}<a class="ws-lang" href="{{ language.href }}" hreflang="{{ language.tag }}" lang="{{ language.tag }}">{{ language.label }}</a>{% endif %}{% endfor %}
+        </nav>
+        {% endif %}
+        <p class="ws-secured">{{ t["common.secured_by"] }}</p>
+      </footer>
+    </main>
+  </div>
+</body>
+</html>

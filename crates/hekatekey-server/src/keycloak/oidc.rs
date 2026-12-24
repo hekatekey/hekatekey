@@ -1,0 +1,722 @@
+//! Serving `/realms/{realm}/…`: the realm is resolved, the path mapped to
+//! a Hekatekey route (see the table in [`super`]), and the request handled
+//! by the API itself in the realm's scope. What Keycloak's clients read
+//! beyond the standard is added on the way out:
+//!
+//! - token responses: the refresh token as a signed JWT (`typ: Refresh`)
+//!   that wraps Hekatekey's opaque one — keycloak-js and the Keycloak
+//!   adapters decode the refresh token — with `refresh_expires_in`,
+//!   `not-before-policy` and `session_state`; a wrapped token presented
+//!   back (refresh, revocation, introspection, logout) is unwrapped after
+//!   its signature, issuer and `typ` are checked;
+//! - UserInfo: `preferred_username`;
+//! - introspection of an access token: its claims and `username`, as
+//!   Keycloak answers;
+//! - `POST …/logout` with a `refresh_token` and no `id_token_hint`
+//!   (Keycloak's back-channel logout, as python-keycloak and the adapters
+//!   send it): the refresh token is revoked, `204`.
+//!
+//! And `GET /realms/{realm}` answers Keycloak's realm public information;
+//! keycloak-js's third-party-cookie check and login status iframe are
+//! Keycloak's (see [`super::login_status`]), and its `register()` lands on
+//! Keycloak's "registration not allowed" page.
+
+use axum::body::{to_bytes, Body};
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine as _;
+use chrono::Utc;
+use hekatekey_identity::signing_key::SigningAlgorithm;
+use serde_json::{json, Map, Value};
+use tower_service::Service as _;
+use uuid::Uuid;
+
+use super::{route_for, scoped, Realm};
+use crate::HekatekeyState;
+
+/// Largest request body read here (the API's own limit).
+const MAX_BODY: usize = 1024 * 1024;
+
+/// The `typ` of a wrapped refresh token.
+const REFRESH_TYP: &str = "Refresh";
+
+#[derive(Clone)]
+struct Realms {
+    state: HekatekeyState,
+    api: Router,
+}
+
+/// `api` (the whole Hekatekey router) with the realm routes in front.
+pub fn wrap(state: HekatekeyState, api: Router) -> Router {
+    let realms = Realms {
+        state,
+        api: api.clone(),
+    };
+    // A middleware, not a `/realms/{*rest}` route: a route's path
+    // parameters would stay in the request the API then serves, and its
+    // own `Path` extractors would see them.
+    Router::new()
+        .fallback_service(api)
+        .layer(axum::middleware::from_fn_with_state(realms, dispatch))
+}
+
+fn error(status: StatusCode, error: &str, description: &str) -> Response {
+    (
+        status,
+        Json(json!({ "error": error, "error_description": description })),
+    )
+        .into_response()
+}
+
+fn no_realm() -> Response {
+    error(
+        StatusCode::NOT_FOUND,
+        "Realm does not exist",
+        "Realm does not exist",
+    )
+}
+
+async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_string();
+    let rest = match path.strip_prefix("/realms/") {
+        Some(rest) if !rest.is_empty() => rest,
+        _ => return next.run(request).await,
+    };
+    let (name, tail) = match rest.split_once('/') {
+        Some((name, tail)) => (name, format!("/{tail}")),
+        None => (rest, String::new()),
+    };
+    // `master` is the platform, not an organization: its routes (the
+    // `admin-cli` token endpoint of the Admin REST API) live in `api`.
+    if name == "master" {
+        let mut api = realms.api.clone();
+        return match api.call(request).await {
+            Ok(response) => response,
+            Err(never) => match never {},
+        };
+    }
+    if !crate::oauth::resources::is_valid_slug(name) {
+        return no_realm();
+    }
+    let org_id = match realms.state.provider.oidc.organization_by_slug(name).await {
+        Ok(Some(org_id)) => org_id,
+        Ok(None) => return no_realm(),
+        Err(e) => return crate::internal_error("realm lookup", e).into_response(),
+    };
+    let issuer = match realms.state.global_settings().await {
+        Ok(settings) => settings.issuer.clone(),
+        Err(e) => return e.into_response(),
+    };
+    let Some(issuer) = issuer else {
+        return no_realm();
+    };
+    let realm = Realm {
+        name: name.to_string(),
+        org_id,
+        pool: realms.state.pool().clone(),
+    };
+    let issuer = realm.issuer_under(&issuer);
+    let state = realms.state.clone();
+    let api = realms.api.clone();
+    scoped(realm.clone(), async move {
+        if tail.is_empty() || tail == "/" {
+            return match *request.method() {
+                Method::GET | Method::HEAD => realm_info(&state, &realm, &issuer).await,
+                _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+            };
+        }
+        if tail == "/account" || tail.starts_with("/account/") {
+            let rest = tail.trim_start_matches("/account");
+            return super::account::handle(&state, &realm, rest, request).await;
+        }
+        if let Some(page) = tail.strip_prefix("/protocol/openid-connect/3p-cookies/") {
+            if !matches!(*request.method(), Method::GET | Method::HEAD) {
+                return StatusCode::METHOD_NOT_ALLOWED.into_response();
+            }
+            return super::login_status::third_party_cookies(page, request.uri().query())
+                .unwrap_or_else(|| error(StatusCode::NOT_FOUND, "not_found", "no such endpoint"));
+        }
+        if matches!(
+            tail.as_str(),
+            LOGIN_STATUS_IFRAME | LOGIN_STATUS_INIT | LOGIN_STATUS_SESSION | REGISTRATIONS
+        ) {
+            if !matches!(*request.method(), Method::GET | Method::HEAD) {
+                return StatusCode::METHOD_NOT_ALLOWED.into_response();
+            }
+            let (parts, _) = request.into_parts();
+            let query = parts.uri.query();
+            return match tail.as_str() {
+                LOGIN_STATUS_IFRAME => super::login_status::iframe(query),
+                LOGIN_STATUS_INIT => login_status_init(&state, &realm, &issuer, query).await,
+                LOGIN_STATUS_SESSION => {
+                    let sid = query_param(query, "sid");
+                    super::login_status::session_of(&state, realm.org_id, sid.as_deref()).await
+                }
+                _ => registrations(&state, &realm, &parts.headers).await,
+            };
+        }
+        let Some(route) = route_for(&tail) else {
+            return error(StatusCode::NOT_FOUND, "not_found", "no such endpoint");
+        };
+        handle(&state, api, &realm, &issuer, &route, request).await
+    })
+    .await
+}
+
+const LOGIN_STATUS_IFRAME: &str = "/protocol/openid-connect/login-status-iframe.html";
+const LOGIN_STATUS_INIT: &str = "/protocol/openid-connect/login-status-iframe.html/init";
+const LOGIN_STATUS_SESSION: &str = "/protocol/openid-connect/login-status-iframe.html/session";
+const REGISTRATIONS: &str = "/protocol/openid-connect/registrations";
+
+/// The value of query parameter `name` in `query`.
+fn query_param(query: Option<&str>, name: &str) -> Option<String> {
+    form_urlencoded::parse(query?.as_bytes())
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.into_owned())
+}
+
+/// The iframe's origin check, with Keycloak's `clientId` resolved.
+async fn login_status_init(
+    state: &HekatekeyState,
+    realm: &Realm,
+    issuer: &str,
+    query: Option<&str>,
+) -> Response {
+    let client_id = match query_param(query, "client_id") {
+        Some(raw) => Some(resolve_client_id(state, realm, &raw).await.unwrap_or(raw)),
+        None => None,
+    };
+    let origin = query_param(query, "origin");
+    super::login_status::init(state, issuer, client_id.as_deref(), origin.as_deref()).await
+}
+
+/// keycloak-js's `register()` (`OIDCLoginProtocolService.java:159`):
+/// Keycloak refuses before reading the request when the realm does not
+/// allow registration (`AuthorizationEndpoint.register`, `:280`), and a
+/// Hekatekey organization gains members by invitation only.
+async fn registrations(state: &HekatekeyState, realm: &Realm, headers: &HeaderMap) -> Response {
+    let locale = crate::ui::render::locale_for(headers, &[], None);
+    crate::ui::render::error_page(
+        state,
+        headers,
+        Some(realm.org_id),
+        locale,
+        "invalid_request",
+        "error.registration_not_allowed",
+    )
+    .await
+}
+
+/// Serve `request` with Hekatekey's `route`.
+async fn handle(
+    state: &HekatekeyState,
+    mut api: Router,
+    realm: &Realm,
+    issuer: &str,
+    route: &str,
+    request: Request,
+) -> Response {
+    let (mut parts, body) = request.into_parts();
+    resolve_basic_client_id(state, realm, &mut parts).await;
+    // The endpoints a client calls itself read no browser session, as
+    // Keycloak's do not: keycloak-js calls them with `credentials:
+    // 'include'`, and the session cookie that comes along would make the
+    // request a cross-site write with a session, which Hekatekey refuses.
+    if matches!(
+        route,
+        "/oauth/token"
+            | "/oauth/revoke"
+            | "/oauth/introspect"
+            | "/oauth/par"
+            | "/oauth/device_authorization"
+            | "/oauth/bc-authorize"
+    ) {
+        parts.headers.remove(header::COOKIE);
+    }
+    let mut route = route.to_string();
+    let form_route = matches!(
+        route.as_str(),
+        "/oauth/token" | "/oauth/revoke" | "/oauth/introspect" | "/oauth/logout"
+    ) && parts.method == Method::POST;
+    let mut back_channel_logout = false;
+    let mut presented_access_token = None;
+    let body = if form_route {
+        let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
+            return error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request",
+                "body too large",
+            );
+        };
+        let mut fields: Vec<(String, String)> =
+            form_urlencoded::parse(&bytes).into_owned().collect();
+        for (name, value) in fields.iter_mut() {
+            if name == "client_id" {
+                if let Some(id) = resolve_client_id(state, realm, value).await {
+                    *value = id;
+                }
+            }
+            if matches!(name.as_str(), "refresh_token" | "token") {
+                if let Some(inner) = unwrap_refresh_token(state, issuer, value).await {
+                    *value = inner;
+                }
+            }
+        }
+        if route == "/oauth/logout"
+            && fields.iter().any(|(name, _)| name == "refresh_token")
+            && !fields.iter().any(|(name, _)| name == "id_token_hint")
+        {
+            back_channel_logout = true;
+            route = "/oauth/revoke".to_string();
+            fields = fields
+                .into_iter()
+                .filter_map(|(name, value)| match name.as_str() {
+                    "refresh_token" => Some(("token".to_string(), value)),
+                    "client_id"
+                    | "client_secret"
+                    | "client_assertion"
+                    | "client_assertion_type" => Some((name, value)),
+                    _ => None,
+                })
+                .collect();
+            fields.push(("token_type_hint".into(), "refresh_token".into()));
+        }
+        if route == "/oauth/introspect" {
+            presented_access_token = fields
+                .iter()
+                .find(|(name, _)| name == "token")
+                .map(|(_, value)| value.clone())
+                .filter(|token| hekatekey_identity::token::looks_like_jwt(token));
+        }
+        let encoded = form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(&fields)
+            .finish();
+        parts.headers.remove(header::CONTENT_LENGTH);
+        Body::from(encoded)
+    } else {
+        body
+    };
+    let bearer = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .split_once(' ')
+                .map(|(_, token)| token.trim().to_string())
+        });
+    let mut query = parts
+        .uri
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    if let Some(raw) = parts.uri.query() {
+        let mut pairs: Vec<(String, String)> = form_urlencoded::parse(raw.as_bytes())
+            .into_owned()
+            .collect();
+        let mut changed = false;
+        for (name, value) in pairs.iter_mut() {
+            if name == "client_id" {
+                if let Some(id) = resolve_client_id(state, realm, value).await {
+                    *value = id;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            query = format!(
+                "?{}",
+                form_urlencoded::Serializer::new(String::new())
+                    .extend_pairs(&pairs)
+                    .finish()
+            );
+        }
+    }
+    parts.uri = match format!("{route}{query}").parse::<Uri>() {
+        Ok(uri) => uri,
+        Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_request", "bad path"),
+    };
+    let response = match api.call(Request::from_parts(parts, body)).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    };
+    if back_channel_logout {
+        return if response.status().is_success() {
+            StatusCode::NO_CONTENT.into_response()
+        } else {
+            response
+        };
+    }
+    if !response.status().is_success() {
+        return response;
+    }
+    match route.as_str() {
+        "/oauth/token" => {
+            edit_json(response, |body| async move {
+                token_response(state, realm, issuer, body).await
+            })
+            .await
+        }
+        "/oauth/userinfo" => {
+            edit_json(response, |body| async move {
+                userinfo_response(bearer.as_deref(), body)
+            })
+            .await
+        }
+        "/oauth/introspect" => {
+            edit_json(response, |body| async move {
+                introspection_response(presented_access_token.as_deref(), body)
+            })
+            .await
+        }
+        _ => response,
+    }
+}
+
+/// Rewrite a JSON response body with `edit`; anything else passes as is.
+async fn edit_json<F, Fut>(response: Response, edit: F) -> Response
+where
+    F: FnOnce(Map<String, Value>) -> Fut,
+    Fut: std::future::Future<Output = Map<String, Value>>,
+{
+    let is_json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    if !is_json {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = to_bytes(body, MAX_BODY * 4).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(&bytes) else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    let edited = Value::Object(edit(object).await).to_string();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(edited))
+}
+
+/// The Hekatekey client id (`wsc_…`) of the realm's client whose Keycloak
+/// `clientId` is `raw` (imported, or created through the Admin API), for
+/// `client_id` parameters and the HTTP Basic user name under this realm;
+/// `None` keeps the value as sent.
+async fn resolve_client_id(_state: &HekatekeyState, realm: &Realm, raw: &str) -> Option<String> {
+    if raw.starts_with("wsc_") {
+        return None;
+    }
+    match hekatekey_postgres::keycloak_store::hekatekey_client_id(&realm.pool, realm.org_id, raw)
+        .await
+    {
+        Ok(found) => found,
+        Err(err) => {
+            tracing::warn!(error = %err, "keycloak clientId lookup failed");
+            None
+        }
+    }
+}
+
+/// `Authorization: Basic` with its user name (RFC 6749 §2.3.1: form-encoded
+/// client id) resolved through [`resolve_client_id`].
+async fn resolve_basic_client_id(
+    state: &HekatekeyState,
+    realm: &Realm,
+    parts: &mut axum::http::request::Parts,
+) {
+    let Some(value) = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return;
+    };
+    let Some(encoded) = value
+        .strip_prefix("Basic ")
+        .or_else(|| value.strip_prefix("basic "))
+    else {
+        return;
+    };
+    let Ok(decoded) = STANDARD.decode(encoded.trim()) else {
+        return;
+    };
+    let Ok(decoded) = String::from_utf8(decoded) else {
+        return;
+    };
+    let Some((user, secret)) = decoded.split_once(':') else {
+        return;
+    };
+    let user: String = form_urlencoded::parse(format!("u={user}").as_bytes())
+        .next()
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default();
+    let Some(id) = resolve_client_id(state, realm, &user).await else {
+        return;
+    };
+    let rebuilt = format!(
+        "Basic {}",
+        STANDARD.encode(format!(
+            "{}:{secret}",
+            form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
+        ))
+    );
+    if let Ok(header_value) = HeaderValue::from_str(&rebuilt) {
+        parts.headers.insert(header::AUTHORIZATION, header_value);
+    }
+}
+
+/// The payload of a JWT, unverified (for a token this server just signed
+/// or already verified).
+fn payload(token: &str) -> Option<Map<String, Value>> {
+    let part = token.split('.').nth(1)?;
+    match serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part).ok()?).ok()? {
+        Value::Object(object) => Some(object),
+        _ => None,
+    }
+}
+
+async fn token_response(
+    state: &HekatekeyState,
+    realm: &Realm,
+    issuer: &str,
+    mut body: Map<String, Value>,
+) -> Map<String, Value> {
+    let access = body
+        .get("access_token")
+        .and_then(Value::as_str)
+        .and_then(payload)
+        .unwrap_or_default();
+    // The sign-in session: the ID token's `sid` (Hekatekey's access tokens
+    // carry their refresh family as `sid`, which is a different id).
+    let session = body
+        .get("id_token")
+        .and_then(Value::as_str)
+        .and_then(payload)
+        .and_then(|claims| claims.get("sid").cloned())
+        .or_else(|| access.get("sid").cloned());
+    if let Some(Value::String(opaque)) = body.get("refresh_token").cloned() {
+        match wrap_refresh_token(state, realm, issuer, &opaque, &access).await {
+            Ok((wrapped, expires_in)) => {
+                body.insert("refresh_token".into(), json!(wrapped));
+                body.insert("refresh_expires_in".into(), json!(expires_in));
+            }
+            Err(e) => tracing::error!(error = %e, "wrapping a refresh token"),
+        }
+    } else {
+        body.insert("refresh_expires_in".into(), json!(0));
+    }
+    body.insert("not-before-policy".into(), json!(0));
+    if let Some(session) = session {
+        body.insert("session_state".into(), session);
+    }
+    body
+}
+
+/// The refresh token as Keycloak shapes it: a JWT of the realm, wrapping
+/// Hekatekey's opaque token in `rt`; and its lifetime in seconds.
+async fn wrap_refresh_token(
+    state: &HekatekeyState,
+    realm: &Realm,
+    issuer: &str,
+    opaque: &str,
+    access: &Map<String, Value>,
+) -> Result<(String, i64), hekatekey_core::Error> {
+    let config = crate::auth::token_routes::token_config(state, Some(realm.org_id))
+        .await
+        .map_err(|e| hekatekey_core::Error::Internal(e.message().to_string()))?
+        .ok_or_else(|| hekatekey_core::Error::Internal("tokens are not configured".into()))?;
+    let lifetime = config.refresh_policy().idle_timeout.num_seconds();
+    let now = Utc::now().timestamp();
+    let mut claims = Map::new();
+    claims.insert("exp".into(), json!(now + lifetime));
+    claims.insert("iat".into(), json!(now));
+    claims.insert("jti".into(), json!(Uuid::new_v4().to_string()));
+    claims.insert("iss".into(), json!(issuer));
+    claims.insert("aud".into(), json!(issuer));
+    for name in ["sub", "azp", "sid", "scope"] {
+        if let Some(value) = access.get(name) {
+            claims.insert(name.into(), value.clone());
+        }
+    }
+    claims.insert("typ".into(), json!(REFRESH_TYP));
+    claims.insert("rt".into(), json!(opaque));
+    let token = state
+        .tokens
+        .sign(config.access_token_alg(), Some("JWT"), &claims)
+        .await?;
+    Ok((token, lifetime))
+}
+
+/// The opaque refresh token a wrapped one carries — when `token` is a
+/// refresh token of this realm with a valid signature; else `None`.
+async fn unwrap_refresh_token(state: &HekatekeyState, issuer: &str, token: &str) -> Option<String> {
+    if !hekatekey_identity::token::looks_like_jwt(token) {
+        return None;
+    }
+    let jwks = state.tokens.jwks().await.ok()?;
+    let verified = hekatekey_identity::token::verify_jws(token, &jwks).ok()?;
+    let claims: Map<String, Value> = serde_json::from_slice(&verified.payload).ok()?;
+    let ours = claims.get("typ").and_then(Value::as_str) == Some(REFRESH_TYP)
+        && claims.get("iss").and_then(Value::as_str) == Some(issuer);
+    ours.then(|| claims.get("rt")?.as_str().map(str::to_string))
+        .flatten()
+}
+
+fn userinfo_response(bearer: Option<&str>, mut body: Map<String, Value>) -> Map<String, Value> {
+    if let Some(username) = bearer
+        .and_then(payload)
+        .and_then(|claims| claims.get("preferred_username").cloned())
+    {
+        body.entry("preferred_username").or_insert(username);
+    }
+    body
+}
+
+fn introspection_response(token: Option<&str>, mut body: Map<String, Value>) -> Map<String, Value> {
+    if body.get("active") != Some(&Value::Bool(true)) {
+        return body;
+    }
+    if let Some(claims) = token.and_then(payload) {
+        if let Some(username) = claims.get("preferred_username") {
+            body.entry("username").or_insert(username.clone());
+        }
+        for (name, value) in claims {
+            body.entry(name).or_insert(value);
+        }
+    }
+    body
+}
+
+/// Keycloak's `GET /realms/{realm}`.
+async fn realm_info(state: &HekatekeyState, realm: &Realm, issuer: &str) -> Response {
+    let mut public_key = Value::Null;
+    if !state.tokens.is_sealed() {
+        // The RS256 key, bootstrapped like the JWKS route does.
+        let _ = state.tokens.signer(SigningAlgorithm::Rs256).await;
+    }
+    if let Ok(jwks) = state.tokens.jwks().await {
+        if let Some(key) = jwks
+            .keys
+            .iter()
+            .find(|key| key.kty == "RSA" && key.n.is_some() && key.e.is_some())
+        {
+            if let Some(der) = rsa_spki(key.n.as_deref().unwrap(), key.e.as_deref().unwrap()) {
+                public_key = json!(STANDARD.encode(der));
+            }
+        }
+    }
+    let mut response = Json(json!({
+        "realm": realm.name,
+        "public_key": public_key,
+        "token-service": format!("{issuer}/protocol/openid-connect"),
+        "account-service": format!("{issuer}/account"),
+        "tokens-not-before": 0,
+    }))
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+}
+
+// ── DER of an RSA public key (SubjectPublicKeyInfo) ──────────────────────
+
+fn der_length(len: usize, out: &mut Vec<u8>) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let bytes: Vec<u8> = len
+            .to_be_bytes()
+            .into_iter()
+            .skip_while(|b| *b == 0)
+            .collect();
+        out.push(0x80 | bytes.len() as u8);
+        out.extend(bytes);
+    }
+}
+
+fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    der_length(content.len(), &mut out);
+    out.extend_from_slice(content);
+    out
+}
+
+fn der_unsigned(bytes: &[u8]) -> Vec<u8> {
+    let trimmed: Vec<u8> = bytes.iter().copied().skip_while(|b| *b == 0).collect();
+    let mut content = Vec::with_capacity(trimmed.len() + 1);
+    if trimmed.first().is_none_or(|b| b & 0x80 != 0) {
+        content.push(0);
+    }
+    content.extend(trimmed);
+    der(0x02, &content)
+}
+
+/// The SubjectPublicKeyInfo DER of the RSA key with base64url `n` and `e`
+/// — what Keycloak's `public_key` holds (base64, no PEM armor).
+fn rsa_spki(n: &str, e: &str) -> Option<Vec<u8>> {
+    let n = URL_SAFE_NO_PAD.decode(n).ok()?;
+    let e = URL_SAFE_NO_PAD.decode(e).ok()?;
+    let rsa_public_key = der(0x30, &[der_unsigned(&n), der_unsigned(&e)].concat());
+    // rsaEncryption (1.2.840.113549.1.1.1), NULL parameters.
+    let algorithm = der(
+        0x30,
+        &[
+            der(
+                0x06,
+                &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01],
+            ),
+            vec![0x05, 0x00],
+        ]
+        .concat(),
+    );
+    let mut bit_string = vec![0];
+    bit_string.extend(rsa_public_key);
+    Some(der(0x30, &[algorithm, der(0x03, &bit_string)].concat()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_rsa_key_encodes_as_subject_public_key_info() {
+        // n = 0xC5 (high bit set: a leading zero is added), e = 65537.
+        let der = rsa_spki("xQ", "AQAB").unwrap();
+        assert_eq!(
+            der,
+            [
+                0x30, 0x1d, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
+                0x01, 0x05, 0x00, 0x03, 0x0c, 0x00, 0x30, 0x09, 0x02, 0x02, 0x00, 0xc5, 0x02, 0x03,
+                0x01, 0x00, 0x01
+            ]
+        );
+        let mut long = Vec::new();
+        der_length(300, &mut long);
+        assert_eq!(long, [0x82, 0x01, 0x2c]);
+    }
+
+    #[test]
+    fn introspection_adds_the_tokens_claims_only_when_active() {
+        let token = format!(
+            "e30.{}.sig",
+            URL_SAFE_NO_PAD.encode(br#"{"preferred_username":"ada@example.com","typ":"Bearer"}"#)
+        );
+        let active = introspection_response(
+            Some(&token),
+            json!({"active": true}).as_object().unwrap().clone(),
+        );
+        assert_eq!(active["username"], "ada@example.com");
+        assert_eq!(active["typ"], "Bearer");
+        let inactive = introspection_response(
+            Some(&token),
+            json!({"active": false}).as_object().unwrap().clone(),
+        );
+        assert_eq!(inactive.len(), 1);
+    }
+}

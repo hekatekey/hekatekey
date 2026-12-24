@@ -1,0 +1,756 @@
+spec: OpenID CIBA Core 1.0
+title: OpenID Connect Client-Initiated Backchannel Authentication Flow - Core 1.0
+version: '1.0'
+date: '2021-09-01'
+source_url: https://openid.net/specs/openid-client-initiated-backchannel-authentication-core-1_0.html
+requirements:
+- id: oidc-ciba-4-a
+  spec: OpenID CIBA Core 1.0
+  section: '4'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Discovery must include backchannel_token_delivery_modes_supported with one or more of poll, ping, push.
+  quote: 'backchannel_token_delivery_modes_supported: REQUIRED. JSON array containing one or more of the following values: poll, ping, and push.'
+  testable: true
+  ui: false
+  notes: only if CIBA supported; record claimed modes
+- id: oidc-ciba-4-b
+  spec: OpenID CIBA Core 1.0
+  section: '4'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Discovery must include backchannel_authentication_endpoint.
+  quote: 'backchannel_authentication_endpoint: REQUIRED. URL of the OP''s Backchannel Authentication Endpoint as defined in Section 7.'
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-4-c
+  spec: OpenID CIBA Core 1.0
+  section: '4'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: OP may advertise backchannel_authentication_request_signing_alg_values_supported; if omitted, signed requests are unsupported.
+  quote: 'backchannel_authentication_request_signing_alg_values_supported: OPTIONAL.'
+  testable: true
+  ui: false
+  notes: 'optional feature: signed authentication requests'
+- id: oidc-ciba-4-d
+  spec: OpenID CIBA Core 1.0
+  section: '4'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: OP may advertise backchannel_user_code_parameter_supported (default false).
+  quote: 'backchannel_user_code_parameter_supported: OPTIONAL. Boolean value specifying whether the OP supports the use of the user_code parameter, with true indicating support.'
+  testable: true
+  ui: false
+  notes: 'optional feature: user_code'
+- id: oidc-ciba-4-e
+  spec: OpenID CIBA Core 1.0
+  section: '4'
+  level: MUST
+  role: openid_provider
+  requirement: OPs supporting poll or ping list urn:openid:params:grant-type:ciba in grant_types_supported.
+  quote: The CIBA grant type is used in the grant_types_supported field of discovery metadata for OPs that support the ping or poll delivery modes.
+  testable: true
+  ui: false
+  notes: descriptive (no BCP14 keyword); treated as MUST for metadata consistency
+- id: oidc-ciba-4-f
+  spec: OpenID CIBA Core 1.0
+  section: '4'
+  level: MUST
+  role: openid_provider
+  requirement: Backchannel authentication endpoint accepts the same client auth methods/algs as token_endpoint_auth_methods_supported/token_endpoint_auth_signing_alg_values_supported.
+  quote: The supported client authentication methods and, when applicable, the associated JWS signing algorithms of the OP's Backchannel Authentication Endpoint are the same as those indicated by the token_endpoint_auth_methods_supported and token_endpoint_auth_signing_alg_values_supported metadata parameters respectively.
+  testable: true
+  ui: false
+  notes: descriptive; treated as MUST
+- id: oidc-ciba-4-g
+  spec: OpenID CIBA Core 1.0
+  section: '4'
+  level: MUST
+  role: openid_provider
+  requirement: OP must require a backchannel_token_delivery_mode at client registration.
+  quote: Clients registering to use CIBA MUST indicate a token delivery mode.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement
+- id: oidc-ciba-4-h
+  spec: OpenID CIBA Core 1.0
+  section: '4'
+  level: MUST
+  role: openid_provider
+  requirement: OP must require the CIBA grant type in grant_types for poll/ping clients.
+  quote: When using the ping or poll mode, the Client MUST include the CIBA grant type in the "grant_types" field.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement
+- id: oidc-ciba-4-i
+  spec: OpenID CIBA Core 1.0
+  section: '4'
+  level: MUST
+  role: openid_provider
+  requirement: OP must require backchannel_client_notification_endpoint for ping/push clients.
+  quote: When using the ping or push mode, the Client MUST register a client notification endpoint.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement
+- id: oidc-ciba-4-j
+  spec: OpenID CIBA Core 1.0
+  section: '4'
+  level: MUST
+  role: openid_provider
+  requirement: OP must require clients sending signed requests to register backchannel_authentication_request_signing_alg.
+  quote: Clients intending to send signed authentication requests MUST register the signature algorithm that will be used.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement
+- id: oidc-ciba-4-k
+  spec: OpenID CIBA Core 1.0
+  section: '4'
+  level: MUST
+  role: openid_provider
+  requirement: OP must reject a non-HTTPS backchannel_client_notification_endpoint.
+  quote: It MUST be an HTTPS URL.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement
+- id: oidc-ciba-4-l
+  spec: OpenID CIBA Core 1.0
+  section: '4'
+  level: MUST
+  role: openid_provider
+  requirement: An OP supporting PPIDs must, on dynamic registration of a poll/ping pairwise client, check that a valid jwks_uri is set (and if sector_identifier_uri given, jwks_uri must be listed in it).
+  quote: When an OpenID Provider that supports PPIDs receives a dynamic registration request for a Client that indicates that it wishes to use the Poll or Ping CIBA modes, it MUST check if a valid jwks_uri is set when the subject_type is pairwise.
+  testable: true
+  ui: false
+  notes: only if pairwise subject + dynamic registration supported
+- id: oidc-ciba-4-m
+  spec: OpenID CIBA Core 1.0
+  section: '4'
+  level: MUST
+  role: openid_provider
+  requirement: For push mode with PPIDs, the host of backchannel_client_notification_endpoint is the Sector Identifier; if sector_identifier_uri given it must list that endpoint.
+  quote: In case a "sector_identifier_uri" is explicitly provided, then the "backchannel_client_notification_endpoint" must be included in the list of URIs pointed to by the "sector_identifier_uri".
+  testable: true
+  ui: false
+  notes: only if push mode supported (FAPI-CIBA profile disallows push); lowercase 'must'
+- id: oidc-ciba-5-a
+  spec: OpenID CIBA Core 1.0
+  section: '5'
+  level: SHOULD
+  role: openid_provider
+  requirement: In push mode, the OP should bind issued tokens to key material presented at the backchannel authentication endpoint (sender-constraining).
+  quote: When issuing the tokens via Push Mode the OP should bind the tokens to the key material that was presented at the Backchannel Authentication Endpoint.
+  testable: true
+  ui: false
+  notes: only if push mode supported (FAPI-CIBA profile disallows push); lowercase 'should'
+- id: oidc-ciba-7-a
+  spec: OpenID CIBA Core 1.0
+  section: '7'
+  level: MUST
+  role: openid_provider
+  requirement: Backchannel authentication endpoint must be served over TLS.
+  quote: Communication with the Backchannel Authentication Endpoint MUST utilize TLS.
+  testable: false
+  ui: false
+  notes: deployment
+- id: oidc-ciba-7.1-a
+  spec: OpenID CIBA Core 1.0
+  section: '7.1'
+  level: MUST
+  role: openid_provider
+  requirement: Backchannel authentication endpoint must authenticate the client per its registered method.
+  quote: The Client MUST authenticate to the Backchannel Authentication Endpoint using the authentication method registered for its client_id
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement
+- id: oidc-ciba-7.1-b
+  spec: OpenID CIBA Core 1.0
+  section: '7.1'
+  level: MUST
+  role: openid_provider
+  requirement: For JWT client assertions at the backchannel endpoint, OP must accept its Issuer, Token Endpoint URL, or Backchannel Authentication Endpoint URL as aud.
+  quote: To facilitate interoperability, the OP MUST accept its Issuer Identifier, Token Endpoint URL, or Backchannel Authentication Endpoint URL as values that identify it as an intended audience.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-7.1-c
+  spec: OpenID CIBA Core 1.0
+  section: '7.1'
+  level: MUST
+  role: openid_provider
+  requirement: CIBA authentication requests must contain the openid scope (OP should reject/treat as non-OIDC otherwise).
+  quote: Consistent with that, CIBA authentication requests MUST therefore contain the openid scope value.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; behavior without openid is unspecified
+- id: oidc-ciba-7.1-d
+  spec: OpenID CIBA Core 1.0
+  section: '7.1'
+  level: REQUIRED
+  role: openid_provider
+  requirement: client_notification_token is required for ping/push clients; OP must reject its absence.
+  quote: client_notification_token REQUIRED if the Client is registered to use Ping or Push modes.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement
+- id: oidc-ciba-7.1-e
+  spec: OpenID CIBA Core 1.0
+  section: '7.1'
+  level: MUST NOT
+  role: openid_provider
+  requirement: OP should reject a client_notification_token longer than 1024 characters or not conforming to RFC 6750 b64token syntax.
+  quote: The length of the token MUST NOT exceed 1024 characters and it MUST conform to the syntax for Bearer credentials as defined in Section 2.1 of [RFC6750].
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement
+- id: oidc-ciba-7.1-f
+  spec: OpenID CIBA Core 1.0
+  section: '7.1'
+  level: RECOMMENDED
+  role: openid_provider
+  requirement: When acr_values is requested, the ID Token should contain an acr claim.
+  quote: When the acr_values parameter is present in the authentication request, it is highly RECOMMENDED that the resulting ID Token contains an acr Claim.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-ciba-7.1-g
+  spec: OpenID CIBA Core 1.0
+  section: '7.1'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Request must contain exactly one of login_hint_token, id_token_hint, login_hint.
+  quote: it is REQUIRED that the Client provides one (and only one) of the hints specified above in the authentication request, that is "login_hint_token", "id_token_hint" or "login_hint".
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; see 7.2
+- id: oidc-ciba-7.1-h
+  spec: OpenID CIBA Core 1.0
+  section: '7.1'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: OP may support binding_message, user_code, requested_expiry, login_hint_token (optional request parameters).
+  quote: The server MAY use this value to influence the lifetime of the authentication request
+  testable: true
+  ui: false
+  notes: optional features per parameter; binding_message must be displayed on AD when supported
+- id: oidc-ciba-7.1.1-a
+  spec: OpenID CIBA Core 1.0
+  section: 7.1.1
+  level: MUST
+  role: openid_provider
+  requirement: For signed requests, OP must accept requested_expiry as either JSON string or number.
+  quote: An exception to this is requested_expiry, which may be sent as either a JSON string or a JSON number, the OP must accept either type.
+  testable: true
+  ui: false
+  notes: only if signed authentication requests supported; lowercase 'must'
+- id: oidc-ciba-7.1.1-b
+  spec: OpenID CIBA Core 1.0
+  section: 7.1.1
+  level: MUST
+  role: openid_provider
+  requirement: Signed request JWT must be asymmetrically signed; OP rejects symmetric/none algs.
+  quote: The JWT MUST be secured with an asymmetric signature and follow the guidance from Section 10.1 of [OpenID.Core] regarding asymmetric signatures.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement
+- id: oidc-ciba-7.1.1-c
+  spec: OpenID CIBA Core 1.0
+  section: 7.1.1
+  level: MUST
+  role: openid_provider
+  requirement: Signed request JWT must contain aud equal to the OP Issuer Identifier.
+  quote: The Audience claim MUST contain the value of the Issuer Identifier for the OP, which identifies the Authorization Server as an intended audience.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement
+- id: oidc-ciba-7.1.1-d
+  spec: OpenID CIBA Core 1.0
+  section: 7.1.1
+  level: MUST
+  role: openid_provider
+  requirement: Signed request JWT iss must equal the client_id.
+  quote: The Issuer claim MUST be the client_id of the OAuth Client.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement
+- id: oidc-ciba-7.1.1-e
+  spec: OpenID CIBA Core 1.0
+  section: 7.1.1
+  level: MUST
+  role: openid_provider
+  requirement: Signed request JWT must contain exp, iat, nbf and jti.
+  quote: 'The JWT MUST also contain the following [RFC7519] registered claims:'
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement
+- id: oidc-ciba-7.1.1-f
+  spec: OpenID CIBA Core 1.0
+  section: 7.1.1
+  level: MUST NOT
+  role: openid_provider
+  requirement: Authentication request parameters must not appear outside the signed request JWT; OP rejects such requests.
+  quote: Authentication request parameters MUST NOT be present outside of the JWT, in particular, they MUST NOT appear as HTTP request parameters.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement
+- id: oidc-ciba-7.1.2-a
+  spec: OpenID CIBA Core 1.0
+  section: 7.1.2
+  level: OPTIONAL
+  role: openid_provider
+  requirement: OP may implement user_code; if so, returns missing_user_code / invalid_user_code as appropriate.
+  quote: It is optional for the OP to implement User Code functionality.
+  testable: true
+  ui: false
+  notes: 'optional feature: user_code'
+- id: oidc-ciba-7.2-a
+  spec: OpenID CIBA Core 1.0
+  section: '7.2'
+  level: MUST
+  role: openid_provider
+  requirement: OP must authenticate the client per its registered/configured auth method.
+  quote: 'The OpenID Provider MUST validate the request received as follows: Authenticate the Client per the authentication method registered or configured for its client_id.'
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-7.2-b
+  spec: OpenID CIBA Core 1.0
+  section: '7.2'
+  level: MUST
+  role: openid_provider
+  requirement: For signed requests, OP must verify signature and full JWT validity per RFC 7519.
+  quote: If the authentication request is signed, validate the JWT sent with the request parameter, which includes verifying the signature and ensuring that the JWT is valid in all other respects per [RFC7519].
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-7.2-c
+  spec: OpenID CIBA Core 1.0
+  section: '7.2'
+  level: MUST
+  role: openid_provider
+  requirement: OP must return invalid_request when more than one hint is present.
+  quote: In the event the request contains more than one of the hints specified in Authentication Request, the OpenID Provider MUST return an "invalid_request" error response as per Section 13.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-7.2-d
+  spec: OpenID CIBA Core 1.0
+  section: '7.2'
+  level: MUST
+  role: openid_provider
+  requirement: OP must validate the hint and determine it corresponds to a valid user; otherwise error (e.g. unknown_user_id, expired_login_hint_token).
+  quote: The OpenID Provider MUST process the hint provided to determine if the hint is valid and if it corresponds to a valid user.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-7.2-e
+  spec: OpenID CIBA Core 1.0
+  section: '7.2'
+  level: MUST
+  role: openid_provider
+  requirement: OP must verify all REQUIRED parameters are present and conform.
+  quote: The OpenID Provider MUST verify that all the REQUIRED parameters are present and their usage conforms to this specification.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-7.2-f
+  spec: OpenID CIBA Core 1.0
+  section: '7.2'
+  level: MUST
+  role: openid_provider
+  requirement: OP must ignore unrecognized request parameters.
+  quote: OpenID Providers MUST ignore unrecognized request parameters.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-7.2-g
+  spec: OpenID CIBA Core 1.0
+  section: '7.2'
+  level: MUST
+  role: openid_provider
+  requirement: On any error the OP must return an error response per Section 13.
+  quote: If the OpenID Provider encounters any error, it MUST return an error response, per Section 13.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-7.2-h
+  spec: OpenID CIBA Core 1.0
+  section: '7.2'
+  level: RECOMMENDED
+  role: openid_provider
+  requirement: Clients should use public-key cryptography rather than shared secrets at the backchannel endpoint.
+  quote: It is RECOMMENDED that Clients not send shared secrets in the Authentication Request but rather that public-key cryptography be used.
+  testable: false
+  ui: false
+  notes: client policy; OP may record whether it permits client_secret_* at this endpoint
+- id: oidc-ciba-7.3-a
+  spec: OpenID CIBA Core 1.0
+  section: '7.3'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Successful acknowledgement (HTTP 200) must contain auth_req_id.
+  quote: auth_req_id REQUIRED. This is a unique identifier to identify the authentication request made by the Client.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-7.3-b
+  spec: OpenID CIBA Core 1.0
+  section: '7.3'
+  level: MUST
+  role: openid_provider
+  requirement: auth_req_id must have at least 128 bits of entropy.
+  quote: It MUST contain sufficient entropy (a minimum of 128 bits while 160 bits is recommended) to make brute force guessing or forgery of a valid auth_req_id computationally infeasible
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-7.3-c
+  spec: OpenID CIBA Core 1.0
+  section: '7.3'
+  level: MUST
+  role: openid_provider
+  requirement: auth_req_id must only use characters A-Z a-z 0-9 . - _.
+  quote: The OpenID Provider MUST restrict the characters used to 'A'-'Z', 'a'-'z', '0'-'9', '.', '-' and '_'
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-7.3-d
+  spec: OpenID CIBA Core 1.0
+  section: '7.3'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Acknowledgement must contain expires_in as a positive integer JSON number.
+  quote: expires_in REQUIRED. A JSON number with a positive integer value indicating the expiration time of the "auth_req_id" in seconds since the authentication request was received.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-7.3-e
+  spec: OpenID CIBA Core 1.0
+  section: '7.3'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: Acknowledgement may contain interval (positive integer); only present for poll/ping clients.
+  quote: interval OPTIONAL. A JSON number with a positive integer value indicating the minimum amount of time in seconds that the Client MUST wait between polling requests to the token endpoint.
+  testable: true
+  ui: false
+  notes: 'test: interval absent for push clients'
+- id: oidc-ciba-8-a
+  spec: OpenID CIBA Core 1.0
+  section: '8'
+  level: MUST
+  role: openid_provider
+  requirement: After authenticating the user on the authentication device, the OP must obtain an authorization decision (consent) per OIDC Core 3.1.2.4.
+  quote: Once the end-user is authenticated, the OpenID Provider MUST obtain an authorization decision as described in Section 3.1.2.4 of [OpenID.Core].
+  testable: true
+  ui: true
+  notes: requires authentication-device interaction (simulated AD)
+- id: oidc-ciba-9-a
+  spec: OpenID CIBA Core 1.0
+  section: '9'
+  level: MUST
+  role: openid_provider
+  requirement: Communication with the client notification endpoint must use TLS (OP only calls HTTPS endpoints).
+  quote: It MUST be an HTTPS URL and Communication with the Client Notification Endpoint MUST utilize TLS.
+  testable: true
+  ui: false
+  notes: only if ping or push supported
+- id: oidc-ciba-9-b
+  spec: OpenID CIBA Core 1.0
+  section: '9'
+  level: MUST
+  role: openid_provider
+  requirement: OP must authenticate notification requests with client_notification_token as a bearer token.
+  quote: Requests to the Client Notification Endpoint must be authenticated using a "bearer token" created by the Client and sent to the OP in the Authentication request as the value of the parameter "client_notification_token".
+  testable: true
+  ui: false
+  notes: only if ping or push supported; lowercase 'must'
+- id: oidc-ciba-10-a
+  spec: OpenID CIBA Core 1.0
+  section: '10'
+  level: MUST
+  role: openid_provider
+  requirement: OP must deliver the authentication result only through the client's registered delivery mode.
+  quote: A Client can only register a single token delivery method and the OP MUST only deliver the Authentication Result to the Client through the registered mode.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-10.1-a
+  spec: OpenID CIBA Core 1.0
+  section: '10.1'
+  level: MUST
+  role: openid_provider
+  requirement: Token endpoint must authenticate the client for CIBA grant requests.
+  quote: The Client MUST be authenticated as specified in Section 9 of [OpenID.Core].
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement
+- id: oidc-ciba-10.1-b
+  spec: OpenID CIBA Core 1.0
+  section: '10.1'
+  level: SHOULD
+  role: openid_provider
+  requirement: OP should respond to (long-)polling token requests within 30 seconds.
+  quote: The OP should not take longer than 30 seconds to respond to a request, even when using long polling.
+  testable: true
+  ui: false
+  notes: lowercase 'should'; long polling is optional (MAY)
+- id: oidc-ciba-10.1-c
+  spec: OpenID CIBA Core 1.0
+  section: '10.1'
+  level: MAY
+  role: openid_provider
+  requirement: OP under heavy load may return HTTP 503 with Retry-After.
+  quote: An OP experiencing heavy load may return an HTTP 503 with a Retry-After response header
+  testable: false
+  ui: false
+  notes: ''
+- id: oidc-ciba-10.1-d
+  spec: OpenID CIBA Core 1.0
+  section: '10.1'
+  level: MUST
+  role: openid_provider
+  requirement: A ping-mode client that polls must be treated as a poll-mode client.
+  quote: The OpenID Provider must treat such a Client as if it had been registered to use the Poll mode.
+  testable: true
+  ui: false
+  notes: only if ping supported; lowercase 'must'
+- id: oidc-ciba-10.1-e
+  spec: OpenID CIBA Core 1.0
+  section: '10.1'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Token request grant_type must be urn:openid:params:grant-type:ciba.
+  quote: grant_type REQUIRED. Value MUST be urn:openid:params:grant-type:ciba
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-10.1-f
+  spec: OpenID CIBA Core 1.0
+  section: '10.1'
+  level: MUST
+  role: openid_provider
+  requirement: OP must check the auth_req_id was issued to this client; otherwise return an error.
+  quote: The OP MUST check whether the auth_req_id was issued to this Client in response to an Authentication Request. Otherwise, an error MUST be returned.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-10.1.1-a
+  spec: OpenID CIBA Core 1.0
+  section: 10.1.1
+  level: MUST
+  role: openid_provider
+  requirement: When authorized, OP returns an OIDC Core 3.1.3.3 token response (id_token, access_token, ...); auth_req_id is single-use thereafter.
+  quote: Once redeemed for a successful token response, the auth_req_id value that was used is no longer valid.
+  testable: true
+  ui: true
+  notes: replay of redeemed auth_req_id must fail (invalid_grant)
+- id: oidc-ciba-10.1.1-b
+  spec: OpenID CIBA Core 1.0
+  section: 10.1.1
+  level: MUST
+  role: openid_provider
+  requirement: If the user has not yet authenticated/authorized, OP must return a token error (authorization_pending/access_denied/...).
+  quote: If the end-user associated with the supplied auth_req_id has not been authenticated or has not authorized the request, an error response must be sent as defined in Token Error Response.
+  testable: true
+  ui: false
+  notes: lowercase 'must'
+- id: oidc-ciba-10.2-a
+  spec: OpenID CIBA Core 1.0
+  section: '10.2'
+  level: MUST
+  role: openid_provider
+  requirement: 'Ping callback: OP POSTs application/json {auth_req_id} with Authorization: Bearer <client_notification_token> after success or failure.'
+  quote: In this mode, the OP sends the client_notification_token as a bearer token in the Authorization header field and sends only the auth_req_id in the body of the request. The request uses the application/json media type.
+  testable: true
+  ui: true
+  notes: only if ping supported; descriptive wire format
+- id: oidc-ciba-10.2-b
+  spec: OpenID CIBA Core 1.0
+  section: '10.2'
+  level: SHOULD
+  role: openid_provider
+  requirement: OP should accept HTTP 200 (as well as 204) from the notification endpoint and ignore any body.
+  quote: The OP SHOULD also accept responses with HTTP 200 OK and any body in the response SHOULD be ignored.
+  testable: true
+  ui: false
+  notes: only if ping supported
+- id: oidc-ciba-10.2-c
+  spec: OpenID CIBA Core 1.0
+  section: '10.2'
+  level: MUST NOT
+  role: openid_provider
+  requirement: OP must not follow redirects from the client notification endpoint (ping).
+  quote: The Client MUST NOT return an HTTP 3xx code. The OP MUST NOT follow redirects.
+  testable: true
+  ui: false
+  notes: only if ping supported
+- id: oidc-ciba-10.3.1-a
+  spec: OpenID CIBA Core 1.0
+  section: 10.3.1
+  level: MUST
+  role: openid_provider
+  requirement: 'Push callback: OP POSTs application/json token response plus auth_req_id to notification endpoint, bearer-authenticated.'
+  quote: The Push Callback uses the parameters defined for a successful token response in Section 4.1.4 of OAuth 2.0 and Section 3.1.3.3 of [OpenID.Core]. In addition, a new parameter "auth_req_id" is included in the payload.
+  testable: true
+  ui: true
+  notes: only if push mode supported (FAPI-CIBA profile disallows push)
+- id: oidc-ciba-10.3.1-b
+  spec: OpenID CIBA Core 1.0
+  section: 10.3.1
+  level: MUST
+  role: openid_provider
+  requirement: Push mode ID Token must include at_hash and urn:openid:params:jwt:claim:auth_req_id.
+  quote: In order to bind together the ID Token, the Access Token, and the auth_req_id, the OP MUST include the hash value of the Access Token and the auth_req_id within the ID Token using the at_hash and urn:openid:params:jwt:claim:auth_req_id claims respectively.
+  testable: true
+  ui: true
+  notes: only if push mode supported (FAPI-CIBA profile disallows push)
+- id: oidc-ciba-10.3.1-c
+  spec: OpenID CIBA Core 1.0
+  section: 10.3.1
+  level: MUST
+  role: openid_provider
+  requirement: If a refresh token is pushed, the ID Token must include urn:openid:params:jwt:claim:rt_hash.
+  quote: In case a Refresh Token is sent to the Client, the hash value of it MUST also be added to the ID token using the urn:openid:params:jwt:claim:rt_hash claim.
+  testable: true
+  ui: true
+  notes: only if push mode supported (FAPI-CIBA profile disallows push)
+- id: oidc-ciba-10.3.1-d
+  spec: OpenID CIBA Core 1.0
+  section: 10.3.1
+  level: SHOULD
+  role: openid_provider
+  requirement: OP should accept HTTP 200 (as well as 204) from the notification endpoint in push mode and ignore content.
+  quote: The OP SHOULD also accept HTTP 200 OK and any content in the response SHOULD be ignored.
+  testable: true
+  ui: false
+  notes: only if push mode supported (FAPI-CIBA profile disallows push)
+- id: oidc-ciba-10.3.1-e
+  spec: OpenID CIBA Core 1.0
+  section: 10.3.1
+  level: MUST NOT
+  role: openid_provider
+  requirement: OP must not follow redirects from the client notification endpoint (push).
+  quote: The Client MUST NOT return an HTTP 3xx code. The OP MUST NOT follow redirects.
+  testable: true
+  ui: false
+  notes: only if push mode supported (FAPI-CIBA profile disallows push)
+- id: oidc-ciba-11-a
+  spec: OpenID CIBA Core 1.0
+  section: '11'
+  level: MUST
+  role: openid_provider
+  requirement: Token error responses follow OIDC Core 3.1.3.4 with authorization_pending, slow_down, expired_token, access_denied as applicable.
+  quote: If the Token Request is invalid or unauthorized, the OpenID Provider constructs an error response according to Section 3.1.3.4 Token Error Response of [OpenID.Core].
+  testable: true
+  ui: false
+  notes: descriptive
+- id: oidc-ciba-11-b
+  spec: OpenID CIBA Core 1.0
+  section: '11'
+  level: MUST
+  role: openid_provider
+  requirement: Invalid auth_req_id or one issued to another client must yield invalid_grant.
+  quote: If the auth_req_id is invalid or was issued to another Client, an invalid_grant error MUST be returned as described in Section 5.2 of [RFC6749].
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-11-c
+  spec: OpenID CIBA Core 1.0
+  section: '11'
+  level: MAY
+  role: openid_provider
+  requirement: OP may return invalid_request if a client continually polls faster than interval (and slow_down otherwise).
+  quote: If a Client continually polls quicker than the interval, the OP may return an invalid_request error.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-11-d
+  spec: OpenID CIBA Core 1.0
+  section: '11'
+  level: MUST
+  role: openid_provider
+  requirement: A push-mode client calling the token endpoint with the CIBA grant must get unauthorized_client.
+  quote: If the Client is registered to use the Push Mode then it MUST NOT call the Token Endpoint with the CIBA Grant Type and the following error is returned. unauthorized_client
+  testable: true
+  ui: false
+  notes: only if push mode supported (FAPI-CIBA profile disallows push); OP enforcement of client requirement
+- id: oidc-ciba-12-a
+  spec: OpenID CIBA Core 1.0
+  section: '12'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Push error payload must contain error (access_denied|expired_token|transaction_failed) and auth_req_id, as application/json.
+  quote: error REQUIRED. A single ASCII error code from one present in the list below. auth_req_id REQUIRED. The authentication request identifier.
+  testable: true
+  ui: true
+  notes: only if push mode supported (FAPI-CIBA profile disallows push); source HTML rendering shows 'ransaction_failed' (typo/markup artifact) — code is transaction_failed
+- id: oidc-ciba-12-b
+  spec: OpenID CIBA Core 1.0
+  section: '12'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Push error_description must only contain %x20-21 / %x23-5B / %x5D-7E characters.
+  quote: Values for the "error_description" parameter MUST NOT include characters outside the set %x20-21 / %x23-5B / %x5D-7E
+  testable: true
+  ui: false
+  notes: only if push mode supported (FAPI-CIBA profile disallows push)
+- id: oidc-ciba-13-a
+  spec: OpenID CIBA Core 1.0
+  section: '13'
+  level: REQUIRED
+  role: openid_provider
+  requirement: Backchannel authentication error responses are application/json with a REQUIRED error code, using specified HTTP statuses (400 invalid_request/invalid_scope/expired_login_hint_token/unknown_user_id/unauthorized_client/missing_user_code/invalid_user_code/invalid_binding_message; 401 invalid_client; 403 access_denied).
+  quote: 'Authentication Error Responses are sent in the same format as Token Error Responses, i.e. the HTTP response body uses the application/json media type with the following parameters: error REQUIRED.'
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-13-b
+  spec: OpenID CIBA Core 1.0
+  section: '13'
+  level: MUST NOT
+  role: openid_provider
+  requirement: error_description must only contain %x20-21 / %x23-5B / %x5D-7E characters.
+  quote: Values for the "error_description" parameter MUST NOT include characters outside the set %x20-21 / %x23-5B / %x5D-7E.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-13-c
+  spec: OpenID CIBA Core 1.0
+  section: '13'
+  level: MUST NOT
+  role: openid_provider
+  requirement: error_uri must conform to URI-reference and only contain %x21 / %x23-5B / %x5D-7E.
+  quote: Values for the "error_uri" parameter MUST conform to the URI-reference syntax and thus MUST NOT include characters outside the set %x21 / %x23-5B / %x5D-7E.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-ciba-14-a
+  spec: OpenID CIBA Core 1.0
+  section: '14'
+  level: SHOULD
+  role: openid_provider
+  requirement: OP should ensure the registered backchannel_client_notification_endpoint is under the client's administrative authority.
+  quote: The OP SHOULD ensure that the "backchannel_client_notification_endpoint" configured at registration time is in the administrative authority of the Client.
+  testable: false
+  ui: false
+  notes: deployment/policy; mechanism out of scope
+- id: oidc-ciba-14-b
+  spec: OpenID CIBA Core 1.0
+  section: '14'
+  level: SHOULD
+  role: openid_provider
+  requirement: OP should accept expired id_token_hint for a reasonable period but must check it issued it and that the client is in aud (and ideally verify signature).
+  quote: The OP should ensure that it is the issuer of the token and that the Client presenting the id_token_hint is listed in the audience claim.
+  testable: true
+  ui: false
+  notes: lowercase 'should'
+- id: oidc-ciba-14-c
+  spec: OpenID CIBA Core 1.0
+  section: '14'
+  level: SHOULD
+  role: openid_provider
+  requirement: login_hint_token should be digitally signed by its issuer (OP should verify when it defines the format).
+  quote: The login_hint_token SHOULD be digitally signed by the issuer.
+  testable: false
+  ui: false
+  notes: profile-specific

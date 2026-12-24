@@ -1,0 +1,11 @@
+{
+  "name": "hekatekey-keycloak-interop",
+  "private": true,
+  "type": "module",
+  "description": "Keycloak client software run against Hekatekey's realm routes (see README.md).",
+  "dependencies": {
+    "jose": "^6",
+    "jwt-decode": "^4",
+    "openid-client": "^6"
+  }
+}

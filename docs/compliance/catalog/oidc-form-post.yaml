@@ -1,0 +1,46 @@
+spec: OAuth 2.0 Form Post Response Mode
+title: OAuth 2.0 Form Post Response Mode
+version: '1.0'
+date: '2015-04-27'
+source_url: https://openid.net/specs/oauth-v2-form-post-response-mode-1_0.html
+requirements:
+- id: oidc-form-post-2-a
+  spec: OAuth 2.0 Form Post Response Mode
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: When response_mode=form_post, the auto-submitting HTML form's action attribute must be the client's redirect_uri.
+  quote: The action attribute of the form MUST be the Client's Redirection URI.
+  testable: true
+  ui: false
+  notes: only if form_post response mode supported
+- id: oidc-form-post-2-b
+  spec: OAuth 2.0 Form Post Response Mode
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: The form_post HTML form must use method POST.
+  quote: The method of the form attribute MUST be POST.
+  testable: true
+  ui: false
+  notes: only if form_post response mode supported
+- id: oidc-form-post-2-c
+  spec: OAuth 2.0 Form Post Response Mode
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: 'The form_post response must instruct the user agent and intermediaries not to store or reuse it (e.g. Cache-Control: no-store / no-cache, Pragma: no-cache).'
+  quote: Because the Authorization Response is intended to be used only once, the Authorization Server MUST instruct the User Agent (and any intermediaries) not to store or reuse the content of the response.
+  testable: true
+  ui: false
+  notes: only if form_post response mode supported; test response headers
+- id: oidc-form-post-2-d
+  spec: OAuth 2.0 Form Post Response Mode
+  section: '2'
+  level: MAY
+  role: openid_provider
+  requirement: The AS may use any technique (e.g. onload script, submit controls) to trigger form submission.
+  quote: Any technique supported by the User Agent MAY be used to cause the submission of the form, and any form content necessary to support this MAY be included, such as submit controls and client-side scripting commands.
+  testable: true
+  ui: false
+  notes: 'optional feature: response_mode=form_post; record whether claimed (response_modes_supported)'

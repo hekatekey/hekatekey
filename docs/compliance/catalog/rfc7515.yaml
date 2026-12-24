@@ -1,0 +1,336 @@
+spec: RFC 7515
+title: JSON Web Signature (JWS)
+version: RFC 7515
+date: 2015-05
+source_url: https://www.rfc-editor.org/rfc/rfc7515.txt
+requirements:
+- id: rfc7515-4-a
+  spec: RFC 7515
+  section: '4'
+  level: MUST
+  role: jwt_issuer
+  requirement: Emit JOSE headers whose Header Parameter names are unique (no duplicate members).
+  quote: The Header Parameter names within the JOSE Header MUST be unique;
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7515-4-b
+  spec: RFC 7515
+  section: '4'
+  level: MUST
+  role: jwt_verifier
+  requirement: Reject a JWS whose JOSE header has duplicate Header Parameter names (or deterministically use only the lexically last one).
+  quote: JWS parsers MUST either reject JWSs with duplicate Header Parameter names or use a JSON parser that returns only the lexically last duplicate member name, as specified in Section 15.12 ("The JSON Object") of ECMAScript 5.1 [ECMAScript].
+  testable: true
+  ui: false
+  notes: 'Test: send a client assertion / request object / DPoP proof with duplicate ''alg'' header; expect rejection (preferred) or last-wins semantics.'
+- id: rfc7515-4-c
+  spec: RFC 7515
+  section: '4'
+  level: MUST
+  role: jwt_verifier
+  requirement: Ignore unknown, non-critical Header Parameters instead of failing.
+  quote: Unless listed as a critical Header Parameter, per Section 4.1.11, all Header Parameters not defined by this specification MUST be ignored when not understood.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7515-4.1.1-a
+  spec: RFC 7515
+  section: 4.1.1
+  level: MUST
+  role: jwt_verifier
+  requirement: Understand and process the 'alg' header; reject a JWS lacking it.
+  quote: This Header Parameter MUST be present and MUST be understood and processed by implementations.
+  testable: true
+  ui: false
+  notes: Applies to every JWS the server verifies (client assertions, request objects, DPoP proofs, software statements).
+- id: rfc7515-4.1.2-a
+  spec: RFC 7515
+  section: 4.1.2
+  level: MUST
+  role: jwt_verifier
+  requirement: If dereferencing a 'jku' URL, fetch it over TLS with server identity validation and treat the content as a JWK Set.
+  quote: The protocol used to acquire the resource MUST provide integrity protection; an HTTP GET request to retrieve the JWK Set MUST use Transport Layer Security (TLS) [RFC2818] [RFC5246]; and the identity of the server MUST be validated, as per Section 6 of RFC 6125 [RFC6125].
+  testable: true
+  ui: false
+  notes: 'Only if the verifier honours ''jku''. Security best practice: verifiers of client assertions should NOT follow attacker-supplied jku; test that jku is ignored or restricted to registered jwks_uri.'
+- id: rfc7515-4.1.2-b
+  spec: RFC 7515
+  section: 4.1.2
+  level: OPTIONAL
+  role: jwt_issuer
+  requirement: Optional JOSE key-reference headers (jku, jwk, kid, x5u, x5c, x5t, x5t#S256, typ, cty) may be emitted.
+  quote: Use of this Header Parameter is OPTIONAL.
+  testable: true
+  ui: false
+  notes: Summary entry for optional headers of Sections 4.1.2-4.1.10; test records which are emitted.
+- id: rfc7515-4.1.4-a
+  spec: RFC 7515
+  section: 4.1.4
+  level: MUST
+  role: jwt_issuer
+  requirement: When emitting 'kid', its value is a case-sensitive string.
+  quote: Its value MUST be a case-sensitive string.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7515-4.1.4-b
+  spec: RFC 7515
+  section: 4.1.4
+  level: MUST
+  role: jwt_verifier
+  requirement: Match 'kid' against JWK Set keys using case-sensitive comparison.
+  quote: Its value MUST be a case-sensitive string.
+  testable: true
+  ui: false
+  notes: 'Test: kid differing only in case must not select the key.'
+- id: rfc7515-4.1.5-a
+  spec: RFC 7515
+  section: 4.1.5
+  level: MUST
+  role: jwt_verifier
+  requirement: If dereferencing an 'x5u' URL, fetch over TLS with server identity validation.
+  quote: The protocol used to acquire the resource MUST provide integrity protection; an HTTP GET request to retrieve the certificate MUST use TLS [RFC2818] [RFC5246]; and the identity of the server MUST be validated, as per Section 6 of RFC 6125 [RFC6125].
+  testable: true
+  ui: false
+  notes: Only if x5u supported.
+- id: rfc7515-4.1.6-a
+  spec: RFC 7515
+  section: 4.1.6
+  level: MUST
+  role: jwt_issuer
+  requirement: When emitting 'x5c', the certificate for the signing key is first in the array.
+  quote: The certificate containing the public key corresponding to the key used to digitally sign the JWS MUST be the first certificate.
+  testable: true
+  ui: false
+  notes: Only if x5c emitted.
+- id: rfc7515-4.1.6-b
+  spec: RFC 7515
+  section: 4.1.6
+  level: MUST
+  role: jwt_verifier
+  requirement: When honouring 'x5c', validate the certificate chain per RFC 5280 and treat any failure as invalid.
+  quote: The recipient MUST validate the certificate chain according to RFC 5280 [RFC5280] and consider the certificate or certificate chain to be invalid if any validation failure occurs.
+  testable: true
+  ui: false
+  notes: Only if x5c supported by the verifier.
+- id: rfc7515-4.1.9-a
+  spec: RFC 7515
+  section: 4.1.9
+  level: RECOMMENDED
+  role: jwt_issuer
+  requirement: Omit the 'application/' prefix in 'typ' when no other '/' is present (e.g. 'at+jwt', 'dpop+jwt', 'logout+jwt').
+  quote: To keep messages compact in common situations, it is RECOMMENDED that producers omit an "application/" prefix of a media type value in a "typ" Header Parameter when no other '/' appears in the media type value.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7515-4.1.9-b
+  spec: RFC 7515
+  section: 4.1.9
+  level: MUST
+  role: jwt_verifier
+  requirement: When checking 'typ', treat values without '/' as if 'application/' were prepended (e.g. accept 'application/dpop+jwt' == 'dpop+jwt').
+  quote: A recipient using the media type value MUST treat it as if "application/" were prepended to any "typ" value not containing a '/'.
+  testable: true
+  ui: false
+  notes: Relevant to explicit typing checks (DPoP, JWT access tokens, logout tokens, request objects).
+- id: rfc7515-4.1.10-a
+  spec: RFC 7515
+  section: 4.1.10
+  level: MUST
+  role: jwt_verifier
+  requirement: When checking 'cty', treat values without '/' as if 'application/' were prepended.
+  quote: A recipient using the media type value MUST treat it as if "application/" were prepended to any "cty" value not containing a '/'.
+  testable: true
+  ui: false
+  notes: Relevant to nested JWT (cty=JWT) processing.
+- id: rfc7515-4.1.11-a
+  spec: RFC 7515
+  section: 4.1.11
+  level: MUST NOT
+  role: jwt_issuer
+  requirement: Never list JWS/JWA-defined names, duplicates, or absent header names in 'crit'.
+  quote: Producers MUST NOT include Header Parameter names defined by this specification or [JWA] for use with JWS, duplicate names, or names that do not occur as Header Parameter names within the JOSE Header in the "crit" list.
+  testable: true
+  ui: false
+  notes: Only if crit emitted.
+- id: rfc7515-4.1.11-b
+  spec: RFC 7515
+  section: 4.1.11
+  level: MUST NOT
+  role: jwt_issuer
+  requirement: Never emit an empty 'crit' array.
+  quote: Producers MUST NOT use the empty list "[]" as the "crit" value.
+  testable: true
+  ui: false
+  notes: Only if crit emitted.
+- id: rfc7515-4.1.11-c
+  spec: RFC 7515
+  section: 4.1.11
+  level: MUST
+  role: jwt_issuer
+  requirement: Place 'crit' only in the JWS Protected Header.
+  quote: When used, this Header Parameter MUST be integrity protected; therefore, it MUST occur only within the JWS Protected Header.
+  testable: true
+  ui: false
+  notes: Only if crit emitted.
+- id: rfc7515-4.1.11-d
+  spec: RFC 7515
+  section: 4.1.11
+  level: MUST
+  role: jwt_verifier
+  requirement: Understand and process 'crit'; reject a JWS listing a critical extension the verifier does not understand.
+  quote: This Header Parameter MUST be understood and processed by implementations.
+  testable: true
+  ui: false
+  notes: 'Test: send a JWS with crit=["x-unknown"] and x-unknown header; expect rejection.'
+- id: rfc7515-4.1.11-e
+  spec: RFC 7515
+  section: 4.1.11
+  level: MAY
+  role: jwt_verifier
+  requirement: May reject a JWS whose 'crit' lists JWS/JWA-defined names or otherwise violates crit constraints.
+  quote: Recipients MAY consider the JWS to be invalid if the critical list contains any Header Parameter names defined by this specification or [JWA] for use with JWS or if any other constraints on its use are violated.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7515-5.1-a
+  spec: RFC 7515
+  section: '5.1'
+  level: MUST
+  role: jwt_issuer
+  requirement: Always include 'alg' and set it to the algorithm actually used to sign.
+  quote: The "alg" (algorithm) Header Parameter MUST be present in the JOSE Header, with the algorithm value accurately representing the algorithm used to construct the JWS Signature.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7515-5.2-a
+  spec: RFC 7515
+  section: '5.2'
+  level: MUST
+  role: jwt_verifier
+  requirement: Treat a JWS as invalid unless at least one signature validates.
+  quote: However, in all cases, at least one JWS Signature value MUST successfully validate, or the JWS MUST be considered invalid.
+  testable: true
+  ui: false
+  notes: 'Test: tampered payload / tampered signature / signature by wrong key must be rejected.'
+- id: rfc7515-5.2-b
+  spec: RFC 7515
+  section: '5.2'
+  level: MUST
+  role: jwt_verifier
+  requirement: Validate the signature using the algorithm named in 'alg' and reject JWSs missing 'alg'.
+  quote: Validate the JWS Signature against the JWS Signing Input ASCII(BASE64URL(UTF8(JWS Protected Header)) || '.' || BASE64URL(JWS Payload)) in the manner defined for the algorithm being used, which MUST be accurately represented by the value of the "alg" (algorithm) Header Parameter, which MUST be present.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7515-5.2-c
+  spec: RFC 7515
+  section: '5.2'
+  level: MUST NOT
+  role: jwt_verifier
+  requirement: With JSON serialization, reject a JOSE header whose name appears in both protected and unprotected parts.
+  quote: When using the JWS JSON Serialization, this restriction includes that the same Header Parameter name also MUST NOT occur in distinct JSON object values that together comprise the JOSE Header.
+  testable: true
+  ui: false
+  notes: Only if JWS JSON Serialization accepted; JWTs always use compact serialization.
+- id: rfc7515-5.2-d
+  spec: RFC 7515
+  section: '5.2'
+  level: SHOULD
+  role: jwt_verifier
+  requirement: Reject JWSs signed with algorithms not on the application's allow-list, even if cryptographically valid.
+  quote: Even if a JWS can be successfully validated, unless the algorithm(s) used in the JWS are acceptable to the application, it SHOULD consider the JWS to be invalid.
+  testable: true
+  ui: false
+  notes: 'Test: HS256 signed with the RSA public key as secret (alg confusion), and ''none'', must be rejected.'
+- id: rfc7515-5.3-a
+  spec: RFC 7515
+  section: '5.3'
+  level: MUST
+  role: jwt_verifier
+  requirement: Compare JSON strings (header names/values) by exact Unicode code point equality.
+  quote: These comparison rules MUST be used for all JSON string comparisons except in cases where the definition of the member explicitly calls out that a different comparison rule is to be used for that member value.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7515-6-a
+  spec: RFC 7515
+  section: '6'
+  level: MUST
+  role: jwt_verifier
+  requirement: Only rely on key-identifying header data (jku, jwk, x5u, x5c, kid...) for trust decisions when integrity protected.
+  quote: These Header Parameters MUST be integrity protected if the information that they convey is to be utilized in a trust decision; however, if the only information used in the trust decision is a key, these parameters need not be integrity protected, since changing them in a way that causes a different key to be used will cause the validation to fail.
+  testable: true
+  ui: false
+  notes: 'Test: embedded ''jwk'' header must not be trusted as a verification key for client assertions (except where a spec, e.g. DPoP, defines it).'
+- id: rfc7515-6-b
+  spec: RFC 7515
+  section: '6'
+  level: SHOULD
+  role: jwt_issuer
+  requirement: Include enough header information (typically 'kid') to identify the signing key.
+  quote: The producer SHOULD include sufficient information in the Header Parameters to identify the key used, unless the application uses another means or convention to determine the key used.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7515-8-a
+  spec: RFC 7515
+  section: '8'
+  level: MUST
+  role: jwt_verifier
+  requirement: Implementations supporting 'jku'/'x5u' support TLS for retrieving them.
+  quote: Implementations supporting the "jku" and/or "x5u" Header Parameters MUST support TLS.
+  testable: false
+  ui: false
+  notes: deployment; only if jku/x5u supported.
+- id: rfc7515-8-b
+  spec: RFC 7515
+  section: '8'
+  level: MUST
+  role: jwt_verifier
+  requirement: Verify the TLS server certificate identity (RFC 6125) whenever TLS is used for key retrieval.
+  quote: Whenever TLS is used, the identity of the service provider encoded in the TLS server certificate MUST be verified using the procedures described in Section 6 of RFC 6125 [RFC6125].
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc7515-10.6-a
+  spec: RFC 7515
+  section: '10.6'
+  level: MUST
+  role: jwt_verifier
+  requirement: When using libraries with embedded algorithm info (e.g. DigestInfo), ensure it matches 'alg'.
+  quote: When using such libraries, as part of the algorithm validation performed, implementations MUST ensure that the algorithm information encoded in the signature corresponds to that specified with the "alg" Header Parameter.
+  testable: true
+  ui: false
+  notes: 'Test: RS256 header with RS384-encoded DigestInfo signature must be rejected.'
+- id: rfc7515-10.12-a
+  spec: RFC 7515
+  section: '10.12'
+  level: MUST
+  role: jwt_verifier
+  requirement: Reject JOSE headers/payloads that are not strictly valid RFC 7159 JSON.
+  quote: In particular, any JSON inputs not conforming to the JSON-text syntax defined in RFC 7159 MUST be rejected in their entirety by JSON parsers.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7515-10.12-b
+  spec: RFC 7515
+  section: '10.12'
+  level: MUST
+  role: jwt_verifier
+  requirement: Reject JWSs whose JSON contains trailing data after a valid JSON value (e.g. '{"a":1}ABCD').
+  quote: Implementations MUST consider JWSs containing such input to be invalid.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7515-10.13-a
+  spec: RFC 7515
+  section: '10.13'
+  level: SHOULD
+  role: jwt_verifier
+  requirement: Preserve and correctly compare non-BMP characters; if impossible, reject such input.
+  quote: Ideally, JWS implementations SHOULD ensure that characters outside the Basic Multilingual Plane are preserved and compared correctly; alternatively, if this is not possible due to these characters exercising limitations present in the underlying JSON implementation, then input containing them MUST be rejected.
+  testable: true
+  ui: false
+  notes: Contains conditional MUST.

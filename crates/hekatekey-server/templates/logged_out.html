@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}{% if cancelled %}{{ t["logout.cancelled_title"] }}{% else %}{{ t["logout.done_title"] }}{% endif %}{% endblock %}
+{% block content %}
+<div id="logged-out" class="ws-logged-out{% if cancelled %} ws-logout-cancelled{% endif %}">
+  <div class="ws-status-icon ws-status-done" aria-hidden="true">✓</div>
+  {% if cancelled %}
+  <h1 class="ws-title">{{ t["logout.cancelled_heading"] }}</h1>
+  <p class="ws-subtitle">{{ t["logout.cancelled_help"] }}</p>
+  {% else %}
+  <h1 class="ws-title">{{ t["logout.done_heading"] }}</h1>
+  <p class="ws-subtitle">{{ t["logout.done_help"] }}</p>
+  {% endif %}
+  {% if problem %}<div class="ws-alert" role="alert" id="logout-problem">{{ problem }}</div>{% endif %}
+</div>
+{% endblock %}

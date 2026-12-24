@@ -1,0 +1,216 @@
+spec: OpenID Connect RP-Initiated Logout 1.0
+title: OpenID Connect RP-Initiated Logout 1.0
+version: '1.0'
+date: '2022-09-12'
+source_url: https://openid.net/specs/openid-connect-rpinitiated-1_0.html
+requirements:
+- id: oidc-rp-initiated-logout-2-a
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: When both client_id and id_token_hint are sent to the logout endpoint, the OP must verify client_id matches the ID Token's client (aud/azp) and reject mismatches.
+  quote: When both client_id and id_token_hint are present, the OP MUST verify that the Client Identifier matches the one used when issuing the ID Token.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-rp-initiated-logout-2-b
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: The OP must only honor a post_logout_redirect_uri that was previously registered for the client (via post_logout_redirect_uris or another mechanism).
+  quote: The value MUST have been previously registered with the OP, either using the post_logout_redirect_uris Registration parameter or via another mechanism.
+  testable: true
+  ui: false
+  notes: OP enforcement of client requirement; see also 3-b exact match
+- id: oidc-rp-initiated-logout-2-c
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '2'
+  level: SHOULD NOT
+  role: openid_provider
+  requirement: Unsupported ui_locales values on the logout request should not cause an error.
+  quote: An error SHOULD NOT result if some or all of the requested locales are not supported by the OpenID Provider.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-rp-initiated-logout-2-d
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: The logout endpoint must accept both HTTP GET (query) and HTTP POST (form-encoded) requests.
+  quote: OpenID Providers MUST support the use of the HTTP GET and POST methods defined in RFC 7231
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-rp-initiated-logout-2-e
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: When id_token_hint is present, the OP must validate that it issued that ID Token (iss and signature) and reject foreign tokens.
+  quote: When an id_token_hint parameter is present, the OP MUST validate that it was the issuer of the ID Token.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-rp-initiated-logout-2-f
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '2'
+  level: SHOULD
+  role: openid_provider
+  requirement: The OP should accept an expired id_token_hint when the RP (aud/sid) has a current or recent session.
+  quote: The OP SHOULD accept ID Tokens when the RP identified by the ID Token's aud claim and/or sid claim has a current session or had a recent session at the OP, even when the exp time has passed.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-rp-initiated-logout-2-g
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '2'
+  level: SHOULD
+  role: openid_provider
+  requirement: If the id_token_hint's sid does not match a current or recent session, the OP should treat the request as suspect (and may decline it).
+  quote: If the ID Token's sid claim does not correspond to the RP's current session or a recent session at the OP, the OP SHOULD treat the logout request as suspect, and MAY decline to act upon it.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-rp-initiated-logout-2-h
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '2'
+  level: SHOULD
+  role: openid_provider
+  requirement: At the logout endpoint the OP should ask the End-User whether to also log out of the OP.
+  quote: At the Logout Endpoint, the OP SHOULD ask the End-User whether to log out of the OP as well.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-rp-initiated-logout-2-i
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: The OP must prompt the End-User for logout confirmation when id_token_hint is absent or doesn't belong to the current OP session/user (no silent logout).
+  quote: Furthermore, the OP MUST ask the End-User this question if an id_token_hint was not provided or if the supplied ID Token does not belong to the current OP session with the RP and/or currently logged in End-User.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-rp-initiated-logout-2-j
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '2'
+  level: MUST
+  role: openid_provider
+  requirement: If the End-User confirms logout, the OP must terminate the End-User's OP session (and notify RPs via registered logout mechanisms).
+  quote: If the End-User says "yes", then the OP MUST log out the End-User.
+  testable: true
+  ui: true
+  notes: verify OP session cookie invalidated and front/back-channel notifications sent to logged-in RPs, including the initiating RP, before post-logout redirect
+- id: oidc-rp-initiated-logout-2-k
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '2'
+  level: MAY
+  role: openid_provider
+  requirement: 'Optional logout request parameters: OP may honor logout_hint, state (echoed on post-logout redirect), ui_locales; may accept http post_logout_redirect_uri for confidential clients.'
+  quote: The value and meaning of this parameter is left up to the OP's discretion.
+  testable: true
+  ui: false
+  notes: 'optional features: logout_hint, state echo, ui_locales, http redirect URIs for confidential clients; state MUST be echoed if feature claimed (non-normative ''passes this value back'')'
+- id: oidc-rp-initiated-logout-2.1-a
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '2.1'
+  level: MUST
+  role: openid_provider
+  requirement: When RP-Initiated Logout and Discovery are supported, the discovery document must include end_session_endpoint.
+  quote: 'This OpenID Provider Metadata parameter MUST be included in the Server''s discovery responses when RP-Initiated Logout and Discovery are supported:'
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-rp-initiated-logout-2.1-b
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '2.1'
+  level: REQUIRED
+  role: openid_provider
+  requirement: end_session_endpoint metadata value is REQUIRED (URL at the OP for RP logout redirects).
+  quote: end_session_endpoint REQUIRED. URL at the OP to which an RP can perform a redirect to request that the End-User be logged out at the OP.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-rp-initiated-logout-2.1-c
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '2.1'
+  level: MUST
+  role: openid_provider
+  requirement: end_session_endpoint must use the https scheme.
+  quote: This URL MUST use the https scheme and MAY contain port, path, and query parameter components.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-rp-initiated-logout-3-a
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '3'
+  level: MUST NOT
+  role: openid_provider
+  requirement: Without id_token_hint, the OP must not perform post-logout redirection unless it has other means of confirming the redirect target's legitimacy (e.g. client_id + registered URI).
+  quote: if it is not supplied with post_logout_redirect_uri, the OP MUST NOT perform post-logout redirection unless the OP has other means of confirming the legitimacy of the post-logout redirection target.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-rp-initiated-logout-3-b
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '3'
+  level: MUST NOT
+  role: openid_provider
+  requirement: The OP must not redirect to a post_logout_redirect_uri that does not exactly match a registered post_logout_redirect_uris value.
+  quote: The OP also MUST NOT perform post-logout redirection if the post_logout_redirect_uri value supplied does not exactly match one of the previously registered post_logout_redirect_uris values.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-rp-initiated-logout-3.1-a
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '3.1'
+  level: OPTIONAL
+  role: openid_provider
+  requirement: OP accepts post_logout_redirect_uris client metadata in Dynamic Registration.
+  quote: post_logout_redirect_uris OPTIONAL.
+  testable: true
+  ui: false
+  notes: 'only if Dynamic Registration supported; OP enforcement: SHOULD be https, http only for confidential clients if OP allows'
+- id: oidc-rp-initiated-logout-4-a
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '4'
+  level: MUST
+  role: openid_provider
+  requirement: If any validation fails, the OP must abort operations depending on the invalid information and must not use it.
+  quote: If any of the validation procedures defined in this specification fail, any operations requiring the information that failed to correctly validate MUST be aborted and the information that failed to validate MUST NOT be used.
+  testable: true
+  ui: false
+  notes: ''
+- id: oidc-rp-initiated-logout-4-b
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '4'
+  level: MUST NOT
+  role: openid_provider
+  requirement: When the logout request has errors, the OP must not redirect to the RP.
+  quote: when the OP detects errors in the RP-Initiated Logout request, the OP MUST not perform post-logout redirection to an RP.
+  testable: true
+  ui: false
+  notes: spec text uses lowercase 'MUST not'; treated as MUST NOT
+- id: oidc-rp-initiated-logout-4-c
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '4'
+  level: MAY
+  role: openid_provider
+  requirement: On logout request errors the OP may display an error page and may ask the End-User whether to log out of the OP.
+  quote: It MAY display an error message. It MAY ask the End-User whether to log out of the OP.
+  testable: true
+  ui: true
+  notes: ''
+- id: oidc-rp-initiated-logout-5-a
+  spec: OpenID Connect RP-Initiated Logout 1.0
+  section: '5'
+  level: MUST
+  role: openid_provider
+  requirement: An OP implementing RP-Initiated Logout must implement all REQUIRED/MUST features of the spec.
+  quote: All of these Relying Parties and OpenID Providers MUST implement the features that are listed in this specification as being "REQUIRED" or are described with a "MUST".
+  testable: false
+  ui: false
+  notes: umbrella conformance statement; covered by the other entries

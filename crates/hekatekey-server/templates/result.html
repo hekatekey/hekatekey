@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block title %}{{ t["result.title"] }}{% endblock %}
+{% block content %}
+<div class="ws-result-icon ws-result-{{ result.outcome }}" aria-hidden="true">{% if result.outcome == "approved" %}✓{% else %}!{% endif %}</div>
+<h1 class="ws-title" id="result" data-outcome="{{ result.outcome }}">{{ t["result." ~ result.kind ~ "." ~ result.outcome ~ ".heading"] }}</h1>
+<p class="ws-subtitle">{{ t["result." ~ result.kind ~ "." ~ result.outcome] }}</p>
+{% if client.name %}<p class="ws-note">{{ client.name }}</p>{% endif %}
+{% endblock %}

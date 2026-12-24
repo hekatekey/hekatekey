@@ -1,0 +1,397 @@
+# Which specifications hekatekey claims to implement, checked by
+# scripts/rfc_coverage.py against docs/compliance/catalog/.
+#
+# A spec is added here only when its implementation lands. From then on every
+# testable MUST-class requirement of it needs a passing test tagged
+# `// req: <id>`, or a waiver below with the reason it does not apply.
+claimed_specs:
+  - rfc7591
+  - rfc7592
+  - oidc-registration
+  - cimd
+  - rfc7523
+  - rfc9101
+  - rfc6749
+  - oauth-2.1
+  - rfc7636
+  - rfc8252
+  - rfc8707
+  - rfc9207
+  - rfc9068
+  - rfc8414
+  - oidc-core
+  - oidc-discovery
+  - oidc-form-post
+  - rfc7515
+  - rfc7517
+  - rfc7518
+  - rfc7519
+  - rfc7638
+  - rfc9449
+  - rfc8693
+  - rfc9728
+  - rfc6750
+  - rfc7662
+  - rfc7009
+  - rfc9700
+  - rfc7643
+  - rfc7644
+  - rfc9470
+  - rfc8417
+  - ssf
+  - caep
+  - rfc8705
+  - rfc8628
+  - oidc-ciba
+  - rfc9396
+  - rfc9126
+  - jarm
+  - rfc9701
+  - fapi2-sp
+  - fapi2-ms
+  - oidc-rp-initiated-logout
+  - oidc-backchannel-logout
+  - oidc-frontchannel-logout
+  - oidc-session-management
+
+# Target for the first certifiable release (added as each lands):
+#   rfc6749 rfc6750 rfc7009 rfc7636 rfc7662 rfc8252 rfc8414 rfc8707 rfc9068
+#   rfc9207 rfc7591 rfc7592 rfc7523 cimd oauth-2.1 rfc9700 rfc7515 rfc7517
+#   rfc7518 rfc7519 rfc7638 rfc6238 oidc-core oidc-discovery oidc-registration
+#   oidc-form-post oidc-rp-initiated-logout oidc-backchannel-logout
+#   oidc-frontchannel-logout rfc8628 rfc8693 rfc9449 rfc9728 rfc9126 rfc9101
+#   rfc9396 rfc8705 oidc-ciba rfc8417 ssf caep rfc7643 rfc7644
+
+# id: reason. Use for requirements that are out of scope by design (e.g. the
+# implicit grant, excluded by OAuth 2.1) or satisfied by deployment, not code.
+waivers:
+  # RFC 7592
+  rfc7592-2.3-d: >-
+    Conditional on DELETE being unsupported. DELETE /oauth/register/{client_id}
+    is implemented (registration_e2e: deleting_a_client_invalidates_everything_about_it);
+    other unsupported methods answer 405 (same test, PATCH).
+  rfc9101-6.1-a: >-
+    Encrypted request objects are not supported and not advertised (no
+    request_object_encryption_alg/enc_values_supported; registration refuses
+    request_object_encryption_alg). A JWE request object is refused with
+    invalid_request_object (request_object tests
+    encrypted_request_objects_are_refused_as_invalid).
+
+  # ── OAuth 2.0 / OAuth 2.1 / OpenID Connect provider (authorization wave) ──
+  # Implicit grant and implicit/hybrid OpenID Connect flows: out of scope.
+  # OAuth 2.1 removes the implicit grant, and this server answers every
+  # response_type but `code` with unsupported_response_type (oidc_e2e:
+  # request_errors_go_back_to_the_client_with_state_and_iss). No ID token
+  # or access token is ever returned from the authorization endpoint.
+  rfc6749-4.2.1-a: Implicit grant excluded by OAuth 2.1 (§1.1, §10.1); response_type=token is refused.
+  rfc6749-4.2.2-a: Implicit grant excluded by OAuth 2.1; no token is returned from the authorization endpoint.
+  rfc6749-4.2.2-b: Implicit grant excluded by OAuth 2.1.
+  rfc6749-4.2.2-d: Implicit grant excluded by OAuth 2.1.
+  rfc6749-4.2.2-e: Implicit grant excluded by OAuth 2.1.
+  rfc6749-4.2.2-f: Implicit grant excluded by OAuth 2.1.
+  rfc6749-4.2.2.1-a: Implicit grant excluded by OAuth 2.1 (the code flow's rule, 4.1.2.1-b, is tested).
+  rfc6749-4.2.2.1-b: Implicit grant excluded by OAuth 2.1.
+  rfc6749-4.2.2.1-c: Implicit grant excluded by OAuth 2.1 (the code flow's charset rule is tested).
+  rfc6749-4.2.2.1-d: Implicit grant excluded by OAuth 2.1 (the code flow's charset rule is tested).
+  rfc6749-4.2.2.1-e: Implicit grant excluded by OAuth 2.1; error_uri is never sent.
+  rfc6749-4.2.2.1-f: Implicit grant excluded by OAuth 2.1.
+  oidc-core-3.2.2.1-a: Implicit flow out of scope (excluded by OAuth 2.1); only response_type=code is served.
+  oidc-core-3.2.2.1-b: Implicit flow out of scope (excluded by OAuth 2.1).
+  oidc-core-3.2.2.5-a: Implicit flow out of scope (excluded by OAuth 2.1).
+  oidc-core-3.2.2.5-b: Implicit flow out of scope (excluded by OAuth 2.1).
+  oidc-core-3.2.2.5-c: Implicit flow out of scope (excluded by OAuth 2.1).
+  oidc-core-3.2.2.6-a: Implicit flow out of scope; errors go to the query or form_post (tested).
+  oidc-core-3.2.2.10-a: Implicit flow out of scope (excluded by OAuth 2.1).
+  oidc-core-3.2.2.10-b: Implicit flow out of scope; no access token from the authorization endpoint.
+  oidc-core-3.3.2.1-a: Hybrid flow out of scope (response types with id_token/token are refused).
+  oidc-core-3.3.2.6-a: Hybrid flow out of scope.
+  oidc-core-3.3.2.11-a: Hybrid flow out of scope; no ID token from the authorization endpoint.
+  oidc-core-3.3.2.11-b: Hybrid flow out of scope.
+  oidc-core-3.3.2.11-c: Hybrid flow out of scope; c_hash is computed correctly (oidc unit tests) but never needed.
+  oidc-core-3.3.3.6-a: Hybrid flow out of scope.
+  rfc9207-2.4-a: No ID token is ever returned from the authorization endpoint (code flow only).
+  oidc-core-15.2-b: >-
+    Dynamic OP profile item excluded by OAuth 2.1 (id_token and id_token token
+    response types are implicit-flow). Every other Dynamic OP feature
+    (discovery, registration, UserInfo, bare JWKs, request_uri) is implemented
+    and tested (oidc_e2e: a_dynamically_registered_client_discovers_registers_and_signs_in).
+  oidc-discovery-3-q: Implicit response types excluded by OAuth 2.1 (see oidc-core-15.2-b).
+  oidc-discovery-3-t: The implicit grant is excluded by OAuth 2.1 (see oidc-core-15.2-b).
+  # Resource owner password credentials: removed by OAuth 2.1 (§1.1) and
+  # RFC 9700 §2.4; grant_type=password is unsupported_grant_type.
+  rfc6749-4.3.2-a: ROPC grant excluded by OAuth 2.1 and RFC 9700 §2.4 (not offered).
+  rfc6749-4.3.2-b: ROPC grant excluded by OAuth 2.1 and RFC 9700 §2.4 (not offered).
+  rfc6749-4.3.2-c: ROPC grant excluded by OAuth 2.1 and RFC 9700 §2.4 (not offered).
+  rfc6749-4.3.2-d: ROPC grant excluded by OAuth 2.1 and RFC 9700 §2.4 (not offered).
+  rfc6749-4.3.2-e: ROPC grant excluded by OAuth 2.1 and RFC 9700 §2.4 (not offered).
+  rfc6749-4.3.2-f: ROPC grant excluded by OAuth 2.1 and RFC 9700 §2.4 (not offered).
+  rfc6749-4.3.2-g: ROPC grant excluded by OAuth 2.1 and RFC 9700 §2.4 (not offered).
+  rfc6749-4.3.2-h: ROPC grant excluded by OAuth 2.1 and RFC 9700 §2.4 (not offered).
+  # error_uri: never sent by any endpoint.
+  rfc6749-4.1.2.1-g: No error response carries error_uri.
+  oauth-2.1-5.3.1-l: No WWW-Authenticate challenge carries error_uri.
+  # PKCE exception (OAuth 2.1 §7.5.1.1).
+  oauth-2.1-4.1.3-k: >-
+    Contradicts §7.5.1.1, which this server applies: a confidential client
+    making an OpenID Connect request with a nonce (or registered by an
+    operator with requirePkce=false) may omit PKCE, and its code is redeemed
+    without a verifier. Every other code requires one, and a verifier sent
+    for a code issued without a challenge is refused (oidc_e2e:
+    codes_are_single_use_short_lived_and_bound_to_client_redirect_and_verifier).
+  oauth-2.1-4.3.1-i: Refresh tokens are opaque random references (256 bits, stored hashed); they encode no grant.
+  # Encryption (JWE): not implemented and not advertised. Registration
+  # refuses id_token/userinfo/request_object encryption metadata, and a JWE
+  # request object is refused as invalid_request_object.
+  oauth-2.1-7.1.1.2-a: >-
+    Access tokens carry no information the client must not see (ids, scopes,
+    organization, role); JWE access tokens are not produced.
+  oidc-core-2-v: JWE is not implemented; ID tokens are signed only.
+  oidc-core-5.3.2-m: JWE is not implemented; UserInfo is JSON or a signed JWT.
+  oidc-core-6.1-f: JWE request objects are not supported (refused).
+  oidc-core-6.3.1-a: JWE request objects are not supported (refused as invalid_request_object).
+  oidc-core-6.3.1-b: JWE request objects are not supported.
+  oidc-core-6.3.1-c: JWE request objects are not supported; they are refused with an error.
+  oidc-core-10-a: Nothing is both signed and encrypted (no JWE).
+  oidc-core-10.2-a: No encryption is performed (no JWE).
+  oidc-core-10.2-b: No encryption is performed (no JWE).
+  oidc-core-10.2-c: No encryption is performed (no JWE).
+  oidc-core-10.2-d: No encryption is performed (no JWE).
+  oidc-core-10.2-e: No encryption is performed (no JWE).
+  oidc-core-10.2-f: No encryption is performed (no JWE).
+  oidc-core-10.2-g: No encryption is performed (no JWE).
+  rfc7518-4.2-a: JWE (RSA1_5) is not implemented.
+  rfc7518-4.3-a: JWE (RSA-OAEP) is not implemented.
+  rfc7518-4.6-a: JWE (ECDH-ES) is not implemented.
+  rfc7518-4.6-b: JWE (ECDH-ES) is not implemented.
+  rfc7518-4.6-c: JWE (ECDH-ES) is not implemented.
+  rfc7518-4.6.1.1-a: JWE (ECDH-ES) is not implemented.
+  rfc7518-4.6.1.1-b: JWE (ECDH-ES) is not implemented.
+  rfc7518-4.6.1.1-d: JWE (ECDH-ES) is not implemented.
+  rfc7518-4.6.2-a: JWE (ECDH-ES) is not implemented.
+  rfc7518-4.7-a: JWE key wrapping (AxxxGCMKW) is not implemented.
+  rfc7518-4.7-b: JWE key wrapping (AxxxGCMKW) is not implemented.
+  rfc7518-4.7.1.1-a: JWE key wrapping (AxxxGCMKW) is not implemented.
+  rfc7518-4.7.1.2-a: JWE key wrapping (AxxxGCMKW) is not implemented.
+  rfc7518-5.1-a: JWE content encryption is not implemented.
+  rfc7518-5.2.2.1-a: JWE content encryption is not implemented.
+  rfc7518-5.3-a: JWE content encryption is not implemented.
+  rfc7518-5.3-b: JWE content encryption is not implemented.
+  rfc7518-8.4-b: >-
+    Concerns JWE AES-GCM, which is not implemented. (The AES-GCM envelope of
+    signing keys at rest draws a fresh random 96-bit nonce per encryption.)
+  rfc7519-5.2-b: No nested (signed-then-encrypted) JWTs are produced.
+  rfc7519-8-d: Encryption is not supported, so the conditional list does not apply.
+  # Symmetric (HS*) ID tokens and unsecured JWTs.
+  oidc-core-3.1.3.7-d: >-
+    ID tokens are never MAC-signed: registration refuses HS* for
+    id_token_signed_response_alg (oidc_e2e: registration_records_client_types_and_native_apps_are_public).
+  rfc7519-8-a: >-
+    HS256 is implemented (client_secret_jwt assertions and request objects,
+    tested); 'none' is deliberately neither produced nor accepted (OpenID
+    Connect Core §2, RFC 9068 §2.1, RFC 8725 §3.1).
+  rfc7518-3.6-a: Unsecured JWS ('none') is not supported at all.
+  # Certificates and key URLs in JOSE headers and JWKs: not used.
+  rfc7515-4.1.2-a: "'jku' is never dereferenced (ignored; keys come only from the published JWKS or the client registration)."
+  rfc7515-4.1.5-a: "'x5u' is never dereferenced."
+  rfc7515-4.1.6-a: "'x5c' is never emitted."
+  rfc7515-4.1.6-b: "'x5c' is never honoured."
+  rfc7515-4.1.10-a: "'cty' is never emitted and no nested JWT is processed."
+  rfc7515-5.2-c: Only the JWS Compact Serialization is produced and accepted (no JSON serialization).
+  rfc7517-4.3-a: "'key_ops' is never published (keys carry use=sig)."
+  rfc7517-4.3-d: "'key_ops' is never published."
+  rfc7517-4.6-a: "'x5u' is never published."
+  rfc7517-4.6-b: "'x5u' is never published."
+  rfc7517-4.6-d: "'x5u' is never published."
+  rfc7517-4.7-a: "'x5c' is never published."
+  rfc7517-4.7-b: "'x5c' is never published."
+  rfc7517-4.7-c: "'x5c' is never published."
+  rfc7517-4.8-a: "'x5t' is never published."
+  rfc7517-4.9-a: "'x5t#S256' is never published."
+  oidc-discovery-3-j: "'x5c' is never published; keys are bare."
+  # Not offered.
+  rfc8414-2.1-b: signed_metadata is not published.
+  oidc-discovery-2-d: WebFinger issuer discovery (optional, OIDC Discovery §2) is not offered; clients start from the issuer URL.
+  oidc-discovery-2-e: WebFinger issuer discovery is not offered (the issuer itself must be https, tested in settings).
+  oidc-core-5.6.2-a: Aggregated claims are not produced (claim_types_supported is normal only).
+  oidc-core-5.6.2-b: Distributed claims are not produced (claim_types_supported is normal only).
+  oidc-core-5.1-c: >-
+    The OP cannot know what a URL points to without fetching it; picture is
+    validated as an absolute https URL (profile tests) and its content is the
+    account holder's responsibility.
+  rfc9068-3-b: >-
+    Scopes come from one deployment-wide catalog, so a scope means the same at
+    every resource; a token for several resources carries no per-resource
+    ambiguity. Resource indicators are validated against the registry.
+  # Request objects: RFC 9101 governs (this server implements JAR).
+  oidc-core-6.1-b: >-
+    RFC 9101 §5/§6.3 supersedes: only the request object's parameters are
+    used; client_id must match the request's (checked, invalid_request) and
+    response_type comes from the object (oidc_e2e:
+    a_signed_request_object_replaces_the_query_parameters).
+  oidc-core-6.1-c: RFC 9101 §6.3 supersedes; scope is taken from the request object.
+  oidc-core-6.2-b: RFC 9101 §6.3 supersedes (see oidc-core-6.1-b).
+  # Transport security: TLS is terminated by the deployment's proxy.
+  oidc-core-3.1.2-a: "Deployment: TLS is terminated by the operator's proxy; the issuer (and every endpoint URL) must be https except on loopback (settings validation, tested)."
+  oidc-core-3.1.3-a: "Deployment: TLS is terminated by the operator's proxy (see oidc-core-3.1.2-a)."
+  oidc-core-5.3-a: "Deployment: TLS is terminated by the operator's proxy (see oidc-core-3.1.2-a)."
+  oidc-core-16.17-a: "Deployment: inbound TLS is the proxy's; outbound fetches use rustls with certificate checks (fetch_e2e)."
+  oidc-core-16.17-c: "Deployment: cipher suites of inbound TLS are the proxy's; outbound rustls offers only AEAD suites."
+  rfc8414-6.1-a: "Deployment: TLS (1.2+) is terminated by the operator's proxy."
+
+  # RFC 6750 (the resource-server side is hekatekey-resource and this
+  # server's own API; both read only the Authorization header)
+  rfc6750-2.2-b: >-
+    Conditional on supporting the form-encoded body method, which neither
+    hekatekey-resource nor this server's API does: only the Authorization
+    header is read (hekatekey-resource credentials.rs), so a body
+    access_token is never accepted, on GET or otherwise.
+  rfc6750-2.2-c: >-
+    Conditional on supporting the form-encoded body method (see
+    rfc6750-2.2-b): a body access_token is never accepted.
+  rfc6750-5.2-e: >-
+    Conditional on token contents that must be hidden from the client.
+    Access tokens carry only identifiers the client may see (subject,
+    organization, client, scope, role, agent, act), so they are signed JWTs
+    and not encrypted; JWE access tokens are not offered.
+  # RFC 7662
+  rfc7662-4-j: >-
+    TLS is terminated by the deployment's reverse proxy (hekatekey speaks HTTP
+    to it) or, with `hekatekey serve --tls-cert`, by rustls, which offers only
+    TLS 1.2 and 1.3; either way the protocol version on the introspection
+    endpoint is a property of the deployment, probed by the conformance
+    harness.
+  # RFC 9126
+  rfc9126-3-b: >-
+    Encrypted request objects are not supported (see rfc9101-6.1-a): a JWE
+    pushed as `request` is refused with invalid_request_object, like one at
+    the authorization endpoint (request_object tests
+    encrypted_request_objects_are_refused_as_invalid; par_e2e pushes through
+    the same verifier).
+  # JARM
+  jarm-3-d: >-
+    Conditional on encrypting authorization responses, which this server
+    does not offer: authorization_encryption_alg_values_supported is not
+    published and registration refuses authorization_encrypted_response_alg
+    and _enc (jarm_e2e: the_clients_algorithm_signs_and_the_metadata_says_so).
+  # RFC 9701
+  rfc9701-5-k: >-
+    Conditional on encrypting introspection responses, which this server
+    does not offer (no introspection_encryption_* metadata; registration
+    refuses introspection_encrypted_response_alg and _enc): every JWT
+    response is signed only (introspection_jwt_e2e).
+  rfc9701-6-b: >-
+    Conditional on supporting introspection response encryption; not
+    offered (see rfc9701-5-k).
+  # FAPI 2.0 Security Profile
+  fapi2-sp-5.4.1-a: >-
+    RFC 8725 is a set of practices, each covered where it applies by the
+    JOSE catalogs and their tests: explicitly typed JWTs (at+jwt,
+    token-introspection+jwt, dpop+jwt, oauth-authz-req+jwt), per-key
+    algorithm allowlists, `none` and HS* never accepted for asymmetric
+    keys (rfc7518/rfc7519/rfc9068 tests), issuer and audience checks on
+    every JWT verified (client_assertion, request_object, token tests),
+    and FAPI clients held to PS256, ES256 and EdDSA (fapi_e2e).
+  # RFC 9728
+  rfc9728-2-d: >-
+    Conditional on the resource publishing a jwks_uri. hekatekey-resource
+    publishes none (a resource server signs nothing), so there is no key set
+    whose keys could lack `use`.
+  rfc9728-2.2-b: >-
+    Conditional on signed_metadata, which is optional (RFC 9728 §2.2) and not
+    produced.
+  rfc9728-7.1-a: >-
+    TLS for the metadata endpoint is the resource deployment's own;
+    hekatekey-resource refuses non-https resource identifiers except on a
+    loopback host for development (metadata::is_valid_resource).
+  # RFC 9700 — refresh tokens
+  rfc9700-4.14.2-d: >-
+    Conditional on refresh tokens that encode their grant. Hekatekey refresh
+    tokens are opaque 256-bit random values stored only as SHA-256 hashes
+    (hekatekey_identity::refresh); the grant lives server-side, and a modified
+    value is simply unknown (invalid_grant).
+  # RFC 7643 / RFC 7644 (SCIM). The service provider serves User (with the
+  # enterprise extension) and Group; see docs/scim.md.
+  rfc7643-6-f: >-
+    Conditional on a required schema extension. The only extension served,
+    the enterprise User extension, is optional (/ResourceTypes/User lists it
+    with required=false; schema tests resource_types_name_their_schema_and_extensions
+    and resource_types_and_schemas_describe_what_is_served).
+  rfc7644-3.5.1-c: >-
+    Conditional on single-valued immutable attributes, which the served
+    schemas do not define. The only immutable attributes are the value, $ref
+    and type of each Group member; a PUT replaces the set of members (members
+    itself is readWrite) rather than changing an existing member's value, and
+    changing one through PATCH is refused with mutability (patch tests
+    required_and_read_only_attributes_cannot_be_removed_or_written, groups e2e
+    members_change_by_put_and_patch_and_show_on_the_users).
+  rfc7644-3.5.1-d: >-
+    Same as rfc7644-3.5.1-c: there is no single-valued immutable attribute to
+    set on a PUT; members' immutable sub-attributes are set when the member is
+    added.
+  rfc7644-3.11-c: >-
+    Conditional on /Me being supported. It is not: provisioning credentials
+    (SCIM tokens, API keys, access tokens) do not act as a User resource, and
+    every request to /Me answers 501 (protocol e2e me_is_not_implemented).
+  # RFC 8417 (Security Event Tokens)
+  rfc8417-2.4-a: >-
+    Conditional on unsigned SETs. This transmitter never emits one: every SET
+    is signed RS256 before it is queued for delivery (set tests
+    sets_are_signed_and_explicitly_typed; ssf_e2e verifies every delivered
+    SET's signature against the published key set).
+  # OpenID Shared Signals Framework 1.0
+  ssf-8.1.1-o: >-
+    Conditional on an inactivity_timeout. This transmitter does not advertise
+    inactivity_timeout and never pauses, disables or deletes a stream for
+    inactivity, so there is no timer to restart.
+  ssf-8.1.1-p: >-
+    Conditional on inactivity handling (see ssf-8.1.1-o), which this
+    transmitter does not do. Status changes it does make on its own (an
+    administrator's, POST /admin/organizations/{id}/ssf/streams/{id}/status)
+    are announced with a stream-updated event (ssf_e2e
+    an_administrator_pausing_a_stream_announces_it_and_holds_events).
+  ssf-8.1.2.2-b: >-
+    Conditional on a transmitter that cannot decide a status update at once.
+    This one always applies a receiver's status update synchronously and
+    answers 200 with the new status (ssf_e2e
+    a_receiver_reads_and_changes_its_stream_status).
+  # OpenID CAEP 1.0: event types this server does not produce. They are not
+  # in events_supported, so no stream ever delivers them.
+  caep-3.5.1-a: >-
+    device-compliance-change is not produced: hekatekey keeps no device
+    inventory or compliance state, and does not advertise the event type.
+  caep-3.5.1-b: >-
+    device-compliance-change is not produced (see caep-3.5.1-a).
+  caep-3.5.1-c: >-
+    device-compliance-change is not produced (see caep-3.5.1-a).
+  caep-3.8.1-b: >-
+    risk-level-change is not produced: hekatekey computes no risk score, and
+    does not advertise the event type.
+  caep-3.8.1-c: >-
+    risk-level-change is not produced (see caep-3.8.1-b).
+  caep-3.8.1-d: >-
+    risk-level-change is not produced (see caep-3.8.1-b).
+  # OpenID Connect CIBA Core 1.0
+  oidc-ciba-13-c: >-
+    No backchannel authentication error response carries error_uri (the
+    same rule as every other endpoint, see rfc6749-4.1.2.1-g); errors are
+    {error, error_description} only (ciba_e2e
+    requests_are_validated_and_errors_are_json).
+  # OpenID Connect Back-Channel Logout 1.0
+  oidc-backchannel-logout-2.4-m: >-
+    Conditional on encrypted Logout Tokens (§2.4 MAY). Logout Tokens are
+    signed only, like ID tokens: JWE is not implemented, and registration
+    refuses id_token_encrypted_response_alg.
+  # OpenID Connect Session Management 1.0
+  oidc-session-management-2-b: >-
+    Authentication error responses carry no session_state: an error often
+    answers a browser without a session (prompt=none, login_required), so
+    there is no session whose state the RP could monitor, and a value would
+    only add something to probe. Successful responses always carry it
+    (logout_e2e: authentication_responses_carry_a_session_state_that_follows_the_session).
+  oidc-session-management-3.2-i: >-
+    Conditional on session states in error responses, which are not
+    returned (see oidc-session-management-2-b). Every session state that is
+    returned is salted with 16 random bytes.
+  oidc-session-management-3.2-l: >-
+    Conditional on session states in error responses (see
+    oidc-session-management-2-b).

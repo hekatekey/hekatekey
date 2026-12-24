@@ -1,0 +1,206 @@
+spec: RFC 9396
+title: OAuth 2.0 Rich Authorization Requests
+version: RFC 9396
+date: 2023-05
+source_url: https://www.rfc-editor.org/rfc/rfc9396.txt
+requirements:
+- id: rfc9396-2-a
+  spec: RFC 9396
+  section: '2'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Reject authorization_details objects that lack the type field.
+  quote: The value is unique for the described API in the context of the AS. This field is REQUIRED.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement
+- id: rfc9396-2-b
+  spec: RFC 9396
+  section: '2'
+  level: MAY
+  role: authorization_server
+  requirement: Accept authorization_details arrays containing multiple entries of the same type.
+  quote: An authorization_details array MAY contain multiple entries of the same type.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9396-2.1-a
+  spec: RFC 9396
+  section: '2.1'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Choose unambiguous (e.g. ASCII) authorization details type values.
+  quote: It is RECOMMENDED that API designers choose type values that are easily copied without ambiguity.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc9396-2.1-b
+  spec: RFC 9396
+  section: '2.1'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Use collision-resistant (URI) type values for APIs deployed across servers.
+  quote: If an application or API is expected to be deployed across different servers, such as the case in an open standard, the API designer is RECOMMENDED to use a collision-resistant namespace under their control, such as a URI that the API designer controls.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc9396-3-a
+  spec: RFC 9396
+  section: '3'
+  level: MAY
+  role: authorization_server
+  requirement: Support authorization_details via pushed authorization requests (RFC 9126).
+  quote: In case of authorization requests as defined in [RFC6749], implementers MAY consider using pushed authorization requests [RFC9126] to improve the security, privacy, and reliability of the flow.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc9396-3.1-a
+  spec: RFC 9396
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Process scope and authorization_details together when both are present.
+  quote: The AS MUST process both sets of requirements in combination with each other for the given authorization request.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9396-3.1-b
+  spec: RFC 9396
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Present the merged set of scope and authorization_details requirements when gathering consent.
+  quote: When gathering user consent, the AS MUST present the merged set of requirements represented by the authorization request.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9396-5-a
+  spec: RFC 9396
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Refuse unknown authorization details types or non-conforming details.
+  quote: The AS MUST refuse to process any unknown authorization details type or authorization details not conforming to the respective type definition.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9396-5-b
+  spec: RFC 9396
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Return invalid_authorization_details for unknown type, unknown fields, wrong-typed fields, invalid values, or missing required fields.
+  quote: 'The AS MUST abort processing and respond with an error invalid_authorization_details to the client if any of the following are true of the objects in the authorization_details structure: * contains an unknown authorization details type value, * is an object of known type but containing unknown fields, * contains fields of the wrong type for the authorization details type, * contains fields with invalid values for the authorization details type, or * is missing required fields for the authorization details type.'
+  testable: true
+  ui: false
+  notes: one test per bullet recommended; applies at authorization endpoint, PAR and token endpoint (Section 8)
+- id: rfc9396-7-a
+  spec: RFC 9396
+  section: '7'
+  level: MUST
+  role: authorization_server
+  requirement: Return granted authorization_details in the token response.
+  quote: In addition to the token response parameters as defined in [RFC6749], the AS MUST also return the authorization_details as granted by the resource owner and assigned to the respective access token.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9396-7-b
+  spec: RFC 9396
+  section: '7'
+  level: MAY
+  role: authorization_server
+  requirement: Omit values from authorization_details returned to the client.
+  quote: The AS MAY omit values in the authorization_details to the client.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9396-7.1-a
+  spec: RFC 9396
+  section: '7.1'
+  level: MAY
+  role: authorization_server
+  requirement: Grant/enrich authorization details differing from the request.
+  quote: The authorization details attached to the access token MAY differ from what the client requests.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9396-8-a
+  spec: RFC 9396
+  section: '8'
+  level: MUST
+  role: authorization_server
+  requirement: Token error responses for authorization_details follow Section 5 (invalid_authorization_details).
+  quote: The Token Error Response MUST conform to the rules given in Section 5.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9396-9-a
+  spec: RFC 9396
+  section: '9'
+  level: MUST
+  role: authorization_server
+  requirement: Make granted authorization_details available to the RS (JWT claim or introspection).
+  quote: In order to enable the RS to enforce the authorization details as approved in the authorization process, the AS MUST make this data available to the RS.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9396-9-b
+  spec: RFC 9396
+  section: '9'
+  level: MAY
+  role: authorization_server
+  requirement: Carry authorization_details in JWT access tokens or introspection responses.
+  quote: The AS MAY add the authorization_details field to access tokens in JSON Web Token (JWT) format or to token introspection responses.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9396-9.1-a
+  spec: RFC 9396
+  section: '9.1'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: In JWT access tokens, include audience-filtered authorization_details as a top-level claim.
+  quote: If the access token is a JWT [RFC7519], the AS is RECOMMENDED to add the authorization details object, filtered to the specific audience, as a top-level claim.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9396-9.2-a
+  spec: RFC 9396
+  section: '9.2'
+  level: MUST
+  role: authorization_server
+  requirement: In introspection, convey authorization_details as a top-level member.
+  quote: If the AS includes authorization detail information for the token in its response, the information MUST be conveyed with authorization_details as a top-level member of the introspection response JSON object.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9396-9.2-b
+  spec: RFC 9396
+  section: '9.2'
+  level: MUST
+  role: authorization_server
+  requirement: Introspected authorization_details must follow the Section 2 structure.
+  quote: The authorization_details member MUST contain the same structure defined in Section 2, potentially filtered and extended for the RS making the introspection request.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9396-10-a
+  spec: RFC 9396
+  section: '10'
+  level: MAY
+  role: authorization_server
+  requirement: Accept authorization_details_types client metadata; advertise authorization_details_types_supported in AS metadata.
+  quote: Clients MAY indicate the authorization details types they will use when requesting authorization with the client registration metadata parameter authorization_details_types, which is a JSON array.
+  testable: true
+  ui: false
+  notes: optional feature; authorization_details_types_supported metadata has no BCP14 keyword
+- id: rfc9396-12-a
+  spec: RFC 9396
+  section: '12'
+  level: MUST
+  role: authorization_server
+  requirement: Sanitize authorization_details input to prevent injection attacks.
+  quote: The AS MUST properly sanitize and handle the data passed in the authorization_details in order to prevent injection attacks.
+  testable: true
+  ui: false
+  notes: fuzz/injection testing

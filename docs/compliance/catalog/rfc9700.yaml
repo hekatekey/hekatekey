@@ -1,0 +1,756 @@
+spec: RFC 9700
+title: Best Current Practice for OAuth 2.0 Security (BCP 240) - authorization server requirements
+version: RFC 9700
+date: 2025-01
+source_url: https://www.rfc-editor.org/rfc/rfc9700.txt
+requirements:
+- id: rfc9700-2.1-a
+  spec: RFC 9700
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Use exact string matching for redirect URIs, except port in localhost/loopback redirect URIs of native apps.
+  quote: When comparing client redirection URIs against pre-registered URIs, authorization servers MUST utilize exact string matching except for port numbers in localhost redirection URIs of native apps (see Section 4.1.3).
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9700-2.1-b
+  spec: RFC 9700
+  section: '2.1'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not expose open redirectors (endpoints forwarding to arbitrary URIs from a query parameter).
+  quote: Clients and authorization servers MUST NOT expose URLs that forward the user's browser to arbitrary URIs obtained from a query parameter (open redirectors) as described in Section 4.11.
+  testable: true
+  ui: true
+  notes: Covers logout post_logout_redirect_uri, error redirects, etc.
+- id: rfc9700-2.1-c
+  spec: RFC 9700
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Avoid accidentally forwarding user credentials when redirecting requests that may contain them (see 4.12).
+  quote: An authorization server that redirects a request potentially containing user credentials MUST avoid forwarding these user credentials accidentally (see Section 4.12 for details).
+  testable: true
+  ui: true
+  notes: See rfc9700-4.12-a (no 307).
+- id: rfc9700-2.1.1-a
+  spec: RFC 9700
+  section: 2.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Enforce PKCE for public clients (AS enforcement of client requirement).
+  quote: Public clients MUST use PKCE [RFC7636] to this end, as motivated in Section 4.5.3.1.
+  testable: true
+  ui: true
+  notes: 'AS enforcement of client requirement: reject public-client authorization requests without code_challenge.'
+- id: rfc9700-2.1.1-b
+  spec: RFC 9700
+  section: 2.1.1
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: PKCE recommended for confidential clients.
+  quote: For confidential clients, the use of PKCE [RFC7636] is RECOMMENDED, as it provides strong protection against misuse and injection of authorization codes as described in Section 4.5.3.1.
+  testable: true
+  ui: true
+  notes: Record whether AS supports/requires PKCE for confidential clients.
+- id: rfc9700-2.1.1-c
+  spec: RFC 9700
+  section: 2.1.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Prefer PKCE methods not exposing the verifier (S256); plain should be avoided.
+  quote: When using PKCE, clients SHOULD use PKCE code challenge methods that do not expose the PKCE verifier in the authorization request.
+  testable: true
+  ui: true
+  notes: 'AS-side: record whether plain is accepted/advertised.'
+- id: rfc9700-2.1.1-d
+  spec: RFC 9700
+  section: 2.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Support PKCE.
+  quote: Authorization servers MUST support PKCE [RFC7636].
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9700-2.1.1-e
+  spec: RFC 9700
+  section: 2.1.1
+  level: MUST
+  role: authorization_server
+  requirement: If a valid code_challenge was sent, enforce correct code_verifier at the token endpoint.
+  quote: If a client sends a valid PKCE code_challenge parameter in the authorization request, the authorization server MUST enforce the correct usage of code_verifier at the token endpoint.
+  testable: true
+  ui: true
+  notes: Test missing and wrong code_verifier.
+- id: rfc9700-2.1.1-f
+  spec: RFC 9700
+  section: 2.1.1
+  level: MUST
+  role: authorization_server
+  requirement: 'Mitigate PKCE downgrade: accept code_verifier only if code_challenge was present in the authorization request.'
+  quote: Authorization servers MUST mitigate PKCE downgrade attacks by ensuring that a token request containing a code_verifier parameter is accepted only if a code_challenge parameter was present in the authorization request; see Section 4.8.2 for details.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9700-2.1.1-g
+  spec: RFC 9700
+  section: 2.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Provide a way to detect PKCE support.
+  quote: Authorization servers MUST provide a way to detect their support for PKCE.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9700-2.1.1-h
+  spec: RFC 9700
+  section: 2.1.1
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Publish code_challenge_methods_supported in AS metadata.
+  quote: It is RECOMMENDED for authorization servers to publish the element code_challenge_methods_supported in their Authorization Server Metadata [RFC8414] containing the supported PKCE challenge methods (which can be used by the client to detect PKCE support).
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9700-2.1.1-i
+  spec: RFC 9700
+  section: 2.1.1
+  level: MAY
+  role: authorization_server
+  requirement: May use a deployment-specific way to indicate PKCE support instead of metadata.
+  quote: Authorization servers MAY instead provide a deployment-specific way to ensure or determine PKCE support by the authorization server.
+  testable: false
+  ui: false
+  notes: Optional.
+- id: rfc9700-2.1.2-a
+  spec: RFC 9700
+  section: 2.1.2
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Implicit grant and response types issuing access tokens from the authorization endpoint should not be used.
+  quote: In order to avoid these issues, clients SHOULD NOT use the implicit grant (response type token) or other response types issuing access tokens in the authorization response, unless access token injection in the authorization response is prevented and the aforementioned token leakage vectors are mitigated.
+  testable: true
+  ui: true
+  notes: 'excluded: OAuth 2.1; AS test: response_type=token (and code token/id_token token) rejected with unsupported_response_type.'
+- id: rfc9700-2.2.1-a
+  spec: RFC 9700
+  section: 2.2.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Support sender-constrained access tokens (mTLS RFC 8705 or DPoP RFC 9449).
+  quote: Authorization and resource servers SHOULD use mechanisms for sender- constraining access tokens, such as mutual TLS for OAuth 2.0 [RFC8705] or OAuth 2.0 Demonstrating Proof of Possession (DPoP) [RFC9449] (see Section 4.10.1), to prevent misuse of stolen and leaked access tokens.
+  testable: true
+  ui: false
+  notes: Also applies to resource_server helper (verification).
+- id: rfc9700-2.2.1-b
+  spec: RFC 9700
+  section: 2.2.1
+  level: SHOULD
+  role: resource_server
+  requirement: RS helper should verify sender-constrained access tokens (DPoP/mTLS binding).
+  quote: Authorization and resource servers SHOULD use mechanisms for sender- constraining access tokens, such as mutual TLS for OAuth 2.0 [RFC8705] or OAuth 2.0 Demonstrating Proof of Possession (DPoP) [RFC9449] (see Section 4.10.1), to prevent misuse of stolen and leaked access tokens.
+  testable: true
+  ui: false
+  notes: RS side of rfc9700-2.2.1-a.
+- id: rfc9700-2.2.2-a
+  spec: RFC 9700
+  section: 2.2.2
+  level: MUST
+  role: authorization_server
+  requirement: Refresh tokens for public clients must be sender-constrained or rotated.
+  quote: Refresh tokens for public clients MUST be sender-constrained or use refresh token rotation as described in Section 4.14.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9700-2.3-a
+  spec: RFC 9700
+  section: '2.3'
+  level: SHOULD
+  role: authorization_server
+  requirement: Restrict access token privileges to the minimum required.
+  quote: The privileges associated with an access token SHOULD be restricted to the minimum required for the particular application or use case.
+  testable: false
+  ui: false
+  notes: policy
+- id: rfc9700-2.3-b
+  spec: RFC 9700
+  section: '2.3'
+  level: SHOULD
+  role: authorization_server
+  requirement: Audience-restrict access tokens to a specific resource server (or small set).
+  quote: In particular, access tokens SHOULD be audience-restricted to a specific resource server or, if that is not feasible, to a small set of resource servers.
+  testable: true
+  ui: false
+  notes: Check aud of issued tokens.
+- id: rfc9700-2.3-c
+  spec: RFC 9700
+  section: '2.3'
+  level: MUST
+  role: resource_server
+  requirement: RS helper must refuse requests whose access token was not meant for this resource server (audience check).
+  quote: If it was not, the resource server MUST refuse to serve the respective request.
+  testable: true
+  ui: false
+  notes: RS helper requirement.
+- id: rfc9700-2.3-d
+  spec: RFC 9700
+  section: '2.3'
+  level: MAY
+  role: authorization_server
+  requirement: May use the aud claim (RFC 9068) to audience-restrict access tokens.
+  quote: The aud claim as defined in [RFC9068] MAY be used to audience-restrict access tokens.
+  testable: true
+  ui: false
+  notes: Optional.
+- id: rfc9700-2.3-e
+  spec: RFC 9700
+  section: '2.3'
+  level: MAY
+  role: authorization_server
+  requirement: May use scope or resource parameter (RFC 8707) to determine target resource server.
+  quote: Clients and authorization servers MAY utilize the parameters scope or resource as specified in [RFC6749] and [RFC8707], respectively, to determine the resource server they want to access.
+  testable: true
+  ui: false
+  notes: Optional feature.
+- id: rfc9700-2.3-f
+  spec: RFC 9700
+  section: '2.3'
+  level: SHOULD
+  role: authorization_server
+  requirement: Restrict access tokens to specific resources and actions.
+  quote: Additionally, access tokens SHOULD be restricted to certain resources and actions on resource servers or resources.
+  testable: false
+  ui: false
+  notes: policy
+- id: rfc9700-2.3-g
+  spec: RFC 9700
+  section: '2.3'
+  level: MAY
+  role: authorization_server
+  requirement: May use scope and authorization_details (RFC 9396) to express resources/actions.
+  quote: Clients and authorization servers MAY utilize the parameter scope as specified in [RFC6749] and authorization_details as specified in [RFC9396] to determine those resources and/or actions.
+  testable: true
+  ui: false
+  notes: Optional feature.
+- id: rfc9700-2.4-a
+  spec: RFC 9700
+  section: '2.4'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Resource owner password credentials grant must not be used (AS must not support grant_type=password).
+  quote: The resource owner password credentials grant [RFC6749] MUST NOT be used.
+  testable: true
+  ui: false
+  notes: 'excluded: OAuth 2.1 (ROPC removed); test grant_type=password -> unsupported_grant_type.'
+- id: rfc9700-2.5-a
+  spec: RFC 9700
+  section: '2.5'
+  level: SHOULD
+  role: authorization_server
+  requirement: Enforce client authentication where feasible.
+  quote: Authorization servers SHOULD enforce client authentication if it is feasible, in the particular deployment, to establish a process for issuance/registration of credentials for clients and ensuring the confidentiality of those credentials.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9700-2.5-b
+  spec: RFC 9700
+  section: '2.5'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Support asymmetric client authentication (mTLS or private_key_jwt).
+  quote: It is RECOMMENDED to use asymmetric cryptography for client authentication, such as mutual TLS for OAuth 2.0 [RFC8705] or signed JWTs ("Private Key JWT") in accordance with [RFC7521] and [RFC7523].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9700-2.6-a
+  spec: RFC 9700
+  section: '2.6'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Publish OAuth Authorization Server Metadata (RFC 8414).
+  quote: It is therefore RECOMMENDED that authorization servers publish OAuth Authorization Server Metadata according to [RFC8414] and that clients make use of this Authorization Server Metadata (when available) to configure themselves.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9700-2.6-b
+  spec: RFC 9700
+  section: '2.6'
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Do not let clients influence their client_id or claims that could be confused with a resource owner (see 4.15.1).
+  quote: Under the conditions described in Section 4.15.1, authorization servers SHOULD NOT allow clients to influence their client_id or any other claim that could cause confusion with a genuine resource owner.
+  testable: true
+  ui: false
+  notes: Test DCR with client-chosen client_id/sub-like values.
+- id: rfc9700-2.6-c
+  spec: RFC 9700
+  section: '2.6'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Use end-to-end TLS between client and resource server.
+  quote: It is RECOMMENDED to use end-to-end TLS according to [BCP195] between the client and the resource server.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc9700-2.6-d
+  spec: RFC 9700
+  section: '2.6'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Authorization responses must not be transmitted over unencrypted connections.
+  quote: Authorization responses MUST NOT be transmitted over unencrypted network connections.
+  testable: true
+  ui: true
+  notes: See rfc9700-2.6-f.
+- id: rfc9700-2.6-e
+  spec: RFC 9700
+  section: '2.6'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject http-scheme redirect URIs except native loopback redirects (RFC 8252 7.3).
+  quote: To this end, authorization servers MUST NOT allow redirection URIs that use the http scheme except for native clients that use loopback interface redirection as described in Section 7.3 of [RFC8252].
+  testable: true
+  ui: false
+  notes: Test at registration and at authorization request.
+- id: rfc9700-2.6-f
+  spec: RFC 9700
+  section: '2.6'
+  level: MUST
+  role: authorization_server
+  requirement: When using in-browser communication (postMessage) for responses, strictly verify initiator and receiver.
+  quote: If the authorization response is sent with in-browser communication techniques like postMessage [WHATWG.postmessage_api] instead of HTTP redirects, both the initiator and receiver of the in-browser message MUST be strictly verified as described in Section 4.17.
+  testable: true
+  ui: true
+  notes: Only if web_message/postMessage response mode supported.
+- id: rfc9700-2.6-g
+  spec: RFC 9700
+  section: '2.6'
+  level: MAY
+  role: authorization_server
+  requirement: May support CORS on token, metadata, jwks_uri and registration endpoints.
+  quote: To support browser-based clients, endpoints directly accessed by such clients including the Token Endpoint, Authorization Server Metadata Endpoint, jwks_uri Endpoint, and Dynamic Client Registration Endpoint MAY support the use of Cross-Origin Resource Sharing (CORS) [WHATWG.CORS].
+  testable: true
+  ui: false
+  notes: Optional feature.
+- id: rfc9700-2.6-h
+  spec: RFC 9700
+  section: '2.6'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not support CORS at the authorization endpoint.
+  quote: However, CORS MUST NOT be supported at the authorization endpoint, as the client does not access this endpoint directly; instead, the client redirects the user agent to it.
+  testable: true
+  ui: false
+  notes: 'Test: no Access-Control-Allow-Origin on authorization endpoint (GET/OPTIONS).'
+- id: rfc9700-4.1.3-a
+  spec: RFC 9700
+  section: 4.1.3
+  level: MUST
+  role: authorization_server
+  requirement: Ensure redirect_uri equals the registered URI by simple string comparison (RFC 3986 6.2.1).
+  quote: This means the authorization server MUST ensure that the two URIs are equal; see Section 6.2.1 of [RFC3986], Simple String Comparison, for details.
+  testable: true
+  ui: true
+  notes: Test case/percent-encoding/trailing slash/extra query variants.
+- id: rfc9700-4.1.3-b
+  spec: RFC 9700
+  section: 4.1.3
+  level: MUST
+  role: authorization_server
+  requirement: Allow variable port numbers for native localhost/loopback redirect URIs.
+  quote: 'The only exception is native apps using a localhost URI: In this case, the authorization server MUST allow variable port numbers as described in Section 7.3 of [RFC8252].'
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9700-4.1.3-c
+  spec: RFC 9700
+  section: 4.1.3
+  level: MAY
+  role: authorization_server
+  requirement: 'May append a dummy fragment (e.g. #_) to Location redirects to prevent fragment reattachment.'
+  quote: 'Therefore, servers MAY prevent browsers from reattaching fragments to redirection URLs by attaching an arbitrary fragment identifier, for example #_, to URLs in Location headers.'
+  testable: true
+  ui: true
+  notes: Optional.
+- id: rfc9700-4.1.3-d
+  spec: RFC 9700
+  section: 4.1.3
+  level: MAY
+  role: authorization_server
+  requirement: May trust redirect_uri without further checks when request origin/integrity is verified (JAR/PAR with client auth).
+  quote: If the origin and integrity of the authorization request containing the redirection URI can be verified, for example, when using [RFC9101] or [RFC9126] with client authentication, the authorization server MAY trust the redirection URI without further checks.
+  testable: true
+  ui: true
+  notes: Optional; record behavior.
+- id: rfc9700-4.2.4-a
+  spec: RFC 9700
+  section: 4.2.4
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Authorization endpoint pages should not include third-party resources or external links.
+  quote: The page rendered as a result of the OAuth authorization response and the authorization endpoint SHOULD NOT include third-party resources or links to external sites.
+  testable: true
+  ui: true
+  notes: 'Referrer-Policy: no-referrer also suggested.'
+- id: rfc9700-4.2.4-b
+  spec: RFC 9700
+  section: 4.2.4
+  level: MUST
+  role: authorization_server
+  requirement: Invalidate authorization codes after first use at the token endpoint.
+  quote: As described in Section 4.1.2 of [RFC6749], authorization codes MUST be invalidated by the authorization server after their first use at the token endpoint.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9700-4.2.4-c
+  spec: RFC 9700
+  section: 4.2.4
+  level: SHOULD
+  role: authorization_server
+  requirement: On a second redemption attempt, revoke all tokens previously issued based on the code.
+  quote: Therefore, [RFC6749] further recommends that, when an attempt is made to redeem a code twice, the authorization server SHOULD revoke all tokens issued previously based on that code.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9700-4.3.2-a
+  spec: RFC 9700
+  section: 4.3.2
+  level: MUST NOT
+  role: resource_server
+  requirement: Access tokens must not be passed in URI query parameters (RS helper should not accept access_token query param by default).
+  quote: Clients MUST NOT pass access tokens in a URI query parameter in the way described in Section 2.3 of [RFC6750].
+  testable: true
+  ui: false
+  notes: Client requirement; RS helper enforcement (reject/disable ?access_token=).
+- id: rfc9700-4.7.1-a
+  spec: RFC 9700
+  section: 4.7.1
+  level: MUST
+  role: authorization_server
+  requirement: Provide a way to detect PKCE support (metadata RECOMMENDED).
+  quote: The authorization server therefore MUST provide a way to detect their support for PKCE.
+  testable: true
+  ui: false
+  notes: Duplicate of rfc9700-2.1.1-f.
+- id: rfc9700-4.8.2-a
+  spec: RFC 9700
+  section: 4.8.2
+  level: MUST
+  role: authorization_server
+  requirement: Mitigate PKCE downgrade attacks.
+  quote: Therefore, authorization servers MUST mitigate this attack.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9700-4.8.2-b
+  spec: RFC 9700
+  section: 4.8.2
+  level: MUST
+  role: authorization_server
+  requirement: Check whether a code challenge was in the authorization request and bind it to the issued code.
+  quote: an authorization server that supports PKCE MUST check whether a code challenge is contained in the authorization request and bind this information to the code that is issued; and
+  testable: true
+  ui: true
+  notes: Restated from RFC 7636.
+- id: rfc9700-4.8.2-c
+  spec: RFC 9700
+  section: 4.8.2
+  level: MUST
+  role: authorization_server
+  requirement: Reject token requests containing code_verifier when no code_challenge was in the authorization request.
+  quote: Beyond this, to prevent PKCE downgrade attacks, the authorization server MUST ensure that if there was no code_challenge in the authorization request, a request to the token endpoint containing a code_verifier is rejected.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9700-4.9.3-a
+  spec: RFC 9700
+  section: 4.9.3
+  level: SHOULD
+  role: authorization_server
+  requirement: Use sender-constrained access tokens to prevent replay.
+  quote: Sender-constrained access tokens, as described in Section 4.10.1, SHOULD be used to prevent the attacker from replaying the access tokens on other resource servers.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9700-4.9.3-b
+  spec: RFC 9700
+  section: 4.9.3
+  level: SHOULD
+  role: authorization_server
+  requirement: Use audience restriction to prevent replay on other resource servers.
+  quote: Audience restriction as described in Section 4.10.2 SHOULD be used to prevent replay of captured access tokens on other resource servers.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9700-4.9.3-c
+  spec: RFC 9700
+  section: 4.9.3
+  level: MUST
+  role: resource_server
+  requirement: RS must treat access tokens as secrets and not store or transfer them in plaintext (e.g. no logging).
+  quote: The resource server MUST treat access tokens like other sensitive secrets and not store or transfer them in plaintext.
+  testable: true
+  ui: false
+  notes: 'RS helper: do not log bearer tokens.'
+- id: rfc9700-4.10-a
+  spec: RFC 9700
+  section: '4.10'
+  level: SHOULD
+  role: authorization_server
+  requirement: Ensure access tokens are sender-constrained and audience-restricted.
+  quote: Authorization servers therefore SHOULD ensure that access tokens are sender-constrained and audience-restricted as described in the following.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9700-4.11.2-a
+  spec: RFC 9700
+  section: 4.11.2
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not automatically redirect on invalid client_id / redirect_uri combination (restated from RFC 6749 4.1.2.1).
+  quote: Section 4.1.2.1 of [RFC6749] already prevents open redirects by stating that the authorization server MUST NOT automatically redirect the user agent in case of an invalid combination of client_id and redirect_uri.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9700-4.11.2-b
+  spec: RFC 9700
+  section: 4.11.2
+  level: MUST
+  role: authorization_server
+  requirement: Take precautions against open-redirect phishing via registered redirect URIs (erroneous requests, declined consent, prompt=none).
+  quote: The authorization server MUST take precautions to prevent these threats.
+  testable: false
+  ui: true
+  notes: Policy/risk assessment; partially testable.
+- id: rfc9700-4.11.2-c
+  spec: RFC 9700
+  section: 4.11.2
+  level: MUST
+  role: authorization_server
+  requirement: Authenticate the user before redirecting (except silent authentication).
+  quote: The authorization server MUST always authenticate the user first and, with the exception of the silent authentication use case, prompt the user for credentials when needed, before redirecting the user.
+  testable: true
+  ui: true
+  notes: 'Ambiguity: conflicts with RFC 6749 practice of redirecting invalid_scope etc. before login; test that error redirects to untrusted clients happen only after authentication.'
+- id: rfc9700-4.11.2-d
+  spec: RFC 9700
+  section: 4.11.2
+  level: SHOULD
+  role: authorization_server
+  requirement: Only auto-redirect to trusted redirect URIs.
+  quote: The authorization server SHOULD only automatically redirect the user agent if it trusts the redirection URI.
+  testable: false
+  ui: true
+  notes: policy
+- id: rfc9700-4.11.2-e
+  spec: RFC 9700
+  section: 4.11.2
+  level: MAY
+  role: authorization_server
+  requirement: May inform the user and let them decide when the redirect URI is not trusted.
+  quote: If the URI is not trusted, the authorization server MAY inform the user and rely on the user to make the correct decision.
+  testable: false
+  ui: true
+  notes: Optional.
+- id: rfc9700-4.12-a
+  spec: RFC 9700
+  section: '4.12'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not use HTTP 307 to redirect requests that may contain user credentials.
+  quote: Authorization servers that redirect a request that potentially contains the user's credentials therefore MUST NOT use the HTTP 307 status code for redirection.
+  testable: true
+  ui: true
+  notes: Test login form POST response status.
+- id: rfc9700-4.12-b
+  spec: RFC 9700
+  section: '4.12'
+  level: SHOULD
+  role: authorization_server
+  requirement: Use HTTP 303 when redirecting after a credential-bearing POST.
+  quote: If an HTTP redirection (and not, for example, JavaScript) is used for such a request, the authorization server SHOULD use HTTP status code 303 (See Other).
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9700-4.13-a
+  spec: RFC 9700
+  section: '4.13'
+  level: MUST
+  role: authorization_server
+  requirement: Reverse proxies must sanitize security-relevant inbound headers.
+  quote: A reverse proxy MUST therefore sanitize any inbound requests to ensure the authenticity and integrity of all header values relevant for the security of the application servers.
+  testable: true
+  ui: false
+  notes: 'deployment; partially testable: AS must not trust client-supplied X-Forwarded-* / mTLS cert headers from untrusted sources.'
+- id: rfc9700-4.13-b
+  spec: RFC 9700
+  section: '4.13'
+  level: MUST
+  role: authorization_server
+  requirement: Protect the proxy-to-application-server link against eavesdropping, injection and replay.
+  quote: Furthermore, the communication link between the reverse proxy and application server MUST be protected against eavesdropping, injection, and replay of messages.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc9700-4.14.2-a
+  spec: RFC 9700
+  section: 4.14.2
+  level: MUST
+  role: authorization_server
+  requirement: Decide per client, based on risk assessment, whether to issue refresh tokens.
+  quote: Authorization servers MUST determine, based on a risk assessment, whether to issue refresh tokens to a certain client.
+  testable: false
+  ui: false
+  notes: policy; check configurability per client.
+- id: rfc9700-4.14.2-b
+  spec: RFC 9700
+  section: 4.14.2
+  level: MUST
+  role: authorization_server
+  requirement: Bind refresh tokens to the consented scope and resource servers.
+  quote: If refresh tokens are issued, those refresh tokens MUST be bound to the scope and resource servers as consented by the resource owner.
+  testable: true
+  ui: false
+  notes: Test refresh with broader scope/resource -> invalid_scope/invalid_target.
+- id: rfc9700-4.14.2-c
+  spec: RFC 9700
+  section: 4.14.2
+  level: MUST
+  role: authorization_server
+  requirement: Detect refresh token replay for public clients via sender-constraining or rotation (with reuse detection revoking the active RT).
+  quote: 'Authorization servers MUST utilize one of these methods to detect refresh token replay by malicious actors for public clients:'
+  testable: true
+  ui: false
+  notes: 'Rotation test: reuse old RT -> error AND current RT revoked.'
+- id: rfc9700-4.14.2-d
+  spec: RFC 9700
+  section: 4.14.2
+  level: MUST
+  role: authorization_server
+  requirement: Ensure integrity (e.g. signature) of refresh tokens that encode their grant.
+  quote: Authorization servers MUST ensure the integrity of the refresh token value in this case, for example, using signatures.
+  testable: true
+  ui: false
+  notes: Only if RT self-encodes the grant; test tampered RT rejected.
+- id: rfc9700-4.14.2-e
+  spec: RFC 9700
+  section: 4.14.2
+  level: MAY
+  role: authorization_server
+  requirement: May revoke refresh tokens on security events (password change, logout).
+  quote: 'Authorization servers MAY revoke refresh tokens automatically in case of a security event, such as:'
+  testable: true
+  ui: true
+  notes: Optional feature.
+- id: rfc9700-4.14.2-f
+  spec: RFC 9700
+  section: 4.14.2
+  level: SHOULD
+  role: authorization_server
+  requirement: Expire refresh tokens after client inactivity.
+  quote: Refresh tokens SHOULD expire if the client has been inactive for some time, i.e., the refresh token has not been used to obtain fresh access tokens for some time.
+  testable: true
+  ui: false
+  notes: Needs configurable idle timeout for testing.
+- id: rfc9700-4.15.1-a
+  spec: RFC 9700
+  section: 4.15.1
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Do not allow clients to influence client_id/claims colliding with resource-owner identifiers in a shared namespace.
+  quote: Authorization servers SHOULD NOT allow clients to influence their client_id or any other claim that could cause confusion with a genuine resource owner if a common namespace for client IDs and user identifiers exists, such as in the sub claim example from [RFC9068] shown in Section 4.15 above.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9700-4.15.1-b
+  spec: RFC 9700
+  section: 4.15.1
+  level: MUST
+  role: authorization_server
+  requirement: Where unavoidable, provide RS a means to distinguish client-only tokens from resource-owner tokens.
+  quote: Where this cannot be avoided, authorization servers MUST provide other means for the resource server to distinguish between the two types of access tokens.
+  testable: true
+  ui: false
+  notes: e.g. distinct claim or sub namespace for client_credentials tokens.
+- id: rfc9700-4.16-a
+  spec: RFC 9700
+  section: '4.16'
+  level: MUST
+  role: authorization_server
+  requirement: Prevent clickjacking on authorization/login/consent pages (X-Frame-Options, frame-busting).
+  quote: Authorization servers MUST prevent clickjacking attacks.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9700-4.16-b
+  spec: RFC 9700
+  section: '4.16'
+  level: SHOULD
+  role: authorization_server
+  requirement: Use CSP level 2+ (frame-ancestors) on authorization, device, login and error pages.
+  quote: In addition to those, authorization servers SHOULD also use Content Security Policy (CSP) level 2 [W3C.CSP-2] or greater.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9700-4.16-c
+  spec: RFC 9700
+  section: '4.16'
+  level: SHOULD
+  role: authorization_server
+  requirement: Allow admins/clients to configure allowed framing origins per client.
+  quote: For this reason, authorization servers SHOULD allow administrators to configure allowed origins for particular clients and/or for clients to register these dynamically.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9700-4.16-d
+  spec: RFC 9700
+  section: '4.16'
+  level: SHOULD
+  role: authorization_server
+  requirement: Combine CSP with other anti-framing techniques (e.g. X-Frame-Options) unless legacy UAs unsupported.
+  quote: Because some user agents do not support [W3C.CSP-2], this technique SHOULD be combined with others, including those described in [RFC6819], unless such legacy user agents are explicitly unsupported by the authorization server.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9700-4.17.2-a
+  spec: RFC 9700
+  section: 4.17.2
+  level: MUST
+  role: authorization_server
+  requirement: Compare client receiver origins against pre-registered origins with exact string matching.
+  quote: When comparing client receiver origins against pre-registered origins, authorization servers MUST utilize exact string matching as described in Section 4.1.3.
+  testable: true
+  ui: true
+  notes: Only if postMessage/web_message response mode supported.
+- id: rfc9700-4.17.2-b
+  spec: RFC 9700
+  section: 4.17.2
+  level: MUST
+  role: authorization_server
+  requirement: Send postMessages only to trusted, explicit client receiver origins.
+  quote: 'Authorization servers MUST send postMessages to trusted client receiver origins, as shown in the following, non-normative example:'
+  testable: true
+  ui: true
+  notes: Only if postMessage response mode supported.
+- id: rfc9700-4.17.2-c
+  spec: RFC 9700
+  section: 4.17.2
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never use wildcard '*' target origin in postMessage.
+  quote: Wildcard origins like "*" in postMessage MUST NOT be used, as attackers can use them to leak a victim's in-browser message to malicious origins.
+  testable: true
+  ui: true
+  notes: Only if postMessage response mode supported.
+- id: rfc9700-4.17.2-d
+  spec: RFC 9700
+  section: 4.17.2
+  level: MUST
+  role: authorization_server
+  requirement: Apply all Section 2.1 authorization response protections equally to in-browser communication flows.
+  quote: Since in-browser communication flows only apply a different communication technique (i.e., postMessage instead of HTTP redirect), all measures protecting the authorization response listed in Section 2.1 MUST be applied equally.
+  testable: true
+  ui: true
+  notes: Only if postMessage response mode supported.

@@ -1,0 +1,229 @@
+//! A local HTTPS server for the fetcher's tests: a fresh CA per server, a
+//! leaf certificate for the names asked for (or a Common-Name-only one),
+//! canned responses per path, and a hit counter per path. HTTP/1.1, one
+//! request per connection.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::clients::fetch::SafeFetcher;
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// One canned response.
+#[derive(Clone, Debug)]
+pub struct Route {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub delay: Duration,
+}
+
+impl Route {
+    pub fn json(value: &Value) -> Self {
+        Route {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: value.to_string().into_bytes(),
+            delay: Duration::ZERO,
+        }
+    }
+
+    /// A plain-text body with `content_type`.
+    pub fn text(body: &str, content_type: &str) -> Self {
+        Route {
+            status: 200,
+            headers: vec![("content-type".into(), content_type.into())],
+            body: body.as_bytes().to_vec(),
+            delay: Duration::ZERO,
+        }
+    }
+
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    pub fn status(mut self, status: u16) -> Self {
+        self.status = status;
+        self
+    }
+}
+
+/// Every request a server received: path, header block, body.
+type Recorded = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
+
+pub struct TestHttps {
+    pub port: u16,
+    pub ca_der: Vec<u8>,
+    routes: Arc<Mutex<HashMap<String, Route>>>,
+    hits: Arc<Mutex<HashMap<String, usize>>>,
+    /// Every request: path, header block, body.
+    requests: Recorded,
+}
+
+impl TestHttps {
+    /// A server whose certificate is valid for `localhost`.
+    pub async fn start() -> Self {
+        Self::start_for(&["localhost"], false).await
+    }
+
+    /// A server whose certificate names `names` in its subjectAltName —
+    /// or, with `cn_only`, only in the subject Common Name.
+    pub async fn start_for(names: &[&str], cn_only: bool) -> Self {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "hekatekey test CA");
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+
+        let leaf_key = KeyPair::generate().unwrap();
+        let sans: Vec<String> = if cn_only {
+            Vec::new()
+        } else {
+            names.iter().map(|n| n.to_string()).collect()
+        };
+        let mut leaf_params = CertificateParams::new(sans).unwrap();
+        leaf_params
+            .distinguished_name
+            .push(DnType::CommonName, names[0]);
+        let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let routes: Arc<Mutex<HashMap<String, Route>>> = Arc::default();
+        let hits: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
+        let requests: Recorded = Arc::default();
+        let (r, h, q) = (routes.clone(), hits.clone(), requests.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                let (routes, hits, requests) = (r.clone(), h.clone(), q.clone());
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 65536 {
+                        match tls.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf);
+                    let path = head
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split(' ').nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    *hits.lock().unwrap().entry(path.clone()).or_default() += 1;
+                    // The body, as far as Content-Length says.
+                    let split = buf
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|at| at + 4)
+                        .unwrap_or(buf.len());
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut body = buf[split..].to_vec();
+                    while body.len() < length {
+                        match tls.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => body.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    requests.lock().unwrap().push((
+                        path.clone(),
+                        String::from_utf8_lossy(&buf[..split]).to_string(),
+                        body,
+                    ));
+                    let route = routes.lock().unwrap().get(&path).cloned().unwrap_or(Route {
+                        status: 404,
+                        headers: vec![("content-type".into(), "text/plain".into())],
+                        body: b"not found".to_vec(),
+                        delay: Duration::ZERO,
+                    });
+                    if !route.delay.is_zero() {
+                        tokio::time::sleep(route.delay).await;
+                    }
+                    let mut response = format!("HTTP/1.1 {} X\r\n", route.status);
+                    for (name, value) in &route.headers {
+                        response.push_str(&format!("{name}: {value}\r\n"));
+                    }
+                    response.push_str(&format!(
+                        "content-length: {}\r\nconnection: close\r\n\r\n",
+                        route.body.len()
+                    ));
+                    let _ = tls.write_all(response.as_bytes()).await;
+                    let _ = tls.write_all(&route.body).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        TestHttps {
+            port,
+            ca_der: ca.der().to_vec(),
+            routes,
+            hits,
+            requests,
+        }
+    }
+
+    /// `https://localhost:<port><path>`.
+    pub fn url(&self, path: &str) -> String {
+        format!("https://localhost:{}{path}", self.port)
+    }
+
+    pub fn set(&self, path: &str, route: Route) {
+        self.routes.lock().unwrap().insert(path.to_string(), route);
+    }
+
+    /// Every request received at `path`: its header block and body.
+    pub fn requests(&self, path: &str) -> Vec<(String, Vec<u8>)> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _, _)| p == path)
+            .map(|(_, head, body)| (head.clone(), body.clone()))
+            .collect()
+    }
+
+    pub fn hits(&self, path: &str) -> usize {
+        self.hits.lock().unwrap().get(path).copied().unwrap_or(0)
+    }
+
+    /// A fetcher trusting this server's CA, with the loopback exception
+    /// (tests only).
+    pub fn fetcher(&self) -> Arc<SafeFetcher> {
+        Arc::new(SafeFetcher::for_tests(&self.ca_der, true))
+    }
+}

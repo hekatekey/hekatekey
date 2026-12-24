@@ -1,0 +1,339 @@
+//! An authorization in progress between `/oauth/authorize` and the redirect
+//! back to the client: the validated request plus what the user has done
+//! so far (signed in, passed the second factor, picked an organization,
+//! consented).
+//!
+//! **Bound to one browser.** `/oauth/authorize` gives the browser a random
+//! binding cookie (`hekatekey_browser`, `HttpOnly`, `SameSite=Lax`), and an
+//! interaction stores only the SHA-256 of it; every page load and form post
+//! presents the cookie and is matched against the hash in the same query
+//! that loads the interaction. An interaction id alone — in a log, a
+//! referrer, a shared link — therefore opens nothing, and nobody can start
+//! a sign-in in their browser and have someone else finish it in theirs
+//! (login CSRF).
+//!
+//! **CSRF.** Each interaction has its own random token, rendered into every
+//! form and compared in constant time on every post, on top of the cookie
+//! binding.
+
+use axum::http::{header, HeaderMap, HeaderValue};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use chrono::{DateTime, Utc};
+use hekatekey_identity::authorization::constant_time_eq;
+use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::role::MemberStatus;
+use hekatekey_identity::session::{is_session_active, SessionStore};
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use super::authorize::AuthorizationRequest;
+use crate::auth::{cookie_value, HekatekeyState, SESSION_COOKIE};
+use crate::ApiError;
+
+/// The browser-binding cookie.
+pub const BROWSER_COOKIE: &str = "hekatekey_browser";
+
+pub(crate) fn random_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub(crate) fn sha256_hex(value: &str) -> String {
+    Sha256::digest(value.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A user who authenticated within this interaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Authenticated {
+    pub user_id: Uuid,
+    pub auth_time: DateTime<Utc>,
+    pub amr: Vec<String>,
+}
+
+/// A password that checked out, waiting for the second factor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSecondFactor {
+    pub user_id: Uuid,
+    /// SHA-256 of the MFA challenge token (the token never leaves the
+    /// server).
+    pub challenge_hash: String,
+}
+
+/// What the interaction has established so far. Stored as JSON.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InteractionState {
+    pub request: AuthorizationRequest,
+    pub csrf: String,
+    /// The language the user picked on a page (`lang=`), over negotiation.
+    #[serde(default)]
+    pub locale: Option<String>,
+    #[serde(default)]
+    pub authenticated: Option<Authenticated>,
+    #[serde(default)]
+    pub pending_second_factor: Option<PendingSecondFactor>,
+    /// The organization the user picked on the picker.
+    #[serde(default)]
+    pub organization_id: Option<Uuid>,
+    /// A session this interaction established for the chosen organization.
+    #[serde(default)]
+    pub session_id: Option<Uuid>,
+    /// The user approved the consent screen in this interaction.
+    #[serde(default)]
+    pub consented: bool,
+    /// The user declined the consent screen: the client gets
+    /// `access_denied`.
+    #[serde(default)]
+    pub denied: bool,
+    /// The email the login form showed last (to re-fill it after an error).
+    #[serde(default)]
+    pub login_email: Option<String>,
+    /// A string key of the error to show on the next render.
+    #[serde(default)]
+    pub flash: Option<String>,
+    /// The outcome of the request's `kc_action` (`success`, `cancelled`,
+    /// `error`), returned to the client as `kc_action_status`.
+    #[serde(default)]
+    pub kc_action_status: Option<String>,
+}
+
+/// A loaded interaction.
+#[derive(Clone, Debug)]
+pub struct Interaction {
+    pub id: Uuid,
+    pub state: InteractionState,
+    pub expires_at: DateTime<Utc>,
+}
+
+impl Interaction {
+    /// Whether `presented` is this interaction's CSRF token.
+    pub fn csrf_matches(&self, presented: &str) -> bool {
+        constant_time_eq(self.state.csrf.as_bytes(), presented.as_bytes())
+    }
+}
+
+/// The browser's binding secret, and a `Set-Cookie` when it had none.
+pub(crate) fn browser_binding(headers: &HeaderMap, secure: bool) -> (String, Option<HeaderValue>) {
+    if let Some(existing) = cookie_value(headers, BROWSER_COOKIE).filter(|v| v.len() == 43) {
+        return (existing.to_string(), None);
+    }
+    let secret = random_token();
+    let cookie = format!(
+        "{BROWSER_COOKIE}={secret}; Path=/; HttpOnly; SameSite=Lax{}",
+        if secure { "; Secure" } else { "" }
+    );
+    (secret, HeaderValue::from_str(&cookie).ok())
+}
+
+/// Store a new interaction for `request`, bound to `browser_secret`.
+pub(crate) async fn create(
+    state: &HekatekeyState,
+    browser_secret: &str,
+    request: AuthorizationRequest,
+    ttl: chrono::Duration,
+) -> Result<Interaction, ApiError> {
+    let id = Uuid::new_v4();
+    let interaction_state = InteractionState {
+        request,
+        csrf: random_token(),
+        locale: None,
+        authenticated: None,
+        pending_second_factor: None,
+        organization_id: None,
+        session_id: None,
+        consented: false,
+        denied: false,
+        login_email: None,
+        flash: None,
+        kc_action_status: None,
+    };
+    let expires_at = Utc::now() + ttl;
+    let document = serde_json::to_value(&interaction_state)
+        .map_err(|e| crate::internal_error("storing an interaction", e))?;
+    state
+        .provider
+        .oidc
+        .create_interaction(
+            id,
+            &sha256_hex(browser_secret),
+            &interaction_state.request.client_id,
+            &document,
+            expires_at,
+        )
+        .await
+        .map_err(|e| crate::internal_error("storing an interaction", e))?;
+    Ok(Interaction {
+        id,
+        state: interaction_state,
+        expires_at,
+    })
+}
+
+/// The open interaction `id` of the browser presenting `headers`' binding
+/// cookie. `None` for unknown, expired, completed, or another browser's.
+pub(crate) async fn load(
+    state: &HekatekeyState,
+    id: Uuid,
+    headers: &HeaderMap,
+) -> Result<Option<Interaction>, ApiError> {
+    let Some(secret) = cookie_value(headers, BROWSER_COOKIE) else {
+        return Ok(None);
+    };
+    load_bound(state, id, Some(&sha256_hex(secret))).await
+}
+
+/// Load by id, checking the binding when `browser_hash` is given.
+pub(crate) async fn load_bound(
+    state: &HekatekeyState,
+    id: Uuid,
+    browser_hash: Option<&str>,
+) -> Result<Option<Interaction>, ApiError> {
+    let Some(row) = state
+        .provider
+        .oidc
+        .open_interaction(id, browser_hash, Utc::now())
+        .await
+        .map_err(|e| crate::internal_error("loading an interaction", e))?
+    else {
+        return Ok(None);
+    };
+    let interaction_state: InteractionState = serde_json::from_value(row.state)
+        .map_err(|e| crate::internal_error("reading an interaction", e))?;
+    Ok(Some(Interaction {
+        id: row.interaction_id,
+        state: interaction_state,
+        expires_at: row.expires_at,
+    }))
+}
+
+/// Persist `interaction`'s state.
+pub(crate) async fn save(
+    state: &HekatekeyState,
+    interaction: &Interaction,
+) -> Result<(), ApiError> {
+    let document = serde_json::to_value(&interaction.state)
+        .map_err(|e| crate::internal_error("storing an interaction", e))?;
+    state
+        .provider
+        .oidc
+        .update_interaction(interaction.id, &document)
+        .await
+        .map_err(|e| crate::internal_error("storing an interaction", e))?;
+    Ok(())
+}
+
+/// The browser's signed-in session, when it is still good: active, its
+/// user an active member of its organization, nothing disabled or
+/// suspended.
+#[derive(Clone, Debug)]
+pub struct BrowserSession {
+    pub session_id: Uuid,
+    pub user_id: Uuid,
+    pub org_id: Uuid,
+    pub auth_time: DateTime<Utc>,
+    pub amr: Vec<String>,
+    pub expires_at: DateTime<Utc>,
+}
+
+pub(crate) async fn browser_session(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+) -> Result<Option<BrowserSession>, ApiError> {
+    let Some(session_id) =
+        cookie_value(headers, SESSION_COOKIE).and_then(|raw| Uuid::parse_str(raw).ok())
+    else {
+        return Ok(None);
+    };
+    session_by_id(state, session_id).await
+}
+
+/// [`browser_session`] for a known session id.
+pub(crate) async fn session_by_id(
+    state: &HekatekeyState,
+    session_id: Uuid,
+) -> Result<Option<BrowserSession>, ApiError> {
+    let Ok(session) = state.sessions.get_session(session_id).await else {
+        return Ok(None);
+    };
+    if !is_session_active(&session, Utc::now()) {
+        return Ok(None);
+    }
+    let active_member = state
+        .orgs
+        .get_membership(session.org_id, session.user_id)
+        .await
+        .is_ok_and(|membership| membership.status == MemberStatus::Active);
+    if !active_member
+        || crate::auth::admin_routes::access_blocked(state, Some(session.user_id), session.org_id)
+            .await?
+    {
+        return Ok(None);
+    }
+    let authentication = state
+        .provider
+        .oidc
+        .session_authentication(session_id)
+        .await
+        .map_err(|e| crate::internal_error("reading the session", e))?;
+    let (auth_time, amr) = authentication
+        .map(|a| (a.auth_time, a.amr))
+        .unwrap_or((session.created_at, vec!["pwd".to_string()]));
+    Ok(Some(BrowserSession {
+        session_id,
+        user_id: session.user_id,
+        org_id: session.org_id,
+        auth_time,
+        amr,
+        expires_at: session.expires_at,
+    }))
+}
+
+/// `Set-Cookie` values `response` should carry.
+pub(crate) fn with_cookies(
+    mut response: axum::response::Response,
+    cookies: Vec<HeaderValue>,
+) -> axum::response::Response {
+    for cookie in cookies {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_browser_without_a_binding_gets_one() {
+        let (secret, cookie) = browser_binding(&HeaderMap::new(), true);
+        assert_eq!(secret.len(), 43);
+        let cookie = cookie.unwrap();
+        let text = cookie.to_str().unwrap();
+        assert!(text.starts_with(&format!("{BROWSER_COOKIE}={secret}")));
+        assert!(
+            text.contains("HttpOnly") && text.contains("SameSite=Lax") && text.contains("Secure")
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{BROWSER_COOKIE}={secret}")).unwrap(),
+        );
+        let (again, cookie) = browser_binding(&headers, true);
+        assert_eq!(again, secret);
+        assert!(cookie.is_none());
+    }
+
+    #[test]
+    fn tokens_are_random_and_hashes_are_stable() {
+        assert_ne!(random_token(), random_token());
+        assert_eq!(sha256_hex("a"), sha256_hex("a"));
+        assert_eq!(sha256_hex("a").len(), 64);
+    }
+}

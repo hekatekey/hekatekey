@@ -1,0 +1,68 @@
+[package]
+name = "hekatekey-identity"
+description = "Hekatekey's identity domain: organizations, users, roles, sessions, credentials, MFA, service clients, access/refresh tokens and signing keys, as pure types, rules and storage traits. No I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["oauth2", "oidc", "fapi", "identity", "dpop"]
+categories = ["authentication", "cryptography"]
+
+[dependencies]
+hekatekey-core = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+argon2 = { workspace = true }
+rand_core = { workspace = true }
+totp-rs = { workspace = true }
+chrono-tz = { workspace = true }
+sha2 = { workspace = true }
+# `mailer::LogMailer` — the development mailer writes to the log.
+tracing = { workspace = true }
+# Access tokens (`token`, `signing_key`, `refresh`): base64url for the compact
+# JWS form, JSON claims, and the AES-256-GCM envelope that keeps a signing key's
+# private half encrypted at rest.
+base64 = { workspace = true }
+serde_json = { workspace = true }
+aes-gcm = { workspace = true }
+zeroize = { workspace = true }
+# Signature backend (AWS-LC): JWS signing and verification for every
+# algorithm, classical (RS*/PS*/ES256/ES384/EdDSA/HS*) and post-quantum
+# (ML-DSA-65 / ML-DSA-87, FIPS 204), plus native RSA key generation.
+aws-lc-rs = { workspace = true }
+# ML-KEM-768 (FIPS 203) for hybrid root-key sealing. Stays on RustCrypto:
+# Hekatekey stores ML-KEM keys as their 64-byte (d, z) seed and aws-lc-rs 1.20
+# cannot import an ML-KEM decapsulation key from its seed.
+ml-kem = { workspace = true }
+shake = { workspace = true }
+url = { workspace = true }
+# SCIM (`scim`): Unicode preparation (NFC, width mapping) of user names,
+# passwords and compared strings.
+unicode-normalization = { workspace = true }
+# Mutual TLS (`mtls`, RFC 8705): client certificates — subject DN and
+# subjectAltName for tls_client_auth, chain validation against configured
+# CAs, SHA-256 thumbprints for certificate-bound tokens.
+x509-cert = { workspace = true }
+webpki = { workspace = true }
+rustls-pki-types = { workspace = true }
+
+[dev-dependencies]
+# Second, independent ML-DSA implementation: NIST ACVP sigGen known-answer
+# tests (deterministic / caller-supplied randomness) and cross-backend checks.
+ml-dsa = { workspace = true }
+# `unstable` only adds `PqdsaVerifier::verify_with_context`, needed for the
+# ACVP sigVer vectors that use a non-empty FIPS 204 context.
+aws-lc-rs = { workspace = true, features = ["unstable"] }
+# JWS sign/verify throughput per algorithm (`benches/jws.rs`).
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+tokio = { workspace = true }
+rcgen = { workspace = true }
+
+[[bench]]
+name = "jws"
+harness = false

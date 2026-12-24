@@ -1,0 +1,559 @@
+use super::*;
+
+// ── introspection + revocation ───────────────────────────────────────────
+
+/// Who is calling introspection: the organization, and the API key's
+/// client when it is one (an OAuth client is `None`).
+#[derive(Clone, Debug)]
+pub(super) struct Caller {
+    org_id: Uuid,
+    api_key: Option<Uuid>,
+    /// The caller's client id: the `aud` of a JWT response (RFC 9701 §5).
+    client_id: String,
+    /// The OAuth client's `introspection_signed_response_alg` (RFC 9701
+    /// §6).
+    signing_alg: Option<SigningAlgorithm>,
+}
+
+/// The client calling introspection: an OAuth client or an API key's client
+/// authenticating in the request, or an API key (or client token) the
+/// middleware already resolved.
+pub(super) async fn caller(
+    auth: &HekatekeyState,
+    headers: &HeaderMap,
+    principal: Option<&Principal>,
+    request: &TokenOperationRequest,
+    certificate: &PresentedCertificate,
+) -> Result<Option<Caller>, OAuthError> {
+    let credentials = crate::clients::authenticator::PresentedCredentials::from_request(
+        headers,
+        request.client_id.as_deref(),
+        request.client_secret.as_deref(),
+        request.client_assertion_type.as_deref(),
+        request.client_assertion.as_deref(),
+    )
+    .map_err(crate::clients::jwt_bearer::client_auth_error)?
+    .with_certificate(certificate.0.clone());
+    if credentials.is_for_oauth_client() {
+        let client = crate::clients::authenticator::authenticate(
+            auth,
+            &credentials,
+            crate::clients::authenticator::AuthEndpoint::Introspection,
+        )
+        .await
+        .map_err(crate::clients::jwt_bearer::client_auth_error)?;
+        // A public client cannot introspect (RFC 7662 §2.1 requires the
+        // caller to be authorized), and a metadata document client belongs
+        // to no organization.
+        if client.method == hekatekey_identity::oauth_client::TokenEndpointAuthMethod::None {
+            return Err(OAuthError::invalid_client(false));
+        }
+        let org_id = client
+            .client
+            .org_id
+            .ok_or_else(|| OAuthError::invalid_client(false))?;
+        let registered = client
+            .client
+            .metadata
+            .introspection_signed_response_alg
+            .as_deref()
+            .and_then(SigningAlgorithm::parse);
+        return Ok(Some(Caller {
+            org_id,
+            api_key: None,
+            client_id: client.client.client_id.clone(),
+            // FAPI 2.0 §5.4.1: PS256 or ES256 for a FAPI client.
+            signing_alg: if client.profile.is_fapi() {
+                Some(crate::fapi::fapi_signing_algorithm(registered))
+            } else {
+                registered
+            },
+        }));
+    }
+    if let Some(presented) = presented_client(
+        headers,
+        request.client_id.as_deref(),
+        request.client_secret.as_deref(),
+    )? {
+        let client = authenticate_client(auth, &presented).await?;
+        return Ok(Some(Caller {
+            org_id: client.org_id,
+            api_key: Some(client.client_id),
+            client_id: client.client_id.to_string(),
+            signing_alg: None,
+        }));
+    }
+    Ok(match principal {
+        Some(Principal::ApiKey {
+            org_id, client_id, ..
+        }) => Some(Caller {
+            org_id: *org_id,
+            api_key: Some(*client_id),
+            client_id: client_id.to_string(),
+            signing_alg: None,
+        }),
+        _ => None,
+    })
+}
+
+/// The media type (and, without `application/`, the JWT `typ`) of a
+/// JWT introspection response (RFC 9701 §5).
+pub const INTROSPECTION_JWT_MEDIA_TYPE: &str = "application/token-introspection+jwt";
+
+/// Whether the request's `Accept` asks for a JWT response (RFC 9701 §4).
+pub(super) fn wants_introspection_jwt(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|range| {
+            range.split(';').next().is_some_and(|media| {
+                media
+                    .trim()
+                    .eq_ignore_ascii_case(INTROSPECTION_JWT_MEDIA_TYPE)
+            })
+        })
+}
+
+/// Token introspection (RFC 7662). The caller authenticates as a client
+/// (HTTP Basic or `client_id`/`client_secret`, or an API key as a bearer
+/// token). A token of any other organization is reported inactive, and so
+/// is a token issued for a specific resource unless the caller is that
+/// resource (its API key's token settings name it): a resource learns
+/// nothing about tokens that are not for it (RFC 7662 §4).
+///
+/// With `Accept: application/token-introspection+jwt` the answer is a
+/// signed JWT (RFC 9701): `iss`, `aud` (the caller's client id), `iat` and
+/// the response in `token_introspection`, typed `token-introspection+jwt`
+/// and signed with the caller's `introspection_signed_response_alg` (RS256
+/// by default).
+#[utoipa::path(
+    post,
+    path = "/oauth/introspect",
+    tag = "tokens",
+    request_body(content = TokenOperationRequest, content_type = "application/x-www-form-urlencoded"),
+    responses(
+        (status = 200, description = "`active` and, when active, the token's claims; a signed JWT (`application/token-introspection+jwt`, RFC 9701) when asked for", body = IntrospectionResponse),
+        (status = 400, description = "invalid_request", body = OAuthErrorBody),
+        (status = 401, description = "invalid_client", body = OAuthErrorBody),
+        (status = 404, description = "Access tokens are not configured", body = ErrorResponse),
+        (status = 429, description = "Too many requests from this address", body = ErrorResponse),
+    )
+)]
+pub async fn introspect(
+    State(state): State<HekatekeyState>,
+    client: ClientContext,
+    certificate: PresentedCertificate,
+    headers: HeaderMap,
+    principal: Option<axum::Extension<Principal>>,
+    form: Result<Form<TokenOperationRequest>, FormRejection>,
+) -> Result<Response, TokenRouteError> {
+    if let Some(refused) =
+        super::super::login_hardening::enforce_oauth_rate_limit(&state, "oauth-introspect", &client)
+            .await
+    {
+        return Ok(refused);
+    }
+    let config = configured(&state).await?;
+    let Form(request) = form.map_err(form_error)?;
+    let auth = &state;
+    let jwt = wants_introspection_jwt(&headers);
+    let caller = caller(auth, &headers, principal.as_deref(), &request, &certificate)
+        .await?
+        .ok_or_else(|| {
+            // RFC 9701 §5: a JWT response goes to an authenticated caller
+            // only; a request that authenticates nobody is a 400.
+            if jwt {
+                OAuthError::invalid_request(
+                    "a JWT introspection response needs the caller to authenticate",
+                )
+            } else {
+                OAuthError::invalid_client(false)
+            }
+        })?;
+    let token = request
+        .token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| OAuthError::invalid_request("token is required"))?;
+    let audience = caller.client_id.clone();
+    let signing_alg = caller.signing_alg;
+    let body = introspect_token(auth, &config, caller, token).await?;
+    let mut response = if jwt {
+        let alg = signing_alg.unwrap_or(config.settings.response_signing_algorithm);
+        let claims = serde_json::json!({
+            "iss": config.issuer,
+            "aud": audience,
+            "iat": Utc::now().timestamp(),
+            "token_introspection": body,
+        });
+        let signed = auth
+            .tokens
+            .sign(alg, Some("token-introspection+jwt"), &claims)
+            .await
+            .map_err(|e| OAuthError::server("signing the introspection response", e))?;
+        let mut response = signed.into_response();
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(INTROSPECTION_JWT_MEDIA_TYPE),
+        );
+        response
+    } else {
+        Json(body).into_response()
+    };
+    no_store(&mut response);
+    Ok(response)
+}
+
+pub(super) async fn introspect_token(
+    auth: &HekatekeyState,
+    config: &TokenConfig,
+    caller: Caller,
+    token: &str,
+) -> Result<IntrospectionResponse, OAuthError> {
+    let service = &auth.tokens;
+    let inactive = IntrospectionResponse::default;
+    let now = Utc::now();
+    if looks_like_refresh_token(token) {
+        let Some((status, record)) = service
+            .refresh
+            .inspect(&hash_refresh_token(token))
+            .await
+            .map_err(|e| OAuthError::server("introspecting a token", e))?
+        else {
+            return Ok(inactive());
+        };
+        let family = &status.family;
+        if family.org_id != caller.org_id
+            || !is_refresh_token_active(family, &record, status.session_active, now)
+        {
+            return Ok(inactive());
+        }
+        let bindings = auth.dpop.bindings();
+        let bound = bindings
+            .family_jkt(family.family_id)
+            .await
+            .map_err(|e| OAuthError::server("introspecting a token", e))?;
+        let bound_certificate = bindings
+            .family_x5t(family.family_id)
+            .await
+            .map_err(|e| OAuthError::server("introspecting a token", e))?;
+        return Ok(IntrospectionResponse {
+            active: true,
+            scope: Some(scope_string(&family.scopes)),
+            client_id: Some(family.client_id.clone()),
+            exp: Some(
+                record
+                    .idle_expires_at
+                    .min(family.absolute_expires_at)
+                    .timestamp(),
+            ),
+            iat: Some(record.created_at.timestamp()),
+            sub: Some(family.user_id.to_string()),
+            iss: Some(config.issuer.clone()),
+            org_id: Some(family.org_id),
+            kind: Some("user".to_string()),
+            cnf: Confirmation::of(bound, bound_certificate)
+                .and_then(|cnf| serde_json::to_value(cnf).ok()),
+            ..inactive()
+        });
+    }
+    if !looks_like_jwt(token) {
+        return Ok(inactive());
+    }
+    // Everything the middleware checks, so introspection and this server
+    // agree on whether a token is live — for tokens of every audience.
+    let Ok(ResolvedToken { claims, .. }) =
+        resolve_access_token(auth, token, AudienceRule::Any).await
+    else {
+        return Ok(inactive());
+    };
+    if claims.org_id != caller.org_id {
+        return Ok(inactive());
+    }
+    let general = claims.aud.contains(&config.audience());
+    if !general {
+        let caller_resource = match caller.api_key {
+            Some(client_id) => auth
+                .dpop
+                .bindings()
+                .client_token_settings(client_id)
+                .await
+                .map_err(|e| OAuthError::server("introspecting a token", e))?
+                .and_then(|settings| settings.resource_uri),
+            None => None,
+        };
+        if !caller_resource.is_some_and(|resource| claims.aud.contains(&resource)) {
+            return Ok(inactive());
+        }
+    }
+    Ok(IntrospectionResponse {
+        active: true,
+        scope: Some(claims.scope.clone()),
+        client_id: Some(claims.client_id.clone()),
+        token_type: Some(token_type_of(&claims)),
+        exp: Some(claims.exp),
+        iat: Some(claims.iat),
+        nbf: Some(claims.nbf),
+        sub: Some(claims.sub.clone()),
+        aud: serde_json::to_value(&claims.aud).ok(),
+        iss: Some(claims.iss.clone()),
+        jti: Some(claims.jti.clone()),
+        org_id: Some(claims.org_id),
+        kind: Some(claims.kind.as_str().to_string()),
+        cnf: claims
+            .cnf
+            .as_ref()
+            .and_then(|cnf| serde_json::to_value(cnf).ok()),
+        act: claims
+            .act
+            .as_ref()
+            .and_then(|act| serde_json::to_value(act).ok()),
+        agent_id: claims.agent_id,
+        auth_time: claims.auth_time,
+        acr: claims.acr.clone(),
+        authorization_details: claims.authorization_details.clone(),
+    })
+}
+
+/// Who is asking to revoke (RFC 7009 §2.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Revoker {
+    /// No client authentication: the first-party session client, which is a
+    /// public client (it holds no secret). It may revoke only tokens issued
+    /// to itself — refresh tokens and session access tokens.
+    Public,
+    /// An authenticated confidential client (an API key's client). It may
+    /// revoke only access tokens issued to itself.
+    Confidential { client_id: Uuid, org_id: Uuid },
+    /// An authenticated OAuth client (see `crate::clients`). It may revoke
+    /// only tokens issued to itself.
+    OAuth { client_id: String },
+}
+
+impl Revoker {
+    /// Whether a token issued to `token_client_id` in `org_id` may be
+    /// revoked by this caller.
+    pub(super) fn may_revoke(&self, token_client_id: &str, org_id: Uuid) -> bool {
+        match self {
+            Revoker::Public => token_client_id == FIRST_PARTY_CLIENT_ID,
+            Revoker::Confidential {
+                client_id,
+                org_id: client_org,
+            } => token_client_id == client_id.to_string() && org_id == *client_org,
+            Revoker::OAuth { client_id } => token_client_id == client_id,
+        }
+    }
+}
+
+/// Token revocation (RFC 7009).
+///
+/// A confidential client authenticates (HTTP Basic, `client_id` +
+/// `client_secret`, or its API key as a bearer token) and may revoke only
+/// tokens issued to it. Without client authentication the caller is the
+/// first-party session client — a public client, which may send
+/// `client_id=hekatekey-session` — and may revoke only tokens issued to it:
+/// refresh tokens and the access tokens `POST /auth/token` minted. A refresh
+/// token revokes its whole family (every refresh token and access token of
+/// that sign-in); an access token is denylisted until it expires. Presented
+/// client credentials that do not verify are `invalid_client`. Otherwise the
+/// answer is always 200 (RFC 7009 §2.2), whether the token was unknown,
+/// already invalid, or issued to another client (then nothing is revoked).
+#[utoipa::path(
+    post,
+    path = "/oauth/revoke",
+    security(()),
+    tag = "tokens",
+    request_body(content = TokenOperationRequest, content_type = "application/x-www-form-urlencoded"),
+    responses(
+        (status = 200, description = "Revoked, or nothing to revoke"),
+        (status = 400, description = "invalid_request", body = OAuthErrorBody),
+        (status = 401, description = "invalid_client", body = OAuthErrorBody),
+        (status = 404, description = "Access tokens are not configured", body = ErrorResponse),
+    )
+)]
+pub async fn revoke(
+    State(state): State<HekatekeyState>,
+    client: ClientContext,
+    certificate: PresentedCertificate,
+    headers: HeaderMap,
+    principal: Option<axum::Extension<Principal>>,
+    form: Result<Form<TokenOperationRequest>, FormRejection>,
+) -> Result<Response, TokenRouteError> {
+    if let Some(refused) =
+        super::super::login_hardening::enforce_oauth_rate_limit(&state, "oauth-revoke", &client)
+            .await
+    {
+        return Ok(refused);
+    }
+    let config = configured(&state).await?;
+    let Form(request) = form.map_err(form_error)?;
+    let auth = &state;
+    // The public client names itself without a secret.
+    let public_client_named = request.client_id.as_deref() == Some(FIRST_PARTY_CLIENT_ID)
+        && request.client_secret.is_none();
+    let (client_id, client_secret) = if public_client_named {
+        (None, None)
+    } else {
+        (
+            request.client_id.as_deref(),
+            request.client_secret.as_deref(),
+        )
+    };
+    let credentials = crate::clients::authenticator::PresentedCredentials::from_request(
+        &headers,
+        request.client_id.as_deref(),
+        request.client_secret.as_deref(),
+        request.client_assertion_type.as_deref(),
+        request.client_assertion.as_deref(),
+    )
+    .map_err(crate::clients::jwt_bearer::client_auth_error)?
+    .with_certificate(certificate.0.clone());
+    let oauth_client = if credentials.is_for_oauth_client() {
+        Some(
+            crate::clients::authenticator::authenticate(
+                auth,
+                &credentials,
+                crate::clients::authenticator::AuthEndpoint::Revocation,
+            )
+            .await
+            .map_err(crate::clients::jwt_bearer::client_auth_error)?,
+        )
+    } else {
+        None
+    };
+    let revoker = match oauth_client {
+        Some(client) => Revoker::OAuth {
+            client_id: client.client.client_id,
+        },
+        None => match presented_client(&headers, client_id, client_secret)? {
+            Some(presented) => {
+                let client = authenticate_client(auth, &presented).await?;
+                Revoker::Confidential {
+                    client_id: client.client_id,
+                    org_id: client.org_id,
+                }
+            }
+            None => match principal.as_deref() {
+                Some(Principal::ApiKey {
+                    client_id, org_id, ..
+                }) => Revoker::Confidential {
+                    client_id: *client_id,
+                    org_id: *org_id,
+                },
+                _ => Revoker::Public,
+            },
+        },
+    };
+    let token = request
+        .token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| OAuthError::invalid_request("token is required"))?;
+    revoke_token(auth, &client, &config, revoker, token).await?;
+    let mut response = StatusCode::OK.into_response();
+    no_store(&mut response);
+    Ok(response)
+}
+
+pub(super) async fn revoke_token(
+    auth: &HekatekeyState,
+    client_ctx: &ClientContext,
+    config: &TokenConfig,
+    revoker: Revoker,
+    token: &str,
+) -> Result<(), OAuthError> {
+    let service = &auth.tokens;
+    if looks_like_refresh_token(token) {
+        if let Some((status, _)) = service
+            .refresh
+            .inspect(&hash_refresh_token(token))
+            .await
+            .map_err(|e| OAuthError::server("revoking a token", e))?
+        {
+            // A family is revocable by the client it was issued to.
+            if revoker.may_revoke(&status.family.client_id, status.family.org_id) {
+                let revoked = service
+                    .refresh
+                    .revoke_family(status.family.family_id, FamilyRevocationReason::Revoked)
+                    .await
+                    .map_err(|e| OAuthError::server("revoking a token", e))?;
+                if revoked {
+                    login_hardening::record(
+                        auth,
+                        client_ctx
+                            .event(AuditEventType::TokenRevoked)
+                            .org(status.family.org_id)
+                            .target_user(status.family.user_id)
+                            .metadata(serde_json::json!({
+                                "familyId": status.family.family_id,
+                                "clientId": status.family.client_id,
+                                "reason": "revoked",
+                            })),
+                    )
+                    .await;
+                    crate::ssf::events::session_revoked(
+                        auth,
+                        status.family.user_id,
+                        status.family.org_id,
+                        status.family.session_id,
+                        hekatekey_identity::security_event::InitiatingEntity::User,
+                        "The grant was revoked: its refresh token was revoked (RFC 7009)",
+                    )
+                    .await;
+                }
+            }
+        }
+        return Ok(());
+    }
+    if !looks_like_jwt(token) {
+        return Ok(());
+    }
+    // Only a token this deployment really signed, and that has not already
+    // expired, is worth a denylist row — anything else cannot be used
+    // anyway, and accepting it would let anyone fill the table.
+    let claims = match service.verify_any_audience(config, token).await {
+        Ok(claims) => claims,
+        Err(TokenVerifyError::Token(_)) => return Ok(()),
+        Err(TokenVerifyError::Server(e)) => return Err(OAuthError::server("revoking a token", e)),
+    };
+    let (Ok(jti), Some(expires_at)) = (Uuid::parse_str(&claims.jti), claims.expires_at()) else {
+        return Ok(());
+    };
+    if !revoker.may_revoke(&claims.client_id, claims.org_id) {
+        return Ok(());
+    }
+    service
+        .refresh
+        .deny(jti, claims.org_id, expires_at)
+        .await
+        .map_err(|e| OAuthError::server("revoking a token", e))?;
+    // Every token exchanged from this one goes with it (RFC 7009 §2.1).
+    let derived = auth
+        .dpop
+        .bindings()
+        .revoke_descendants(jti)
+        .await
+        .map_err(|e| OAuthError::server("revoking derived tokens", e))?;
+    login_hardening::record(
+        auth,
+        client_ctx
+            .event(AuditEventType::TokenRevoked)
+            .org(claims.org_id)
+            .metadata(serde_json::json!({
+                "jti": claims.jti,
+                "clientId": claims.client_id,
+                "reason": "revoked",
+            })),
+    )
+    .await;
+    if derived > 0 {
+        crate::ssf::events::delegated_tokens_revoked(auth, &claims).await;
+    }
+    // Opportunistic housekeeping: rows past their token's exp are dead.
+    if let Err(e) = service.refresh.purge_expired(Utc::now()).await {
+        tracing::warn!(error = %e, "could not purge expired denylist entries");
+    }
+    Ok(())
+}

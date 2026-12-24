@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}{{ t["approve.title"] }}{% endblock %}
+{% block content %}
+<div class="ws-consent-app">
+  {% if client.logo_url %}<img class="ws-client-logo" src="{{ client.logo_url }}" alt="">{% else %}<span class="ws-client-avatar" aria-hidden="true">{{ client.name[:1] | upper }}</span>{% endif %}
+  <h1 class="ws-title"><span class="ws-client-name">{{ client.name }}</span> {{ t["approve.heading"] }}</h1>
+  {% if client.domain %}<p class="ws-client-domain"><span class="ws-muted">{{ t["consent.domain"] }}:</span> <strong>{{ client.domain }}</strong></p>{% endif %}
+  {% if agent %}<p class="ws-client-domain" id="approve-agent"><span class="ws-muted">{{ t["approve.agent"] }}:</span> <strong>{{ agent.name }}</strong>{% if agent.description %}<br><span class="ws-muted">{{ agent.description }}</span>{% endif %}</p>{% endif %}
+</div>
+{% if binding_message %}<div class="ws-binding"><span class="ws-muted">{{ t["approve.binding_message"] }}</span><span class="ws-code-display" id="binding-message">{{ binding_message }}</span></div>{% endif %}
+<p class="ws-account">{{ t["consent.as"] }} <strong>{{ user.email }}</strong>{% if organization.name %} {{ t["consent.in_organization"] }} <strong>{{ organization.name }}</strong>{% endif %}</p>
+{% if authorization_details %}
+<h2 class="ws-section">{{ t["details.heading"] }}</h2>
+<ul class="ws-details">
+  {% for entry in authorization_details %}<li class="ws-detail"><span class="ws-detail-kind">{{ entry.name }}</span>{% if entry.title %}<strong class="ws-detail-title">{{ entry.title }}</strong>{% endif %}{% if entry.fields %}<dl class="ws-detail-fields">{% for field in entry.fields %}<dt>{{ field.label }}</dt><dd>{{ field.value }}</dd>{% endfor %}</dl>{% endif %}</li>{% endfor %}
+</ul>
+{% endif %}
+<h2 class="ws-section">{{ t["consent.scopes_heading"] }}</h2>
+<ul class="ws-scopes">
+  {% for scope in scopes %}<li class="ws-scope"><span class="ws-scope-check" aria-hidden="true">✓</span><span>{{ scope.description }}</span></li>{% endfor %}
+</ul>
+<p class="ws-note">{{ t["approve.unexpected"] }} {{ t["approve.expires"] }} {{ expires_at }}.</p>
+<form class="ws-form ws-actions" method="post" action="{{ urls.action }}">
+  <input type="hidden" name="interaction" value="{{ interaction }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button class="ws-button ws-button-secondary" id="deny" type="submit" name="decision" value="deny">{{ t["approve.deny"] }}</button>
+  <button class="ws-button" id="approve" type="submit" name="decision" value="approve">{{ t["approve.approve"] }}</button>
+</form>
+{% endblock %}

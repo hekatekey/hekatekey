@@ -1,0 +1,316 @@
+spec: RFC 9728
+title: OAuth 2.0 Protected Resource Metadata
+version: RFC 9728
+date: 2025-04
+source_url: https://www.rfc-editor.org/rfc/rfc9728.txt
+requirements:
+- id: rfc9728-1.2-a
+  spec: RFC 9728
+  section: '1.2'
+  level: SHOULD NOT
+  role: resource_server
+  requirement: Resource identifier is an https URL without fragment and preferably without query.
+  quote: As specified in Section 2 of [RFC8707], it also SHOULD NOT include a query component, but it is recognized that there are cases that make a query component a useful and necessary part of a resource identifier.
+  testable: true
+  ui: false
+  notes: https + no fragment is definitional
+- id: rfc9728-2-a
+  spec: RFC 9728
+  section: '2'
+  level: REQUIRED
+  role: resource_server
+  requirement: Metadata includes resource (the protected resource identifier).
+  quote: resource REQUIRED. The protected resource's resource identifier, as defined in Section 1.2.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9728-2-b
+  spec: RFC 9728
+  section: '2'
+  level: OPTIONAL
+  role: resource_server
+  requirement: Optionally publish authorization_servers (issuer identifiers).
+  quote: authorization_servers OPTIONAL. JSON array containing a list of OAuth authorization server issuer identifiers, as defined in [RFC8414], for authorization servers that can be used with this protected resource.
+  testable: true
+  ui: false
+  notes: optional feature; expected present for MCP-style discovery
+- id: rfc9728-2-c
+  spec: RFC 9728
+  section: '2'
+  level: MUST
+  role: resource_server
+  requirement: jwks_uri, if present, uses https.
+  quote: This URL MUST use the https scheme.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9728-2-d
+  spec: RFC 9728
+  section: '2'
+  level: REQUIRED
+  role: resource_server
+  requirement: When both signing and encryption keys are published, every JWK has use.
+  quote: When both signing and encryption keys are made available, a use (public key use) parameter value is REQUIRED for all keys in the referenced JWK Set to indicate each key's intended usage.
+  testable: true
+  ui: false
+  notes: only if jwks_uri
+- id: rfc9728-2-e
+  spec: RFC 9728
+  section: '2'
+  level: RECOMMENDED
+  role: resource_server
+  requirement: Publish scopes_supported.
+  quote: scopes_supported RECOMMENDED. JSON array containing a list of scope values, as defined in OAuth 2.0 [RFC6749], that are used in authorization requests to request access to this protected resource.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9728-2-f
+  spec: RFC 9728
+  section: '2'
+  level: OPTIONAL
+  role: resource_server
+  requirement: Optionally publish bearer_methods_supported, resource_documentation, resource_policy_uri, resource_tos_uri, tls_client_certificate_bound_access_tokens, authorization_details_types_supported, dpop_signing_alg_values_supported, dpop_bound_access_tokens_required.
+  quote: bearer_methods_supported OPTIONAL. JSON array containing a list of the supported methods of sending an OAuth 2.0 bearer token [RFC6750] to the protected resource.
+  testable: true
+  ui: false
+  notes: record claimed features; check consistency with behavior (e.g. dpop_bound_access_tokens_required true -> Bearer rejected)
+- id: rfc9728-2-g
+  spec: RFC 9728
+  section: '2'
+  level: MUST NOT
+  role: resource_server
+  requirement: resource_signing_alg_values_supported does not include none.
+  quote: No default algorithms are implied if this entry is omitted. The value none MUST NOT be used.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9728-2-h
+  spec: RFC 9728
+  section: '2'
+  level: RECOMMENDED
+  role: resource_server
+  requirement: Include resource_name.
+  quote: It is RECOMMENDED that protected resource metadata include this field.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9728-2-i
+  spec: RFC 9728
+  section: '2'
+  level: MAY
+  role: resource_server
+  requirement: Optionally include additional metadata parameters.
+  quote: Additional protected resource metadata parameters MAY also be used.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc9728-2.1-a
+  spec: RFC 9728
+  section: '2.1'
+  level: RECOMMENDED
+  role: resource_server
+  requirement: Language-tagged fields also have an untagged instance.
+  quote: it is RECOMMENDED that each kind of human-readable metadata provided include an instance of its metadata parameter without any language tags in addition to any language-specific parameters
+  testable: true
+  ui: false
+  notes: only if i18n metadata used
+- id: rfc9728-2.2-a
+  spec: RFC 9728
+  section: '2.2'
+  level: MAY
+  role: resource_server
+  requirement: Optionally provide signed_metadata.
+  quote: In addition to JSON elements, metadata values MAY also be provided as a signed_metadata value, which is a JSON Web Token (JWT) [JWT] that asserts metadata values about the protected resource as a bundle.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc9728-2.2-b
+  spec: RFC 9728
+  section: '2.2'
+  level: MUST
+  role: resource_server
+  requirement: signed_metadata is JWS signed/MACed and contains iss.
+  quote: The signed metadata MUST be digitally signed or MACed (protected with a Message Authentication Code) using a JSON Web Signature (JWS) [JWS] and MUST contain an iss (issuer) claim denoting the party attesting to the claims in the signed metadata.
+  testable: true
+  ui: false
+  notes: only if signed_metadata
+- id: rfc9728-2.2-c
+  spec: RFC 9728
+  section: '2.2'
+  level: SHOULD NOT
+  role: resource_server
+  requirement: signed_metadata JWT does not contain a signed_metadata claim.
+  quote: A signed_metadata parameter SHOULD NOT appear as a claim in the JWT; it is RECOMMENDED to reject any metadata in which this occurs.
+  testable: true
+  ui: false
+  notes: only if signed_metadata
+- id: rfc9728-3-a
+  spec: RFC 9728
+  section: '3'
+  level: MUST
+  role: resource_server
+  requirement: Serve metadata at host + /.well-known/oauth-protected-resource + resource path/query.
+  quote: Protected resources supporting metadata MUST make a JSON document containing metadata as specified in Section 2 available at a URL formed by inserting a well-known URI string into the protected resource's resource identifier between the host component and the path and/or query components, if any.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9728-3-b
+  spec: RFC 9728
+  section: '3'
+  level: MUST
+  role: resource_server
+  requirement: Use a registered well-known suffix.
+  quote: The well-known URI path suffix used MUST be registered in the "Well-Known URIs" registry [IANA.well-known].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9728-3-c
+  spec: RFC 9728
+  section: '3'
+  level: MAY
+  role: resource_server
+  requirement: Optionally publish metadata at multiple well-known locations.
+  quote: The same protected resource MAY choose to publish its metadata at multiple well-known locations derived from its resource identifier
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc9728-3.1-a
+  spec: RFC 9728
+  section: '3.1'
+  level: MUST
+  role: resource_server
+  requirement: Serve the metadata document via HTTP GET.
+  quote: A protected resource metadata document MUST be queried using an HTTP GET request at the previously specified URL.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9728-3.1-b
+  spec: RFC 9728
+  section: '3.1'
+  level: MUST
+  role: resource_server
+  requirement: For resources with a path, serve at /.well-known/oauth-protected-resource/<path> (terminating slash removed).
+  quote: If the resource identifier value contains a path or query component, any terminating slash (/) following the host component MUST be removed before inserting /.well-known/ and the well-known URI path suffix between the host component and the path and/or query components.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9728-3.2-a
+  spec: RFC 9728
+  section: '3.2'
+  level: MUST
+  role: resource_server
+  requirement: Successful response is 200 OK, application/json JSON object.
+  quote: A successful response MUST use the 200 OK HTTP status code and return a JSON object using the application/json content type that contains a set of metadata parameters as its members that are a subset of the metadata parameters defined in Section 2.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9728-3.2-b
+  spec: RFC 9728
+  section: '3.2'
+  level: MUST
+  role: resource_server
+  requirement: Omit parameters with zero values (no empty arrays).
+  quote: Parameters with zero values MUST be omitted from the response.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9728-3.3-a
+  spec: RFC 9728
+  section: '3.3'
+  level: MUST
+  role: resource_server
+  requirement: Returned resource is identical to the resource identifier used to build the metadata URL.
+  quote: The resource value returned MUST be identical to the protected resource's resource identifier value into which the well-known URI path suffix was inserted to create the URL used to retrieve the metadata.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9728-3.3-b
+  spec: RFC 9728
+  section: '3.3'
+  level: MUST
+  role: resource_server
+  requirement: When discovered via WWW-Authenticate resource_metadata, resource equals the URL the client requested.
+  quote: If the protected resource metadata was retrieved from a URL returned by the protected resource via the WWW-Authenticate resource_metadata parameter, then the resource value returned MUST be identical to the URL that the client used to make the request to the resource server.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9728-4-a
+  spec: RFC 9728
+  section: '4'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: AS optionally publishes protected_resources in its metadata.
+  quote: protected_resources OPTIONAL. JSON array containing a list of resource identifiers for OAuth protected resources that can be used with this authorization server.
+  testable: true
+  ui: false
+  notes: optional feature; if both lists present they should be consistent
+- id: rfc9728-5-a
+  spec: RFC 9728
+  section: '5'
+  level: MAY
+  role: resource_server
+  requirement: Return resource_metadata URL in the WWW-Authenticate response header.
+  quote: A protected resource MAY use the WWW-Authenticate HTTP response header field, as discussed in [RFC9110], to return a URL to its protected resource metadata to the client.
+  testable: true
+  ui: false
+  notes: optional feature; expected by MCP auth profile
+- id: rfc9728-5.1-a
+  spec: RFC 9728
+  section: '5.1'
+  level: MAY
+  role: resource_server
+  requirement: Optionally use resource_metadata with non-Bearer schemes (e.g. DPoP) and combine with other params (e.g. max_age).
+  quote: This parameter MAY also be used in WWW-Authenticate responses using authorization schemes other than "Bearer" [RFC6750], such as the DPoP scheme defined by [RFC9449].
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc9728-5.2-a
+  spec: RFC 9728
+  section: '5.2'
+  level: MAY
+  role: resource_server
+  requirement: Optionally send a new challenge with resource_metadata to signal metadata change.
+  quote: At any point, for any reason determined by the resource server, the protected resource MAY respond with a new WWW-Authenticate challenge that includes a value for the protected resource metadata URL to indicate that its metadata may have changed.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc9728-5.4-a
+  spec: RFC 9728
+  section: '5.4'
+  level: MAY
+  role: resource_server
+  requirement: Optionally return other WWW-Authenticate challenges alongside.
+  quote: Resource servers MAY return other WWW-Authenticate headers indicating various authentication schemes.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc9728-7.1-a
+  spec: RFC 9728
+  section: '7.1'
+  level: MUST
+  role: resource_server
+  requirement: Support TLS and follow BCP 195 for metadata endpoints.
+  quote: Implementations MUST support TLS. They MUST follow the guidance in [BCP195], which provides recommendations and requirements for improving the security of deployed services that use TLS.
+  testable: true
+  ui: false
+  notes: TLS probe; partly deployment
+- id: rfc9728-7.4-a
+  spec: RFC 9728
+  section: '7.4'
+  level: SHOULD
+  role: authorization_server
+  requirement: AS supports audience-restricted access tokens (RFC 8707).
+  quote: the authorization server SHOULD support audience-restricted access tokens.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc9728-7.4-b
+  spec: RFC 9728
+  section: '7.4'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Use audience-restricted tokens and resource indicators with this spec's features.
+  quote: As such, the use of audience-restricted access tokens and Resource Indicators [RFC8707] is RECOMMENDED when using the features in this specification.
+  testable: true
+  ui: false
+  notes: RS helper should enforce aud

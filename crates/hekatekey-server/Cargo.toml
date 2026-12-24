@@ -1,0 +1,85 @@
+[package]
+name = "hekatekey-server"
+description = "Hekatekey's HTTP API as a library: sign-in, organizations, API keys, MFA, OAuth 2.0 tokens, admin and settings routes, and request authentication."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["oauth2", "oidc", "identity", "fapi", "axum"]
+categories = ["authentication", "web-programming::http-server"]
+
+[dependencies]
+hekatekey-core = { workspace = true }
+hekatekey-identity = { workspace = true }
+hekatekey-postgres = { workspace = true }
+hekatekey-resource = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+base64 = { workspace = true }
+tracing = { workspace = true }
+utoipa = { workspace = true }
+utoipa-axum = { workspace = true }
+argon2 = { workspace = true }
+rand_core = { workspace = true }
+sha2 = { workspace = true }
+aes-gcm = { workspace = true }
+zeroize = { workspace = true }
+thiserror = { workspace = true }
+# The OpenID Provider: redirect/resource URIs, repeated form parameters,
+# the hosted pages' runtime templates (sandboxed, overridable per
+# organization), their contract validation, and custom-CSS validation.
+url = { workspace = true }
+form_urlencoded = { workspace = true }
+minijinja = { workspace = true }
+scraper = { workspace = true }
+cssparser = { workspace = true }
+serde_urlencoded = { workspace = true }
+subtle = { workspace = true }
+hmac = { workspace = true }
+# Fetching client-supplied URLs (client ID metadata documents, jwks_uri,
+# request_uri, sector_identifier_uri) through the SSRF-safe fetcher.
+reqwest = { workspace = true }
+# Mutual TLS (RFC 8705): client certificates, and TLS terminated by this
+# process (`hekatekey serve --tls-cert`) with client certificates requested.
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+webpki = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+tower-service = { workspace = true }
+# Built-in SMTP mailer (STARTTLS, implicit TLS, or plain local relay).
+lettre = { workspace = true }
+
+# The `browser-tests` feature: tests/browser_e2e.rs drives a real headless
+# Chrome through the hosted pages (see docs/testing.md). Off by default;
+# nothing in the library uses these.
+chromiumoxide = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+
+# The `test-support` feature: `hekatekey_server::testing`, the harness the
+# HTTP end-to-end tests share (a scratch database, a real server on an
+# ephemeral port, OAuth/OIDC/SCIM helpers, a local HTTPS server). Nothing
+# in the library uses these.
+rcgen = { workspace = true, optional = true }
+
+[features]
+browser-tests = ["dep:chromiumoxide", "dep:futures-util"]
+test-support = ["dep:rcgen"]
+
+[[test]]
+name = "browser_e2e"
+required-features = ["browser-tests"]
+
+[dev-dependencies]
+# The tests use `hekatekey_server::testing`.
+hekatekey-server = { path = ".", features = ["test-support"] }
+rcgen = { workspace = true }
+tower = { workspace = true }

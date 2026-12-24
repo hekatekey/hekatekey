@@ -1,0 +1,407 @@
+# Performance: Hekatekey vs Keycloak
+
+Measured on 2026-12-24 with the harness in [`bench/`](../bench/README.md).
+Every number below comes from that harness's output files; nothing is
+extrapolated. Where Keycloak is faster, the table says so.
+
+## Short version
+
+On the same 2 CPUs and 2 GiB, against the same PostgreSQL 17:
+
+- **Hekatekey is faster** for discovery (+49% throughput at 64 concurrent
+  clients), JWKS (3.9x), UserInfo (+28% at 16, +71% at 64), introspection
+  at 64 (+46%), the full authorization-code + PKCE flow at 64 (+7%), and it
+  has much shorter p95/p99 tails at 16 and 64 concurrent clients on every
+  token endpoint (Keycloak's p99 sits at 60-104 ms there, Hekatekey's at
+  35-64 ms).
+- **Keycloak is faster** at one client at a time on every token endpoint
+  (p50 0.4-0.6 ms against 0.8-1.3 ms), for the authorization-code flow at
+  one client (18 ms against 46 ms), for `client_credentials` at 16 (+14%)
+  and 64 (+7%) concurrent clients, introspection at 1 and 16, and above all
+  the **refresh-token grant: 4,109 against 953 requests a second at 16
+  clients (4.3x), 1,574 against 138 at one client**. Hekatekey rotates the
+  refresh token and records the rotation durably in PostgreSQL on every
+  refresh; see "Where the time goes". Round 2 cut a refresh from 21
+  statements and two synchronous commits to 12 and one; see "Round 2".
+- A client presenting a **wrong secret** costs Keycloak nothing (it
+  compares secrets in plain text: 25,899 refusals a second) and costs
+  Hekatekey a full Argon2id verification (169 refusals a second, both CPUs
+  busy). This is deliberate (secrets are hashed at rest and guessing must
+  stay expensive), but it means wrong-secret floods should be rate-limited
+  per client in front of or inside Hekatekey.
+- **Cold start: 0.34 s against 40 s**. **Memory: 26-98 MiB against
+  650-1,009 MiB** under the same load. On the token endpoints Hekatekey
+  averaged 1.0-1.5 of its 2 CPUs at 16 and 64 clients, Keycloak all 2.
+- With **ML-DSA-65** (post-quantum) access tokens instead of ES256,
+  `client_credentials` drops from 5,328 to 3,156 requests a second (now
+  CPU-bound); everything that does not sign is unchanged.
+
+Before this round of work Hekatekey was killed for memory at 64 concurrent
+token requests and served 58-96 token requests a second; the fixes are
+listed under "Optimizations".
+
+## Setup
+
+| | |
+|---|---|
+| Machine | Apple M4 Pro, 12 cores, 24 GiB, macOS 26.7.3 |
+| Containers | OrbStack (Docker 29.8.2), Linux 7.2.12 VM with 12 CPUs and 11.7 GiB |
+| Hekatekey | this repository at `perf/bench-2026-12-24` (commit with the allocator change), release build from the `Dockerfile` (Rust 1.100.1, Debian 12) |
+| Keycloak | 26.8.4 (`quay.io/keycloak/keycloak:latest`), JVM 21.0.13, `kc.sh build` for PostgreSQL then `start --optimized` (production mode), HTTP enabled, default caches |
+| PostgreSQL | 17.12 (`postgres:17-alpine`), one container per target, `max_connections=200`, `shared_buffers=256MB`, otherwise default (synchronous commit on) |
+| Load | k6 2.4.0 in its own container (`--cpus 4`) inside the server's network namespace, so requests go over loopback |
+| Limits | server `--cpus 2 --memory 2g`, its PostgreSQL `--cpus 2 --memory 1g`, both targets alike; one target runs at a time |
+
+Configuration, the same on both (`bench/setup.py`): a confidential client
+with `client_secret_basic`, PKCE S256, `authorization_code`,
+`refresh_token` and `client_credentials`; one user with a password; ES256
+access tokens with a one-hour lifetime. Hekatekey's per-address rate limits
+are raised (all load comes from one address; Keycloak has none); every
+other setting is the product default, including Hekatekey's per-request
+access log at `info` and its pool of 20 database connections, and
+Keycloak's clustered cache.
+
+Each scenario ran at 1, 16 and 64 constant virtual users (VUs): a 10 s
+warm-up, then 20 s measured. Latency is k6's `http_req_duration` of the
+measured run (k6 `setup()` sign-ins excluded); for `authcode` it is the
+whole flow. Throughput is completed requests (flows) divided by 20 s.
+"errors" counts failed checks (a wrong status). CPU is the mean and peak of
+`docker stats` samples during the run (100% = one core), memory the peak.
+
+## Results
+
+### Hekatekey (final) vs Keycloak
+
+`bench/out/results/final`, both runs on the same harness version.
+
+| scenario | VUs | target | p50 ms | p95 ms | p99 ms | req/s | errors | CPU avg % | CPU peak % | mem peak MiB |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| discovery | 1 | keycloak | 0.14 | 0.17 | 0.26 | 6199 | 0 | 72 | 100 | 839 |
+| discovery | 1 | hekatekey | 0.15 | 0.20 | 0.30 | 5622 | 0 | 50 | 61 | 26 |
+| discovery | 16 | keycloak | 0.34 | 0.87 | 4.03 | 22241 | 0 | 200 | 213 | 845 |
+| discovery | 16 | hekatekey | 0.50 | 0.84 | 1.36 | 29270 | 0 | 167 | 187 | 28 |
+| discovery | 64 | keycloak | 0.82 | 4.43 | 70.26 | 19478 | 0 | 195 | 211 | 852 |
+| discovery | 64 | hekatekey | 2.15 | 3.19 | 5.00 | 28945 | 0 | 168 | 195 | 30 |
+| jwks | 1 | keycloak | 0.15 | 0.19 | 0.29 | 5742 | 0 | 75 | 97 | 650 |
+| jwks | 1 | hekatekey | 0.06 | 0.08 | 0.12 | 12992 | 0 | 40 | 52 | 29 |
+| jwks | 16 | keycloak | 0.35 | 0.82 | 4.68 | 20281 | 0 | 197 | 210 | 932 |
+| jwks | 16 | hekatekey | 0.22 | 0.59 | 1.34 | 54308 | 0 | 117 | 139 | 30 |
+| jwks | 64 | keycloak | 0.90 | 5.76 | 72.93 | 17133 | 0 | 192 | 211 | 942 |
+| jwks | 64 | hekatekey | 0.81 | 1.92 | 3.92 | 67183 | 0 | 146 | 171 | 47 |
+| client_credentials | 1 | keycloak | 0.47 | 0.61 | 0.90 | 1922 | 0 | 88 | 113 | 987 |
+| client_credentials | 1 | hekatekey | 0.82 | 0.99 | 1.17 | 1160 | 0 | 50 | 67 | 31 |
+| client_credentials | 16 | keycloak | 1.02 | 2.22 | 60.14 | 6055 | 0 | 195 | 207 | 992 |
+| client_credentials | 16 | hekatekey | 1.97 | 2.90 | 37.24 | 5293 | 0 | 126 | 139 | 34 |
+| client_credentials | 64 | keycloak | 3.08 | 74.25 | 82.18 | 5676 | 0 | 191 | 207 | 1009 |
+| client_credentials | 64 | hekatekey | 8.26 | 41.12 | 50.20 | 5328 | 0 | 127 | 148 | 56 |
+| introspection | 1 | keycloak | 0.61 | 0.77 | 1.10 | 1499 | 0 | 88 | 109 | 769 |
+| introspection | 1 | hekatekey | 1.34 | 1.62 | 2.06 | 712 | 0 | 46 | 50 | 51 |
+| introspection | 16 | keycloak | 1.40 | 4.85 | 67.78 | 3862 | 0 | 194 | 208 | 769 |
+| introspection | 16 | hekatekey | 3.13 | 6.49 | 44.14 | 3320 | 0 | 125 | 142 | 54 |
+| introspection | 64 | keycloak | 6.74 | 92.87 | 102.83 | 2330 | 0 | 194 | 220 | 770 |
+| introspection | 64 | hekatekey | 13.11 | 48.50 | 56.99 | 3404 | 0 | 127 | 152 | 53 |
+| refresh | 1 | keycloak | 0.57 | 0.71 | 1.06 | 1574 | 0 | 84 | 88 | 772 |
+| refresh | 1 | hekatekey | 6.35 | 11.17 | 12.81 | 138 | 0 | 27 | 31 | 53 |
+| refresh | 16 | keycloak | 1.35 | 4.71 | 66.27 | 4109 | 0 | 191 | 207 | 774 |
+| refresh | 16 | hekatekey | 10.52 | 24.97 | 63.64 | 953 | 0 | 101 | 194 | 72 |
+| refresh | 64 | keycloak | 6.02 | 90.38 | 102.28 | 2607 | 0 | 190 | 208 | 785 |
+| refresh | 64 | hekatekey | 41.30 | 48.81 | 59.23 | 1508 | 0 | 153 | 194 | 75 |
+| userinfo | 1 | keycloak | 0.42 | 0.51 | 0.64 | 2151 | 0 | 95 | 113 | 783 |
+| userinfo | 1 | hekatekey | 0.93 | 1.16 | 1.58 | 1026 | 0 | 50 | 60 | 74 |
+| userinfo | 16 | keycloak | 1.13 | 6.28 | 75.09 | 3648 | 0 | 196 | 208 | 784 |
+| userinfo | 16 | hekatekey | 2.39 | 3.34 | 34.80 | 4659 | 0 | 133 | 151 | 55 |
+| userinfo | 64 | keycloak | 4.59 | 93.17 | 103.67 | 2717 | 0 | 193 | 211 | 783 |
+| userinfo | 64 | hekatekey | 9.89 | 40.21 | 50.67 | 4651 | 0 | 132 | 149 | 71 |
+| authcode (flows) | 1 | keycloak | 18.10 | 21.20 | 24.32 | 55 | 0 | 105 | 114 | 787 |
+| authcode (flows) | 1 | hekatekey | 46.04 | 57.05 | 75.39 | 21 | 0 | 36 | 58 | 74 |
+| authcode (flows) | 16 | keycloak | 132.13 | 163.07 | 194.61 | 119 | 0 | 200 | 213 | 790 |
+| authcode (flows) | 16 | hekatekey | 132.58 | 166.76 | 184.55 | 119 | 0 | 168 | 188 | 76 |
+| authcode (flows) | 64 | keycloak | 522.22 | 623.85 | 688.70 | 122 | 0 | 201 | 214 | 792 |
+| authcode (flows) | 64 | hekatekey | 495.60 | 531.34 | 555.04 | 131 | 0 | 185 | 202 | 79 |
+| bad_secret | 1 | keycloak | 0.13 | 0.21 | 0.30 | 5914 | 0 | 76 | 105 | 792 |
+| bad_secret | 1 | hekatekey | 12.24 | 13.45 | 14.20 | 82 | 0 | 100 | 109 | 92 |
+| bad_secret | 16 | keycloak | 0.36 | 0.83 | 4.02 | 23479 | 0 | 210 | 228 | 794 |
+| bad_secret | 16 | hekatekey | 95.92 | 101.27 | 122.52 | 167 | 0 | 199 | 213 | 97 |
+| bad_secret | 64 | keycloak | 1.29 | 4.81 | 33.05 | 25899 | 0 | 199 | 225 | 1009 |
+| bad_secret | 64 | hekatekey | 383.38 | 397.33 | 521.74 | 169 | 0 | 199 | 214 | 98 |
+
+`bad_secret` is `client_credentials` with a wrong secret; "errors" there
+means a response other than 401.
+
+### Start and memory
+
+| target | cold start (5 runs: `docker run` to discovery answering 200) | RSS after start | RSS after the whole load |
+|---|---|---|---|
+| Hekatekey | median 0.34 s (0.322, 0.337, 0.378, 0.344, 0.318) | 75 MiB | 37 MiB |
+| Keycloak | median 40.4 s (22.2, 40.2, 40.4, 40.4, 40.4) | 454 MiB | 1,006 MiB |
+
+Hekatekey's start includes connecting to PostgreSQL and unsealing the root
+key (an Argon2id derivation from the passphrase file). Keycloak's first
+start in the series was 22 s; the four after it took 40 s ("Bootstrap
+completed in 37.8 seconds" in its log). Probably the cluster discovery
+met the entries of the instances the cold-start loop had just killed: the
+log then shows `KEYCLOAK_JDBC_PING2` "split-brain detected" and "cluster
+health restored" 20 s later. This was not investigated further; 22 s is
+Keycloak's best case here.
+
+### Post-quantum signatures (Hekatekey only)
+
+Keycloak 26.8 has no ML-DSA. Hekatekey with `tokens.signingAlgorithm =
+"ML-DSA-65"` (`bench/out/results/pqc`; ES256 numbers from the final table
+for comparison):
+
+| scenario | VUs | ES256 req/s | ML-DSA-65 req/s | ES256 p50 / p99 ms | ML-DSA-65 p50 / p99 ms | ML-DSA-65 CPU avg % |
+|---|---:|---:|---:|---|---|---:|
+| client_credentials | 1 | 1160 | 782 | 0.82 / 1.17 | 1.17 / 2.27 | 67 |
+| client_credentials | 16 | 5293 | 3200 | 1.97 / 37.24 | 4.91 / 7.12 | 189 |
+| client_credentials | 64 | 5328 | 3156 | 8.26 / 50.20 | 20.16 / 24.47 | 183 |
+| introspection | 16 | 3320 | 3507 | 3.13 / 44.14 | 3.47 / 30.30 | 146 |
+| refresh | 16 | 953 | 1183 | 10.52 / 63.64 | 13.20 / 21.09 | 167 |
+| userinfo | 16 | 4659 | 4652 | 2.39 / 34.80 | 2.71 / 24.83 | 156 |
+| authcode (flows) | 16 | 119 | 120 | 132.58 / 184.55 | 131.84 / 177.80 | 177 |
+| jwks | 64 | 67183 | 64946 | 0.81 / 3.92 | 0.82 / 4.24 | 140 |
+
+ML-DSA-65 signing makes `client_credentials` CPU-bound; verifying an
+ML-DSA token (introspection, UserInfo) costs about the same as ES256 here.
+Refresh is not slower: it is bound by PostgreSQL round trips and commits,
+not by signing (why it measured higher with ML-DSA at 16 VUs was not
+investigated).
+
+## Where the time goes
+
+Found with PostgreSQL statement logging (one request at a time), A/B runs
+of the harness, cgroup CPU statistics, and a `samply` CPU profile of the
+native release binary under `client_credentials` load.
+
+1. **Argon2id on every confidential-client request** (fixed). Every token,
+   introspection and revocation request with `client_secret_basic` ran a
+   full Argon2id verification, about 15 ms of CPU: 58 requests a second at
+   one client, 90 at 16.
+2. **Memory growth under concurrent Argon2id** (fixed). Each call fills
+   19 MiB; calls ran unbounded on the blocking pool, and glibc kept the
+   freed blocks in its per-thread arenas (up to eight per *host* CPU). At
+   16 concurrent token requests RSS reached the 2 GiB limit; at 64 the
+   kernel killed the process (`client_credentials`, introspection,
+   refresh, the authorization-code flow, and 64 clients sending wrong
+   secrets).
+3. **A synchronous commit per request on the rate-limit row** (fixed).
+   Every OAuth request upserts its (address, window) counter. The row lock
+   is held until commit, so all requests from one address were serialized
+   on one WAL flush each: about 1,100 `client_credentials` requests a
+   second whatever the CPU. With `synchronous_commit` off server-wide the
+   same run did 4,850, which identified the cause.
+4. **Allocator** (fixed). Besides the Argon2id memory, glibc malloc was
+   slower on the request path: discovery 20,663 to 29,082 requests a second
+   at 64 VUs with mimalloc and nothing else changed.
+5. **Refresh-token grant** (reduced in round 2, see below). One refresh
+   was 21 SQL statements: the refresh token, its family (read three
+   times), DPoP and certificate bindings, the member's standing (twice),
+   the client and its policy (twice), the client secret, the rate-limit
+   counter, the rotation transaction (`SELECT ... FOR UPDATE` twice, mark
+   used, insert the next token) and an audit event insert, with two
+   synchronous commits. At one client it took 6.4 ms, almost all of it
+   waiting on PostgreSQL (27% CPU). The commits must stay durable: a lost
+   rotation would make a used refresh token valid again after a crash.
+   It is now 12 statements and one synchronous commit.
+6. **Database round trips on the read endpoints** (reduced in round 2).
+   UserInfo was eight statements (revocation check, family twice, member
+   standing twice, client, user), now five; `client_credentials` seven,
+   now five. Each statement acquires one of the pooled connections
+   separately.
+7. **ML-DSA signing re-expanded the private key on every signature**
+   (fixed before round 2, in `Sign ML-DSA with aws-lc-rs`, `002ebed`): the
+   profile of `client_credentials` with ML-DSA-65 showed
+   `ml_dsa::SigningKey::<MlDsa65>::from_seed` at 12.5% of the busy CPU.
+   `LocalMlDsaSigner` now holds an `aws_lc_rs` `PqdsaKeyPair` expanded once
+   when the key is unsealed, and the token service caches the signer, so a
+   signature no longer derives the key. Round 2 changed nothing here.
+8. **Access log at `info`**: one line per request on stderr. Turning it
+   off (`--log-level warn`) raised discovery from 29,205 to 37,021 and JWKS
+   from 64,146 to 72,314 requests a second at 64 VUs, and changed nothing
+   measurable on the token endpoints (5,293 to 5,371, within run-to-run
+   variation). Left as is: the access log is operator-visible behaviour,
+   and the token endpoints are not limited by it.
+9. **Things checked and found fine**: settings and signing keys are cached
+   (JWKS makes no database query; no settings reads per request), the hot
+   queries are primary-key lookups, `touch` of a client's `last_used_at`
+   writes at most once a minute, and the container was not CPU-throttled
+   enough to explain the tails (76 throttled 100 ms periods out of about
+   600 during the ML-DSA `client_credentials` runs, 1.6 ms each on
+   average).
+
+## Optimizations
+
+Each was measured with the harness against the build before it, on a fresh
+database, and is one commit on `perf/bench-2026-12-24` with the numbers in
+its message.
+
+| commit | change | before | after |
+|---|---|---|---|
+| `identity: bound concurrent Argon2id calls to the available CPUs` | at most `available_parallelism()` Argon2id calls at once | `client_credentials` 16 VUs: 90 req/s, p50 192 ms | 151 req/s, p50 105 ms (refresh 75 to 137, introspection 96 to 150, authcode 50 to 67 flows/s) |
+| `server: skip Argon2id for a client secret that recently verified` | 5-minute in-memory HMAC-SHA-256 of (client id, secret) under a random per-process key, valid only for the same stored hash | 1 VU: 65 req/s, p50 14.8 ms; 16 VUs: 151; 64 VUs: killed | 504 req/s, p50 1.4 ms; 750; 559 (introspection 16 VUs 150 to 918, refresh 137 to 667) |
+| `postgres: commit rate-limit hits without waiting for the WAL flush` | `set_config('synchronous_commit', 'off', true)` inside the upsert's own implicit transaction | 16 VUs: 750 req/s, p50 12.6 ms; 64 VUs: 559, p50 65.8 ms | 5,678, p50 2.2 ms; 5,677, p50 9.1 ms |
+| `hekatekey: use mimalloc as the global allocator` | mimalloc in the `hekatekey` binary | wrong secret 64 VUs: killed; 16 VUs: 152 req/s, 2,048 MiB; authcode 64: 121 flows/s, 607 MiB | 172 req/s, 96 MiB; 170 req/s, 94 MiB; 134 flows/s, 81 MiB; discovery 64 VUs 20,663 to 29,082 req/s |
+
+Security of the changes:
+
+- **Secret cache**: secrets stay Argon2id-hashed at rest; the cache is
+  in process memory only, keyed by a random key drawn at start that is
+  never stored. A hit requires the hash read from the database *for this
+  request* to be byte-for-byte the one the secret was verified against, so
+  rotating, replacing or deleting a secret takes effect on the next request
+  on every instance. Wrong secrets never hit the cache and always pay
+  Argon2id, so guessing is exactly as expensive as before. An attacker
+  able to read process memory gains nothing over the plaintext secrets
+  that pass through the same memory on each request, and the entries are
+  keyed MACs of 256-bit random secrets.
+- **Rate-limit commit**: only the counter upsert is asynchronous; a crash
+  can lose the increments of the last moments before it (PostgreSQL
+  flushes asynchronous commits within three times `wal_writer_delay`,
+  200 ms by default), i.e. grant that much extra budget once. The count stays atomic
+  and shared by every instance. Lockout, audit, token and session writes
+  keep synchronous commit.
+- **Argon2id bound and allocator**: no change to what is computed.
+
+Tried and not kept: `lto = "fat"` with `codegen-units = 1` in the release
+profile made no difference beyond run-to-run variation (64 VUs, mimalloc
+build vs the same with LTO: discovery 29,082 vs 29,519, JWKS 65,231 vs
+65,430, `client_credentials` 5,354 vs 5,269, UserInfo 4,704 vs 4,631,
+refresh 1,554 vs 1,559 requests a second) and lengthens release builds, so
+the profile is unchanged.
+
+### Hekatekey before and after
+
+The same harness, Hekatekey only (`bench/out/results/baseline` was the
+audit branch before these commits).
+
+| scenario | VUs | before req/s | before p50 / p99 ms | after req/s | after p50 / p99 ms |
+|---|---:|---:|---|---:|---|
+| discovery | 64 | 16715 | 3.65 / 8.14 | 28945 | 2.15 / 5.00 |
+| jwks | 64 | 47897 | 1.10 / 5.38 | 67183 | 0.81 / 3.92 |
+| client_credentials | 1 | 58 | 16.27 / 30.52 | 1160 | 0.82 / 1.17 |
+| client_credentials | 16 | 90 | 191.65 / 311.33 | 5293 | 1.97 / 37.24 |
+| client_credentials | 64 | killed (OOM) | | 5328 | 8.26 / 50.20 |
+| introspection | 16 | 96 | 187.56 / 293.86 | 3320 | 3.13 / 44.14 |
+| introspection | 64 | killed (OOM) | | 3404 | 13.11 / 56.99 |
+| refresh | 16 | 75 | 193.81 / 743.74 | 953 | 10.52 / 63.64 |
+| refresh | 64 | killed (OOM) | | 1508 | 41.30 / 59.23 |
+| userinfo | 64 | 3682 | 12.36 / 54.87 | 4651 | 9.89 / 50.67 |
+| authcode (flows) | 16 | 50 | 296.48 / 682.79 | 119 | 132.58 / 184.55 |
+| authcode (flows) | 64 | killed (OOM) | | 131 | 495.60 / 555.04 |
+
+Peak memory under the same scenarios went from 1.2-2.0 GiB (and the OOM
+kills) to 26-98 MiB.
+
+## Round 2: fewer round trips and one commit per refresh
+
+Three commits on `perf/round2` (from `audit/2026-12-24`), each with its
+numbers in the message.
+
+| commit | change |
+|---|---|
+| `refresh: rotate in one transaction with its audit event` | the token, family, session and bindings are read in one statement (`inspect_bound`), the rotation locks token and family in one `SELECT ... FOR UPDATE OF t, f`, marks the token used and inserts its successor in one statement, and writes the `token_issued` audit event in the same transaction: one synchronous commit instead of two. The tokens are minted before the rotation (from the family fields that never change) and returned only if it commits |
+| `token endpoint: authenticate a client in fewer statements` | the secret hash is read with the client row; the `last_used_at` update is skipped when the row just read shows a use in the last minute (the store's own rule); the ID token reuses the FAPI profile the client authentication resolved |
+| `access tokens: check a member's standing in one statement, read the family once` | membership and the three blocks (account, membership, organization) in one statement; the second access check of a user token (already done by the standing check) is gone; UserInfo takes the grant context from the family the token check read |
+
+Statements per request, from PostgreSQL statement logging at one client
+(`log_statement = all`, counted over several thousand requests):
+
+| endpoint | before | after | synchronous commits before / after |
+|---|---:|---:|---:|
+| refresh (`client_secret_basic`) | 21 | 12 | 2 / 1 |
+| `client_credentials` | 7 | 5 | 0 / 0 |
+| UserInfo | 8 | 5 | 0 / 0 |
+
+Semantics kept: reuse detection and the rotation decision are unchanged
+(`evaluate_refresh` under the same row locks); a refresh whose member is
+no longer in good standing still rotates and then revokes the family
+(`membership_ended`), exactly as before. Two behaviours differ, both
+deliberate: a refresh whose audit insert fails now fails (the event used
+to be written after the rotation, best effort), and a refused rotation
+(reuse, expiry) has already spent the CPU of minting tokens it then drops.
+
+### Measurements, and why they are weak
+
+These runs shared the machine with a CI job (a Playwright container at
+220-570% CPU), another session's test database at up to 225% CPU and the
+OrbStack VM's disk: load averages 6-65 on 12 cores, against an idle
+machine for the first round. PostgreSQL logged single `COMMIT`s of
+1.4-1.7 s. The same image measured 2x apart from one run to the next, and
+the first round's numbers were not reproducible (base refresh at 64
+clients: 1,508 then, 329-1,179 now). Two A/B methods were used:
+
+- **Refresh, interleaved** (`base`, `commit 1`, three times each, 20 s
+  per level, `bench/out/results/{base,refresh}-q{1,2,3}`), medians:
+
+  | VUs | before req/s | before p50 ms | after req/s | after p50 ms |
+  |---:|---:|---:|---:|---:|
+  | 1 | 81 | 7.78 | 143 | 4.15 |
+  | 16 | 856 | 15.99 | 954 | 11.37 |
+  | 64 | 1069 | 45.14 | 1144 | 42.94 |
+
+  At one client, where the request waits on its commits, removing one
+  commit nearly doubled throughput (each run individually: 81/175/74
+  against 141/164/143). At 16 and 64 clients the change is within the
+  run-to-run spread.
+- **All three endpoints**, single runs per build (`full-*-1`, 20 s, and
+  `alt-*-1`, 10 s), req/s at 1 / 16 / 64 clients:
+
+  | scenario | before | after (all three commits) |
+  |---|---|---|
+  | `client_credentials` | 259 / 2018 / 1862; 312 / 1984 / 2440 | 828 / 2988 / 2291; 541 / 2630 / 2534 (commit 2 alone: 843 / 3895 / 4012) |
+  | UserInfo | 130 / 1851 / 1186; 680 / 2005 / 1018 | 237 / 3311 / 3978; 442 / 2324 / 2102 |
+
+  Better in 11 of 12 cells, but commit 1 (which does not touch UserInfo)
+  measured 514 / 2217 / 3219 on UserInfo in the same series, which is the
+  size of the noise.
+
+**Pool size**: `--max-connections 64` against the default 20 was
+scheduled in the same series and not completed; with the disk stalls
+above it would not have been conclusive. It remains to be measured, as do
+these changes on an idle machine (`bench/run.sh` with the images of
+`audit/2026-12-24` and `perf/round2`; build each with
+`docker build --no-cache-filter builder` after touching the sources, see
+below).
+
+**Harness pitfall found**: the `Dockerfile` caches `/src/target` in a
+BuildKit cache mount shared by every build of the repository on the
+machine. Cargo decides what to rebuild by file times, so a build from
+sources older than the cached artifacts (`git archive`, a checkout of an
+older commit, another worktree) silently ships the binary of an earlier
+build. Touch the sources, or build with
+`--no-cache-filter builder`, when comparing builds.
+
+## Caveats
+
+- One machine, loopback networking, containers in a VM: absolute numbers
+  are this machine's; the comparison is what carries over. Network latency
+  between a real client and the server would add the same to both.
+- One client address for all load. With Hekatekey's default rate limit
+  (1,200 OAuth requests a minute per address) a single address is refused
+  long before these rates; the harness raises it.
+- Password hashing (Argon2 in Keycloak 26 by default, Argon2id in
+  Hekatekey) dominates the authorization-code flow at 16 and 64 clients for
+  both, which is why they converge there.
+- Keycloak's clustered cache logged a recovered split-brain after the
+  cold-start loop; the load runs started after "cluster health restored".
+- The `bad_secret` result reflects a design difference, not a tuning gap:
+  Keycloak stores client secrets in plain text.
+
+## Reproduce
+
+```sh
+bench/run.sh all          # build, both targets, cold start, every scenario, report
+# or, as these results were produced:
+RESULTS=results/final bench/run.sh up hekatekey && bench/run.sh setup hekatekey
+RESULTS=results/final bench/run.sh coldstart hekatekey 5
+RESULTS=results/final bench/run.sh load hekatekey
+bench/run.sh down hekatekey
+RESULTS=results/final bench/run.sh up keycloak && bench/run.sh setup keycloak
+RESULTS=results/final bench/run.sh coldstart keycloak 5
+RESULTS=results/final bench/run.sh load keycloak
+bench/run.sh down
+HEKATEKEY_SIGNING_ALG=ML-DSA-65 bench/run.sh up hekatekey && bench/run.sh setup hekatekey
+RESULTS=results/pqc SCENARIOS="jwks client_credentials introspection refresh userinfo authcode" bench/run.sh load hekatekey
+bench/run.sh down
+python3 bench/report.py bench/out/results/final
+```

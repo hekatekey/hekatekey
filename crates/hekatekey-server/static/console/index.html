@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="en" data-theme="auto">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>Hekatekey Console</title>
+  <link rel="icon" type="image/svg+xml" href="/console/icon.svg">
+  <link rel="stylesheet" href="/console/console.css">
+</head>
+<body>
+  <div id="toast-region" class="ty-toasts" aria-live="polite"></div>
+
+  <!-- Unauthenticated Hekatekey AuthFrame -->
+  <section id="auth-view" class="ty-auth-shell" hidden>
+    <div class="ty-auth-column">
+      <div class="ty-auth-brand">
+        <img class="ty-brand-icon" src="/console/icon.svg" alt="" width="28" height="28">
+        <span class="ty-brand-name">Hekatekey</span>
+        <span class="ty-pill">Console</span>
+      </div>
+      <div class="ty-sheet">
+        <h1 class="ty-auth-title" data-i18n="auth.title">Sign in to Console</h1>
+        <p class="ty-auth-lead" data-i18n="auth.subtitle">Post-quantum open-source identity &amp; authentication server in Rust.</p>
+        <div id="auth-error" class="ty-alert ty-alert-danger" role="alert" hidden></div>
+
+        <form id="login-form" class="ty-form">
+          <div class="ty-field">
+            <label class="ty-label" for="login-email" data-i18n="auth.email">Email</label>
+            <input class="ty-input" id="login-email" name="email" type="email" autocomplete="username" required>
+          </div>
+          <div class="ty-field">
+            <label class="ty-label" for="login-password" data-i18n="auth.password">Password</label>
+            <input class="ty-input" id="login-password" name="password" type="password" autocomplete="current-password" required>
+          </div>
+          <button class="ty-btn ty-btn-primary ty-btn-block" type="submit" data-i18n="auth.submit">Sign in</button>
+        </form>
+
+        <form id="mfa-form" class="ty-form" hidden>
+          <p class="ty-muted" data-i18n="auth.mfa_help">Enter the 6-digit authenticator code or a backup code.</p>
+          <div class="ty-field">
+            <label class="ty-label" for="mfa-code" data-i18n="auth.mfa_code">Verification code</label>
+            <input class="ty-input ty-input-mono" id="mfa-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" required>
+          </div>
+          <button class="ty-btn ty-btn-primary ty-btn-block" type="submit" data-i18n="auth.verify">Verify</button>
+        </form>
+      </div>
+      <footer class="ty-auth-footer">
+        <button id="auth-lang-toggle" class="ty-link-btn" type="button">PT-BR</button>
+        <span aria-hidden="true">·</span>
+        <button id="auth-theme-toggle" class="ty-link-btn" type="button">Theme</button>
+        <span aria-hidden="true">·</span>
+        <a href="/.well-known/openid-configuration" target="_blank" rel="noopener noreferrer">OIDC Discovery</a>
+        <span aria-hidden="true">·</span>
+        <a href="/openapi.json" target="_blank" rel="noopener noreferrer">OpenAPI</a>
+      </footer>
+    </div>
+  </section>
+
+  <!-- Authenticated Console Shell -->
+  <div id="app-view" class="ty-app" hidden>
+    <aside class="ty-sidebar">
+      <div class="ty-sidebar-head">
+        <div class="ty-sidebar-brand">
+          <img class="ty-brand-icon" src="/console/icon.svg" alt="" width="24" height="24">
+          <span class="ty-brand-name">Hekatekey</span>
+        </div>
+        <div class="ty-org-box">
+          <label class="ty-sr-only" for="org-select">Organization</label>
+          <select id="org-select" class="ty-select"></select>
+          <button id="new-org-btn" class="ty-icon-btn" type="button" title="New organization">+</button>
+        </div>
+      </div>
+
+      <nav class="ty-nav" aria-label="Console navigation">
+        <button class="ty-nav-item" data-tab="overview" data-i18n="nav.overview">Overview</button>
+        <button class="ty-nav-item" data-tab="members" data-i18n="nav.members">Members &amp; Sessions</button>
+        <button class="ty-nav-item" data-tab="clients" data-i18n="nav.clients">OAuth / OIDC Clients</button>
+        <button class="ty-nav-item" data-tab="apikeys" data-i18n="nav.apikeys">API Keys</button>
+        <button class="ty-nav-item" data-tab="agents" data-i18n="nav.agents">AI Agents</button>
+        <button class="ty-nav-item" data-tab="resources" data-i18n="nav.resources">Protected Resources</button>
+        <button class="ty-nav-item" data-tab="theme" data-i18n="nav.theme">Hekatekey UI Studio</button>
+        <button class="ty-nav-item" data-tab="scim" data-i18n="nav.scim">SCIM &amp; Audit Log</button>
+        <button class="ty-nav-item" data-tab="settings" data-i18n="nav.settings">Settings</button>
+      </nav>
+
+      <div class="ty-sidebar-foot">
+        <div class="ty-user-card">
+          <div id="user-email" class="ty-user-email"></div>
+          <div id="user-role" class="ty-user-role"></div>
+        </div>
+        <div class="ty-foot-controls">
+          <button id="lang-toggle" class="ty-btn ty-btn-ghost ty-btn-sm" type="button">PT-BR</button>
+          <button id="theme-toggle" class="ty-btn ty-btn-ghost ty-btn-sm" type="button">Dark</button>
+          <button id="logout-btn" class="ty-btn ty-btn-ghost ty-btn-sm" type="button" data-i18n="auth.signout">Sign out</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="ty-main">
+      <header class="ty-topbar">
+        <div>
+          <h1 id="page-title" class="ty-page-title">Overview</h1>
+          <p id="page-subtitle" class="ty-page-subtitle"></p>
+        </div>
+        <div class="ty-topbar-actions">
+          <span id="seal-badge" class="ty-badge"></span>
+          <button id="refresh-btn" class="ty-btn ty-btn-secondary ty-btn-sm" type="button" data-i18n="common.refresh">Refresh</button>
+        </div>
+      </header>
+
+      <div id="secret-banner" class="ty-secret-banner" hidden>
+        <div class="ty-secret-head">
+          <strong id="secret-banner-title">Secret created — copy it now (shown once)</strong>
+          <button id="secret-banner-close" class="ty-link-btn" type="button">Dismiss</button>
+        </div>
+        <div class="ty-secret-row">
+          <code id="secret-banner-value" class="ty-code-block"></code>
+          <button id="secret-banner-copy" class="ty-btn ty-btn-primary ty-btn-sm" type="button">Copy</button>
+        </div>
+      </div>
+
+      <!-- TAB: Overview -->
+      <section id="tab-overview" class="ty-tab">
+        <div class="ty-kpi-grid">
+          <article class="ty-kpi"><span class="ty-kpi-label" data-i18n="kpi.members">Members</span><strong id="kpi-members" class="ty-kpi-val">—</strong></article>
+          <article class="ty-kpi"><span class="ty-kpi-label" data-i18n="kpi.clients">OAuth Clients</span><strong id="kpi-clients" class="ty-kpi-val">—</strong></article>
+          <article class="ty-kpi"><span class="ty-kpi-label" data-i18n="kpi.apikeys">Active API Keys</span><strong id="kpi-apikeys" class="ty-kpi-val">—</strong></article>
+          <article class="ty-kpi"><span class="ty-kpi-label" data-i18n="kpi.agents">AI Agents</span><strong id="kpi-agents" class="ty-kpi-val">—</strong></article>
+          <article class="ty-kpi"><span class="ty-kpi-label" data-i18n="kpi.resources">Resources</span><strong id="kpi-resources" class="ty-kpi-val">—</strong></article>
+          <article class="ty-kpi"><span class="ty-kpi-label" data-i18n="kpi.keys">Signing Keys</span><strong id="kpi-keys" class="ty-kpi-val">—</strong></article>
+        </div>
+
+        <div class="ty-grid-2">
+          <article class="ty-card">
+            <div class="ty-card-head">
+              <h2 class="ty-card-title" data-i18n="overview.seal">Root Key Seal &amp; Signing Keys</h2>
+              <button id="rotate-key-btn" class="ty-btn ty-btn-secondary ty-btn-sm" type="button" data-i18n="overview.rotate">Rotate Key</button>
+            </div>
+            <p id="seal-description" class="ty-muted"></p>
+            <form id="unseal-form" class="ty-inline-form" hidden>
+              <input id="unseal-passphrase" class="ty-input" type="password" placeholder="Unseal passphrase" required>
+              <button class="ty-btn ty-btn-primary" type="submit" data-i18n="overview.unseal">Unseal</button>
+            </form>
+            <div id="signing-keys-list" class="ty-table-wrap"></div>
+          </article>
+
+          <article class="ty-card">
+            <div class="ty-card-head">
+              <h2 class="ty-card-title" data-i18n="overview.endpoints">Discovery &amp; Protocol Endpoints</h2>
+            </div>
+            <dl id="endpoints-list" class="ty-kv-list"></dl>
+          </article>
+        </div>
+      </section>
+
+      <!-- TAB: Members & Sessions -->
+      <section id="tab-members" class="ty-tab" hidden>
+        <div class="ty-card">
+          <div class="ty-card-head">
+            <h2 class="ty-card-title" data-i18n="members.invite">Invite Member</h2>
+          </div>
+          <form id="invite-form" class="ty-inline-form">
+            <input id="invite-email" class="ty-input" type="email" placeholder="person@company.com" required>
+            <select id="invite-role" class="ty-select ty-select-auto">
+              <option value="member">member</option>
+              <option value="admin">admin</option>
+              <option value="viewer">viewer</option>
+              <option value="owner">owner</option>
+            </select>
+            <button class="ty-btn ty-btn-primary" type="submit" data-i18n="members.send_invite">Create Invitation</button>
+          </form>
+        </div>
+
+        <div class="ty-card">
+          <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="members.heading">Organization Members</h2></div>
+          <div id="members-table" class="ty-table-wrap"></div>
+        </div>
+
+        <div class="ty-grid-2">
+          <div class="ty-card">
+            <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="members.invitations">Open Invitations</h2></div>
+            <div id="invitations-table" class="ty-table-wrap"></div>
+          </div>
+          <div class="ty-card">
+            <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="members.sessions">Active Sessions</h2></div>
+            <div id="sessions-table" class="ty-table-wrap"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: OAuth / OIDC Clients -->
+      <section id="tab-clients" class="ty-tab" hidden>
+        <div class="ty-card">
+          <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="clients.create">Register OAuth / OIDC Client</h2></div>
+          <form id="client-form" class="ty-form-grid">
+            <div class="ty-field">
+              <label class="ty-label" for="client-name">Client Name</label>
+              <input id="client-name" class="ty-input" type="text" placeholder="Web App" required>
+            </div>
+            <div class="ty-field">
+              <label class="ty-label" for="client-auth">Auth Method</label>
+              <select id="client-auth" class="ty-select">
+                <option value="client_secret_basic">client_secret_basic</option>
+                <option value="client_secret_post">client_secret_post</option>
+                <option value="none">none (PKCE public client)</option>
+              </select>
+            </div>
+            <div class="ty-field ty-span-2">
+              <label class="ty-label" for="client-redirects">Redirect URIs (comma-separated)</label>
+              <input id="client-redirects" class="ty-input" type="text" placeholder="https://app.example.com/callback">
+            </div>
+            <div class="ty-field ty-span-2">
+              <label class="ty-label" for="client-scopes">Scopes (space-separated)</label>
+              <input id="client-scopes" class="ty-input" type="text" value="openid profile email offline_access">
+            </div>
+            <div>
+              <button class="ty-btn ty-btn-primary" type="submit" data-i18n="clients.submit">Create Client</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="ty-card">
+          <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="clients.list">Registered Clients</h2></div>
+          <div id="clients-table" class="ty-table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- TAB: API Keys -->
+      <section id="tab-apikeys" class="ty-tab" hidden>
+        <div class="ty-card">
+          <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="apikeys.create">Create Organization API Key</h2></div>
+          <form id="apikey-form" class="ty-inline-form">
+            <input id="apikey-name" class="ty-input" type="text" placeholder="CI Service" required>
+            <input id="apikey-scopes" class="ty-input" type="text" placeholder="Scopes (comma-separated, optional)">
+            <button class="ty-btn ty-btn-primary" type="submit" data-i18n="apikeys.submit">Mint API Key</button>
+          </form>
+        </div>
+        <div class="ty-card">
+          <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="apikeys.list">API Keys</h2></div>
+          <div id="apikeys-table" class="ty-table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- TAB: AI Agents -->
+      <section id="tab-agents" class="ty-tab" hidden>
+        <div class="ty-card">
+          <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="agents.list">Registered AI Agents</h2></div>
+          <p class="ty-muted" data-i18n="agents.help">Agents are first-class principals with a human sponsor, scope/resource ceilings, DPoP-bound tokens, and an instant kill switch.</p>
+          <div id="agents-table" class="ty-table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- TAB: Protected Resources -->
+      <section id="tab-resources" class="ty-tab" hidden>
+        <div class="ty-card">
+          <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="resources.create">Register Protected Resource (RFC 8707)</h2></div>
+          <form id="resource-form" class="ty-inline-form">
+            <input id="resource-url" class="ty-input" type="url" placeholder="https://api.example.com" required>
+            <input id="resource-name" class="ty-input" type="text" placeholder="Orders API" required>
+            <button class="ty-btn ty-btn-primary" type="submit" data-i18n="resources.submit">Register</button>
+          </form>
+        </div>
+        <div class="ty-card">
+          <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="resources.list">Organization Resources</h2></div>
+          <div id="resources-table" class="ty-table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- TAB: Hekatekey UI Studio -->
+      <section id="tab-theme" class="ty-tab" hidden>
+        <div class="ty-grid-studio">
+          <div class="ty-card">
+            <div class="ty-card-head">
+              <h2 class="ty-card-title" data-i18n="theme.studio">Hekatekey Hosted UI Studio</h2>
+            </div>
+            <form id="theme-form" class="ty-form">
+              <div class="ty-field">
+                <label class="ty-label" for="theme-scope">Scope</label>
+                <select id="theme-scope" class="ty-select">
+                  <option value="org">Current Organization</option>
+                  <option value="global">Global Default (Operators)</option>
+                </select>
+              </div>
+              <div class="ty-field">
+                <label class="ty-label" for="theme-display-name">Display Name</label>
+                <input id="theme-display-name" class="ty-input" type="text" placeholder="Hekatekey">
+              </div>
+              <div class="ty-form-grid">
+                <div class="ty-field">
+                  <label class="ty-label" for="theme-layout">Layout</label>
+                  <select id="theme-layout" class="ty-select">
+                    <option value="centered">centered</option>
+                    <option value="split">split</option>
+                    <option value="full-bleed">full-bleed</option>
+                  </select>
+                </div>
+                <div class="ty-field">
+                  <label class="ty-label" for="theme-font">Font Stack</label>
+                  <select id="theme-font" class="ty-select">
+                    <option value="system">system</option>
+                    <option value="humanist">humanist</option>
+                    <option value="geometric">geometric</option>
+                    <option value="rounded">rounded</option>
+                    <option value="serif">serif</option>
+                    <option value="mono">mono</option>
+                  </select>
+                </div>
+                <div class="ty-field">
+                  <label class="ty-label" for="theme-radius">Radius (0–32px)</label>
+                  <input id="theme-radius" class="ty-input" type="number" min="0" max="32" placeholder="8">
+                </div>
+                <div class="ty-field">
+                  <label class="ty-label" for="theme-primary">Primary Override (#hex)</label>
+                  <input id="theme-primary" class="ty-input ty-input-mono" type="text" placeholder="#1f3f8f">
+                </div>
+              </div>
+              <div class="ty-field">
+                <label class="ty-label" for="theme-social-proof">Tagline / Social Proof</label>
+                <input id="theme-social-proof" class="ty-input" type="text" placeholder="Secure identity for your workspace">
+              </div>
+              <div class="ty-btn-row">
+                <button class="ty-btn ty-btn-primary" type="submit" data-i18n="theme.save">Save Theme</button>
+                <button id="theme-preview-btn" class="ty-btn ty-btn-secondary" type="button" data-i18n="theme.refresh_preview">Refresh Preview</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="ty-card ty-preview-card">
+            <div class="ty-card-head">
+              <h2 class="ty-card-title" data-i18n="theme.preview">Live Hosted Page Preview</h2>
+              <select id="preview-page" class="ty-select ty-select-auto">
+                <option value="login">Login</option>
+                <option value="mfa">MFA / TOTP</option>
+                <option value="consent">Consent</option>
+                <option value="organization">Organization Picker</option>
+                <option value="device">Device Verification</option>
+                <option value="logout">Logout</option>
+              </select>
+            </div>
+            <iframe id="preview-frame" class="ty-preview-frame" sandbox="allow-same-origin" title="Hosted page preview"></iframe>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: SCIM & Audit Log -->
+      <section id="tab-scim" class="ty-tab" hidden>
+        <div class="ty-card">
+          <div class="ty-card-head"><h2 class="ty-card-title" data-i18n="scim.create">Mint SCIM 2.0 Provisioning Token</h2></div>
+          <form id="scim-form" class="ty-inline-form">
+            <input id="scim-name" class="ty-input" type="text" placeholder="Okta / Entra ID" required>
+            <button class="ty-btn ty-btn-primary" type="submit" data-i18n="scim.submit">Mint SCIM Token</button>
+          </form>
+          <div id="scim-table" class="ty-table-wrap ty-mt"></div>
+        </div>
+
+        <div class="ty-card">
+          <div class="ty-card-head">
+            <h2 class="ty-card-title" data-i18n="audit.heading">Security Audit Log</h2>
+            <input id="audit-filter" class="ty-input ty-input-sm" type="search" placeholder="Filter event type...">
+          </div>
+          <div id="audit-table" class="ty-table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- TAB: Settings -->
+      <section id="tab-settings" class="ty-tab" hidden>
+        <div class="ty-card">
+          <div class="ty-card-head">
+            <h2 class="ty-card-title" data-i18n="settings.heading">Deployment Settings (Platform Operators)</h2>
+            <span id="settings-version" class="ty-badge"></span>
+          </div>
+          <p class="ty-muted" data-i18n="settings.help">Every runtime setting lives in Postgres and is validated on write.</p>
+          <form id="settings-form" class="ty-form">
+            <textarea id="settings-json" class="ty-textarea" rows="18" spellcheck="false"></textarea>
+            <div class="ty-btn-row">
+              <button class="ty-btn ty-btn-primary" type="submit" data-i18n="settings.save">Save Settings</button>
+            </div>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Create Organization Modal -->
+  <dialog id="org-dialog" class="ty-dialog">
+    <form id="create-org-form" class="ty-form">
+      <h2 class="ty-card-title">Create Organization</h2>
+      <div class="ty-field">
+        <label class="ty-label" for="new-org-name">Organization Name</label>
+        <input id="new-org-name" class="ty-input" type="text" required placeholder="Acme Corp">
+      </div>
+      <div class="ty-btn-row">
+        <button id="cancel-org-btn" class="ty-btn ty-btn-secondary" type="button">Cancel</button>
+        <button class="ty-btn ty-btn-primary" type="submit">Create</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/console/console.js" defer></script>
+</body>
+</html>

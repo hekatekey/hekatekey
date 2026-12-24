@@ -1,0 +1,1159 @@
+//! OAuth 2.0 Token Exchange (RFC 8693) at `POST /oauth/token` with
+//! `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`.
+//!
+//! # Inputs
+//!
+//! - `subject_token` + `subject_token_type`: an access token of this
+//!   deployment (`...:access_token`, or `...:jwt` for one), a refresh token
+//!   (`...:refresh_token`, only when the `tokenExchange.acceptRefreshTokens`
+//!   setting is on), or an ID token of this deployment (`...:id_token`, or
+//!   `...:jwt` for a JWT that is not an access token). Every check that
+//!   decides whether the token is live applies: signature, issuer, expiry,
+//!   the denylist, the refresh family, membership, and the kill switch of
+//!   every agent in its chain.
+//! - `actor_token` + `actor_token_type` (optional): an access token of the
+//!   party that will act — an agent, which must be the client making the
+//!   request.
+//! - `resource` / `audience` (repeatable), `scope`, `requested_token_type`
+//!   (`...:access_token`; `...:id-jag` is recognized and refused for now).
+//!
+//! # What gets issued
+//!
+//! Always an access token for the subject, never more than the subject
+//! token: its scope a subset of the subject token's (and of the acting
+//! agent's ceiling), its audience a subset of the subject token's (a token
+//! for the deployment as a whole may be narrowed to any registered
+//! resource; one for a resource stays with that resource), its lifetime no
+//! longer than the subject token's. Which of three cases applies depends on
+//! who asks:
+//!
+//! - **Downscoping** — the token's own holder (the client it was issued to,
+//!   or, for a DPoP-bound token, whoever proves its key) narrows it. The
+//!   delegation chain, if any, is kept. With the `requested_actor`
+//!   extension (an agent id) the result is instead a short-lived,
+//!   unbound token only good for token exchange (`aud` = the token
+//!   endpoint) whose `may_act` names that agent: how a user hands an agent
+//!   the right to act for them without handing over their own token.
+//! - **Delegation** — an agent (named by `actor_token`, or the agent
+//!   authenticating when it does not hold the subject token) obtains a
+//!   token for the subject with an `act` claim naming it, nesting any
+//!   earlier actors (user → agent → sub-agent). It must be allowed to act
+//!   for the subject by BOTH its organization's policy (the agent's
+//!   `mayActFor`: its sponsor, any member, or nobody) and the subject
+//!   token's `may_act`, when it has one; the chain may not exceed
+//!   `tokenExchange.maxDelegationDepth`. Decisions consider the subject and
+//!   the current actor only; earlier actors are history (RFC 8693 §4.1).
+//! - **Impersonation** — any other client obtaining a token for the subject
+//!   without being recorded in `act`. Refused unless the
+//!   `tokenExchange.allowImpersonation` setting (global or per
+//!   organization) is on, and then still bound by `may_act`.
+//!
+//! # Errors (RFC 8693 §2.2.2)
+//!
+//! A malformed request or an invalid or unacceptable subject or actor token
+//! — including one the actor may not act for — is `invalid_request` (the
+//! RFC's choice, not `invalid_grant`); a scope beyond the subject's is
+//! `invalid_scope`; a `resource`/`audience` that is unknown or beyond the
+//! subject's is `invalid_target`.
+//!
+//! # Afterwards
+//!
+//! Each exchange writes a `token_exchanged` audit event with the subject,
+//! the full actor chain, the audience, the scope and the new `jti`, and a
+//! lineage row: revoking the subject access token (RFC 7009) revokes every
+//! token exchanged from it, recursively, and a token exchanged from a user's
+//! token keeps that user's refresh family, so ending the sign-in ends them
+//! all.
+
+use axum::http::HeaderMap;
+use axum::response::Response;
+use chrono::{Duration, Utc};
+use hekatekey_identity::agent::Agent;
+use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::client::ScopeSet;
+use hekatekey_identity::delegation::{
+    may_act_permits, narrow_audience, narrow_scopes, token_type, DelegationChain, InputTokenType,
+    NarrowingError, RequestedTokenType,
+};
+use hekatekey_identity::refresh::{
+    hash_refresh_token, is_refresh_token_active, looks_like_refresh_token, RefreshTokenStore,
+};
+use hekatekey_identity::role::Role;
+use hekatekey_identity::token::{
+    parse_scope_string, AccessTokenGrant, ActorClaim, Audience, MayAct, TokenSubjectKind,
+    FIRST_PARTY_CLIENT_ID,
+};
+use hekatekey_resource::dpop::VerifiedProof;
+use hekatekey_resource::jose::{
+    parse_public_jwk_set, CompactJws, JwkSet, JwsAlgorithm, JwsError, VerificationKeys,
+};
+use serde_json::{Map, Value};
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+
+use super::login_hardening::{record, ClientContext};
+use super::token_routes::{
+    audience_of, authenticate_token_client, live_agent, member_in_good_standing, org_config,
+    resolve_access_token, role_scopes, token_type_of, AudienceRule, ClaimExtras, OAuthError,
+    TokenClient, TokenConfig, TokenRequest, TokenResponse,
+};
+use super::{HekatekeyState, Principal};
+
+/// Lifetime of a `requested_actor` hand-off token.
+const HANDOFF_TTL_SECONDS: i64 = 300;
+
+/// A validated subject (or actor) token, reduced to what the exchange
+/// decides on.
+#[derive(Clone, Debug)]
+struct TokenFacts {
+    kind: TokenSubjectKind,
+    sub: Uuid,
+    org_id: Uuid,
+    /// What the token can do now (its scope within the principal's current
+    /// ceiling).
+    scopes: ScopeSet,
+    /// The client it was issued to.
+    client_id: String,
+    aud: Audience,
+    act: Option<ActorClaim>,
+    may_act: Option<MayAct>,
+    cnf_jkt: Option<String>,
+    /// The TLS client certificate it is bound to (RFC 8705).
+    cnf_x5t: Option<String>,
+    family_id: Option<Uuid>,
+    /// Its `jti`, when it is an access token (lineage).
+    jti: Option<Uuid>,
+    exp: i64,
+    role: Option<Role>,
+    /// RFC 9396: what the token was granted for; an exchanged token never
+    /// carries more.
+    authorization_details: Option<Value>,
+}
+
+fn invalid_subject(why: &str) -> OAuthError {
+    OAuthError::invalid_request(format!(
+        "the subject_token is invalid or unacceptable: {why}"
+    ))
+}
+
+fn invalid_actor(why: &str) -> OAuthError {
+    OAuthError::invalid_request(format!("the actor_token is invalid or unacceptable: {why}"))
+}
+
+fn narrowing_error(e: NarrowingError) -> OAuthError {
+    match e {
+        NarrowingError::ScopeWidened | NarrowingError::ScopeOverActorCeiling => {
+            OAuthError::invalid_scope(e.to_string())
+        }
+        NarrowingError::UnknownTarget(_) | NarrowingError::TargetWidened(_) => {
+            OAuthError::invalid_target(e.to_string())
+        }
+    }
+}
+
+/// The client id string a [`TokenClient`] is known by in tokens.
+fn client_id_of(client: &TokenClient) -> String {
+    match client {
+        TokenClient::Public => FIRST_PARTY_CLIENT_ID.to_string(),
+        TokenClient::ApiKey(client) => client.client_id.to_string(),
+        TokenClient::OAuth { client, .. } => client.client.client_id.clone(),
+    }
+}
+
+/// The agent a [`TokenClient`] is, if it is one.
+fn agent_of(client: &TokenClient) -> Option<&Agent> {
+    match client {
+        TokenClient::OAuth { agent, .. } => agent.as_deref(),
+        _ => None,
+    }
+}
+
+/// The grant.
+pub(crate) async fn grant(
+    auth: &HekatekeyState,
+    global: &TokenConfig,
+    headers: &HeaderMap,
+    request: &TokenRequest,
+    proof: Option<&VerifiedProof>,
+) -> Result<Response, OAuthError> {
+    // ── the request itself ──
+    let subject_token = request
+        .subject_token
+        .as_deref()
+        .ok_or_else(|| OAuthError::invalid_request("subject_token is required"))?;
+    let subject_type = request
+        .subject_token_type
+        .as_deref()
+        .ok_or_else(|| OAuthError::invalid_request("subject_token_type is required"))?;
+    match (
+        request.actor_token.is_some(),
+        request.actor_token_type.is_some(),
+    ) {
+        (true, false) => {
+            return Err(OAuthError::invalid_request(
+                "actor_token_type is required with actor_token",
+            ))
+        }
+        (false, true) => {
+            return Err(OAuthError::invalid_request(
+                "actor_token_type must not be sent without actor_token",
+            ))
+        }
+        _ => {}
+    }
+    let requested_type = RequestedTokenType::parse(request.requested_token_type.as_deref())
+        .ok_or_else(|| {
+            OAuthError::invalid_request(
+                "requested_token_type must be urn:ietf:params:oauth:token-type:access_token",
+            )
+        })?;
+    if requested_type == RequestedTokenType::IdJag {
+        return Err(OAuthError::invalid_request(
+            "issuing identity assertion grants (id-jag) is not supported yet",
+        ));
+    }
+    let mut targets: Vec<String> = Vec::new();
+    for resource in &request.resource {
+        if !hekatekey_identity::delegation::is_absolute_uri_without_fragment(resource) {
+            return Err(OAuthError::invalid_target(
+                "resource must be an absolute URI without a fragment",
+            ));
+        }
+        targets.push(resource.clone());
+    }
+    targets.extend(request.audience.iter().cloned());
+    let requested_scopes = match request.scope.as_deref() {
+        None => None,
+        Some(raw) => Some(
+            parse_scope_string(raw)
+                .filter(|scopes| !scopes.is_empty())
+                .ok_or_else(|| OAuthError::invalid_scope("malformed or empty scope"))?,
+        ),
+    };
+
+    // ── who asks ──
+    let client = authenticate_token_client(auth, headers, request).await?;
+    let client_id = client_id_of(&client);
+    if let TokenClient::OAuth { client, .. } = &client {
+        if !client
+            .client
+            .allows_grant(hekatekey_identity::delegation::TOKEN_EXCHANGE_GRANT)
+        {
+            return Err(OAuthError::unauthorized_client(
+                "this client is not registered for the token-exchange grant",
+            ));
+        }
+        // RFC 9449 §5.2.
+        if client.client.metadata.requires_dpop() && proof.is_none() {
+            return Err(OAuthError::dpop_required(
+                "this client must send a DPoP proof (dpop_bound_access_tokens)",
+            ));
+        }
+        // RFC 8705 §3.4.
+        if client.missing_bound_certificate() {
+            return Err(crate::clients::jwt_bearer::missing_certificate());
+        }
+    }
+    // What the issued token is bound to by the client's registration.
+    let client_x5t = match &client {
+        TokenClient::OAuth { client, .. } => client.certificate_binding(),
+        _ => None,
+    };
+
+    // ── the subject ──
+    let subject_kind = InputTokenType::parse(subject_type)
+        .ok_or_else(|| invalid_subject("unsupported subject_token_type"))?;
+    let subject = subject_facts(auth, global, subject_token, subject_kind, &client_id).await?;
+    let config = org_config(auth, subject.org_id).await?;
+    if !config.settings.exchange.enabled {
+        return Err(OAuthError::unauthorized_client(
+            "token exchange is not enabled for this organization",
+        ));
+    }
+
+    // ── the actor ──
+    let actor_token_agent = match (
+        request.actor_token.as_deref(),
+        request.actor_token_type.as_deref(),
+    ) {
+        (Some(token), Some(kind)) => {
+            Some(actor_agent(auth, token, kind, &client, subject.org_id, proof).await?)
+        }
+        _ => None,
+    };
+
+    // ── the holder ──
+    let holder = match &subject.cnf_jkt {
+        Some(jkt) => proof.is_some_and(|p| bool::from(p.jkt.as_bytes().ct_eq(jkt.as_bytes()))),
+        None => subject.client_id == client_id,
+    };
+    if subject.cnf_jkt.is_some() && !holder {
+        return Err(invalid_subject(
+            "it is DPoP-bound: only a proof of its key can exchange it",
+        ));
+    }
+    // A certificate-bound subject token: only over mutual TLS with its
+    // certificate (RFC 8705 §3), whatever else the request proves.
+    if let Some(x5t) = &subject.cnf_x5t {
+        let presented = request
+            .client_certificate
+            .as_deref()
+            .map(hekatekey_identity::mtls::ClientCertificate::thumbprint);
+        if !presented
+            .is_some_and(|presented| hekatekey_identity::mtls::thumbprints_match(presented, x5t))
+        {
+            return Err(invalid_subject(
+                "it is bound to a TLS client certificate: only a request over mutual TLS \
+                 with that certificate can exchange it",
+            ));
+        }
+    }
+
+    let acting_agent: Option<Agent> = match (actor_token_agent, agent_of(&client)) {
+        (Some(agent), _) => Some(agent),
+        (None, Some(agent)) if !holder => Some(agent.clone()),
+        _ => None,
+    };
+    // An agent presenting a token it already acts through (or its own
+    // token) is narrowing it, not adding itself to the chain again.
+    let acting_agent = acting_agent.filter(|agent| {
+        let id = agent.agent_id.to_string();
+        let current = subject.act.as_ref().map(|act| act.sub.as_str());
+        !(current == Some(id.as_str())
+            || (subject.kind == TokenSubjectKind::Agent && subject.sub == agent.agent_id))
+    });
+
+    let outcome = match (acting_agent, holder) {
+        (Some(agent), _) => {
+            if request.requested_actor.is_some() {
+                return Err(OAuthError::invalid_request(
+                    "requested_actor is for a token's own holder",
+                ));
+            }
+            delegate(
+                auth,
+                &config,
+                DelegationInput {
+                    subject: &subject,
+                    agent: &agent,
+                    client: &client,
+                    requested: requested_scopes.as_ref(),
+                    targets: &targets,
+                    proof,
+                },
+            )
+            .await?
+        }
+        (None, true) => match request.requested_actor.as_deref() {
+            Some(raw) => {
+                handoff(
+                    auth,
+                    &config,
+                    &subject,
+                    raw,
+                    requested_scopes.as_ref(),
+                    &targets,
+                )
+                .await?
+            }
+            None => {
+                downscope(
+                    auth,
+                    &config,
+                    &subject,
+                    &client,
+                    requested_scopes.as_ref(),
+                    &targets,
+                    proof,
+                )
+                .await?
+            }
+        },
+        (None, false) => {
+            impersonate(
+                auth,
+                &config,
+                &subject,
+                &client,
+                requested_scopes.as_ref(),
+                &targets,
+                proof,
+            )
+            .await?
+        }
+    };
+
+    // ── issue ──
+    let mut outcome = outcome;
+    if client_x5t.is_some() {
+        outcome.extras.cnf_x5t = client_x5t;
+    }
+    // RFC 9396: the subject's authorization details, narrowed by the
+    // request's when it sends any.
+    let details = crate::oauth::code_grant::narrow_authorization_details(
+        subject.authorization_details.as_ref(),
+        request,
+    )?;
+    outcome.extras.authorization_details = details.clone();
+    let (access_token, claims) = auth
+        .tokens
+        .mint_with(config.access_token_alg(), outcome.grant, outcome.extras)
+        .await
+        .map_err(|e| OAuthError::server("minting an access token", e))?;
+    let jti = Uuid::parse_str(&claims.jti).map_err(|e| OAuthError::server("jti", e))?;
+    let expires_at = claims
+        .expires_at()
+        .ok_or_else(|| OAuthError::server("minting an access token", "bad exp"))?;
+    auth.dpop
+        .bindings()
+        .record_lineage(
+            jti,
+            claims.org_id,
+            subject.jti,
+            subject.family_id,
+            expires_at,
+        )
+        .await
+        .map_err(|e| OAuthError::server("recording token lineage", e))?;
+    let actors: Vec<Value> = claims
+        .act
+        .as_ref()
+        .map(|act| {
+            act.chain()
+                .iter()
+                .map(|a| serde_json::json!({ "sub": a.sub, "kind": a.kind.map(|k| k.as_str()) }))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut event = ClientContext::default()
+        .event(AuditEventType::TokenExchanged)
+        .org(claims.org_id)
+        .metadata(serde_json::json!({
+            "mode": outcome.mode,
+            "subject": subject.sub,
+            "subjectKind": subject.kind.as_str(),
+            "clientId": client_id,
+            "actors": actors,
+            "audience": claims.aud,
+            "scope": claims.scope,
+            "jti": claims.jti,
+            "parentJti": subject.jti,
+            "bound": claims.cnf.is_some(),
+        }));
+    if subject.kind == TokenSubjectKind::User {
+        event = event.target_user(subject.sub);
+    }
+    if let TokenClient::ApiKey(api_key) = &client {
+        event = event.actor_client(api_key.client_id);
+    }
+    record(auth, event).await;
+    Ok(crate::oauth::code_grant::token_response_with_details(
+        TokenResponse {
+            access_token,
+            token_type: token_type_of(&claims),
+            expires_in: claims.exp - claims.iat,
+            refresh_token: None,
+            scope: claims.scope,
+            issued_token_type: Some(token_type::ACCESS_TOKEN.to_string()),
+            id_token: None,
+        },
+        details.as_ref(),
+    ))
+}
+
+struct Outcome {
+    mode: &'static str,
+    grant: AccessTokenGrant,
+    extras: ClaimExtras,
+}
+
+/// The lifetime of a token exchanged from `subject`: the organization's
+/// access-token lifetime, never past the subject token's own expiry.
+fn ttl_within(
+    config: &TokenConfig,
+    subject: &TokenFacts,
+    cap: Option<i64>,
+) -> Result<Duration, OAuthError> {
+    let remaining = subject.exp - Utc::now().timestamp();
+    if remaining <= 0 {
+        return Err(invalid_subject("it has expired"));
+    }
+    let mut seconds = config.access_token_ttl().num_seconds().min(remaining);
+    if let Some(cap) = cap {
+        seconds = seconds.min(cap);
+    }
+    Ok(Duration::seconds(seconds))
+}
+
+/// The subject token's audience as far as narrowing is concerned: a token
+/// only good for exchange (`aud` = the token endpoint) counts as one for
+/// the deployment as a whole.
+fn narrowing_base(config: &TokenConfig, aud: &Audience) -> Audience {
+    if aud.contains(&config.token_endpoint()) {
+        Audience::One(config.audience())
+    } else {
+        aud.clone()
+    }
+}
+
+fn grant_for(
+    config: &TokenConfig,
+    subject: &TokenFacts,
+    scopes: ScopeSet,
+    client_id: String,
+    ttl: Duration,
+) -> AccessTokenGrant {
+    AccessTokenGrant {
+        issuer: config.issuer.clone(),
+        audience: config.audience(),
+        kind: subject.kind,
+        subject: subject.sub,
+        org_id: subject.org_id,
+        scopes,
+        client_id,
+        role: subject.role,
+        family_id: subject.family_id,
+        ttl,
+        more_audiences: Vec::new(),
+        auth_time: None,
+        acr: None,
+        amr: None,
+    }
+}
+
+struct DelegationInput<'a> {
+    subject: &'a TokenFacts,
+    agent: &'a Agent,
+    client: &'a TokenClient,
+    requested: Option<&'a ScopeSet>,
+    targets: &'a [String],
+    proof: Option<&'a VerifiedProof>,
+}
+
+async fn delegate(
+    auth: &HekatekeyState,
+    config: &TokenConfig,
+    input: DelegationInput<'_>,
+) -> Result<Outcome, OAuthError> {
+    let DelegationInput {
+        subject,
+        agent,
+        client,
+        requested,
+        targets,
+        proof,
+    } = input;
+    if agent.org_id != subject.org_id {
+        return Err(invalid_actor("it belongs to another organization"));
+    }
+    if subject.kind != TokenSubjectKind::User {
+        return Err(invalid_subject("agents act for users only"));
+    }
+    // Both the organization's policy and the subject's own `may_act`.
+    let member = member_in_good_standing(auth, subject.org_id, subject.sub)
+        .await
+        .map_err(|_| OAuthError::server("checking membership", "membership check failed"))?
+        .is_some();
+    let policy_allows = agent.may_act_for_user(subject.sub, member);
+    let claim_allows = may_act_permits(
+        subject.may_act.as_ref(),
+        &agent.agent_id.to_string(),
+        TokenSubjectKind::Agent,
+    )
+    .unwrap_or(true);
+    if !(policy_allows && claim_allows) {
+        return Err(invalid_actor("this agent may not act for the subject"));
+    }
+    let chain = DelegationChain::extend(
+        &agent.agent_id.to_string(),
+        TokenSubjectKind::Agent,
+        subject.act.as_ref(),
+    );
+    if chain.depth() > config.settings.exchange.max_delegation_depth as usize {
+        return Err(OAuthError::invalid_request(
+            "the delegation chain would exceed tokenExchange.maxDelegationDepth",
+        ));
+    }
+    let requires_dpop = match client {
+        TokenClient::OAuth { client, .. } => client.client.metadata.requires_dpop(),
+        _ => false,
+    };
+    if requires_dpop && proof.is_none() {
+        return Err(OAuthError::dpop_required(
+            "this agent must send a DPoP proof (dpop_bound_access_tokens)",
+        ));
+    }
+    let scopes = narrow_scopes(requested, &subject.scopes, &[&agent.allowed_scopes])
+        .map_err(narrowing_error)?;
+    let audiences = narrow_audience(
+        targets,
+        &narrowing_base(config, &subject.aud),
+        &config.audience(),
+        &crate::oauth::resources::registered_resources(auth, Some(subject.org_id))
+            .await
+            .map_err(|e| OAuthError::server("listing resources", e.message()))?,
+    )
+    .map_err(narrowing_error)?;
+    let default = config.audience();
+    for aud in &audiences {
+        let allowed = if *aud == default {
+            agent.allowed_resources.is_empty()
+        } else {
+            agent.allows_resource(aud)
+        };
+        if !allowed {
+            return Err(OAuthError::invalid_target(format!(
+                "this agent may not get tokens for `{aud}`"
+            )));
+        }
+    }
+    let ttl = ttl_within(config, subject, None)?;
+    Ok(Outcome {
+        mode: "delegation",
+        grant: grant_for(config, subject, scopes, agent.client_id.clone(), ttl),
+        extras: ClaimExtras {
+            cnf_jkt: proof.map(|p| p.jkt.clone()),
+            cnf_x5t: None,
+            act: Some(chain.act),
+            may_act: None,
+            agent_id: Some(agent.agent_id),
+            audience: Some(audience_of(audiences)),
+            authorization_details: None,
+        },
+    })
+}
+
+async fn downscope(
+    auth: &HekatekeyState,
+    config: &TokenConfig,
+    subject: &TokenFacts,
+    client: &TokenClient,
+    requested: Option<&ScopeSet>,
+    targets: &[String],
+    proof: Option<&VerifiedProof>,
+) -> Result<Outcome, OAuthError> {
+    let mut ceilings: Vec<ScopeSet> = Vec::new();
+    if let Some(agent) = agent_of(client) {
+        ceilings.push(agent.allowed_scopes.clone());
+    }
+    let refs: Vec<&ScopeSet> = ceilings.iter().collect();
+    let scopes = narrow_scopes(requested, &subject.scopes, &refs).map_err(narrowing_error)?;
+    let audiences = narrow_audience(
+        targets,
+        &narrowing_base(config, &subject.aud),
+        &config.audience(),
+        &crate::oauth::resources::registered_resources(auth, Some(subject.org_id))
+            .await
+            .map_err(|e| OAuthError::server("listing resources", e.message()))?,
+    )
+    .map_err(narrowing_error)?;
+    let _ = auth;
+    let ttl = ttl_within(config, subject, None)?;
+    // The chain's current agent, if any, is still the one acting.
+    let agent_id = subject
+        .act
+        .as_ref()
+        .filter(|act| act.kind == Some(TokenSubjectKind::Agent))
+        .and_then(|act| Uuid::parse_str(&act.sub).ok())
+        .or((subject.kind == TokenSubjectKind::Agent).then_some(subject.sub));
+    Ok(Outcome {
+        mode: "downscope",
+        grant: grant_for(config, subject, scopes, subject.client_id.clone(), ttl),
+        extras: ClaimExtras {
+            cnf_jkt: proof.map(|p| p.jkt.clone()).or(subject.cnf_jkt.clone()),
+            cnf_x5t: subject.cnf_x5t.clone(),
+            act: subject.act.clone(),
+            may_act: None,
+            agent_id,
+            audience: Some(audience_of(audiences)),
+            authorization_details: None,
+        },
+    })
+}
+
+async fn handoff(
+    auth: &HekatekeyState,
+    config: &TokenConfig,
+    subject: &TokenFacts,
+    requested_actor: &str,
+    requested: Option<&ScopeSet>,
+    targets: &[String],
+) -> Result<Outcome, OAuthError> {
+    if !targets.is_empty() {
+        return Err(OAuthError::invalid_request(
+            "requested_actor cannot be combined with resource or audience",
+        ));
+    }
+    if subject.kind != TokenSubjectKind::User {
+        return Err(invalid_subject(
+            "only a user's token can be handed to an agent",
+        ));
+    }
+    let agent_id = Uuid::parse_str(requested_actor)
+        .map_err(|_| OAuthError::invalid_request("requested_actor must be an agent id"))?;
+    let agent = live_agent(auth, subject.org_id, agent_id)
+        .await
+        .map_err(|_| OAuthError::server("agent lookup", "agent lookup failed"))?
+        .ok_or_else(|| OAuthError::invalid_request("requested_actor is not an active agent"))?;
+    if !agent.may_act_for_user(subject.sub, true) {
+        return Err(OAuthError::invalid_request(
+            "requested_actor may not act for this user (the agent's mayActFor)",
+        ));
+    }
+    let scopes = narrow_scopes(requested, &subject.scopes, &[&agent.allowed_scopes])
+        .map_err(narrowing_error)?;
+    let ttl = ttl_within(config, subject, Some(HANDOFF_TTL_SECONDS))?;
+    Ok(Outcome {
+        mode: "handoff",
+        grant: grant_for(config, subject, scopes, subject.client_id.clone(), ttl),
+        extras: ClaimExtras {
+            // Unbound: the agent presents it with its own key.
+            cnf_jkt: None,
+            cnf_x5t: None,
+            act: subject.act.clone(),
+            may_act: Some(MayAct {
+                sub: agent.agent_id.to_string(),
+                kind: Some(TokenSubjectKind::Agent),
+            }),
+            agent_id: None,
+            audience: Some(Audience::One(config.token_endpoint())),
+            authorization_details: None,
+        },
+    })
+}
+
+async fn impersonate(
+    auth: &HekatekeyState,
+    config: &TokenConfig,
+    subject: &TokenFacts,
+    client: &TokenClient,
+    requested: Option<&ScopeSet>,
+    targets: &[String],
+    proof: Option<&VerifiedProof>,
+) -> Result<Outcome, OAuthError> {
+    let TokenClient::ApiKey(api_key) = client else {
+        return Err(invalid_subject("it was issued to another client"));
+    };
+    if !config.settings.exchange.allow_impersonation {
+        return Err(invalid_subject(
+            "it was issued to another client, and impersonation is disabled",
+        ));
+    }
+    if api_key.org_id != subject.org_id {
+        return Err(invalid_subject("it belongs to another organization"));
+    }
+    if may_act_permits(
+        subject.may_act.as_ref(),
+        &api_key.client_id.to_string(),
+        TokenSubjectKind::Client,
+    ) == Some(false)
+    {
+        return Err(invalid_subject("its may_act does not name this client"));
+    }
+    let scopes =
+        narrow_scopes(requested, &subject.scopes, &[&api_key.scopes]).map_err(narrowing_error)?;
+    let audiences = narrow_audience(
+        targets,
+        &narrowing_base(config, &subject.aud),
+        &config.audience(),
+        &crate::oauth::resources::registered_resources(auth, Some(subject.org_id))
+            .await
+            .map_err(|e| OAuthError::server("listing resources", e.message()))?,
+    )
+    .map_err(narrowing_error)?;
+    let ttl = ttl_within(config, subject, None)?;
+    Ok(Outcome {
+        mode: "impersonation",
+        grant: grant_for(config, subject, scopes, api_key.client_id.to_string(), ttl),
+        extras: ClaimExtras {
+            cnf_jkt: proof.map(|p| p.jkt.clone()),
+            cnf_x5t: None,
+            act: subject.act.clone(),
+            may_act: None,
+            agent_id: None,
+            audience: Some(audience_of(audiences)),
+            authorization_details: None,
+        },
+    })
+}
+
+// ── reading subject and actor tokens ─────────────────────────────────────
+
+async fn subject_facts(
+    auth: &HekatekeyState,
+    config: &TokenConfig,
+    token: &str,
+    kind: InputTokenType,
+    client_id: &str,
+) -> Result<TokenFacts, OAuthError> {
+    match kind {
+        InputTokenType::AccessToken => access_token_facts(auth, token)
+            .await
+            .map_err(|_| invalid_subject("not a live access token of this server")),
+        InputTokenType::RefreshToken => refresh_token_facts(auth, config, token).await,
+        InputTokenType::IdToken => id_token_facts(auth, config, token, client_id).await,
+        InputTokenType::Jwt => {
+            let typ = CompactJws::parse(token)
+                .ok()
+                .and_then(|jws| jws.header.typ.as_deref().map(str::to_ascii_lowercase));
+            if typ.as_deref() == Some("at+jwt") {
+                access_token_facts(auth, token)
+                    .await
+                    .map_err(|_| invalid_subject("not a live access token of this server"))
+            } else {
+                id_token_facts(auth, config, token, client_id).await
+            }
+        }
+    }
+}
+
+async fn access_token_facts(auth: &HekatekeyState, token: &str) -> Result<TokenFacts, ()> {
+    let resolved = resolve_access_token(auth, token, AudienceRule::Any)
+        .await
+        .map_err(|_| ())?;
+    let (principal, claims) = (resolved.principal, resolved.claims);
+    let (scopes, role) = match &principal {
+        Principal::User { scopes, role, .. } => (scopes.clone(), Some(*role)),
+        Principal::ApiKey { scopes, .. } | Principal::Agent { scopes, .. } => {
+            (scopes.clone(), None)
+        }
+    };
+    Ok(TokenFacts {
+        kind: claims.kind,
+        sub: claims.subject_uuid().ok_or(())?,
+        org_id: claims.org_id,
+        scopes,
+        client_id: claims.client_id.clone(),
+        aud: claims.aud.clone(),
+        act: claims.act.clone(),
+        may_act: claims.may_act.clone(),
+        cnf_jkt: claims.bound_jkt().map(str::to_string),
+        cnf_x5t: claims.bound_x5t().map(str::to_string),
+        family_id: claims.sid,
+        jti: Uuid::parse_str(&claims.jti).ok(),
+        exp: claims.exp,
+        role,
+        authorization_details: claims.authorization_details.clone(),
+    })
+}
+
+async fn refresh_token_facts(
+    auth: &HekatekeyState,
+    config: &TokenConfig,
+    token: &str,
+) -> Result<TokenFacts, OAuthError> {
+    if !config.settings.exchange.accept_refresh_tokens {
+        return Err(invalid_subject(
+            "refresh tokens are not accepted as subject tokens (tokenExchange.acceptRefreshTokens)",
+        ));
+    }
+    if !looks_like_refresh_token(token) {
+        return Err(invalid_subject("not a refresh token"));
+    }
+    let (status, record) = auth
+        .tokens
+        .refresh_store()
+        .inspect(&hash_refresh_token(token))
+        .await
+        .map_err(|e| OAuthError::server("reading a refresh token", e))?
+        .ok_or_else(|| invalid_subject("unknown refresh token"))?;
+    let family = status.family;
+    if !is_refresh_token_active(&family, &record, status.session_active, Utc::now()) {
+        return Err(invalid_subject("the refresh token is not active"));
+    }
+    let role = member_in_good_standing(auth, family.org_id, family.user_id)
+        .await
+        .map_err(|_| OAuthError::server("checking membership", "membership check failed"))?
+        .ok_or_else(|| invalid_subject("the user is no longer a member"))?;
+    let scopes = family.scopes.intersect(
+        &role_scopes(auth, family.org_id, role)
+            .await
+            .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?,
+    );
+    let cnf_jkt = auth
+        .dpop
+        .bindings()
+        .family_jkt(family.family_id)
+        .await
+        .map_err(|e| OAuthError::server("reading a refresh token", e))?;
+    let cnf_x5t = auth
+        .dpop
+        .bindings()
+        .family_x5t(family.family_id)
+        .await
+        .map_err(|e| OAuthError::server("reading a refresh token", e))?;
+    Ok(TokenFacts {
+        kind: TokenSubjectKind::User,
+        sub: family.user_id,
+        org_id: family.org_id,
+        scopes,
+        client_id: FIRST_PARTY_CLIENT_ID.to_string(),
+        aud: Audience::One(config.audience()),
+        act: None,
+        may_act: None,
+        cnf_jkt,
+        cnf_x5t,
+        family_id: Some(family.family_id),
+        jti: None,
+        exp: record
+            .idle_expires_at
+            .min(family.absolute_expires_at)
+            .timestamp(),
+        role: Some(role),
+        authorization_details: family
+            .context
+            .as_ref()
+            .and_then(|context| context.authorization_details.clone()),
+    })
+}
+
+/// An ID token (or other non-access-token JWT) this deployment signed,
+/// issued to the requesting client, naming a member of an organization in
+/// its `org_id` claim.
+async fn id_token_facts(
+    auth: &HekatekeyState,
+    config: &TokenConfig,
+    token: &str,
+    client_id: &str,
+) -> Result<TokenFacts, OAuthError> {
+    let jwks = auth
+        .tokens
+        .jwks()
+        .await
+        .map_err(|e| OAuthError::server("loading the key set", e))?;
+    let jwks = serde_json::to_value(&*jwks)
+        .ok()
+        .and_then(|value| parse_public_jwk_set(&value).ok())
+        .ok_or_else(|| OAuthError::server("loading the key set", "unusable key set"))?;
+    let claims = verify_signed_jwt(
+        token,
+        &jwks,
+        &config.issuer,
+        config.clock_leeway().num_seconds(),
+        Utc::now().timestamp(),
+    )
+    .map_err(invalid_subject)?;
+    let audience_ok = match claims.get("aud") {
+        Some(Value::String(one)) => one == client_id,
+        Some(Value::Array(many)) => many.iter().any(|a| a.as_str() == Some(client_id)),
+        _ => false,
+    };
+    if !audience_ok {
+        return Err(invalid_subject(
+            "the ID token was not issued to this client",
+        ));
+    }
+    let sub = claims
+        .get("sub")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| invalid_subject("sub is not a user of this server"))?;
+    let org_id = claims
+        .get("org_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or_else(|| invalid_subject("the ID token names no organization (org_id)"))?;
+    let role = member_in_good_standing(auth, org_id, sub)
+        .await
+        .map_err(|_| OAuthError::server("checking membership", "membership check failed"))?
+        .ok_or_else(|| invalid_subject("the user is not a member in good standing"))?;
+    let scopes = role_scopes(auth, org_id, role)
+        .await
+        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
+    Ok(TokenFacts {
+        kind: TokenSubjectKind::User,
+        sub,
+        org_id,
+        scopes,
+        client_id: client_id.to_string(),
+        aud: Audience::One(config.audience()),
+        act: None,
+        may_act: None,
+        cnf_jkt: None,
+        cnf_x5t: None,
+        family_id: None,
+        jti: None,
+        exp: claims.get("exp").and_then(Value::as_i64).unwrap_or(0),
+        role: Some(role),
+        authorization_details: None,
+    })
+}
+
+/// Verify a JWT this deployment signed that is NOT an access token (an ID
+/// token): ES256 or RS256 under the published keys, `typ` absent or `JWT`, `iss`
+/// exactly the issuer, unexpired. Returns its claims.
+pub(crate) fn verify_signed_jwt(
+    token: &str,
+    jwks: &JwkSet,
+    issuer: &str,
+    leeway: i64,
+    now: i64,
+) -> Result<Map<String, Value>, &'static str> {
+    let jws = CompactJws::parse(token).map_err(|_| "not a JWT")?;
+    match jws.header.typ.as_deref() {
+        None => {}
+        Some(typ) if typ.eq_ignore_ascii_case("JWT") => {}
+        Some(_) => return Err("not an ID token (typ)"),
+    }
+    match jws.verify(
+        VerificationKeys::Public(jwks),
+        // Every algorithm this server signs ID tokens with.
+        &[
+            JwsAlgorithm::MlDsa65,
+            JwsAlgorithm::MlDsa87,
+            JwsAlgorithm::Es256,
+            JwsAlgorithm::Ps256,
+            JwsAlgorithm::Rs256,
+        ],
+    ) {
+        Ok(_) => {}
+        Err(JwsError::AlgorithmNotAllowed(_)) => return Err("algorithm not accepted"),
+        Err(JwsError::NoMatchingKey) => return Err("signed by no published key"),
+        Err(_) => return Err("bad signature"),
+    }
+    let claims = jws.claims().map_err(|_| "malformed payload")?;
+    if claims.get("iss").and_then(Value::as_str) != Some(issuer) {
+        return Err("issued by another issuer");
+    }
+    let exp = claims.get("exp").and_then(Value::as_i64).ok_or("no exp")?;
+    if exp <= now - leeway {
+        return Err("expired");
+    }
+    if claims
+        .get("iat")
+        .and_then(Value::as_i64)
+        .is_some_and(|iat| iat > now + leeway)
+    {
+        return Err("issued in the future");
+    }
+    Ok(claims)
+}
+
+/// The agent an actor token names, which must be the authenticated client
+/// and, when the token is DPoP-bound, the key of the request's proof.
+async fn actor_agent(
+    auth: &HekatekeyState,
+    token: &str,
+    kind: &str,
+    client: &TokenClient,
+    org_id: Uuid,
+    proof: Option<&VerifiedProof>,
+) -> Result<Agent, OAuthError> {
+    match InputTokenType::parse(kind) {
+        Some(InputTokenType::AccessToken) | Some(InputTokenType::Jwt) => {}
+        _ => return Err(invalid_actor("actor tokens must be access tokens")),
+    }
+    let facts = access_token_facts(auth, token)
+        .await
+        .map_err(|_| invalid_actor("not a live access token of this server"))?;
+    if facts.kind != TokenSubjectKind::Agent {
+        return Err(invalid_actor("only agents act for others"));
+    }
+    let Some(agent) = agent_of(client) else {
+        return Err(invalid_actor("the actor must authenticate as itself"));
+    };
+    if agent.agent_id != facts.sub || facts.org_id != org_id {
+        return Err(invalid_actor(
+            "it names another agent than the one authenticating",
+        ));
+    }
+    if let Some(jkt) = &facts.cnf_jkt {
+        if !proof.is_some_and(|p| bool::from(p.jkt.as_bytes().ct_eq(jkt.as_bytes()))) {
+            return Err(invalid_actor(
+                "it is DPoP-bound: the request's proof must be signed by its key",
+            ));
+        }
+    }
+    Ok(agent.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hekatekey_identity::signing_key::{
+        generate_signing_key, publishable_jwks, KeyEncryptionKey, KeyEncryptionKeyRing,
+        LocalEs256Signer, SigningKey, SigningKeyState, TokenSigner,
+    };
+
+    const ISS: &str = "https://id.example.test";
+
+    fn signer_and_jwks() -> (LocalEs256Signer, JwkSet) {
+        let kek = KeyEncryptionKey::from_bytes(&[9u8; 32]).unwrap();
+        let new = generate_signing_key(&kek).unwrap();
+        let signer = LocalEs256Signer::open(
+            &KeyEncryptionKeyRing::new(kek),
+            &new.kid,
+            &new.sealed_private,
+        )
+        .unwrap();
+        let key = SigningKey {
+            kid: new.kid.clone(),
+            alg: new.alg,
+            state: SigningKeyState::Active,
+            public_jwk: new.public_jwk,
+            created_at: Utc::now(),
+            activated_at: Some(Utc::now()),
+            retire_after: None,
+            retired_at: None,
+        };
+        let jwks = publishable_jwks(&[key], Utc::now());
+        let jwks = parse_public_jwk_set(&serde_json::to_value(&jwks).unwrap()).unwrap();
+        (signer, jwks)
+    }
+
+    async fn sign(signer: &LocalEs256Signer, header: Value, claims: Value) -> String {
+        use base64::Engine;
+        let b64 = |v: &Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(v).unwrap())
+        };
+        let input = format!("{}.{}", b64(&header), b64(&claims));
+        let sig = signer.sign(input.as_bytes()).await.unwrap();
+        format!(
+            "{input}.{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig)
+        )
+    }
+
+    // req: rfc8693-2.1-i
+    #[tokio::test]
+    async fn id_token_subjects_are_verified_as_id_tokens_of_this_issuer() {
+        let (signer, jwks) = signer_and_jwks();
+        let now = Utc::now().timestamp();
+        let claims = serde_json::json!({
+            "iss": ISS, "sub": Uuid::now_v7().to_string(), "aud": "client-1",
+            "exp": now + 300, "iat": now, "org_id": Uuid::now_v7().to_string()
+        });
+        let header = serde_json::json!({ "alg": "ES256", "typ": "JWT", "kid": signer.kid() });
+        let good = sign(&signer, header.clone(), claims.clone()).await;
+        assert!(verify_signed_jwt(&good, &jwks, ISS, 30, now).is_ok());
+        assert_eq!(
+            verify_signed_jwt(&good, &jwks, "https://other.example", 30, now),
+            Err("issued by another issuer")
+        );
+        assert_eq!(
+            verify_signed_jwt(&good, &jwks, ISS, 30, now + 1000),
+            Err("expired")
+        );
+        let access = sign(
+            &signer,
+            serde_json::json!({ "alg": "ES256", "typ": "at+jwt", "kid": signer.kid() }),
+            claims.clone(),
+        )
+        .await;
+        assert_eq!(
+            verify_signed_jwt(&access, &jwks, ISS, 30, now),
+            Err("not an ID token (typ)")
+        );
+        let (other_signer, _) = signer_and_jwks();
+        let forged = sign(
+            &other_signer,
+            serde_json::json!({ "alg": "ES256", "typ": "JWT", "kid": signer.kid() }),
+            claims,
+        )
+        .await;
+        assert_eq!(
+            verify_signed_jwt(&forged, &jwks, ISS, 30, now),
+            Err("bad signature")
+        );
+    }
+}

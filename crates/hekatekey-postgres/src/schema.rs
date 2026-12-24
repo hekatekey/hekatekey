@@ -1,0 +1,995 @@
+//! Schema for every table this crate owns. Idempotent (`CREATE TABLE IF NOT
+//! EXISTS`, `ADD COLUMN IF NOT EXISTS`) so [`migrate`] is safe to call on
+//! every process start, not just once. Every table and index is prefixed
+//! `hekatekey_`, so the schema can share a database with other applications
+//! without colliding.
+
+use sqlx::PgPool;
+
+pub const MIGRATIONS: &str = r#"
+CREATE TABLE IF NOT EXISTS hekatekey_organizations (
+    org_id      UUID        PRIMARY KEY,
+    name        TEXT        NOT NULL,
+    -- IANA tz database name — validated by
+    -- hekatekey_identity::org_store::validate_timezone before every write,
+    -- never trust this column's presence alone as proof of validity if
+    -- something outside PgOrganizationStore ever writes here directly.
+    timezone    TEXT        NOT NULL DEFAULT 'UTC',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- A platform operator suspended the organization: no member and no API
+    -- key can act in it.
+    suspended_at TIMESTAMPTZ
+);
+
+-- Profile-only: no password/credential column ever belongs here — see
+-- hekatekey-identity's org_store module doc comment for why authentication
+-- is entirely a host concern.
+CREATE TABLE IF NOT EXISTS hekatekey_users (
+    user_id       UUID        PRIMARY KEY,
+    email         TEXT        NOT NULL,
+    display_name  TEXT,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- A platform operator disabled this account: it cannot sign in or act
+    -- in any organization.
+    disabled_at   TIMESTAMPTZ
+);
+
+-- One case-insensitive email per user — `upsert_user` looks up existing
+-- rows by (user_id) only, but a unique index on email still catches two
+-- user_ids being minted for the same real person.
+CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_users_email_idx
+    ON hekatekey_users (lower(email));
+
+-- One row per (org, user): a user's role/status within ONE organization.
+-- The same user_id can have a row in many organizations' membership sets
+-- (each its own row here) — there is no single "the user's role", only
+-- "the user's role IN THIS org".
+CREATE TABLE IF NOT EXISTS hekatekey_memberships (
+    org_id      UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    user_id     UUID        NOT NULL REFERENCES hekatekey_users (user_id) ON DELETE CASCADE,
+    role        TEXT        NOT NULL,
+    status      TEXT        NOT NULL,
+    invited_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    joined_at   TIMESTAMPTZ,
+    -- An owner or admin suspended this one membership: the user cannot act
+    -- in this organization, other memberships are untouched. Kept apart
+    -- from status (pending/active) so invitation lifecycle and suspension
+    -- never overwrite each other.
+    suspended_at TIMESTAMPTZ,
+    PRIMARY KEY (org_id, user_id)
+);
+
+-- `list_organizations_for_user`'s access path — without this it's a full
+-- scan of every membership row in the database for every lookup.
+CREATE INDEX IF NOT EXISTS hekatekey_memberships_user_id_idx
+    ON hekatekey_memberships (user_id);
+
+-- `count_active_owners`'s access path (the query every last-active-owner
+-- guard in hekatekey-identity's rules.rs depends on a caller having read
+-- first) — partial on the exact predicate that query filters by, so it
+-- stays an index-only scan even as an organization accumulates many
+-- non-owner or non-active membership rows over time.
+CREATE INDEX IF NOT EXISTS hekatekey_memberships_active_owners_idx
+    ON hekatekey_memberships (org_id)
+    WHERE role = 'owner' AND status = 'active';
+
+-- Runtime-editable role -> permission overrides. A row here for a given
+-- role WINS over hekatekey_identity::permission::seed_permissions_for_role's
+-- static fallback; a role with no row here resolves through the seed
+-- instead — see PgPermissionCatalog::resolve.
+CREATE TABLE IF NOT EXISTS hekatekey_role_permissions (
+    role         TEXT        PRIMARY KEY,
+    permissions  TEXT[]      NOT NULL,
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Hierarchical sub-groups within an organization — see hekatekey-identity's
+-- group module doc comment. parent_group_id references THIS table, and
+-- PgGroupStore::create_group verifies a supplied parent belongs to the
+-- same org_id before inserting (the FK alone can't express "belongs to the
+-- same org" — that's an application-level check backed by an org_id-scoped
+-- SELECT, see group_store.rs).
+CREATE TABLE IF NOT EXISTS hekatekey_groups (
+    group_id         UUID        PRIMARY KEY,
+    org_id           UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    name             TEXT        NOT NULL,
+    parent_group_id  UUID        REFERENCES hekatekey_groups (group_id) ON DELETE CASCADE,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS hekatekey_groups_org_id_idx
+    ON hekatekey_groups (org_id);
+
+CREATE INDEX IF NOT EXISTS hekatekey_groups_parent_group_id_idx
+    ON hekatekey_groups (parent_group_id);
+
+-- Group membership. org_id is deliberately duplicated here (rather than
+-- requiring a join through hekatekey_groups to know it) precisely
+-- so every PgGroupStore query can put `WHERE org_id = $1` directly in its
+-- own WHERE clause instead of trusting a join to enforce the org boundary
+-- — see the hekatekey-identity group module's doc comment on why that
+-- discipline matters.
+CREATE TABLE IF NOT EXISTS hekatekey_group_members (
+    org_id    UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    group_id  UUID        NOT NULL REFERENCES hekatekey_groups (group_id) ON DELETE CASCADE,
+    user_id   UUID        NOT NULL REFERENCES hekatekey_users (user_id) ON DELETE CASCADE,
+    added_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (group_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS hekatekey_group_members_user_id_idx
+    ON hekatekey_group_members (user_id);
+
+CREATE INDEX IF NOT EXISTS hekatekey_group_members_org_id_idx
+    ON hekatekey_group_members (org_id);
+
+-- Password credentials — deliberately its own table, never a column on
+-- hekatekey_users. See hekatekey-identity's credential module doc
+-- comment for the trust boundary this separation protects: a query that
+-- lists/joins user profile data (e.g. a member-list endpoint) can never
+-- accidentally SELECT a password hash along with it, because the hash
+-- simply isn't in that table.
+CREATE TABLE IF NOT EXISTS hekatekey_credentials (
+    user_id        UUID        PRIMARY KEY REFERENCES hekatekey_users (user_id) ON DELETE CASCADE,
+    password_hash  TEXT        NOT NULL,
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Server-side session registry — see hekatekey-identity's session module doc
+-- comment (opaque UUIDv7 token = session_id, not a JWT).
+CREATE TABLE IF NOT EXISTS hekatekey_sessions (
+    session_id    UUID        PRIMARY KEY,
+    user_id       UUID        NOT NULL REFERENCES hekatekey_users (user_id) ON DELETE CASCADE,
+    org_id        UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at    TIMESTAMPTZ NOT NULL,
+    revoked_at    TIMESTAMPTZ,
+    ip_address    TEXT,
+    user_agent    TEXT
+);
+
+-- list_active_sessions_for_user's access path.
+CREATE INDEX IF NOT EXISTS hekatekey_sessions_user_id_idx
+    ON hekatekey_sessions (user_id);
+
+-- Machine-to-machine service accounts ("Clients") — see hekatekey-identity's
+-- client module doc comment. Its own table, same separation-of-concern
+-- reasoning hekatekey_credentials follows: a client secret hash
+-- must never live alongside org/name metadata a listing query casually
+-- SELECTs *.
+CREATE TABLE IF NOT EXISTS hekatekey_clients (
+    client_id           UUID        PRIMARY KEY,
+    org_id              UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    name                TEXT        NOT NULL,
+    secret_hash         TEXT        NOT NULL,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    secret_rotated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    revoked_at          TIMESTAMPTZ,
+    -- What the key may do: names from the deployment's scope catalog at the
+    -- time the key was minted (see hekatekey-identity's client::ScopeSet).
+    scopes              TEXT[]      NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS hekatekey_clients_org_id_idx
+    ON hekatekey_clients (org_id);
+
+
+-- TOTP MFA enrollment — deliberately its OWN table, never a column on
+-- hekatekey_users/hekatekey_credentials, same
+-- separation-of-concern discipline hekatekey_credentials/
+-- hekatekey_clients follow. Unlike those two, secret_base32 is
+-- stored RETRIEVABLE, not hashed — see hekatekey-identity's mfa module doc
+-- comment for why that's an inherent property of TOTP, not a shortcut.
+-- One row per user (PRIMARY KEY user_id): MFA is user-global, never
+-- org-scoped, the same as a password credential — org_id below is audit
+-- context only (the org active when enrollment was initiated, mirroring
+-- hekatekey_sessions.org_id), never a query filter.
+CREATE TABLE IF NOT EXISTS hekatekey_mfa (
+    user_id                 UUID        PRIMARY KEY REFERENCES hekatekey_users (user_id) ON DELETE CASCADE,
+    org_id                  UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    secret_base32           TEXT        NOT NULL,
+    confirmed_at            TIMESTAMPTZ,
+    -- The last RFC 6238 time-step counter accepted by PgMfaStore's
+    -- confirm_totp_enrollment/verify_totp_code — see hekatekey-identity's
+    -- mfa module doc comment ("Replay prevention"). NULL until the first
+    -- code is ever accepted.
+    last_accepted_counter   BIGINT,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at              TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Single-use TOTP backup codes — hashed (never plaintext), a separate table
+-- from hekatekey_mfa itself so a query reading the TOTP secret row
+-- never also drags along the whole backup-code set. References
+-- hekatekey_mfa (not hekatekey_users) so disabling TOTP
+-- (deleting the hekatekey_mfa row) cascades into deleting every
+-- backup code for that user in the same statement — see
+-- PgMfaStore::disable_totp.
+CREATE TABLE IF NOT EXISTS hekatekey_mfa_backup_codes (
+    code_id     UUID        PRIMARY KEY,
+    user_id     UUID        NOT NULL REFERENCES hekatekey_mfa (user_id) ON DELETE CASCADE,
+    code_hash   TEXT        NOT NULL,
+    used_at     TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS hekatekey_mfa_backup_codes_user_id_idx
+    ON hekatekey_mfa_backup_codes (user_id);
+
+-- Email invitations to an organization — see hekatekey-identity's invitation
+-- module doc comment. token_hash is the SHA-256 of the single-use token
+-- (never the token itself). Expiry is derived from expires_at at read time
+-- and at acceptance, so no sweeper is needed.
+CREATE TABLE IF NOT EXISTS hekatekey_invitations (
+    invitation_id  UUID        PRIMARY KEY,
+    org_id         UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    email          TEXT        NOT NULL,
+    role           TEXT        NOT NULL,
+    invited_by     UUID        NOT NULL REFERENCES hekatekey_users (user_id) ON DELETE CASCADE,
+    token_hash     TEXT        NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at     TIMESTAMPTZ NOT NULL,
+    accepted_at    TIMESTAMPTZ,
+    revoked_at     TIMESTAMPTZ
+);
+
+-- get_invitation_by_token_hash's access path, and a guarantee that one
+-- token can never resolve to two invitations.
+CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_invitations_token_hash_idx
+    ON hekatekey_invitations (token_hash);
+
+-- list_open_invitations's access path.
+CREATE INDEX IF NOT EXISTS hekatekey_invitations_org_id_idx
+    ON hekatekey_invitations (org_id);
+
+-- ── Session and user administration ──────────────────────────────────────
+-- See hekatekey-identity's admin module. The disabled_at / suspended_at
+-- columns above are the blocking state (NULL = not blocked).
+
+-- Platform operators (SuperAdmin in every organization). Rows are written
+-- by `hekatekey init` and operator tooling only, never by a route an end
+-- user reaches.
+CREATE TABLE IF NOT EXISTS hekatekey_platform_admins (
+    user_id     UUID        PRIMARY KEY REFERENCES hekatekey_users (user_id) ON DELETE CASCADE,
+    granted_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Organization-scoped session listing and revocation (PgAdminStore) and
+-- the per-member last sign-in/last seen lookups.
+CREATE INDEX IF NOT EXISTS hekatekey_sessions_org_user_idx
+    ON hekatekey_sessions (org_id, user_id);
+-- ── Password reset (appended block) ─────────────────────────────────────
+-- Self-service password reset tokens, see hekatekey-identity's
+-- password_reset module doc comment. token_hash is the SHA-256 of the
+-- single-use token (never the token itself). User-global like
+-- hekatekey_credentials: a password belongs to the user, not to one
+-- of their organizations, so there is no org_id here. Expiry is derived from
+-- expires_at at read time and when the token is redeemed, so no sweeper is
+-- needed. Rows are kept after use: the per-account request cap counts them.
+CREATE TABLE IF NOT EXISTS hekatekey_password_resets (
+    reset_id       UUID        PRIMARY KEY,
+    user_id        UUID        NOT NULL REFERENCES hekatekey_users (user_id) ON DELETE CASCADE,
+    token_hash     TEXT        NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at     TIMESTAMPTZ NOT NULL,
+    used_at        TIMESTAMPTZ,
+    superseded_at  TIMESTAMPTZ
+);
+
+-- get_password_reset_by_token_hash's access path, and a guarantee that one
+-- token can never resolve to two resets.
+CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_password_resets_token_hash_idx
+    ON hekatekey_password_resets (token_hash);
+
+-- count_password_resets_since's access path (the per-account request cap).
+CREATE INDEX IF NOT EXISTS hekatekey_password_resets_user_created_idx
+    ON hekatekey_password_resets (user_id, created_at);
+
+-- Backstop for create_password_reset's supersede-then-insert: at most one
+-- unused, unsuperseded reset per user, whatever a caller does.
+CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_password_resets_one_pending_idx
+    ON hekatekey_password_resets (user_id)
+    WHERE used_at IS NULL AND superseded_at IS NULL;
+-- ══ Tokens: access-token signing keys, refresh-token families, and the ══
+-- ══ access-token denylist — see hekatekey-identity's signing_key,       ══
+-- ══ refresh and token modules.                                          ══
+
+-- Deployment-wide signing keys (one issuer, one key set — no org_id, see
+-- hekatekey-identity's SigningKeyStore doc comment). The private half is
+-- ENCRYPTED (per-key AES-256-GCM data key wrapped under the deployment's
+-- signing-keys master key, both bound to kid as AAD) and the four sealed
+-- columns are NULLed the moment a key leaves 'active': a retiring key only
+-- verifies, which needs nothing but public_jwk.
+CREATE TABLE IF NOT EXISTS hekatekey_signing_keys (
+    kid                 TEXT        PRIMARY KEY,
+    alg                 TEXT        NOT NULL,
+    state               TEXT        NOT NULL CHECK (state IN ('active', 'retiring', 'retired')),
+    public_jwk          JSONB       NOT NULL,
+    kek_id              TEXT,
+    wrapped_dek         BYTEA,
+    dek_nonce           BYTEA,
+    private_ciphertext  BYTEA,
+    private_nonce       BYTEA,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    activated_at        TIMESTAMPTZ,
+    retire_after        TIMESTAMPTZ,
+    retired_at          TIMESTAMPTZ
+);
+
+-- One row per sign-in that asked for tokens. session_id cascades: deleting
+-- a session row deletes its families; revoking one (the usual case) makes
+-- every exchange of its families fail, which the exchange records as
+-- revoked_reason = 'session_ended'.
+CREATE TABLE IF NOT EXISTS hekatekey_refresh_families (
+    family_id            UUID        PRIMARY KEY,
+    org_id               UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    user_id              UUID        NOT NULL REFERENCES hekatekey_users (user_id) ON DELETE CASCADE,
+    session_id           UUID        NOT NULL REFERENCES hekatekey_sessions (session_id) ON DELETE CASCADE,
+    scopes               TEXT[]      NOT NULL,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    absolute_expires_at  TIMESTAMPTZ NOT NULL,
+    revoked_at           TIMESTAMPTZ,
+    revoked_reason       TEXT
+);
+
+CREATE INDEX IF NOT EXISTS hekatekey_refresh_families_session_id_idx
+    ON hekatekey_refresh_families (session_id);
+
+CREATE INDEX IF NOT EXISTS hekatekey_refresh_families_org_user_idx
+    ON hekatekey_refresh_families (org_id, user_id);
+
+-- Every refresh token ever issued, by SHA-256 (never the token). A used
+-- token stays (used_at set) — that row is what makes a replay detectable.
+-- The lookup by token_hash is the one unscoped read: the token is the
+-- credential and names no organization; its family's org_id is the tenant.
+CREATE TABLE IF NOT EXISTS hekatekey_refresh_tokens (
+    token_hash       TEXT        PRIMARY KEY,
+    family_id        UUID        NOT NULL REFERENCES hekatekey_refresh_families (family_id) ON DELETE CASCADE,
+    generation       INTEGER     NOT NULL,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    idle_expires_at  TIMESTAMPTZ NOT NULL,
+    used_at          TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS hekatekey_refresh_tokens_family_id_idx
+    ON hekatekey_refresh_tokens (family_id);
+
+-- Access tokens revoked before their exp (RFC 7009), by jti, kept only
+-- until that exp — afterwards the token is dead anyway and the row is
+-- purged.
+CREATE TABLE IF NOT EXISTS hekatekey_revoked_access_tokens (
+    jti         UUID        PRIMARY KEY,
+    org_id      UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    expires_at  TIMESTAMPTZ NOT NULL,
+    revoked_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS hekatekey_revoked_access_tokens_expires_at_idx
+    ON hekatekey_revoked_access_tokens (expires_at);
+-- ── OAuth / OpenID Connect clients ─────────────────────────────────────
+-- Everything below belongs to oauth_client_store.rs. Distinct from
+-- hekatekey_clients (organization API keys), which is untouched.
+
+-- One row per registered client (created by an administrator or through
+-- dynamic registration, RFC 7591). metadata is the validated client
+-- metadata document (hekatekey-identity's oauth_client::ClientMetadata), the
+-- single source of truth for everything the client registered; nothing
+-- secret is in it. Client ID metadata documents are fetched, not stored.
+CREATE TABLE IF NOT EXISTS hekatekey_oauth_clients (
+    client_id     TEXT        PRIMARY KEY,
+    org_id        UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    source        TEXT        NOT NULL,
+    metadata      JSONB       NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_by    UUID,
+    last_used_at  TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS hekatekey_oauth_clients_org_id_idx
+    ON hekatekey_oauth_clients (org_id);
+
+-- The expiry sweep's access path: dynamically registered clients by use.
+CREATE INDEX IF NOT EXISTS hekatekey_oauth_clients_dynamic_idx
+    ON hekatekey_oauth_clients (coalesce(last_used_at, created_at))
+    WHERE source = 'dynamic';
+
+-- A client's secret, apart from its metadata (the same separation
+-- hekatekey_credentials keeps from hekatekey_users): the Argon2id hash, and
+-- only for client_secret_jwt clients, which must check HMACs with the
+-- secret itself, the secret sealed under the key-encryption key (the
+-- signing-key envelope, see hekatekey-identity's signing_key module).
+CREATE TABLE IF NOT EXISTS hekatekey_oauth_client_secrets (
+    client_id           TEXT        PRIMARY KEY REFERENCES hekatekey_oauth_clients (client_id) ON DELETE CASCADE,
+    secret_hash         TEXT        NOT NULL,
+    sealed_kek_id       TEXT,
+    sealed_wrapped_dek  BYTEA,
+    sealed_dek_nonce    BYTEA,
+    sealed_ciphertext   BYTEA,
+    sealed_nonce        BYTEA,
+    expires_at          TIMESTAMPTZ,
+    rotated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- RFC 7592 registration access tokens, by SHA-256. One per client:
+-- rotation replaces it, so an old token stops working at once.
+CREATE TABLE IF NOT EXISTS hekatekey_oauth_registration_tokens (
+    token_hash  TEXT        PRIMARY KEY,
+    client_id   TEXT        NOT NULL UNIQUE REFERENCES hekatekey_oauth_clients (client_id) ON DELETE CASCADE,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- RFC 7591 section 3 initial access tokens, by SHA-256: minted by an
+-- organization's owners/admins, each authorizing registrations into that
+-- organization until it expires, is used up or revoked.
+CREATE TABLE IF NOT EXISTS hekatekey_initial_access_tokens (
+    token_id    UUID        PRIMARY KEY,
+    token_hash  TEXT        NOT NULL UNIQUE,
+    org_id      UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    created_by  UUID,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at  TIMESTAMPTZ NOT NULL,
+    max_uses    INTEGER,
+    uses        INTEGER     NOT NULL DEFAULT 0,
+    revoked_at  TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS hekatekey_initial_access_tokens_org_idx
+    ON hekatekey_initial_access_tokens (org_id);
+
+-- JWT identifiers already accepted (client assertions, authorization
+-- grants, request objects), kept until the JWT's own exp so a replay is
+-- refused. namespace separates issuers: 'client:<client_id>',
+-- 'grant:<issuer>', 'request:<client_id>'.
+CREATE TABLE IF NOT EXISTS hekatekey_jwt_replay (
+    namespace   TEXT        NOT NULL,
+    jti         TEXT        NOT NULL,
+    expires_at  TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (namespace, jti)
+);
+
+CREATE INDEX IF NOT EXISTS hekatekey_jwt_replay_expires_at_idx
+    ON hekatekey_jwt_replay (expires_at);
+
+-- Accounts linked to a trusted assertion issuer's subject (RFC 7523 JWT
+-- authorization grants), per organization.
+CREATE TABLE IF NOT EXISTS hekatekey_federated_identities (
+    org_id      UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    issuer      TEXT        NOT NULL,
+    subject     TEXT        NOT NULL,
+    user_id     UUID        NOT NULL REFERENCES hekatekey_users (user_id) ON DELETE CASCADE,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (org_id, issuer, subject)
+);
+
+-- The deployment's pairwise subject salt (OpenID Connect Core section 8.1):
+-- one row, created on first use. Changing it changes every pairwise sub.
+CREATE TABLE IF NOT EXISTS hekatekey_subject_salt (
+    id          SMALLINT    PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    salt        BYTEA       NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ── Login hardening: lockout, rate limits, MFA challenges, audit ──────────
+-- Everything below belongs to lockout_store.rs, rate_limit_store.rs,
+-- mfa_challenge_store.rs and audit_store.rs.
+
+-- Per-account failed sign-in state — see hekatekey-identity's lockout
+-- module. One row per user that has ever failed, deleted on a successful
+-- sign-in (PgLockoutStore::clear). User-global like the password it
+-- protects, so no org_id.
+CREATE TABLE IF NOT EXISTS hekatekey_login_lockouts (
+    user_id          UUID        PRIMARY KEY REFERENCES hekatekey_users (user_id) ON DELETE CASCADE,
+    failed_attempts  INTEGER     NOT NULL DEFAULT 0,
+    last_failed_at   TIMESTAMPTZ,
+    locked_until     TIMESTAMPTZ,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Fixed-window request counters keyed by an arbitrary string (e.g.
+-- 'login:203.0.113.7') — see hekatekey-identity's rate_limit module. One row
+-- per (key, window) and one atomic upsert per request. expires_at is the
+-- window's end, what PgRateLimitStore::purge_expired sweeps by.
+CREATE TABLE IF NOT EXISTS hekatekey_rate_limits (
+    bucket_key    TEXT        NOT NULL,
+    window_start  TIMESTAMPTZ NOT NULL,
+    hits          INTEGER     NOT NULL,
+    expires_at    TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (bucket_key, window_start)
+);
+
+CREATE INDEX IF NOT EXISTS hekatekey_rate_limits_expires_at_idx
+    ON hekatekey_rate_limits (expires_at);
+
+-- The step between a passed password check and a passed second factor —
+-- see hekatekey-identity's mfa_challenge module. token_hash is the SHA-256
+-- of the single-use token handed to the client (never the token itself).
+CREATE TABLE IF NOT EXISTS hekatekey_mfa_challenges (
+    challenge_id     UUID        PRIMARY KEY,
+    token_hash       TEXT        NOT NULL,
+    user_id          UUID        NOT NULL REFERENCES hekatekey_users (user_id) ON DELETE CASCADE,
+    org_id           UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at       TIMESTAMPTZ NOT NULL,
+    failed_attempts  INTEGER     NOT NULL DEFAULT 0,
+    consumed_at      TIMESTAMPTZ
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_mfa_challenges_token_hash_idx
+    ON hekatekey_mfa_challenges (token_hash);
+
+CREATE INDEX IF NOT EXISTS hekatekey_mfa_challenges_expires_at_idx
+    ON hekatekey_mfa_challenges (expires_at);
+
+-- Append-only security audit trail — see hekatekey-identity's audit module.
+-- Deliberately NO foreign keys: an audit row must outlive the user,
+-- organization or API key it names (deleting an account must not delete
+-- the record of what that account did). org_id is NULL for events that
+-- happened outside any organization (e.g. a failed sign-in for an unknown
+-- email), and such rows never match an org filter.
+CREATE TABLE IF NOT EXISTS hekatekey_audit_events (
+    event_id         UUID        PRIMARY KEY,
+    event_type       TEXT        NOT NULL,
+    org_id           UUID,
+    actor_user_id    UUID,
+    actor_client_id  UUID,
+    target_user_id   UUID,
+    ip               TEXT,
+    user_agent       TEXT,
+    metadata         JSONB       NOT NULL DEFAULT '{}'::jsonb,
+    created_at       TIMESTAMPTZ NOT NULL,
+    recorded_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- The org admin listing's access path (newest first, keyset-paginated).
+CREATE INDEX IF NOT EXISTS hekatekey_audit_events_org_idx
+    ON hekatekey_audit_events (org_id, created_at DESC, event_id DESC);
+
+CREATE INDEX IF NOT EXISTS hekatekey_audit_events_actor_user_idx
+    ON hekatekey_audit_events (actor_user_id, created_at DESC)
+    WHERE actor_user_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS hekatekey_audit_events_target_user_idx
+    ON hekatekey_audit_events (target_user_id, created_at DESC)
+    WHERE target_user_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS hekatekey_audit_events_created_at_idx
+    ON hekatekey_audit_events (created_at DESC, event_id DESC);
+
+-- Append-only at the database level too: an UPDATE of an audit row is
+-- silently turned into nothing, whoever issues it. (A rule rather than a
+-- trigger because a plpgsql body needs semicolons, which this file's
+-- statement splitter cannot carry.) Deletion stays possible on purpose:
+-- retention is an operator's job, see the audit module doc comment.
+CREATE OR REPLACE RULE hekatekey_audit_events_no_update AS
+    ON UPDATE TO hekatekey_audit_events DO INSTEAD NOTHING;
+
+-- ── Deployment settings ────────────────────────────────────────────────
+-- Every runtime setting lives here, never in the environment: one global
+-- row (id = 'global', org_id NULL) and at most one override row per
+-- organization (id = 'org:<uuid>'). `document` is the JSON form of
+-- hekatekey-server's settings types, validated before every write; see
+-- docs/configuration.md. `version` increments on every write so a cache
+-- can tell a stale copy.
+CREATE TABLE IF NOT EXISTS hekatekey_settings (
+    id          TEXT        PRIMARY KEY,
+    org_id      UUID        UNIQUE REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    document    JSONB       NOT NULL,
+    version     BIGINT      NOT NULL DEFAULT 1,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_by  UUID,
+    CONSTRAINT hekatekey_settings_id_matches_scope CHECK (
+        (id = 'global' AND org_id IS NULL)
+        OR (org_id IS NOT NULL AND id = 'org:' || org_id::text)
+    )
+);
+
+-- ── The sealed root key ────────────────────────────────────────────────
+-- Exactly one row. The root key that encrypts every signing key is stored
+-- only WRAPPED: under a key derived from the operator's unseal passphrase
+-- (provider = 'passphrase': Argon2id over `salt` with `params`) or, later,
+-- under an external KMS key. `verifier` lets a wrong passphrase be told
+-- apart from a corrupted row. Nothing here opens without the passphrase.
+CREATE TABLE IF NOT EXISTS hekatekey_seal (
+    id           SMALLINT    PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    provider     TEXT        NOT NULL,
+    params       JSONB       NOT NULL,
+    salt         BYTEA       NOT NULL,
+    nonce        BYTEA       NOT NULL,
+    wrapped_key  BYTEA       NOT NULL,
+    verifier     BYTEA       NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ── Installation marker ────────────────────────────────────────────────
+-- Written by `hekatekey init`, in the same transaction as the first
+-- operator, organization, settings and seal. `hekatekey serve` refuses to
+-- start without it; `hekatekey init` refuses to run with it.
+CREATE TABLE IF NOT EXISTS hekatekey_installation (
+    id              SMALLINT    PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    initialized_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    schema_version  INTEGER     NOT NULL
+);
+
+-- ══ OAuth 2.0 / OpenID Connect provider ═════════════════════════════════
+-- See hekatekey-identity's oauth_client, authorization and oidc modules.
+
+-- One active signing key PER ALGORITHM (ES256 and RS256 rotate
+-- independently), replacing the single-active-key index above.
+DROP INDEX IF EXISTS hekatekey_signing_keys_one_active_idx;
+
+CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_signing_keys_one_active_per_alg_idx
+    ON hekatekey_signing_keys (alg)
+    WHERE state = 'active';
+
+-- The provider's own policy for a client, set only by platform operators
+-- (never through dynamic registration): first party (no consent screen),
+-- the PKCE relaxation for confidential OpenID Connect clients, whether it
+-- serves every organization's members or only its own, and headless
+-- sign-in. A client without a row has the defaults. No foreign key: a
+-- client ID metadata document client is not stored but may have a policy.
+CREATE TABLE IF NOT EXISTS hekatekey_oauth_client_policies (
+    client_id           TEXT        PRIMARY KEY,
+    first_party         BOOLEAN     NOT NULL DEFAULT false,
+    require_pkce        BOOLEAN     NOT NULL DEFAULT true,
+    all_organizations   BOOLEAN     NOT NULL DEFAULT false,
+    headless_login_uri  TEXT,
+    headless_origins    TEXT[]      NOT NULL DEFAULT '{}',
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_by          UUID
+);
+
+-- Authorization codes, by SHA-256 (never the code). `grant` is the rest of
+-- hekatekey_identity::authorization::AuthorizationCode as JSON. No FK on
+-- client_id: a client may be resolved without being stored (metadata
+-- documents). A consumed row stays until it expires, so a replay is
+-- recognised and can revoke what the first redemption produced.
+CREATE TABLE IF NOT EXISTS hekatekey_authorization_codes (
+    code_hash                TEXT        PRIMARY KEY,
+    client_id                TEXT        NOT NULL,
+    org_id                   UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    user_id                  UUID        NOT NULL REFERENCES hekatekey_users (user_id) ON DELETE CASCADE,
+    session_id               UUID        NOT NULL,
+    grant_data               JSONB       NOT NULL,
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at               TIMESTAMPTZ NOT NULL,
+    consumed_at              TIMESTAMPTZ,
+    family_id                UUID,
+    access_token_jti         UUID,
+    access_token_expires_at  TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS hekatekey_authorization_codes_expires_at_idx
+    ON hekatekey_authorization_codes (expires_at);
+
+-- What a user granted a client within one organization (incremental: the
+-- scopes only ever grow until the grant is revoked).
+CREATE TABLE IF NOT EXISTS hekatekey_consents (
+    user_id     UUID        NOT NULL REFERENCES hekatekey_users (user_id) ON DELETE CASCADE,
+    client_id   TEXT        NOT NULL,
+    org_id      UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    scopes      TEXT[]      NOT NULL,
+    granted_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, client_id, org_id)
+);
+
+-- RFC 8707 resource registry: APIs tokens may be issued for, globally
+-- (org_id NULL) or for one organization.
+CREATE TABLE IF NOT EXISTS hekatekey_resources (
+    resource_id  UUID        PRIMARY KEY,
+    resource     TEXT        NOT NULL,
+    org_id       UUID        REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    name         TEXT        NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_resources_scope_idx
+    ON hekatekey_resources (resource, COALESCE(org_id, '00000000-0000-0000-0000-000000000000'::uuid));
+
+-- One browser-bound authorization interaction (the hosted pages' state
+-- between /oauth/authorize and the redirect back). `state` is the server's
+-- typed interaction document as JSON; browser_hash is the SHA-256 of the
+-- binding cookie that started it.
+CREATE TABLE IF NOT EXISTS hekatekey_interactions (
+    interaction_id  UUID        PRIMARY KEY,
+    browser_hash    TEXT        NOT NULL,
+    client_id       TEXT        NOT NULL,
+    state           JSONB       NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at      TIMESTAMPTZ NOT NULL,
+    completed_at    TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS hekatekey_interactions_expires_at_idx
+    ON hekatekey_interactions (expires_at);
+
+-- Refresh families of the authorization-code grant: the client they were
+-- issued to, offline access, and the grant context an ID token is rebuilt
+-- from on refresh.
+ALTER TABLE hekatekey_refresh_families
+    ADD COLUMN IF NOT EXISTS client_id TEXT NOT NULL DEFAULT 'hekatekey-session';
+
+ALTER TABLE hekatekey_refresh_families
+    ADD COLUMN IF NOT EXISTS offline BOOLEAN NOT NULL DEFAULT false;
+
+ALTER TABLE hekatekey_refresh_families
+    ADD COLUMN IF NOT EXISTS context JSONB;
+
+-- How a session was authenticated: auth_time and RFC 8176 amr. NULL
+-- auth_time reads as created_at (sessions from before this column).
+ALTER TABLE hekatekey_sessions
+    ADD COLUMN IF NOT EXISTS auth_time TIMESTAMPTZ;
+
+ALTER TABLE hekatekey_sessions
+    ADD COLUMN IF NOT EXISTS amr TEXT[];
+
+-- The OpenID Connect standard claims of a user (hekatekey_identity::oidc::
+-- UserProfile minus name/email, which are display_name/email above).
+ALTER TABLE hekatekey_users
+    ADD COLUMN IF NOT EXISTS profile JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+ALTER TABLE hekatekey_users
+    ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT false;
+
+-- An organization's short, URL-safe handle (the `organization` request
+-- parameter accepts it as well as the id).
+ALTER TABLE hekatekey_organizations
+    ADD COLUMN IF NOT EXISTS slug TEXT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_organizations_slug_idx
+    ON hekatekey_organizations (lower(slug))
+    WHERE slug IS NOT NULL;
+
+-- ── Hosted UI customization ────────────────────────────────────────────
+-- Assets (logos, fonts, background images) served from this origin, custom
+-- stylesheets and template overrides, per organization or global
+-- (scope = 'global' or 'org:<uuid>'). Stylesheets and templates are
+-- versioned: at most one version per (scope[, page]) is active, and older
+-- versions can be restored.
+CREATE TABLE IF NOT EXISTS hekatekey_ui_assets (
+    asset_id      UUID        PRIMARY KEY,
+    scope         TEXT        NOT NULL,
+    kind          TEXT        NOT NULL,
+    content_type  TEXT        NOT NULL,
+    sha256        TEXT        NOT NULL,
+    bytes         BYTEA       NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_by    UUID
+);
+
+CREATE INDEX IF NOT EXISTS hekatekey_ui_assets_scope_idx
+    ON hekatekey_ui_assets (scope);
+
+CREATE TABLE IF NOT EXISTS hekatekey_ui_stylesheets (
+    scope       TEXT        NOT NULL,
+    version     INTEGER     NOT NULL,
+    css         TEXT        NOT NULL,
+    active      BOOLEAN     NOT NULL DEFAULT false,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_by  UUID,
+    PRIMARY KEY (scope, version)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_ui_stylesheets_active_idx
+    ON hekatekey_ui_stylesheets (scope)
+    WHERE active;
+
+CREATE TABLE IF NOT EXISTS hekatekey_ui_templates (
+    scope       TEXT        NOT NULL,
+    page        TEXT        NOT NULL,
+    version     INTEGER     NOT NULL,
+    source      TEXT        NOT NULL,
+    active      BOOLEAN     NOT NULL DEFAULT false,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_by  UUID,
+    PRIMARY KEY (scope, page, version)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_ui_templates_active_idx
+    ON hekatekey_ui_templates (scope, page)
+    WHERE active;
+-- ── SCIM provisioning (appended block) ──────────────────────────────────
+-- See hekatekey-identity's scim::store module doc comment for the model:
+-- a SCIM User is one organization's view of one of its members, so its
+-- rows hang off hekatekey_memberships and disappear with the membership.
+
+-- Per-organization provisioning bearer tokens, by SHA-256 (never the
+-- token). provisioning_domain scopes the externalId values the token sees.
+CREATE TABLE IF NOT EXISTS hekatekey_scim_tokens (
+    token_id             UUID        PRIMARY KEY,
+    org_id               UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    token_hash           TEXT        NOT NULL UNIQUE,
+    name                 TEXT        NOT NULL,
+    provisioning_domain  TEXT        NOT NULL,
+    read_only            BOOLEAN     NOT NULL DEFAULT false,
+    created_by           UUID,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at           TIMESTAMPTZ NOT NULL,
+    last_used_at         TIMESTAMPTZ,
+    revoked_at           TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS hekatekey_scim_tokens_org_idx
+    ON hekatekey_scim_tokens (org_id);
+
+-- The provisioned part of a User: userName (unique per organization under
+-- its PRECIS key), the other stored attributes, and whether this
+-- organization's SCIM created the account. revision guards
+-- read-modify-write.
+CREATE TABLE IF NOT EXISTS hekatekey_scim_users (
+    org_id         UUID        NOT NULL,
+    user_id        UUID        NOT NULL,
+    user_name      TEXT        NOT NULL,
+    user_name_key  TEXT        NOT NULL,
+    document       JSONB       NOT NULL DEFAULT '{}'::jsonb,
+    owns_account   BOOLEAN     NOT NULL DEFAULT false,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    revision       BIGINT      NOT NULL DEFAULT 1,
+    PRIMARY KEY (org_id, user_id),
+    FOREIGN KEY (org_id, user_id)
+        REFERENCES hekatekey_memberships (org_id, user_id) ON DELETE CASCADE
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_scim_users_user_name_idx
+    ON hekatekey_scim_users (org_id, user_name_key);
+
+-- externalId per (organization, provisioning domain, resource).
+CREATE TABLE IF NOT EXISTS hekatekey_scim_user_external_ids (
+    org_id       UUID        NOT NULL,
+    domain       TEXT        NOT NULL,
+    user_id      UUID        NOT NULL,
+    external_id  TEXT        NOT NULL,
+    PRIMARY KEY (org_id, domain, user_id),
+    FOREIGN KEY (org_id, user_id)
+        REFERENCES hekatekey_memberships (org_id, user_id) ON DELETE CASCADE
+);
+
+-- SCIM bookkeeping of a group (the group itself is hekatekey_groups).
+CREATE TABLE IF NOT EXISTS hekatekey_scim_groups (
+    group_id    UUID        PRIMARY KEY REFERENCES hekatekey_groups (group_id) ON DELETE CASCADE,
+    org_id      UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    revision    BIGINT      NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS hekatekey_scim_group_external_ids (
+    org_id       UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    domain       TEXT        NOT NULL,
+    group_id     UUID        NOT NULL REFERENCES hekatekey_groups (group_id) ON DELETE CASCADE,
+    external_id  TEXT        NOT NULL,
+    PRIMARY KEY (org_id, domain, group_id)
+);
+
+-- ── Mutual TLS (RFC 8705) ───────────────────────────────────────────────
+-- A refresh family bound to a TLS client certificate (RFC 8705 §4, public
+-- clients): the base64url SHA-256 of the certificate (x5t#S256). Every
+-- refresh must then be made over mutual TLS with that certificate.
+ALTER TABLE hekatekey_refresh_families
+    ADD COLUMN IF NOT EXISTS tls_x5t_s256 TEXT;
+"#;
+
+/// The schema version `hekatekey init` records. Bump when a migration needs
+/// to know which shape it is upgrading from.
+pub const SCHEMA_VERSION: i32 = 1;
+
+/// Arbitrary but stable key for the migration advisory lock (`HEKATEKEY` in
+/// ASCII), so another application's migrations sharing the database never
+/// contend for it.
+const MIGRATION_LOCK_KEY: i64 = 0x5749_4E44_534F_434B;
+
+/// Run every `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS` in
+/// [`MIGRATIONS`]. Safe to call repeatedly, including concurrently from
+/// multiple processes at once — an advisory lock serializes callers around
+/// the DDL (a fresh database with several instances starting at once is the
+/// case this matters for).
+pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(MIGRATION_LOCK_KEY)
+        .execute(&mut *conn)
+        .await?;
+
+    let result = run_statements(&mut conn).await;
+
+    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(MIGRATION_LOCK_KEY)
+        .execute(&mut *conn)
+        .await;
+
+    result
+}
+
+async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    // Strip full-line `--` comments before splitting on `;`: a `;` inside a
+    // comment would otherwise split a statement in two. No statement may
+    // contain a `;` inside a string literal or a `$$` body for the same
+    // reason.
+    for migrations in [
+        MIGRATIONS,
+        crate::schema_delegation::MIGRATIONS,
+        crate::ssf_store::MIGRATIONS,
+        crate::par_store::MIGRATIONS,
+        crate::schema_fapi::MIGRATIONS,
+        crate::logout_store::MIGRATIONS,
+        crate::grant_store::MIGRATIONS,
+        crate::keycloak_store::MIGRATIONS,
+        crate::keycloak_admin_store::MIGRATIONS,
+    ] {
+        let without_comments: String = migrations
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for statement in without_comments.split(';') {
+            let statement = statement.trim();
+            if statement.is_empty() {
+                continue;
+            }
+            sqlx::query(statement).execute(&mut *conn).await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+    use uuid::Uuid;
+
+    /// Regression test for issue #19: re-running `migrate` on an existing
+    /// database that already holds two active signing keys (one per algorithm,
+    /// e.g. ES256 and RS256) must succeed instead of failing on the legacy
+    /// single-active-key unique index.
+    #[tokio::test]
+    async fn migrate_is_idempotent_with_multiple_active_algorithms() {
+        let Ok(base_url) = std::env::var("HEKATEKEY_TEST_DATABASE_URL") else {
+            return;
+        };
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&base_url)
+            .await
+            .expect("connect test database");
+        let schema_name = format!("ws_issue19_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE SCHEMA {schema_name}"))
+            .execute(&pool)
+            .await
+            .expect("create scratch schema");
+        let mut conn = pool.acquire().await.expect("acquire");
+        sqlx::query(&format!("SET search_path TO {schema_name}"))
+            .execute(&mut *conn)
+            .await
+            .expect("set search_path");
+
+        run_statements(&mut conn)
+            .await
+            .expect("initial migrate succeeds");
+
+        for (kid, alg) in [("k-es256", "ES256"), ("k-rs256", "RS256")] {
+            sqlx::query(
+                "INSERT INTO hekatekey_signing_keys (kid, alg, state, public_jwk) \
+                 VALUES ($1, $2, 'active', '{}'::jsonb)",
+            )
+            .bind(kid)
+            .bind(alg)
+            .execute(&mut *conn)
+            .await
+            .expect("insert active key");
+        }
+
+        // Second migrate (simulating server restart / upgrade) must succeed.
+        run_statements(&mut conn)
+            .await
+            .expect("second migrate with ES256 + RS256 active keys must succeed");
+
+        let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE"))
+            .execute(&pool)
+            .await;
+    }
+}

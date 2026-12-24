@@ -1,0 +1,426 @@
+spec: draft-ietf-oauth-client-id-metadata-document-02
+title: OAuth Client ID Metadata Document
+version: draft-ietf-oauth-client-id-metadata-document-02
+date: '2026-07-06'
+source_url: https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/02/
+requirements:
+- id: cimd-3-a
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Reject Client Identifier URLs that do not use the https scheme.
+  quote: MUST use the https URL scheme
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement; applies only when CIMD is supported.
+- id: cimd-3-b
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '3'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject Client Identifier URLs containing a userinfo component.
+  quote: MUST NOT contain a userinfo component defined by [RFC3986]
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement.
+- id: cimd-3-c
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '3'
+  level: MAY
+  role: authorization_server
+  requirement: Accept Client Identifier URLs that contain a port.
+  quote: MAY contain a port
+  testable: true
+  ui: false
+  notes: AS must not reject solely because a port is present.
+- id: cimd-3-d
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Reject Client Identifier URLs without a path component.
+  quote: MUST contain a path component
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement.
+- id: cimd-3-e
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '3'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject Client Identifier URLs containing '.' or '..' path segments.
+  quote: MUST NOT contain single-dot or double-dot path components
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement.
+- id: cimd-3-f
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '3'
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Client Identifier URLs should not contain a query component.
+  quote: SHOULD NOT contain a query component
+  testable: true
+  ui: false
+  notes: Record whether AS accepts query components.
+- id: cimd-3-g
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '3'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject Client Identifier URLs containing a fragment component.
+  quote: MUST NOT contain a fragment component
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement.
+- id: cimd-3-h
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Compare Client Identifier URLs using simple string comparison (no normalization, e.g. :443 differs).
+  quote: Client Identifier URLs MUST be compared using simple string comparison, as defined in Section 6.2.1 of [RFC3986].
+  testable: true
+  ui: false
+  notes: ''
+- id: cimd-4-a
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '4'
+  level: MUST
+  role: authorization_server
+  requirement: Validate that the fetched document's client_id property exactly matches the Client Identifier URL / fetch URL (simple string comparison).
+  quote: The Client ID Metadata Document MUST contain a client_id property whose value MUST match the Client Identifier URL, which MUST also match the URL that the authorization server used to fetch the document; comparisons MUST be made using simple string comparison as defined in Section 6.2.1 of [RFC3986].
+  testable: true
+  ui: false
+  notes: 'Text continues: ''The authorization server is responsible for validating this match''.'
+- id: cimd-4-b
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '4'
+  level: MUST
+  role: authorization_server
+  requirement: Accept the metadata document only when served with HTTP 200 OK.
+  quote: The Client ID Metadata Document MUST be served with a 200 OK HTTP status code.
+  testable: true
+  ui: false
+  notes: Also stated in Section 5.
+- id: cimd-4-c
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '4'
+  level: MAY
+  role: authorization_server
+  requirement: Accept more specific JSON content types (application/<AS-defined>+json).
+  quote: The Client ID Metadata Document MAY also be served with more specific content types as long as the response is JSON and conforms to application/<AS-defined>+json.
+  testable: true
+  ui: false
+  notes: Optional.
+- id: cimd-4.1-a
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '4.1'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject documents whose token_endpoint_auth_method is a shared-secret method (client_secret_post/basic/jwt).
+  quote: the token_endpoint_auth_method property MUST NOT include client_secret_post, client_secret_basic, client_secret_jwt, or any other method based around a shared symmetric secret
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement.
+- id: cimd-4.1-b
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '4.1'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject documents containing client_secret or client_secret_expires_at.
+  quote: the client_secret and client_secret_expires_at properties MUST NOT be used
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement.
+- id: cimd-4.1-c
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '4.1'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Reject documents containing private key material (only public keys in jwks/jwks_uri).
+  quote: private key material MUST NOT be included in the Client ID Metadata Document; only public keys, such as those published via the jwks or jwks_uri properties, are permitted
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement; test with a JWK containing 'd'.
+- id: cimd-4.2-a
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '4.2'
+  level: MUST
+  role: authorization_server
+  requirement: Require redirect URIs from the metadata document and enforce exact string match of redirect_uri against them.
+  quote: According to [RFC9700], the authorization server MUST require registration of redirect URLs, and MUST ensure that the redirect URL in an authorization request is an exact match, using simple string comparison, of a registered redirect URL.
+  testable: true
+  ui: true
+  notes: Not applicable to grants without redirect (client_credentials, token exchange).
+- id: cimd-5-a
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '5'
+  level: SHOULD
+  role: authorization_server
+  requirement: Automatically fetch the Client ID Metadata Document from the Client Identifier URL.
+  quote: Authorization servers SHOULD automatically fetch the Client ID Metadata Document at the Client Identifier URL to retrieve the client metadata.
+  testable: true
+  ui: false
+  notes: ''
+- id: cimd-5-b
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '5'
+  level: SHOULD
+  role: authorization_server
+  requirement: Periodically re-fetch the metadata document.
+  quote: Authorization servers SHOULD periodically re-fetch the Client ID Metadata Document as the contents may change over time.
+  testable: true
+  ui: false
+  notes: ''
+- id: cimd-5-c
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '5'
+  level: MAY
+  role: authorization_server
+  requirement: May associate Client Identifier URLs with metadata via other means (e.g. pre-registration).
+  quote: An authorization server MAY instead associate a Client Identifier URL with client metadata through other means, such as by pre-registering the URL as described in Section 7.2.
+  testable: false
+  ui: false
+  notes: Optional feature.
+- id: cimd-5-d
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Treat any non-200 HTTP status from the metadata fetch as an error.
+  quote: The authorization server MUST treat all other HTTP status codes as an error response, as described in Section 5.1.
+  testable: true
+  ui: false
+  notes: ''
+- id: cimd-5-e
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '5'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not follow HTTP redirects when fetching the metadata document.
+  quote: The authorization server MUST NOT automatically follow HTTP redirects when fetching the Client ID Metadata Document.
+  testable: true
+  ui: false
+  notes: Test with 301/302/307 from the client_id URL.
+- id: cimd-5.1-a
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '5.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: Abort the authorization request if the metadata fetch fails.
+  quote: If the authorization server attempts to fetch the Client ID Metadata Document, and fetching the metadata document fails, the authorization server SHOULD abort the authorization request.
+  testable: true
+  ui: true
+  notes: Unclear whether AS should redirect with error; per RFC 6749 4.1.2.1 invalid client -> no redirect.
+- id: cimd-5.2-a
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '5.2'
+  level: MAY
+  role: authorization_server
+  requirement: May cache discovered client metadata.
+  quote: The authorization server MAY cache the client metadata it discovers at the Client ID Metadata Document URL.
+  testable: true
+  ui: false
+  notes: Optional.
+- id: cimd-5.2-b
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '5.2'
+  level: SHOULD
+  role: authorization_server
+  requirement: Respect HTTP cache headers when caching client metadata (own bounds allowed).
+  quote: The authorization server SHOULD respect HTTP cache headers [RFC9111] when caching client metadata, but MAY define its own upper and/or lower bounds on an acceptable cache lifetime as well.
+  testable: true
+  ui: false
+  notes: ''
+- id: cimd-5.2-c
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '5.2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not cache error responses.
+  quote: The authorization server MUST NOT cache error responses.
+  testable: true
+  ui: false
+  notes: 'Test: first fetch 500, then 200 -> second request must succeed.'
+- id: cimd-5.2-d
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '5.2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not cache invalid or malformed documents.
+  quote: The authorization server also MUST NOT cache documents which are invalid or malformed.
+  testable: true
+  ui: false
+  notes: ''
+- id: cimd-6-a
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '6'
+  level: MUST
+  role: authorization_server
+  requirement: When publishing RFC 8414 metadata, include client_id_metadata_document_supported.
+  quote: Authorization servers that publish Authorization Server Metadata [RFC8414] MUST include the following property to signal support for Client ID Metadata Documents as described in this specification.
+  testable: true
+  ui: false
+  notes: 'Ambiguity: property itself labeled OPTIONAL in the same section; interpret as MUST include (true) when CIMD supported.'
+- id: cimd-7.1-a
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '7.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: When supporting both CIMD and AS-generated client_ids, generated client_ids should not start with https://.
+  quote: If an authorization server wishes to support clients using Client ID Metadata Documents as well as clients where the authorization server generates the client_id, it SHOULD ensure that the client_id strings it generates do not start with https://.
+  testable: true
+  ui: false
+  notes: Test via DCR / admin-created clients.
+- id: cimd-7.2-a
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '7.2'
+  level: MAY
+  role: authorization_server
+  requirement: May pre-register Client Identifier URLs.
+  quote: An authorization server MAY pre-register Client Identifier URLs.
+  testable: false
+  ui: false
+  notes: Optional feature.
+- id: cimd-7.2-b
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '7.2'
+  level: SHOULD
+  role: authorization_server
+  requirement: Fetch the metadata document when pre-registering a Client Identifier URL.
+  quote: The authorization server SHOULD fetch the Client ID Metadata Document at the URL at the time of establishing this pre-registration, although other means of registering the metadata document are also valid.
+  testable: true
+  ui: false
+  notes: Only if pre-registration supported.
+- id: cimd-8.2-a
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '8.2'
+  level: MUST
+  role: authorization_server
+  requirement: Require client authentication of the registered type from clients whose document declares an auth method (confidential client).
+  quote: This establishes this client as a confidential client, and any communication with the authorization server MUST include client authentication of the registered type.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement.
+- id: cimd-8.2-b
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '8.2'
+  level: MUST
+  role: authorization_server
+  requirement: For token_endpoint_auth_method=private_key_jwt, require RFC 7523 2.2 client authentication using the key from the metadata document.
+  quote: When a client declares token_endpoint_auth_method as private_key_jwt, the authorization server MUST require client authentication according to Section 2.2 of [RFC7523] using the corresponding key discovered from the client's metadata document.
+  testable: true
+  ui: false
+  notes: ''
+- id: cimd-8.5-a
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '8.5'
+  level: SHOULD
+  role: authorization_server
+  requirement: Fetch the document to display application name/logo to the user.
+  quote: Authorization servers SHOULD fetch the client_id metadata document provided in the authorization request in order to provide users with additional information about the request, such as the application name and logo.
+  testable: true
+  ui: true
+  notes: ''
+- id: cimd-8.5-b
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '8.5'
+  level: SHOULD
+  role: authorization_server
+  requirement: If not fetching, take additional measures to inform the user about the request.
+  quote: If the server does not fetch the Client ID Metadata Document, then it SHOULD take additional measures to ensure the user is provided with as much information as possible about the request.
+  testable: false
+  ui: true
+  notes: Policy.
+- id: cimd-8.5-c
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '8.5'
+  level: SHOULD
+  role: authorization_server
+  requirement: Display the hostname of the client_id on the authorization interface.
+  quote: The authorization server SHOULD display the hostname of the client_id on the authorization interface, in addition to displaying the fetched client information if any.
+  testable: true
+  ui: true
+  notes: ''
+- id: cimd-8.6-a
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '8.6'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Do not fetch the metadata document URL or any URL inside it that resolves to special-use IP addresses (RFC 6890) - SSRF protection.
+  quote: Authorization servers MUST NOT fetch a Client ID Metadata Document URL or any URLs contained within a Client ID Metadata Document that resolve to special-use IP addresses as defined in [RFC6890].
+  testable: true
+  ui: false
+  notes: Test hostnames resolving to 127.0.0.1, 10/8, 169.254.169.254, ::1, etc.; also jwks_uri/logo_uri inside the document.
+- id: cimd-8.6-b
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '8.6'
+  level: MAY
+  role: authorization_server
+  requirement: Dev/test ASes on loopback may allow fetching from the same loopback interface.
+  quote: Authorization servers deployed for development or testing purposes MAY relax this restriction to allow fetching from loopback addresses when the authorization server itself is also running on a loopback address and the resolved address matches the same loopback interface.
+  testable: false
+  ui: false
+  notes: Optional; dev-only.
+- id: cimd-8.6-c
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '8.6'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never enable the loopback-fetch exception in production.
+  quote: Authorization servers MUST NOT apply this exception in production deployments, since doing so would allow an attacker-controlled Client Identifier URL to cause the authorization server to make requests against itself or other services on the loopback interface or special-use IP addresses.
+  testable: true
+  ui: false
+  notes: Test that loopback exception is off by default / in production config.
+- id: cimd-8.6-d
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '8.6'
+  level: SHOULD
+  role: authorization_server
+  requirement: Use network policies or other measures to prevent requests to special-use addresses.
+  quote: Authorization servers SHOULD consider network policies or other measures to prevent making requests to special-use addresses.
+  testable: false
+  ui: false
+  notes: deployment
+- id: cimd-8.6-e
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '8.6'
+  level: SHOULD
+  role: authorization_server
+  requirement: Only fetch or parse URLs with known, supported URI schemes (e.g. reject javascript:).
+  quote: Authorization servers SHOULD ensure they only fetch or parse URLs with known and supported URI schemes.
+  testable: true
+  ui: false
+  notes: ''
+- id: cimd-8.7-a
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '8.7'
+  level: SHOULD
+  role: authorization_server
+  requirement: Limit the amount of data read when fetching the document (recommended max 5 KB), treating overflow as an error.
+  quote: Instead, authorization servers SHOULD limit the amount of data they read and process when fetching a Client ID Metadata Document, for example by stopping after a maximum number of bytes and treating the response as an error if that limit is reached before the document has been fully read.
+  testable: true
+  ui: false
+  notes: Recommended maximum 5 kilobytes.
+- id: cimd-8.8-a
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '8.8'
+  level: SHOULD
+  role: authorization_server
+  requirement: Prefetch and cache logo_uri content for the document cache duration instead of hot-linking.
+  quote: Authorization servers that wish to make use of the logo_uri property within Client ID Metadata Document SHOULD prefetch the file at logo_uri and cache it for the cache duration of the Client ID Metadata Document.
+  testable: true
+  ui: true
+  notes: Only if logos displayed.
+- id: cimd-9.1-a
+  spec: draft-ietf-oauth-client-id-metadata-document-02
+  section: '9.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: Respect cache headers to reduce fetch frequency (privacy side channel).
+  quote: Authorization servers SHOULD respect cache headers as described in Section 5.2 to reduce the frequency of unnecessary fetches.
+  testable: true
+  ui: false
+  notes: Duplicate of 5.2 SHOULD, privacy motivation.

@@ -1,0 +1,744 @@
+//! Keycloak's Account REST API under `/realms/{realm}/account`
+//! (`KC:services/src/main/java/org/keycloak/services/resources/account/AccountRestService.java`):
+//! the signed-in user's own profile, credentials, sessions, applications
+//! and linked accounts, for an application that drives the account through
+//! Keycloak's API.
+//!
+//! As Keycloak (`AccountLoader.getAccountService`), the REST API answers a
+//! request that accepts or sends JSON, authenticated by a bearer access
+//! token of the realm (`401` without one; a service account's token is
+//! refused). Keycloak also requires the `account` audience and the
+//! `manage-account` / `view-profile` roles; Hekatekey's realm tokens carry
+//! neither yet, so any user token of the realm is accepted for its own
+//! account. A browser request (no JSON) gets `404`: Hekatekey has no account
+//! console under the realm.
+//!
+//! | Keycloak                                  | Here                                            |
+//! |-------------------------------------------|-------------------------------------------------|
+//! | `GET /`                                   | the UserRepresentation, with `userProfileMetadata` |
+//! | `POST /`                                  | update `firstName`, `lastName`, `email`; `204`  |
+//! | `GET /credentials`                        | the `password` and `otp` containers             |
+//! | `GET /sessions`, `GET /sessions/devices`  | the user's sessions in the realm                |
+//! | `DELETE /sessions[?current=true]`         | sign out the other (or all) sessions; `204`     |
+//! | `DELETE /sessions/{id}`                   | sign out one session; `204`                     |
+//! | `GET /applications`                       | the clients the user consented to               |
+//! | `GET /linked-accounts`                    | `[]`: Hekatekey brokers no identity provider     |
+//!
+//! Account deletion is not an endpoint, as in Keycloak: it is the
+//! `delete_account` application-initiated action
+//! (`crate::ui::required_action`).
+
+use axum::body::to_bytes;
+use axum::extract::{FromRequestParts, Request};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use chrono::{DateTime, Utc};
+use hekatekey_identity::admin::session_ref;
+use hekatekey_identity::authorization::ConsentStore;
+use hekatekey_identity::credential::CredentialStore;
+use hekatekey_identity::mfa::MfaStore;
+use hekatekey_identity::scim::store::{ScimStore, ScimUserRecord};
+use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
+use hekatekey_identity::session::{Session, SessionStore};
+use hekatekey_postgres::PgScimStore;
+use serde_json::{json, Map, Value};
+use uuid::Uuid;
+
+use super::Realm;
+use crate::auth::login_hardening::ClientContext;
+use crate::auth::Principal;
+use crate::scim::auth::{Actor, Caller};
+use crate::scim::render::Base;
+use crate::scim::service::{self, Ctx};
+use crate::{ApiError, HekatekeyState};
+
+/// Largest JSON body read here.
+const MAX_BODY: usize = 64 * 1024;
+
+/// The signed-in user an Account API request acts for.
+struct AccountUser {
+    user_id: Uuid,
+    session_id: Uuid,
+}
+
+/// Serve `/realms/{realm}/account{tail}`.
+pub(crate) async fn handle(
+    state: &HekatekeyState,
+    realm: &Realm,
+    tail: &str,
+    request: Request,
+) -> Response {
+    let (mut parts, body) = request.into_parts();
+    if !wants_json(&parts.headers) {
+        return error(StatusCode::NOT_FOUND, "no account console under the realm");
+    }
+    let user = match authenticate(state, realm, &parts).await {
+        Ok(user) => user,
+        Err(response) => return response,
+    };
+    let client = match ClientContext::from_request_parts(&mut parts, state).await {
+        Ok(client) => client,
+        Err(e) => return e.into_response(),
+    };
+    let query = parts.uri.query().unwrap_or_default().to_string();
+    let path = tail.trim_end_matches('/');
+    let result = match (&parts.method, path) {
+        (&Method::GET, "") => account(state, realm, &user, &query).await,
+        (&Method::POST, "") => {
+            let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
+                return error(StatusCode::PAYLOAD_TOO_LARGE, "body too large");
+            };
+            match serde_json::from_slice::<Value>(&bytes) {
+                Ok(Value::Object(body)) => {
+                    match update_profile(state, realm.org_id, user.user_id, client, &body).await {
+                        Ok(Ok(())) => Ok(StatusCode::NO_CONTENT.into_response()),
+                        Ok(Err(errors)) => Ok(
+                            (StatusCode::BAD_REQUEST, Json(errors_body(errors))).into_response()
+                        ),
+                        Err(e) => Err(e),
+                    }
+                }
+                _ => return error(StatusCode::BAD_REQUEST, "a UserRepresentation is expected"),
+            }
+        }
+        (&Method::GET, "/credentials") => credentials(state, &user).await,
+        (&Method::GET, "/sessions") => sessions(state, realm, &user).await,
+        (&Method::GET, "/sessions/devices") => devices(state, realm, &user).await,
+        (&Method::DELETE, "/sessions") => {
+            let all = form_urlencoded::parse(query.as_bytes())
+                .any(|(name, value)| name == "current" && value == "true");
+            sign_out_sessions(state, realm, &user, None, all).await
+        }
+        (&Method::DELETE, rest) if rest.starts_with("/sessions/") => {
+            let id = rest.trim_start_matches("/sessions/");
+            sign_out_sessions(state, realm, &user, Some(id), false).await
+        }
+        (&Method::GET, "/applications") => applications(state, realm, &user).await,
+        (&Method::GET, "/linked-accounts") => Ok(Json(json!([])).into_response()),
+        _ => return error(StatusCode::NOT_FOUND, "no such account resource"),
+    };
+    let mut response = result.unwrap_or_else(IntoResponse::into_response);
+    // Keycloak's `@NoCache`.
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response
+}
+
+/// `AccountLoader.getAccountService`: the REST service answers JSON.
+fn wants_json(headers: &HeaderMap) -> bool {
+    let has_json = |name| {
+        headers
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.contains("application/json"))
+    };
+    has_json(header::ACCEPT) || has_json(header::CONTENT_TYPE)
+}
+
+fn error(status: StatusCode, description: &str) -> Response {
+    let mut response = (status, Json(json!({ "error": description }))).into_response();
+    if status == StatusCode::UNAUTHORIZED {
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"hekatekey\""),
+        );
+    }
+    response
+}
+
+/// `AccountLoader.getAccountRestService`: a bearer token of the realm's
+/// user (never a session cookie, never a service account).
+async fn authenticate(
+    state: &HekatekeyState,
+    realm: &Realm,
+    parts: &axum::http::request::Parts,
+) -> Result<AccountUser, Response> {
+    let bearer = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .is_some_and(|(scheme, token)| {
+            (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("dpop"))
+                && !token.trim().is_empty()
+        });
+    if !bearer {
+        return Err(error(StatusCode::UNAUTHORIZED, "Bearer token required"));
+    }
+    match crate::auth::authenticate(state, parts).await {
+        Ok(Some(Principal::User {
+            user_id,
+            org_id,
+            session_id,
+            ..
+        })) if org_id == realm.org_id => Ok(AccountUser {
+            user_id,
+            session_id,
+        }),
+        Ok(Some(Principal::ApiKey { .. })) | Ok(Some(Principal::Agent { .. })) => Err(error(
+            StatusCode::UNAUTHORIZED,
+            "Service accounts are not allowed to access this service",
+        )),
+        Ok(_) => Err(error(StatusCode::UNAUTHORIZED, "Bearer token required")),
+        Err(e) => Err(e.into_response()),
+    }
+}
+
+fn millis(at: DateTime<Utc>) -> i64 {
+    at.timestamp_millis()
+}
+
+fn seconds(at: DateTime<Utc>) -> i64 {
+    at.timestamp()
+}
+
+// ── the profile ──────────────────────────────────────────────────────────
+
+/// The member's SCIM record in the realm.
+pub(crate) async fn member(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<ScimUserRecord, ApiError> {
+    PgScimStore::new(state.pool.clone())
+        .get_user(org_id, DEFAULT_PROVISIONING_DOMAIN, user_id)
+        .await
+        .map_err(|e| crate::internal_error("reading the member", e))?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "the user is not in this realm"))
+}
+
+fn document_text<'a>(record: &'a ScimUserRecord, path: &[&str]) -> Option<&'a str> {
+    let mut value = record.provisioned.as_ref()?.document.get(path[0])?;
+    for key in &path[1..] {
+        value = value.get(*key)?;
+    }
+    value.as_str()
+}
+
+fn username(record: &ScimUserRecord) -> String {
+    record
+        .provisioned
+        .as_ref()
+        .map(|p| p.user_name.clone())
+        .unwrap_or_else(|| record.email.clone())
+}
+
+fn email(record: &ScimUserRecord) -> String {
+    record
+        .provisioned
+        .as_ref()
+        .and_then(|p| p.document.get("emails"))
+        .and_then(Value::as_array)
+        .and_then(|emails| {
+            emails
+                .iter()
+                .find(|e| e.get("primary") == Some(&Value::Bool(true)))
+                .or_else(|| emails.first())
+        })
+        .and_then(|e| e.get("value"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| record.email.clone())
+}
+
+/// The editable profile: `email`, `firstName`, `lastName` (what the
+/// `UPDATE_PROFILE` page shows).
+pub(crate) fn profile_fields(record: &ScimUserRecord) -> Value {
+    json!({
+        "email": email(record),
+        "firstName": document_text(record, &["name", "givenName"]),
+        "lastName": document_text(record, &["name", "familyName"]),
+    })
+}
+
+/// Keycloak's default user profile (`keycloak-default-user-profile.json`):
+/// the four attributes, the user name read-only.
+fn profile_metadata() -> Value {
+    let attribute = |name: &str, required: bool, read_only: bool| {
+        json!({
+            "name": name,
+            "displayName": format!("${{{name}}}"),
+            "required": required,
+            "readOnly": read_only,
+            "multivalued": false,
+            "validators": {},
+        })
+    };
+    json!({
+        "attributes": [
+            attribute("username", true, true),
+            attribute("email", true, false),
+            attribute("firstName", true, false),
+            attribute("lastName", true, false),
+        ],
+        "groups": [],
+    })
+}
+
+async fn account(
+    state: &HekatekeyState,
+    realm: &Realm,
+    user: &AccountUser,
+    query: &str,
+) -> Result<Response, ApiError> {
+    let record = member(state, realm.org_id, user.user_id).await?;
+    let verified: Option<bool> =
+        sqlx::query_scalar("SELECT email_verified FROM hekatekey_users WHERE user_id = $1")
+            .bind(user.user_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| crate::internal_error("reading the user", e))?;
+    let attributes: Option<Value> = sqlx::query_scalar(
+        "SELECT attributes FROM hekatekey_keycloak_user_attributes \
+         WHERE org_id = $1 AND user_id = $2",
+    )
+    .bind(realm.org_id)
+    .bind(user.user_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| crate::internal_error("reading user attributes", e))?;
+    let fields = profile_fields(&record);
+    let mut body = json!({
+        "id": record.user_id,
+        "username": username(&record),
+        "email": fields["email"],
+        "emailVerified": verified.unwrap_or(false),
+        "attributes": attributes.filter(Value::is_object).unwrap_or_else(|| json!({})),
+    });
+    for name in ["firstName", "lastName"] {
+        if let Some(value) = fields.get(name).filter(|v| v.is_string()) {
+            body[name] = value.clone();
+        }
+    }
+    // `?userProfileMetadata=false` leaves the metadata out
+    // (`AccountRestService.java:146-148`).
+    let without_metadata = form_urlencoded::parse(query.as_bytes())
+        .any(|(name, value)| name == "userProfileMetadata" && value == "false");
+    if !without_metadata {
+        body["userProfileMetadata"] = profile_metadata();
+    }
+    Ok(Json(body).into_response())
+}
+
+/// One user-profile validation error (Keycloak's `ErrorRepresentation`).
+pub(crate) struct FieldError {
+    pub field: &'static str,
+    pub message: &'static str,
+}
+
+/// `ErrorResponse.errors(…, shrinkSingleError = false)`: the list, and the
+/// single error's fields at the top level.
+fn errors_body(errors: Vec<FieldError>) -> Value {
+    let list: Vec<Value> = errors
+        .iter()
+        .map(|e| json!({ "field": e.field, "errorMessage": e.message, "params": [e.field] }))
+        .collect();
+    let mut body = json!({ "errors": list });
+    if let [only] = errors.as_slice() {
+        body["field"] = json!(only.field);
+        body["errorMessage"] = json!(only.message);
+        body["params"] = json!([only.field]);
+    }
+    body
+}
+
+/// A SCIM context acting as the user on their own record.
+pub(crate) async fn self_service(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+    client: ClientContext,
+) -> Result<Ctx, ApiError> {
+    let settings = state.org_settings(org_id).await?;
+    Ok(Ctx {
+        state: state.clone(),
+        base: Base::new(settings.issuer.as_deref(), org_id),
+        caller: Caller {
+            org_id,
+            domain: DEFAULT_PROVISIONING_DOMAIN.to_string(),
+            read_only: false,
+            actor: Actor::User(user_id),
+        },
+        settings,
+        client,
+    })
+}
+
+/// A SCIM failure as an API error.
+pub(crate) fn scim_error(e: hekatekey_identity::scim::ScimError) -> ApiError {
+    let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    ApiError::new(status, e.detail)
+}
+
+/// Update `email`, `firstName` and `lastName` from a UserRepresentation, as
+/// Keycloak's default user profile validates them (all three required, the
+/// email well-formed); the user name is read-only and other attributes are
+/// unmanaged, so both are ignored. `Ok(Err(…))` is a validation failure.
+pub(crate) async fn update_profile(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+    client: ClientContext,
+    body: &Map<String, Value>,
+) -> Result<Result<(), Vec<FieldError>>, ApiError> {
+    let field = |name: &str| {
+        body.get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let (email, first, last) = (field("email"), field("firstName"), field("lastName"));
+    let mut errors = Vec::new();
+    match &email {
+        None => errors.push(FieldError {
+            field: "email",
+            message: "error-user-attribute-required",
+        }),
+        Some(e) if !is_email(e) => errors.push(FieldError {
+            field: "email",
+            message: "error-invalid-email",
+        }),
+        Some(_) => {}
+    }
+    if first.is_none() {
+        errors.push(FieldError {
+            field: "firstName",
+            message: "error-user-attribute-required",
+        });
+    }
+    if last.is_none() {
+        errors.push(FieldError {
+            field: "lastName",
+            message: "error-user-attribute-required",
+        });
+    }
+    let (Some(email), Some(first), Some(last)) = (email, first, last) else {
+        return Ok(Err(errors));
+    };
+    if !errors.is_empty() {
+        return Ok(Err(errors));
+    }
+    let record = member(state, org_id, user_id).await?;
+    let replace =
+        |path: &str, value: Value| json!({ "op": "replace", "path": path, "value": value });
+    let mut operations = Vec::new();
+    if record.provisioned.is_none() {
+        operations.push(replace("userName", Value::String(username(&record))));
+    }
+    operations.push(replace("name.givenName", Value::String(first)));
+    operations.push(replace("name.familyName", Value::String(last)));
+    operations.push(replace(
+        "emails",
+        json!([{ "value": email, "primary": true, "type": "work" }]),
+    ));
+    let ctx = self_service(state, org_id, user_id, client).await?;
+    let patch = json!({
+        "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        "Operations": operations,
+    });
+    service::patch_user(&ctx, &user_id.to_string(), &patch, None)
+        .await
+        .map_err(scim_error)?;
+    Ok(Ok(()))
+}
+
+fn is_email(value: &str) -> bool {
+    match value.split_once('@') {
+        Some((local, domain)) => {
+            !local.is_empty()
+                && !domain.is_empty()
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+                && !value.chars().any(char::is_whitespace)
+        }
+        None => false,
+    }
+}
+
+// ── credentials ──────────────────────────────────────────────────────────
+
+/// `AccountCredentialResource.credentialTypes`: the password and OTP
+/// containers, with Keycloak's metadata
+/// (`PasswordCredentialProvider.java:333-347`, `OTPCredentialProvider.java:134-143`).
+async fn credentials(state: &HekatekeyState, user: &AccountUser) -> Result<Response, ApiError> {
+    let has_password = state
+        .credentials
+        .get_password_hash(user.user_id)
+        .await
+        .is_ok();
+    let totp = state
+        .hardening
+        .mfa
+        .is_totp_enabled(user.user_id)
+        .await
+        .map_err(|e| crate::internal_error("reading MFA status", e))?;
+    let created: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT created_at FROM hekatekey_users WHERE user_id = $1")
+            .bind(user.user_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| crate::internal_error("reading the user", e))?;
+    let metadata = |kind: &str| {
+        json!({
+            "credential": {
+                "id": Uuid::new_v5(&user.user_id, kind.as_bytes()),
+                "type": kind,
+                "createdDate": created.map(millis),
+            }
+        })
+    };
+    let mut password = json!({
+        "type": "password",
+        "category": "basic-authentication",
+        "displayName": "password-display-name",
+        "helptext": "password-help-text",
+        "iconCssClass": "kcAuthenticatorPasswordClass",
+        "removeable": false,
+        "userCredentialMetadatas": if has_password { vec![metadata("password")] } else { vec![] },
+    });
+    password[if has_password {
+        "updateAction"
+    } else {
+        "createAction"
+    }] = json!("UPDATE_PASSWORD");
+    let otp = json!({
+        "type": "otp",
+        "category": "two-factor",
+        "displayName": "otp-display-name",
+        "helptext": "otp-help-text",
+        "iconCssClass": "kcAuthenticatorOTPClass",
+        "createAction": "CONFIGURE_TOTP",
+        "removeable": true,
+        "userCredentialMetadatas": if totp { vec![metadata("otp")] } else { vec![] },
+    });
+    Ok(Json(json!([password, otp])).into_response())
+}
+
+// ── sessions ─────────────────────────────────────────────────────────────
+
+async fn realm_sessions(
+    state: &HekatekeyState,
+    realm: &Realm,
+    user: &AccountUser,
+) -> Result<Vec<Session>, ApiError> {
+    let now = Utc::now();
+    Ok(state
+        .sessions
+        .list_active_sessions_for_user(user.user_id)
+        .await
+        .map_err(|e| crate::internal_error("listing sessions", e))?
+        .into_iter()
+        .filter(|s| s.org_id == realm.org_id && s.expires_at > now)
+        .collect())
+}
+
+/// The browser and system a `User-Agent` names, as the account console
+/// shows them (`DeviceActivityManager`'s `ua-parser` fields, coarsely).
+fn device_of(user_agent: Option<&str>) -> (String, String, bool) {
+    let ua = user_agent.unwrap_or_default();
+    let browser = ["Edg", "Firefox", "Chrome", "Safari"]
+        .iter()
+        .find(|name| ua.contains(*name))
+        .map(|name| if *name == "Edg" { "Edge" } else { name })
+        .unwrap_or("Other");
+    let os = [
+        ("Android", "Android"),
+        ("iPhone", "iOS"),
+        ("iPad", "iOS"),
+        ("Windows", "Windows"),
+        ("Mac OS X", "Mac OS X"),
+        ("Linux", "Linux"),
+    ]
+    .iter()
+    .find(|(needle, _)| ua.contains(needle))
+    .map(|(_, os)| *os)
+    .unwrap_or("Other");
+    let mobile = ua.contains("Mobile") || os == "Android" || os == "iOS";
+    (browser.to_string(), os.to_string(), mobile)
+}
+
+/// `SessionRepresentation` (times in seconds, as Keycloak's).
+fn session_json(session: &Session, current: Uuid) -> Value {
+    let (browser, os, _) = device_of(session.user_agent.as_deref());
+    json!({
+        "id": session_ref(session.session_id),
+        "ipAddress": session.ip_address,
+        "started": seconds(session.created_at),
+        "lastAccess": seconds(session.last_seen_at),
+        "expires": seconds(session.expires_at),
+        "browser": browser,
+        "os": os,
+        "current": session.session_id == current,
+        "clients": [],
+    })
+}
+
+async fn sessions(
+    state: &HekatekeyState,
+    realm: &Realm,
+    user: &AccountUser,
+) -> Result<Response, ApiError> {
+    let list = realm_sessions(state, realm, user).await?;
+    Ok(Json(Value::Array(
+        list.iter()
+            .map(|s| session_json(s, user.session_id))
+            .collect(),
+    ))
+    .into_response())
+}
+
+/// `SessionResource.devices`: the sessions grouped by browser and system.
+async fn devices(
+    state: &HekatekeyState,
+    realm: &Realm,
+    user: &AccountUser,
+) -> Result<Response, ApiError> {
+    let list = realm_sessions(state, realm, user).await?;
+    let mut devices: Vec<(String, String, bool, Vec<&Session>)> = Vec::new();
+    for session in &list {
+        let (browser, os, mobile) = device_of(session.user_agent.as_deref());
+        match devices
+            .iter_mut()
+            .find(|(b, o, _, _)| *b == browser && *o == os)
+        {
+            Some(device) => device.3.push(session),
+            None => devices.push((browser, os, mobile, vec![session])),
+        }
+    }
+    let body: Vec<Value> = devices
+        .into_iter()
+        .map(|(browser, os, mobile, sessions)| {
+            let latest = sessions
+                .iter()
+                .max_by_key(|s| s.last_seen_at)
+                .expect("a device has a session");
+            json!({
+                "id": session_ref(latest.session_id),
+                "ipAddress": latest.ip_address,
+                "os": os,
+                "browser": browser,
+                "lastAccess": seconds(latest.last_seen_at),
+                "current": sessions.iter().any(|s| s.session_id == user.session_id),
+                "mobile": mobile,
+                "sessions": sessions.iter().map(|s| session_json(s, user.session_id)).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Ok(Json(Value::Array(body)).into_response())
+}
+
+/// `SessionResource.logout` (`current=true`: every session, this one
+/// included) and `SessionResource.logout(id)`; `204` either way.
+async fn sign_out_sessions(
+    state: &HekatekeyState,
+    realm: &Realm,
+    user: &AccountUser,
+    only: Option<&str>,
+    including_current: bool,
+) -> Result<Response, ApiError> {
+    let list = realm_sessions(state, realm, user).await?;
+    for session in list {
+        let selected = match only {
+            Some(id) => session_ref(session.session_id).to_string() == id,
+            None => including_current || session.session_id != user.session_id,
+        };
+        if !selected {
+            continue;
+        }
+        state
+            .sessions
+            .revoke_session(session.session_id)
+            .await
+            .map_err(|e| crate::internal_error("revoking a session", e))?;
+        crate::ssf::events::session_revoked(
+            state,
+            user.user_id,
+            realm.org_id,
+            session.session_id,
+            hekatekey_identity::security_event::InitiatingEntity::User,
+            "Signed out from the account API",
+        )
+        .await;
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+// ── applications ─────────────────────────────────────────────────────────
+
+/// `AccountRestService.applications`: the clients the user granted
+/// consent to in the realm, by their Keycloak `clientId`.
+async fn applications(
+    state: &HekatekeyState,
+    realm: &Realm,
+    user: &AccountUser,
+) -> Result<Response, ApiError> {
+    let consents = state
+        .provider
+        .authorization
+        .list_consents(user.user_id)
+        .await
+        .map_err(|e| crate::internal_error("listing consents", e))?;
+    let names = hekatekey_postgres::keycloak_store::keycloak_client_ids(&state.pool, realm.org_id)
+        .await
+        .map_err(|e| crate::internal_error("reading client ids", e))?;
+    let mut body = Vec::new();
+    for consent in consents.iter().filter(|c| c.org_id == realm.org_id) {
+        let client = crate::clients::lookup_client(state, &consent.client_id, None)
+            .await
+            .ok();
+        body.push(json!({
+            "clientId": names.get(&consent.client_id).unwrap_or(&consent.client_id),
+            "clientName": client.as_ref().map(|c| c.display_name(None)),
+            "userConsentRequired": true,
+            "inUse": false,
+            "offlineAccess": consent.scopes.iter().any(|s| s == "offline_access"),
+            "effectiveUrl": client.as_ref().and_then(|c| c.metadata.client_uri.clone()),
+            "consent": {
+                "grantedScopes": consent.scopes.iter().map(|s| json!({ "name": s })).collect::<Vec<_>>(),
+                "createdDate": millis(consent.granted_at),
+                "lastUpdatedDate": millis(consent.updated_at),
+            },
+        }));
+    }
+    Ok(Json(Value::Array(body)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_requests_reach_the_rest_service() {
+        let mut headers = HeaderMap::new();
+        assert!(!wants_json(&headers));
+        headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+        assert!(wants_json(&headers));
+    }
+
+    #[test]
+    fn a_single_validation_error_is_also_at_the_top_level() {
+        let body = errors_body(vec![FieldError {
+            field: "email",
+            message: "error-invalid-email",
+        }]);
+        assert_eq!(body["field"], "email");
+        assert_eq!(body["errors"][0]["errorMessage"], "error-invalid-email");
+        assert!(is_email("a@b.test"));
+        assert!(!is_email("a@"));
+    }
+
+    #[test]
+    fn devices_are_named_from_the_user_agent() {
+        let (browser, os, mobile) = device_of(Some(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15",
+        ));
+        assert_eq!(
+            (browser.as_str(), os.as_str(), mobile),
+            ("Safari", "Mac OS X", false)
+        );
+    }
+}

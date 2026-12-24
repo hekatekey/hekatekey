@@ -1,0 +1,206 @@
+spec: RFC 8252
+title: OAuth 2.0 for Native Apps (BCP 212) - authorization server requirements
+version: RFC 8252
+date: 2017-10
+source_url: https://www.rfc-editor.org/rfc/rfc8252.txt
+requirements:
+- id: rfc8252-6-a
+  spec: RFC 8252
+  section: '6'
+  level: MUST
+  role: authorization_server
+  requirement: Support PKCE for public native app clients.
+  quote: Public native app clients MUST implement the Proof Key for Code Exchange (PKCE [RFC7636]) extension to OAuth, and authorization servers MUST support PKCE for such clients, for the reasons detailed in Section 8.1.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc8252-7-a
+  spec: RFC 8252
+  section: '7'
+  level: MUST
+  role: authorization_server
+  requirement: 'Offer all three native redirect options: private-use URI scheme, claimed https scheme, and loopback interface redirects.'
+  quote: To fully support this best practice, authorization servers MUST offer at least the three redirect URI options described in the following subsections to native apps.
+  testable: true
+  ui: true
+  notes: Test registration + authorization with each redirect URI type.
+- id: rfc8252-7.1-a
+  spec: RFC 8252
+  section: '7.1'
+  level: MUST
+  role: authorization_server
+  requirement: (Enforced via 8.4) Private-use URI schemes must be reverse-domain-name based.
+  quote: When choosing a URI scheme to associate with the app, apps MUST use a URI scheme based on a domain name under their control, expressed in reverse order, as recommended by Section 3.8 of [RFC7595] for private-use URI schemes.
+  testable: true
+  ui: false
+  notes: AS enforcement of client requirement (see rfc8252-8.4-c/d).
+- id: rfc8252-7.2-a
+  spec: RFC 8252
+  section: '7.2'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Record the client type during registration so native (public) clients using https redirects can be distinguished from confidential web clients.
+  quote: As the redirect URI alone is not enough to distinguish public native app clients from confidential web clients, it is REQUIRED in Section 8.4 that the client type be recorded during client registration to enable the server to determine the client type and act accordingly.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8252-7.3-a
+  spec: RFC 8252
+  section: '7.3'
+  level: MUST
+  role: authorization_server
+  requirement: Allow any port at request time for loopback IP redirect URIs (http://127.0.0.1:{port}, http://[::1]:{port}).
+  quote: The authorization server MUST allow any port to be specified at the time of the request for loopback IP redirect URIs, to accommodate clients that obtain an available ephemeral port from the operating system at the time of the request.
+  testable: true
+  ui: true
+  notes: Test IPv4 and IPv6 loopback with ports different from the registered one.
+- id: rfc8252-8.1-a
+  spec: RFC 8252
+  section: '8.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: Reject authorization requests from native apps that do not use PKCE with an error per RFC 7636 4.4.1.
+  quote: Authorization servers SHOULD reject authorization requests from native apps that don't use PKCE by returning an error message, as defined in Section 4.4.1 of PKCE [RFC7636].
+  testable: true
+  ui: true
+  notes: OAuth 2.1 / RFC 9700 strengthen PKCE for public clients to MUST.
+- id: rfc8252-8.2-a
+  spec: RFC 8252
+  section: '8.2'
+  level: NOT RECOMMENDED
+  role: authorization_server
+  requirement: Implicit flow for native apps is not recommended.
+  quote: However, as the implicit flow cannot be protected by PKCE [RFC7636] (which is required in Section 8.1), the use of the Implicit Flow with native apps is NOT RECOMMENDED.
+  testable: true
+  ui: true
+  notes: 'excluded: OAuth 2.1 (implicit removed); test that AS rejects response_type=token.'
+- id: rfc8252-8.3-a
+  spec: RFC 8252
+  section: '8.3'
+  level: NOT RECOMMENDED
+  role: authorization_server
+  requirement: Use of localhost (vs loopback IP literal) in redirect URIs is not recommended.
+  quote: While redirect URIs using localhost (i.e., "http://localhost:{port}/{path}") function similarly to loopback IP redirects described in Section 7.3, the use of localhost is NOT RECOMMENDED.
+  testable: true
+  ui: false
+  notes: Client-side recommendation; record whether AS accepts/rejects localhost registrations.
+- id: rfc8252-8.4-a
+  spec: RFC 8252
+  section: '8.4'
+  level: MUST
+  role: authorization_server
+  requirement: Register native apps (without per-instance secrets) as public clients.
+  quote: Except when using a mechanism like Dynamic Client Registration [RFC7591] to provision per-instance secrets, native apps are classified as public clients, as defined by Section 2.1 of OAuth 2.0 [RFC6749]; they MUST be registered with the authorization server as such.
+  testable: true
+  ui: false
+  notes: AS enforcement of registration requirement.
+- id: rfc8252-8.4-b
+  spec: RFC 8252
+  section: '8.4'
+  level: MUST
+  role: authorization_server
+  requirement: Record the client type in the client registration details and process requests accordingly.
+  quote: Authorization servers MUST record the client type in the client registration details in order to identify and process requests accordingly.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8252-8.4-c
+  spec: RFC 8252
+  section: '8.4'
+  level: MUST
+  role: authorization_server
+  requirement: Require registration of the complete redirect URI (including path) and reject non-exact matches, except the port of loopback redirects.
+  quote: Authorization servers MUST require clients to register their complete redirect URI (including the path component) and reject authorization requests that specify a redirect URI that doesn't exactly match the one that was registered; the exception is loopback redirects, where an exact match is required except for the port URI component.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc8252-8.4-d
+  spec: RFC 8252
+  section: '8.4'
+  level: SHOULD
+  role: authorization_server
+  requirement: Enforce reverse-domain-name private-use URI schemes; at minimum reject schemes without a period.
+  quote: For private-use URI scheme-based redirects, authorization servers SHOULD enforce the requirement in Section 7.1 that clients use schemes that are reverse domain name based.
+  testable: true
+  ui: false
+  notes: Test via registration (DCR or admin API).
+- id: rfc8252-8.4-e
+  spec: RFC 8252
+  section: '8.4'
+  level: SHOULD
+  role: authorization_server
+  requirement: Reject private-use URI schemes that do not contain a period.
+  quote: At a minimum, any private-use URI scheme that doesn't contain a period character (".") SHOULD be rejected.
+  testable: true
+  ui: false
+  notes: e.g. myapp:/cb should be rejected.
+- id: rfc8252-8.4-f
+  spec: RFC 8252
+  section: '8.4'
+  level: MAY
+  role: authorization_server
+  requirement: May request platform-specific app identity information (package/bundle name).
+  quote: Authorization servers MAY request the inclusion of other platform- specific information, such as the app package or bundle name, or other information that may be useful for verifying the calling app's identity on operating systems that support such functions.
+  testable: false
+  ui: false
+  notes: Optional feature.
+- id: rfc8252-8.5-a
+  spec: RFC 8252
+  section: '8.5'
+  level: NOT RECOMMENDED
+  role: authorization_server
+  requirement: Do not require shared-secret client authentication for public native app clients.
+  quote: For this reason, and those stated in Section 5.3.1 of [RFC6819], it is NOT RECOMMENDED for authorization servers to require client authentication of public native apps clients using a shared secret, as this serves little value beyond client identification which is already provided by the "client_id" request parameter.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8252-8.5-b
+  spec: RFC 8252
+  section: '8.5'
+  level: MUST
+  role: authorization_server
+  requirement: If a static shared secret is required for native apps, treat the client as public and do not accept the secret as identity proof.
+  quote: Authorization servers that still require a statically included shared secret for native app clients MUST treat the client as a public client (as defined by Section 2.1 of OAuth 2.0 [RFC6749]), and not accept the secret as proof of the client's identity.
+  testable: true
+  ui: false
+  notes: e.g. PKCE still enforced, consent not skipped based on the secret.
+- id: rfc8252-8.6-a
+  spec: RFC 8252
+  section: '8.6'
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Do not auto-process authorization requests without user consent unless client identity is assured.
+  quote: As stated in Section 10.2 of OAuth 2.0 [RFC6749], the authorization server SHOULD NOT process authorization requests automatically without user consent or interaction, except when the identity of the client can be assured.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc8252-8.6-b
+  spec: RFC 8252
+  section: '8.6'
+  level: SHOULD
+  role: authorization_server
+  requirement: Treat repeat requests from unverifiable native clients as if no prior approval existed.
+  quote: This includes the case where the user has previously approved an authorization request for a given client id -- unless the identity of the client can be proven, the request SHOULD be processed as if no previous request had been approved.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc8252-8.6-c
+  spec: RFC 8252
+  section: '8.6'
+  level: MAY
+  role: authorization_server
+  requirement: May accept claimed https redirects or platform identity features as client identity proof.
+  quote: Measures such as claimed "https" scheme redirects MAY be accepted by authorization servers as identity proof.
+  testable: false
+  ui: false
+  notes: Optional policy.
+- id: rfc8252-8.12-a
+  spec: RFC 8252
+  section: '8.12'
+  level: MAY
+  role: authorization_server
+  requirement: May detect and block authorization requests made in embedded user-agents.
+  quote: This best current practice requires that native apps MUST NOT use embedded user-agents to perform authorization requests and allows that authorization endpoints MAY take steps to detect and block authorization requests in embedded user-agents.
+  testable: false
+  ui: true
+  notes: Optional feature; heuristic, hard to test deterministically.

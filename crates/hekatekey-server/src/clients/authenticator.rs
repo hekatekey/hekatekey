@@ -1,0 +1,723 @@
+//! Client authentication for OAuth clients (RFC 6749 §2.3, OpenID Connect
+//! Core §9, RFC 7523 §2.2) at the token, introspection, revocation and
+//! pushed authorization request endpoints.
+//!
+//! [`PresentedCredentials`] is what a request carries; [`authenticate`]
+//! turns it into an [`AuthenticatedClient`] or an error:
+//!
+//! - **Exactly one method** per request (RFC 6749 §2.3): HTTP Basic, a
+//!   `client_secret` form parameter, or a `client_assertion` — two at once
+//!   is `invalid_request`. A `client_id` alone is the `none` method of a
+//!   public client.
+//! - **The registered method only**: a client registered for
+//!   `private_key_jwt` cannot fall back to a secret, a public client
+//!   cannot present one (OpenID Connect Registration §2
+//!   `token_endpoint_auth_method`; a metadata document client can only be
+//!   `none` or `private_key_jwt`).
+//! - `client_secret_basic` / `client_secret_post`: Argon2id verification
+//!   on the blocking pool, the same cost for an unknown client; an expired
+//!   secret no longer verifies. A secret that verified recently against
+//!   the same stored hash is accepted from a keyed in-memory MAC instead
+//!   (`super::secret_cache`); a wrong secret always pays Argon2id.
+//! - `client_secret_jwt`: HMAC with the secret itself, which is sealed at
+//!   rest — only possible while the server is unsealed.
+//! - `private_key_jwt`: the client's `jwks` or `jwks_uri` keys, refetched
+//!   (throttled) once when the `kid` is unknown or the signature fails, so
+//!   a client can rotate keys.
+//! - For both JWT methods, RFC 7523 §3 (see
+//!   `hekatekey_identity::client_assertion`): `iss` = `sub` = client id, an
+//!   audience of this server's issuer identifier, token endpoint URL or
+//!   pushed authorization request endpoint URL (RFC 9126 §2; or their mTLS
+//!   aliases, RFC 8705 §5), `exp` within
+//!   `clients.assertions.maxLifetimeSeconds`, a `jti` never seen before
+//!   (recorded until `exp`), and the registered
+//!   `token_endpoint_auth_signing_alg` when there is one.
+//! - `tls_client_auth` (RFC 8705 §2.1): the request's TLS client
+//!   certificate ([`crate::mtls`]) chains to a trusted CA (the
+//!   `mtls.trustedCaCertificates` setting and `--tls-client-ca`) and has
+//!   the subject the client registered — its RFC 4514 subject DN or one of
+//!   its subjectAltName entries (see `hekatekey_identity::mtls`).
+//! - `self_signed_tls_client_auth` (RFC 8705 §2.2): the certificate is one
+//!   the client registered in the `x5c` of a key of its `jwks` or
+//!   `jwks_uri` (refetched once, throttled, for rotation).
+//! - Both mTLS methods need the `client_id` parameter (RFC 8705 §2) — the
+//!   certificate alone never selects a client — and `mtls.enabled`.
+//!
+//! Every failure is `invalid_client` (401) with a description; the
+//! description never says whether the client exists.
+
+use std::sync::{Arc, LazyLock};
+
+use axum::http::{header, HeaderMap};
+use base64::Engine;
+use chrono::{DateTime, Utc};
+use hekatekey_identity::cimd::is_metadata_document_client_id;
+use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
+use hekatekey_identity::client_assertion::{
+    claimed_client_id, single_jwt, verify_client_assertion, AssertionError, AssertionRules,
+    CLIENT_ASSERTION_TYPE_JWT,
+};
+use hekatekey_identity::jose::{JwsAlgorithm, JwsError, TimeRules, VerificationKeys};
+use hekatekey_identity::mtls::{
+    registered_certificate_matches, verify_client_chain, ClientCertificate,
+};
+use hekatekey_identity::oauth_client::{
+    looks_like_client_id, OAuthClient, OAuthClientStore, TokenEndpointAuthMethod,
+};
+
+use super::{lookup_client_with_secret_hash, ClientLookupError};
+use crate::auth::token_routes::{form_decode, token_config};
+use crate::state::HekatekeyState;
+
+/// Where the client is authenticating (all accept the same methods; kept
+/// for audit and for endpoint-specific rules a profile may add).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthEndpoint {
+    Token,
+    Introspection,
+    Revocation,
+    PushedAuthorization,
+    /// RFC 8628 §3.1.
+    DeviceAuthorization,
+    /// CIBA Core §7.1: a client assertion may also name this endpoint as
+    /// its audience (§7.1).
+    BackchannelAuthentication,
+}
+
+/// The client credentials a request presented, before verification.
+#[derive(Clone, Default)]
+pub struct PresentedCredentials {
+    /// HTTP Basic `client_id:client_secret`, form-decoded (RFC 6749 §2.3.1).
+    pub basic: Option<(String, String)>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub client_assertion_type: Option<String>,
+    pub client_assertion: Option<String>,
+    /// The request's TLS client certificate (see [`crate::mtls`]): the
+    /// credential of the mTLS methods, and what certificate-bound tokens
+    /// are bound to.
+    pub certificate: Option<Arc<ClientCertificate>>,
+}
+
+impl std::fmt::Debug for PresentedCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PresentedCredentials")
+            .field("client_id", &self.named_client_id())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why client authentication failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientAuthError {
+    /// `invalid_request` (400): the request itself is malformed.
+    InvalidRequest(String),
+    /// `invalid_client` (401). `basic`: the client tried HTTP Basic, so the
+    /// response carries a `Basic` challenge (RFC 6749 §5.2).
+    InvalidClient { description: String, basic: bool },
+    /// The server could not decide (500, or 503 while sealed).
+    Server { description: String, sealed: bool },
+}
+
+impl ClientAuthError {
+    fn client(description: impl Into<String>, basic: bool) -> Self {
+        ClientAuthError::InvalidClient {
+            description: description.into(),
+            basic,
+        }
+    }
+
+    fn server(context: &str, e: impl std::fmt::Display) -> Self {
+        tracing::error!(error = %e, "{context}");
+        ClientAuthError::Server {
+            description: format!("internal error: {context}"),
+            sealed: false,
+        }
+    }
+}
+
+/// A client that proved who it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedClient {
+    pub client: OAuthClient,
+    pub method: TokenEndpointAuthMethod,
+    /// The TLS client certificate the request presented, whatever the
+    /// method (tokens of a client registered for
+    /// `tls_client_certificate_bound_access_tokens` are bound to it).
+    pub certificate: Option<Arc<ClientCertificate>>,
+    /// The FAPI 2.0 profile the client is held to (`crate::fapi`).
+    pub profile: crate::fapi::FapiProfile,
+}
+
+impl AuthenticatedClient {
+    /// The `x5t#S256` the client's tokens must be bound to: the presented
+    /// certificate's, when the client registered
+    /// `tls_client_certificate_bound_access_tokens` (RFC 8705 §3.4).
+    /// `None` when it did not, or presented no certificate (see
+    /// [`Self::missing_bound_certificate`]).
+    pub fn certificate_binding(&self) -> Option<String> {
+        if !self.client.metadata.requires_certificate_bound_tokens() {
+            return None;
+        }
+        self.certificate
+            .as_deref()
+            .map(|certificate| certificate.thumbprint().to_string())
+    }
+
+    /// Whether the client must have its tokens bound to a certificate but
+    /// presented none.
+    pub fn missing_bound_certificate(&self) -> bool {
+        self.client.metadata.requires_certificate_bound_tokens() && self.certificate.is_none()
+    }
+
+    /// The `x5t#S256` the tokens of this request are bound to: the
+    /// registered binding ([`Self::certificate_binding`]), or — under a
+    /// FAPI profile, which sender-constrains every token — the presented
+    /// certificate when no DPoP proof binds them (FAPI 2.0 §5.3.2.1-4).
+    pub fn certificate_binding_with(&self, dpop: bool) -> Option<String> {
+        self.certificate_binding().or_else(|| {
+            (self.profile.is_fapi() && !dpop)
+                .then(|| {
+                    self.certificate
+                        .as_deref()
+                        .map(|certificate| certificate.thumbprint().to_string())
+                })
+                .flatten()
+        })
+    }
+}
+
+/// Whether `client_id` belongs to this module (a registered OAuth client
+/// or a metadata document URL) rather than to an API key.
+pub fn is_oauth_client_id(client_id: &str) -> bool {
+    looks_like_client_id(client_id) || is_metadata_document_client_id(client_id)
+}
+
+impl PresentedCredentials {
+    /// From a request's `Authorization` header and form parameters.
+    pub fn from_request(
+        headers: &HeaderMap,
+        client_id: Option<&str>,
+        client_secret: Option<&str>,
+        client_assertion_type: Option<&str>,
+        client_assertion: Option<&str>,
+    ) -> Result<Self, ClientAuthError> {
+        Ok(PresentedCredentials {
+            basic: basic(headers)?,
+            client_id: client_id.map(str::to_string),
+            client_secret: client_secret.map(str::to_string),
+            client_assertion_type: client_assertion_type.map(str::to_string),
+            client_assertion: client_assertion.map(str::to_string),
+            certificate: None,
+        })
+    }
+
+    /// These credentials with the request's TLS client certificate.
+    pub fn with_certificate(mut self, certificate: Option<Arc<ClientCertificate>>) -> Self {
+        self.certificate = certificate;
+        self
+    }
+
+    /// The client these credentials name, if any: the Basic user, the
+    /// `client_id` parameter, or a client assertion's `sub`.
+    pub fn named_client_id(&self) -> Option<String> {
+        if let Some((id, _)) = &self.basic {
+            return Some(id.clone());
+        }
+        if let Some(id) = &self.client_id {
+            return Some(id.clone());
+        }
+        let assertion = self.client_assertion.as_deref()?;
+        claimed_client_id(&single_jwt(assertion).ok()?)
+    }
+
+    /// Whether these credentials are for an OAuth client (so
+    /// [`authenticate`] handles them) — or carry a client assertion, which
+    /// only OAuth clients can use.
+    pub fn is_for_oauth_client(&self) -> bool {
+        self.client_assertion.is_some()
+            || self.client_assertion_type.is_some()
+            || self
+                .named_client_id()
+                .is_some_and(|id| is_oauth_client_id(&id))
+    }
+
+    /// Whether anything at all was presented.
+    pub fn is_empty(&self) -> bool {
+        self.basic.is_none()
+            && self.client_id.is_none()
+            && self.client_secret.is_none()
+            && self.client_assertion.is_none()
+            && self.client_assertion_type.is_none()
+    }
+}
+
+/// HTTP Basic client credentials, form-decoded. `None` without a Basic
+/// `Authorization` header.
+fn basic(headers: &HeaderMap) -> Result<Option<(String, String)>, ClientAuthError> {
+    let Some(value) = headers.get(header::AUTHORIZATION) else {
+        return Ok(None);
+    };
+    let Some((scheme, encoded)) = value.to_str().ok().and_then(|v| v.split_once(' ')) else {
+        return Ok(None);
+    };
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return Ok(None);
+    }
+    let bad = || ClientAuthError::client("malformed HTTP Basic credentials", true);
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(bad)?;
+    let (id, secret) = decoded.split_once(':').ok_or_else(bad)?;
+    Ok(Some((
+        form_decode(id).ok_or_else(bad)?,
+        form_decode(secret).ok_or_else(bad)?,
+    )))
+}
+
+/// Burns the same Argon2 cost as a real check when there is nothing to
+/// check against.
+static UNKNOWN_CLIENT_HASH: LazyLock<String> =
+    LazyLock::new(|| hash_client_secret("hekatekey unknown oauth client").unwrap_or_default());
+
+async fn verify_secret(stored: Option<String>, presented: &str) -> Result<bool, ClientAuthError> {
+    let presented = presented.to_string();
+    tokio::task::spawn_blocking(move || match stored {
+        Some(hash) => verify_client_secret_hash(&presented, &hash),
+        None => {
+            let _ = verify_client_secret_hash(&presented, &UNKNOWN_CLIENT_HASH);
+            false
+        }
+    })
+    .await
+    .map_err(|e| ClientAuthError::server("client secret verification", e))
+}
+
+/// [`verify_secret`] for a known client, skipping Argon2id when this exact
+/// secret recently verified against this exact stored hash (see
+/// `super::secret_cache`).
+async fn verify_client_secret(
+    state: &HekatekeyState,
+    client_id: &str,
+    stored: Option<String>,
+    presented: &str,
+) -> Result<bool, ClientAuthError> {
+    let cache = &state.oauth.verified_secrets;
+    if let Some(hash) = stored.as_deref() {
+        if !presented.is_empty() && cache.contains(client_id, hash, presented) {
+            return Ok(true);
+        }
+    }
+    let hash = stored.clone();
+    let verified = verify_secret(stored, presented).await?;
+    match hash {
+        Some(hash) if verified && !presented.is_empty() => {
+            cache.insert(client_id, &hash, presented)
+        }
+        _ => cache.remove(client_id),
+    }
+    Ok(verified)
+}
+
+/// The label a client's secret is sealed under.
+pub(crate) fn secret_label(client_id: &str) -> String {
+    format!("oauth-client-secret:{client_id}")
+}
+
+/// Authenticate the client `credentials` present. See the module doc
+/// comment.
+pub async fn authenticate(
+    state: &HekatekeyState,
+    credentials: &PresentedCredentials,
+    endpoint: AuthEndpoint,
+) -> Result<AuthenticatedClient, ClientAuthError> {
+    let via_basic = credentials.basic.is_some();
+    let methods = [
+        credentials.basic.is_some(),
+        credentials.client_secret.is_some(),
+        credentials.client_assertion.is_some() || credentials.client_assertion_type.is_some(),
+    ]
+    .iter()
+    .filter(|present| **present)
+    .count();
+    if methods > 1 {
+        return Err(ClientAuthError::InvalidRequest(
+            "use exactly one client authentication method".into(),
+        ));
+    }
+    if let (Some((basic_id, _)), Some(param)) = (&credentials.basic, &credentials.client_id) {
+        if basic_id != param {
+            return Err(ClientAuthError::InvalidRequest(
+                "client_id differs from the HTTP Basic client".into(),
+            ));
+        }
+    }
+    let presented_method = if credentials.basic.is_some() {
+        TokenEndpointAuthMethod::ClientSecretBasic
+    } else if credentials.client_secret.is_some() {
+        TokenEndpointAuthMethod::ClientSecretPost
+    } else if credentials.client_assertion.is_some() || credentials.client_assertion_type.is_some()
+    {
+        // Which JWT method is decided by the client's registration.
+        TokenEndpointAuthMethod::PrivateKeyJwt
+    } else {
+        TokenEndpointAuthMethod::None
+    };
+    let client_id = credentials
+        .named_client_id()
+        .ok_or_else(|| ClientAuthError::client("client authentication is required", via_basic))?;
+    let (client, stored_secret_hash) = match lookup_client_with_secret_hash(state, &client_id).await
+    {
+        Ok(found) => found,
+        Err(ClientLookupError::Server(e)) => {
+            return Err(ClientAuthError::server("client lookup", e))
+        }
+        Err(ClientLookupError::MetadataDocument(e)) => {
+            return Err(ClientAuthError::client(e.to_string(), via_basic))
+        }
+        Err(ClientLookupError::Unknown) => {
+            if let Some(secret) = credentials
+                .client_secret
+                .as_deref()
+                .or(credentials.basic.as_ref().map(|(_, s)| s.as_str()))
+            {
+                let _ = verify_secret(None, secret).await?;
+            }
+            return Err(ClientAuthError::client(
+                "client authentication failed",
+                via_basic,
+            ));
+        }
+    };
+    if let Some(org_id) = client.org_id {
+        let blocked = crate::auth::admin_routes::access_blocked(state, None, org_id)
+            .await
+            .map_err(|e| ClientAuthError::server("checking access", e.message().to_string()))?;
+        if blocked {
+            return Err(ClientAuthError::client(
+                "client authentication failed",
+                via_basic,
+            ));
+        }
+    }
+    let registered = client.auth_method();
+    let method_matches = match presented_method {
+        TokenEndpointAuthMethod::PrivateKeyJwt => registered.uses_jwt(),
+        // A `client_id` alone: a public client, or one authenticating with
+        // its TLS certificate (RFC 8705 §2).
+        TokenEndpointAuthMethod::None => {
+            registered == TokenEndpointAuthMethod::None || registered.uses_mtls()
+        }
+        // Keycloak's client-secret authenticator takes the secret in the
+        // `Authorization` header or in the body alike, and its clients
+        // send either: under a Keycloak-compatible realm route, so does
+        // this server.
+        TokenEndpointAuthMethod::ClientSecretBasic | TokenEndpointAuthMethod::ClientSecretPost
+            if crate::keycloak::current().is_some() =>
+        {
+            matches!(
+                registered,
+                TokenEndpointAuthMethod::ClientSecretBasic
+                    | TokenEndpointAuthMethod::ClientSecretPost
+            )
+        }
+        other => other == registered,
+    };
+    if !method_matches {
+        return Err(ClientAuthError::client(
+            format!("this client must authenticate with {}", registered.as_str()),
+            via_basic,
+        ));
+    }
+    let now = Utc::now();
+    // FAPI 2.0 §5.3.2.1-3, -6: confidential clients authenticating with
+    // private_key_jwt or mutual TLS only.
+    let profile = crate::fapi::profile_for(state, &client)
+        .await
+        .map_err(|e| {
+            ClientAuthError::server("loading the client's profile", e.message().to_string())
+        })?;
+    if profile.is_fapi() && !crate::fapi::is_fapi_auth_method(registered) {
+        return Err(ClientAuthError::client(
+            "under the FAPI 2.0 profile clients authenticate with private_key_jwt or mutual TLS",
+            via_basic,
+        ));
+    }
+    match registered {
+        TokenEndpointAuthMethod::None => {}
+        TokenEndpointAuthMethod::ClientSecretBasic | TokenEndpointAuthMethod::ClientSecretPost => {
+            let secret = credentials
+                .client_secret
+                .as_deref()
+                .or(credentials.basic.as_ref().map(|(_, s)| s.as_str()))
+                .unwrap_or_default();
+            let verified =
+                verify_client_secret(state, &client.client_id, stored_secret_hash, secret).await?;
+            if !verified || secret.is_empty() {
+                return Err(ClientAuthError::client(
+                    "client authentication failed",
+                    via_basic,
+                ));
+            }
+            if client.secret_expired(now) {
+                return Err(ClientAuthError::client(
+                    "the client secret has expired",
+                    via_basic,
+                ));
+            }
+        }
+        TokenEndpointAuthMethod::ClientSecretJwt | TokenEndpointAuthMethod::PrivateKeyJwt => {
+            verify_assertion(state, &client, credentials, now, profile, endpoint).await?;
+        }
+        TokenEndpointAuthMethod::TlsClientAuth
+        | TokenEndpointAuthMethod::SelfSignedTlsClientAuth => {
+            verify_certificate(state, &client, credentials.certificate.as_deref(), now).await?;
+        }
+    }
+    // The store records a use at most once a minute; the row just read
+    // says whether this one would be recorded, so a recent use costs no
+    // write.
+    if client
+        .last_used_at
+        .is_none_or(|at| now - at >= chrono::Duration::minutes(1))
+    {
+        let _ = state.oauth.store.touch(&client.client_id).await;
+    }
+    Ok(AuthenticatedClient {
+        method: registered,
+        client,
+        certificate: credentials.certificate.clone(),
+        profile,
+    })
+}
+
+/// RFC 8705 §2: the client's certificate binding. Every failure is
+/// `invalid_client` (§2: "If no certificate is presented, or that which is
+/// presented doesn't match ...").
+async fn verify_certificate(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    certificate: Option<&ClientCertificate>,
+    now: DateTime<Utc>,
+) -> Result<(), ClientAuthError> {
+    let invalid = |description: &str| ClientAuthError::client(description, false);
+    let settings = state
+        .global_settings()
+        .await
+        .map_err(|e| ClientAuthError::server("loading settings", e.message().to_string()))?;
+    if !settings.tokens.mtls.enabled {
+        return Err(invalid(
+            "mutual-TLS client authentication is not enabled on this server",
+        ));
+    }
+    let certificate = certificate.ok_or_else(|| {
+        invalid("this client authenticates with a TLS client certificate, and none was presented")
+    })?;
+    match client.auth_method() {
+        TokenEndpointAuthMethod::TlsClientAuth => {
+            let anchors = settings
+                .tokens
+                .mtls
+                .trust_anchors
+                .union(state.client_cas.as_ref());
+            let now = u64::try_from(now.timestamp()).unwrap_or_default();
+            if let Err(e) = verify_client_chain(certificate, &anchors, now) {
+                tracing::debug!(error = %e, client_id = %client.client_id, "tls_client_auth chain refused");
+                return Err(invalid(
+                    "the TLS client certificate is not issued by a trusted certificate authority",
+                ));
+            }
+            let expected = client.metadata.tls_client_auth_subject().ok_or_else(|| {
+                invalid("the client has no valid tls_client_auth subject registered")
+            })?;
+            if !expected.matches(certificate) {
+                return Err(invalid(&format!(
+                    "the TLS client certificate does not match the registered {}",
+                    expected.metadata_name()
+                )));
+            }
+            Ok(())
+        }
+        _ => {
+            for force in [false, true] {
+                let keys = state
+                    .oauth
+                    .client_keys(client, force, &settings)
+                    .await
+                    .map_err(|e| invalid(&format!("the client's keys: {e}")))?
+                    .ok_or_else(|| invalid("the client has no registered certificates"))?;
+                if registered_certificate_matches(&keys, certificate.der()) {
+                    return Ok(());
+                }
+                if client.inline_jwks().is_some() {
+                    break;
+                }
+            }
+            Err(invalid(
+                "the TLS client certificate is not one this client registered",
+            ))
+        }
+    }
+}
+
+async fn verify_assertion(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    credentials: &PresentedCredentials,
+    now: DateTime<Utc>,
+    profile: crate::fapi::FapiProfile,
+    endpoint: AuthEndpoint,
+) -> Result<(), ClientAuthError> {
+    let invalid = |description: String| ClientAuthError::client(description, false);
+    if credentials.client_assertion_type.as_deref() != Some(CLIENT_ASSERTION_TYPE_JWT) {
+        return Err(ClientAuthError::InvalidRequest(format!(
+            "client_assertion_type must be {CLIENT_ASSERTION_TYPE_JWT}"
+        )));
+    }
+    let raw = credentials
+        .client_assertion
+        .as_deref()
+        .ok_or_else(|| ClientAuthError::InvalidRequest("client_assertion is missing".into()))?;
+    let jws = single_jwt(raw).map_err(|e| invalid(e.to_string()))?;
+    let config = token_config(state, client.org_id)
+        .await
+        .map_err(|e| ClientAuthError::server("loading settings", e.message().to_string()))?
+        .ok_or_else(|| ClientAuthError::server("loading settings", "tokens not configured"))?;
+    let settings = state
+        .global_settings()
+        .await
+        .map_err(|e| ClientAuthError::server("loading settings", e.message().to_string()))?;
+    let registered_alg = client.auth_signing_alg();
+    let symmetric = client.auth_method() == TokenEndpointAuthMethod::ClientSecretJwt;
+    let mut allowed: Vec<JwsAlgorithm> = match registered_alg {
+        Some(alg) => vec![alg],
+        None if symmetric => JwsAlgorithm::SYMMETRIC.to_vec(),
+        None => JwsAlgorithm::ASYMMETRIC.to_vec(),
+    };
+    if profile.is_fapi() {
+        // FAPI 2.0 §5.4.1: PS256, ES256 or EdDSA.
+        allowed.retain(|alg| crate::fapi::is_fapi_algorithm(*alg));
+    }
+    // RFC 7523 §3 and RFC 9126 §2: the issuer identifier, the token
+    // endpoint URL or the pushed authorization request endpoint URL (and
+    // their mTLS aliases, RFC 8705 §5).
+    let mut audiences = vec![
+        config.issuer.clone(),
+        format!("{}/oauth/token", config.issuer),
+        format!("{}{}", config.issuer, crate::oauth::par::PAR_PATH),
+        // Under a Keycloak-compatible realm route, its token and PAR
+        // endpoint URLs (the same as above outside one).
+        config.endpoint("/oauth/token"),
+        config.endpoint(crate::oauth::par::PAR_PATH),
+    ];
+    if let Some(alias) = &config.settings.mtls.base_url {
+        audiences.push(format!("{alias}/oauth/token"));
+        audiences.push(format!("{alias}{}", crate::oauth::par::PAR_PATH));
+    }
+    // CIBA Core §7.1: at the backchannel authentication endpoint, its own
+    // URL is an acceptable audience too.
+    if endpoint == AuthEndpoint::BackchannelAuthentication {
+        audiences.push(format!("{}/oauth/bc-authorize", config.issuer));
+        if let Some(alias) = &config.settings.mtls.base_url {
+            audiences.push(format!("{alias}/oauth/bc-authorize"));
+        }
+    }
+    if profile.is_fapi() {
+        // FAPI 2.0 §5.3.2.1-8: the issuer identifier only, as a string.
+        audiences = vec![config.issuer.clone()];
+    }
+    let leeway = if profile.is_fapi() {
+        crate::fapi::fapi_leeway_seconds(config.clock_leeway().num_seconds())
+    } else {
+        config.clock_leeway().num_seconds()
+    };
+    let rules = AssertionRules {
+        audiences,
+        allowed_algs: allowed,
+        time: TimeRules {
+            now,
+            leeway_seconds: leeway,
+            require_exp: true,
+            max_lifetime_seconds: Some(settings.clients.assertion_max_lifetime.num_seconds()),
+        },
+        require_jti: true,
+        audience_as_string: profile.is_fapi(),
+    };
+    let verified = if symmetric {
+        let sealed = state
+            .oauth
+            .store
+            .sealed_secret(&client.client_id)
+            .await
+            .map_err(|e| ClientAuthError::server("client secret lookup", e))?
+            .ok_or_else(|| invalid("client authentication failed".into()))?;
+        if client.secret_expired(now) {
+            return Err(invalid("the client secret has expired".into()));
+        }
+        let secret = state
+            .tokens
+            .open_secret(&secret_label(&client.client_id), &sealed)
+            .map_err(|e| {
+                if state.is_sealed() {
+                    ClientAuthError::Server {
+                        description: "this server is sealed".into(),
+                        sealed: true,
+                    }
+                } else {
+                    ClientAuthError::server("opening a client secret", e)
+                }
+            })?;
+        verify_client_assertion(
+            &jws,
+            &client.client_id,
+            VerificationKeys::Secret(&secret),
+            &rules,
+        )
+    } else {
+        let mut result = Err(AssertionError::Jws(JwsError::NoMatchingKey));
+        for force in [false, true] {
+            let keys = state
+                .oauth
+                .client_keys(client, force, &settings)
+                .await
+                .map_err(|e| invalid(format!("the client's keys: {e}")))?
+                .ok_or_else(|| invalid("the client has no registered keys".into()))?;
+            result = verify_client_assertion(
+                &jws,
+                &client.client_id,
+                VerificationKeys::Public(&keys),
+                &rules,
+            );
+            let retry = matches!(
+                result,
+                Err(AssertionError::Jws(
+                    JwsError::NoMatchingKey | JwsError::BadSignature
+                ))
+            ) && client.inline_jwks().is_none();
+            if !retry {
+                break;
+            }
+        }
+        result
+    }
+    .map_err(|e| invalid(format!("client assertion: {e}")))?;
+    let jti = verified
+        .jti
+        .ok_or_else(|| invalid("client assertion: the jti claim is required".into()))?;
+    let expires = DateTime::from_timestamp(verified.exp, 0).unwrap_or(now);
+    let first_use = state
+        .oauth
+        .replay
+        .record(&format!("client:{}", client.client_id), &jti, expires)
+        .await
+        .map_err(|e| ClientAuthError::server("recording a client assertion", e))?;
+    if !first_use {
+        return Err(invalid(format!(
+            "client assertion: {}",
+            AssertionError::Replayed
+        )));
+    }
+    Ok(())
+}

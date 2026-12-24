@@ -1,0 +1,996 @@
+spec: RFC 7643
+title: 'System for Cross-domain Identity Management: Core Schema'
+version: RFC 7643
+date: 2015-09
+source_url: https://www.rfc-editor.org/rfc/rfc7643.txt
+requirements:
+- id: rfc7643-2.1-a
+  spec: RFC 7643
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Represent every SCIM resource in JSON and declare its schemas via the "schemas" attribute.
+  quote: SCIM resources are represented in JSON [RFC7159] format and MUST specify schema via the "schemas" attribute per Section 3.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-2.1-b
+  spec: RFC 7643
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Use attribute names that conform to the SCIM ATTRNAME ABNF in schemas and resources the SP defines.
+  quote: 'Attribute names MUST conform to the following ABNF rules:'
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-1.2-a
+  spec: RFC 7643
+  section: '1.2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never emit sub-attributes inside a simple (non-complex) attribute.
+  quote: A simple attribute MUST NOT contain sub-attributes.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-2.3.1-a
+  spec: RFC 7643
+  section: 2.3.1
+  level: MAY
+  role: authorization_server
+  requirement: Restrict accepted string values to canonicalValues when specified in the schema.
+  quote: Additionally, when "canonicalValues" is specified, service providers MAY restrict accepted values to the specified values.
+  testable: true
+  ui: false
+  notes: 'SCIM service provider; optional feature: canonicalValues enforcement'
+- id: rfc7643-2.3.4-a
+  spec: RFC 7643
+  section: 2.3.4
+  level: MUST NOT
+  role: authorization_server
+  requirement: Emit integer attributes without fractional or exponent parts.
+  quote: The JSON format is defined in Section 6 of [RFC7159], with the additional constraint that the value MUST NOT contain fractional or exponent parts.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-2.3.5-a
+  spec: RFC 7643
+  section: 2.3.5
+  level: MUST
+  role: authorization_server
+  requirement: Encode dateTime attributes as valid xsd:dateTime containing both date and time.
+  quote: The attribute value MUST be encoded as a valid xsd:dateTime as specified in Section 3.3.7 of [XML-Schema] and MUST include both a date and a time.
+  testable: true
+  ui: false
+  notes: SCIM service provider; applies to meta.created/meta.lastModified
+- id: rfc7643-2.3.5-b
+  spec: RFC 7643
+  section: 2.3.5
+  level: MUST
+  role: authorization_server
+  requirement: Represent dateTime values in JSON as strings conforming to the XML dateTime constraints.
+  quote: Values represented in JSON format MUST conform to the XML constraints above and are represented as a JSON string per Section 7 of [RFC7159].
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-2.3.6-a
+  spec: RFC 7643
+  section: 2.3.6
+  level: MUST
+  role: authorization_server
+  requirement: Base64-encode binary attribute values (e.g. x509Certificates.value).
+  quote: The attribute value MUST be base64 encoded as specified in Section 4 of [RFC4648].
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-2.3.7-a
+  spec: RFC 7643
+  section: 2.3.7
+  level: MUST
+  role: authorization_server
+  requirement: Emit reference values as absolute or relative URIs of the target resource.
+  quote: The value MUST be the absolute or relative URI of the target resource.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-2.3.7-b
+  spec: RFC 7643
+  section: 2.3.7
+  level: MUST
+  role: authorization_server
+  requirement: Resolve relative reference URIs against a base including all path segments up to (not including) the endpoint URI.
+  quote: However, the base URI for relative URI resolution MUST include all URI components and path segments up to, but not including, the Endpoint URI (the SCIM service provider root endpoint);
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-2.3.7-c
+  spec: RFC 7643
+  section: 2.3.7
+  level: MUST
+  role: authorization_server
+  requirement: Ensure reference URIs point to HTTP-addressable resources.
+  quote: A reference URI MUST be to an HTTP-addressable resource.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-2.3.7-d
+  spec: RFC 7643
+  section: 2.3.7
+  level: MUST
+  role: authorization_server
+  requirement: Serve the target resource or an appropriate HTTP status for a GET on any SCIM reference URI it emits (e.g. $ref, meta.location).
+  quote: An HTTP client performing a GET operation on a reference URI MUST receive the target resource or an appropriate HTTP response code.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-2.3.7-e
+  spec: RFC 7643
+  section: 2.3.7
+  level: MAY
+  role: authorization_server
+  requirement: Optionally enforce referential integrity for reference-typed attributes.
+  quote: A SCIM service provider MAY choose to enforce referential integrity for reference types referring to SCIM resources.
+  testable: true
+  ui: false
+  notes: 'SCIM service provider; optional feature: referential integrity'
+- id: rfc7643-2.3.8-a
+  spec: RFC 7643
+  section: 2.3.8
+  level: MUST NOT
+  role: authorization_server
+  requirement: Not require attributes to appear in any specific order in received JSON.
+  quote: Servers and clients MUST NOT require or expect attributes to be in any specific order when an object is either generated or analyzed.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-2.3.8-b
+  spec: RFC 7643
+  section: 2.3.8
+  level: MUST NOT
+  role: authorization_server
+  requirement: Not define complex attributes whose sub-attributes are themselves complex.
+  quote: A complex attribute MUST NOT contain sub-attributes that have sub-attributes (i.e., that are complex).
+  testable: true
+  ui: false
+  notes: SCIM service provider; check /Schemas output
+- id: rfc7643-2.4-a
+  spec: RFC 7643
+  section: '2.4'
+  level: MUST
+  role: authorization_server
+  requirement: Use predefined multi-valued sub-attributes (type, primary, display, value, $ref) only with their defined meanings.
+  quote: The predefined sub-attributes listed in this section can be used with multi-valued attribute objects, but these sub-attributes MUST be used with the meanings defined here.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-2.4-b
+  spec: RFC 7643
+  section: '2.4'
+  level: MUST
+  role: authorization_server
+  requirement: Ensure at most one value of a multi-valued attribute has primary=true.
+  quote: The primary attribute value "true" MUST appear no more than once.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-2.4-c
+  spec: RFC 7643
+  section: '2.4'
+  level: SHALL
+  role: authorization_server
+  requirement: Treat an unspecified "primary" sub-attribute as false.
+  quote: If not specified, the value of "primary" SHALL be assumed to be "false".
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-2.4-d
+  spec: RFC 7643
+  section: '2.4'
+  level: SHALL
+  role: authorization_server
+  requirement: Treat versioned and unversioned SCIM resource URIs as comparable.
+  quote: While the representation of a resource may vary in different SCIM protocol API versions (see Section 3.13 of [RFC7644]), URIs for SCIM resources with an API version SHALL be considered comparable to URIs without a version or with a different version.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-2.4-e
+  spec: RFC 7643
+  section: '2.4'
+  level: SHOULD
+  role: authorization_server
+  requirement: Canonicalize returned multi-valued values (e.g. provide "type") where appropriate.
+  quote: When returning multi-valued attributes, service providers SHOULD canonicalize the value returned (e.g., by returning a value for the sub-attribute "type", such as "home" or "work") when appropriate (e.g., for email addresses and URLs).
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-2.4-f
+  spec: RFC 7643
+  section: '2.4'
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Not return the same (type, value) combination more than once per multi-valued attribute.
+  quote: Service providers MAY return element objects with the same "value" sub-attribute more than once with a different "type" sub-attribute (e.g., the same email address may be used for work and home) but SHOULD NOT return the same (type, value) combination more than once per attribute, as this complicates processing by the client.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-2.5-a
+  spec: RFC 7643
+  section: '2.5'
+  level: SHALL
+  role: authorization_server
+  requirement: Treat unassigned, null and empty-array attribute values as equivalent state.
+  quote: Unassigned attributes, the null value, or an empty array (in the case of a multi-valued attribute) SHALL be considered to be equivalent in "state".
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-2.5-b
+  spec: RFC 7643
+  section: '2.5'
+  level: MAY
+  role: authorization_server
+  requirement: Omit unassigned attributes from JSON representations.
+  quote: When a resource is expressed in JSON format, unassigned attributes, although they are defined in schema, MAY be omitted for compactness.
+  testable: true
+  ui: false
+  notes: SCIM service provider; optional behavior
+- id: rfc7643-3-a
+  spec: RFC 7643
+  section: '3'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Include the "schemas" attribute in every resource representation.
+  quote: The "schemas" attribute is a REQUIRED attribute and is an array of Strings containing URIs that are used to indicate the namespaces of the SCIM schemas that define the attributes present in the current JSON structure.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-3-b
+  spec: RFC 7643
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Emit "schemas" as a non-empty array of the URIs supported by the representation.
+  quote: All representations of SCIM schemas MUST include a non-empty array with value(s) of the URIs supported by that representation.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-3-c
+  spec: RFC 7643
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Limit a resource's "schemas" values to the schema and schemaExtensions of its resourceType (reject/omit others).
+  quote: The "schemas" attribute for a resource MUST only contain values defined as "schema" and "schemaExtensions" for the resource's defined "resourceType".
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-3-d
+  spec: RFC 7643
+  section: '3'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never emit duplicate values in "schemas".
+  quote: Duplicate values MUST NOT be included.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-3-e
+  spec: RFC 7643
+  section: '3'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Behave identically regardless of the order of values in "schemas".
+  quote: Value order is not specified and MUST NOT impact behavior.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-3-f
+  spec: RFC 7643
+  section: '3'
+  level: SHALL
+  role: authorization_server
+  requirement: Treat common attributes (id, externalId, meta) as present in every resource regardless of "schemas".
+  quote: These attributes are not defined in any particular schema but SHALL be assumed to be present in every resource, regardless of the value of the "schemas" attribute.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-3.1-a
+  spec: RFC 7643
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Define common attributes for all resources (including extended types) except ServiceProviderConfig and ResourceType.
+  quote: With the exception of the "ServiceProviderConfig" and "ResourceType" server discovery endpoints and their associated resources, these attributes MUST be defined for all resources, including any extended resource types.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-3.1-b
+  spec: RFC 7643
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Assign values to "id" and "meta" (and sub-attributes) when accepting a resource.
+  quote: When accepted by a service provider (e.g., after a SCIM create), the attributes "id" and "meta" (and its associated sub-attributes) MUST be assigned values by the service provider.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-3.1-c
+  spec: RFC 7643
+  section: '3.1'
+  level: SHALL
+  role: authorization_server
+  requirement: Apply the common attribute characteristics defined in 3.1 over any older schema definitions.
+  quote: The attribute characteristics (see Section 2.2) listed here SHALL take precedence over older definitions that may be included in existing schemas.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-3.1-d
+  spec: RFC 7643
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Include a non-empty "id" in every resource representation.
+  quote: Each representation of the resource MUST include a non-empty "id" value.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-3.1-e
+  spec: RFC 7643
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Make "id" unique across the entire set of SP resources.
+  quote: This identifier MUST be unique across the SCIM service provider's entire set of resources.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-3.1-f
+  spec: RFC 7643
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Make "id" stable and non-reassignable across subsequent requests.
+  quote: It MUST be a stable, non-reassignable identifier that does not change when the same resource is returned in subsequent requests.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-3.1-g
+  spec: RFC 7643
+  section: '3.1'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Always issue "id" server-side; never adopt a client-supplied id.
+  quote: The value of the "id" attribute is always issued by the service provider and MUST NOT be specified by the client.
+  testable: true
+  ui: false
+  notes: 'SCIM service provider; test: POST with client id → server ignores/overrides it'
+- id: rfc7643-3.1-h
+  spec: RFC 7643
+  section: '3.1'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never use the reserved string "bulkId" within any resource id.
+  quote: The string "bulkId" is a reserved keyword and MUST NOT be used within any unique identifier value.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-3.1-i
+  spec: RFC 7643
+  section: '3.1'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never set or alter "externalId" itself; it is client-issued.
+  quote: The value of the "externalId" attribute is always issued by the provisioning client and MUST NOT be specified by the service provider.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-3.1-j
+  spec: RFC 7643
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Interpret "externalId" as scoped to the provisioning domain (client/tenant).
+  quote: The service provider MUST always interpret the externalId as scoped to the provisioning domain.
+  testable: true
+  ui: false
+  notes: SCIM service provider; multi-client externalId isolation
+- id: rfc7643-3.1-k
+  spec: RFC 7643
+  section: '3.1'
+  level: SHALL
+  role: authorization_server
+  requirement: Ignore client-provided "meta" attributes.
+  quote: This attribute SHALL be ignored when provided by clients.
+  testable: true
+  ui: false
+  notes: SCIM service provider; meta
+- id: rfc7643-3.1-l
+  spec: RFC 7643
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Emit meta.created and meta.lastModified as DateTime values.
+  quote: This attribute MUST be a DateTime.
+  testable: true
+  ui: false
+  notes: SCIM service provider; meta.created / meta.lastModified
+- id: rfc7643-3.1-m
+  spec: RFC 7643
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Set meta.lastModified equal to meta.created for never-modified resources.
+  quote: If this resource has never been modified since its initial creation, the value MUST be the same as the value of "created".
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-3.1-n
+  spec: RFC 7643
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Make meta.location equal to the Content-Location response header.
+  quote: This value MUST be the same as the "Content-Location" HTTP response header (see Section 3.1.4.2 of [RFC7231]).
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-3.1-o
+  spec: RFC 7643
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Mark meta.version as weak (W/ prefix) when the entity-tag is not a strong validator.
+  quote: If a service provider provides "version" (entity-tag) for a representation and the generation of that entity-tag does not satisfy all of the characteristics of a strong validator (see Section 2.1 of [RFC7232]), then the origin server MUST mark the "version" (entity-tag) as weak by prefixing its opaque value with "W/" (case sensitive).
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if etag supported per ServiceProviderConfig
+- id: rfc7643-3.3-a
+  spec: RFC 7643
+  section: '3.3'
+  level: MUST
+  role: authorization_server
+  requirement: Include the base schema URI as a value in "schemas".
+  quote: The "schemas" attribute MUST contain at least one value, which SHALL be the base schema for the resource.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-3.3-b
+  spec: RFC 7643
+  section: '3.3'
+  level: SHALL
+  role: authorization_server
+  requirement: Nest extension attributes under their schema-extension URI as a JSON container.
+  quote: Except for the base object schema, the schema extension URI SHALL be used as a JSON container to distinguish attributes belonging to the extension namespace from base schema attributes.
+  testable: true
+  ui: false
+  notes: SCIM service provider; e.g. enterprise User extension
+- id: rfc7643-3.3-c
+  spec: RFC 7643
+  section: '3.3'
+  level: SHOULD
+  role: authorization_server
+  requirement: Avoid redefining core attributes in SP-defined schema extensions.
+  quote: Schema extensions SHOULD avoid redefining any attributes defined in this specification and SHOULD follow conventions defined in this specification.
+  testable: true
+  ui: false
+  notes: SCIM service provider; only if SP defines extensions
+- id: rfc7643-4.1.1-a
+  spec: RFC 7643
+  section: 4.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Require a non-empty userName on every User.
+  quote: Each User MUST include a non-empty userName value.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-4.1.1-b
+  spec: RFC 7643
+  section: 4.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Enforce userName uniqueness across all Users.
+  quote: This identifier MUST be unique across the service provider's entire set of Users.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-4.1.1-c
+  spec: RFC 7643
+  section: 4.1.1
+  level: REQUIRED
+  role: authorization_server
+  requirement: Treat userName as required and case-insensitive (uniqueness/filter comparisons).
+  quote: This attribute is REQUIRED and is case insensitive.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-4.1.1-d
+  spec: RFC 7643
+  section: 4.1.1
+  level: SHOULD
+  role: authorization_server
+  requirement: When returning both formatted and component names, keep them describing the same name.
+  quote: If both variants are returned, they SHOULD be describing the same name, with the formatted name indicating how the component attributes should be combined.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-4.1.1-e
+  spec: RFC 7643
+  section: 4.1.1
+  level: SHALL NOT
+  role: authorization_server
+  requirement: Never return the cleartext or hashed password value.
+  quote: The cleartext value or the hashed value of a password SHALL NOT be returnable by a service provider.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-4.1.1-f
+  spec: RFC 7643
+  section: 4.1.1
+  level: SHOULD
+  role: authorization_server
+  requirement: Hash passwords held locally.
+  quote: If a service provider holds the value locally, the value SHOULD be hashed.
+  testable: false
+  ui: false
+  notes: SCIM service provider; deployment/storage; verify by design review
+- id: rfc7643-4.1.1-g
+  spec: RFC 7643
+  section: 4.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Pass cleartext passwords to downstream systems only over a secured connection.
+  quote: A service provider that immediately passes the cleartext value on to another system or programming interface MUST pass the value directly over a secured connection (e.g., Transport Layer Security (TLS)).
+  testable: false
+  ui: false
+  notes: SCIM service provider; deployment
+- id: rfc7643-4.1.1-h
+  spec: RFC 7643
+  section: 4.1.1
+  level: MUST
+  role: authorization_server
+  requirement: Protect temporarily persisted cleartext passwords (e.g. encryption).
+  quote: If the value needs to be temporarily persisted for a period of time (e.g., because of a workflow) before provisioning, then the value MUST be protected by some method, such as encryption.
+  testable: false
+  ui: false
+  notes: SCIM service provider; deployment
+- id: rfc7643-4.1.1-i
+  spec: RFC 7643
+  section: 4.1.1
+  level: MAY
+  role: authorization_server
+  requirement: Optionally support password equality filter against a stored hash.
+  quote: Testing for an equality match MAY be supported if there is an existing stored hashed value.
+  testable: true
+  ui: false
+  notes: SCIM service provider; optional feature
+- id: rfc7643-4.1.1-j
+  spec: RFC 7643
+  section: 4.1.1
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never return the password attribute in any form (returned=never, writeOnly).
+  quote: The mutability of the password attribute is "writeOnly", indicating that the value MUST NOT be returned by a service provider in any form (the attribute characteristic "returned" is "never").
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-4.1.2-a
+  spec: RFC 7643
+  section: 4.1.2
+  level: SHOULD
+  role: authorization_server
+  requirement: Canonicalize email values per RFC 5321 (e.g. lowercase domain).
+  quote: Service providers SHOULD canonicalize the value according to [RFC5321], e.g., "bjensen@example.com" instead of "bjensen@EXAMPLE.COM".
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-4.1.2-b
+  spec: RFC 7643
+  section: 4.1.2
+  level: SHOULD
+  role: authorization_server
+  requirement: Canonicalize phoneNumbers to RFC 3966 format when appropriate.
+  quote: Service providers SHOULD canonicalize the value according to [RFC3966] format, when appropriate.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-4.1.2-c
+  spec: RFC 7643
+  section: 4.1.2
+  level: SHOULD
+  role: authorization_server
+  requirement: Canonicalize IM addresses (strip whitespace, lowercase) when appropriate.
+  quote: No official canonicalization rules exist for all instant messaging addresses, but service providers SHOULD, when appropriate, remove all whitespace and convert the address to lowercase.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-4.1.2-d
+  spec: RFC 7643
+  section: 4.1.2
+  level: MUST
+  role: authorization_server
+  requirement: Emit addresses.country in ISO 3166-1 alpha-2 format when specified.
+  quote: When specified, the value MUST be in ISO 3166-1 "alpha-2" code format [ISO3166]; e.g., the United States and Sweden are "US" and "SE", respectively.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-4.1.2-e
+  spec: RFC 7643
+  section: 4.1.2
+  level: MUST
+  role: authorization_server
+  requirement: Set User.groups.value to the Group "id".
+  quote: sub-attribute MUST be the "id", and the "$ref" sub-attribute must be the URI of the corresponding "Group" resources to which the user belongs.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-4.1.2-f
+  spec: RFC 7643
+  section: 4.1.2
+  level: MUST
+  role: authorization_server
+  requirement: Treat User.groups as readOnly; apply membership changes only via the Group resource.
+  quote: Since this attribute has a mutability of "readOnly", group membership changes MUST be applied via the "Group" Resource (Section 4.2).
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-4.1.2-g
+  spec: RFC 7643
+  section: 4.1.2
+  level: MUST
+  role: authorization_server
+  requirement: Base64-encode each x509Certificates value (one DER cert).
+  quote: Each value contains exactly one DER-encoded X.509 certificate (see Section 4 of [RFC5280]), which MUST be base64 encoded per Section 4 of [RFC4648].
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-4.1.2-h
+  spec: RFC 7643
+  section: 4.1.2
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never put multiple certificates in one x509Certificates value.
+  quote: A single value MUST NOT contain multiple certificates and so does not contain the encoding "SEQUENCE OF Certificate" in any guise.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-4.2-a
+  spec: RFC 7643
+  section: '4.2'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Require Group.displayName.
+  quote: A human-readable name for the Group. REQUIRED.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-4.2-b
+  spec: RFC 7643
+  section: '4.2'
+  level: MAY
+  role: authorization_server
+  requirement: Optionally require non-empty member sub-attributes via schema "required".
+  quote: Service providers MAY require clients to provide a non-empty value by setting the "required" attribute characteristic of a sub-attribute of the "members" attribute in the "Group" resource schema.
+  testable: true
+  ui: false
+  notes: SCIM service provider; optional
+- id: rfc7643-5-a
+  spec: RFC 7643
+  section: '5'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Expose ServiceProviderConfig with patch.supported.
+  quote: A complex type that specifies PATCH configuration options. REQUIRED.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-5-b
+  spec: RFC 7643
+  section: '5'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Expose ServiceProviderConfig bulk with supported, maxOperations and maxPayloadSize.
+  quote: A complex type that specifies bulk configuration options. See Section 3.7 of [RFC7644]. REQUIRED.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-5-c
+  spec: RFC 7643
+  section: '5'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Expose ServiceProviderConfig filter with supported and maxResults.
+  quote: A complex type that specifies FILTER options. REQUIRED.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-5-d
+  spec: RFC 7643
+  section: '5'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Expose ServiceProviderConfig changePassword.supported.
+  quote: A complex type that specifies configuration options related to changing a password. REQUIRED.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-5-e
+  spec: RFC 7643
+  section: '5'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Expose ServiceProviderConfig sort.supported.
+  quote: A complex type that specifies Sort configuration options. REQUIRED.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-5-f
+  spec: RFC 7643
+  section: '5'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Expose ServiceProviderConfig etag.supported.
+  quote: A complex type that specifies ETag configuration options. REQUIRED.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-5-g
+  spec: RFC 7643
+  section: '5'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Expose ServiceProviderConfig authenticationSchemes with type, name and description.
+  quote: name The common authentication scheme name, e.g., HTTP Basic. REQUIRED.
+  testable: true
+  ui: false
+  notes: SCIM service provider; authenticationSchemes.type/name/description are REQUIRED
+- id: rfc7643-5-h
+  spec: RFC 7643
+  section: '5'
+  level: SHOULD
+  role: authorization_server
+  requirement: Make authenticationSchemes publicly readable without prior authentication.
+  quote: To enable seamless discovery of configurations, the service provider SHOULD, with the appropriate security considerations, make the authenticationSchemes attribute publicly accessible without prior authentication.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-5-i
+  spec: RFC 7643
+  section: '5'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Optionally publish documentationUri (and per-scheme specUri/documentationUri).
+  quote: An HTTP-addressable URL pointing to the service provider's human-consumable help documentation. OPTIONAL.
+  testable: true
+  ui: false
+  notes: SCIM service provider; optional feature
+- id: rfc7643-6-a
+  spec: RFC 7643
+  section: '6'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Publish ResourceType attributes (name, endpoint, schema, schemaExtensions.schema/required) as required unless marked optional.
+  quote: Unlike other core resources, all attributes are REQUIRED unless otherwise specified.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-6-b
+  spec: RFC 7643
+  section: '6'
+  level: MUST
+  role: authorization_server
+  requirement: Specify ResourceType name, referenced by meta.resourceType.
+  quote: When applicable, service providers MUST specify the name, e.g., "User" or "Group".
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-6-c
+  spec: RFC 7643
+  section: '6'
+  level: MUST
+  role: authorization_server
+  requirement: Specify ResourceType description when applicable.
+  quote: When applicable, service providers MUST specify the description.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-6-d
+  spec: RFC 7643
+  section: '6'
+  level: MUST
+  role: authorization_server
+  requirement: Make ResourceType.schema equal to the id of the associated Schema resource.
+  quote: This MUST be equal to the "id" attribute of the associated "Schema" resource.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-6-e
+  spec: RFC 7643
+  section: '6'
+  level: MUST
+  role: authorization_server
+  requirement: Make each schemaExtensions.schema equal to the id of a Schema resource.
+  quote: This MUST be equal to the "id" attribute of a "Schema" resource.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-6-f
+  spec: RFC 7643
+  section: '6'
+  level: MUST
+  role: authorization_server
+  requirement: When an extension is required=true, require resources of that type to include the extension and its required attributes.
+  quote: If true, a resource of this type MUST include this schema extension and also include any attributes declared as required in this schema extension.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-7-a
+  spec: RFC 7643
+  section: '7'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Publish Schema resource attributes as required unless marked optional.
+  quote: Unlike other core resources, the "Schema" resource MAY contain a complex object within a sub-attribute, and all attributes are REQUIRED unless otherwise specified.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-7-b
+  spec: RFC 7643
+  section: '7'
+  level: MUST
+  role: authorization_server
+  requirement: Specify the schema URI as the Schema id.
+  quote: When applicable, service providers MUST specify the URI, e.g., "urn:ietf:params:scim:schemas:core:2.0:User".
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-7-c
+  spec: RFC 7643
+  section: '7'
+  level: MUST
+  role: authorization_server
+  requirement: Specify the Schema name when applicable.
+  quote: When applicable, service providers MUST specify the name, e.g., "User" or "Group".
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-7-d
+  spec: RFC 7643
+  section: '7'
+  level: MUST
+  role: authorization_server
+  requirement: Specify Schema and attribute descriptions when applicable.
+  quote: When applicable, service providers MUST specify the description.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-7-e
+  spec: RFC 7643
+  section: '7'
+  level: SHOULD
+  role: authorization_server
+  requirement: Define subAttributes for every complex attribute in /Schemas.
+  quote: When an attribute is of type "complex", there SHOULD be a corresponding schema attribute "subAttributes" defined, listing the sub-attributes of the attribute.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-7-f
+  spec: RFC 7643
+  section: '7'
+  level: SHALL
+  role: authorization_server
+  requirement: Use case-sensitive comparison when filtering caseExact attributes.
+  quote: The server SHALL use case sensitivity when evaluating filters.
+  testable: true
+  ui: false
+  notes: SCIM service provider; caseExact=true
+- id: rfc7643-7-g
+  spec: RFC 7643
+  section: '7'
+  level: SHALL
+  role: authorization_server
+  requirement: Preserve case of submitted values for caseExact attributes.
+  quote: For attributes that are case exact, the server SHALL preserve case for any value submitted.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-7-h
+  spec: RFC 7643
+  section: '7'
+  level: MAY
+  role: authorization_server
+  requirement: May alter case of case-insensitive attribute values.
+  quote: If the attribute is case insensitive, the server MAY alter case for a submitted value.
+  testable: true
+  ui: false
+  notes: SCIM service provider; optional
+- id: rfc7643-7-i
+  spec: RFC 7643
+  section: '7'
+  level: SHALL NOT
+  role: authorization_server
+  requirement: Never modify readOnly attributes via client requests.
+  quote: readOnly The attribute SHALL NOT be modified.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-7-j
+  spec: RFC 7643
+  section: '7'
+  level: SHALL NOT
+  role: authorization_server
+  requirement: Never update immutable attributes after they are set.
+  quote: The attribute SHALL NOT be updated.
+  testable: true
+  ui: false
+  notes: SCIM service provider; immutable
+- id: rfc7643-7-k
+  spec: RFC 7643
+  section: '7'
+  level: SHALL NOT
+  role: authorization_server
+  requirement: Never return writeOnly attribute values.
+  quote: Attribute values SHALL NOT be returned (e.g., because the value is a stored hash).
+  testable: true
+  ui: false
+  notes: SCIM service provider; writeOnly
+- id: rfc7643-7-l
+  spec: RFC 7643
+  section: '7'
+  level: MAY
+  role: authorization_server
+  requirement: May allow returned=never attributes to be used in filters.
+  quote: A service provider MAY allow attributes to be used in a search filter.
+  testable: true
+  ui: false
+  notes: SCIM service provider; optional
+- id: rfc7643-7-m
+  spec: RFC 7643
+  section: '7'
+  level: MAY
+  role: authorization_server
+  requirement: May reject uniqueness violations with 400 (RFC 7644 mandates 409 on create).
+  quote: A server MAY reject an invalid value based on uniqueness by returning HTTP response code 400 (Bad Request).
+  testable: true
+  ui: false
+  notes: SCIM service provider; conflicts with RFC 7644 3.3 (409 uniqueness); test against 7644
+- id: rfc7643-7-n
+  spec: RFC 7643
+  section: '7'
+  level: SHOULD
+  role: authorization_server
+  requirement: Enforce uniqueness=server attributes within the endpoint/tenant.
+  quote: No two resources on the same server SHOULD possess the same value.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-7-o
+  spec: RFC 7643
+  section: '7'
+  level: SHOULD
+  role: authorization_server
+  requirement: Keep uniqueness=global attribute values globally unique.
+  quote: No two resources on any server SHOULD possess the same value.
+  testable: true
+  ui: false
+  notes: SCIM service provider
+- id: rfc7643-9.2-a
+  spec: RFC 7643
+  section: '9.2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never store password values in cleartext.
+  quote: While the SCIM protocol uses cleartext passwords for value assignment and equality-testing purposes, password values MUST NOT be stored in cleartext form.
+  testable: false
+  ui: false
+  notes: SCIM service provider; deployment/storage
+- id: rfc7643-9.2-b
+  spec: RFC 7643
+  section: '9.2'
+  level: SHOULD
+  role: authorization_server
+  requirement: Protect credential storage per RFC 6819 5.1.4.1.
+  quote: Administrators should undertake industry best practices to protect the storage of credentials and in particular SHOULD follow recommendations outlined in Section 5.1.4.1 of [RFC6819].
+  testable: false
+  ui: false
+  notes: SCIM service provider; deployment

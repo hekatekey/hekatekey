@@ -1,0 +1,33 @@
+{
+  "description": "hekatekey OP, FAPI-CIBA, private_key_jwt, poll",
+  "alias": "hekatekey-ciba",
+  "server": {
+    "discoveryUrl": "https://hekatekey-ciba.test/.well-known/openid-configuration",
+    "allow_unexpected_metadata_fields": [
+      "authorization_grant_profiles_supported",
+      "access_token_signing_alg_values_supported",
+      "organization_parameter_supported",
+      "protected_resources"
+    ]
+  },
+  "client": {
+    "client_id": "filled-in-by-ciba-setup.sh",
+    "scope": "openid profile email",
+    "hint_type": "login_hint",
+    "hint_value": "conformance@hekatekey.test",
+    "acr_value": "urn:hekatekey:acr:1fa",
+    "jwks": "filled-in-by-ciba-setup.sh"
+  },
+  "client2": {
+    "client_id": "filled-in-by-ciba-setup.sh",
+    "scope": "openid profile email",
+    "acr_value": "urn:hekatekey:acr:1fa",
+    "jwks": "filled-in-by-ciba-setup.sh"
+  },
+  "mtls": "filled-in-by-ciba-setup.sh",
+  "mtls2": "filled-in-by-ciba-setup.sh",
+  "resource": {
+    "resourceUrl": "https://hekatekey-ciba.test/oauth/userinfo"
+  },
+  "automated_ciba_approval_url": "https://hekatekey-ciba.test/ciba-sim/approve?auth_req_id={auth_req_id}&action={action}"
+}

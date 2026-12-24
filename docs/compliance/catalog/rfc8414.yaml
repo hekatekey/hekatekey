@@ -1,0 +1,316 @@
+spec: RFC 8414
+title: OAuth 2.0 Authorization Server Metadata
+version: RFC 8414
+date: 2018-06
+source_url: https://www.rfc-editor.org/rfc/rfc8414.txt
+requirements:
+- id: rfc8414-2-a
+  spec: RFC 8414
+  section: '2'
+  level: REQUIRED
+  role: authorization_server
+  requirement: 'Publish issuer: an https URL with no query or fragment.'
+  quote: issuer REQUIRED. The authorization server's issuer identifier, which is a URL that uses the "https" scheme and has no query or fragment components.
+  testable: true
+  ui: false
+  notes: metadata document
+- id: rfc8414-2-b
+  spec: RFC 8414
+  section: '2'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Publish authorization_endpoint unless no grant uses it.
+  quote: This is REQUIRED unless no grant types are supported that use the authorization endpoint.
+  testable: true
+  ui: false
+  notes: metadata document
+- id: rfc8414-2-c
+  spec: RFC 8414
+  section: '2'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Publish token_endpoint unless only the implicit grant is supported.
+  quote: This is REQUIRED unless only the implicit grant type is supported.
+  testable: true
+  ui: false
+  notes: metadata document
+- id: rfc8414-2-d
+  spec: RFC 8414
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: jwks_uri, if present, uses the https scheme.
+  quote: This URL MUST use the "https" scheme.
+  testable: true
+  ui: false
+  notes: metadata document
+- id: rfc8414-2-e
+  spec: RFC 8414
+  section: '2'
+  level: REQUIRED
+  role: authorization_server
+  requirement: When jwks_uri exposes both signing and encryption keys, every key has a use parameter.
+  quote: When both signing and encryption keys are made available, a "use" (public key use) parameter value is REQUIRED for all keys in the referenced JWK Set to indicate each key's intended usage.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8414-2-f
+  spec: RFC 8414
+  section: '2'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Publish scopes_supported.
+  quote: scopes_supported RECOMMENDED. JSON array containing a list of the OAuth 2.0 [RFC6749] "scope" values that this authorization server supports.
+  testable: true
+  ui: false
+  notes: metadata document
+- id: rfc8414-2-g
+  spec: RFC 8414
+  section: '2'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Publish response_types_supported as a JSON array.
+  quote: response_types_supported REQUIRED. JSON array containing a list of the OAuth 2.0 "response_type" values that this authorization server supports.
+  testable: true
+  ui: false
+  notes: metadata document
+- id: rfc8414-2-h
+  spec: RFC 8414
+  section: '2'
+  level: OPTIONAL
+  role: authorization_server
+  requirement: Optionally publish registration_endpoint, response_modes_supported, grant_types_supported, token_endpoint_auth_methods_supported, service_documentation, ui_locales_supported, op_policy_uri, op_tos_uri, revocation_endpoint, introspection_endpoint and their auth-method metadata, code_challenge_methods_supported.
+  quote: registration_endpoint OPTIONAL. URL of the authorization server's OAuth 2.0 Dynamic Client Registration endpoint [RFC7591].
+  testable: true
+  ui: false
+  notes: record claimed optional features; check types (arrays/URLs) and consistency with actual behavior, e.g. grant_types_supported default [authorization_code, implicit] if omitted
+- id: rfc8414-2-i
+  spec: RFC 8414
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Include token_endpoint_auth_signing_alg_values_supported when private_key_jwt or client_secret_jwt is advertised.
+  quote: This metadata entry MUST be present if either of these authentication methods are specified in the "token_endpoint_auth_methods_supported" entry.
+  testable: true
+  ui: false
+  notes: metadata document
+- id: rfc8414-2-j
+  spec: RFC 8414
+  section: '2'
+  level: SHOULD
+  role: authorization_server
+  requirement: Support RS256 for token endpoint JWT client authentication.
+  quote: Servers SHOULD support "RS256".
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8414-2-k
+  spec: RFC 8414
+  section: '2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: token_endpoint_auth_signing_alg_values_supported must not contain none.
+  quote: The value "none" MUST NOT be used.
+  testable: true
+  ui: false
+  notes: token_endpoint_auth_signing_alg_values_supported
+- id: rfc8414-2-l
+  spec: RFC 8414
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Include revocation_endpoint_auth_signing_alg_values_supported when JWT auth methods are advertised for revocation.
+  quote: This metadata entry MUST be present if either of these authentication methods are specified in the "revocation_endpoint_auth_methods_supported" entry.
+  testable: true
+  ui: false
+  notes: metadata document
+- id: rfc8414-2-m
+  spec: RFC 8414
+  section: '2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: revocation_endpoint_auth_signing_alg_values_supported must not contain none.
+  quote: The value "none" MUST NOT be used.
+  testable: true
+  ui: false
+  notes: revocation_endpoint_auth_signing_alg_values_supported
+- id: rfc8414-2-n
+  spec: RFC 8414
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Include introspection_endpoint_auth_signing_alg_values_supported when JWT auth methods are advertised for introspection.
+  quote: This metadata entry MUST be present if either of these authentication methods are specified in the "introspection_endpoint_auth_methods_supported" entry.
+  testable: true
+  ui: false
+  notes: metadata document
+- id: rfc8414-2-o
+  spec: RFC 8414
+  section: '2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: introspection_endpoint_auth_signing_alg_values_supported must not contain none.
+  quote: The value "none" MUST NOT be used.
+  testable: true
+  ui: false
+  notes: introspection_endpoint_auth_signing_alg_values_supported
+- id: rfc8414-2-p
+  spec: RFC 8414
+  section: '2'
+  level: SHOULD
+  role: authorization_server
+  requirement: Registration process displays op_policy_uri / op_tos_uri to the person registering the client.
+  quote: The registration process SHOULD display this URL to the person registering the client if it is given.
+  testable: false
+  ui: true
+  notes: UI/policy
+- id: rfc8414-2-q
+  spec: RFC 8414
+  section: '2'
+  level: MAY
+  role: authorization_server
+  requirement: Optionally publish additional metadata parameters (e.g. OIDC Discovery ones).
+  quote: Additional authorization server metadata parameters MAY also be used.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc8414-2.1-a
+  spec: RFC 8414
+  section: '2.1'
+  level: MAY
+  role: authorization_server
+  requirement: Optionally provide signed_metadata JWT.
+  quote: In addition to JSON elements, metadata values MAY also be provided as a "signed_metadata" value, which is a JSON Web Token (JWT) [JWT] that asserts metadata values about the authorization server as a bundle.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc8414-2.1-b
+  spec: RFC 8414
+  section: '2.1'
+  level: MUST
+  role: jwt_issuer
+  requirement: signed_metadata is signed or MACed with JWS and contains iss.
+  quote: The signed metadata MUST be digitally signed or MACed using JSON Web Signature (JWS) [JWS] and MUST contain an "iss" (issuer) claim denoting the party attesting to the claims in the signed metadata.
+  testable: true
+  ui: false
+  notes: only if signed_metadata supported
+- id: rfc8414-2.1-c
+  spec: RFC 8414
+  section: '2.1'
+  level: SHOULD NOT
+  role: jwt_issuer
+  requirement: signed_metadata JWT does not contain a signed_metadata claim.
+  quote: A "signed_metadata" metadata value SHOULD NOT appear as a claim in the JWT.
+  testable: true
+  ui: false
+  notes: only if signed_metadata supported
+- id: rfc8414-3-a
+  spec: RFC 8414
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Serve metadata at issuer host + /.well-known/oauth-authorization-server (+ issuer path).
+  quote: Authorization servers supporting metadata MUST make a JSON document containing metadata as specified in Section 2 available at a path formed by inserting a well-known URI string into the authorization server's issuer identifier between the host component and the path component, if any.
+  testable: true
+  ui: false
+  notes: path-inserted form, distinct from OIDC appended form
+- id: rfc8414-3-b
+  spec: RFC 8414
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Metadata URL uses the https scheme.
+  quote: This path MUST use the "https" scheme.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8414-3-c
+  spec: RFC 8414
+  section: '3'
+  level: MUST
+  role: authorization_server
+  requirement: Use a well-known suffix registered in IANA Well-Known URIs.
+  quote: The well-known URI suffix used MUST be registered in the IANA "Well-Known URIs" registry [IANA.well-known].
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8414-3-d
+  spec: RFC 8414
+  section: '3'
+  level: MAY
+  role: authorization_server
+  requirement: Optionally publish metadata at multiple well-known locations (e.g. openid-configuration).
+  quote: The same authorization server MAY choose to publish its metadata at multiple well-known locations derived from its issuer identifier
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc8414-3.1-a
+  spec: RFC 8414
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: Serve the metadata via HTTP GET.
+  quote: An authorization server metadata document MUST be queried using an HTTP "GET" request at the previously specified path.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8414-3.1-b
+  spec: RFC 8414
+  section: '3.1'
+  level: MUST
+  role: authorization_server
+  requirement: For issuers with a path, serve metadata at /.well-known/oauth-authorization-server/<path> with any terminating slash removed.
+  quote: If the issuer identifier value contains a path component, any terminating "/" MUST be removed before inserting "/.well-known/" and the well-known URI suffix between the host component and the path component.
+  testable: true
+  ui: false
+  notes: multi-tenant issuers
+- id: rfc8414-3.2-a
+  spec: RFC 8414
+  section: '3.2'
+  level: MUST
+  role: authorization_server
+  requirement: Successful metadata response is 200 OK with application/json JSON object.
+  quote: A successful response MUST use the 200 OK HTTP status code and return a JSON object using the "application/json" content type that contains a set of claims as its members that are a subset of the metadata values defined in Section 2.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc8414-3.2-b
+  spec: RFC 8414
+  section: '3.2'
+  level: MUST
+  role: authorization_server
+  requirement: Omit multi-valued claims with zero elements.
+  quote: Claims with zero elements MUST be omitted from the response.
+  testable: true
+  ui: false
+  notes: no empty arrays
+- id: rfc8414-3.3-a
+  spec: RFC 8414
+  section: '3.3'
+  level: MUST
+  role: authorization_server
+  requirement: Returned issuer is identical to the issuer used to build the metadata URL.
+  quote: The "issuer" value returned MUST be identical to the authorization server's issuer identifier value into which the well-known URI string was inserted to create the URL used to retrieve the metadata.
+  testable: true
+  ui: false
+  notes: exact string match incl. trailing slash
+- id: rfc8414-6.1-a
+  spec: RFC 8414
+  section: '6.1'
+  level: MUST
+  role: authorization_server
+  requirement: Support TLS; support TLS 1.2.
+  quote: The authorization server MUST support TLS version 1.2 [RFC5246] and MAY support additional TLS mechanisms meeting its security requirements.
+  testable: true
+  ui: false
+  notes: TLS probe; partly deployment
+- id: rfc8414-6.1-b
+  spec: RFC 8414
+  section: '6.1'
+  level: MUST
+  role: authorization_server
+  requirement: Apply confidentiality protection with TLS ciphersuites that provide confidentiality and integrity.
+  quote: To protect against information disclosure and tampering, confidentiality protection MUST be applied using TLS with a ciphersuite that provides confidentiality and integrity protection.
+  testable: false
+  ui: false
+  notes: deployment

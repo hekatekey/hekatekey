@@ -1,0 +1,76 @@
+spec: RFC 9207
+title: OAuth 2.0 Authorization Server Issuer Identification
+version: RFC 9207
+date: 2022-03
+source_url: https://www.rfc-editor.org/rfc/rfc9207.txt
+requirements:
+- id: rfc9207-2-a
+  spec: RFC 9207
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Include the iss parameter in every authorization response, including error responses (when feature supported).
+  quote: In authorization responses to the client, including error responses, an authorization server supporting this specification MUST indicate its identity by including the iss parameter in the response.
+  testable: true
+  ui: true
+  notes: Only if RFC 9207 supported; recommended by RFC 9700/OAuth 2.1. Test both success redirect and error redirect (e.g. access_denied).
+- id: rfc9207-2-b
+  spec: RFC 9207
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: The iss value must be an https URL with no query or fragment component.
+  quote: Its value MUST be a URL that uses the "https" scheme without any query or fragment components.
+  testable: true
+  ui: true
+  notes: ''
+- id: rfc9207-2.3-a
+  spec: RFC 9207
+  section: '2.3'
+  level: MUST
+  role: authorization_server
+  requirement: Provide the issuer identifier to clients so they can validate iss.
+  quote: Authorization servers supporting this specification MUST provide their issuer identifier to enable clients to validate the iss parameter effectively.
+  testable: true
+  ui: false
+  notes: Satisfied via RFC 8414 metadata issuer.
+- id: rfc9207-2.3-b
+  spec: RFC 9207
+  section: '2.3'
+  level: MUST
+  role: authorization_server
+  requirement: The metadata issuer value must be identical to the iss authorization-response parameter.
+  quote: The issuer identifier included in the server's metadata value issuer MUST be identical to the iss parameter's value.
+  testable: true
+  ui: true
+  notes: Only if RFC 8414 metadata published.
+- id: rfc9207-2.3-c
+  spec: RFC 9207
+  section: '2.3'
+  level: MUST
+  role: authorization_server
+  requirement: Advertise authorization_response_iss_parameter_supported=true in AS metadata.
+  quote: The server MUST indicate its support for the iss parameter by setting the metadata parameter authorization_response_iss_parameter_supported, defined in Section 3, to true.
+  testable: true
+  ui: false
+  notes: Only if RFC 8414 metadata published.
+- id: rfc9207-2.3-d
+  spec: RFC 9207
+  section: '2.3'
+  level: MAY
+  role: authorization_server
+  requirement: May provide the issuer identifier through other out-of-scope mechanisms.
+  quote: Authorization servers MAY additionally provide the issuer identifier to clients by any other mechanism, which is outside of the scope of this specification.
+  testable: false
+  ui: false
+  notes: Optional; informational.
+- id: rfc9207-2.4-a
+  spec: RFC 9207
+  section: '2.4'
+  level: MUST
+  role: openid_provider
+  requirement: When an ID Token is returned from the authorization endpoint, the iss parameter must equal the ID Token iss claim.
+  quote: In OpenID Connect [OIDC.Core] flows where an ID Token is returned from the authorization endpoint, the value in the iss parameter MUST always be identical to the iss claim in the ID Token.
+  testable: true
+  ui: true
+  notes: Only for hybrid/implicit OIDC response types returning id_token from authorization endpoint (hybrid only under OAuth 2.1).

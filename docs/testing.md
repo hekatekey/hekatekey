@@ -1,0 +1,71 @@
+# Testing
+
+```sh
+createdb hekatekey_test
+export HEKATEKEY_TEST_DATABASE_URL=postgres://localhost/hekatekey_test
+cargo test --workspace
+```
+
+Database tests create and drop their own scratch databases next to
+`hekatekey_test` and are skipped when the variable is unset. It is read by
+the tests only; the server reads no environment.
+
+## CLI & binary tests
+
+- `crates/hekatekey/tests/cli.rs` starts the `hekatekey` binary, verifying
+  `init`, `serve`, and `openapi --check` against PostgreSQL.
+
+## Compliance coverage
+
+Every normative requirement of a claimed specification is covered by a test
+tagged `// req: <id>` or waived with a reason in
+`docs/compliance/claims.yaml`:
+
+```sh
+python3 scripts/rfc_coverage.py --root .
+```
+
+## The hosted pages in a browser
+
+`crates/hekatekey-server/tests/browser_e2e.rs` drives a real headless Chrome
+through the hosted pages over the DevTools protocol — the authorization
+endpoint's sign-in (and a wrong password), consent and declining it, the second factor,
+the organization picker, `prompt=none`, `prompt=login`, `max_age=0`, the
+error page for an unregistered redirect URI, `response_mode=form_post` (its
+script runs under the page's CSP nonce), and an organization's theme and
+custom stylesheet, light and dark; and the device verification and
+backchannel approval pages end to end. The client is a loopback callback
+server inside the test.
+
+It is behind the `browser-tests` feature (it pulls in `chromiumoxide`) and
+needs Chrome or Chromium installed; chromiumoxide finds it in the usual
+places, or set `CHROME` to its path:
+
+```sh
+cargo test -p hekatekey-server --features browser-tests --test browser_e2e
+```
+
+It also signs out through the end-session endpoint: the confirmation, the
+front-channel page loading the RP's logout iframe before returning to it,
+the signed-out page, an unverifiable request, and "stay signed in".
+An RP page on another loopback port frames the `check_session_iframe` and
+checks its answers (`unchanged`, `changed` after a tampered state or a
+sign-out, `error` for a malformed message or another origin).
+
+Each page the browser sees is saved to `target/ui-screenshots/` (in the
+workspace, whatever `CARGO_TARGET_DIR` says): `01-login.png` to
+`09-themed-login-dark.png` for the authorization endpoint's pages,
+`10-logout-confirm.png` to `14-logout-cancelled.png` for sign-out,
+`30-device-code.png` to `36-device-code-pt-br.png` for the device
+verification page (RFC 8628: entering a code, a wrong one, the consent with
+the device warning and authorization details, the outcome, a code from
+`verification_uri_complete`, declining, Portuguese), and
+`40-approve-sign-in.png` to `44-approve-declined-dark.png` for a
+backchannel (CIBA) approval an agent asked for (sign-in, the approval page
+with the binding message and the payment it asks for, approving, and
+declining in dark mode). CI runs the same tests in the `browser` job and
+keeps the screenshots as an artifact.
+
+## OpenID conformance suite
+
+See `conformance/README.md`.

@@ -1,0 +1,529 @@
+//! Brute-force protection and the security audit trail for the sign-in
+//! routes: per-account lockout, a per-source rate limit that fails closed,
+//! the client address those two need, and one place that writes audit
+//! events.
+//!
+//! The rules live in `hekatekey-identity` (`lockout`, `rate_limit`, `audit`)
+//! and the storage in `hekatekey-postgres`; this module decides how
+//! an HTTP request maps onto them and what a caller is told.
+//!
+//! **What a caller is told.** A locked account answers exactly like a wrong
+//! password and exactly like an unknown email — same status, same body, and
+//! the same Argon2 cost, because the password is checked whether or not the
+//! account is locked (see [`check_password`]). Anything else would turn the
+//! lockout into an oracle for which emails have accounts. The per-source
+//! limit, by contrast, is about the caller and not about any account, so it
+//! answers honestly: 429 with `Retry-After`.
+//!
+//! **Where the client address comes from:** [`super::client_ip`] — the TCP
+//! peer, unless it is one of the deployment's own proxies
+//! ([`LoginHardeningConfig::trusted_proxies`], empty by default).
+//!
+//! **Configuration** is a plain [`LoginHardeningConfig`], built from the
+//! settings documents in the database (see [`crate::settings`]); lockout,
+//! rate limit and trusted proxies are deployment-wide, the MFA challenge
+//! lifetime may be overridden per organization.
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use axum::extract::{ConnectInfo, FromRequestParts};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use chrono::{Duration, Utc};
+use hekatekey_identity::audit::{AuditEventType, AuditStore, NewAuditEvent};
+use hekatekey_identity::credential::{Authenticator, PasswordAuthenticator};
+use hekatekey_identity::lockout::{is_locked, LockoutPolicy, LockoutStore};
+use hekatekey_identity::mfa_challenge::DEFAULT_MFA_CHALLENGE_TTL_SECS;
+use hekatekey_identity::org_store::{OrganizationStore, User};
+use hekatekey_identity::rate_limit::{check_rate_limit, RateLimitPolicy, RateLimitStore};
+use hekatekey_postgres::{
+    PgAuditStore, PgLockoutStore, PgMfaChallengeStore, PgMfaStore, PgRateLimitStore,
+};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::client_ip::{client_ip, TrustedProxies};
+use super::HekatekeyState;
+use crate::{internal_error, ApiError, ErrorResponse};
+
+/// Every this many rate-limit hits, expired counters and challenges are
+/// swept in the background. Correctness never depends on it.
+const PURGE_EVERY_N_HITS: u64 = 500;
+
+/// The one message every failed sign-in gets, whatever the reason.
+pub(crate) const WRONG_CREDENTIALS: &str = "wrong email or password";
+
+/// Settings for this module. Every field has a sensible [`Default`]; the
+/// running values come from [`crate::settings`].
+#[derive(Debug, Clone)]
+pub struct LoginHardeningConfig {
+    /// When an account locks and for how long (5 failures within 30
+    /// minutes lock it for 15, by default).
+    pub lockout: LockoutPolicy,
+    /// Per client address, per endpoint (30 requests per 5 minutes by
+    /// default).
+    pub rate_limit: RateLimitPolicy,
+    /// The deployment's own reverse proxies, whose forwarded header is
+    /// believed (empty by default: the TCP peer, always).
+    pub trusted_proxies: TrustedProxies,
+    /// How long a sign-in waits for its second factor (5 minutes).
+    pub mfa_challenge_ttl: Duration,
+    /// The name an authenticator app shows above the account.
+    pub totp_issuer: String,
+}
+
+impl Default for LoginHardeningConfig {
+    fn default() -> Self {
+        LoginHardeningConfig {
+            lockout: LockoutPolicy::default(),
+            rate_limit: RateLimitPolicy {
+                max_requests: 30,
+                window: Duration::seconds(300),
+            },
+            trusted_proxies: TrustedProxies::default(),
+            mfa_challenge_ttl: Duration::seconds(DEFAULT_MFA_CHALLENGE_TTL_SECS),
+            totp_issuer: "Hekatekey".to_string(),
+        }
+    }
+}
+
+/// The stores this module and the MFA routes use.
+pub struct LoginHardening {
+    pub(crate) lockouts: PgLockoutStore,
+    pub(crate) rate_limits: Arc<PgRateLimitStore>,
+    pub(crate) audit: PgAuditStore,
+    pub(crate) mfa: PgMfaStore,
+    pub(crate) challenges: Arc<PgMfaChallengeStore>,
+    hits: AtomicU64,
+}
+
+impl LoginHardening {
+    pub fn new(pool: PgPool) -> Self {
+        LoginHardening {
+            lockouts: PgLockoutStore::new(pool.clone()),
+            rate_limits: Arc::new(PgRateLimitStore::new(pool.clone())),
+            audit: PgAuditStore::new(pool.clone()),
+            mfa: PgMfaStore::new(pool.clone()),
+            challenges: Arc::new(PgMfaChallengeStore::new(pool)),
+            hits: AtomicU64::new(0),
+        }
+    }
+}
+
+// ── client address ───────────────────────────────────────────────────────
+
+/// The rate-limit bucket for an address: IPv4 as is, IPv6 by its /64 — a
+/// single IPv6 subscriber is routinely handed a whole /64, so counting
+/// per address would give one attacker 2^64 separate allowances.
+pub fn rate_limit_bucket(ip: Option<IpAddr>) -> String {
+    match ip.map(|ip| ip.to_canonical()) {
+        None => "unknown".to_string(),
+        Some(IpAddr::V4(v4)) => v4.to_string(),
+        Some(IpAddr::V6(v6)) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+    }
+}
+
+/// Where a request came from: the client address (per
+/// [`super::client_ip::client_ip`]) and its `User-Agent`, for rate limits
+/// and audit events. `ip` is `None` only when the server was not started
+/// with connect info (`into_make_service_with_connect_info`); rate limits
+/// then share one bucket.
+#[derive(Debug, Clone, Default)]
+pub struct ClientContext {
+    pub ip: Option<IpAddr>,
+    pub user_agent: Option<String>,
+}
+
+impl ClientContext {
+    pub(crate) fn ip_string(&self) -> Option<String> {
+        self.ip.map(|ip| ip.to_canonical().to_string())
+    }
+
+    /// Start an audit event carrying this request's address and agent.
+    pub(crate) fn event(&self, event_type: AuditEventType) -> NewAuditEvent {
+        NewAuditEvent::new(event_type)
+            .ip(self.ip_string())
+            .user_agent(self.user_agent.clone())
+    }
+}
+
+impl FromRequestParts<HekatekeyState> for ClientContext {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &HekatekeyState,
+    ) -> Result<Self, ApiError> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(peer)| *peer);
+        let ip = match peer {
+            Some(peer) => {
+                let settings = state.global_settings().await?;
+                Some(client_ip(
+                    peer,
+                    &parts.headers,
+                    &settings.hardening.trusted_proxies,
+                ))
+            }
+            None => None,
+        };
+        let user_agent = parts
+            .headers
+            .get(header::USER_AGENT)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        Ok(ClientContext { ip, user_agent })
+    }
+}
+
+// ── rate limit ───────────────────────────────────────────────────────────
+
+/// Count this request against `scope` for the client's address and refuse
+/// it when over the limit — or when the count could not be taken at all.
+///
+/// **Fails closed.** A store error answers 503 and is logged; it never lets
+/// the request through. See `hekatekey_identity::rate_limit`'s module doc
+/// comment for why.
+///
+/// `Some` is the finished refusal (429 with `Retry-After` and
+/// `X-RateLimit-*`, or 503), for the handler to return as is; `None` lets
+/// the request proceed.
+pub(crate) async fn enforce_rate_limit(
+    auth: &HekatekeyState,
+    scope: &'static str,
+    client: &ClientContext,
+) -> Option<Response> {
+    let policy = match auth.global_settings().await {
+        Ok(settings) => settings.hardening.rate_limit,
+        Err(rejection) => return Some(rejection.into_response()),
+    };
+    enforce_rate_limit_with(auth, scope, client, policy).await
+}
+
+/// [`enforce_rate_limit`] with the `oauthRateLimit` policy — for the token,
+/// introspection and revocation endpoints (RFC 7009 §5, RFC 6749 §10.10:
+/// the same denial-of-service countermeasures on each).
+pub(crate) async fn enforce_oauth_rate_limit(
+    auth: &HekatekeyState,
+    scope: &'static str,
+    client: &ClientContext,
+) -> Option<Response> {
+    let policy = match auth.global_settings().await {
+        Ok(settings) => settings.oauth_rate_limit,
+        Err(rejection) => return Some(rejection.into_response()),
+    };
+    enforce_rate_limit_with(auth, scope, client, policy).await
+}
+
+/// [`enforce_rate_limit`] with its own `policy` — for a limit of a
+/// feature's own (the device page's user-code attempts).
+pub(crate) async fn enforce_rate_limit_policy(
+    auth: &HekatekeyState,
+    scope: &'static str,
+    client: &ClientContext,
+    policy: RateLimitPolicy,
+) -> Option<Response> {
+    enforce_rate_limit_with(auth, scope, client, policy).await
+}
+
+async fn enforce_rate_limit_with(
+    auth: &HekatekeyState,
+    scope: &'static str,
+    client: &ClientContext,
+    policy: RateLimitPolicy,
+) -> Option<Response> {
+    let hardening = &auth.hardening;
+    let key = format!("{scope}:{}", rate_limit_bucket(client.ip));
+    if client.ip.is_none() {
+        tracing::warn!(
+            scope,
+            "no client address for a rate-limited route; every such request shares one bucket \
+             (serve with into_make_service_with_connect_info)"
+        );
+    }
+    maybe_purge(hardening);
+    let decision = match check_rate_limit(hardening.rate_limits.as_ref(), &key, &policy, Utc::now())
+        .await
+    {
+        Ok(decision) => decision,
+        Err(e) => {
+            tracing::error!(error = %e, scope, "rate limiter unavailable; refusing the request");
+            let mut response = (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: "sign-in is temporarily unavailable; try again shortly".to_string(),
+                }),
+            )
+                .into_response();
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+            return Some(response);
+        }
+    };
+    if decision.allowed {
+        return None;
+    }
+    // One audit row per source per window (the first refusal), not one per
+    // refused request: a flood must not become a flood of audit writes.
+    if decision.count == policy.max_requests.saturating_add(1) {
+        record(
+            auth,
+            client
+                .event(AuditEventType::RateLimited)
+                .metadata(serde_json::json!({ "scope": scope, "limit": decision.limit })),
+        )
+        .await;
+    }
+    let mut response = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(ErrorResponse {
+            error: "too many requests; try again later".to_string(),
+        }),
+    )
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::RETRY_AFTER,
+        HeaderValue::from(decision.retry_after_secs),
+    );
+    headers.insert("x-ratelimit-limit", HeaderValue::from(decision.limit));
+    headers.insert(
+        "x-ratelimit-remaining",
+        HeaderValue::from(decision.remaining),
+    );
+    headers.insert(
+        "x-ratelimit-reset",
+        HeaderValue::from(decision.reset_at.timestamp()),
+    );
+    Some(response)
+}
+
+fn maybe_purge(hardening: &LoginHardening) {
+    if hardening.hits.fetch_add(1, Ordering::Relaxed) % PURGE_EVERY_N_HITS != PURGE_EVERY_N_HITS - 1
+    {
+        return;
+    }
+    let rate_limits = hardening.rate_limits.clone();
+    let challenges = hardening.challenges.clone();
+    tokio::spawn(async move {
+        let now = Utc::now();
+        if let Err(e) = rate_limits.purge_expired(now).await {
+            tracing::warn!(error = %e, "purging expired rate-limit counters");
+        }
+        if let Err(e) = challenges.purge_expired(now - Duration::hours(1)).await {
+            tracing::warn!(error = %e, "purging expired MFA challenges");
+        }
+    });
+}
+
+// ── audit ────────────────────────────────────────────────────────────────
+
+/// Write one audit event. A failed write is logged at error level and does
+/// not fail the request: refusing sign-ins because the audit table is
+/// unwritable would make an audit outage a sign-in outage, and the
+/// structured log line still carries the event.
+pub(crate) async fn record(auth: &HekatekeyState, event: NewAuditEvent) {
+    let event_type = event.event_type.as_str();
+    if let Err(e) = auth.hardening.audit.record(event).await {
+        tracing::error!(error = %e, event_type, "could not write an audit event");
+    }
+}
+
+// ── lockout ──────────────────────────────────────────────────────────────
+
+/// Count a failed credential check (password or second factor) against
+/// `user_id`, and record `locked_out` when this one locked the account.
+/// Errors are logged, not returned: the caller is already answering "no".
+pub(crate) async fn record_credential_failure(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Option<Uuid>,
+    client: &ClientContext,
+) {
+    let hardening = &auth.hardening;
+    let policy = match auth.global_settings().await {
+        Ok(settings) => settings.hardening.lockout,
+        Err(_) => {
+            tracing::warn!(
+                "settings unavailable; counting the failure under the default lockout policy"
+            );
+            LockoutPolicy::default()
+        }
+    };
+    match hardening
+        .lockouts
+        .record_failed_attempt(user_id, &policy, Utc::now())
+        .await
+    {
+        Ok(outcome) if outcome.newly_locked => {
+            tracing::warn!(%user_id, "account locked after repeated failed sign-in attempts");
+            record(
+                auth,
+                client
+                    .event(AuditEventType::LockedOut)
+                    .maybe_org(org_id)
+                    .target_user(user_id)
+                    .metadata(serde_json::json!({
+                        "attempts": outcome.state.failed_attempts,
+                        "lockedUntil": outcome.state.locked_until,
+                    })),
+            )
+            .await;
+        }
+        Ok(_) => {}
+        Err(e) => tracing::error!(error = %e, %user_id, "could not count a failed sign-in"),
+    }
+}
+
+/// Whether `user_id` is locked right now. A store error is an error (500),
+/// not "unlocked".
+pub(crate) async fn is_account_locked(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+) -> Result<bool, ApiError> {
+    let state = auth
+        .hardening
+        .lockouts
+        .get_lockout_state(user_id)
+        .await
+        .map_err(|e| internal_error("reading the account lockout", e))?;
+    Ok(is_locked(&state, Utc::now()))
+}
+
+/// Forget failed attempts after a completed sign-in. Logged, not returned:
+/// the user has proven who they are, and a stale counter only costs them.
+pub(crate) async fn clear_failures(auth: &HekatekeyState, user_id: Uuid) {
+    if let Err(e) = auth.hardening.lockouts.clear(user_id).await {
+        tracing::warn!(error = %e, %user_id, "could not clear failed sign-in attempts");
+    }
+}
+
+pub(crate) fn wrong_credentials() -> ApiError {
+    ApiError::new(StatusCode::UNAUTHORIZED, WRONG_CREDENTIALS.to_string())
+}
+
+/// The password half of a sign-in, with the lockout applied. `Some(user)`
+/// only when the password is right AND the account is not locked; every
+/// failure is `None` and the caller answers [`wrong_credentials`].
+///
+/// Constant work with respect to what failed: the account is looked up and
+/// its lockout read whether or not the email matched anyone (an unknown
+/// email reads the nil id's state, which never exists), and the password is
+/// checked — one Argon2 verification, against a dummy hash for an unknown
+/// email — whether or not the account is locked. The only extra work on
+/// the known-account path is the failure write, a single-row upsert that is
+/// small against the Argon2 cost.
+pub(crate) async fn check_password(
+    auth: &HekatekeyState,
+    email: &str,
+    password: &str,
+    client: &ClientContext,
+) -> Result<Option<User>, ApiError> {
+    let known = auth.orgs.get_user_by_email(email).await.ok();
+    let known_id = known.as_ref().map(|user| user.user_id);
+    let locked = is_account_locked(auth, known_id.unwrap_or(Uuid::nil())).await?;
+
+    let authenticator = PasswordAuthenticator::new(auth.orgs.clone(), auth.credentials.clone());
+    let verified = authenticator.authenticate(email, password).await.ok();
+
+    match (verified, locked) {
+        (Some(user), false) => Ok(Some(user)),
+        (verified, true) => {
+            record(
+                auth,
+                client
+                    .event(AuditEventType::LoginFailed)
+                    .maybe_target_user(known_id)
+                    .metadata(serde_json::json!({
+                        "reason": "locked",
+                        "credentialsMatched": verified.is_some(),
+                    })),
+            )
+            .await;
+            Ok(None)
+        }
+        (None, false) => {
+            if let Some(user_id) = known_id {
+                record_credential_failure(auth, user_id, None, client).await;
+            }
+            record(
+                auth,
+                client
+                    .event(AuditEventType::LoginFailed)
+                    .maybe_target_user(known_id)
+                    .metadata(serde_json::json!({
+                        "reason": if known_id.is_some() { "invalid_password" } else { "unknown_account" },
+                    })),
+            )
+            .await;
+            Ok(None)
+        }
+    }
+}
+
+/// Record a completed sign-in: clears the failure count and writes
+/// `login_succeeded`. `method` is `password`, `totp` or `backup_code`.
+pub(crate) async fn record_sign_in(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Uuid,
+    client: &ClientContext,
+    method: &'static str,
+) {
+    clear_failures(auth, user_id).await;
+    record(
+        auth,
+        client
+            .event(AuditEventType::LoginSucceeded)
+            .org(org_id)
+            .actor_user(user_id)
+            .metadata(serde_json::json!({ "method": method })),
+    )
+    .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn ipv6_is_bucketed_by_its_64_and_mapped_ipv4_by_the_ipv4() {
+        let a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:bbbb::2".parse().unwrap();
+        let c: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(rate_limit_bucket(Some(a)), rate_limit_bucket(Some(b)));
+        assert_ne!(rate_limit_bucket(Some(a)), rate_limit_bucket(Some(c)));
+        let mapped = IpAddr::V6(Ipv4Addr::new(203, 0, 113, 7).to_ipv6_mapped());
+        assert_eq!(rate_limit_bucket(Some(mapped)), "203.0.113.7");
+        assert_eq!(rate_limit_bucket(None), "unknown");
+        assert_eq!(
+            rate_limit_bucket(Some(IpAddr::V6(Ipv6Addr::LOCALHOST))),
+            "0:0:0:0::/64"
+        );
+    }
+
+    #[test]
+    fn defaults_match_the_documented_policy() {
+        let config = LoginHardeningConfig::default();
+        assert_eq!(config.lockout, LockoutPolicy::default());
+        assert_eq!(config.rate_limit.max_requests, 30);
+        assert_eq!(config.rate_limit.window, Duration::seconds(300));
+        assert!(
+            config.trusted_proxies.is_empty(),
+            "the peer, unless told otherwise"
+        );
+        assert_eq!(config.mfa_challenge_ttl, Duration::minutes(5));
+        assert_eq!(config.totp_issuer, "Hekatekey");
+    }
+}

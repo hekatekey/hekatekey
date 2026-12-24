@@ -1,0 +1,270 @@
+<p align="center">
+  <img src="assets/logo.png" alt="Hekatekey" width="280" />
+</p>
+
+<p align="center">
+  <strong>Post-quantum open-source identity &amp; authentication server in Rust.</strong><br/>
+  Single binary, backed by PostgreSQL: OAuth 2.1, OpenID Connect, FAPI 2.0, SCIM 2.0, SSF/CAEP, DPoP, mTLS, ML-DSA-65/87 (FIPS 204), ML-KEM-768 hybrid sealing (FIPS 203), and TLS 1.3 PQC via AWS-LC.
+</p>
+
+<p align="center">
+  <a href="https://hekatekey.dev/"><img src="https://img.shields.io/badge/site-hekatekey.dev-1f3f8f?style=flat-square" alt="Website" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-111111?style=flat-square" alt="Apache-2.0" /></a>
+  <a href="docs/compliance/oidf-results"><img src="https://img.shields.io/badge/OIDF%20conformance-815%20runs%20%C2%B7%200%20failed-1f3f8f?style=flat-square" alt="OIDF Conformance" /></a>
+  <a href="https://github.com/hekatekey/hekatekey/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/hekatekey/hekatekey/ci.yml?branch=main&style=flat-square&color=111111&label=CI" alt="CI" /></a>
+</p>
+
+---
+
+# Hekatekey
+
+**A Keycloak-compatible identity server, post-quantum by default, written in Rust.**
+
+- **Keycloak-compatible.** Keycloak's realm URLs (`/realms/{realm}/protocol/openid-connect/*`),
+  realm-export import, the Admin REST API surface used by common clients and
+  `keycloak-js` all work against Hekatekey. Migrating is meant to be a
+  configuration change, not a rewrite: see
+  [docs/migrating-from-keycloak.md](docs/migrating-from-keycloak.md).
+- **Post-quantum by default.** Tokens are signed with ML-DSA-65 (FIPS 204);
+  root keys are sealed with hybrid ML-KEM-768 (FIPS 203); TLS 1.3 offers
+  `X25519MLKEM768`. Classical algorithms remain available per client.
+- **Rust, one binary, PostgreSQL.** OAuth 2.1, OpenID Connect, FAPI 2.0,
+  CIBA, Device Flow, RAR, SCIM 2.0, Shared Signals (SSF/CAEP), DPoP and mTLS
+  in a single `hekatekey` binary.
+- **Open stack.** Apache-2.0, no open-core split, no proprietary dependency;
+  PostgreSQL is the only required service. Active/active deployment is a
+  design goal.
+
+## Status
+
+Hekatekey is pre-1.0 and not yet published to crates.io. Keycloak parity is
+tracked honestly, feature by feature, in
+[docs/keycloak-parity.md](docs/keycloak-parity.md): read it before planning a
+migration. Report security issues privately (see [SECURITY.md](SECURITY.md)).
+
+Licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`).
+
+- **Website:** [https://hekatekey.dev/](https://hekatekey.dev/)
+- **OIDF Conformance:** 0 failures across **815** OpenID Foundation conformance suite runs (OIDC OP, Logout, FAPI 2.0, FAPI-CIBA, and SSF/CAEP)
+- **Cryptographic Stack:** `aws-lc-rs` for every JWS algorithm (ML-DSA-65/87, RSA, ECDSA, Ed25519, HMAC) and TLS 1.3 hybrid `X25519MLKEM768`; `ML-DSA-65` (FIPS 204, `kty: "AKP"`) is the default token signature; RustCrypto `ml-kem` for hybrid `ML-KEM-768` + Argon2id + AES-256-GCM root-key sealing (FIPS 203).
+
+## Post-Quantum Cryptography
+
+What is post-quantum in Hekatekey, and what is not:
+
+- **Tokens are signed with ML-DSA-65 by default (FIPS 204).** A fresh
+  install signs access tokens, ID tokens, JARM responses, back-channel logout
+  tokens and JWT introspection responses with `ML-DSA-65`
+  (`draft-ietf-jose-pqc-algorithms`, `kty: "AKP"` JWKs in
+  `/.well-known/jwks.json`). Discovery lists ML-DSA first in every
+  `*_signing_alg_values_supported`. `ML-DSA-87`, `ES256`, `PS256` and
+  `RS256` keys are published and rotated alongside.
+- **Classical opt-out, per client or globally.** Many JOSE libraries cannot
+  verify ML-DSA yet. A relying party that cannot registers
+  `id_token_signed_response_alg` (and `authorization_`,
+  `introspection_`, `userinfo_signed_response_alg`) as `ES256`, `PS256` or
+  `RS256`; a deployment can change the defaults with `tokens.signingAlgorithm`
+  (access tokens) and `tokens.responseSigningAlgorithm` (everything else).
+  This deliberately departs from OpenID Connect Registration §2 and RFC 9701
+  §6, which name RS256 as the default. Resource servers built on
+  `hekatekey-resource` accept ML-DSA-65/87, ES256, PS256 and RS256 by default.
+- **FAPI 2.0 clients stay classical.** FAPI 2.0 §5.4.1 allows only PS256,
+  ES256 and EdDSA, so a client under a FAPI profile gets PS256 or ES256
+  (what it registered, else PS256) for ID tokens, UserInfo, JARM, logout and
+  introspection responses, whatever the deployment default.
+- **`at_hash` / `c_hash` for ML-DSA** use SHAKE256 with 64 bytes of output,
+  left half, as the OpenID Connect Token Hash Algorithm Implementer's Guide
+  1.0 (draft 00) specifies. Libraries that hard-code SHA-256 will reject them.
+- **TLS 1.3 hybrid key exchange (`X25519MLKEM768`).** rustls with the
+  aws-lc-rs provider offers `X25519MLKEM768` first, with classical X25519 /
+  P-256 / P-384 fallback, on native TLS termination and outbound HTTPS, SMTP
+  and PostgreSQL connections. The peer decides: a peer without ML-KEM
+  support negotiates a classical group.
+- **Hybrid root-key sealing (`HybridMlKem768KeyProvider`, FIPS 203).**
+  ML-KEM-768 shared secret and an Argon2id passphrase key combined with
+  domain-separated SHA-256 before AES-256-GCM wraps the root key. Argon2
+  costs read back from the stored row are bounded (1 GiB, 16 passes, 16 lanes).
+  The default `passphrase` provider is classical (Argon2id + AES-256-GCM).
+- **Not post-quantum:** envelope encryption of private keys at rest
+  (AES-256-GCM, which is not threatened the way public-key crypto is), password
+  hashing (Argon2id), HMAC secrets, and any classical algorithm a client opts into.
+
+**Library provenance.** ML-DSA signing and verification, and every classical
+JWS algorithm, run on `aws-lc-rs` 1.20 (AWS-LC). ML-KEM-768 uses the RustCrypto
+`ml-kem` 0.3 crate: Hekatekey stores ML-KEM keys as their 64-byte seed and
+aws-lc-rs 1.20 cannot import a decapsulation key from a seed. The RustCrypto
+`ml-dsa` crate is only a dev-dependency, as a second implementation for tests.
+Both RustCrypto crates are pre-1.0 and have not been independently audited.
+
+**Testing.** NIST ACVP known-answer vectors (ML-DSA-65/87 keyGen, sigGen,
+sigVer; ML-KEM-768 keyGen, encapsulation, decapsulation) run against both
+implementations, and ML-DSA tokens signed by aws-lc-rs verify under RustCrypto
+and vice versa (`crates/hekatekey-identity/tests/pqc_vectors.rs`).
+
+**FIPS status, precisely.** AWS-LC has FIPS 140-3 validated module versions,
+but Hekatekey builds `aws-lc-rs` without its `fips` feature, so a Hekatekey binary
+does not contain a FIPS-validated cryptographic module, and no Hekatekey build
+has been FIPS validated or certified. "FIPS 203/204" above names the algorithm
+standards, not a validation.
+
+### Performance of token signing
+
+Measured 2026-12-24 with `cargo bench -p hekatekey-identity --bench jws` (criterion, 1 s warm-up, 3 s measurement) on one core of an Apple M4 Pro, release profile. Median per operation; ops/s = 1 / median on one core. The aws-lc-rs rows time the production path (`JwsSigningKey::sign` including JSON and base64, and `CompactJws::parse` + `verify` against the JWK). The RustCrypto rows time the raw primitive only (deterministic signing with a pre-expanded key, verification with a pre-decoded key), so they are not a like-for-like comparison of the JWS path. Token = compact JWS of the same 8-claim access-token payload; the AKP JWK of an ML-DSA-65 key is 2,666 bytes (ML-DSA-87: 3,519) against 163 for ES256.
+
+| Algorithm | Backend | Sign | Sign ops/s | Verify | Verify ops/s | Token bytes | Signature bytes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| ES256 | aws-lc-rs | 13.2 µs | 75,600 | 29.6 µs | 33,700 | 503 | 64 |
+| RS256 (2048) | aws-lc-rs | 295 µs | 3,390 | 14.5 µs | 69,200 | 759 | 256 |
+| EdDSA (Ed25519) | aws-lc-rs | 6.3 µs | 158,500 | 31.4 µs | 31,800 | 503 | 64 |
+| ML-DSA-65 | aws-lc-rs | 70.5 µs | 14,200 | 28.3 µs | 35,300 | 4834 | 3309 |
+| ML-DSA-87 | aws-lc-rs | 81.2 µs | 12,300 | 43.9 µs | 22,800 | 6592 | 4627 |
+| ML-DSA-65 | RustCrypto ml-dsa 0.1.3 | 87.0 µs | 11,500 | 24.1 µs | 41,400 | same | same |
+| ML-DSA-87 | RustCrypto ml-dsa 0.1.3 | 115.8 µs | 8,600 | 34.0 µs | 29,400 | same | same |
+
+ML-DSA verification is as fast as ECDSA; signing costs about 5x ES256 but stays
+far below RS256. The real cost is size: an ML-DSA-65 token is about 10x an ES256
+one (4.8 KB against 0.5 KB), which matters for cookies, headers
+(`Authorization`, proxies with 8 KB header limits) and URL-borne tokens.
+
+## Core Capabilities
+
+**Accounts and organizations**
+- Sign-up (invite-only by default; open or first-account-only), sign-in, sign-out,
+  password change; Argon2id password hashing.
+- Organizations with roles (`owner`, `admin`, `member`, `viewer`); users can belong
+  to multiple organizations and switch between them. The last active owner can
+  never be removed, demoted, or leave.
+- Email invitations with single-use hashed tokens; self-service password reset
+  (no account enumeration, per-account cap, single use, signs out everywhere).
+- Server-side sessions in an `HttpOnly`, `SameSite=Lax` cookie, re-checked
+  against membership on every request; cross-site cookie writes refused.
+
+**Hardening**
+- TOTP multi-factor authentication (RFC 6238) with replay protection and
+  single-use backup codes; two-step sign-in.
+- Per-account lockout indistinguishable from a wrong password; fail-closed
+  per-address rate limits; trusted-proxy `X-Forwarded-For` and client certificate
+  parsing read right to left.
+- Append-only security audit log per organization.
+
+**Machine access, tokens and sender constraints**
+- Organization API keys (`wsk_…`), shown once, stored as Argon2id hashes, scoped
+  from a deployment-wide scope catalog.
+- `ML-DSA-65` (default), `ML-DSA-87`, `ES256`, `RS256` and `PS256` JWT access tokens
+  (RFC 9068) carrying `sub`, `org_id`, `client_id`, `aud`, `scope`, and `role`.
+- OAuth 2.1 token endpoint (`authorization_code`, `refresh_token`,
+  `client_credentials`, JWT-bearer, device code, CIBA, token exchange) with
+  rotating refresh tokens and reuse detection.
+- Introspection (RFC 7662 + signed JWT responses per RFC 9701), client-bound
+  revocation (RFC 7009), RFC 8414 metadata (including path insertion), JWKS,
+  and RFC 6750/9449/9470 `WWW-Authenticate` challenges.
+- Resource indicators (RFC 8707) and `hekatekey-resource` (an axum-ready
+  resource-server verification crate with JWT/introspection, DPoP, mTLS, and
+  RFC 9728 protected resource metadata).
+- DPoP (RFC 9449) with cluster-wide `jti` replay detection and optional server
+  nonces; Mutual TLS (RFC 8705) with `tls_client_auth`,
+  `self_signed_tls_client_auth`, `cnf.x5t#S256`, and `mtls_endpoint_aliases`.
+- First-class AI agent principals: sponsored by a human, scoped to specific
+  resources and scopes, authenticated with `private_key_jwt` + DPoP by default,
+  delegation chains via RFC 8693 (`act` / `may_act`), and an instant kill switch.
+
+**OpenID Provider, FAPI 2.0, CIBA, RAR & hosted UI**
+- OAuth 2.1 authorization code flow: PKCE `S256`, exact redirect-URI matching,
+  `iss` in every response (RFC 9207), `form_post`, JARM (`jwt`, `query.jwt`,
+  `form_post.jwt`), single-use codes with replay revocation.
+- OpenID Connect: ID tokens, UserInfo (plain or signed), discovery, `prompt`,
+  `max_age`, `id_token_hint`, `claims`, `acr_values`, signed request objects
+  (RFC 9101), PAR (RFC 9126), dynamic registration (RFC 7591/7592), Client ID
+  Metadata Documents (CIMD), pairwise subjects, incremental consent, and full
+  Logout (RP-Initiated, Front-Channel, Back-Channel, Session Management).
+- FAPI 2.0 Security Profile and Message Signing (`fapiProfile` at deployment,
+  organization, or client level).
+- Device Authorization Grant (RFC 8628), CIBA Core 1.0 (poll, ping, push), and
+  Rich Authorization Requests (RFC 9396) with JSON Schema validation and
+  human-in-the-loop approval pages (`/approve/{id}`).
+- Zero-JS, strict-CSP hosted authentication pages in EN and PT-BR, styled with
+  the **Hekatekey** editorial system and customizable per organization
+  via tokens, assets, validated custom CSS, and templates.
+- Built-in **Admin Console** at `/console` (strict CSP, zero Node build step,
+  EN & PT-BR, light/dark): unseal, signing-key rotation (including PQC keys),
+  organizations, members, sessions, OAuth/OIDC clients, API keys, AI agents,
+  RFC 8707 resources, SCIM 2.0 tokens, audit log, deployment settings, and live
+  **Hekatekey UI Studio**.
+- Built-in **SMTP mailer** (`[smtp]` in `hekatekey.toml`, STARTTLS / implicit TLS
+  via `aws-lc-rs`, or plain local relay).
+
+**Provisioning & Shared Signals**
+- **SCIM 2.0** (RFC 7643/7644) per organization at `/scim/v2/{org_id}`: Users,
+  Groups, filter/PATCH grammar, sorting, paging, ETags, `/.search`, `/Bulk`.
+- **Shared Signals (SSF 1.0, CAEP, RISC)** transmitter with Stream Management
+  API, durable outbox, and signed Security Event Tokens (RFC 8417) over push
+  (RFC 8935) or poll (RFC 8936).
+
+## Quickstart
+
+You need PostgreSQL and a recent stable Rust toolchain (or prebuilt release binaries from [GitHub Releases](https://github.com/hekatekey/hekatekey/releases)).
+
+```sh
+# Install from source (installs the `hekatekey` binary):
+cargo install --git https://github.com/hekatekey/hekatekey hekatekey
+
+# Or build from source:
+cargo build --release -p hekatekey
+
+# Start local PostgreSQL + Mailpit (optional):
+docker compose up -d
+
+createdb hekatekey
+echo 'database_url = "postgres://localhost/hekatekey"' > hekatekey.toml
+
+# Once: creates the first platform operator and organization, stores initial
+# settings, and seals a fresh root key under your passphrase.
+hekatekey init
+
+# Then, every time:
+hekatekey serve --bind 127.0.0.1:8080
+# Open the Admin Console at http://127.0.0.1:8080/console
+```
+
+For unattended initialization, pass `hekatekey init --seed seed.toml` (see
+[docs/configuration.md](docs/configuration.md)). Hekatekey reads **no environment
+variables** at runtime; every deployment setting lives in PostgreSQL and is
+validated on write.
+
+## Sealed Start
+
+The key-encryption key that protects signing keys at rest is derived from a
+random 256-bit root key generated at `init`. The database stores only the
+wrapped root key (`PassphraseKeyProvider` or `HybridMlKem768KeyProvider`), never
+plaintext material or passphrases.
+
+`hekatekey serve` starts **sealed**: sign-in, sessions, API keys, discovery,
+JWKS, introspection, and revocation work immediately, while token issuance and
+key rotation answer `503` until unsealed via `--unseal-passphrase-file <path>`
+or `POST /admin/unseal`.
+
+## Workspace Architecture (6 Core Crates)
+
+| Crate (`crates.io`) | Responsibility |
+|---|---|
+| [`hekatekey-core`](https://crates.io/crates/hekatekey-core) | Shared core error types. |
+| [`hekatekey-identity`](https://crates.io/crates/hekatekey-identity) | Pure identity domain: types, rules, OAuth/OIDC/FAPI/SCIM/SSF logic, `aws-lc-rs` (JWS incl. `ML-DSA-65/87`) + RustCrypto `ml-kem` (`ML-KEM-768`) cryptography, storage traits (zero I/O). |
+| [`hekatekey-postgres`](https://crates.io/crates/hekatekey-postgres) | PostgreSQL storage implementations, schema migrations, settings, seal, and initialization. |
+| [`hekatekey-resource`](https://crates.io/crates/hekatekey-resource) | Resource-server SDK (axum layer, JWT/introspection verification, DPoP, mTLS binding, RFC 9728 metadata). |
+| [`hekatekey-server`](https://crates.io/crates/hekatekey-server) | Embeddable HTTP server (`router`, `HekatekeyState`, Hekatekey hosted UI, Admin Console at `/console`, SMTP mailer). |
+| [`hekatekey`](https://crates.io/crates/hekatekey) | Standalone `hekatekey` CLI binary (`init`, `serve`, `openapi`). |
+
+## Development
+
+```sh
+createdb hekatekey_test
+export HEKATEKEY_TEST_DATABASE_URL=postgres://localhost/hekatekey_test
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo run -p hekatekey -- openapi --check
+```
+
+Coming from Keycloak? See [docs/migrating-from-keycloak.md](docs/migrating-from-keycloak.md) (`hekatekey import-keycloak`).
+
+See [docs/testing.md](docs/testing.md), [docs/configuration.md](docs/configuration.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md).

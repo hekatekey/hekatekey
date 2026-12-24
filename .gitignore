@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+.DS_Store
+# Local configuration and secrets: never commit these.
+/hekatekey.toml
+*.passphrase
+passphrase*.txt
+seed*.toml
+__pycache__/
+/target-local

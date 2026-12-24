@@ -1,0 +1,1787 @@
+//! Account, organization, member, invitation and API key routes.
+//!
+//! Signing up creates a user, their password and a new organization they
+//! own, then starts a session. Signing in starts a session in one of the
+//! user's organizations; switching organization ends that session and
+//! starts another (a session's organization never changes — see
+//! `hekatekey-identity`'s session module). Organization management runs the
+//! pure guards in `hekatekey_identity::rules` before every write, so the last
+//! active owner can never be removed, demoted or leave.
+//!
+//! Roles: every member can read the organization and its member list;
+//! owners and admins manage settings, members, invitations and API keys;
+//! only owners change an owner's role, grant ownership or remove an owner.
+
+use axum::extract::{FromRequestParts, Path, State};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use chrono::{DateTime, Duration, Utc};
+use hekatekey_core::Error;
+use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::client::{hash_client_secret, ClientStore, ScopeCatalog, ScopeSet};
+use hekatekey_identity::credential::{
+    hash_password, Authenticator, CredentialStore, PasswordAuthenticator,
+};
+use hekatekey_identity::invitation::{
+    generate_invitation_token, hash_invitation_token, invitation_state, validate_invitation_role,
+    Invitation, InvitationState, InvitationStore, DEFAULT_INVITATION_TTL_DAYS,
+};
+use hekatekey_identity::org_store::{Membership, OrganizationStore};
+use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::rules;
+use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
+use hekatekey_identity::session::SessionStore;
+use hekatekey_postgres::NewAccount;
+use serde::{Deserialize, Serialize};
+use sqlx::Row;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::login_hardening::{self, ClientContext};
+use super::{
+    clear_session_cookie, cookie_value, format_api_key, is_same_origin, session_cookie,
+    CurrentUser, HekatekeyState, Principal, SignupPolicy, SESSION_COOKIE,
+};
+use crate::{internal_error, ApiError, ErrorResponse};
+
+const MIN_PASSWORD_LEN: usize = 8;
+const MAX_PASSWORD_LEN: usize = 256;
+const MAX_NAME_LEN: usize = 120;
+
+// ── wire types ───────────────────────────────────────────────────────────
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UserView {
+    pub user_id: Uuid,
+    pub email: String,
+    pub display_name: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OrganizationView {
+    pub organization_id: Uuid,
+    pub name: String,
+    pub timezone: String,
+    /// The signed-in user's role in this organization.
+    pub role: String,
+}
+
+/// The signed-in user, the organization this session acts in, and every
+/// organization they can switch to.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MeResponse {
+    pub user: UserView,
+    pub organization: OrganizationView,
+    pub organizations: Vec<OrganizationView>,
+}
+
+/// What the sign-in screen needs to know before anyone is signed in.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthOptions {
+    /// Whether a new account can be created without an invitation right now.
+    pub signup_open: bool,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SignupRequest {
+    pub email: String,
+    pub password: String,
+    pub display_name: Option<String>,
+    pub organization_name: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginRequest {
+    pub email: String,
+    pub password: String,
+    /// Sign in to this organization when the user belongs to it; otherwise
+    /// the first one they belong to.
+    pub organization_id: Option<Uuid>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchOrganizationRequest {
+    pub organization_id: Uuid,
+}
+
+/// Deliberately not `Debug`: it carries two plaintext passwords.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangePasswordRequest {
+    /// The password the account has now.
+    pub current_password: String,
+    /// The password to replace it with (8 to 256 characters, different from
+    /// the current one).
+    pub new_password: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateOrganizationRequest {
+    pub name: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateOrganizationRequest {
+    pub name: Option<String>,
+    /// An IANA time zone name, e.g. `America/Sao_Paulo`.
+    pub timezone: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberView {
+    pub user_id: Uuid,
+    pub email: String,
+    pub display_name: Option<String>,
+    pub role: String,
+    pub status: String,
+    pub joined_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRoleRequest {
+    /// `owner`, `admin`, `member` or `viewer`.
+    pub role: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferOwnershipRequest {
+    pub user_id: Uuid,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateInvitationRequest {
+    pub email: String,
+    /// `admin`, `member` or `viewer`.
+    pub role: String,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InvitationView {
+    pub invitation_id: Uuid,
+    pub email: String,
+    pub role: String,
+    /// `pending`, `accepted`, `revoked` or `expired`.
+    pub state: String,
+    pub invited_by: Uuid,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// A new invitation and its token. The token is returned only here — it is
+/// stored as a hash — so share the link built from it now
+/// (`/invite/{token}` in the web application).
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedInvitation {
+    pub invitation: InvitationView,
+    pub token: String,
+}
+
+/// What someone opening an invitation link is shown before accepting.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InvitationPreview {
+    pub organization_name: String,
+    pub email: String,
+    pub role: String,
+    pub state: String,
+    /// Whether an account with the invited email exists (then accepting
+    /// asks for its password instead of creating one).
+    pub account_exists: bool,
+}
+
+#[derive(Deserialize, ToSchema, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptInvitationRequest {
+    /// For a new account.
+    pub display_name: Option<String>,
+    /// The new account's password, or the existing account's password when
+    /// not signed in.
+    pub password: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiKeyView {
+    pub key_id: Uuid,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// What this key may do: scope names from the deployment's catalog.
+    #[schema(value_type = Vec<String>)]
+    pub scopes: ScopeSet,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateApiKeyRequest {
+    pub name: String,
+    /// Scope names from the deployment's scope catalog (the
+    /// `scopeCatalog` setting). Omitted or empty: a key with no scopes.
+    pub scopes: Option<Vec<String>>,
+}
+
+/// A new API key. `key` is shown only here; send it as
+/// `Authorization: Bearer <key>`.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedApiKey {
+    pub api_key: ApiKeyView,
+    pub key: String,
+}
+
+// ── helpers ──────────────────────────────────────────────────────────────
+
+/// Turns a requested scope list into a [`ScopeSet`], checked against the
+/// deployment's scope catalog.
+///
+/// A malformed or unregistered name is rejected rather than ignored: a
+/// caller that asks for `reports:wirte` must be told it does not exist, not
+/// handed a key that silently lacks it and fails later at a call site
+/// nobody connects to this one. Omitting the list, or sending an empty one,
+/// mints a key with no scopes — it still identifies its organization.
+fn parse_requested_scopes(
+    catalog: &ScopeCatalog,
+    requested: Option<&[String]>,
+) -> Result<ScopeSet, ApiError> {
+    let Some(requested) = requested else {
+        return Ok(ScopeSet::empty());
+    };
+    catalog
+        .check(requested)
+        .map_err(|e| bad_request(e.to_string()))
+}
+
+fn bad_request(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, message.into())
+}
+
+fn forbidden(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::FORBIDDEN, message.into())
+}
+
+/// A `Error` from the identity stores: its own 400/403/404 message
+/// for those, a logged generic 500 for anything else.
+fn platform(context: &str, e: Error) -> ApiError {
+    match e.status_code() {
+        400 => bad_request(e.to_string()),
+        403 => forbidden(e.to_string()),
+        404 => ApiError::new(StatusCode::NOT_FOUND, e.to_string()),
+        _ => internal_error(context, e),
+    }
+}
+
+fn role_name(role: Role) -> String {
+    role.as_str().to_string()
+}
+
+pub(crate) fn parse_role(raw: &str) -> Result<Role, ApiError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "owner" => Ok(Role::Owner),
+        "admin" => Ok(Role::Admin),
+        "member" => Ok(Role::Member),
+        "viewer" => Ok(Role::Viewer),
+        other => Err(bad_request(format!(
+            "unknown role {other:?}: use owner, admin, member or viewer"
+        ))),
+    }
+}
+
+pub(crate) fn normalize_email(raw: &str) -> Result<String, ApiError> {
+    let email = raw.trim().to_ascii_lowercase();
+    let valid = email.len() <= 254
+        && !email.chars().any(char::is_whitespace)
+        && email
+            .split_once('@')
+            .is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.'));
+    if valid {
+        Ok(email)
+    } else {
+        Err(bad_request("enter a valid email address"))
+    }
+}
+
+pub(crate) fn validate_password(password: &str) -> Result<(), ApiError> {
+    let length = password.chars().count();
+    if length < MIN_PASSWORD_LEN {
+        return Err(bad_request(format!(
+            "the password must have at least {MIN_PASSWORD_LEN} characters"
+        )));
+    }
+    if length > MAX_PASSWORD_LEN {
+        return Err(bad_request("the password is too long"));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_name(raw: &str, what: &str) -> Result<String, ApiError> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(bad_request(format!("enter the {what}")));
+    }
+    if name.chars().count() > MAX_NAME_LEN {
+        return Err(bad_request(format!("the {what} is too long")));
+    }
+    Ok(name.to_string())
+}
+
+pub(crate) fn optional_display_name(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    match raw.map(str::trim).filter(|name| !name.is_empty()) {
+        None => Ok(None),
+        Some(name) => validate_name(name, "name").map(Some),
+    }
+}
+
+/// Argon2id is deliberately slow; keep it off the async executor.
+async fn hash_secret(secret: String, for_client: bool) -> Result<String, ApiError> {
+    tokio::task::spawn_blocking(move || {
+        if for_client {
+            hash_client_secret(&secret)
+        } else {
+            hash_password(&secret)
+        }
+    })
+    .await
+    .map_err(|e| internal_error("hashing a secret", e))?
+    .map_err(|e| internal_error("hashing a secret", e))
+}
+
+/// Signup and login do not carry a session yet, so the middleware's
+/// cross-site check does not cover them; refuse cross-site ones here.
+pub(super) fn require_same_origin(headers: &HeaderMap) -> Result<(), ApiError> {
+    if is_same_origin(headers) {
+        Ok(())
+    } else {
+        Err(forbidden("cross-site request refused"))
+    }
+}
+
+fn require_manager(user: &CurrentUser) -> Result<(), ApiError> {
+    if rules::can_manage_org(user.role) {
+        Ok(())
+    } else {
+        Err(forbidden(
+            "only owners and admins can manage this organization",
+        ))
+    }
+}
+
+/// A session just started, and the `Set-Cookie` value that hands it to the
+/// browser.
+pub(crate) struct NewSession {
+    cookie: HeaderValue,
+    /// The new session (for security events; never sent anywhere).
+    pub(crate) session_id: Uuid,
+}
+
+/// Start a session for `user_id` in `org_id`, with that organization's
+/// session lifetime.
+pub(crate) async fn start_session(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Uuid,
+    client: &ClientContext,
+) -> Result<NewSession, ApiError> {
+    let settings = auth.org_settings(org_id).await?;
+    // The address comes from `ClientContext`, which only believes a
+    // forwarded-for header when the TCP peer is a trusted proxy — see
+    // `super::client_ip`.
+    let session = auth
+        .sessions
+        .create_session(
+            user_id,
+            org_id,
+            settings.auth.session_ttl,
+            client.ip_string().as_deref(),
+            client.user_agent.as_deref(),
+        )
+        .await
+        .map_err(|e| platform("starting a session", e))?;
+    Ok(NewSession {
+        cookie: session_cookie(&settings.auth, session.session_id),
+        session_id: session.session_id,
+    })
+}
+
+/// `body` as JSON with `status`, setting the session cookie.
+pub(super) fn with_session<T: Serialize>(
+    session: NewSession,
+    status: StatusCode,
+    body: T,
+) -> Response {
+    let mut response = (status, Json(body)).into_response();
+    response
+        .headers_mut()
+        .append(header::SET_COOKIE, session.cookie);
+    response
+}
+
+pub(super) async fn me_response(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Uuid,
+) -> Result<MeResponse, ApiError> {
+    let user = auth
+        .orgs
+        .get_user(user_id)
+        .await
+        .map_err(|e| platform("loading the user", e))?;
+    let organizations = active_organizations(auth, user_id).await?;
+    let current = organizations
+        .iter()
+        .find(|organization| organization.organization_id == org_id)
+        .map(|organization| OrganizationView {
+            organization_id: organization.organization_id,
+            name: organization.name.clone(),
+            timezone: organization.timezone.clone(),
+            role: organization.role.clone(),
+        })
+        .ok_or_else(super::unauthorized)?;
+    Ok(MeResponse {
+        user: UserView {
+            user_id: user.user_id,
+            email: user.email,
+            display_name: user.display_name,
+        },
+        organization: current,
+        organizations,
+    })
+}
+
+/// A session started for the OpenID Provider, and its cookie.
+pub(crate) struct OidcSession {
+    pub session_id: Uuid,
+    pub cookie: HeaderValue,
+}
+
+/// Start a session for `user_id` in `org_id` that authenticated at
+/// `auth_time` with `amr` (an organization switch keeps the original
+/// authentication's time and methods).
+pub(crate) async fn start_oidc_session(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Uuid,
+    client: &ClientContext,
+    auth_time: DateTime<Utc>,
+    amr: &[String],
+) -> Result<OidcSession, ApiError> {
+    let settings = auth.org_settings(org_id).await?;
+    let session = auth
+        .sessions
+        .create_session(
+            user_id,
+            org_id,
+            settings.auth.session_ttl,
+            client.ip_string().as_deref(),
+            client.user_agent.as_deref(),
+        )
+        .await
+        .map_err(|e| platform("starting a session", e))?;
+    auth.provider
+        .oidc
+        .set_session_authentication(session.session_id, auth_time, amr)
+        .await
+        .map_err(|e| platform("recording the session's authentication", e))?;
+    Ok(OidcSession {
+        session_id: session.session_id,
+        cookie: session_cookie(&settings.auth, session.session_id),
+    })
+}
+
+/// 404 unless organization `org_id` exists.
+pub(crate) async fn require_organization(
+    auth: &HekatekeyState,
+    org_id: Uuid,
+) -> Result<(), ApiError> {
+    auth.orgs
+        .get_organization(org_id)
+        .await
+        .map(|_| ())
+        .map_err(|e| platform("loading the organization", e))
+}
+
+/// The organizations `user_id` is an active member of, with their role.
+pub(crate) async fn active_organizations(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+) -> Result<Vec<OrganizationView>, ApiError> {
+    let organizations = auth
+        .orgs
+        .list_organizations_for_user(user_id)
+        .await
+        .map_err(|e| platform("listing organizations", e))?;
+    let mut views = Vec::with_capacity(organizations.len());
+    for organization in organizations {
+        let Ok(membership) = auth.orgs.get_membership(organization.org_id, user_id).await else {
+            continue;
+        };
+        // admin: skip organizations the user is suspended in (or that are
+        // suspended), so sign-in never lands in one.
+        if membership.status == MemberStatus::Active
+            && !super::admin_routes::access_blocked(auth, Some(user_id), organization.org_id)
+                .await?
+        {
+            views.push(OrganizationView {
+                organization_id: organization.org_id,
+                name: organization.name,
+                timezone: organization.timezone,
+                role: role_name(membership.role),
+            });
+        }
+    }
+    Ok(views)
+}
+
+async fn membership_of(
+    auth: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Membership, ApiError> {
+    auth.orgs
+        .get_membership(org_id, user_id)
+        .await
+        .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, format!("no member {user_id}")))
+}
+
+async fn active_owner_count(auth: &HekatekeyState, org_id: Uuid) -> Result<u32, ApiError> {
+    auth.orgs
+        .count_active_owners(org_id)
+        .await
+        .map_err(|e| platform("counting owners", e))
+}
+
+fn invitation_view(invitation: &Invitation, now: DateTime<Utc>) -> InvitationView {
+    InvitationView {
+        invitation_id: invitation.invitation_id,
+        email: invitation.email.clone(),
+        role: role_name(invitation.role),
+        state: invitation_state(invitation, now).as_str().to_string(),
+        invited_by: invitation.invited_by,
+        created_at: invitation.created_at,
+        expires_at: invitation.expires_at,
+    }
+}
+
+async fn invitation_for_token(auth: &HekatekeyState, token: &str) -> Result<Invitation, ApiError> {
+    auth.invitations
+        .get_invitation_by_token_hash(&hash_invitation_token(token))
+        .await
+        .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "no such invitation".to_string()))
+}
+
+/// The signed-in user, if any — for routes that also serve anonymous
+/// callers.
+pub struct MaybeUser(pub Option<CurrentUser>);
+
+impl<S: Send + Sync> FromRequestParts<S> for MaybeUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match parts.extensions.get::<Principal>() {
+            Some(Principal::User { .. }) => Ok(MaybeUser(Some(
+                CurrentUser::from_request_parts(parts, state).await?,
+            ))),
+            _ => Ok(MaybeUser(None)),
+        }
+    }
+}
+
+// ── auth ─────────────────────────────────────────────────────────────────
+
+/// Whether new accounts can be created without an invitation.
+#[utoipa::path(
+    get,
+    path = "/auth/options",
+    security(()),
+    tag = "auth",
+    responses((status = 200, description = "Sign-in options", body = AuthOptions))
+)]
+pub async fn auth_options(
+    State(state): State<HekatekeyState>,
+) -> Result<Json<AuthOptions>, ApiError> {
+    Ok(Json(AuthOptions {
+        signup_open: signup_allowed(&state).await?,
+    }))
+}
+
+async fn signup_allowed(auth: &HekatekeyState) -> Result<bool, ApiError> {
+    Ok(match auth.global_settings().await?.auth.signup {
+        SignupPolicy::Open => true,
+        SignupPolicy::InviteOnly => false,
+        SignupPolicy::FirstAccountOnly => !any_account_exists(auth).await?,
+    })
+}
+
+async fn any_account_exists(auth: &HekatekeyState) -> Result<bool, ApiError> {
+    let row = sqlx::query("SELECT EXISTS (SELECT 1 FROM hekatekey_users) AS any")
+        .fetch_one(&auth.pool)
+        .await?;
+    Ok(row.try_get::<bool, _>("any")?)
+}
+
+/// Create an account and its organization, and sign in.
+#[utoipa::path(
+    post,
+    path = "/auth/signup",
+    security(()),
+    tag = "auth",
+    request_body = SignupRequest,
+    responses(
+        (status = 201, description = "Signed up and signed in", body = MeResponse),
+        (status = 400, description = "Invalid input or email already registered", body = ErrorResponse),
+        (status = 403, description = "Sign-up is closed on this deployment", body = ErrorResponse),
+        (status = 429, description = "Too many requests from this address", body = ErrorResponse),
+        (status = 503, description = "The rate limiter is unavailable; nothing was done", body = ErrorResponse),
+    )
+)]
+pub async fn signup(
+    State(state): State<HekatekeyState>,
+    client: ClientContext,
+    headers: HeaderMap,
+    Json(body): Json<SignupRequest>,
+) -> Result<Response, ApiError> {
+    let auth = &state;
+    require_same_origin(&headers)?;
+    if let Some(refused) = login_hardening::enforce_rate_limit(auth, "signup", &client).await {
+        return Ok(refused);
+    }
+    if !signup_allowed(auth).await? {
+        return Err(forbidden(
+            "sign-up is closed; ask an organization admin for an invitation",
+        ));
+    }
+    let email = normalize_email(&body.email)?;
+    validate_password(&body.password)?;
+    let organization_name = validate_name(&body.organization_name, "organization name")?;
+    let display_name = optional_display_name(body.display_name.as_deref())?;
+    let password_hash = hash_secret(body.password, false).await?;
+
+    let (user, organization, _) = auth
+        .provisioner
+        .create_account_with_organization(
+            NewAccount {
+                email: &email,
+                display_name: display_name.as_deref(),
+                password_hash: &password_hash,
+            },
+            &organization_name,
+            None,
+        )
+        .await
+        .map_err(|e| platform("signing up", e))?;
+    let session = start_session(auth, user.user_id, organization.org_id, &client).await?;
+    crate::ssf::events::session_established(
+        auth,
+        user.user_id,
+        organization.org_id,
+        session.session_id,
+        None,
+    )
+    .await;
+    let me = me_response(auth, user.user_id, organization.org_id).await?;
+    Ok(with_session(session, StatusCode::CREATED, me))
+}
+
+/// Sign in with email and password.
+///
+/// For an account with MFA the answer is 202 with a challenge instead of a
+/// session; `POST /auth/mfa/verify` completes the sign-in. After
+/// repeated failures the account is locked for a while, and a locked
+/// account answers exactly like a wrong password (see
+/// `auth::login_hardening`). Requests are also limited per client address.
+#[utoipa::path(
+    post,
+    path = "/auth/login",
+    security(()),
+    tag = "auth",
+    request_body = LoginRequest,
+    responses(
+        (status = 200, description = "Signed in", body = MeResponse),
+        (status = 202, description = "Password accepted; a second factor is required", body = super::mfa_routes::MfaChallengeResponse),
+        (status = 401, description = "Wrong email or password (also a locked account)", body = ErrorResponse),
+        (status = 403, description = "The account belongs to no organization", body = ErrorResponse),
+        (status = 429, description = "Too many requests from this address; see Retry-After", body = ErrorResponse),
+        (status = 503, description = "The rate limiter is unavailable; nothing was checked", body = ErrorResponse),
+    )
+)]
+pub async fn login(
+    State(state): State<HekatekeyState>,
+    client: ClientContext,
+    headers: HeaderMap,
+    Json(body): Json<LoginRequest>,
+) -> Result<Response, ApiError> {
+    let auth = &state;
+    require_same_origin(&headers)?;
+    if let Some(refused) = login_hardening::enforce_rate_limit(auth, "login", &client).await {
+        return Ok(refused);
+    }
+    let email = body.email.trim().to_ascii_lowercase();
+    let Some(user) = login_hardening::check_password(auth, &email, &body.password, &client).await?
+    else {
+        return Err(login_hardening::wrong_credentials());
+    };
+    // admin: a platform operator disabled this account. Checked only after
+    // the password verified, so the answer tells a guesser nothing.
+    super::admin_routes::refuse_disabled_account(auth, user.user_id).await?;
+
+    let organizations = active_organizations(auth, user.user_id).await?;
+    let chosen = body
+        .organization_id
+        .and_then(|wanted| {
+            organizations
+                .iter()
+                .find(|organization| organization.organization_id == wanted)
+        })
+        .or_else(|| organizations.first())
+        .map(|organization| organization.organization_id)
+        .ok_or_else(|| forbidden("this account does not belong to any organization"))?;
+    if let Some(challenge) =
+        super::mfa_routes::begin_mfa_challenge(auth, user.user_id, chosen, &client).await?
+    {
+        return Ok(challenge);
+    }
+    let session = start_session(auth, user.user_id, chosen, &client).await?;
+    login_hardening::record_sign_in(auth, user.user_id, chosen, &client, "password").await;
+    crate::ssf::events::session_established(auth, user.user_id, chosen, session.session_id, None)
+        .await;
+    let me = me_response(auth, user.user_id, chosen).await?;
+    Ok(with_session(session, StatusCode::OK, me))
+}
+
+/// Sign out: end this session and clear its cookie. Succeeds without one.
+#[utoipa::path(
+    post,
+    path = "/auth/logout",
+    security(()),
+    tag = "auth",
+    responses((status = 204, description = "Signed out"))
+)]
+pub async fn logout(
+    State(state): State<HekatekeyState>,
+    client: ClientContext,
+    headers: HeaderMap,
+) -> Response {
+    let auth = &state;
+    if let Some(session_id) =
+        cookie_value(&headers, SESSION_COOKIE).and_then(|raw| Uuid::parse_str(raw).ok())
+    {
+        let session = auth.sessions.get_session(session_id).await.ok();
+        match auth.sessions.revoke_session(session_id).await {
+            Ok(()) => {
+                if let Some(session) = session {
+                    login_hardening::record(
+                        auth,
+                        client
+                            .event(AuditEventType::Logout)
+                            .org(session.org_id)
+                            .actor_user(session.user_id),
+                    )
+                    .await;
+                    crate::ssf::events::session_row_revoked(
+                        auth,
+                        &session,
+                        InitiatingEntity::User,
+                        "Signed out",
+                    )
+                    .await;
+                }
+            }
+            Err(e) => tracing::debug!(error = %e, "logout of an unknown session"),
+        }
+    }
+    let config = match auth.global_settings().await {
+        Ok(settings) => settings.auth.clone(),
+        Err(rejection) => return rejection.into_response(),
+    };
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    response
+        .headers_mut()
+        .append(header::SET_COOKIE, clear_session_cookie(&config));
+    // OpenID Connect Session Management: the OP iframe sees the change.
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        crate::logout::session::clear_browser_state_cookie(&config),
+    );
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        crate::keycloak::login_status::clear_session_cookie(&config),
+    );
+    response
+}
+
+/// The signed-in user and their organizations.
+#[utoipa::path(
+    get,
+    path = "/auth/me",
+    tag = "auth",
+    responses(
+        (status = 200, description = "The current user", body = MeResponse),
+        (status = 401, description = "Not signed in", body = ErrorResponse),
+    )
+)]
+pub async fn me(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+) -> Result<Json<MeResponse>, ApiError> {
+    Ok(Json(me_response(&state, user.user_id, user.org_id).await?))
+}
+
+/// Act in another of the user's organizations: ends this session and starts
+/// one in that organization.
+#[utoipa::path(
+    post,
+    path = "/auth/switch-organization",
+    tag = "auth",
+    request_body = SwitchOrganizationRequest,
+    responses(
+        (status = 200, description = "Switched", body = MeResponse),
+        (status = 403, description = "Not a member of that organization", body = ErrorResponse),
+    )
+)]
+pub async fn switch_organization(
+    State(state): State<HekatekeyState>,
+    client: ClientContext,
+    user: CurrentUser,
+    Json(body): Json<SwitchOrganizationRequest>,
+) -> Result<Response, ApiError> {
+    let auth = &state;
+    let member = auth
+        .orgs
+        .get_membership(body.organization_id, user.user_id)
+        .await
+        .is_ok_and(|membership| membership.status == MemberStatus::Active);
+    if !member {
+        return Err(forbidden("you are not a member of that organization"));
+    }
+    let session = start_session(auth, user.user_id, body.organization_id, &client).await?;
+    if let Err(e) = auth.sessions.revoke_session(user.session_id).await {
+        tracing::warn!(error = %e, "could not revoke the previous session");
+    } else {
+        crate::ssf::events::session_revoked(
+            auth,
+            user.user_id,
+            user.org_id,
+            user.session_id,
+            InitiatingEntity::User,
+            "Switched to another organization",
+        )
+        .await;
+    }
+    let me = me_response(auth, user.user_id, body.organization_id).await?;
+    Ok(with_session(session, StatusCode::OK, me))
+}
+
+/// Change the signed-in user's password. The current password is checked
+/// the way sign-in checks it (and failures count toward the same throttle),
+/// and every other session of the user is ended, so a stolen session does
+/// not outlive the change. The session making the request stays signed in.
+#[utoipa::path(
+    post,
+    path = "/auth/password",
+    tag = "auth",
+    request_body = ChangePasswordRequest,
+    responses(
+        (status = 204, description = "Changed; the user's other sessions are signed out"),
+        (status = 400, description = "The new password is invalid or the same as the current one", body = ErrorResponse),
+        (status = 401, description = "Not signed in, or wrong current password", body = ErrorResponse),
+        (status = 403, description = "Called with an API key, or cross-site", body = ErrorResponse),
+        (status = 429, description = "Too many failed attempts; try again later", body = ErrorResponse),
+    )
+)]
+pub async fn change_password(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    client: ClientContext,
+    Json(body): Json<ChangePasswordRequest>,
+) -> Result<StatusCode, ApiError> {
+    // Same-origin is already enforced: `CurrentUser` only exists for a
+    // cookie session, and `authenticate` refuses cross-site writes carrying
+    // one before this handler runs.
+    let auth = &state;
+    let email = auth
+        .orgs
+        .get_user(user.user_id)
+        .await
+        .map_err(|e| platform("loading the user", e))?
+        .email;
+    // The account lockout, not a separate counter: a wrong current password
+    // here is a password guess like any other.
+    if login_hardening::is_account_locked(auth, user.user_id).await? {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed sign-in attempts; try again in a few minutes".to_string(),
+        ));
+    }
+    let authenticator = PasswordAuthenticator::new(auth.orgs.clone(), auth.credentials.clone());
+    if authenticator
+        .authenticate(&email, &body.current_password)
+        .await
+        .is_err()
+    {
+        login_hardening::record_credential_failure(auth, user.user_id, Some(user.org_id), &client)
+            .await;
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "wrong current password".to_string(),
+        ));
+    }
+    login_hardening::clear_failures(auth, user.user_id).await;
+
+    validate_password(&body.new_password)?;
+    if body.new_password == body.current_password {
+        return Err(bad_request(
+            "the new password must be different from the current one",
+        ));
+    }
+    let password_hash = hash_secret(body.new_password, false).await?;
+    auth.credentials
+        .set_password_hash(user.user_id, &password_hash)
+        .await
+        .map_err(|e| platform("changing the password", e))?;
+
+    // The password has changed; a failure from here on is a 500 rather than
+    // a silent success, because other sessions might still be alive.
+    let sessions = auth
+        .sessions
+        .list_active_sessions_for_user(user.user_id)
+        .await
+        .map_err(|e| internal_error("listing sessions after a password change", e))?;
+    let mut revoked = 0usize;
+    for session in sessions
+        .iter()
+        .filter(|session| session.session_id != user.session_id)
+    {
+        match auth.sessions.revoke_session(session.session_id).await {
+            Ok(()) => {
+                revoked += 1;
+                crate::ssf::events::session_row_revoked(
+                    auth,
+                    session,
+                    InitiatingEntity::User,
+                    "Signed out because the password changed",
+                )
+                .await;
+            }
+            // Gone since it was listed: nothing left to revoke.
+            Err(e) if e.status_code() == 404 => {}
+            Err(e) => {
+                return Err(internal_error(
+                    "revoking sessions after a password change",
+                    e,
+                ))
+            }
+        }
+    }
+    tracing::info!(
+        user_id = %user.user_id,
+        revoked_sessions = revoked,
+        "password changed"
+    );
+    login_hardening::record(
+        auth,
+        client
+            .event(AuditEventType::PasswordChanged)
+            .org(user.org_id)
+            .actor_user(user.user_id)
+            .metadata(serde_json::json!({ "signedOutElsewhere": revoked })),
+    )
+    .await;
+    crate::ssf::events::credential_changed(
+        auth,
+        user.user_id,
+        CredentialType::Password,
+        CredentialChangeType::Update,
+        InitiatingEntity::User,
+        "The password was changed",
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ── organizations ────────────────────────────────────────────────────────
+
+/// Create an organization owned by the signed-in user, and switch to it.
+#[utoipa::path(
+    post,
+    path = "/organizations",
+    tag = "organizations",
+    request_body = CreateOrganizationRequest,
+    responses(
+        (status = 201, description = "Created and switched to", body = MeResponse),
+        (status = 400, description = "Invalid name", body = ErrorResponse),
+    )
+)]
+pub async fn create_organization(
+    State(state): State<HekatekeyState>,
+    client: ClientContext,
+    user: CurrentUser,
+    Json(body): Json<CreateOrganizationRequest>,
+) -> Result<Response, ApiError> {
+    let auth = &state;
+    let name = validate_name(&body.name, "organization name")?;
+    let organization = auth
+        .orgs
+        .create_organization(&name)
+        .await
+        .map_err(|e| platform("creating an organization", e))?;
+    if let Err(e) = auth
+        .orgs
+        .add_member(
+            organization.org_id,
+            user.user_id,
+            Role::Owner,
+            MemberStatus::Active,
+        )
+        .await
+    {
+        // Never leave an organization nobody owns.
+        let _ = auth.orgs.delete_organization(organization.org_id).await;
+        return Err(platform("adding the organization owner", e));
+    }
+    let session = start_session(auth, user.user_id, organization.org_id, &client).await?;
+    if let Err(e) = auth.sessions.revoke_session(user.session_id).await {
+        tracing::warn!(error = %e, "could not revoke the previous session");
+    } else {
+        crate::ssf::events::session_revoked(
+            auth,
+            user.user_id,
+            user.org_id,
+            user.session_id,
+            InitiatingEntity::User,
+            "Switched to a new organization",
+        )
+        .await;
+    }
+    let me = me_response(auth, user.user_id, organization.org_id).await?;
+    Ok(with_session(session, StatusCode::CREATED, me))
+}
+
+/// Rename the current organization or change its time zone.
+#[utoipa::path(
+    patch,
+    path = "/organizations/current",
+    tag = "organizations",
+    request_body = UpdateOrganizationRequest,
+    responses(
+        (status = 200, description = "Saved", body = MeResponse),
+        (status = 403, description = "Not an owner or admin", body = ErrorResponse),
+    )
+)]
+pub async fn update_current_organization(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    Json(body): Json<UpdateOrganizationRequest>,
+) -> Result<Json<MeResponse>, ApiError> {
+    let auth = &state;
+    require_manager(&user)?;
+    if let Some(name) = body.name.as_deref() {
+        let name = validate_name(name, "organization name")?;
+        auth.orgs
+            .rename_organization(user.org_id, &name)
+            .await
+            .map_err(|e| platform("renaming the organization", e))?;
+    }
+    if let Some(timezone) = body.timezone.as_deref() {
+        auth.orgs
+            .update_organization_timezone(user.org_id, timezone.trim())
+            .await
+            .map_err(|e| platform("changing the time zone", e))?;
+    }
+    Ok(Json(me_response(auth, user.user_id, user.org_id).await?))
+}
+
+// ── members ──────────────────────────────────────────────────────────────
+
+/// The current organization's members.
+#[utoipa::path(
+    get,
+    path = "/organizations/current/members",
+    tag = "organizations",
+    responses((status = 200, description = "Members, oldest first", body = [MemberView]))
+)]
+pub async fn list_members(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+) -> Result<Json<Vec<MemberView>>, ApiError> {
+    let auth = &state;
+    let memberships = auth
+        .orgs
+        .list_members(user.org_id)
+        .await
+        .map_err(|e| platform("listing members", e))?;
+    let mut members = Vec::with_capacity(memberships.len());
+    for membership in memberships {
+        let Ok(profile) = auth.orgs.get_user(membership.user_id).await else {
+            continue;
+        };
+        members.push(MemberView {
+            user_id: membership.user_id,
+            email: profile.email,
+            display_name: profile.display_name,
+            role: role_name(membership.role),
+            status: membership.status.as_str().to_string(),
+            joined_at: membership.joined_at,
+        });
+    }
+    Ok(Json(members))
+}
+
+/// Change a member's role.
+#[utoipa::path(
+    patch,
+    path = "/organizations/current/members/{user_id}",
+    tag = "organizations",
+    params(("user_id" = Uuid, Path, description = "The member's user id")),
+    request_body = ChangeRoleRequest,
+    responses(
+        (status = 204, description = "Changed"),
+        (status = 400, description = "Would leave the organization without an owner", body = ErrorResponse),
+        (status = 403, description = "Not allowed to change this member", body = ErrorResponse),
+    )
+)]
+pub async fn change_member_role(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    Path(user_id): Path<Uuid>,
+    Json(body): Json<ChangeRoleRequest>,
+) -> Result<StatusCode, ApiError> {
+    let auth = &state;
+    require_manager(&user)?;
+    let new_role = parse_role(&body.role)?;
+    let target = membership_of(auth, user.org_id, user_id).await?;
+    if (target.role == Role::Owner || new_role == Role::Owner) && user.role != Role::Owner {
+        return Err(forbidden("only an owner can grant or change ownership"));
+    }
+    let owners = active_owner_count(auth, user.org_id).await?;
+    rules::validate_role_change(target.role, target.status, new_role, owners)
+        .map_err(|violation| bad_request(violation.to_string()))?;
+    auth.orgs
+        .change_member_role(user.org_id, user_id, new_role)
+        .await
+        .map_err(|e| platform("changing a role", e))?;
+    if new_role != target.role {
+        crate::ssf::events::role_changed(
+            auth,
+            user_id,
+            user.org_id,
+            new_role,
+            InitiatingEntity::Admin,
+        )
+        .await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Remove a member from the current organization.
+#[utoipa::path(
+    delete,
+    path = "/organizations/current/members/{user_id}",
+    tag = "organizations",
+    params(("user_id" = Uuid, Path, description = "The member's user id")),
+    responses(
+        (status = 204, description = "Removed"),
+        (status = 400, description = "The last owner cannot be removed", body = ErrorResponse),
+        (status = 403, description = "Not allowed to remove this member", body = ErrorResponse),
+    )
+)]
+pub async fn remove_member(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    Path(user_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let auth = &state;
+    require_manager(&user)?;
+    if user_id == user.user_id {
+        return Err(bad_request("to leave the organization yourself, use leave"));
+    }
+    let target = membership_of(auth, user.org_id, user_id).await?;
+    if target.role == Role::Owner && user.role != Role::Owner {
+        return Err(forbidden("only an owner can remove an owner"));
+    }
+    let owners = active_owner_count(auth, user.org_id).await?;
+    rules::validate_member_removal(target.role, target.status, owners)
+        .map_err(|violation| bad_request(violation.to_string()))?;
+    auth.orgs
+        .remove_member(user.org_id, user_id)
+        .await
+        .map_err(|e| platform("removing a member", e))?;
+    crate::ssf::events::account_purged(
+        auth,
+        user_id,
+        user.org_id,
+        InitiatingEntity::Admin,
+        "Removed from the organization",
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Leave the current organization. Continues in another organization of
+/// the user's when there is one (200 with the new session); otherwise signs
+/// out (204).
+#[utoipa::path(
+    post,
+    path = "/organizations/current/leave",
+    tag = "organizations",
+    responses(
+        (status = 200, description = "Left, now in another organization", body = MeResponse),
+        (status = 204, description = "Left and signed out"),
+        (status = 400, description = "The last owner cannot leave", body = ErrorResponse),
+    )
+)]
+pub async fn leave_organization(
+    State(state): State<HekatekeyState>,
+    client: ClientContext,
+    user: CurrentUser,
+) -> Result<Response, ApiError> {
+    let auth = &state;
+    let membership = membership_of(auth, user.org_id, user.user_id).await?;
+    let owners = active_owner_count(auth, user.org_id).await?;
+    rules::validate_leave(membership.role, membership.status, owners)
+        .map_err(|violation| bad_request(violation.to_string()))?;
+    auth.orgs
+        .remove_member(user.org_id, user.user_id)
+        .await
+        .map_err(|e| platform("leaving the organization", e))?;
+    if let Err(e) = auth.sessions.revoke_session(user.session_id).await {
+        tracing::warn!(error = %e, "could not revoke the session after leaving");
+    } else {
+        crate::ssf::events::session_revoked(
+            auth,
+            user.user_id,
+            user.org_id,
+            user.session_id,
+            InitiatingEntity::User,
+            "Left the organization",
+        )
+        .await;
+    }
+    crate::ssf::events::account_purged(
+        auth,
+        user.user_id,
+        user.org_id,
+        InitiatingEntity::User,
+        "Left the organization",
+    )
+    .await;
+    let remaining = active_organizations(auth, user.user_id).await?;
+    let Some(next) = remaining.first() else {
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            clear_session_cookie(&auth.global_settings().await?.auth),
+        );
+        return Ok(response);
+    };
+    let org_id = next.organization_id;
+    let session = start_session(auth, user.user_id, org_id, &client).await?;
+    let me = me_response(auth, user.user_id, org_id).await?;
+    Ok(with_session(session, StatusCode::OK, me))
+}
+
+/// Make another active member the owner; the current owner becomes an admin.
+#[utoipa::path(
+    post,
+    path = "/organizations/current/transfer-ownership",
+    tag = "organizations",
+    request_body = TransferOwnershipRequest,
+    responses(
+        (status = 204, description = "Transferred"),
+        (status = 400, description = "The target is not an active member", body = ErrorResponse),
+        (status = 403, description = "Only an owner can transfer ownership", body = ErrorResponse),
+    )
+)]
+pub async fn transfer_ownership(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    Json(body): Json<TransferOwnershipRequest>,
+) -> Result<StatusCode, ApiError> {
+    let auth = &state;
+    if body.user_id == user.user_id {
+        return Err(bad_request("you already own this organization"));
+    }
+    let target = membership_of(auth, user.org_id, body.user_id).await?;
+    rules::validate_transfer_ownership(user.role, target.status).map_err(|violation| {
+        match violation {
+            rules::OrgRuleViolation::OnlyOwnerCanTransferOwnership => {
+                forbidden(violation.to_string())
+            }
+            _ => bad_request(violation.to_string()),
+        }
+    })?;
+    auth.orgs
+        .change_member_role(user.org_id, body.user_id, Role::Owner)
+        .await
+        .map_err(|e| platform("granting ownership", e))?;
+    auth.orgs
+        .change_member_role(user.org_id, user.user_id, Role::Admin)
+        .await
+        .map_err(|e| platform("stepping down as owner", e))?;
+    if target.role != Role::Owner {
+        crate::ssf::events::role_changed(
+            auth,
+            body.user_id,
+            user.org_id,
+            Role::Owner,
+            InitiatingEntity::User,
+        )
+        .await;
+    }
+    crate::ssf::events::role_changed(
+        auth,
+        user.user_id,
+        user.org_id,
+        Role::Admin,
+        InitiatingEntity::User,
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ── invitations ──────────────────────────────────────────────────────────
+
+/// The current organization's open invitations (pending or expired).
+#[utoipa::path(
+    get,
+    path = "/organizations/current/invitations",
+    tag = "organizations",
+    responses(
+        (status = 200, description = "Open invitations", body = [InvitationView]),
+        (status = 403, description = "Not an owner or admin", body = ErrorResponse),
+    )
+)]
+pub async fn list_invitations(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+) -> Result<Json<Vec<InvitationView>>, ApiError> {
+    let auth = &state;
+    require_manager(&user)?;
+    let invitations = auth
+        .invitations
+        .list_open_invitations(user.org_id)
+        .await
+        .map_err(|e| platform("listing invitations", e))?;
+    let now = Utc::now();
+    Ok(Json(
+        invitations
+            .iter()
+            .map(|invitation| invitation_view(invitation, now))
+            .collect(),
+    ))
+}
+
+/// Invite someone by email. The response carries the redemption token.
+#[utoipa::path(
+    post,
+    path = "/organizations/current/invitations",
+    tag = "organizations",
+    request_body = CreateInvitationRequest,
+    responses(
+        (status = 201, description = "Invited", body = CreatedInvitation),
+        (status = 400, description = "Invalid email or role, or already a member", body = ErrorResponse),
+        (status = 403, description = "Not an owner or admin", body = ErrorResponse),
+    )
+)]
+pub async fn create_invitation(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    Json(body): Json<CreateInvitationRequest>,
+) -> Result<Response, ApiError> {
+    let auth = &state;
+    require_manager(&user)?;
+    let email = normalize_email(&body.email)?;
+    let role = parse_role(&body.role)?;
+    validate_invitation_role(role).map_err(|e| platform("inviting", e))?;
+    if let Ok(existing) = auth.orgs.get_user_by_email(&email).await {
+        if auth
+            .orgs
+            .get_membership(user.org_id, existing.user_id)
+            .await
+            .is_ok()
+        {
+            return Err(bad_request(
+                "this person is already a member of the organization",
+            ));
+        }
+    }
+    let token = generate_invitation_token();
+    let invitation = auth
+        .invitations
+        .create_invitation(
+            user.org_id,
+            &email,
+            role,
+            user.user_id,
+            &hash_invitation_token(&token),
+            Duration::days(DEFAULT_INVITATION_TTL_DAYS),
+        )
+        .await
+        .map_err(|e| platform("inviting", e))?;
+    // Emails the link when the publicUrl setting is set; the token is still
+    // returned below either way.
+    let settings = auth.org_settings(user.org_id).await?;
+    super::mail::send_invitation_email(auth, &settings, &email, user.org_id, &token);
+    let created = CreatedInvitation {
+        invitation: invitation_view(&invitation, Utc::now()),
+        token,
+    };
+    Ok((StatusCode::CREATED, Json(created)).into_response())
+}
+
+/// Revoke an open invitation of the current organization.
+#[utoipa::path(
+    delete,
+    path = "/organizations/current/invitations/{invitation_id}",
+    tag = "organizations",
+    params(("invitation_id" = Uuid, Path, description = "The invitation id")),
+    responses(
+        (status = 204, description = "Revoked"),
+        (status = 404, description = "No open invitation with this id", body = ErrorResponse),
+    )
+)]
+pub async fn revoke_invitation(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    Path(invitation_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let auth = &state;
+    require_manager(&user)?;
+    auth.invitations
+        .revoke_invitation(user.org_id, invitation_id)
+        .await
+        .map_err(|e| platform("revoking an invitation", e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// What an invitation link is for, before accepting it.
+#[utoipa::path(
+    get,
+    path = "/invitations/{token}",
+    security(()),
+    tag = "organizations",
+    params(("token" = String, Path, description = "The invitation token")),
+    responses(
+        (status = 200, description = "The invitation", body = InvitationPreview),
+        (status = 404, description = "No such invitation", body = ErrorResponse),
+    )
+)]
+pub async fn preview_invitation(
+    State(state): State<HekatekeyState>,
+    Path(token): Path<String>,
+) -> Result<Json<InvitationPreview>, ApiError> {
+    let auth = &state;
+    let invitation = invitation_for_token(auth, &token).await?;
+    let organization = auth
+        .orgs
+        .get_organization(invitation.org_id)
+        .await
+        .map_err(|e| platform("loading the organization", e))?;
+    let account_exists = auth.orgs.get_user_by_email(&invitation.email).await.is_ok();
+    Ok(Json(InvitationPreview {
+        organization_name: organization.name,
+        email: invitation.email.clone(),
+        role: role_name(invitation.role),
+        state: invitation_state(&invitation, Utc::now())
+            .as_str()
+            .to_string(),
+        account_exists,
+    }))
+}
+
+/// Accept an invitation and sign in to its organization: as the signed-in
+/// user (whose email must match), with the existing account's password, or
+/// by creating the account with a new password.
+#[utoipa::path(
+    post,
+    path = "/invitations/{token}/accept",
+    security(()),
+    tag = "organizations",
+    params(("token" = String, Path, description = "The invitation token")),
+    request_body = AcceptInvitationRequest,
+    responses(
+        (status = 200, description = "Joined and signed in", body = MeResponse),
+        (status = 400, description = "Invalid, expired or already used invitation", body = ErrorResponse),
+        (status = 401, description = "Wrong password for the existing account", body = ErrorResponse),
+        (status = 403, description = "Signed in as a different email", body = ErrorResponse),
+    )
+)]
+pub async fn accept_invitation(
+    State(state): State<HekatekeyState>,
+    client: ClientContext,
+    MaybeUser(signed_in): MaybeUser,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+    body: Option<Json<AcceptInvitationRequest>>,
+) -> Result<Response, ApiError> {
+    let auth = &state;
+    require_same_origin(&headers)?;
+    let body = body.map(|Json(body)| body).unwrap_or_default();
+    let invitation = invitation_for_token(auth, &token).await?;
+    if invitation_state(&invitation, Utc::now()) != InvitationState::Pending {
+        return Err(bad_request("this invitation is no longer valid"));
+    }
+    let existing = auth.orgs.get_user_by_email(&invitation.email).await.ok();
+
+    let user_id = match (signed_in, existing) {
+        (Some(current), _) => {
+            let profile = auth
+                .orgs
+                .get_user(current.user_id)
+                .await
+                .map_err(|e| platform("loading the user", e))?;
+            if !profile.email.eq_ignore_ascii_case(&invitation.email) {
+                return Err(forbidden(format!(
+                    "this invitation is for {}; sign in with that account",
+                    invitation.email
+                )));
+            }
+            auth.provisioner
+                .join_organization_from_invitation(current.user_id, &invitation)
+                .await
+                .map_err(|e| platform("accepting the invitation", e))?;
+            current.user_id
+        }
+        (None, Some(account)) => {
+            let password = body
+                .password
+                .as_deref()
+                .ok_or_else(|| bad_request("enter your password"))?;
+            // The same per-address limit and per-account lockout as
+            // signing in (a locked account answers like a wrong password).
+            if let Some(refused) = login_hardening::enforce_rate_limit(auth, "login", &client).await
+            {
+                return Ok(refused);
+            }
+            if login_hardening::check_password(auth, &invitation.email, password, &client)
+                .await?
+                .is_none()
+            {
+                return Err(ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "wrong password".to_string(),
+                ));
+            }
+            login_hardening::clear_failures(auth, account.user_id).await;
+            auth.provisioner
+                .join_organization_from_invitation(account.user_id, &invitation)
+                .await
+                .map_err(|e| platform("accepting the invitation", e))?;
+            account.user_id
+        }
+        (None, None) => {
+            let password = body
+                .password
+                .ok_or_else(|| bad_request("choose a password"))?;
+            validate_password(&password)?;
+            let display_name = optional_display_name(body.display_name.as_deref())?;
+            let password_hash = hash_secret(password, false).await?;
+            let (user, _) = auth
+                .provisioner
+                .create_account_from_invitation(
+                    NewAccount {
+                        email: &invitation.email,
+                        display_name: display_name.as_deref(),
+                        password_hash: &password_hash,
+                    },
+                    &invitation,
+                )
+                .await
+                .map_err(|e| platform("accepting the invitation", e))?;
+            user.user_id
+        }
+    };
+
+    if let Some(current) = signed_in {
+        if let Err(e) = auth.sessions.revoke_session(current.session_id).await {
+            tracing::warn!(error = %e, "could not revoke the previous session");
+        } else {
+            crate::ssf::events::session_revoked(
+                auth,
+                current.user_id,
+                current.org_id,
+                current.session_id,
+                InitiatingEntity::User,
+                "Switched to the organization of an accepted invitation",
+            )
+            .await;
+        }
+    }
+    // Opening the invitation link proved the address receives mail.
+    if let Err(e) = auth.provider.oidc.set_email_verified(user_id, true).await {
+        tracing::warn!(error = %e, "could not mark the email verified");
+    }
+    let session = start_session(auth, user_id, invitation.org_id, &client).await?;
+    crate::ssf::events::session_established(
+        auth,
+        user_id,
+        invitation.org_id,
+        session.session_id,
+        None,
+    )
+    .await;
+    let me = me_response(auth, user_id, invitation.org_id).await?;
+    Ok(with_session(session, StatusCode::OK, me))
+}
+
+// ── API keys ─────────────────────────────────────────────────────────────
+
+/// The current organization's API keys, revoked ones included.
+#[utoipa::path(
+    get,
+    path = "/organizations/current/api-keys",
+    tag = "organizations",
+    responses(
+        (status = 200, description = "API keys, oldest first", body = [ApiKeyView]),
+        (status = 403, description = "Not an owner or admin", body = ErrorResponse),
+    )
+)]
+pub async fn list_api_keys(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+) -> Result<Json<Vec<ApiKeyView>>, ApiError> {
+    let auth = &state;
+    require_manager(&user)?;
+    let clients = auth
+        .clients
+        .list_clients(user.org_id)
+        .await
+        .map_err(|e| platform("listing API keys", e))?;
+    Ok(Json(
+        clients
+            .into_iter()
+            .map(|client| ApiKeyView {
+                key_id: client.client_id,
+                name: client.name,
+                created_at: client.created_at,
+                revoked_at: client.revoked_at,
+                scopes: client.scopes,
+            })
+            .collect(),
+    ))
+}
+
+/// Create an API key for the current organization. The key is returned
+/// only in this response.
+#[utoipa::path(
+    post,
+    path = "/organizations/current/api-keys",
+    tag = "organizations",
+    request_body = CreateApiKeyRequest,
+    responses(
+        (status = 201, description = "Created", body = CreatedApiKey),
+        (status = 403, description = "Not an owner or admin", body = ErrorResponse),
+    )
+)]
+pub async fn create_api_key(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    Json(body): Json<CreateApiKeyRequest>,
+) -> Result<Response, ApiError> {
+    let auth = &state;
+    require_manager(&user)?;
+    let name = validate_name(&body.name, "key name")?;
+    let catalog = auth.global_settings().await?.scope_catalog.clone();
+    let scopes = parse_requested_scopes(&catalog, body.scopes.as_deref())?;
+    let secret = generate_invitation_token();
+    let secret_hash = hash_secret(secret.clone(), true).await?;
+    let client = auth
+        .clients
+        .create_client(user.org_id, &name, &secret_hash, scopes)
+        .await
+        .map_err(|e| platform("creating an API key", e))?;
+    let created = CreatedApiKey {
+        key: format_api_key(client.org_id, client.client_id, &secret),
+        api_key: ApiKeyView {
+            key_id: client.client_id,
+            name: client.name,
+            created_at: client.created_at,
+            revoked_at: client.revoked_at,
+            scopes: client.scopes,
+        },
+    };
+    Ok((StatusCode::CREATED, Json(created)).into_response())
+}
+
+/// Revoke an API key of the current organization; it stops working at once.
+#[utoipa::path(
+    delete,
+    path = "/organizations/current/api-keys/{key_id}",
+    tag = "organizations",
+    params(("key_id" = Uuid, Path, description = "The API key id")),
+    responses(
+        (status = 204, description = "Revoked"),
+        (status = 404, description = "No API key with this id", body = ErrorResponse),
+    )
+)]
+pub async fn revoke_api_key(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    Path(key_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let auth = &state;
+    require_manager(&user)?;
+    auth.clients
+        .revoke_client(user.org_id, key_id)
+        .await
+        .map_err(|e| platform("revoking an API key", e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emails_are_trimmed_lowercased_and_checked() {
+        assert_eq!(
+            normalize_email("  Ada@Example.COM ").unwrap(),
+            "ada@example.com"
+        );
+        for bad in [
+            "",
+            "ada",
+            "ada@localhost",
+            "a da@example.com",
+            "@example.com",
+        ] {
+            assert!(normalize_email(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn roles_parse_strictly() {
+        assert_eq!(parse_role("Viewer").unwrap(), Role::Viewer);
+        assert_eq!(parse_role(" owner ").unwrap(), Role::Owner);
+        assert!(parse_role("super_admin").is_err());
+        assert!(parse_role("boss").is_err());
+    }
+
+    #[test]
+    fn passwords_and_names_have_bounds() {
+        assert!(validate_password("short").is_err());
+        assert!(validate_password("long enough").is_ok());
+        assert!(validate_name("   ", "organization name").is_err());
+        assert_eq!(
+            validate_name(" Acme ", "organization name").unwrap(),
+            "Acme"
+        );
+        assert!(validate_name(&"x".repeat(MAX_NAME_LEN + 1), "name").is_err());
+        assert_eq!(optional_display_name(Some("  ")).unwrap(), None);
+    }
+}

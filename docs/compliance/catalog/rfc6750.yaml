@@ -1,0 +1,366 @@
+spec: RFC 6750
+title: 'The OAuth 2.0 Authorization Framework: Bearer Token Usage'
+version: RFC 6750
+date: 2012-10
+source_url: https://www.rfc-editor.org/rfc/rfc6750.txt
+requirements:
+- id: rfc6750-2-a
+  spec: RFC 6750
+  section: '2'
+  level: MUST NOT
+  role: resource_server
+  requirement: Reject requests presenting the bearer token via more than one method
+  quote: Clients MUST NOT use more than one method to transmit the token in each request.
+  testable: true
+  ui: false
+  notes: RS helper library; AS/RS enforcement of client requirement; expect 400 invalid_request
+- id: rfc6750-2.1-a
+  spec: RFC 6750
+  section: '2.1'
+  level: MUST
+  role: resource_server
+  requirement: 'Support the Authorization: Bearer request header method'
+  quote: Resource servers MUST support this method.
+  testable: true
+  ui: false
+  notes: RS helper library
+- id: rfc6750-2.1-b
+  spec: RFC 6750
+  section: '2.1'
+  level: MUST
+  role: resource_server
+  requirement: Parse Bearer credentials per the b64token ABNF; reject malformed credentials
+  quote: b64token = 1*( ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/" ) *"=" credentials = "Bearer" 1*SP b64token
+  testable: true
+  ui: false
+  notes: RS helper library; descriptive ABNF, no BCP14 keyword
+- id: rfc6750-2.2-a
+  spec: RFC 6750
+  section: '2.2'
+  level: MAY
+  role: resource_server
+  requirement: May support the form-encoded body parameter (access_token) method
+  quote: Resource servers MAY support this method.
+  testable: true
+  ui: false
+  notes: RS helper library; optional feature
+- id: rfc6750-2.2-b
+  spec: RFC 6750
+  section: '2.2'
+  level: MUST NOT
+  role: resource_server
+  requirement: Accept form-body tokens only when all conditions (form Content-Type, single-part body, ASCII, non-GET) are met
+  quote: 'The client MUST NOT use this method unless all of the following conditions are met:'
+  testable: true
+  ui: false
+  notes: RS helper library; only if form-body method supported; AS/RS enforcement of client requirement
+- id: rfc6750-2.2-c
+  spec: RFC 6750
+  section: '2.2'
+  level: MUST NOT
+  role: resource_server
+  requirement: Do not accept form-body access_token on GET requests
+  quote: In particular, this means that the "GET" method MUST NOT be used.
+  testable: true
+  ui: false
+  notes: RS helper library; only if form-body method supported
+- id: rfc6750-2.3-a
+  spec: RFC 6750
+  section: '2.3'
+  level: MAY
+  role: resource_server
+  requirement: May support the URI query parameter (access_token) method
+  quote: Resource servers MAY support this method.
+  testable: true
+  ui: false
+  notes: RS helper library; optional feature; discouraged by RFC 9700/OAuth 2.1
+- id: rfc6750-2.3-b
+  spec: RFC 6750
+  section: '2.3'
+  level: SHOULD
+  role: resource_server
+  requirement: 'Include Cache-Control: private on 2xx responses to requests using the URI query method'
+  quote: Server success (2XX status) responses to these requests SHOULD contain a Cache-Control header with the "private" option.
+  testable: true
+  ui: false
+  notes: RS helper library; only if query method supported
+- id: rfc6750-3-a
+  spec: RFC 6750
+  section: '3'
+  level: MUST
+  role: resource_server
+  requirement: Include WWW-Authenticate when the request lacks credentials or the token does not grant access
+  quote: If the protected resource request does not include authentication credentials or does not contain an access token that enables access to the protected resource, the resource server MUST include the HTTP "WWW-Authenticate" response header field; it MAY include it in response to other conditions as well.
+  testable: true
+  ui: false
+  notes: RS helper library
+- id: rfc6750-3-b
+  spec: RFC 6750
+  section: '3'
+  level: MAY
+  role: resource_server
+  requirement: May include WWW-Authenticate in response to other conditions
+  quote: If the protected resource request does not include authentication credentials or does not contain an access token that enables access to the protected resource, the resource server MUST include the HTTP "WWW-Authenticate" response header field; it MAY include it in response to other conditions as well.
+  testable: true
+  ui: false
+  notes: RS helper library
+- id: rfc6750-3-c
+  spec: RFC 6750
+  section: '3'
+  level: MUST
+  role: resource_server
+  requirement: Use auth-scheme "Bearer" in challenges
+  quote: All challenges defined by this specification MUST use the auth-scheme value "Bearer".
+  testable: true
+  ui: false
+  notes: RS helper library
+- id: rfc6750-3-d
+  spec: RFC 6750
+  section: '3'
+  level: MUST
+  role: resource_server
+  requirement: Follow the Bearer scheme with one or more auth-param values
+  quote: This scheme MUST be followed by one or more auth-param values.
+  testable: true
+  ui: false
+  notes: RS helper library
+- id: rfc6750-3-e
+  spec: RFC 6750
+  section: '3'
+  level: MAY
+  role: resource_server
+  requirement: May include a realm attribute
+  quote: A "realm" attribute MAY be included to indicate the scope of protection in the manner described in HTTP/1.1 [RFC2617].
+  testable: true
+  ui: false
+  notes: RS helper library; optional
+- id: rfc6750-3-f
+  spec: RFC 6750
+  section: '3'
+  level: MUST NOT
+  role: resource_server
+  requirement: Emit the realm attribute at most once
+  quote: The "realm" attribute MUST NOT appear more than once.
+  testable: true
+  ui: false
+  notes: RS helper library
+- id: rfc6750-3-g
+  spec: RFC 6750
+  section: '3'
+  level: OPTIONAL
+  role: resource_server
+  requirement: May include a scope attribute
+  quote: Use of the "scope" attribute is OPTIONAL.
+  testable: true
+  ui: false
+  notes: RS helper library; optional
+- id: rfc6750-3-h
+  spec: RFC 6750
+  section: '3'
+  level: MUST NOT
+  role: resource_server
+  requirement: Emit the scope attribute at most once
+  quote: The "scope" attribute MUST NOT appear more than once.
+  testable: true
+  ui: false
+  notes: RS helper library
+- id: rfc6750-3-i
+  spec: RFC 6750
+  section: '3'
+  level: SHOULD
+  role: resource_server
+  requirement: Include the error attribute when a presented token fails authentication
+  quote: If the protected resource request included an access token and failed authentication, the resource server SHOULD include the "error" attribute to provide the client with the reason why the access request was declined.
+  testable: true
+  ui: false
+  notes: RS helper library
+- id: rfc6750-3-j
+  spec: RFC 6750
+  section: '3'
+  level: MAY
+  role: resource_server
+  requirement: May include error_description / error_uri attributes
+  quote: In addition, the resource server MAY include the "error_description" attribute to provide developers a human-readable explanation that is not meant to be displayed to end-users.
+  testable: true
+  ui: false
+  notes: RS helper library; optional
+- id: rfc6750-3-k
+  spec: RFC 6750
+  section: '3'
+  level: MUST NOT
+  role: resource_server
+  requirement: Emit error, error_description and error_uri at most once each
+  quote: The "error", "error_description", and "error_uri" attributes MUST NOT appear more than once.
+  testable: true
+  ui: false
+  notes: RS helper library
+- id: rfc6750-3-l
+  spec: RFC 6750
+  section: '3'
+  level: MUST NOT
+  role: resource_server
+  requirement: Restrict scope attribute values to %x21 / %x23-5B / %x5D-7E with %x20 delimiters
+  quote: Values for the "scope" attribute (specified in Appendix A.4 of [RFC6749]) MUST NOT include characters outside the set %x21 / %x23-5B / %x5D-7E for representing scope values and %x20 for delimiters between scope values.
+  testable: true
+  ui: false
+  notes: RS helper library
+- id: rfc6750-3-m
+  spec: RFC 6750
+  section: '3'
+  level: MUST NOT
+  role: resource_server
+  requirement: Restrict error and error_description values to %x20-21 / %x23-5B / %x5D-7E
+  quote: Values for the "error" and "error_description" attributes (specified in Appendixes A.7 and A.8 of [RFC6749]) MUST NOT include characters outside the set %x20-21 / %x23-5B / %x5D-7E.
+  testable: true
+  ui: false
+  notes: RS helper library
+- id: rfc6750-3-n
+  spec: RFC 6750
+  section: '3'
+  level: MUST
+  role: resource_server
+  requirement: Ensure error_uri is a URI-reference with allowed characters only
+  quote: Values for the "error_uri" attribute (specified in Appendix A.9 of [RFC6749]) MUST conform to the URI-reference syntax and thus MUST NOT include characters outside the set %x21 / %x23-5B / %x5D-7E.
+  testable: true
+  ui: false
+  notes: RS helper library
+- id: rfc6750-3.1-a
+  spec: RFC 6750
+  section: '3.1'
+  level: SHOULD
+  role: resource_server
+  requirement: Respond 400 with error="invalid_request" for malformed requests (including multiple token methods)
+  quote: The resource server SHOULD respond with the HTTP 400 (Bad Request) status code.
+  testable: true
+  ui: false
+  notes: RS helper library
+- id: rfc6750-3.1-b
+  spec: RFC 6750
+  section: '3.1'
+  level: SHOULD
+  role: resource_server
+  requirement: Respond 401 with error="invalid_token" for expired, revoked, malformed or invalid tokens
+  quote: The resource SHOULD respond with the HTTP 401 (Unauthorized) status code.
+  testable: true
+  ui: false
+  notes: RS helper library
+- id: rfc6750-3.1-c
+  spec: RFC 6750
+  section: '3.1'
+  level: SHOULD
+  role: resource_server
+  requirement: Respond 403 with error="insufficient_scope" when the token lacks required privileges
+  quote: The resource server SHOULD respond with the HTTP 403 (Forbidden) status code and MAY include the "scope" attribute with the scope necessary to access the protected resource.
+  testable: true
+  ui: false
+  notes: RS helper library
+- id: rfc6750-3.1-d
+  spec: RFC 6750
+  section: '3.1'
+  level: MAY
+  role: resource_server
+  requirement: May include the required scope in insufficient_scope challenges
+  quote: The resource server SHOULD respond with the HTTP 403 (Forbidden) status code and MAY include the "scope" attribute with the scope necessary to access the protected resource.
+  testable: true
+  ui: false
+  notes: RS helper library; optional
+- id: rfc6750-3.1-e
+  spec: RFC 6750
+  section: '3.1'
+  level: SHOULD NOT
+  role: resource_server
+  requirement: Omit error codes when the request lacks any authentication information
+  quote: If the request lacks any authentication information (e.g., the client was unaware that authentication is necessary or attempted using an unsupported authentication method), the resource server SHOULD NOT include an error code or other error information.
+  testable: true
+  ui: false
+  notes: RS helper library
+- id: rfc6750-5.2-a
+  spec: RFC 6750
+  section: '5.2'
+  level: MUST
+  role: authorization_server
+  requirement: Make token references (opaque tokens) infeasible to guess
+  quote: Such references MUST be infeasible for an attacker to guess; using a reference may require an extra interaction between a server and the token issuer to resolve the reference to the authorization information.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc6750-5.2-b
+  spec: RFC 6750
+  section: '5.2'
+  level: MUST
+  role: authorization_server
+  requirement: Integrity-protect tokens sufficiently to prevent modification
+  quote: The token integrity protection MUST be sufficient to prevent the token from being modified.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc6750-5.2-c
+  spec: RFC 6750
+  section: '5.2'
+  level: RECOMMENDED
+  role: authorization_server
+  requirement: Restrict tokens to a specific scope
+  quote: Restricting the use of the token to a specific scope is also RECOMMENDED.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc6750-5.2-d
+  spec: RFC 6750
+  section: '5.2'
+  level: MUST
+  role: authorization_server
+  requirement: Implement TLS
+  quote: The authorization server MUST implement TLS.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc6750-5.2-e
+  spec: RFC 6750
+  section: '5.2'
+  level: MUST
+  role: authorization_server
+  requirement: Encrypt tokens when the client must be prevented from observing token contents
+  quote: For those cases where the client is prevented from observing the contents of the token, token encryption MUST be applied in addition to the usage of TLS protection.
+  testable: true
+  ui: false
+  notes: only if confidential token contents are a deployment requirement
+- id: rfc6750-5.2-f
+  spec: RFC 6750
+  section: '5.2'
+  level: MUST
+  role: authorization_server
+  requirement: Limit bearer token lifetime (e.g. validity time inside protected token)
+  quote: First, the lifetime of the token MUST be limited; one means of achieving this is by putting a validity time field inside the protected part of the token.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc6750-5.3-a
+  spec: RFC 6750
+  section: '5.3'
+  level: SHOULD
+  role: authorization_server
+  requirement: Issue short-lived bearer tokens (one hour or less), especially for browser clients
+  quote: Token servers SHOULD issue short-lived (one hour or less) bearer tokens, particularly when issuing tokens to clients that run within a web browser or other environments where information leakage may occur.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc6750-5.3-b
+  spec: RFC 6750
+  section: '5.3'
+  level: SHOULD
+  role: authorization_server
+  requirement: Issue bearer tokens with an audience restriction
+  quote: Token servers SHOULD issue bearer tokens that contain an audience restriction, scoping their use to the intended relying party or set of relying parties.
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc6750-5.3-c
+  spec: RFC 6750
+  section: '5.3'
+  level: SHOULD NOT
+  role: authorization_server
+  requirement: Do not pass bearer tokens in page URLs
+  quote: Bearer tokens SHOULD NOT be passed in page URLs (for example, as query string parameters).
+  testable: true
+  ui: false
+  notes: implies no implicit-grant/query-token delivery

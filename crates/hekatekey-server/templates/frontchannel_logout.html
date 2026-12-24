@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="{{ locale }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>{{ t["logout.done_title"] }} · {{ theme.name }}</title>
+  {% for sheet in urls.stylesheets %}<link rel="stylesheet" href="{{ sheet }}">
+  {% endfor %}
+</head>
+<body class="ws-body ws-layout-centered ws-page-{{ page }}"{% if frontchannel.continue %} data-continue="{{ frontchannel.continue }}"{% endif %}>
+  <div class="ws-shell">
+    <main class="ws-main" id="main">
+      <div class="ws-card">
+        <header class="ws-brand">
+          {% if theme.logo_url %}
+          <picture>
+            {% if theme.logo_dark_url %}<source srcset="{{ theme.logo_dark_url }}" media="(prefers-color-scheme: dark)">{% endif %}
+            <img class="ws-logo" src="{{ theme.logo_url }}" alt="{{ theme.name }}">
+          </picture>
+          {% else %}
+          <span class="ws-wordmark">{{ theme.name }}</span>
+          {% endif %}
+        </header>
+        <div id="logged-out" class="ws-logged-out">
+          <div class="ws-status-icon ws-status-done" aria-hidden="true">✓</div>
+          <h1 class="ws-title">{{ t["logout.done_heading"] }}</h1>
+          <p class="ws-subtitle">{% if frontchannel.continue %}{{ t["logout.signing_out_apps"] }}{% else %}{{ t["logout.done_help"] }}{% endif %}</p>
+          {% if problem %}<div class="ws-alert" role="alert" id="logout-problem">{{ problem }}</div>{% endif %}
+          {% if frontchannel.continue %}<noscript><p class="ws-note"><a id="logout-continue" href="{{ frontchannel.continue }}">{{ t["logout.continue"] }}</a></p></noscript>{% endif %}
+        </div>
+        <div class="ws-frames" aria-hidden="true">
+          {% for frame in frontchannel.frames %}<iframe class="ws-frontchannel" src="{{ frame }}" title="" tabindex="-1" referrerpolicy="no-referrer"></iframe>
+          {% endfor %}
+        </div>
+      </div>
+      <footer class="ws-footer"><p class="ws-secured">{{ t["common.secured_by"] }}</p></footer>
+    </main>
+  </div>
+  {% if frontchannel.continue %}<script nonce="{{ frontchannel.nonce }}">
+    (function () {
+      var target = document.body.getAttribute("data-continue");
+      var done = false;
+      function go() { if (!done) { done = true; window.location.replace(target); } }
+      window.addEventListener("load", go);
+      setTimeout(go, 5000);
+    })();
+  </script>{% endif %}
+</body>
+</html>

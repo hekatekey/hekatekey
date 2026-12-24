@@ -1,0 +1,287 @@
+//! Real-Postgres proof of the deployment tables: settings documents (one
+//! global row, per-organization rows, versions, cascade on organization
+//! delete), the stored seal, the migration being re-runnable, and
+//! initialization writing everything in one transaction exactly once.
+//! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
+
+use std::str::FromStr;
+
+use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::seal::SealedRootKey;
+use hekatekey_postgres::install::{self, InitOutcome, Installation};
+use hekatekey_postgres::{
+    NewAccount, PgOrganizationStore, PgSealStore, PgSettingsStore, SettingsScope,
+};
+use serde_json::json;
+use sqlx::postgres::PgConnectOptions;
+use sqlx::{ConnectOptions, Row};
+use uuid::Uuid;
+
+struct TestDb {
+    admin_opts: PgConnectOptions,
+    db_name: String,
+}
+
+impl TestDb {
+    async fn cleanup(self) {
+        let Ok(mut admin_conn) = self.admin_opts.connect().await else {
+            return;
+        };
+        let _ = sqlx::query(&format!(
+            "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
+            self.db_name
+        ))
+        .execute(&mut admin_conn)
+        .await;
+    }
+}
+
+async fn isolated_pool(label: &str) -> Option<(sqlx::PgPool, TestDb)> {
+    let base_url = std::env::var("HEKATEKEY_TEST_DATABASE_URL").ok()?;
+    let opts = PgConnectOptions::from_str(&base_url).expect("valid HEKATEKEY_TEST_DATABASE_URL");
+    let admin_opts = opts.clone().database("postgres");
+    let db_name = format!("hekatekey_test_{label}_{}", Uuid::new_v4().simple());
+    let mut admin_conn = admin_opts.clone().connect().await.expect("admin");
+    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
+        .execute(&mut admin_conn)
+        .await
+        .expect("create scratch database");
+    let pool = hekatekey_postgres::connect_and_migrate_with_options(
+        hekatekey_postgres::PgPoolOptions::new().max_connections(10),
+        opts.database(&db_name),
+    )
+    .await
+    .expect("connect + migrate");
+    Some((
+        pool,
+        TestDb {
+            admin_opts,
+            db_name,
+        },
+    ))
+}
+
+fn seal() -> SealedRootKey {
+    SealedRootKey {
+        provider: "passphrase".to_string(),
+        params: json!({ "m_cost": 8, "t_cost": 1, "p_cost": 1 }),
+        salt: vec![1; 16],
+        nonce: vec![2; 12],
+        wrapped_key: vec![3; 48],
+        verifier: vec![4; 32],
+    }
+}
+
+#[tokio::test]
+async fn migrations_are_idempotent() {
+    let Some((pool, db)) = isolated_pool("remigrate").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+    hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+    let tables: i64 =
+        sqlx::query("SELECT count(*) AS n FROM pg_tables WHERE tablename LIKE 'hekatekey\\_%'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .get("n");
+    assert!(tables >= 25, "{tables}");
+    let foreign: i64 = sqlx::query(
+        "SELECT count(*) AS n FROM pg_tables WHERE schemaname = 'public' AND tablename NOT LIKE 'hekatekey\\_%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap()
+    .get("n");
+    assert_eq!(foreign, 0, "every table is prefixed");
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn settings_documents_are_versioned_scoped_and_cascade() {
+    let Some((pool, db)) = isolated_pool("settings").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let store = PgSettingsStore::new(pool.clone());
+    assert!(store.get(SettingsScope::Global).await.unwrap().is_none());
+
+    let actor = Uuid::now_v7();
+    let first = store
+        .put(SettingsScope::Global, &json!({ "signup": "open" }), None)
+        .await
+        .unwrap();
+    assert_eq!(first.version, 1);
+    assert_eq!(first.updated_by, None);
+    let second = store
+        .put(
+            SettingsScope::Global,
+            &json!({ "signup": "invite-only" }),
+            Some(actor),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.version, 2);
+    assert_eq!(second.updated_by, Some(actor));
+    assert_eq!(
+        store
+            .get(SettingsScope::Global)
+            .await
+            .unwrap()
+            .unwrap()
+            .document,
+        json!({ "signup": "invite-only" })
+    );
+
+    // An organization's row needs the organization.
+    let missing = store
+        .put(
+            SettingsScope::Organization(Uuid::now_v7()),
+            &json!({}),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(missing.status_code(), 404);
+
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let org = orgs.create_organization("Acme").await.unwrap();
+    let scope = SettingsScope::Organization(org.org_id);
+    assert_eq!(scope.id(), format!("org:{}", org.org_id));
+    store
+        .put(scope, &json!({ "sessionTtlHours": 2 }), None)
+        .await
+        .unwrap();
+    let all = store.list().await.unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(all.iter().any(|row| row.scope == scope));
+
+    // The id and the organization must agree.
+    let forged = sqlx::query(
+        "INSERT INTO hekatekey_settings (id, org_id, document) VALUES ('global', $1, '{}')",
+    )
+    .bind(org.org_id)
+    .execute(&pool)
+    .await;
+    assert!(forged.is_err());
+
+    // Deleting the organization deletes its overrides.
+    orgs.delete_organization(org.org_id).await.unwrap();
+    assert!(store.get(scope).await.unwrap().is_none());
+    assert!(!store.delete_organization(org.org_id).await.unwrap());
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn initialization_writes_everything_once() {
+    let Some((pool, db)) = isolated_pool("install").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    assert!(!install::is_initialized(&pool).await.unwrap());
+    assert!(PgSealStore::new(pool.clone())
+        .get()
+        .await
+        .unwrap()
+        .is_none());
+    let org_id = Uuid::now_v7();
+    let installation = || Installation {
+        operator: NewAccount {
+            email: "ops@example.com",
+            display_name: Some("Ops"),
+            password_hash: "hash",
+        },
+        organization_name: "Example",
+        organization_id: Some(org_id),
+        settings: json!({ "issuer": "https://id.example.test" }),
+        seal: seal(),
+        provisioning: Default::default(),
+    };
+    let outcome = install::initialize(&pool, installation()).await.unwrap();
+    let InitOutcome::Initialized {
+        operator_id,
+        org_id: created,
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(created, org_id, "the requested organization id");
+    assert!(install::is_initialized(&pool).await.unwrap());
+    assert_eq!(
+        PgSealStore::new(pool.clone()).get().await.unwrap(),
+        Some(seal())
+    );
+    let operator: bool = sqlx::query(
+        "SELECT EXISTS (SELECT 1 FROM hekatekey_platform_admins WHERE user_id = $1) AS yes",
+    )
+    .bind(operator_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap()
+    .get("yes");
+    assert!(operator);
+
+    assert_eq!(
+        install::initialize(&pool, installation()).await.unwrap(),
+        InitOutcome::AlreadyInitialized
+    );
+    let users: i64 = sqlx::query("SELECT count(*) AS n FROM hekatekey_users")
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get("n");
+    assert_eq!(users, 1);
+
+    // The seal and the marker are single rows.
+    assert!(sqlx::query(
+        "INSERT INTO hekatekey_seal (id, provider, params, salt, nonce, wrapped_key, verifier) \
+         VALUES (2, 'x', '{}', '', '', '', '')"
+    )
+    .execute(&pool)
+    .await
+    .is_err());
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_failed_initialization_leaves_nothing_behind() {
+    let Some((pool, db)) = isolated_pool("install_fail").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    // An organization id that collides fails the transaction after the
+    // user was inserted; nothing of it may remain.
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let taken = orgs.create_organization("Taken").await.unwrap();
+    let error = install::initialize(
+        &pool,
+        Installation {
+            operator: NewAccount {
+                email: "ops@example.com",
+                display_name: None,
+                password_hash: "hash",
+            },
+            organization_name: "Example",
+            organization_id: Some(taken.org_id),
+            settings: json!({}),
+            seal: seal(),
+            provisioning: Default::default(),
+        },
+    )
+    .await;
+    assert!(error.is_err());
+    assert!(!install::is_initialized(&pool).await.unwrap());
+    let users: i64 = sqlx::query("SELECT count(*) AS n FROM hekatekey_users")
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get("n");
+    assert_eq!(users, 0);
+    assert!(PgSealStore::new(pool.clone())
+        .get()
+        .await
+        .unwrap()
+        .is_none());
+    db.cleanup().await;
+}

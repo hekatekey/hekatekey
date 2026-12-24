@@ -1,0 +1,657 @@
+//! TOTP multi-factor authentication over HTTP: turning it on and off,
+//! backup codes, and the second step of signing in.
+//!
+//! **Signing in with MFA.** `POST /auth/login` checks the password; for an
+//! account with confirmed TOTP it answers 202 with a challenge token
+//! instead of a session (see [`begin_mfa_challenge`]). `POST /auth/mfa/verify`
+//! takes that token and a TOTP code or a backup code and, only then, starts
+//! the session. The token is single use, lives five minutes, and survives
+//! at most five wrong codes; every wrong code also counts toward the
+//! account's lockout, so knowing the password buys a handful of guesses at
+//! the second factor, not an unlimited stream. A TOTP code is accepted once
+//! per time step (the replay rule `hekatekey_identity::mfa` documents).
+//!
+//! **Managing MFA** needs a signed-in user, and every change that could
+//! lock the real owner out or hand an attacker a lasting second factor
+//! needs proof beyond the session cookie: enrolling asks for the current
+//! password; disabling and regenerating backup codes ask for the current
+//! password or a current code. A wrong answer counts toward the lockout,
+//! like a wrong password at sign-in. Confirming enrollment returns the
+//! first set of backup codes — the only time they are shown, as with every
+//! regeneration.
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use chrono::{DateTime, Utc};
+use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::credential::{Authenticator, PasswordAuthenticator};
+use hekatekey_identity::mfa::{
+    otpauth_url_for, MfaStore, SecondFactorCode, DEFAULT_BACKUP_CODE_COUNT,
+};
+use hekatekey_identity::mfa_challenge::{
+    generate_challenge_token, hash_challenge_token, MfaChallengeStore,
+};
+use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::role::MemberStatus;
+use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::login_hardening::{
+    enforce_rate_limit, is_account_locked, record, record_credential_failure, record_sign_in,
+    ClientContext,
+};
+use super::routes::{
+    active_organizations, me_response, require_same_origin, start_session, with_session,
+};
+use super::{CurrentUser, HekatekeyState};
+use crate::{internal_error, ApiError, ErrorResponse};
+
+// ── wire types ───────────────────────────────────────────────────────────
+
+/// `POST /auth/login`'s answer for an account with MFA: no session yet.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MfaChallengeResponse {
+    /// Always `true`: the password was right, a second factor is needed.
+    pub mfa_required: bool,
+    /// Send back to `POST /auth/mfa/verify`. Single use; treat it like a
+    /// password until it expires.
+    pub challenge_token: String,
+    pub expires_at: DateTime<Utc>,
+    /// What `POST /auth/mfa/verify` accepts: `totp`, `backup_code`.
+    pub methods: Vec<String>,
+}
+
+/// Deliberately not `Debug`: it carries a live credential.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MfaVerifyRequest {
+    pub challenge_token: String,
+    /// A 6-digit code from the authenticator app, or an unused backup code.
+    pub code: String,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MfaStatus {
+    /// Whether sign-in asks for a second factor.
+    pub enabled: bool,
+    /// Unused backup codes left (zero when MFA is off).
+    pub backup_codes_remaining: u32,
+}
+
+/// Deliberately not `Debug`: it carries a plaintext password.
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MfaEnrollRequest {
+    /// The account's current password.
+    pub password: String,
+}
+
+/// Shown once: the secret is also what the QR code encodes.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MfaEnrollment {
+    /// Base32, for typing into an app that cannot scan.
+    pub secret: String,
+    /// `otpauth://totp/...` — render as a QR code.
+    pub otpauth_url: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MfaCodeRequest {
+    /// A 6-digit code from the authenticator app.
+    pub code: String,
+}
+
+/// Proof beyond the session cookie. Give one of the two. Deliberately not
+/// `Debug`.
+#[derive(Deserialize, ToSchema, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MfaStepUpRequest {
+    /// The account's current password.
+    pub password: Option<String>,
+    /// A current TOTP code or an unused backup code.
+    pub code: Option<String>,
+}
+
+/// Backup codes, shown only in this response. Each works once.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupCodes {
+    pub backup_codes: Vec<String>,
+}
+
+// ── helpers ──────────────────────────────────────────────────────────────
+
+fn unauthorized(message: &str) -> ApiError {
+    ApiError::new(StatusCode::UNAUTHORIZED, message.to_string())
+}
+
+fn too_many_attempts() -> ApiError {
+    ApiError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too many failed attempts; try again later".to_string(),
+    )
+}
+
+/// Check a second-factor code for `user_id`: TOTP (replay-protected by the
+/// store) or a backup code (consumed on success). Returns the method used
+/// on success.
+pub(crate) async fn check_second_factor(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    raw_code: &str,
+) -> Result<Option<&'static str>, ApiError> {
+    let code = SecondFactorCode::classify(raw_code);
+    let mfa = &auth.hardening.mfa;
+    let ok = match &code {
+        SecondFactorCode::Totp(totp) => mfa.verify_totp_code(user_id, totp).await,
+        SecondFactorCode::Backup(backup) => mfa.consume_backup_code(user_id, backup).await,
+    }
+    .map_err(|e| internal_error("checking a second factor", e))?;
+    Ok(ok.then(|| code.method()))
+}
+
+/// Proof beyond the session cookie for a sensitive MFA change — see the
+/// module doc comment. A wrong answer counts toward the lockout.
+async fn require_step_up(
+    auth: &HekatekeyState,
+    user: &CurrentUser,
+    body: &MfaStepUpRequest,
+    client: &ClientContext,
+    allow_code: bool,
+) -> Result<(), ApiError> {
+    if is_account_locked(auth, user.user_id).await? {
+        return Err(too_many_attempts());
+    }
+    let password = body.password.as_deref().filter(|p| !p.is_empty());
+    let code = body
+        .code
+        .as_deref()
+        .filter(|c| allow_code && !c.trim().is_empty());
+    let passed = match (password, code) {
+        (Some(password), _) => {
+            let email = auth
+                .orgs
+                .get_user(user.user_id)
+                .await
+                .map_err(|e| internal_error("loading the user", e))?
+                .email;
+            PasswordAuthenticator::new(auth.orgs.clone(), auth.credentials.clone())
+                .authenticate(&email, password)
+                .await
+                .is_ok()
+        }
+        (None, Some(code)) => {
+            let passed = check_second_factor(auth, user.user_id, code)
+                .await?
+                .is_some();
+            if !passed {
+                record(
+                    auth,
+                    client
+                        .event(AuditEventType::MfaFailed)
+                        .org(user.org_id)
+                        .actor_user(user.user_id)
+                        .metadata(serde_json::json!({ "reason": "step_up" })),
+                )
+                .await;
+            }
+            passed
+        }
+        (None, None) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                if allow_code {
+                    "enter your password or a current code"
+                } else {
+                    "enter your password"
+                }
+                .to_string(),
+            ))
+        }
+    };
+    if passed {
+        return Ok(());
+    }
+    record_credential_failure(auth, user.user_id, Some(user.org_id), client).await;
+    Err(unauthorized(if password.is_some() {
+        "wrong password"
+    } else {
+        "wrong code"
+    }))
+}
+
+async fn fresh_backup_codes(auth: &HekatekeyState, user_id: Uuid) -> Result<Vec<String>, ApiError> {
+    auth.hardening
+        .mfa
+        .generate_backup_codes(user_id, DEFAULT_BACKUP_CODE_COUNT)
+        .await
+        .map_err(|e| internal_error("generating backup codes", e))
+}
+
+/// The second half of `POST /auth/login` for an account with confirmed
+/// TOTP: persist a challenge and answer 202 with its token. `None` when the
+/// account has no MFA and the caller should start the session itself.
+pub(crate) async fn begin_mfa_challenge(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Uuid,
+    client: &ClientContext,
+) -> Result<Option<Response>, ApiError> {
+    let enabled = auth
+        .hardening
+        .mfa
+        .is_totp_enabled(user_id)
+        .await
+        .map_err(|e| internal_error("reading MFA status", e))?;
+    if !enabled {
+        return Ok(None);
+    }
+    let token = generate_challenge_token();
+    let challenge = auth
+        .hardening
+        .challenges
+        .create_challenge(
+            user_id,
+            org_id,
+            &hash_challenge_token(&token),
+            auth.org_settings(org_id).await?.hardening.mfa_challenge_ttl,
+        )
+        .await
+        .map_err(|e| internal_error("starting an MFA challenge", e))?;
+    record(
+        auth,
+        client
+            .event(AuditEventType::MfaChallengeIssued)
+            .org(org_id)
+            .target_user(user_id),
+    )
+    .await;
+    let body = MfaChallengeResponse {
+        mfa_required: true,
+        challenge_token: token,
+        expires_at: challenge.expires_at,
+        methods: vec!["totp".to_string(), "backup_code".to_string()],
+    };
+    Ok(Some((StatusCode::ACCEPTED, Json(body)).into_response()))
+}
+
+// ── sign-in, second step ─────────────────────────────────────────────────
+
+/// Complete a sign-in with a second factor and start the session.
+#[utoipa::path(
+    post,
+    path = "/auth/mfa/verify",
+    security(()),
+    tag = "auth",
+    request_body = MfaVerifyRequest,
+    responses(
+        (status = 200, description = "Signed in", body = super::routes::MeResponse),
+        (status = 401, description = "Wrong code, or the challenge is unknown, used or expired", body = ErrorResponse),
+        (status = 403, description = "Cross-site, or the account no longer belongs to any organization", body = ErrorResponse),
+        (status = 429, description = "Too many attempts from this address or against this account", body = ErrorResponse),
+        (status = 503, description = "The rate limiter is unavailable; nothing was checked", body = ErrorResponse),
+    )
+)]
+pub async fn verify_mfa(
+    State(state): State<HekatekeyState>,
+    client: ClientContext,
+    headers: HeaderMap,
+    Json(body): Json<MfaVerifyRequest>,
+) -> Result<Response, ApiError> {
+    let auth = &state;
+    require_same_origin(&headers)?;
+    if let Some(refused) = enforce_rate_limit(auth, "mfa", &client).await {
+        return Ok(refused);
+    }
+    let challenges = &auth.hardening.challenges;
+    let invalid = || unauthorized("this sign-in has expired; sign in again");
+    let Some(challenge) = challenges
+        .find_open_challenge(&hash_challenge_token(&body.challenge_token), Utc::now())
+        .await
+        .map_err(|e| internal_error("reading an MFA challenge", e))?
+    else {
+        return Err(invalid());
+    };
+    let user_id = challenge.user_id;
+
+    if is_account_locked(auth, user_id).await? {
+        // Burn it: a locked account's pending sign-in must not survive
+        // until the lock lifts.
+        let _ = challenges
+            .consume_challenge(challenge.challenge_id, Utc::now())
+            .await;
+        return Err(too_many_attempts());
+    }
+
+    let Some(method) = check_second_factor(auth, user_id, &body.code).await? else {
+        if let Err(e) = challenges
+            .record_failed_attempt(challenge.challenge_id)
+            .await
+        {
+            tracing::warn!(error = %e, "could not count a wrong MFA code");
+        }
+        record_credential_failure(auth, user_id, Some(challenge.org_id), &client).await;
+        record(
+            auth,
+            client
+                .event(AuditEventType::MfaFailed)
+                .org(challenge.org_id)
+                .target_user(user_id)
+                .metadata(serde_json::json!({
+                    "method": SecondFactorCode::classify(&body.code).method(),
+                })),
+        )
+        .await;
+        return Err(unauthorized("wrong code"));
+    };
+
+    // The code was right; the challenge still has to be ours to use. The
+    // atomic consume is what makes two racing completions yield one session.
+    if !challenges
+        .consume_challenge(challenge.challenge_id, Utc::now())
+        .await
+        .map_err(|e| internal_error("completing an MFA challenge", e))?
+    {
+        return Err(invalid());
+    }
+
+    // Membership may have changed in the minutes since the password step.
+    let still_member = auth
+        .orgs
+        .get_membership(challenge.org_id, user_id)
+        .await
+        .is_ok_and(|membership| membership.status == MemberStatus::Active);
+    let org_id = if still_member {
+        challenge.org_id
+    } else {
+        active_organizations(auth, user_id)
+            .await?
+            .first()
+            .map(|organization| organization.organization_id)
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "this account does not belong to any organization".to_string(),
+                )
+            })?
+    };
+
+    record(
+        auth,
+        client
+            .event(AuditEventType::MfaVerified)
+            .org(org_id)
+            .actor_user(user_id)
+            .metadata(serde_json::json!({ "method": method })),
+    )
+    .await;
+    let session = start_session(auth, user_id, org_id, &client).await?;
+    record_sign_in(auth, user_id, org_id, &client, method).await;
+    crate::ssf::events::session_established(
+        auth,
+        user_id,
+        org_id,
+        session.session_id,
+        Some(method),
+    )
+    .await;
+    let me = me_response(auth, user_id, org_id).await?;
+    Ok(with_session(session, StatusCode::OK, me))
+}
+
+// ── management ───────────────────────────────────────────────────────────
+
+/// Whether the signed-in user has MFA, and how many backup codes are left.
+#[utoipa::path(
+    get,
+    path = "/auth/mfa",
+    tag = "auth",
+    responses(
+        (status = 200, description = "MFA status", body = MfaStatus),
+        (status = 401, description = "Not signed in", body = ErrorResponse),
+    )
+)]
+pub async fn mfa_status(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+) -> Result<Json<MfaStatus>, ApiError> {
+    let mfa = &state.hardening.mfa;
+    let enabled = mfa
+        .is_totp_enabled(user.user_id)
+        .await
+        .map_err(|e| internal_error("reading MFA status", e))?;
+    let backup_codes_remaining = if enabled {
+        mfa.count_unused_backup_codes(user.user_id)
+            .await
+            .map_err(|e| internal_error("counting backup codes", e))?
+    } else {
+        0
+    };
+    Ok(Json(MfaStatus {
+        enabled,
+        backup_codes_remaining,
+    }))
+}
+
+/// Start TOTP enrollment: a new secret, shown once. MFA is not on until
+/// `POST /auth/mfa/confirm` proves an app holds it. Starting again before
+/// confirming replaces the pending secret.
+#[utoipa::path(
+    post,
+    path = "/auth/mfa/enroll",
+    tag = "auth",
+    request_body = MfaEnrollRequest,
+    responses(
+        (status = 200, description = "The new secret and its otpauth URL", body = MfaEnrollment),
+        (status = 400, description = "MFA is already on; disable it first", body = ErrorResponse),
+        (status = 401, description = "Wrong password", body = ErrorResponse),
+        (status = 429, description = "Too many failed attempts", body = ErrorResponse),
+    )
+)]
+pub async fn enroll_mfa(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    client: ClientContext,
+    Json(body): Json<MfaEnrollRequest>,
+) -> Result<Json<MfaEnrollment>, ApiError> {
+    let auth = &state;
+    let step_up = MfaStepUpRequest {
+        password: Some(body.password),
+        code: None,
+    };
+    require_step_up(auth, &user, &step_up, &client, false).await?;
+    let enrollment = auth
+        .hardening
+        .mfa
+        .enroll_totp(user.org_id, user.user_id)
+        .await
+        .map_err(|e| match e.status_code() {
+            400 => ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "MFA is already on; disable it first".to_string(),
+            ),
+            _ => internal_error("starting MFA enrollment", e),
+        })?;
+    let email = auth
+        .orgs
+        .get_user(user.user_id)
+        .await
+        .map_err(|e| internal_error("loading the user", e))?
+        .email;
+    let totp_issuer = auth.global_settings().await?.hardening.totp_issuer.clone();
+    let otpauth_url = otpauth_url_for(&enrollment.secret_base32, &totp_issuer, &email)
+        .map_err(|e| internal_error("building the otpauth URL", e))?;
+    Ok(Json(MfaEnrollment {
+        secret: enrollment.secret_base32,
+        otpauth_url,
+    }))
+}
+
+/// Confirm enrollment with the first code the app shows. Turns MFA on and
+/// returns the first set of backup codes — shown only here.
+#[utoipa::path(
+    post,
+    path = "/auth/mfa/confirm",
+    tag = "auth",
+    request_body = MfaCodeRequest,
+    responses(
+        (status = 200, description = "MFA is on; the backup codes", body = BackupCodes),
+        (status = 400, description = "Wrong code", body = ErrorResponse),
+        (status = 404, description = "No enrollment in progress", body = ErrorResponse),
+    )
+)]
+pub async fn confirm_mfa(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    client: ClientContext,
+    Json(body): Json<MfaCodeRequest>,
+) -> Result<Json<BackupCodes>, ApiError> {
+    let auth = &state;
+    let code = match SecondFactorCode::classify(&body.code) {
+        SecondFactorCode::Totp(code) => code,
+        SecondFactorCode::Backup(_) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "enter the 6-digit code your app shows".to_string(),
+            ))
+        }
+    };
+    auth.hardening
+        .mfa
+        .confirm_totp_enrollment(user.user_id, &code)
+        .await
+        .map_err(|e| match e.status_code() {
+            404 => ApiError::new(
+                StatusCode::NOT_FOUND,
+                "no MFA enrollment in progress; start one first".to_string(),
+            ),
+            403 => ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "that code is not valid".to_string(),
+            ),
+            _ => internal_error("confirming MFA enrollment", e),
+        })?;
+    let backup_codes = fresh_backup_codes(auth, user.user_id).await?;
+    record(
+        auth,
+        client
+            .event(AuditEventType::MfaEnrolled)
+            .org(user.org_id)
+            .actor_user(user.user_id)
+            .metadata(serde_json::json!({ "method": "totp", "backupCount": backup_codes.len() })),
+    )
+    .await;
+    crate::ssf::events::credential_changed(
+        auth,
+        user.user_id,
+        CredentialType::App,
+        CredentialChangeType::Create,
+        InitiatingEntity::User,
+        "An authenticator app was enrolled",
+    )
+    .await;
+    crate::ssf::events::assurance_changed(auth, user.user_id, 1, 2).await;
+    Ok(Json(BackupCodes { backup_codes }))
+}
+
+/// Turn MFA off. Needs the current password or a current code.
+#[utoipa::path(
+    post,
+    path = "/auth/mfa/disable",
+    tag = "auth",
+    request_body = MfaStepUpRequest,
+    responses(
+        (status = 204, description = "MFA is off; the secret and backup codes are deleted"),
+        (status = 400, description = "Neither a password nor a code was given", body = ErrorResponse),
+        (status = 401, description = "Wrong password or code", body = ErrorResponse),
+        (status = 429, description = "Too many failed attempts", body = ErrorResponse),
+    )
+)]
+pub async fn disable_mfa(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    client: ClientContext,
+    Json(body): Json<MfaStepUpRequest>,
+) -> Result<StatusCode, ApiError> {
+    let auth = &state;
+    require_step_up(auth, &user, &body, &client, true).await?;
+    auth.hardening
+        .mfa
+        .disable_totp(user.user_id)
+        .await
+        .map_err(|e| internal_error("disabling MFA", e))?;
+    record(
+        auth,
+        client
+            .event(AuditEventType::MfaDisabled)
+            .org(user.org_id)
+            .actor_user(user.user_id),
+    )
+    .await;
+    crate::ssf::events::credential_changed(
+        auth,
+        user.user_id,
+        CredentialType::App,
+        CredentialChangeType::Delete,
+        InitiatingEntity::User,
+        "The authenticator app was removed",
+    )
+    .await;
+    crate::ssf::events::assurance_changed(auth, user.user_id, 2, 1).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Replace every backup code with a new set, shown only here. Needs the
+/// current password or a current code.
+#[utoipa::path(
+    post,
+    path = "/auth/mfa/backup-codes",
+    tag = "auth",
+    request_body = MfaStepUpRequest,
+    responses(
+        (status = 200, description = "The new backup codes; the old ones no longer work", body = BackupCodes),
+        (status = 400, description = "MFA is off, or neither a password nor a code was given", body = ErrorResponse),
+        (status = 401, description = "Wrong password or code", body = ErrorResponse),
+        (status = 429, description = "Too many failed attempts", body = ErrorResponse),
+    )
+)]
+pub async fn regenerate_backup_codes(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    client: ClientContext,
+    Json(body): Json<MfaStepUpRequest>,
+) -> Result<Json<BackupCodes>, ApiError> {
+    let auth = &state;
+    let enabled = auth
+        .hardening
+        .mfa
+        .is_totp_enabled(user.user_id)
+        .await
+        .map_err(|e| internal_error("reading MFA status", e))?;
+    if !enabled {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "turn MFA on before generating backup codes".to_string(),
+        ));
+    }
+    require_step_up(auth, &user, &body, &client, true).await?;
+    let backup_codes = fresh_backup_codes(auth, user.user_id).await?;
+    record(
+        auth,
+        client
+            .event(AuditEventType::BackupCodesRegenerated)
+            .org(user.org_id)
+            .actor_user(user.user_id)
+            .metadata(serde_json::json!({ "backupCount": backup_codes.len() })),
+    )
+    .await;
+    Ok(Json(BackupCodes { backup_codes }))
+}

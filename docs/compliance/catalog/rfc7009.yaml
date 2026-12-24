@@ -1,0 +1,226 @@
+spec: RFC 7009
+title: OAuth 2.0 Token Revocation
+version: RFC 7009
+date: 2013-08
+source_url: https://www.rfc-editor.org/rfc/rfc7009.txt
+requirements:
+- id: rfc7009-2-a
+  spec: RFC 7009
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Support revocation of refresh tokens at the revocation endpoint.
+  quote: Implementations MUST support the revocation of refresh tokens
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7009-2-b
+  spec: RFC 7009
+  section: '2'
+  level: SHOULD
+  role: authorization_server
+  requirement: Support revocation of access tokens.
+  quote: and SHOULD support the revocation of access tokens (see Implementation Note).
+  testable: true
+  ui: false
+  notes: if unsupported, AS returns unsupported_token_type
+- id: rfc7009-2-c
+  spec: RFC 7009
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Revocation endpoint URL conforms to RFC 6749 Section 3.1 (absolute URI, no fragment).
+  quote: This URL MUST conform to the rules given in [RFC6749], Section 3.1.
+  testable: true
+  ui: false
+  notes: check revocation_endpoint in metadata
+- id: rfc7009-2-d
+  spec: RFC 7009
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Revocation endpoint URL is an HTTPS URL.
+  quote: URLs for token revocation endpoints MUST be HTTPS URLs.
+  testable: true
+  ui: false
+  notes: check revocation_endpoint scheme in metadata
+- id: rfc7009-2-e
+  spec: RFC 7009
+  section: '2'
+  level: MUST
+  role: authorization_server
+  requirement: Use TLS on the revocation endpoint in a version compliant with RFC 6749 Section 1.6.
+  quote: The authorization server MUST use Transport Layer Security (TLS) [RFC5246] in a version compliant with [RFC6749], Section 1.6.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc7009-2-f
+  spec: RFC 7009
+  section: '2'
+  level: MAY
+  role: authorization_server
+  requirement: Optionally support additional transport-layer security mechanisms.
+  quote: Implementations MAY also support additional transport-layer security mechanisms that meet their security requirements.
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc7009-2-g
+  spec: RFC 7009
+  section: '2'
+  level: SHOULD
+  role: authorization_server
+  requirement: If the revocation host is reachable over HTTP, also offer a revocation service at the HTTP URI.
+  quote: If the host of the token revocation endpoint can also be reached over HTTP, then the server SHOULD also offer a revocation service at the corresponding HTTP URI
+  testable: false
+  ui: false
+  notes: deployment
+- id: rfc7009-2-h
+  spec: RFC 7009
+  section: '2'
+  level: MUST NOT
+  role: authorization_server
+  requirement: Never publish an HTTP (non-TLS) URI as the token revocation endpoint.
+  quote: but it MUST NOT publish this URI as a token revocation endpoint.
+  testable: true
+  ui: false
+  notes: check metadata revocation_endpoint is not http://
+- id: rfc7009-2.1-a
+  spec: RFC 7009
+  section: '2.1'
+  level: REQUIRED
+  role: authorization_server
+  requirement: Require the token parameter in revocation requests; reject requests missing it.
+  quote: token REQUIRED. The token that the client wants to get revoked.
+  testable: true
+  ui: false
+  notes: missing token -> invalid_request (RFC 6749 5.2)
+- id: rfc7009-2.1-b
+  spec: RFC 7009
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: If the token is not found using token_type_hint, extend the search across all supported token types.
+  quote: If the server is unable to locate the token using the given hint, it MUST extend its search across all of its supported token types.
+  testable: true
+  ui: false
+  notes: e.g. revoke refresh token sent with hint=access_token
+- id: rfc7009-2.1-c
+  spec: RFC 7009
+  section: '2.1'
+  level: MAY
+  role: authorization_server
+  requirement: Optionally ignore token_type_hint.
+  quote: An authorization server MAY ignore this parameter, particularly if it is able to detect the token type automatically.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc7009-2.1-d
+  spec: RFC 7009
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Authenticate confidential clients and verify the token was issued to the requesting client before revoking; otherwise refuse.
+  quote: The authorization server first validates the client credentials (in case of a confidential client) and then verifies whether the token was issued to the client making the revocation request. If this validation fails, the request is refused and the client is informed of the error by the authorization server as described below.
+  testable: true
+  ui: false
+  notes: descriptive statement (no BCP14 keyword); normative in effect
+- id: rfc7009-2.1-e
+  spec: RFC 7009
+  section: '2.1'
+  level: MUST
+  role: authorization_server
+  requirement: Invalidate the token immediately so it cannot be used again after revocation.
+  quote: In the next step, the authorization server invalidates the token. The invalidation takes place immediately, and the token cannot be used again after the revocation.
+  testable: true
+  ui: false
+  notes: descriptive statement (no BCP14 keyword); test via introspection/RS after revoke
+- id: rfc7009-2.1-f
+  spec: RFC 7009
+  section: '2.1'
+  level: SHOULD
+  role: authorization_server
+  requirement: When a refresh token is revoked and AT revocation is supported, invalidate all access tokens based on the same grant.
+  quote: If the particular token is a refresh token and the authorization server supports the revocation of access tokens, then the authorization server SHOULD also invalidate all access tokens based on the same authorization grant
+  testable: true
+  ui: false
+  notes: ''
+- id: rfc7009-2.1-g
+  spec: RFC 7009
+  section: '2.1'
+  level: MAY
+  role: authorization_server
+  requirement: Optionally revoke the corresponding refresh token when an access token is revoked.
+  quote: If the token passed to the request is an access token, the server MAY revoke the respective refresh token as well.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc7009-2.2-a
+  spec: RFC 7009
+  section: '2.2'
+  level: MUST
+  role: authorization_server
+  requirement: Respond HTTP 200 if the token was revoked or if the client submitted an invalid token.
+  quote: The authorization server responds with HTTP status code 200 if the token has been revoked successfully or if the client submitted an invalid token.
+  testable: true
+  ui: false
+  notes: descriptive statement (no BCP14 keyword)
+- id: rfc7009-2.2-b
+  spec: RFC 7009
+  section: '2.2'
+  level: MUST
+  role: authorization_server
+  requirement: Ignore invalid token_type_hint values; they must not influence the revocation response.
+  quote: An invalid token type hint value is ignored by the authorization server and does not influence the revocation response.
+  testable: true
+  ui: false
+  notes: descriptive statement (no BCP14 keyword)
+- id: rfc7009-2.2.1-a
+  spec: RFC 7009
+  section: 2.2.1
+  level: MUST
+  role: authorization_server
+  requirement: Format errors per RFC 6749 Section 5.2; use unsupported_token_type when the token type cannot be revoked.
+  quote: 'The error presentation conforms to the definition in Section 5.2 of [RFC6749]. The following additional error code is defined for the token revocation endpoint: unsupported_token_type'
+  testable: true
+  ui: false
+  notes: descriptive statement (no BCP14 keyword)
+- id: rfc7009-2.3-a
+  spec: RFC 7009
+  section: '2.3'
+  level: MAY
+  role: authorization_server
+  requirement: Optionally support CORS on the revocation endpoint.
+  quote: The revocation endpoint MAY support Cross-Origin Resource Sharing (CORS) [W3C.WD-cors-20120403] if it is aimed at use in combination with user-agent-based applications.
+  testable: true
+  ui: false
+  notes: optional feature
+- id: rfc7009-2.3-b
+  spec: RFC 7009
+  section: '2.3'
+  level: MAY
+  role: authorization_server
+  requirement: Optionally offer JSONP via GET with a callback parameter.
+  quote: In addition, for interoperability with legacy user-agents, it MAY also offer JSONP (Remote JSON - JSONP) [jsonp] by allowing GET requests with an additional parameter
+  testable: true
+  ui: false
+  notes: optional feature; discouraged by modern BCPs
+- id: rfc7009-5-a
+  spec: RFC 7009
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Apply token-endpoint-equivalent DoS countermeasures (rate limiting, etc.) to the revocation endpoint.
+  quote: Appropriate countermeasures, which should be in place for the token endpoint as well, MUST be applied to the revocation endpoint (see [RFC6819], Section 4.4.1.11).
+  testable: true
+  ui: false
+  notes: testable only via rate-limit probing; partly deployment
+- id: rfc7009-5-b
+  spec: RFC 7009
+  section: '5'
+  level: MUST
+  role: authorization_server
+  requirement: Prevent abuse of token_type_hint for DoS via excess lookups.
+  quote: Care MUST be taken to prevent malicious clients from exploiting this feature to launch denial-of-service attacks.
+  testable: false
+  ui: false
+  notes: deployment

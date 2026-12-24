@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test, OpenAPI)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: hekatekey_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d hekatekey_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check JS syntax (Console & Docs)
+        run: |
+          node --check crates/hekatekey-server/static/console/console.js
+          node --check docs/site-state.js
+          node --check docs/i18n.js
+          node --check docs/hekatekey-architecture.js
+
+      - name: Clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Check OpenAPI document
+        run: cargo run -p hekatekey -- openapi --check
+
+      - name: Verify GitHub Pages assets
+        run: |
+          test -f docs/index.html
+          test -f docs/docs.html
+          test -f docs/token-check.html
+          test -f docs/architecture.html
+          test -f docs/site-state.js
+          test -f docs/i18n.js
+          test -f docs/hekatekey-architecture.js
+          test -f docs/openapi.json
+          test -f docs/logo-mark.svg
+          test -f docs/og-card.png
+          test -f docs/robots.txt
+          test -f docs/sitemap.xml
+          test -f docs/llms.txt
+
+      - name: Test workspace (with PostgreSQL)
+        env:
+          HEKATEKEY_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/hekatekey_test
+        run: cargo test --workspace
+
+  supply-chain:
+    name: Supply chain (cargo-deny, cargo-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans licenses sources
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo audit
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
+
+  secrets:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: gitleaks
+        run: |
+          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.28.0/gitleaks_8.28.0_linux_x64.tar.gz | tar -xz gitleaks
+          ./gitleaks dir . --no-banner --redact
