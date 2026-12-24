@@ -10,6 +10,25 @@ Database tests create and drop their own scratch databases next to
 `hekatekey_test` and are skipped when the variable is unset. It is read by
 the tests only; the server reads no environment.
 
+The tests of `hekatekey-dynamodb` need DynamoDB Local, and are skipped
+without it:
+
+```sh
+docker run -d -p 8000:8000 amazon/dynamodb-local
+export HEKATEKEY_TEST_DYNAMODB_ENDPOINT=http://127.0.0.1:8000
+```
+
+DynamoDB Local has no transaction conflicts, index delay, table creation time
+or point-in-time recovery. To test against the real service, in an account
+where that is acceptable (it creates and deletes tables named
+`hekatekey_test_*`):
+
+```sh
+eval "$(aws configure export-credentials --format env)"
+AWS_REGION=us-east-1 HEKATEKEY_TEST_DYNAMODB_ENDPOINT=aws \
+  cargo test -p hekatekey-dynamodb --test table_e2e
+```
+
 ## CLI & binary tests
 
 - `crates/hekatekey/tests/cli.rs` starts the `hekatekey` binary, verifying

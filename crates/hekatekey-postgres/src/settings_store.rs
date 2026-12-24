@@ -7,48 +7,10 @@
 //! write. Keeping the storage untyped means a new setting never needs a
 //! migration.
 
-use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
+pub use hekatekey_identity::storage::{SettingsRow, SettingsScope};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
-
-/// Which row a document is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SettingsScope {
-    /// The deployment-wide settings.
-    Global,
-    /// Overrides for one organization.
-    Organization(Uuid),
-}
-
-impl SettingsScope {
-    /// The row id: `global` or `org:<uuid>`.
-    pub fn id(&self) -> String {
-        match self {
-            SettingsScope::Global => "global".to_string(),
-            SettingsScope::Organization(org_id) => format!("org:{org_id}"),
-        }
-    }
-
-    fn org_id(&self) -> Option<Uuid> {
-        match self {
-            SettingsScope::Global => None,
-            SettingsScope::Organization(org_id) => Some(*org_id),
-        }
-    }
-}
-
-/// One stored document.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SettingsRow {
-    pub scope: SettingsScope,
-    pub document: serde_json::Value,
-    /// Starts at 1, incremented by every write.
-    pub version: i64,
-    pub updated_at: DateTime<Utc>,
-    /// The operator who last wrote it (`None` for `hekatekey init`).
-    pub updated_by: Option<Uuid>,
-}
 
 pub struct PgSettingsStore {
     pool: PgPool,

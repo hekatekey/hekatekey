@@ -7,10 +7,9 @@
 use std::sync::Arc;
 
 use axum::http::StatusCode;
-use hekatekey_identity::admin::SessionAdminStore;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::credential::{hash_password, verify_password, CredentialStore};
-use hekatekey_identity::refresh::{FamilyRevocationReason, RefreshTokenStore};
+use hekatekey_identity::credential::{hash_password, verify_password};
+use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::scim::patch;
 use hekatekey_identity::scim::precis::{prepare_password, user_name_key};
@@ -18,12 +17,11 @@ use hekatekey_identity::scim::projection::Projection;
 use hekatekey_identity::scim::resource::{check_schemas, normalize};
 use hekatekey_identity::scim::schema::ResourceKind;
 use hekatekey_identity::scim::store::{
-    GroupWrite, ScimGroupRecord, ScimStore, ScimStoreError, ScimUserRecord, UserUpdate, UserWrite,
+    GroupWrite, ScimGroupRecord, ScimStoreError, ScimUserRecord, UserUpdate, UserWrite,
 };
 use hekatekey_identity::scim::{ScimError, ENTERPRISE_USER_SCHEMA};
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
-use hekatekey_identity::session::SessionStore;
-use hekatekey_postgres::{PgAdminStore, PgScimStore};
+use hekatekey_identity::storage::ScimStorage;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -50,8 +48,8 @@ pub(crate) struct Ctx {
 }
 
 impl Ctx {
-    pub fn store(&self) -> PgScimStore {
-        PgScimStore::new(self.state.pool.clone())
+    pub fn store(&self) -> Arc<dyn ScimStorage> {
+        self.state.storage.scim.clone()
     }
 
     async fn audit(&self, event: AuditEventType, target: Option<Uuid>, metadata: Value) {
@@ -318,7 +316,7 @@ pub(crate) async fn get_user(ctx: &Ctx, raw_id: &str) -> Result<Outcome, ScimErr
 /// their sessions there, then the sessions (their access tokens stop
 /// verifying with them, and the suspension or removal already blocks them).
 pub(crate) async fn end_member_access(ctx: &Ctx, user_id: Uuid) {
-    let admin = PgAdminStore::new(ctx.state.pool.clone());
+    let admin = &ctx.state.storage.admin;
     let org_id = ctx.caller.org_id;
     match admin
         .list_active_sessions_for_org(org_id, Some(user_id))

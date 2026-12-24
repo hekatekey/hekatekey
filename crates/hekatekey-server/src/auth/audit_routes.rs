@@ -13,7 +13,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
-use hekatekey_identity::audit::{AuditCursor, AuditEvent, AuditEventType, AuditQuery, AuditStore};
+use hekatekey_identity::audit::{AuditCursor, AuditEvent, AuditEventType, AuditQuery};
 use hekatekey_identity::rules;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;

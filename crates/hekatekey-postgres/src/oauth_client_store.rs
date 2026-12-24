@@ -20,6 +20,7 @@ use hekatekey_identity::oauth_client::{
     ClientMetadata, ClientSource, NewOAuthClient, OAuthClient, OAuthClientStore,
 };
 use hekatekey_identity::signing_key::SealedPrivateKey;
+pub use hekatekey_identity::storage::InitialAccessToken;
 use sqlx::types::Json;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -389,19 +390,6 @@ impl OAuthClientStore for PgOAuthClientStore {
 }
 
 // ── initial access tokens ────────────────────────────────────────────────
-
-/// An initial access token as listed (never the token).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InitialAccessToken {
-    pub token_id: Uuid,
-    pub org_id: Uuid,
-    pub created_by: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub max_uses: Option<i32>,
-    pub uses: i32,
-    pub revoked_at: Option<DateTime<Utc>>,
-}
 
 /// RFC 7591 §3 initial access tokens, by SHA-256.
 #[derive(Clone)]

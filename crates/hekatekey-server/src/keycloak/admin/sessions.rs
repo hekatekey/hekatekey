@@ -12,12 +12,10 @@
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
-use hekatekey_identity::admin::{find_by_ref, SessionAdminStore};
-use hekatekey_identity::refresh::{FamilyRevocationReason, RefreshTokenStore};
+use hekatekey_identity::admin::find_by_ref;
+use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::security_event::InitiatingEntity;
-use hekatekey_identity::session::{Session, SessionStore};
-use hekatekey_postgres::keycloak_admin_store as store;
-use hekatekey_postgres::PgAdminStore;
+use hekatekey_identity::session::Session;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -47,7 +45,9 @@ async fn end(state: &HekatekeyState, session: &Session) -> KcResult<()> {
 }
 
 async fn active(state: &HekatekeyState, realm: &Realm) -> KcResult<Vec<Session>> {
-    Ok(PgAdminStore::new(state.pool.clone())
+    Ok(state
+        .storage
+        .admin
         .list_active_sessions_for_org(realm.org_id, None)
         .await?)
 }
@@ -81,9 +81,12 @@ pub(super) async fn logout_all(
     for session in active(&state, &realm).await? {
         end(&state, &session).await?;
     }
-    let mut document = store::realm_document(&state.pool, realm.org_id).await?;
+    let mut document = state.keycloak().realm_document(realm.org_id).await?;
     document["notBefore"] = json!(chrono::Utc::now().timestamp());
-    store::set_realm_document(&state.pool, realm.org_id, &document).await?;
+    state
+        .keycloak()
+        .set_realm_document(realm.org_id, &document)
+        .await?;
     tracing::warn!(org_id = %realm.org_id, actor = %admin.principal.audit_id(), "keycloak admin: every session ended");
     Ok(nothing_pushed())
 }

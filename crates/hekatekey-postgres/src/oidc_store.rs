@@ -12,6 +12,7 @@
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::oidc::{Address, UserProfile};
+pub use hekatekey_identity::storage::{InteractionRow, SessionAuthentication, StoredClientPolicy};
 use sqlx::types::Json;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -22,57 +23,6 @@ pub struct PgOidcStore {
 
 fn db_err(e: sqlx::Error) -> Error {
     Error::Database(e.to_string())
-}
-
-/// How a session was authenticated.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionAuthentication {
-    pub auth_time: DateTime<Utc>,
-    /// RFC 8176 values; empty for a session from before they were recorded.
-    pub amr: Vec<String>,
-}
-
-/// The provider's policy for one client (see
-/// `hekatekey_server::oauth::resources::ClientPolicy`). Defaults for a client
-/// without a stored policy.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoredClientPolicy {
-    pub first_party: bool,
-    pub require_pkce: bool,
-    pub all_organizations: bool,
-    pub headless_login_uri: Option<String>,
-    pub headless_origins: Vec<String>,
-    /// The FAPI 2.0 profile the client is held to (`fapi2-security`,
-    /// `fapi2-message-signing`); `None` follows its organization.
-    pub fapi_profile: Option<String>,
-    /// Origins allowed to call the client-facing endpoints from a browser
-    /// (CORS), besides its redirect URIs' origins.
-    pub web_origins: Vec<String>,
-}
-
-impl Default for StoredClientPolicy {
-    fn default() -> Self {
-        StoredClientPolicy {
-            first_party: false,
-            require_pkce: true,
-            all_organizations: false,
-            headless_login_uri: None,
-            headless_origins: Vec::new(),
-            fapi_profile: None,
-            web_origins: Vec::new(),
-        }
-    }
-}
-
-/// One stored interaction.
-#[derive(Clone, Debug)]
-pub struct InteractionRow {
-    pub interaction_id: Uuid,
-    pub client_id: String,
-    pub state: serde_json::Value,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
 }
 
 /// The profile columns the `profile` JSON holds (everything but `name`,

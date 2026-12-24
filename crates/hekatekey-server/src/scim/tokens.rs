@@ -8,17 +8,12 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
-use hekatekey_identity::admin::{
-    authorize_admin_read, effective_admin_role, AdminDenied, UserAdminStore,
-};
+use hekatekey_identity::admin::{authorize_admin_read, effective_admin_role, AdminDenied};
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::org_store::OrganizationStore;
-use hekatekey_identity::scim::store::ScimTokenStore;
 use hekatekey_identity::scim::token::{
     generate_scim_token, hash_scim_token, is_valid_domain, NewScimToken, ScimToken,
     DEFAULT_PROVISIONING_DOMAIN,
 };
-use hekatekey_postgres::{PgAdminStore, PgScimStore};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -92,7 +87,9 @@ async fn require_scim_admin(
     user: &CurrentUser,
     org_id: Uuid,
 ) -> Result<(), ApiError> {
-    let operator = PgAdminStore::new(state.pool().clone())
+    let operator = state
+        .storage
+        .admin
         .is_platform_admin(user.user_id)
         .await
         .map_err(|e| internal_error("checking platform operator", e))?;
@@ -146,7 +143,9 @@ pub async fn list_scim_tokens(
 ) -> Result<Json<Vec<ScimTokenView>>, ApiError> {
     require_scim_admin(&state, &user, org_id).await?;
     let base = base(&state, org_id).await?;
-    let tokens = PgScimStore::new(state.pool().clone())
+    let tokens = state
+        .storage
+        .scim
         .list_tokens(org_id)
         .await
         .map_err(|e| internal_error("listing SCIM tokens", e))?;
@@ -213,7 +212,9 @@ pub async fn create_scim_token(
         }
     };
     let token = generate_scim_token();
-    let stored = PgScimStore::new(state.pool().clone())
+    let stored = state
+        .storage
+        .scim
         .create_token(&NewScimToken {
             org_id,
             name,
@@ -265,7 +266,9 @@ pub async fn revoke_scim_token(
     Path((org_id, token_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     require_scim_admin(&state, &user, org_id).await?;
-    let revoked = PgScimStore::new(state.pool().clone())
+    let revoked = state
+        .storage
+        .scim
         .revoke_token(org_id, token_id)
         .await
         .map_err(|e| internal_error("revoking a SCIM token", e))?;

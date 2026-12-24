@@ -798,7 +798,9 @@ pub(crate) async fn operator_password_grant(
     if crate::auth::admin_routes::user_disabled(auth, user.user_id).await? {
         return Err(OAuthError::invalid_grant("Account disabled").into());
     }
-    let operator = PgAdminStore::new(auth.pool.clone())
+    let operator = auth
+        .storage
+        .admin
         .is_platform_admin(user.user_id)
         .await
         .map_err(|e| internal_error("checking platform operator", e))?;
@@ -808,7 +810,10 @@ pub(crate) async fn operator_password_grant(
         )
         .into());
     }
-    let mfa = hekatekey_identity::mfa::MfaStore::is_totp_enabled(&auth.hardening.mfa, user.user_id)
+    let mfa = auth
+        .hardening
+        .mfa
+        .is_totp_enabled(user.user_id)
         .await
         .map_err(|e| internal_error("reading MFA status", e))?;
     if mfa {

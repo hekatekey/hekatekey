@@ -195,7 +195,6 @@ pub async fn verify_authorization_request_under(
         .and_then(|jws| jws.algorithm())
         .is_some_and(JwsAlgorithm::is_symmetric);
     let parameters = if symmetric {
-        use hekatekey_identity::oauth_client::OAuthClientStore as _;
         let sealed = state
             .oauth
             .store

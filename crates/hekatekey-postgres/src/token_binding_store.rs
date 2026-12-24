@@ -11,22 +11,12 @@
 
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
+pub use hekatekey_identity::storage::ClientTokenSettings;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 pub struct PgTokenBindingStore {
     pool: PgPool,
-}
-
-/// What an API key's client is configured with beyond its scopes.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ClientTokenSettings {
-    /// RFC 9449 §5.2: refuse token requests without a DPoP proof.
-    pub dpop_bound_access_tokens: bool,
-    /// The protected resource this client is (its identifier), if it is
-    /// one: introspection reports tokens issued for that resource active to
-    /// this client only.
-    pub resource_uri: Option<String>,
 }
 
 fn db_err(e: sqlx::Error) -> Error {

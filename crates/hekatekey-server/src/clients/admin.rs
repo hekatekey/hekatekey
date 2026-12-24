@@ -22,13 +22,12 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
-use hekatekey_identity::admin::{authorize_admin_read, effective_admin_role, UserAdminStore};
+use hekatekey_identity::admin::{authorize_admin_read, effective_admin_role};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::oauth_client::{
-    generate_client_id, ClientSource, NewOAuthClient, OAuthClient, OAuthClientStore,
-    TokenEndpointAuthMethod,
+    generate_client_id, ClientSource, NewOAuthClient, OAuthClient, TokenEndpointAuthMethod,
 };
-use hekatekey_postgres::{InitialAccessToken, PgAdminStore};
+use hekatekey_postgres::InitialAccessToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use utoipa::ToSchema;
@@ -130,7 +129,9 @@ async fn require_client_admin(
     user: &CurrentUser,
     org_id: Uuid,
 ) -> Result<(), ApiError> {
-    let operator = PgAdminStore::new(state.pool().clone())
+    let operator = state
+        .storage
+        .admin
         .is_platform_admin(user.user_id)
         .await
         .map_err(|e| internal_error("checking platform operator", e))?;
@@ -411,7 +412,6 @@ pub async fn delete_client(
     let client = load(&state, org_id, &client_id).await?;
     // Deleting an agent's client deletes the agent: its receivers hear of it.
     let agent = {
-        use hekatekey_identity::agent::AgentStore as _;
         state
             .agents
             .find_by_client(&client.client_id)

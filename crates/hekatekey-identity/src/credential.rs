@@ -253,12 +253,12 @@ pub trait Authenticator: Send + Sync {
 /// [`CredentialStore`] (for the password hash) — generic over both, so it
 /// works unchanged whether a host is running the Postgres reference
 /// implementations of both traits or its own DynamoDB-backed ones.
-pub struct PasswordAuthenticator<O, C> {
+pub struct PasswordAuthenticator<O: ?Sized, C: ?Sized> {
     org_store: Arc<O>,
     credential_store: Arc<C>,
 }
 
-impl<O, C> PasswordAuthenticator<O, C> {
+impl<O: ?Sized, C: ?Sized> PasswordAuthenticator<O, C> {
     pub fn new(org_store: Arc<O>, credential_store: Arc<C>) -> Self {
         Self {
             org_store,
@@ -268,7 +268,7 @@ impl<O, C> PasswordAuthenticator<O, C> {
 }
 
 #[async_trait]
-impl<O, C> Authenticator for PasswordAuthenticator<O, C>
+impl<O: ?Sized, C: ?Sized> Authenticator for PasswordAuthenticator<O, C>
 where
     O: OrganizationStore,
     C: CredentialStore,

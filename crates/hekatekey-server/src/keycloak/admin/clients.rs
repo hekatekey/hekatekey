@@ -24,14 +24,11 @@ use std::collections::HashMap;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_import::hekatekey_client_id;
 use hekatekey_identity::oauth_client::{
-    generate_client_secret, ClientSource, NewOAuthClient, OAuthClient, OAuthClientStore,
-    TokenEndpointAuthMethod,
+    generate_client_secret, ClientSource, NewOAuthClient, OAuthClient, TokenEndpointAuthMethod,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
-
-use hekatekey_postgres::keycloak_store;
 
 use super::{created, db, object, page, Admin, KcError, KcResult, Realm};
 use crate::auth::login_hardening::ClientContext;
@@ -79,7 +76,7 @@ pub(super) struct ClientIds(HashMap<String, String>);
 impl ClientIds {
     pub(super) async fn load(state: &HekatekeyState, realm: &Realm) -> KcResult<Self> {
         Ok(Self(
-            keycloak_store::keycloak_client_ids(&state.pool, realm.org_id).await?,
+            state.keycloak().keycloak_client_ids(realm.org_id).await?,
         ))
     }
 
@@ -123,14 +120,13 @@ async fn full(state: &HekatekeyState, client: &OAuthClient, keycloak_id: &str) -
 }
 
 async fn extras(state: &HekatekeyState, client_id: &str) -> KcResult<Map<String, Value>> {
-    let row: Option<(Value,)> =
-        sqlx::query_as("SELECT extras FROM hekatekey_keycloak_client_extras WHERE client_id = $1")
-            .bind(client_id)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(db("reading client extras"))?;
-    Ok(match row {
-        Some((Value::Object(map),)) => map,
+    let stored = state
+        .keycloak()
+        .client_extras(client_id)
+        .await
+        .map_err(db("reading client extras"))?;
+    Ok(match stored {
+        Some(Value::Object(map)) => map,
         _ => Map::new(),
     })
 }
@@ -175,16 +171,11 @@ async fn store_extras(
             }
         }
     }
-    sqlx::query(
-        "INSERT INTO hekatekey_keycloak_client_extras (client_id, extras) VALUES ($1, $2) \
-         ON CONFLICT (client_id) DO UPDATE SET extras = EXCLUDED.extras",
-    )
-    .bind(client_id)
-    .bind(Value::Object(current))
-    .execute(&state.pool)
-    .await
-    .map_err(db("storing client extras"))?;
-    Ok(())
+    state
+        .keycloak()
+        .set_client_extras(client_id, &Value::Object(current))
+        .await
+        .map_err(db("storing client extras"))
 }
 
 fn authenticator(method: TokenEndpointAuthMethod) -> &'static str {
@@ -471,7 +462,9 @@ pub(super) async fn create(
     }
     let exists = || KcError::conflict(format!("Client {keycloak_id} already exists"));
     let client_id = hekatekey_client_id(&realm.name, &keycloak_id);
-    if keycloak_store::hekatekey_client_id(&state.pool, realm.org_id, &keycloak_id)
+    if state
+        .keycloak()
+        .hekatekey_client_id(realm.org_id, &keycloak_id)
         .await?
         .is_some()
         || state.oauth.store.get(&client_id).await?.is_some()
@@ -523,13 +516,10 @@ pub(super) async fn create(
             409 => exists(),
             _ => KcError::internal("creating a client", e),
         })?;
-    if !keycloak_store::set_keycloak_client_id(
-        &state.pool,
-        realm.org_id,
-        &keycloak_id,
-        &client.client_id,
-    )
-    .await?
+    if !state
+        .keycloak()
+        .set_keycloak_client_id(realm.org_id, &keycloak_id, &client.client_id)
+        .await?
     {
         // Created concurrently under the same clientId.
         state.oauth.store.delete(&client.client_id).await?;
@@ -667,7 +657,6 @@ pub(super) async fn delete(
     let realm = admin.realm(&state, &realm).await?;
     let client = client_by_uuid(&state, &realm, &id).await?;
     {
-        use hekatekey_identity::agent::AgentStore as _;
         if state
             .agents
             .find_by_client(&client.client_id)

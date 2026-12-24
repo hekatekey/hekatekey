@@ -46,13 +46,13 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::agent::{
-    is_valid_agent_name, Agent, AgentStore, DelegationScope, NewAgent, MAX_AGENT_DESCRIPTION,
+    is_valid_agent_name, Agent, DelegationScope, NewAgent, MAX_AGENT_DESCRIPTION,
 };
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::client::ScopeSet;
 use hekatekey_identity::oauth_client::{
     generate_client_id, validate_metadata, ClientMetadata, ClientSource, NewOAuthClient,
-    OAuthClient, OAuthClientStore, GRANT_CLIENT_CREDENTIALS,
+    OAuthClient, GRANT_CLIENT_CREDENTIALS,
 };
 use hekatekey_identity::role::Role;
 use hekatekey_identity::token::{AccessTokenGrant, TokenSubjectKind};

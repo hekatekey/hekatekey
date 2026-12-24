@@ -76,7 +76,7 @@ use hekatekey_identity::delegation::{
     NarrowingError, RequestedTokenType,
 };
 use hekatekey_identity::refresh::{
-    hash_refresh_token, is_refresh_token_active, looks_like_refresh_token, RefreshTokenStore,
+    hash_refresh_token, is_refresh_token_active, looks_like_refresh_token,
 };
 use hekatekey_identity::role::Role;
 use hekatekey_identity::token::{

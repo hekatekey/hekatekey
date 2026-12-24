@@ -38,15 +38,13 @@ use hekatekey_core::Error;
 use hekatekey_identity::admin::{
     authorize_admin_read, authorize_member_action, authorize_platform_action, effective_admin_role,
     find_by_ref, session_ref, validate_owner_loss, MemberAction, MemberQuery, MemberRecord,
-    PlatformAction, SessionAdminStore, UserAdminStore, MAX_MEMBER_PAGE,
+    PlatformAction, MAX_MEMBER_PAGE,
 };
-use hekatekey_identity::mfa::MfaStore;
-use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules;
 use hekatekey_identity::security_event::InitiatingEntity;
-use hekatekey_identity::session::{Session, SessionStore};
-use hekatekey_postgres::{PgAdminStore, PgMfaStore};
+use hekatekey_identity::session::Session;
+use hekatekey_identity::storage::AdminStorage;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -132,8 +130,8 @@ pub struct ListSessionsQuery {
 
 // ── helpers ──────────────────────────────────────────────────────────────
 
-fn admin_store(auth: &HekatekeyState) -> PgAdminStore {
-    PgAdminStore::new(auth.pool.clone())
+fn admin_store(auth: &HekatekeyState) -> &dyn AdminStorage {
+    auth.storage.admin.as_ref()
 }
 
 /// A `Error` as a response: 400/403/404 keep their message, the
@@ -470,7 +468,7 @@ pub async fn list_org_users(
         .list_member_records(org_id, &filter)
         .await
         .map_err(|e| internal_error("listing members", e))?;
-    let mfa = PgMfaStore::new(auth.pool.clone());
+    let mfa = &auth.storage.mfa;
     let mut members = Vec::with_capacity(records.len());
     for record in records {
         let mfa_enabled = mfa

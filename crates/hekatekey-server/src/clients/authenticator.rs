@@ -62,7 +62,7 @@ use hekatekey_identity::mtls::{
     registered_certificate_matches, verify_client_chain, ClientCertificate,
 };
 use hekatekey_identity::oauth_client::{
-    looks_like_client_id, OAuthClient, OAuthClientStore, TokenEndpointAuthMethod,
+    looks_like_client_id, OAuthClient, TokenEndpointAuthMethod,
 };
 
 use super::{lookup_client_with_secret_hash, ClientLookupError};

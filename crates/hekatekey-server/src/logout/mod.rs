@@ -32,7 +32,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use hekatekey_postgres::{PgLogoutStore, PgPool};
+use hekatekey_identity::storage::{LogoutStore, Storage};
+use hekatekey_postgres::PgPool;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -41,7 +42,7 @@ use crate::state::HekatekeyState;
 
 /// The logout machinery's per-process state (as `HekatekeyState::logout`).
 pub struct LogoutService {
-    pub(crate) store: PgLogoutStore,
+    pub(crate) store: Arc<dyn LogoutStore>,
     /// Woken whenever this process ends a session.
     pub(crate) wake: Notify,
     client: Mutex<
@@ -55,8 +56,13 @@ pub struct LogoutService {
 
 impl LogoutService {
     pub fn new(pool: PgPool) -> Self {
+        Self::with_storage(&hekatekey_postgres::storage(pool))
+    }
+
+    /// The same over any backend.
+    pub fn with_storage(storage: &Storage) -> Self {
         LogoutService {
-            store: PgLogoutStore::new(pool),
+            store: storage.logout.clone(),
             wake: Notify::new(),
             client: Mutex::new(None),
             last_prune: Mutex::new(None),

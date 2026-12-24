@@ -63,9 +63,12 @@ pub mod userinfo;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Duration;
-use hekatekey_postgres::{
-    PgAuthorizationStore, PgOidcStore, PgPool, PgPushedRequestStore, PgUiStore,
-};
+use hekatekey_identity::backchannel::BackchannelStore;
+use hekatekey_identity::device::DeviceAuthorizationStore;
+use hekatekey_identity::par::PushedRequestStore;
+use hekatekey_identity::storage::{AuthorizationStorage, OidcStore, Storage, UiStore};
+use hekatekey_postgres::PgPool;
+use std::sync::Arc;
 
 /// The OAuth provider's tunables, from the `oauth` settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,15 +110,15 @@ impl Default for OAuthConfig {
 /// Clients themselves — lookup, authentication, request objects, subject
 /// identifiers — belong to [`crate::clients`].
 pub struct OAuthService {
-    pub(crate) authorization: PgAuthorizationStore,
-    pub(crate) oidc: PgOidcStore,
-    pub(crate) pushed: PgPushedRequestStore,
-    pub(crate) ui: PgUiStore,
+    pub(crate) authorization: Arc<dyn AuthorizationStorage>,
+    pub(crate) oidc: Arc<dyn OidcStore>,
+    pub(crate) pushed: Arc<dyn PushedRequestStore>,
+    pub(crate) ui: Arc<dyn UiStore>,
     pub(crate) templates: crate::ui::templates::TemplateCache,
     /// Device authorizations (RFC 8628, see [`device`]).
-    pub(crate) device: hekatekey_postgres::PgDeviceAuthorizationStore,
+    pub(crate) device: Arc<dyn DeviceAuthorizationStore>,
     /// Backchannel authentication requests (CIBA, see [`ciba`]).
-    pub(crate) backchannel: hekatekey_postgres::PgBackchannelStore,
+    pub(crate) backchannel: Arc<dyn BackchannelStore>,
     /// How users learn of backchannel requests, and how clients are
     /// called back (see [`ciba::Notifiers`]).
     pub(crate) notifiers: ciba::Notifiers,
@@ -123,14 +126,19 @@ pub struct OAuthService {
 
 impl OAuthService {
     pub fn new(pool: PgPool) -> Self {
+        Self::with_storage(&hekatekey_postgres::storage(pool))
+    }
+
+    /// The same over any backend.
+    pub fn with_storage(storage: &Storage) -> Self {
         OAuthService {
-            authorization: PgAuthorizationStore::new(pool.clone()),
-            oidc: PgOidcStore::new(pool.clone()),
-            pushed: PgPushedRequestStore::new(pool.clone()),
-            ui: PgUiStore::new(pool.clone()),
+            authorization: storage.authorization.clone(),
+            oidc: storage.oidc.clone(),
+            pushed: storage.pushed_requests.clone(),
+            ui: storage.ui.clone(),
             templates: crate::ui::templates::TemplateCache::default(),
-            device: hekatekey_postgres::PgDeviceAuthorizationStore::new(pool.clone()),
-            backchannel: hekatekey_postgres::PgBackchannelStore::new(pool),
+            device: storage.device.clone(),
+            backchannel: storage.backchannel.clone(),
             notifiers: ciba::Notifiers::default(),
         }
     }

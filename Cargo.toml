@@ -4,6 +4,7 @@ members = [
     "crates/hekatekey-core",
     "crates/hekatekey-identity",
     "crates/hekatekey-postgres",
+    "crates/hekatekey-dynamodb",
     "crates/hekatekey-server",
     "crates/hekatekey-resource",
     "crates/hekatekey",
@@ -31,6 +32,7 @@ opt-level = 3
 hekatekey-core = { path = "crates/hekatekey-core", version = "0.2.1" }
 hekatekey-identity = { path = "crates/hekatekey-identity", version = "0.2.1" }
 hekatekey-postgres = { path = "crates/hekatekey-postgres", version = "0.2.1" }
+hekatekey-dynamodb = { path = "crates/hekatekey-dynamodb", version = "0.2.1" }
 hekatekey-server = { path = "crates/hekatekey-server", version = "0.2.1" }
 hekatekey-resource = { path = "crates/hekatekey-resource", version = "0.2.1" }
 
@@ -100,6 +102,9 @@ rustls-pki-types = { version = "1", features = ["std"] }
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server", "server-auto", "server-graceful", "http1", "http2", "tokio", "service"] }
 tower-service = "0.3"
+# The DynamoDB backend. The default HTTPS client is rustls over aws-lc-rs, as
+# everywhere else here.
+aws-sdk-dynamodb = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 # Tests: certificates for the fetcher's local HTTPS server and for mTLS.
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12", "logging"] }

@@ -16,9 +16,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
 use hekatekey_core::Error;
-use hekatekey_identity::authorization::{
-    validate_resource_indicator, ResourceServer, ResourceStore,
-};
+use hekatekey_identity::authorization::{validate_resource_indicator, ResourceServer};
 use hekatekey_identity::oauth_client::{validate_redirect_uri, ApplicationType, OAuthClient};
 use hekatekey_identity::role::Role;
 use hekatekey_postgres::StoredClientPolicy;

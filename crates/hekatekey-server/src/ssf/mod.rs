@@ -40,11 +40,13 @@ use std::time::Instant;
 use chrono::{Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::jose::JwsSigningKey;
+use hekatekey_identity::security_event::SecurityEventSink;
 use hekatekey_identity::security_event::EMITTED_EVENT_TYPES;
 use hekatekey_identity::ssf::keys::{generate_set_signing_key, open_set_signing_key};
 use hekatekey_identity::ssf::store::SsfStore;
 use hekatekey_identity::ssf::Transmitter;
-use hekatekey_postgres::{PgSecurityEventSink, PgSsfStore};
+use hekatekey_identity::storage::Storage;
+use hekatekey_postgres::PgPool;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
@@ -86,8 +88,8 @@ pub(crate) struct SetSigner {
 /// The transmitter's per-process state. One per process, shared through
 /// [`HekatekeyState`].
 pub struct SsfService {
-    pub(crate) store: PgSsfStore,
-    pub(crate) outbox: PgSecurityEventSink,
+    pub(crate) store: Arc<dyn SsfStore>,
+    pub(crate) outbox: Arc<dyn SecurityEventSink>,
     /// Woken on every emitted event and queued SET, so this process
     /// delivers at once instead of at the next tick.
     pub(crate) wake: Notify,
@@ -107,10 +109,15 @@ pub(crate) fn push_authorization_label(stream_id: &str) -> String {
 }
 
 impl SsfService {
-    pub fn new(pool: sqlx::PgPool) -> Self {
+    pub fn new(pool: PgPool) -> Self {
+        Self::with_storage(&hekatekey_postgres::storage(pool))
+    }
+
+    /// The same over any backend.
+    pub fn with_storage(storage: &Storage) -> Self {
         SsfService {
-            store: PgSsfStore::new(pool.clone()),
-            outbox: PgSecurityEventSink::new(pool),
+            store: storage.ssf.clone(),
+            outbox: storage.security_events.clone(),
             wake: Notify::new(),
             signer: Mutex::new(None),
             push: push::PushClients::default(),

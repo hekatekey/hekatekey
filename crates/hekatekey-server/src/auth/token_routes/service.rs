@@ -13,8 +13,8 @@ pub(super) struct KeyCache {
 /// [`HekatekeyState`]. Holds the key-encryption key once the process is
 /// unsealed.
 pub struct TokenService {
-    keys: PgSigningKeyStore,
-    pub(crate) refresh: PgRefreshTokenStore,
+    keys: Arc<dyn SigningKeyStore>,
+    pub(crate) refresh: Arc<dyn RefreshTokenStorage>,
     cache: Mutex<KeyCache>,
     keks: RwLock<Option<Arc<KeyEncryptionKeyRing>>>,
 }
@@ -31,9 +31,14 @@ impl TokenService {
     /// A sealed service: it verifies, but mints nothing until
     /// [`Self::install_keys`].
     pub fn new(pool: PgPool) -> Self {
+        Self::with_storage(&hekatekey_postgres::storage(pool))
+    }
+
+    /// The same over any backend.
+    pub fn with_storage(storage: &Storage) -> Self {
         TokenService {
-            keys: PgSigningKeyStore::new(pool.clone()),
-            refresh: PgRefreshTokenStore::new(pool),
+            keys: storage.signing_keys.clone(),
+            refresh: storage.refresh_tokens.clone(),
             cache: Mutex::new(KeyCache::default()),
             keks: RwLock::new(None),
         }
@@ -66,7 +71,7 @@ impl TokenService {
             rotated.push(
                 rotate_signing_key_for(
                     alg,
-                    &self.keys,
+                    self.keys.as_ref(),
                     &keks.current,
                     Utc::now(),
                     config.retire_delay(),
@@ -264,8 +269,8 @@ impl TokenService {
         Err(TokenVerifyError::Token(TokenError::WrongAudience))
     }
 
-    pub(crate) fn refresh_store(&self) -> &PgRefreshTokenStore {
-        &self.refresh
+    pub(crate) fn refresh_store(&self) -> &dyn RefreshTokenStorage {
+        self.refresh.as_ref()
     }
 }
 
@@ -632,7 +637,9 @@ pub(crate) async fn member_in_good_standing(
     org_id: Uuid,
     user_id: Uuid,
 ) -> Result<Option<Role>, ApiError> {
-    let (membership, access) = hekatekey_postgres::PgAdminStore::new(auth.pool.clone())
+    let (membership, access) = auth
+        .storage
+        .admin
         .member_standing(org_id, user_id)
         .await
         .map_err(|e| internal_error("checking account access", e))?;
@@ -741,7 +748,6 @@ pub(super) async fn live_principal(
             // A client-credentials token of an OAuth client: the client
             // must still exist in the token's organization, and never
             // holds more than it is registered for.
-            use hekatekey_identity::oauth_client::OAuthClientStore as _;
             let client = match auth
                 .oauth
                 .store

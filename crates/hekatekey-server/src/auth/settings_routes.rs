@@ -16,10 +16,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
-use hekatekey_identity::admin::UserAdminStore;
-use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::seal::{PassphraseKeyProvider, SealError};
-use hekatekey_postgres::{PgAdminStore, PgSealStore, SettingsScope};
+use hekatekey_postgres::SettingsScope;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -78,7 +76,9 @@ pub(crate) async fn require_operator(
     auth: &HekatekeyState,
     user: &CurrentUser,
 ) -> Result<(), ApiError> {
-    let operator = PgAdminStore::new(auth.pool.clone())
+    let operator = auth
+        .storage
+        .admin
         .is_platform_admin(user.user_id)
         .await
         .map_err(|e| internal_error("checking platform operator", e))?;
@@ -111,7 +111,7 @@ async fn reload(auth: &HekatekeyState) -> Result<(), ApiError> {
 async fn global_view(auth: &HekatekeyState) -> Result<GlobalSettingsView, ApiError> {
     let row = auth
         .settings
-        .store()
+        .store
         .get(SettingsScope::Global)
         .await
         .map_err(|e| internal_error("reading settings", e))?;
@@ -142,7 +142,7 @@ async fn organization_view(
         .map_err(|e| platform("loading the organization", e))?;
     let row = auth
         .settings
-        .store()
+        .store
         .get(SettingsScope::Organization(org_id))
         .await
         .map_err(|e| internal_error("reading settings", e))?;
@@ -209,7 +209,7 @@ pub async fn put_settings(
         serde_json::to_value(&parsed).map_err(|e| internal_error("serializing settings", e))?;
     state
         .settings
-        .store()
+        .store
         .put(SettingsScope::Global, &document, Some(user.user_id))
         .await
         .map_err(|e| platform("saving settings", e))?;
@@ -282,7 +282,7 @@ pub async fn put_organization_settings(
         serde_json::to_value(&parsed).map_err(|e| internal_error("serializing settings", e))?;
     state
         .settings
-        .store()
+        .store
         .put(
             SettingsScope::Organization(org_id),
             &document,
@@ -315,7 +315,7 @@ pub async fn delete_organization_settings(
     require_operator(&state, &user).await?;
     state
         .settings
-        .store()
+        .store
         .delete_organization(org_id)
         .await
         .map_err(|e| internal_error("removing settings", e))?;
@@ -340,7 +340,9 @@ pub async fn seal_status(
     user: CurrentUser,
 ) -> Result<Json<SealStatus>, ApiError> {
     require_operator(&state, &user).await?;
-    let provider = PgSealStore::new(state.pool.clone())
+    let provider = state
+        .storage
+        .seal
         .get()
         .await
         .map_err(|e| internal_error("reading the seal", e))?

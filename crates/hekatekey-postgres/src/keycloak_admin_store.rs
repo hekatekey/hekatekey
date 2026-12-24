@@ -13,6 +13,7 @@
 //! it.
 
 use hekatekey_core::Error;
+pub use hekatekey_identity::keycloak_storage::{BuiltinScope, ClientScopeRow};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -112,22 +113,6 @@ pub async fn set_realm_document(
 }
 
 // ── client scopes ────────────────────────────────────────────────────────
-
-/// A client scope: its id, name and the rest of its representation.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ClientScopeRow {
-    pub scope_id: Uuid,
-    pub name: String,
-    pub representation: Value,
-}
-
-/// A built-in client scope a realm starts with, and whether it is one of
-/// the realm's default (`Some(false)`) or optional (`Some(true)`) scopes.
-pub struct BuiltinScope {
-    pub name: &'static str,
-    pub representation: Value,
-    pub optional: Option<bool>,
-}
 
 /// Give the realm its built-in client scopes, the first time only.
 pub async fn seed_client_scopes(

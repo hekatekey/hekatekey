@@ -34,11 +34,9 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
-use hekatekey_identity::credential::{hash_password, CredentialStore};
-use hekatekey_identity::mfa::{otpauth_url_for, MfaStore, SecondFactorCode};
-use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::credential::hash_password;
+use hekatekey_identity::mfa::{otpauth_url_for, SecondFactorCode};
 use hekatekey_identity::security_event::InitiatingEntity;
-use hekatekey_identity::session::SessionStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -276,12 +274,12 @@ pub async fn action_page(
     interaction::with_cookies(response, cookies)
 }
 
-async fn email_verified(state: &HekatekeyState, user_id: Uuid) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>("SELECT email_verified FROM hekatekey_users WHERE user_id = $1")
-        .bind(user_id)
-        .fetch_optional(&state.pool)
-        .await
-        .map(|found| found.unwrap_or(false))
+async fn email_verified(
+    state: &HekatekeyState,
+    user_id: Uuid,
+) -> Result<bool, hekatekey_core::Error> {
+    let profile = state.storage.oidc.user_profile(user_id).await?;
+    Ok(profile.and_then(|p| p.email_verified).unwrap_or(false))
 }
 
 /// `CONFIGURE_TOTP`: a new secret to add to the authenticator app.
@@ -530,15 +528,12 @@ async fn terms(
     user_id: Uuid,
     accepted: bool,
 ) -> Result<Done, crate::ApiError> {
-    let current: Option<Value> = sqlx::query_scalar(
-        "SELECT attributes FROM hekatekey_keycloak_user_attributes \
-         WHERE org_id = $1 AND user_id = $2",
-    )
-    .bind(org_id)
-    .bind(user_id)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|e| crate::internal_error("reading user attributes", e))?;
+    let current = state
+        .keycloak()
+        .user_attributes(org_id, &[user_id])
+        .await
+        .map_err(|e| crate::internal_error("reading user attributes", e))?
+        .remove(&user_id);
     let mut attributes = match current {
         Some(Value::Object(map)) => map,
         _ => Map::new(),
@@ -552,17 +547,11 @@ async fn terms(
     } else {
         attributes.remove(TERMS_ATTRIBUTE);
     }
-    sqlx::query(
-        "INSERT INTO hekatekey_keycloak_user_attributes (org_id, user_id, attributes) \
-         VALUES ($1, $2, $3) \
-         ON CONFLICT (org_id, user_id) DO UPDATE SET attributes = EXCLUDED.attributes",
-    )
-    .bind(org_id)
-    .bind(user_id)
-    .bind(Value::Object(attributes))
-    .execute(&state.pool)
-    .await
-    .map_err(|e| crate::internal_error("writing user attributes", e))?;
+    state
+        .keycloak()
+        .set_user_attributes(org_id, user_id, &Value::Object(attributes))
+        .await
+        .map_err(|e| crate::internal_error("writing user attributes", e))?;
     Ok(if accepted {
         Done::Success
     } else {

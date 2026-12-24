@@ -11,8 +11,8 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
-use hekatekey_identity::audit::{AuditEventType, AuditQuery, AuditStore};
-use hekatekey_identity::lockout::{effective_failed_attempts, is_locked, LockoutStore};
+use hekatekey_identity::audit::{AuditEventType, AuditQuery};
+use hekatekey_identity::lockout::{effective_failed_attempts, is_locked};
 use serde_json::{json, Value};
 
 use super::users::{all_records, record};

@@ -32,7 +32,8 @@ use hekatekey_identity::lockout::LockoutPolicy;
 use hekatekey_identity::rate_limit::RateLimitPolicy;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::signing_key::SigningAlgorithm;
-use hekatekey_postgres::{PgSettingsStore, SettingsScope};
+use hekatekey_identity::storage::{SettingsStore, Storage};
+use hekatekey_postgres::SettingsScope;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use utoipa::ToSchema;
@@ -1181,15 +1182,26 @@ impl SettingsSnapshot {
 
 /// The in-memory copy of the settings; see the module doc comment.
 pub struct SettingsCache {
-    store: PgSettingsStore,
+    pub(crate) store: Arc<dyn SettingsStore>,
+    /// What [`Self::store`] returns, when built from a PostgreSQL pool.
+    postgres: Option<hekatekey_postgres::PgSettingsStore>,
     cached: RwLock<Option<(Arc<SettingsSnapshot>, Instant)>>,
     refresh: StdDuration,
 }
 
 impl SettingsCache {
     pub fn new(pool: PgPool) -> Self {
+        Self {
+            postgres: Some(hekatekey_postgres::PgSettingsStore::new(pool.clone())),
+            ..Self::with_storage(&hekatekey_postgres::storage(pool))
+        }
+    }
+
+    /// The same over any backend.
+    pub fn with_storage(storage: &Storage) -> Self {
         SettingsCache {
-            store: PgSettingsStore::new(pool),
+            store: storage.settings.clone(),
+            postgres: None,
             cached: RwLock::new(None),
             refresh: SETTINGS_REFRESH,
         }
@@ -1201,8 +1213,15 @@ impl SettingsCache {
         self
     }
 
-    pub fn store(&self) -> &PgSettingsStore {
-        &self.store
+    /// The PostgreSQL store.
+    ///
+    /// # Panics
+    ///
+    /// When built with [`Self::with_storage`].
+    pub fn store(&self) -> &hekatekey_postgres::PgSettingsStore {
+        self.postgres
+            .as_ref()
+            .expect("built with `with_storage`: there is no PostgreSQL store")
     }
 
     /// The current settings, re-read when the cached copy is older than the

@@ -1,0 +1,307 @@
+//! Storage of the Keycloak-compatible surface: realms, client ids, roles and
+//! their composites, client scopes, attributes.
+//!
+//! A backend may leave this port out ([`crate::storage::Storage::keycloak`]
+//! is optional); the server then mounts no Keycloak route.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use hekatekey_core::Error;
+use serde_json::Value;
+use uuid::Uuid;
+
+/// The custom Keycloak roles a member holds, directly, through a group or
+/// one of its parent groups, and through composites, expanded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoleClaims {
+    /// Realm role names, sorted.
+    pub realm: Vec<String>,
+    /// Keycloak `clientId` (the Hekatekey id for a client without one) to
+    /// role names, sorted.
+    pub clients: BTreeMap<String, Vec<String>>,
+}
+
+/// A client scope: its id, name and the rest of its representation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClientScopeRow {
+    pub scope_id: Uuid,
+    pub name: String,
+    pub representation: Value,
+}
+
+/// A built-in client scope a realm starts with, and whether it is one of
+/// the realm's default (`Some(false)`) or optional (`Some(true)`) scopes.
+pub struct BuiltinScope {
+    pub name: &'static str,
+    pub representation: Value,
+    pub optional: Option<bool>,
+}
+
+/// A stored realm or client role (membership roles are not stored).
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeycloakRole {
+    pub role_id: Uuid,
+    /// The client the role belongs to; `None` for a realm role.
+    pub client_id: Option<String>,
+    pub name: String,
+    pub description: Option<String>,
+    pub attributes: Value,
+}
+
+/// Who holds a role: a member or a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoleHolder {
+    User(Uuid),
+    Group(Uuid),
+}
+
+/// An organization as a realm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeycloakRealm {
+    pub org_id: Uuid,
+    pub name: String,
+    pub slug: Option<String>,
+    pub suspended: bool,
+}
+
+/// What a user's credential representations are built from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CredentialDates {
+    /// The password's hash and when it was last set.
+    pub password: Option<(String, DateTime<Utc>)>,
+    /// When the authenticator app was confirmed.
+    pub totp_confirmed_at: Option<DateTime<Utc>>,
+}
+
+/// The storage behind the Keycloak-compatible routes.
+#[async_trait]
+pub trait KeycloakStore: Send + Sync {
+    /// The Hekatekey client id of the client whose Keycloak `clientId` is
+    /// `keycloak_client_id` in organization (realm) `org_id`.
+    async fn hekatekey_client_id(
+        &self,
+        org_id: Uuid,
+        keycloak_client_id: &str,
+    ) -> Result<Option<String>, Error>;
+
+    /// Hekatekey client id to Keycloak `clientId`, for every client of the
+    /// organization that has one.
+    async fn keycloak_client_ids(&self, org_id: Uuid) -> Result<HashMap<String, String>, Error>;
+
+    /// Record (or move) the Keycloak `clientId` of Hekatekey client `client_id`.
+    /// `Ok(false)`: another client of the organization already has it.
+    async fn set_keycloak_client_id(
+        &self,
+        org_id: Uuid,
+        keycloak_client_id: &str,
+        client_id: &str,
+    ) -> Result<bool, Error>;
+
+    /// The roles `user_id` holds in organization `org_id` ([`RoleClaims`]).
+    async fn role_claims(&self, org_id: Uuid, user_id: Uuid) -> Result<RoleClaims, Error>;
+
+    /// The Keycloak `clientId` of Hekatekey client `client_id`, when it has one
+    /// (imported or created through the Admin REST API).
+    async fn keycloak_client_id(&self, client_id: &str) -> Result<Option<String>, Error>;
+
+    /// The Keycloak username an import gave `user_id` in organization `org_id`.
+    async fn username(&self, org_id: Uuid, user_id: Uuid) -> Result<Option<String>, Error>;
+
+    /// The full paths (`/parent/child`, as Keycloak's group membership mapper
+    /// writes them with `full.path`) of the groups `user_id` is a direct member
+    /// of in organization `org_id`, sorted.
+    async fn group_paths(&self, org_id: Uuid, user_id: Uuid) -> Result<Vec<String>, Error>;
+
+    /// What a client's `allowed-origins` comes from: its registered redirect
+    /// URIs and its policy's `webOrigins`.
+    async fn client_origin_sources(
+        &self,
+        client_id: &str,
+    ) -> Result<(Vec<String>, Vec<String>), Error>;
+
+    /// The stored fields of a realm's representation (`{}` when none).
+    async fn realm_document(&self, org_id: Uuid) -> Result<Value, Error>;
+
+    /// Replace the stored fields of a realm's representation.
+    async fn set_realm_document(&self, org_id: Uuid, document: &Value) -> Result<(), Error>;
+
+    /// Give the realm its built-in client scopes, the first time only.
+    async fn seed_client_scopes(
+        &self,
+        org_id: Uuid,
+        builtins: &[BuiltinScope],
+    ) -> Result<(), Error>;
+
+    /// The realm's client scopes, by name.
+    async fn client_scopes(&self, org_id: Uuid) -> Result<Vec<ClientScopeRow>, Error>;
+
+    /// Create a client scope; `false` when the realm has one by that name.
+    async fn create_client_scope(
+        &self,
+        org_id: Uuid,
+        scope: &ClientScopeRow,
+    ) -> Result<bool, Error>;
+
+    /// Replace a client scope's name and representation; `false` when the new
+    /// name is another scope's.
+    async fn update_client_scope(
+        &self,
+        org_id: Uuid,
+        scope: &ClientScopeRow,
+    ) -> Result<bool, Error>;
+
+    /// Whether any client of the realm has the scope.
+    async fn client_scope_in_use(&self, scope_id: Uuid) -> Result<bool, Error>;
+
+    /// Delete a client scope (and its place among the realm's defaults).
+    async fn delete_client_scope(&self, org_id: Uuid, scope_id: Uuid) -> Result<(), Error>;
+
+    /// The realm's default and optional scopes: `(scope_id, optional)`.
+    async fn realm_default_scopes(&self, org_id: Uuid) -> Result<Vec<(Uuid, bool)>, Error>;
+
+    /// Make the scope one of the realm's default or optional scopes.
+    async fn set_realm_default_scope(
+        &self,
+        org_id: Uuid,
+        scope_id: Uuid,
+        optional: bool,
+    ) -> Result<(), Error>;
+
+    /// Take the scope off the realm's default (or optional) scopes.
+    async fn remove_realm_default_scope(
+        &self,
+        org_id: Uuid,
+        scope_id: Uuid,
+        optional: bool,
+    ) -> Result<(), Error>;
+
+    /// A client's default and optional scopes: `(scope_id, optional)`. A client
+    /// seen here for the first time gets the realm's, as Keycloak gives a new
+    /// client.
+    async fn client_scope_links(
+        &self,
+        org_id: Uuid,
+        client_id: &str,
+    ) -> Result<Vec<(Uuid, bool)>, Error>;
+
+    /// Give the client the scope as a default or optional one.
+    async fn set_client_scope_link(
+        &self,
+        client_id: &str,
+        scope_id: Uuid,
+        optional: bool,
+    ) -> Result<(), Error>;
+
+    /// Take the scope off the client's default (or optional) scopes.
+    async fn remove_client_scope_link(
+        &self,
+        client_id: &str,
+        scope_id: Uuid,
+        optional: bool,
+    ) -> Result<(), Error>;
+
+    /// The realm's user profile configuration, if one was written.
+    async fn user_profile_config(&self, org_id: Uuid) -> Result<Option<Value>, Error>;
+
+    /// Replace the realm's user profile configuration.
+    async fn set_user_profile_config(&self, org_id: Uuid, config: &Value) -> Result<(), Error>;
+
+    /// The realm's roles (`client_id: None`) or a client's, by name.
+    async fn roles(
+        &self,
+        org_id: Uuid,
+        client_id: Option<&str>,
+    ) -> Result<Vec<KeycloakRole>, Error>;
+
+    /// Every stored role of the realm and its clients.
+    async fn all_roles(&self, org_id: Uuid) -> Result<Vec<KeycloakRole>, Error>;
+
+    /// Create a role; `false` when its container has one by that name.
+    async fn create_role(&self, org_id: Uuid, role: &KeycloakRole) -> Result<bool, Error>;
+
+    /// Replace a role's name, description and attributes; `false` when the
+    /// name is another role's.
+    async fn update_role(&self, org_id: Uuid, role: &KeycloakRole) -> Result<bool, Error>;
+
+    /// Delete a role, with its composites and mappings.
+    async fn delete_role(&self, org_id: Uuid, role_id: Uuid) -> Result<(), Error>;
+
+    /// The roles among `role_ids` that contain others.
+    async fn roles_with_composites(&self, role_ids: &[Uuid]) -> Result<HashSet<Uuid>, Error>;
+
+    /// The roles `parent` contains directly, by name.
+    async fn composite_children(&self, parent: Uuid) -> Result<Vec<KeycloakRole>, Error>;
+
+    /// Every `(parent, child)` of the realm's composites.
+    async fn composite_edges(&self, org_id: Uuid) -> Result<Vec<(Uuid, Uuid)>, Error>;
+
+    /// Put `child` in `parent`. The caller has ruled out cycles.
+    async fn add_composite(&self, parent: Uuid, child: Uuid) -> Result<(), Error>;
+
+    /// Take `child` out of `parent`.
+    async fn remove_composite(&self, parent: Uuid, child: Uuid) -> Result<(), Error>;
+
+    /// The roles mapped to `holder` directly, by name.
+    async fn held_roles(&self, holder: RoleHolder) -> Result<Vec<KeycloakRole>, Error>;
+
+    /// Map (`mapped`) a role to `holder`, or remove the mapping. Repeating
+    /// either changes nothing.
+    async fn set_role_mapping(
+        &self,
+        org_id: Uuid,
+        holder: RoleHolder,
+        role_id: Uuid,
+        mapped: bool,
+    ) -> Result<(), Error>;
+
+    /// The members a role is mapped to directly.
+    async fn role_members(&self, org_id: Uuid, role_id: Uuid) -> Result<Vec<Uuid>, Error>;
+
+    /// The organization `org_id` as a realm.
+    async fn realm(&self, org_id: Uuid) -> Result<Option<KeycloakRealm>, Error>;
+
+    /// Every organization as a realm, oldest first.
+    async fn realms(&self) -> Result<Vec<KeycloakRealm>, Error>;
+
+    /// The accounts the organization created (see SCIM's `owns_account`).
+    async fn owned_accounts(&self, org_id: Uuid) -> Result<Vec<Uuid>, Error>;
+
+    /// Whether the organization created the account.
+    async fn owns_account(&self, org_id: Uuid, user_id: Uuid) -> Result<bool, Error>;
+
+    /// Delete those of `user_ids` that belong to no organization and are not
+    /// platform operators.
+    async fn delete_orphaned_accounts(&self, user_ids: &[Uuid]) -> Result<(), Error>;
+
+    /// Whether each of `user_ids` has a verified email; unknown ids are absent.
+    async fn emails_verified(&self, user_ids: &[Uuid]) -> Result<HashMap<Uuid, bool>, Error>;
+
+    /// The free-form attributes of those of `user_ids` that have any stored.
+    async fn user_attributes(
+        &self,
+        org_id: Uuid,
+        user_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Value>, Error>;
+
+    /// Replace a user's free-form attributes.
+    async fn set_user_attributes(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        attributes: &Value,
+    ) -> Result<(), Error>;
+
+    /// What the user signs in with, and since when.
+    async fn credential_dates(&self, user_id: Uuid) -> Result<CredentialDates, Error>;
+
+    /// Rename a group; SCIM readers see a new version of it.
+    async fn rename_group(&self, org_id: Uuid, group_id: Uuid, name: &str) -> Result<(), Error>;
+
+    /// The parts of a client's representation its metadata has no field for.
+    async fn client_extras(&self, client_id: &str) -> Result<Option<Value>, Error>;
+
+    /// Replace a client's extras.
+    async fn set_client_extras(&self, client_id: &str, extras: &Value) -> Result<(), Error>;
+}

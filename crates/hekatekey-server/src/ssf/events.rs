@@ -28,7 +28,6 @@
 //! | A refresh token revoked (RFC 7009); an access token revoked with tokens exchanged from it | CAEP `session-revoked` (the grant, named by its session reference) |
 
 use hekatekey_identity::admin::session_ref;
-use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::security_event::{
     AccountDisabledReason, CredentialChangeType, CredentialType, EventSubject, InitiatingEntity,
@@ -463,7 +462,6 @@ pub async fn delegated_tokens_revoked(
     state: &HekatekeyState,
     claims: &hekatekey_identity::token::AccessTokenClaims,
 ) {
-    use hekatekey_identity::refresh::RefreshTokenStore as _;
     use hekatekey_identity::token::TokenSubjectKind;
     let reason = "Revoked with every token exchanged from it (token exchange, RFC 8693)";
     let Some(subject_id) = claims.subject_uuid() else {

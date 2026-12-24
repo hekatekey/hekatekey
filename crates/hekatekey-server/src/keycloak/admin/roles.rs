@@ -13,11 +13,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
-use hekatekey_identity::group::GroupStore;
+use hekatekey_identity::keycloak_storage::{KeycloakRole, RoleHolder};
 use hekatekey_identity::oauth_client::OAuthClient;
-use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::Role;
-use hekatekey_postgres::PgGroupStore;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -46,15 +44,7 @@ fn built_in_named(name: &str) -> Option<Role> {
     BUILT_IN.into_iter().find(|r| r.as_str() == name)
 }
 
-/// A stored role.
-#[derive(Clone, Debug)]
-pub(super) struct RoleRow {
-    role_id: Uuid,
-    client_id: Option<String>,
-    name: String,
-    description: Option<String>,
-    attributes: Value,
-}
+pub(super) type RoleRow = KeycloakRole;
 
 /// A role of a realm or client.
 #[derive(Clone, Debug)]
@@ -121,63 +111,33 @@ fn role_json(realm: &Realm, role: &AnyRole, composite: bool) -> Value {
 
 // ── storage ──────────────────────────────────────────────────────────────
 
-type RoleTuple = (Uuid, Option<String>, String, Option<String>, Value);
-
-fn rows(tuples: Vec<RoleTuple>) -> Vec<RoleRow> {
-    tuples
-        .into_iter()
-        .map(
-            |(role_id, client_id, name, description, attributes)| RoleRow {
-                role_id,
-                client_id,
-                name,
-                description,
-                attributes,
-            },
-        )
-        .collect()
-}
-
-const COLUMNS: &str = "role_id, client_id, name, description, attributes";
-
 async fn stored_roles(
     state: &HekatekeyState,
     org_id: Uuid,
     container: &Container,
 ) -> KcResult<Vec<RoleRow>> {
-    sqlx::query_as::<_, RoleTuple>(&format!(
-        "SELECT {COLUMNS} FROM hekatekey_keycloak_roles \
-         WHERE org_id = $1 AND client_id IS NOT DISTINCT FROM $2 ORDER BY name"
-    ))
-    .bind(org_id)
-    .bind(container.client_id())
-    .fetch_all(&state.pool)
-    .await
-    .map_err(db("listing roles"))
-    .map(rows)
+    state
+        .keycloak()
+        .roles(org_id, container.client_id())
+        .await
+        .map_err(db("listing roles"))
 }
 
 async fn all_stored(state: &HekatekeyState, org_id: Uuid) -> KcResult<Vec<RoleRow>> {
-    sqlx::query_as::<_, RoleTuple>(&format!(
-        "SELECT {COLUMNS} FROM hekatekey_keycloak_roles WHERE org_id = $1"
-    ))
-    .bind(org_id)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(db("listing roles"))
-    .map(rows)
+    state
+        .keycloak()
+        .all_roles(org_id)
+        .await
+        .map_err(db("listing roles"))
 }
 
 /// Ids of the roles (among `ids`) that have composites.
 async fn composites_among(state: &HekatekeyState, ids: &[Uuid]) -> KcResult<HashSet<Uuid>> {
-    let rows: Vec<(Uuid,)> = sqlx::query_as(
-        "SELECT DISTINCT parent_id FROM hekatekey_keycloak_role_composites WHERE parent_id = ANY($1)",
-    )
-    .bind(ids)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(db("reading composites"))?;
-    Ok(rows.into_iter().map(|(id,)| id).collect())
+    state
+        .keycloak()
+        .roles_with_composites(ids)
+        .await
+        .map_err(db("reading composites"))
 }
 
 async fn render(state: &HekatekeyState, realm: &Realm, roles: &[AnyRole]) -> KcResult<Vec<Value>> {
@@ -324,22 +284,20 @@ async fn create_role(
         return Err(taken());
     }
     let id = Uuid::now_v7();
-    let result = sqlx::query(
-        "INSERT INTO hekatekey_keycloak_roles (role_id, org_id, client_id, name, description, attributes) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
-    )
-    .bind(id)
-    .bind(realm.org_id)
-    .bind(container.client_id())
-    .bind(&name)
-    .bind(&description)
-    .bind(attributes.unwrap_or_else(|| json!({})))
-    .execute(&state.pool)
-    .await;
-    match result {
-        Ok(_) => {}
-        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => return Err(taken()),
-        Err(e) => return Err(KcError::internal("creating a role", e)),
+    let role = KeycloakRole {
+        role_id: id,
+        client_id: container.client_id().map(str::to_string),
+        name: name.clone(),
+        description,
+        attributes: attributes.unwrap_or_else(|| json!({})),
+    };
+    if !state
+        .keycloak()
+        .create_role(realm.org_id, &role)
+        .await
+        .map_err(db("creating a role"))?
+    {
+        return Err(taken());
     }
     if let Some(Value::Array(children)) =
         body.get("composites")
@@ -389,41 +347,38 @@ async fn update_role(
             "Role with name {name} already exists"
         )));
     }
-    let result = sqlx::query(
-        "UPDATE hekatekey_keycloak_roles SET name = $3, description = $4, attributes = $5 \
-         WHERE org_id = $1 AND role_id = $2",
-    )
-    .bind(realm.org_id)
-    .bind(row.role_id)
-    .bind(&name)
-    .bind(if body.contains_key("description") {
-        description
-    } else {
-        row.description.clone()
-    })
-    .bind(attributes.unwrap_or_else(|| row.attributes.clone()))
-    .execute(&state.pool)
-    .await;
-    match result {
-        Ok(_) => Ok(()),
-        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => Err(KcError::conflict(
-            format!("Role with name {name} already exists"),
-        )),
-        Err(e) => Err(KcError::internal("updating a role", e)),
+    let updated = KeycloakRole {
+        name: name.clone(),
+        description: if body.contains_key("description") {
+            description
+        } else {
+            row.description.clone()
+        },
+        attributes: attributes.unwrap_or_else(|| row.attributes.clone()),
+        ..row.clone()
+    };
+    if !state
+        .keycloak()
+        .update_role(realm.org_id, &updated)
+        .await
+        .map_err(db("updating a role"))?
+    {
+        return Err(KcError::conflict(format!(
+            "Role with name {name} already exists"
+        )));
     }
+    Ok(())
 }
 
 async fn delete_role(state: &HekatekeyState, realm: &Realm, role: &AnyRole) -> KcResult<()> {
     let AnyRole::Stored(row) = role else {
         return Err(built_in_refused());
     };
-    sqlx::query("DELETE FROM hekatekey_keycloak_roles WHERE org_id = $1 AND role_id = $2")
-        .bind(realm.org_id)
-        .bind(row.role_id)
-        .execute(&state.pool)
+    state
+        .keycloak()
+        .delete_role(realm.org_id, row.role_id)
         .await
-        .map_err(db("deleting a role"))?;
-    Ok(())
+        .map_err(db("deleting a role"))
 }
 
 fn composites_refused() -> KcError {
@@ -433,20 +388,11 @@ fn composites_refused() -> KcError {
 }
 
 async fn children(state: &HekatekeyState, parent: Uuid) -> KcResult<Vec<RoleRow>> {
-    sqlx::query_as::<_, RoleTuple>(&format!(
-        "SELECT {} FROM hekatekey_keycloak_roles r JOIN hekatekey_keycloak_role_composites c \
-         ON c.child_id = r.role_id WHERE c.parent_id = $1 ORDER BY r.name",
-        COLUMNS
-            .split(", ")
-            .map(|c| format!("r.{c}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    ))
-    .bind(parent)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(db("reading composites"))
-    .map(rows)
+    state
+        .keycloak()
+        .composite_children(parent)
+        .await
+        .map_err(db("reading composites"))
 }
 
 async fn add_composites(
@@ -469,15 +415,11 @@ async fn add_composites(
         {
             return Err(KcError::bad_request("composite roles cannot form a cycle"));
         }
-        sqlx::query(
-            "INSERT INTO hekatekey_keycloak_role_composites (parent_id, child_id) VALUES ($1, $2) \
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(parent)
-        .bind(row.role_id)
-        .execute(&state.pool)
-        .await
-        .map_err(db("adding a composite"))?;
+        state
+            .keycloak()
+            .add_composite(parent, row.role_id)
+            .await
+            .map_err(db("adding a composite"))?;
     }
     Ok(())
 }
@@ -489,14 +431,11 @@ async fn remove_composites(
 ) -> KcResult<()> {
     for role in roles {
         if let AnyRole::Stored(row) = role {
-            sqlx::query(
-                "DELETE FROM hekatekey_keycloak_role_composites WHERE parent_id = $1 AND child_id = $2",
-            )
-            .bind(parent)
-            .bind(row.role_id)
-            .execute(&state.pool)
-            .await
-            .map_err(db("removing a composite"))?;
+            state
+                .keycloak()
+                .remove_composite(parent, row.role_id)
+                .await
+                .map_err(db("removing a composite"))?;
         }
     }
     Ok(())
@@ -504,14 +443,11 @@ async fn remove_composites(
 
 /// `ids` and every role they contain, transitively.
 async fn closure(state: &HekatekeyState, realm: &Realm, ids: &[Uuid]) -> KcResult<HashSet<Uuid>> {
-    let edges: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT c.parent_id, c.child_id FROM hekatekey_keycloak_role_composites c \
-         JOIN hekatekey_keycloak_roles r ON r.role_id = c.parent_id WHERE r.org_id = $1",
-    )
-    .bind(realm.org_id)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(db("reading composites"))?;
+    let edges = state
+        .keycloak()
+        .composite_edges(realm.org_id)
+        .await
+        .map_err(db("reading composites"))?;
     let mut seen: HashSet<Uuid> = ids.iter().copied().collect();
     let mut queue: Vec<Uuid> = ids.to_vec();
     while let Some(id) = queue.pop() {
@@ -526,74 +462,31 @@ async fn closure(state: &HekatekeyState, realm: &Realm, ids: &[Uuid]) -> KcResul
 
 // ── mappings ─────────────────────────────────────────────────────────────
 
-/// Who holds roles: a member or a group.
-#[derive(Clone, Copy)]
-enum Holder {
-    User(Uuid),
-    Group(Uuid),
-}
-
 /// Whose mappings change, and in which container.
 struct Target<'a> {
-    holder: Holder,
+    holder: RoleHolder,
     container: &'a Container,
 }
 
-async fn direct(state: &HekatekeyState, holder: Holder) -> KcResult<Vec<RoleRow>> {
-    let (table, column, id) = match holder {
-        Holder::User(id) => ("hekatekey_keycloak_user_roles", "user_id", id),
-        Holder::Group(id) => ("hekatekey_keycloak_group_roles", "group_id", id),
-    };
-    let columns = COLUMNS
-        .split(", ")
-        .map(|c| format!("r.{c}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    sqlx::query_as::<_, RoleTuple>(&format!(
-        "SELECT {columns} FROM hekatekey_keycloak_roles r JOIN {table} m ON m.role_id = r.role_id \
-         WHERE m.{column} = $1 ORDER BY r.name"
-    ))
-    .bind(id)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(db("reading role mappings"))
-    .map(rows)
+async fn direct(state: &HekatekeyState, holder: RoleHolder) -> KcResult<Vec<RoleRow>> {
+    state
+        .keycloak()
+        .held_roles(holder)
+        .await
+        .map_err(db("reading role mappings"))
 }
 
 async fn map_roles(
     state: &HekatekeyState,
     realm: &Realm,
-    holder: Holder,
+    holder: RoleHolder,
     roles: &[RoleRow],
     add: bool,
 ) -> KcResult<()> {
     for role in roles {
-        let query = match (holder, add) {
-            (Holder::User(_), true) => {
-                "INSERT INTO hekatekey_keycloak_user_roles (org_id, user_id, role_id) \
-                 VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"
-            }
-            (Holder::User(_), false) => {
-                "DELETE FROM hekatekey_keycloak_user_roles \
-                 WHERE org_id = $1 AND user_id = $2 AND role_id = $3"
-            }
-            (Holder::Group(_), true) => {
-                "INSERT INTO hekatekey_keycloak_group_roles (group_id, role_id) \
-                 SELECT $2, $3 WHERE $1::uuid IS NOT NULL ON CONFLICT DO NOTHING"
-            }
-            (Holder::Group(_), false) => {
-                "DELETE FROM hekatekey_keycloak_group_roles \
-                 WHERE $1::uuid IS NOT NULL AND group_id = $2 AND role_id = $3"
-            }
-        };
-        let id = match holder {
-            Holder::User(id) | Holder::Group(id) => id,
-        };
-        sqlx::query(query)
-            .bind(realm.org_id)
-            .bind(id)
-            .bind(role.role_id)
-            .execute(&state.pool)
+        state
+            .keycloak()
+            .set_role_mapping(realm.org_id, holder, role.role_id, add)
             .await
             .map_err(db("changing role mappings"))?;
     }
@@ -646,7 +539,9 @@ fn split(roles: Vec<AnyRole>) -> (Vec<Role>, Vec<RoleRow>) {
 
 /// The group and its ancestors.
 async fn group_chain(state: &HekatekeyState, realm: &Realm, group_id: Uuid) -> KcResult<Vec<Uuid>> {
-    let groups = PgGroupStore::new(state.pool.clone())
+    let groups = state
+        .storage
+        .groups
         .list_groups_for_org(realm.org_id)
         .await?;
     let mut chain = vec![group_id];
@@ -674,18 +569,20 @@ async fn effective_stored(
     realm: &Realm,
     user_id: Uuid,
 ) -> KcResult<HashSet<Uuid>> {
-    let mut ids: Vec<Uuid> = direct(state, Holder::User(user_id))
+    let mut ids: Vec<Uuid> = direct(state, RoleHolder::User(user_id))
         .await?
         .into_iter()
         .map(|r| r.role_id)
         .collect();
-    let groups = PgGroupStore::new(state.pool.clone())
+    let groups = state
+        .storage
+        .groups
         .list_groups_for_user(realm.org_id, user_id)
         .await?;
     for group in groups {
         for id in group_chain(state, realm, group.group_id).await? {
             ids.extend(
-                direct(state, Holder::Group(id))
+                direct(state, RoleHolder::Group(id))
                     .await?
                     .into_iter()
                     .map(|r| r.role_id),
@@ -702,7 +599,9 @@ async fn user_id(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<U
 async fn group_id(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<Uuid> {
     let not_found = || KcError::not_found("Could not find group by id");
     let id = Uuid::parse_str(raw).map_err(|_| not_found())?;
-    PgGroupStore::new(state.pool.clone())
+    state
+        .storage
+        .groups
         .get_group(realm.org_id, id)
         .await
         .map_err(|e| {
@@ -719,11 +618,11 @@ async fn group_id(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<
 async fn holder_mappings(
     state: &HekatekeyState,
     realm: &Realm,
-    holder: Holder,
+    holder: RoleHolder,
     container: &Container,
 ) -> KcResult<Vec<AnyRole>> {
     let mut roles = Vec::new();
-    if let (Holder::User(user_id), Container::Realm) = (holder, container) {
+    if let (RoleHolder::User(user_id), Container::Realm) = (holder, container) {
         roles.push(AnyRole::BuiltIn(
             membership_role(state, realm, user_id).await?,
         ));
@@ -739,7 +638,11 @@ async fn holder_mappings(
 }
 
 /// `{"realmMappings": [...], "clientMappings": {...}}`.
-async fn all_mappings(state: &HekatekeyState, realm: &Realm, holder: Holder) -> KcResult<Value> {
+async fn all_mappings(
+    state: &HekatekeyState,
+    realm: &Realm,
+    holder: RoleHolder,
+) -> KcResult<Value> {
     let realm_roles = holder_mappings(state, realm, holder, &Container::Realm).await?;
     let mut result = json!({ "realmMappings": render(state, realm, &realm_roles).await? });
     let clients = org_clients(state, realm).await?;
@@ -778,7 +681,7 @@ pub(super) async fn group_role_view(
     realm: &Realm,
     group_id: Uuid,
 ) -> KcResult<(Value, Value)> {
-    let rows = direct(state, Holder::Group(group_id)).await?;
+    let rows = direct(state, RoleHolder::Group(group_id)).await?;
     let realm_roles: Vec<&str> = rows
         .iter()
         .filter(|r| r.client_id.is_none())
@@ -810,7 +713,7 @@ async fn change_mappings(
     let roles = resolve(state, realm, Some(container), body).await?;
     let (built_in, stored) = split(roles);
     if !built_in.is_empty() {
-        let Holder::User(user_id) = holder else {
+        let RoleHolder::User(user_id) = holder else {
             return Err(KcError::not_implemented(
                 "Hekatekey's membership roles are held by members, not groups",
             ));
@@ -853,7 +756,7 @@ pub(super) async fn user_mappings(
     let realm = admin.realm(&state, &realm).await?;
     let user = user_id(&state, &realm, &id).await?;
     Ok(Json(
-        all_mappings(&state, &realm, Holder::User(user)).await?,
+        all_mappings(&state, &realm, RoleHolder::User(user)).await?,
     ))
 }
 
@@ -876,7 +779,7 @@ async fn user_in_container(
 async fn list_holder(
     state: &HekatekeyState,
     realm: &Realm,
-    holder: Holder,
+    holder: RoleHolder,
     container: &Container,
 ) -> KcResult<Json<Value>> {
     let roles = holder_mappings(state, realm, holder, container).await?;
@@ -928,7 +831,7 @@ pub(super) async fn user_realm_mappings(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<Json<Value>> {
     let (realm, user, container) = user_in_container(&state, &admin, &realm, &id, None).await?;
-    list_holder(&state, &realm, Holder::User(user), &container).await
+    list_holder(&state, &realm, RoleHolder::User(user), &container).await
 }
 
 pub(super) async fn user_client_mappings(
@@ -938,7 +841,7 @@ pub(super) async fn user_client_mappings(
 ) -> KcResult<Json<Value>> {
     let (realm, user, container) =
         user_in_container(&state, &admin, &realm, &id, Some(&client)).await?;
-    list_holder(&state, &realm, Holder::User(user), &container).await
+    list_holder(&state, &realm, RoleHolder::User(user), &container).await
 }
 
 pub(super) async fn user_realm_effective(
@@ -997,7 +900,7 @@ pub(super) async fn add_user_realm_mappings(
         &realm,
         client,
         Target {
-            holder: Holder::User(user),
+            holder: RoleHolder::User(user),
             container: &container,
         },
         &body,
@@ -1021,7 +924,7 @@ pub(super) async fn remove_user_realm_mappings(
         &realm,
         client,
         Target {
-            holder: Holder::User(user),
+            holder: RoleHolder::User(user),
             container: &container,
         },
         &body,
@@ -1046,7 +949,7 @@ pub(super) async fn add_user_client_mappings(
         &realm,
         context,
         Target {
-            holder: Holder::User(user),
+            holder: RoleHolder::User(user),
             container: &container,
         },
         &body,
@@ -1071,7 +974,7 @@ pub(super) async fn remove_user_client_mappings(
         &realm,
         context,
         Target {
-            holder: Holder::User(user),
+            holder: RoleHolder::User(user),
             container: &container,
         },
         &body,
@@ -1107,7 +1010,7 @@ pub(super) async fn group_mappings(
     let realm = admin.realm(&state, &realm).await?;
     let group = group_id(&state, &realm, &id).await?;
     Ok(Json(
-        all_mappings(&state, &realm, Holder::Group(group)).await?,
+        all_mappings(&state, &realm, RoleHolder::Group(group)).await?,
     ))
 }
 
@@ -1117,7 +1020,7 @@ pub(super) async fn group_realm_mappings(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<Json<Value>> {
     let (realm, group, container) = group_in_container(&state, &admin, &realm, &id, None).await?;
-    list_holder(&state, &realm, Holder::Group(group), &container).await
+    list_holder(&state, &realm, RoleHolder::Group(group), &container).await
 }
 
 pub(super) async fn group_client_mappings(
@@ -1127,7 +1030,7 @@ pub(super) async fn group_client_mappings(
 ) -> KcResult<Json<Value>> {
     let (realm, group, container) =
         group_in_container(&state, &admin, &realm, &id, Some(&client)).await?;
-    list_holder(&state, &realm, Holder::Group(group), &container).await
+    list_holder(&state, &realm, RoleHolder::Group(group), &container).await
 }
 
 pub(super) async fn add_group_realm_mappings(
@@ -1144,7 +1047,7 @@ pub(super) async fn add_group_realm_mappings(
         &realm,
         client,
         Target {
-            holder: Holder::Group(group),
+            holder: RoleHolder::Group(group),
             container: &container,
         },
         &body,
@@ -1168,7 +1071,7 @@ pub(super) async fn remove_group_realm_mappings(
         &realm,
         client,
         Target {
-            holder: Holder::Group(group),
+            holder: RoleHolder::Group(group),
             container: &container,
         },
         &body,
@@ -1193,7 +1096,7 @@ pub(super) async fn add_group_client_mappings(
         &realm,
         context,
         Target {
-            holder: Holder::Group(group),
+            holder: RoleHolder::Group(group),
             container: &container,
         },
         &body,
@@ -1218,7 +1121,7 @@ pub(super) async fn remove_group_client_mappings(
         &realm,
         context,
         Target {
-            holder: Holder::Group(group),
+            holder: RoleHolder::Group(group),
             container: &container,
         },
         &body,
@@ -1589,17 +1492,14 @@ async fn role_users(
                 .collect()
         }
         AnyRole::Stored(row) => {
-            let ids: Vec<(Uuid,)> = sqlx::query_as(
-                "SELECT user_id FROM hekatekey_keycloak_user_roles WHERE org_id = $1 AND role_id = $2",
-            )
-            .bind(realm.org_id)
-            .bind(row.role_id)
-            .fetch_all(&state.pool)
-            .await
-            .map_err(db("reading role holders"))?;
+            let ids = state
+                .keycloak()
+                .role_members(realm.org_id, row.role_id)
+                .await
+                .map_err(db("reading role holders"))?;
             records
                 .into_iter()
-                .filter(|rec| ids.iter().any(|(id,)| *id == rec.user_id))
+                .filter(|rec| ids.contains(&rec.user_id))
                 .collect()
         }
     };
