@@ -1,50 +1,64 @@
 <p align="center">
-  <img src="assets/logo.png" alt="Hekatekey" width="280" />
+  <a href="https://hekatekey.dev/">
+    <img src="assets/banner.png" alt="HekateKey — Auth, delegation, and a kill switch for AI agents" width="100%" />
+  </a>
 </p>
 
+<h1 align="center">HekateKey</h1>
+
 <p align="center">
-  <strong>Post-quantum open-source identity &amp; authentication server in Rust.</strong><br/>
-  Single binary, backed by PostgreSQL: OAuth 2.1, OpenID Connect, FAPI 2.0, SCIM 2.0, SSF/CAEP, DPoP, mTLS, ML-DSA-65/87 (FIPS 204), ML-KEM-768 hybrid sealing (FIPS 203), and TLS 1.3 PQC via AWS-LC.
+  <strong>Auth, delegation, and a kill switch for AI agents — and a Keycloak-compatible, post-quantum identity server in Rust.</strong><br/>
+  Single Apache-2.0 binary over PostgreSQL: AI Agent Principals (RFC 8693, CIBA/RAR, Kill Switch), Keycloak parity, OAuth 2.1, OIDC, FAPI 2.0, SCIM 2.0, SSF/CAEP, DPoP, mTLS, ML-DSA-65/87 (FIPS 204), ML-KEM-768 hybrid sealing (FIPS 203), and TLS 1.3 PQC via AWS-LC.
 </p>
 
 <p align="center">
   <a href="https://hekatekey.dev/"><img src="https://img.shields.io/badge/site-hekatekey.dev-1f3f8f?style=flat-square" alt="Website" /></a>
+  <a href="https://crates.io/crates/hekatekey"><img src="https://img.shields.io/crates/v/hekatekey?style=flat-square&color=d9a74e" alt="crates.io" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-111111?style=flat-square" alt="Apache-2.0" /></a>
-  <a href="docs/compliance/oidf-results"><img src="https://img.shields.io/badge/OIDF%20conformance-815%20runs%20%C2%B7%200%20failed-1f3f8f?style=flat-square" alt="OIDF Conformance" /></a>
+  <a href="docs/compliance/oidf-results"><img src="https://img.shields.io/badge/OIDF%20conformance-815%20runs%20%C2%B7%200%20failed-155e38?style=flat-square" alt="OIDF Conformance" /></a>
   <a href="https://github.com/hekatekey/hekatekey/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/hekatekey/hekatekey/ci.yml?branch=main&style=flat-square&color=111111&label=CI" alt="CI" /></a>
+  <a href="TRADEMARK.md"><img src="https://img.shields.io/badge/brand-Trademark%20Policy-0d0d0f?style=flat-square" alt="Brand & Trademark Policy" /></a>
 </p>
 
 ---
 
-# Hekatekey
+# HekateKey
 
-**A Keycloak-compatible identity server, post-quantum by default, written in Rust.**
+**Auth, delegation, and a kill switch for AI agents — plus a Keycloak-compatible, post-quantum identity server written in Rust.**
 
+- **First-class AI agent identity & kill switch.** Every agent belongs to an
+  active human sponsor (`sponsor_user_id`), authenticates with public keys only
+  (`private_key_jwt` + DPoP), narrows scopes and RFC 8707 MCP resources
+  monotonically across nested RFC 8693 `act` chains, pauses high-risk actions
+  for human CIBA/RAR approval, and terminates across delegated chains via
+  `disable_agent` + CAEP/RISC SSF.
 - **Keycloak-compatible.** Keycloak's realm URLs (`/realms/{realm}/protocol/openid-connect/*`),
-  realm-export import, the Admin REST API surface used by common clients and
-  `keycloak-js` all work against Hekatekey. Migrating is meant to be a
-  configuration change, not a rewrite: see
+  realm-export import (`hekatekey import-keycloak`), the Admin REST API surface
+  used by common clients and `keycloak-js` all work against HekateKey. Migrating
+  is meant to be a configuration change, not a rewrite: see
   [docs/migrating-from-keycloak.md](docs/migrating-from-keycloak.md).
 - **Post-quantum by default.** Tokens are signed with ML-DSA-65 (FIPS 204);
   root keys are sealed with hybrid ML-KEM-768 (FIPS 203); TLS 1.3 offers
   `X25519MLKEM768`. Classical algorithms remain available per client.
-- **Rust, one binary, PostgreSQL.** OAuth 2.1, OpenID Connect, FAPI 2.0,
-  CIBA, Device Flow, RAR, SCIM 2.0, Shared Signals (SSF/CAEP), DPoP and mTLS
-  in a single `hekatekey` binary.
-- **Open stack.** Apache-2.0, no open-core split, no proprietary dependency;
-  PostgreSQL is the only required service. Active/active deployment is a
-  design goal.
+- **Rust, one binary, PostgreSQL.** **0.34 s** cold start and **26–98 MiB** RAM
+  under load vs Keycloak 26.8.4 (**40.4 s**, **650–1,009 MiB**), **67,183 req/s**
+  JWKS (`3.9×`) — see full raw benchmarks in [docs/performance.md](docs/performance.md).
+- **Open code, protected brand.** Apache-2.0 source code, no proprietary
+  runtime dependency; PostgreSQL is the only required service. The HekateKey
+  name and logos are protected under [TRADEMARK.md](TRADEMARK.md).
 
 ## Status
 
-Hekatekey is pre-1.0 and not yet published to crates.io. Keycloak parity is
-tracked honestly, feature by feature, in
+HekateKey **`v0.2.0`** is published on [crates.io](https://crates.io/crates/hekatekey)
+(pre-1.0). Keycloak parity is tracked honestly, feature by feature, in
 [docs/keycloak-parity.md](docs/keycloak-parity.md): read it before planning a
 migration. Report security issues privately (see [SECURITY.md](SECURITY.md)).
 
 Licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`).
 
 - **Website:** [https://hekatekey.dev/](https://hekatekey.dev/)
+- **Brand & Press Kit:** [https://hekatekey.dev/brand.html](https://hekatekey.dev/brand.html) ([TRADEMARK.md](TRADEMARK.md))
+- **Benchmarks vs Keycloak 26.8.4:** [docs/performance.md](docs/performance.md)
 - **OIDF Conformance:** 0 failures across **815** OpenID Foundation conformance suite runs (OIDC OP, Logout, FAPI 2.0, FAPI-CIBA, and SSF/CAEP)
 - **Cryptographic Stack:** `aws-lc-rs` for every JWS algorithm (ML-DSA-65/87, RSA, ECDSA, Ed25519, HMAC) and TLS 1.3 hybrid `X25519MLKEM768`; `ML-DSA-65` (FIPS 204, `kty: "AKP"`) is the default token signature; RustCrypto `ml-kem` for hybrid `ML-KEM-768` + Argon2id + AES-256-GCM root-key sealing (FIPS 203).
 
@@ -205,8 +219,8 @@ one (4.8 KB against 0.5 KB), which matters for cookies, headers
 You need PostgreSQL and a recent stable Rust toolchain (or prebuilt release binaries from [GitHub Releases](https://github.com/hekatekey/hekatekey/releases)).
 
 ```sh
-# Install from source (installs the `hekatekey` binary):
-cargo install --git https://github.com/hekatekey/hekatekey hekatekey
+# Install from crates.io (installs the `hekatekey` binary):
+cargo install hekatekey
 
 # Or build from source:
 cargo build --release -p hekatekey
@@ -267,4 +281,9 @@ cargo run -p hekatekey -- openapi --check
 
 Coming from Keycloak? See [docs/migrating-from-keycloak.md](docs/migrating-from-keycloak.md) (`hekatekey import-keycloak`).
 
-See [docs/testing.md](docs/testing.md), [docs/configuration.md](docs/configuration.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md).
+See [docs/testing.md](docs/testing.md), [docs/configuration.md](docs/configuration.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [TRADEMARK.md](TRADEMARK.md).
+
+## License & Brand
+
+- **Source code:** [Apache License, Version 2.0](LICENSE).
+- **Brand & trademarks:** The **HekateKey** name, `hekatekey.dev`, and logos are proprietary trademarks — All Rights Reserved. See [TRADEMARK.md](TRADEMARK.md) and the official [Brand & Press Kit](https://hekatekey.dev/brand.html). Contact: `admin@hekatekey.dev`.
