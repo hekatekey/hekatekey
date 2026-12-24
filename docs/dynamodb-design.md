@@ -1,7 +1,7 @@
 # DynamoDB storage backend: design
 
-Status: accepted; step 1 (storage ports) done ([#48](https://github.com/hekatekey/hekatekey/issues/48)).
-Nothing described here is implemented yet.
+Status: accepted; steps 1 and 2 of section 13 are done ([#48](https://github.com/hekatekey/hekatekey/issues/48)).
+The stores, the command line and `work` are not implemented yet.
 
 An optional `hekatekey-dynamodb` crate stores everything `hekatekey-postgres`
 stores in one Amazon DynamoDB table, so a deployment on AWS Lambda has no
@@ -450,8 +450,8 @@ Minimum permissions for `serve`, on the table and its indexes: `GetItem`,
   is not configured; CI fails if it is missing.
 - **What DynamoDB Local cannot show.** It never throws
   `TransactionConflictException`, and its reads nearly always look strongly
-  consistent. So conflicts, throttling and lost responses are injected at the
-  HTTP client, and a request recorder asserts `ConsistentRead` on every read
+  consistent. So conflicts, throttling and lost responses are injected by
+  a scripted endpoint, and a request recorder asserts `ConsistentRead` on every read
   that section 5 depends on. Expiry is tested by moving the clock past
   `expires_at` with the item still present.
 - **Boundaries:** revoking 250 sessions, disabling an agent with 250 tokens,
