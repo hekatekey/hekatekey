@@ -1,6 +1,11 @@
 //! The foundation against DynamoDB Local, one table per test. Skipped when
 //! `HEKATEKEY_TEST_DYNAMODB_ENDPOINT` (for example `http://127.0.0.1:8000`)
 //! is not set.
+//!
+//! With the value `aws` they run against the real service instead, with the
+//! credentials in `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
+//! `AWS_SESSION_TOKEN` and the region in `AWS_REGION`. Tables are named
+//! `hekatekey_test_*`; one is left behind when its test fails.
 
 use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials, Region};
 use hekatekey_dynamodb::schema::{self, Index, TableOptions};
@@ -13,14 +18,26 @@ const LOCAL: TableOptions = TableOptions {
     point_in_time_recovery: false,
 };
 
+/// The endpoint that means the real service.
+const AWS: &str = "aws";
+
 fn unmade_table() -> Option<Table> {
     let endpoint = std::env::var("HEKATEKEY_TEST_DYNAMODB_ENDPOINT").ok()?;
-    let config = aws_sdk_dynamodb::Config::builder()
-        .behavior_version(BehaviorVersion::latest())
-        .region(Region::new("us-east-1"))
-        .credentials_provider(Credentials::new("test", "test", None, None, "test"))
-        .endpoint_url(endpoint)
-        .build();
+    let config = aws_sdk_dynamodb::Config::builder().behavior_version(BehaviorVersion::latest());
+    let config = if endpoint == AWS {
+        let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+        let session = std::env::var("AWS_SESSION_TOKEN").ok();
+        let (id, secret) = (var("AWS_ACCESS_KEY_ID"), var("AWS_SECRET_ACCESS_KEY"));
+        config
+            .region(Region::new(var("AWS_REGION")))
+            .credentials_provider(Credentials::new(id, secret, session, None, "test"))
+    } else {
+        config
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("test", "test", None, None, "test"))
+            .endpoint_url(endpoint)
+    };
+    let config = config.build();
     let name = format!("hekatekey_test_{}", uuid::Uuid::new_v4().simple());
     Some(Table::new(Client::from_conf(config), name))
 }
@@ -31,13 +48,16 @@ async fn test_table() -> Option<Table> {
     Some(table)
 }
 
+/// Delete the table, waiting while a change to it is still in progress.
 async fn drop_table(table: Table) {
-    let _ = table
-        .client()
-        .delete_table()
-        .table_name(table.name())
-        .send()
-        .await;
+    for _ in 0..60 {
+        let delete = table.client().delete_table().table_name(table.name());
+        if delete.send().await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    panic!("table {} is left behind", table.name());
 }
 
 fn key(n: usize) -> Key {
@@ -223,6 +243,22 @@ async fn of_concurrent_claims_of_a_value_one_wins() {
     drop_table(table).await;
 }
 
+/// What is due in queue `Q`, once the index has caught up to `count` items.
+async fn due(table: &Table, count: usize) -> Vec<Key> {
+    let mut found = Vec::new();
+    for _ in 0..50 {
+        found = table
+            .query_index(Index::Work, "Q", "500", 10)
+            .await
+            .unwrap();
+        if found.len() == count {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    found
+}
+
 #[tokio::test]
 async fn an_index_lists_what_is_due_and_forgets_what_leaves_it() {
     let Some(table) = test_table().await else {
@@ -233,12 +269,78 @@ async fn an_index_lists_what_is_due_and_forgets_what_leaves_it() {
         table.put(item, None).await.unwrap();
     }
     table.put(Item::new(key(4), "i"), None).await.unwrap();
-    let due = || table.query_index(Index::Work, "Q", "500", 10);
-    assert_eq!(due().await.unwrap(), [key(2), key(1)]);
+    assert_eq!(due(&table, 2).await, [key(2), key(1)]);
     table
         .update(key(2), Expr::new("REMOVE wpk, wsk"), None)
         .await
         .unwrap();
-    assert_eq!(due().await.unwrap(), [key(1)]);
+    assert_eq!(due(&table, 1).await, [key(1)]);
+    drop_table(table).await;
+}
+
+/// On the real service these transactions conflict (run with
+/// `RUST_LOG=hekatekey_dynamodb=debug` to see it); none may be lost.
+#[tokio::test]
+async fn concurrent_transactions_on_one_item_all_commit() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+    let Some(table) = test_table().await else {
+        return;
+    };
+    table.put(Item::new(key(0), "i"), None).await.unwrap();
+    let mut tasks = Vec::new();
+    for _ in 0..6 {
+        let table = table.clone();
+        tasks.push(tokio::spawn(async move {
+            for _ in 0..5 {
+                let mut tx = Tx::new();
+                let bump = Expr::new("SET v = v + :one").value(":one", 1);
+                tx.update(&table, key(0), bump, Some(Expr::exists()));
+                table.commit(tx).await.unwrap();
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let item = table.get(key(0)).await.unwrap().unwrap();
+    assert_eq!(item.revision().unwrap(), 31);
+    drop_table(table).await;
+}
+
+/// DynamoDB Local has neither protection, so this needs the real service.
+#[tokio::test]
+async fn a_table_is_protected_by_default() {
+    if std::env::var("HEKATEKEY_TEST_DYNAMODB_ENDPOINT").as_deref() != Ok(AWS) {
+        return;
+    }
+    let table = unmade_table().unwrap();
+    schema::create(&table, TableOptions::default())
+        .await
+        .unwrap();
+    schema::check(&table).await.unwrap();
+    let client = table.client();
+    let delete = client.delete_table().table_name(table.name()).send().await;
+    assert!(delete.is_err(), "deletion protection is off");
+    let backups = client
+        .describe_continuous_backups()
+        .table_name(table.name())
+        .send()
+        .await
+        .unwrap();
+    let recovery = backups
+        .continuous_backups_description()
+        .and_then(|b| b.point_in_time_recovery_description())
+        .and_then(|p| p.point_in_time_recovery_status())
+        .map(|s| s.as_str().to_string());
+    assert_eq!(recovery.as_deref(), Some("ENABLED"));
+    client
+        .update_table()
+        .table_name(table.name())
+        .deletion_protection_enabled(false)
+        .send()
+        .await
+        .unwrap();
     drop_table(table).await;
 }

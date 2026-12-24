@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials, Region};
 use axum::http::{HeaderMap, StatusCode};
 use axum::{Json, Router};
+use hekatekey_dynamodb::schema::{self, TableOptions};
 use hekatekey_dynamodb::tx::Expr;
 use hekatekey_dynamodb::{Client, Item, Key, Table, Tx, TxError};
 use serde_json::{json, Value};
@@ -141,4 +142,34 @@ async fn every_read_of_the_table_is_strongly_consistent() {
     assert_eq!(requests[0].1["ConsistentRead"], true);
     assert_eq!(requests[1].1["ConsistentRead"], true);
     assert_eq!(requests[2].1["RequestItems"]["t"]["ConsistentRead"], true);
+}
+
+/// Real DynamoDB does this right after creating a table.
+#[tokio::test]
+async fn point_in_time_recovery_is_asked_for_until_it_is_available() {
+    let active = json!({ "Table": { "TableStatus": "ACTIVE" } });
+    let unavailable = json!({ "__type": "ContinuousBackupsUnavailableException" });
+    let (table, requests) = scripted(vec![
+        (200, json!({})),
+        (200, active),
+        (200, json!({})),
+        (400, unavailable),
+        (200, json!({})),
+    ])
+    .await;
+    schema::create(&table, TableOptions::default())
+        .await
+        .unwrap();
+    let requests = requests.lock().unwrap();
+    let operations: Vec<&str> = requests.iter().map(|(o, _)| o.as_str()).collect();
+    assert_eq!(
+        operations,
+        [
+            "CreateTable",
+            "DescribeTable",
+            "UpdateTimeToLive",
+            "UpdateContinuousBackups",
+            "UpdateContinuousBackups"
+        ]
+    );
 }

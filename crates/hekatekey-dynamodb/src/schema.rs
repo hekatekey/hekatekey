@@ -58,6 +58,7 @@ impl Default for TableOptions {
 }
 
 const ACTIVE_CHECKS: u32 = 120;
+const ACTIVE_INTERVAL: Duration = Duration::from_millis(500);
 
 fn key_schema(pk: &str, sk: &str) -> Vec<KeySchemaElement> {
     [(pk, KeyType::Hash), (sk, KeyType::Range)]
@@ -138,21 +139,40 @@ pub async fn create(table: &Table, options: TableOptions) -> Result<(), Error> {
         .await
         .map_err(|e| sdk_error("UpdateTimeToLive", e))?;
     if options.point_in_time_recovery {
-        table
-            .client()
-            .update_continuous_backups()
-            .table_name(table.name())
-            .point_in_time_recovery_specification(
-                PointInTimeRecoverySpecification::builder()
-                    .point_in_time_recovery_enabled(true)
-                    .build()
-                    .expect("flag is set"),
-            )
-            .send()
-            .await
-            .map_err(|e| sdk_error("UpdateContinuousBackups", e))?;
+        enable_recovery(table).await?;
     }
     Ok(())
+}
+
+/// Turn on point-in-time recovery. DynamoDB refuses it for a while after the
+/// table becomes active, so that refusal is waited out.
+async fn enable_recovery(table: &Table) -> Result<(), Error> {
+    let request = table
+        .client()
+        .update_continuous_backups()
+        .table_name(table.name())
+        .point_in_time_recovery_specification(
+            PointInTimeRecoverySpecification::builder()
+                .point_in_time_recovery_enabled(true)
+                .build()
+                .expect("flag is set"),
+        );
+    for _ in 0..ACTIVE_CHECKS {
+        match request.clone().send().await {
+            Ok(_) => return Ok(()),
+            Err(e)
+                if e.as_service_error()
+                    .is_some_and(|e| e.is_continuous_backups_unavailable_exception()) =>
+            {
+                tokio::time::sleep(ACTIVE_INTERVAL).await
+            }
+            Err(e) => return Err(sdk_error("UpdateContinuousBackups", e)),
+        }
+    }
+    Err(Error::Database(format!(
+        "table `{}` was created, but point-in-time recovery is still unavailable",
+        table.name()
+    )))
 }
 
 async fn wait_until_active(table: &Table) -> Result<(), Error> {
@@ -167,7 +187,7 @@ async fn wait_until_active(table: &Table) -> Result<(), Error> {
         if found.table().and_then(|t| t.table_status()) == Some(&TableStatus::Active) {
             return Ok(());
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(ACTIVE_INTERVAL).await;
     }
     Err(Error::Database(format!(
         "table `{}` did not become active",
@@ -176,8 +196,10 @@ async fn wait_until_active(table: &Table) -> Result<(), Error> {
 }
 
 /// Check that an existing table has the keys, indexes and TTL this crate
-/// needs. The error lists everything that is wrong.
+/// needs, waiting for it if it is still being created. The error lists
+/// everything that is wrong.
 pub async fn check(table: &Table) -> Result<(), Error> {
+    wait_until_active(table).await?;
     let found = table
         .client()
         .describe_table()

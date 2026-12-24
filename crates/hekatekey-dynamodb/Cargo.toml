@@ -30,3 +30,4 @@ uuid = { workspace = true }
 # SDK's own test client: it turns on serde_json's `preserve_order` for the
 # whole workspace, which changes the documents other crates write.
 axum = { workspace = true }
+tracing-subscriber = { workspace = true }
