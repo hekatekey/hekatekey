@@ -314,24 +314,11 @@ pub(super) async fn update(
                     "Sibling group named '{name}' already exists."
                 )));
             }
-            sqlx::query(
-                "UPDATE hekatekey_groups SET name = $3 WHERE org_id = $1 AND group_id = $2",
-            )
-            .bind(realm.org_id)
-            .bind(group.group_id)
-            .bind(&name)
-            .execute(state.pool())
-            .await
-            .map_err(db("renaming a group"))?;
-            // SCIM readers see a new version of the group.
-            sqlx::query(
-                "UPDATE hekatekey_scim_groups SET revision = revision + 1, updated_at = now() \
-                 WHERE group_id = $1",
-            )
-            .bind(group.group_id)
-            .execute(state.pool())
-            .await
-            .map_err(db("renaming a group"))?;
+            state
+                .keycloak()
+                .rename_group(realm.org_id, group.group_id, &name)
+                .await
+                .map_err(db("renaming a group"))?;
         }
     }
     Ok(StatusCode::NO_CONTENT)

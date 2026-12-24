@@ -22,9 +22,10 @@
 //! Every row is scoped to one organization and goes with it, with its
 //! client, with the group or with the membership it hangs on.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use hekatekey_core::Error;
+pub use hekatekey_identity::keycloak_storage::RoleClaims;
 use sqlx::{PgExecutor, PgPool};
 use uuid::Uuid;
 
@@ -181,17 +182,6 @@ pub async fn set_keycloak_client_id<'e>(
     .map_err(db_err)?
     .rows_affected();
     Ok(written == 1)
-}
-
-/// The custom Keycloak roles a member holds, directly, through a group or
-/// one of its parent groups, and through composites, expanded.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RoleClaims {
-    /// Realm role names, sorted.
-    pub realm: Vec<String>,
-    /// Keycloak `clientId` (the Hekatekey id for a client without one) to
-    /// role names, sorted.
-    pub clients: BTreeMap<String, Vec<String>>,
 }
 
 /// The roles `user_id` holds in organization `org_id` ([`RoleClaims`]).

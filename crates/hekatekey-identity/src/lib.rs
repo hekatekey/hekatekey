@@ -149,6 +149,7 @@ pub mod group;
 pub mod invitation;
 pub mod jose;
 pub mod keycloak_import;
+pub mod keycloak_storage;
 pub mod lockout;
 pub mod logout;
 pub mod mailer;

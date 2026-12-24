@@ -60,6 +60,7 @@ pub fn storage(pool: PgPool) -> Storage {
         logout: Arc::new(PgLogoutStore::new(pool.clone())),
         settings: Arc::new(PgSettingsStore::new(pool.clone())),
         seal: Arc::new(PgSealStore::new(pool.clone())),
+        keycloak: Some(Arc::new(PgKeycloakStore::new(pool))),
     }
 }
 

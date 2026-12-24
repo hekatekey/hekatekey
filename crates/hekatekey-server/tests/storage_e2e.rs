@@ -68,3 +68,30 @@ async fn a_state_built_from_storage_serves_accounts_and_tokens_without_a_pool() 
     pool.close().await;
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn keycloak_routes_exist_only_when_the_storage_has_them() {
+    let Some((pool, db)) = isolated_pool("storage_keycloak").await else {
+        return;
+    };
+    spawn(&pool, json!({})).await;
+    for with_keycloak in [true, false] {
+        let mut storage = hekatekey_postgres::storage(pool.clone());
+        if !with_keycloak {
+            storage.keycloak = None;
+        }
+        let state = HekatekeyState::with_storage(storage);
+        state.install_root_key(&RootKey::generate());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = serve(state, listener, base);
+        let get = |path: &'static str| reqwest::get(format!("{}{path}", app.base));
+
+        let admin = get("/admin/realms").await.unwrap().status();
+        assert_eq!(admin, if with_keycloak { 401 } else { 404 });
+        assert_eq!(get("/realms/none").await.unwrap().status(), 404);
+        assert_eq!(get("/auth/me").await.unwrap().status(), 401);
+    }
+    pool.close().await;
+    db.cleanup().await;
+}

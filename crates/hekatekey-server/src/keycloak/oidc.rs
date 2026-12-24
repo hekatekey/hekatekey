@@ -117,7 +117,7 @@ async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) ->
     let realm = Realm {
         name: name.to_string(),
         org_id,
-        pool: realms.state.pool().clone(),
+        storage: realms.state.storage.clone(),
     };
     let issuer = realm.issuer_under(&issuer);
     let state = realms.state.clone();
@@ -411,7 +411,9 @@ async fn resolve_client_id(_state: &HekatekeyState, realm: &Realm, raw: &str) ->
     if raw.starts_with("wsc_") {
         return None;
     }
-    match hekatekey_postgres::keycloak_store::hekatekey_client_id(&realm.pool, realm.org_id, raw)
+    match realm
+        .keycloak()
+        .hekatekey_client_id(realm.org_id, raw)
         .await
     {
         Ok(found) => found,

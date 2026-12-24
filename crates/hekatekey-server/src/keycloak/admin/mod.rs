@@ -21,11 +21,11 @@
 //! `viewer`) are realm roles that cannot be edited; mapping one to a user
 //! changes that user's membership role. Other realm roles and client
 //! roles, their composites and their mappings to users and groups are kept
-//! in their own tables (`hekatekey_postgres::keycloak_store`).
+//! in their own tables (`hekatekey_identity::keycloak_storage`).
 //!
 //! **Clients** are the organization's OAuth clients, each with a Hekatekey
 //! id (`wsc_…`) and its Keycloak `clientId` (unique in the realm, kept in
-//! `hekatekey_postgres::keycloak_store`); the representation's `id` is a UUID
+//! `hekatekey_identity::keycloak_storage`); the representation's `id` is a UUID
 //! derived from the Hekatekey id.
 //!
 //! Errors carry Keycloak's body, `{"error": ..., "errorMessage": ...}`.
@@ -478,7 +478,7 @@ impl From<ScimError> for KcError {
     }
 }
 
-pub(crate) fn db(context: &'static str) -> impl Fn(sqlx::Error) -> KcError {
+pub(crate) fn db(context: &'static str) -> impl Fn(hekatekey_core::Error) -> KcError {
     move |e| KcError::internal(context, e)
 }
 
@@ -549,15 +549,14 @@ pub(crate) async fn find_realm(state: &HekatekeyState, name: &str) -> KcResult<O
     let Ok(org_id) = Uuid::parse_str(name) else {
         return Ok(None);
     };
-    let exists: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT slug FROM hekatekey_organizations WHERE org_id = $1")
-            .bind(org_id)
-            .fetch_optional(state.pool())
-            .await
-            .map_err(db("looking up a realm"))?;
-    Ok(exists.map(|(slug,)| Realm {
+    let exists = state
+        .keycloak()
+        .realm(org_id)
+        .await
+        .map_err(db("looking up a realm"))?;
+    Ok(exists.map(|org| Realm {
         org_id,
-        name: realm_name(org_id, slug),
+        name: realm_name(org_id, org.slug),
     }))
 }
 

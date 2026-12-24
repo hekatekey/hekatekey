@@ -50,8 +50,13 @@ pub mod oidc;
 // [`admin`]: the Keycloak Admin REST API under `/admin/realms`, and the
 // `admin-cli` token endpoint of the `master` realm.
 
+use std::sync::Arc;
+
 use axum::http::StatusCode;
 use uuid::Uuid;
+
+use hekatekey_identity::keycloak_storage::KeycloakStore;
+use hekatekey_identity::storage::Storage;
 
 use crate::ApiError;
 
@@ -65,15 +70,28 @@ pub struct Realm {
     /// The realm name: the organization's slug, as in the URL.
     pub name: String,
     pub org_id: Uuid,
-    /// The database, for the claims the realm adds to tokens.
-    pub(crate) pool: sqlx::PgPool,
+    /// The stores, for the claims the realm adds to tokens.
+    pub(crate) storage: Arc<Storage>,
 }
 
 impl Realm {
+    pub(crate) fn keycloak(&self) -> &dyn KeycloakStore {
+        stores(&self.storage)
+    }
+
     /// The realm's issuer under the deployment's `issuer`.
     pub fn issuer_under(&self, issuer: &str) -> String {
         format!("{}/realms/{}", issuer.trim_end_matches('/'), self.name)
     }
+}
+
+/// The Keycloak storage. Only code reached through a Keycloak route calls
+/// this, and those routes are mounted only when the backend has it.
+pub(crate) fn stores(storage: &Storage) -> &dyn KeycloakStore {
+    storage
+        .keycloak
+        .as_deref()
+        .expect("a Keycloak route is mounted without Keycloak storage")
 }
 
 /// The realm the current request came in under, if any.
@@ -251,7 +269,9 @@ mod tests {
         let realm = Realm {
             name: "acme".into(),
             org_id: Uuid::nil(),
-            pool: sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap(),
+            storage: Arc::new(hekatekey_postgres::storage(
+                sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap(),
+            )),
         };
         assert_eq!(
             realm.issuer_under("https://id.example.test/"),

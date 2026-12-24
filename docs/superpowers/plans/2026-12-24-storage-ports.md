@@ -46,25 +46,25 @@ step 1 of section 13.
 **Files:** create `crates/hekatekey-identity/src/storage.rs`; modify its
 `lib.rs`.
 
-- [ ] Move the plain data types from `hekatekey-postgres`, and re-export them
+- [x] Move the plain data types from `hekatekey-postgres`, and re-export them
       from their old paths.
-- [ ] Define the traits with the inherent methods' exact signatures and
+- [x] Define the traits with the inherent methods' exact signatures and
       documentation: `OidcStore`, `LogoutStore`, `UiStore`,
       `TokenBindingStore`, `SettingsStore`, `SealStore`, `Provisioner`,
       `InitialAccessTokenStore`, `JwtReplayStore`, `FederatedIdentityStore`,
       `SubjectSaltStore`, and the extensions `OAuthClientStorage`,
       `RefreshTokenStorage`, `MfaChallengeStorage`, `AdminStorage`.
-- [ ] `cargo check -p hekatekey-identity`; commit.
+- [x] `cargo check -p hekatekey-identity`; commit.
 
 ### 2. PostgreSQL implements the ports
 
 **Files:** create `crates/hekatekey-postgres/src/ports.rs`; test in
 `crates/hekatekey-postgres/tests/ports_e2e.rs`.
 
-- [ ] Test first: through `&dyn` ports, a replayed `jti` is refused, settings
+- [x] Test first: through `&dyn` ports, a replayed `jti` is refused, settings
       round-trip and increase their version, and account creation with a taken
       email fails and writes nothing.
-- [ ] Implement by delegation; run the test; commit.
+- [x] Implement by delegation; run the test; commit.
 
 ### 3. The server takes a `Storage`
 
@@ -72,14 +72,14 @@ step 1 of section 13.
 `settings.rs`, and the services in `auth`, `oauth`, `clients`, `ssf`,
 `logout`, `scim`.
 
-- [ ] Test first: a state built by `HekatekeyState::with_storage` from a
+- [x] Test first: a state built by `HekatekeyState::with_storage` from a
       PostgreSQL `Storage` serves sign-up and sign-in, and
       `postgres_pool()` is `None`.
-- [ ] Add `Storage::postgres(pool)` and `HekatekeyState::with_storage`; turn
+- [x] Add `Storage::postgres(pool)` and `HekatekeyState::with_storage`; turn
       the concrete fields into trait objects.
-- [ ] Replace the SQL in `auth/routes.rs` and `ui/required_action.rs` with
+- [x] Replace the SQL in `auth/routes.rs` and `ui/required_action.rs` with
       port methods.
-- [ ] Full suite against the baseline; clippy; fmt; `openapi --check`; commit.
+- [x] Full suite against the baseline; clippy; fmt; `openapi --check`; commit.
 
 ### 4. The Keycloak port
 
@@ -87,13 +87,13 @@ step 1 of section 13.
 `keycloak_store.rs` and `keycloak_admin_store.rs` in `hekatekey-postgres`, and
 `crates/hekatekey-server/src/keycloak/`.
 
-- [ ] Define `KeycloakStore` from the 24 existing functions, plus one method
+- [x] Define `KeycloakStore` from the 24 existing functions, plus one method
       for each operation now written as SQL in the server (roles, composites,
       realms, attributes, client extras, credentials).
-- [ ] Move that SQL, unchanged, into `PgKeycloakStore`. The existing public
+- [x] Move that SQL, unchanged, into `PgKeycloakStore`. The existing public
       functions stay.
-- [ ] `Storage::keycloak` is an `Option`; mount the Keycloak routes only when
+- [x] `Storage::keycloak` is an `Option`; mount the Keycloak routes only when
       it is present. Test that without it they answer 404.
-- [ ] `grep -rn sqlx crates/hekatekey-server/src` finds only constructors,
+- [x] `grep -rn sqlx crates/hekatekey-server/src` finds only constructors,
       `pool()`, setup, the public error conversion and test support.
-- [ ] Full suite against the baseline; clippy; fmt; commit.
+- [x] Full suite against the baseline; clippy; fmt; commit.

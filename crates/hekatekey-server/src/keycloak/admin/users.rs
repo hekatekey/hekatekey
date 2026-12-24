@@ -33,24 +33,18 @@ pub(super) struct Extras {
 }
 
 pub(super) async fn extras(state: &HekatekeyState, org_id: Uuid, ids: &[Uuid]) -> KcResult<Extras> {
-    let verified: Vec<(Uuid, bool)> = sqlx::query_as(
-        "SELECT user_id, email_verified FROM hekatekey_users WHERE user_id = ANY($1)",
-    )
-    .bind(ids)
-    .fetch_all(state.pool())
-    .await
-    .map_err(db("reading users"))?;
-    let attributes: Vec<(Uuid, Value)> = sqlx::query_as(
-        "SELECT user_id, attributes FROM hekatekey_keycloak_user_attributes \
-         WHERE org_id = $1 AND user_id = ANY($2)",
-    )
-    .bind(org_id)
-    .bind(ids)
-    .fetch_all(state.pool())
-    .await
-    .map_err(db("reading user attributes"))?;
+    let verified = state
+        .keycloak()
+        .emails_verified(ids)
+        .await
+        .map_err(db("reading users"))?;
+    let attributes = state
+        .keycloak()
+        .user_attributes(org_id, ids)
+        .await
+        .map_err(db("reading user attributes"))?;
     Ok(Extras {
-        verified: verified.into_iter().collect(),
+        verified,
         attributes: attributes
             .into_iter()
             .filter_map(|(id, v)| match v {
@@ -387,18 +381,11 @@ async fn set_attributes(
         };
         normalized.insert(name.clone(), Value::Array(values));
     }
-    sqlx::query(
-        "INSERT INTO hekatekey_keycloak_user_attributes (org_id, user_id, attributes) \
-         VALUES ($1, $2, $3) \
-         ON CONFLICT (org_id, user_id) DO UPDATE SET attributes = EXCLUDED.attributes",
-    )
-    .bind(org_id)
-    .bind(user_id)
-    .bind(Value::Object(normalized))
-    .execute(state.pool())
-    .await
-    .map_err(db("storing user attributes"))?;
-    Ok(())
+    state
+        .keycloak()
+        .set_user_attributes(org_id, user_id, &Value::Object(normalized))
+        .await
+        .map_err(db("storing user attributes"))
 }
 
 /// What a representation sets beyond the SCIM attributes.

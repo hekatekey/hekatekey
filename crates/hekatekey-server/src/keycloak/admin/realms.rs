@@ -4,7 +4,7 @@
 //! `enabled` are the organization's, the token and session lifetimes are
 //! its settings (and only the ones Hekatekey has per organization can be
 //! changed), and every other field is kept as written
-//! (`hekatekey_postgres::keycloak_admin_store`) and read back, as Terraform
+//! (`hekatekey_identity::keycloak_storage`) and read back, as Terraform
 //! and the admin client expect. Embedded collections (`users`, `clients`,
 //! `roles`, `groups`, ...) are managed through their own endpoints, as in
 //! Keycloak's `RealmAdminResource.updateRealm`, and are not kept.
@@ -13,9 +13,8 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::{DateTime, Utc};
-use hekatekey_postgres::keycloak_admin_store as store;
-use hekatekey_postgres::settings_store::SettingsScope;
+use hekatekey_identity::keycloak_storage::KeycloakRealm;
+use hekatekey_identity::storage::SettingsScope;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -25,47 +24,25 @@ use super::{
 use crate::oauth::resources::is_valid_slug;
 use crate::{HekatekeyState, Principal};
 
-struct OrgRow {
-    org_id: Uuid,
-    name: String,
-    slug: Option<String>,
-    suspended: bool,
-}
-
-type OrgTuple = (Uuid, String, Option<String>, Option<DateTime<Utc>>);
-
-fn row((org_id, name, slug, suspended_at): OrgTuple) -> OrgRow {
-    OrgRow {
-        org_id,
-        name,
-        slug,
-        suspended: suspended_at.is_some(),
-    }
-}
-
-async fn load(state: &HekatekeyState, org_id: Uuid) -> KcResult<OrgRow> {
-    let found: Option<OrgTuple> = sqlx::query_as(
-        "SELECT org_id, name, slug, suspended_at FROM hekatekey_organizations WHERE org_id = $1",
-    )
-    .bind(org_id)
-    .fetch_optional(state.pool())
-    .await
-    .map_err(db("loading a realm"))?;
-    found
-        .map(row)
+async fn load(state: &HekatekeyState, org_id: Uuid) -> KcResult<KeycloakRealm> {
+    state
+        .keycloak()
+        .realm(org_id)
+        .await
+        .map_err(db("loading a realm"))?
         .ok_or_else(|| KcError::not_found("Realm not found."))
 }
 
 /// A RealmRepresentation, with the organization's effective token and
 /// session lifetimes.
-async fn representation(state: &HekatekeyState, org: &OrgRow) -> KcResult<Value> {
+async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult<Value> {
     let mut realm = realm_json(
         &org.org_id.to_string(),
         &realm_name(org.org_id, org.slug.clone()),
         &org.name,
         !org.suspended,
     );
-    if let Value::Object(stored) = store::realm_document(state.pool(), org.org_id).await? {
+    if let Value::Object(stored) = state.keycloak().realm_document(org.org_id).await? {
         for (key, value) in stored {
             realm[key] = value;
         }
@@ -224,7 +201,7 @@ async fn keep_fields(
     org_id: Uuid,
     body: &serde_json::Map<String, Value>,
 ) -> KcResult<()> {
-    let mut document = store::realm_document(state.pool(), org_id).await?;
+    let mut document = state.keycloak().realm_document(org_id).await?;
     for (key, value) in body {
         let key = key.as_str();
         if value.is_null()
@@ -236,7 +213,10 @@ async fn keep_fields(
         }
         document[key] = value.clone();
     }
-    store::set_realm_document(state.pool(), org_id, &document).await?;
+    state
+        .keycloak()
+        .set_realm_document(org_id, &document)
+        .await?;
     Ok(())
 }
 
@@ -289,21 +269,16 @@ pub(super) async fn list(
     State(state): State<HekatekeyState>,
     admin: Admin,
 ) -> KcResult<Json<Value>> {
-    let rows: Vec<OrgTuple> = sqlx::query_as(
-        "SELECT org_id, name, slug, suspended_at FROM hekatekey_organizations ORDER BY created_at",
-    )
-    .fetch_all(state.pool())
-    .await
-    .map_err(db("listing realms"))?;
+    let rows = state
+        .keycloak()
+        .realms()
+        .await
+        .map_err(db("listing realms"))?;
     let mut realms = Vec::new();
     if admin.operator {
         realms.push(master());
     }
-    for org in rows
-        .into_iter()
-        .map(row)
-        .filter(|org| admin.lists(org.org_id))
-    {
+    for org in rows.into_iter().filter(|org| admin.lists(org.org_id)) {
         realms.push(representation(&state, &org).await?);
     }
     Ok(Json(Value::Array(realms)))
@@ -477,24 +452,17 @@ pub(super) async fn delete(
     }
     // Accounts the organization created (and only it holds) go with it, as
     // when SCIM deletes such a member.
-    let owned: Vec<(Uuid,)> = sqlx::query_as(
-        "SELECT user_id FROM hekatekey_scim_users WHERE org_id = $1 AND owns_account",
-    )
-    .bind(realm.org_id)
-    .fetch_all(state.pool())
-    .await
-    .map_err(db("listing a realm's accounts"))?;
+    let owned = state
+        .keycloak()
+        .owned_accounts(realm.org_id)
+        .await
+        .map_err(db("listing a realm's accounts"))?;
     state.orgs.delete_organization(realm.org_id).await?;
-    let owned: Vec<Uuid> = owned.into_iter().map(|(id,)| id).collect();
-    sqlx::query(
-        "DELETE FROM hekatekey_users u WHERE u.user_id = ANY($1) \
-         AND NOT EXISTS (SELECT 1 FROM hekatekey_memberships m WHERE m.user_id = u.user_id) \
-         AND NOT EXISTS (SELECT 1 FROM hekatekey_platform_admins p WHERE p.user_id = u.user_id)",
-    )
-    .bind(&owned)
-    .execute(state.pool())
-    .await
-    .map_err(db("deleting a realm's accounts"))?;
+    state
+        .keycloak()
+        .delete_orphaned_accounts(&owned)
+        .await
+        .map_err(db("deleting a realm's accounts"))?;
     tracing::warn!(org_id = %realm.org_id, actor = %admin.principal.audit_id(), "keycloak admin: realm deleted");
     Ok(StatusCode::NO_CONTENT.into_response())
 }

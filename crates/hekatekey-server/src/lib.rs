@@ -280,7 +280,6 @@ fn api_routes() -> OpenApiRouter<HekatekeyState> {
         .routes(routes!(ssf::routes::list_set_keys))
         .routes(routes!(ssf::routes::rotate_set_key))
         .merge(oauth_routes())
-        .merge(keycloak::admin::router())
 }
 
 /// The OAuth / OpenID Connect provider's routes and the hosted UI's.
@@ -389,7 +388,11 @@ pub fn openapi_spec() -> utoipa::openapi::OpenApi {
 /// The OpenAPI document of the API with `extra` routes (see
 /// [`router_with`]).
 pub fn openapi_spec_with(extra: OpenApiRouter<HekatekeyState>) -> utoipa::openapi::OpenApi {
-    api_routes().merge(extra).split_for_parts().1
+    api_routes()
+        .merge(keycloak::admin::router())
+        .merge(extra)
+        .split_for_parts()
+        .1
 }
 
 /// The API over `state`, with authentication applied to every route, the
@@ -402,7 +405,13 @@ pub fn router(state: HekatekeyState) -> Router {
 /// same process and API, behind the same authentication middleware and body
 /// limit, and merged into the same OpenAPI document.
 pub fn router_with(state: HekatekeyState, extra: OpenApiRouter<HekatekeyState>) -> Router {
-    let (api, openapi) = api_routes()
+    let mut routes = api_routes();
+    // Only on a backend that stores what these routes serve.
+    let with_keycloak = state.storage.keycloak.is_some();
+    if with_keycloak {
+        routes = routes.merge(keycloak::admin::router());
+    }
+    let (api, openapi) = routes
         .merge(extra)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(axum::middleware::from_fn_with_state(
@@ -434,7 +443,11 @@ pub fn router_with(state: HekatekeyState, extra: OpenApiRouter<HekatekeyState>) 
             cors::middleware,
         ))
         .with_state(state.clone());
-    keycloak::wrap(state, api)
+    if with_keycloak {
+        keycloak::wrap(state, api)
+    } else {
+        api
+    }
 }
 
 /// Run the schema migrations (idempotent).

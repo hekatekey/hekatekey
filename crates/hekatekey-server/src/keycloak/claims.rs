@@ -16,16 +16,16 @@
 //! | `jti` | ID | a fresh id |
 //! | `sid` | access, ID, refresh | the sign-in; in an access token Hekatekey's refresh family (an id of its own, also good for revocation), in an ID token the browser session |
 //!
-//! Roles come from `hekatekey_postgres::keycloak_store` (created through
+//! Roles come from `hekatekey_identity::keycloak_storage` (created through
 //! the Admin REST API or imported). Scopes stay in `scope`, Hekatekey's own claims (`org_id`, `role`, `kind`,
 //! `client_id`) stay too.
 
 use std::collections::BTreeMap;
 
 use hekatekey_core::Error;
+use hekatekey_identity::keycloak_storage::RoleClaims;
 use hekatekey_identity::oidc::claims_for;
 use hekatekey_identity::token::{AccessTokenClaims, Audience, TokenSubjectKind};
-use hekatekey_postgres::keycloak_store::RoleClaims;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
@@ -80,16 +80,16 @@ async fn profile_claims(
     user_id: Uuid,
     scopes: &[String],
 ) -> Result<Map<String, Value>, Error> {
-    let profile = hekatekey_postgres::PgOidcStore::new(realm.pool.clone())
+    let profile = realm
+        .storage
+        .oidc
         .user_profile(user_id)
         .await?
         .unwrap_or_default();
     let mut claims = claims_for(&profile, scopes, None);
     claims.remove("updated_at");
     if scopes.iter().any(|s| s == "profile") {
-        if let Some(username) =
-            hekatekey_postgres::keycloak_store::username(&realm.pool, realm.org_id, user_id).await?
-        {
+        if let Some(username) = realm.keycloak().username(realm.org_id, user_id).await? {
             claims.insert("preferred_username".into(), json!(username));
         }
     }
@@ -106,10 +106,11 @@ pub(crate) async fn enrich_access_token(
     realm: &Realm,
     claims: &mut AccessTokenClaims,
 ) -> Result<(), Error> {
-    let client =
-        hekatekey_postgres::keycloak_store::keycloak_client_id(&realm.pool, &claims.client_id)
-            .await?
-            .unwrap_or_else(|| claims.client_id.clone());
+    let client = realm
+        .keycloak()
+        .keycloak_client_id(&claims.client_id)
+        .await?
+        .unwrap_or_else(|| claims.client_id.clone());
     let mut extra = Map::new();
     extra.insert("typ".into(), json!("Bearer"));
     // Keycloak `TokenManager.initToken`: `azp` is the client's `clientId`.
@@ -125,14 +126,7 @@ pub(crate) async fn enrich_access_token(
                 extra.extend(profile_claims(realm, user_id, &scopes).await?);
             }
             let held = match claims.subject_uuid() {
-                Some(user_id) => {
-                    hekatekey_postgres::keycloak_store::role_claims(
-                        &realm.pool,
-                        realm.org_id,
-                        user_id,
-                    )
-                    .await?
-                }
+                Some(user_id) => realm.keycloak().role_claims(realm.org_id, user_id).await?,
                 None => RoleClaims::default(),
             };
             let role = claims.role.map(|role| role.as_str());
@@ -142,12 +136,7 @@ pub(crate) async fn enrich_access_token(
             );
             extra.insert("resource_access".into(), resource_access(&held.clients));
             if let Some(user_id) = claims.subject_uuid() {
-                let groups = hekatekey_postgres::keycloak_store::group_paths(
-                    &realm.pool,
-                    realm.org_id,
-                    user_id,
-                )
-                .await?;
+                let groups = realm.keycloak().group_paths(realm.org_id, user_id).await?;
                 if !groups.is_empty() {
                     extra.insert("groups".into(), json!(groups));
                 }
@@ -208,8 +197,7 @@ fn origin_of(uri: &str) -> Option<String> {
 /// policy's `webOrigins`, without repeats (Keycloak
 /// `AllowedWebOriginsProtocolMapper`, with `+` for the redirect URIs).
 async fn allowed_origins(realm: &Realm, client_id: &str) -> Result<Vec<String>, Error> {
-    let (redirects, web_origins) =
-        hekatekey_postgres::keycloak_store::client_origin_sources(&realm.pool, client_id).await?;
+    let (redirects, web_origins) = realm.keycloak().client_origin_sources(client_id).await?;
     let mut origins: Vec<String> = Vec::new();
     for origin in redirects
         .iter()

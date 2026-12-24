@@ -1,6 +1,6 @@
 # DynamoDB storage backend: design
 
-Status: proposed ([#48](https://github.com/hekatekey/hekatekey/issues/48)).
+Status: accepted; step 1 (storage ports) done ([#48](https://github.com/hekatekey/hekatekey/issues/48)).
 Nothing described here is implemented yet.
 
 An optional `hekatekey-dynamodb` crate stores everything `hekatekey-postgres`

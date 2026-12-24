@@ -308,6 +308,11 @@ impl HekatekeyState {
         self.postgres.as_ref()
     }
 
+    /// The Keycloak storage (see [`crate::keycloak::stores`]).
+    pub(crate) fn keycloak(&self) -> &dyn hekatekey_identity::keycloak_storage::KeycloakStore {
+        crate::keycloak::stores(&self.storage)
+    }
+
     /// Whether organization `org_id` exists.
     pub(crate) async fn orgs_exists(&self, org_id: Uuid) -> Result<bool, ApiError> {
         match self.orgs.get_organization(org_id).await {

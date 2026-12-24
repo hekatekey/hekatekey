@@ -9,7 +9,6 @@
 
 use axum::extract::{Path, State};
 use axum::Json;
-use hekatekey_postgres::keycloak_admin_store as store;
 use serde_json::{json, Value};
 
 use super::{Admin, KcError, KcResult, Realm};
@@ -18,7 +17,7 @@ use crate::HekatekeyState;
 const DEFAULT: &str = include_str!("default-user-profile.json");
 
 async fn current(state: &HekatekeyState, realm: &Realm) -> KcResult<Value> {
-    match store::user_profile(state.pool(), realm.org_id).await? {
+    match state.keycloak().user_profile_config(realm.org_id).await? {
         Some(config) => Ok(config),
         None => {
             serde_json::from_str(DEFAULT).map_err(|e| KcError::internal("default user profile", e))
@@ -82,7 +81,10 @@ pub(super) async fn put(
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
     validate(&config)?;
-    store::set_user_profile(state.pool(), realm.org_id, &config).await?;
+    state
+        .keycloak()
+        .set_user_profile_config(realm.org_id, &config)
+        .await?;
     Ok(Json(config))
 }
 

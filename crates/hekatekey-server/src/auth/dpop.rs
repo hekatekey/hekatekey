@@ -61,10 +61,10 @@ use crate::{internal_error, ApiError, ErrorResponse};
 /// Purge expired seen-`jti` and lineage rows once per this many proofs.
 const PURGE_EVERY: u64 = 500;
 
-struct PgReplayCache(Arc<dyn TokenBindingStore>);
+struct StoredReplayCache(Arc<dyn TokenBindingStore>);
 
 #[async_trait]
-impl ReplayCache for PgReplayCache {
+impl ReplayCache for StoredReplayCache {
     async fn insert_if_absent(&self, key: &str, expires_at: i64) -> Result<bool, String> {
         let expires_at = DateTime::from_timestamp(expires_at, 0).ok_or("bad expiry")?;
         self.0
@@ -129,7 +129,8 @@ impl DpopService {
             max_future_seconds: config.clock_leeway().num_seconds().min(30),
             require_nonce: site == ProofSite::TokenEndpoint && dpop.require_nonce,
         };
-        let verifier = DpopVerifier::new(policy, Arc::new(PgReplayCache(self.bindings.clone())));
+        let verifier =
+            DpopVerifier::new(policy, Arc::new(StoredReplayCache(self.bindings.clone())));
         match (site, self.nonces(config)) {
             (ProofSite::TokenEndpoint, Some(nonces)) => verifier.with_nonces(nonces),
             _ => verifier,

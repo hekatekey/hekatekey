@@ -283,21 +283,18 @@ async fn account(
     query: &str,
 ) -> Result<Response, ApiError> {
     let record = member(state, realm.org_id, user.user_id).await?;
-    let verified: Option<bool> =
-        sqlx::query_scalar("SELECT email_verified FROM hekatekey_users WHERE user_id = $1")
-            .bind(user.user_id)
-            .fetch_optional(state.pool())
-            .await
-            .map_err(|e| crate::internal_error("reading the user", e))?;
-    let attributes: Option<Value> = sqlx::query_scalar(
-        "SELECT attributes FROM hekatekey_keycloak_user_attributes \
-         WHERE org_id = $1 AND user_id = $2",
-    )
-    .bind(realm.org_id)
-    .bind(user.user_id)
-    .fetch_optional(state.pool())
-    .await
-    .map_err(|e| crate::internal_error("reading user attributes", e))?;
+    let verified = state
+        .keycloak()
+        .emails_verified(&[user.user_id])
+        .await
+        .map_err(|e| crate::internal_error("reading the user", e))?
+        .remove(&user.user_id);
+    let attributes = state
+        .keycloak()
+        .user_attributes(realm.org_id, &[user.user_id])
+        .await
+        .map_err(|e| crate::internal_error("reading user attributes", e))?
+        .remove(&user.user_id);
     let fields = profile_fields(&record);
     let mut body = json!({
         "id": record.user_id,
@@ -474,12 +471,11 @@ async fn credentials(state: &HekatekeyState, user: &AccountUser) -> Result<Respo
         .is_totp_enabled(user.user_id)
         .await
         .map_err(|e| crate::internal_error("reading MFA status", e))?;
-    let created: Option<DateTime<Utc>> =
-        sqlx::query_scalar("SELECT created_at FROM hekatekey_users WHERE user_id = $1")
-            .bind(user.user_id)
-            .fetch_optional(state.pool())
-            .await
-            .map_err(|e| crate::internal_error("reading the user", e))?;
+    let created = match state.orgs.get_user(user.user_id).await {
+        Ok(found) => Some(found.created_at),
+        Err(e) if e.status_code() == 404 => None,
+        Err(e) => return Err(crate::internal_error("reading the user", e)),
+    };
     let metadata = |kind: &str| {
         json!({
             "credential": {
@@ -680,7 +676,9 @@ async fn applications(
         .list_consents(user.user_id)
         .await
         .map_err(|e| crate::internal_error("listing consents", e))?;
-    let names = hekatekey_postgres::keycloak_store::keycloak_client_ids(state.pool(), realm.org_id)
+    let names = state
+        .keycloak()
+        .keycloak_client_ids(realm.org_id)
         .await
         .map_err(|e| crate::internal_error("reading client ids", e))?;
     let mut body = Vec::new();

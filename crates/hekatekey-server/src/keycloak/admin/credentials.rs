@@ -46,22 +46,14 @@ struct Stored {
 }
 
 async fn stored(state: &HekatekeyState, user_id: Uuid) -> KcResult<Stored> {
-    let password: Option<(String, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT password_hash, updated_at FROM hekatekey_credentials WHERE user_id = $1",
-    )
-    .bind(user_id)
-    .fetch_optional(state.pool())
-    .await
-    .map_err(db("reading a password credential"))?;
-    let otp: Option<(Option<DateTime<Utc>>,)> =
-        sqlx::query_as("SELECT confirmed_at FROM hekatekey_mfa WHERE user_id = $1")
-            .bind(user_id)
-            .fetch_optional(state.pool())
-            .await
-            .map_err(db("reading a TOTP credential"))?;
+    let dates = state
+        .keycloak()
+        .credential_dates(user_id)
+        .await
+        .map_err(db("reading a user's credentials"))?;
     Ok(Stored {
-        password,
-        otp: otp.and_then(|(at,)| at),
+        password: dates.password,
+        otp: dates.totp_confirmed_at,
     })
 }
 
@@ -113,15 +105,11 @@ pub(super) async fn list(
 /// Whether `realm` created the account (and so may change its
 /// credentials).
 async fn owns(state: &HekatekeyState, realm: &Realm, user_id: Uuid) -> KcResult<bool> {
-    let row: Option<(bool,)> = sqlx::query_as(
-        "SELECT owns_account FROM hekatekey_scim_users WHERE org_id = $1 AND user_id = $2",
-    )
-    .bind(realm.org_id)
-    .bind(user_id)
-    .fetch_optional(state.pool())
-    .await
-    .map_err(db("checking who owns an account"))?;
-    Ok(row.is_some_and(|(owns,)| owns))
+    state
+        .keycloak()
+        .owns_account(realm.org_id, user_id)
+        .await
+        .map_err(db("checking who owns an account"))
 }
 
 /// `DELETE /users/{id}/credentials/{credentialId}`.

@@ -26,6 +26,7 @@ use crate::device::DeviceAuthorizationStore;
 use crate::group::GroupStore;
 use crate::invitation::Invitation;
 use crate::invitation::InvitationStore;
+use crate::keycloak_storage::KeycloakStore;
 use crate::lockout::LockoutStore;
 use crate::mfa::MfaStore;
 use crate::mfa_challenge::MfaChallengeStore;
@@ -870,4 +871,12 @@ pub struct Storage {
     pub settings: Arc<dyn SettingsStore>,
     /// The sealed root key.
     pub seal: Arc<dyn SealStore>,
+    /// The Keycloak-compatible surface; its routes exist only when it does.
+    pub keycloak: Option<Arc<dyn KeycloakStore>>,
+}
+
+impl std::fmt::Debug for Storage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Storage").finish_non_exhaustive()
+    }
 }
