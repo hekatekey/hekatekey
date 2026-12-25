@@ -20,7 +20,7 @@
 - **One-way instant kill switch (`POST /organizations/current/agents/{id}/disable`):** Returns `200 OK` (`status: "disabled"`), immediately refuses the agent's own and delegated tokens at the issuer and RFC 7662 introspection endpoints, and emits Shared Signals **CAEP `session-revoked` + RISC `account-disabled`** to subscribed MCP/API receivers (stateless offline JWTs are bounded by short `exp` TTL).
 
 ## Full Identity & Post-Quantum Stack
-- **815/815 OIDF conformance runs passing (0 failures):** OIDC Core, Logout, FAPI 2.0 Security Profile & Message Signing, CIBA, and Shared Signals (SSF 1.0 / CAEP / RISC).
+- **OIDF conformance suite, 815 runs on 2026-09-26 (763 passed, 18 warnings, 26 for manual review, 8 skipped, 0 failed; not a certification):** OIDC Core, Logout, FAPI 2.0 Security Profile & Message Signing, CIBA, and Shared Signals (SSF 1.0 / CAEP / RISC).
 - **Modern human auth included:** WebAuthn Passkeys (on `aws-lc-rs`), encrypted TOTP at rest, per-org OIDC identity brokering (Google, Entra ID, Okta), SCIM 2.0, Zero-JS hosted UI, embedded `/console`, Prometheus `/metrics`, Helm chart.
 - **Post-quantum by default (NIST FIPS 203 & 204):** TLS 1.3 `X25519MLKEM768`, native `ML-DSA-65`/`ML-DSA-87` (`kty: "AKP"`) JWTs, and a hybrid `ML-KEM-768` key provider for library users — unified on constant-time `aws-lc-rs` with CI-enforced zero `ring`, `rsa 0.9`, or `p256`.
 - **Offline Resource SDKs:** `hekatekey-resource` (Rust / Axum: offline `ES256`, `ML-DSA-65`, `ML-DSA-87`, DPoP, mTLS, `act` chains, RFC 9728 metadata, and optional RFC 7662 introspection) and `@hekatekey/resource` (zero-dependency TypeScript / WebCrypto: `ES256`/`ES384`/`RS256`/`PS256`/`EdDSA`, DPoP, mTLS, `act` chains, and RFC 7638 AKP thumbprints).

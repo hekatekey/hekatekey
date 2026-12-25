@@ -9,7 +9,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="HekateKey">
 <meta property="og:title" content="HekateKey — Auth, Delegation &amp; Kill Switch for AI Agents">
-<meta property="og:description" content="Stop giving AI agents God-mode API keys. Sponsor-bound cryptographic agent identities, RFC 8693 nested delegation chains, blast-radius ceilings, human RAR approvals, instant kill switch, 0.34s cold start, 815/815 OIDF conformance, and NIST post-quantum crypto in one Rust binary.">
+<meta property="og:description" content="Stop giving AI agents God-mode API keys. Sponsor-bound cryptographic agent identities, RFC 8693 nested delegation chains, blast-radius ceilings, human RAR approvals, instant kill switch, 0.34s cold start, 815 OIDF conformance runs with 0 failures, and NIST post-quantum crypto in one Rust binary.">
 <meta property="og:url" content="https://hekatekey.dev/">
 <meta property="og:image" content="https://hekatekey.dev/og-card.png">
 <meta property="og:image:width" content="1200">
@@ -32,7 +32,7 @@
   "url": "https://hekatekey.dev/",
   "downloadUrl": "https://crates.io/crates/hekatekey",
   "codeRepository": "https://github.com/hekatekey/hekatekey",
-  "description": "Open-source identity, delegation, and kill-switch server for AI agents, MCP clients, and regulated APIs in one Apache-2.0 Rust binary over PostgreSQL — with human sponsor binding, RFC 8693 nested act chains, CIBA/RAR approvals, 0.34s cold start, 815/815 OIDF conformance, and NIST post-quantum cryptography.",
+  "description": "Open-source identity, delegation, and kill-switch server for AI agents, MCP clients, and regulated APIs in one Apache-2.0 Rust binary over PostgreSQL — with human sponsor binding, RFC 8693 nested act chains, CIBA/RAR approvals, 0.34s cold start, 815 OIDF conformance runs with 0 failures, and NIST post-quantum cryptography.",
   "author": {
     "@type": "Organization",
     "name": "HekateKey",
@@ -1021,7 +1021,7 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
               <td class="cmp-cap" data-i18n="cmp.r8c">Standards Conformance &amp; Post-Quantum Crypto</td>
               <td class="cmp-no" data-i18n="cmp.r8k">None</td>
               <td class="cmp-no" data-i18n="cmp.r8i">Classical-only · JVM / cloud lock-in</td>
-              <td class="ws-col"><span class="cmp-ok">✓</span> <span data-i18n="cmp.r8w">815/815 OIDF · NIST FIPS 203 &amp; 204</span></td>
+              <td class="ws-col"><span class="cmp-ok">✓</span> <span data-i18n="cmp.r8w">OIDF: 815 runs, 0 failed · NIST FIPS 203 &amp; 204</span></td>
             </tr>
           </tbody>
         </table>
@@ -1206,13 +1206,13 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
     <div class="container pqc-grid">
       <div>
         <span class="eyebrow" data-i18n="pqc.eyebrow">Standards &amp; cryptographic moat · v0.2.1</span>
-        <h2 style="margin:0 0 14px;font-size:clamp(26px,3vw,36px);line-height:1.14;letter-spacing:-0.02em;color:var(--ty-ink);" data-i18n="pqc.title">815/815 OIDF conformance and post-quantum crypto — zero legacy baggage.</h2>
+        <h2 style="margin:0 0 14px;font-size:clamp(26px,3vw,36px);line-height:1.14;letter-spacing:-0.02em;color:var(--ty-ink);" data-i18n="pqc.title">OIDF conformance tests and post-quantum crypto — zero legacy baggage.</h2>
         <p style="margin:0;font-size:16px;line-height:1.65;color:var(--ty-ink-2);" data-i18n="pqc.lead">Unlike bolt-on agent wrappers, HekateKey is a complete, standards-verified identity server in one ~25 MB Rust binary over PostgreSQL — with WebAuthn Passkeys, OIDC Brokering, SAML 2.0, Keycloak parity, FAPI 2.0, SCIM 2.0, CIBA/RAR, OpenTelemetry OTLP, Prometheus /metrics, and NIST FIPS 203/204 out of the box.</p>
 
         <div class="reward-card">
           <h3 data-i18n="pqc.barTitle">CI-enforced cryptographic &amp; standards guarantees</h3>
           <div class="reward-bar">
-            <div class="reward-seg"><strong>815/815</strong><span>OIDF Suites</span></div>
+            <div class="reward-seg"><strong>815</strong><span>OIDF test runs</span></div>
             <div class="reward-seg ok"><strong>FIPS 204</strong><span>ML-DSA-65/87</span></div>
             <div class="reward-seg gold"><strong>FIPS 203</strong><span>ML-KEM + TLS</span></div>
             <div class="reward-seg"><strong>AWS-LC</strong><span>Constant-time</span></div>
@@ -1872,7 +1872,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
   <section class="metrics-band" id="metrics" aria-label="Conformance and verification metrics">
     <div class="container metrics-grid">
       <div class="metric-item">
-        <div class="metric-num">815 / 815</div>
+        <div class="metric-num">815</div>
         <div class="metric-label" data-i18n="m.c1">OIDF conformance runs (0 failed)</div>
         <div class="metric-sub">OIDC, FAPI 2.0, CIBA, SSF</div>
       </div>
