@@ -9,7 +9,8 @@ pub(super) async fn require_key_admin(
 ) -> Result<(), ApiError> {
     let operator = crate::auth::federated::is_operator(auth, user.user_id, user.session_id).await?;
     let allowed = operator
-        || user.role == Role::SuperAdmin
+        || (user.role == Role::SuperAdmin
+            && !crate::auth::federated::is_federated_session(auth, user.session_id).await?)
         || (user.role == Role::Owner && config.settings.key_admin_org == Some(user.org_id));
     if allowed {
         Ok(())

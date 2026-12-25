@@ -582,6 +582,22 @@ pub async fn broker_callback(
         ));
     }
 
+    // The authorization request this sign-in was for must still be this
+    // browser's before a session starts.
+    let interaction = match broker_state.interaction_id {
+        Some(id) => Some(
+            interaction::load(&state, id, &headers)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "the sign-in request has expired: start again from the application",
+                    )
+                })?,
+        ),
+        None => None,
+    };
+
     let auth_time = Utc::now();
     let amr = vec![AMR_FEDERATED.to_string()];
     let session = crate::auth::routes::start_oidc_session(
@@ -616,24 +632,21 @@ pub async fn broker_callback(
         federated::clear_binding_cookie(FederatedFlow::Oidc, raw_state, secure),
     ];
 
-    // 7. Resume pending OAuth interaction if one started this broker login,
-    //    otherwise redirect to `return_to` (or `/`) carrying the session cookie.
-    if let Some(interaction_id) = broker_state.interaction_id {
-        if let Some(mut interaction) = interaction::load(&state, interaction_id, &headers).await? {
-            interaction.state.authenticated = Some(Authenticated {
-                user_id,
-                auth_time,
-                amr,
-                federated_org: Some(org_id),
-            });
-            interaction.state.organization_id = Some(org_id);
-            interaction.state.session_id = Some(session.session_id);
-            interaction.state.pending_second_factor = None;
-            interaction::save(&state, &interaction).await?;
-            let response =
-                authorize::run_interaction(&state, &headers, &client_ctx, interaction).await;
-            return Ok(interaction::with_cookies(response, cookies));
-        }
+    // 7. Resume the OAuth interaction that started this broker login, or
+    //    redirect to `return_to` (or `/`), carrying the session cookie.
+    if let Some(mut interaction) = interaction {
+        interaction.state.authenticated = Some(Authenticated {
+            user_id,
+            auth_time,
+            amr,
+            federated_org: Some(org_id),
+        });
+        interaction.state.organization_id = Some(org_id);
+        interaction.state.session_id = Some(session.session_id);
+        interaction.state.pending_second_factor = None;
+        interaction::save(&state, &interaction).await?;
+        let response = authorize::run_interaction(&state, &headers, &client_ctx, interaction).await;
+        return Ok(interaction::with_cookies(response, cookies));
     }
 
     let target = broker_state.return_to.as_deref().unwrap_or("/");
