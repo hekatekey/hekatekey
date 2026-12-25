@@ -7,23 +7,36 @@
 
 use std::sync::Arc;
 
+use hekatekey_identity::agent::AgentStore;
 use hekatekey_identity::audit::AuditStore;
+use hekatekey_identity::backchannel::BackchannelStore;
+use hekatekey_identity::client::ClientStore;
 use hekatekey_identity::credential::CredentialStore;
+use hekatekey_identity::device::DeviceAuthorizationStore;
 use hekatekey_identity::group::GroupStore;
 use hekatekey_identity::invitation::InvitationStore;
 use hekatekey_identity::lockout::LockoutStore;
 use hekatekey_identity::mfa::MfaStore;
 use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::par::PushedRequestStore;
 use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::rate_limit::RateLimitStore;
 use hekatekey_identity::session::SessionStore;
-use hekatekey_identity::storage::{AdminStorage, MfaChallengeStorage, Provisioner, Storage};
+use hekatekey_identity::signing_key::SigningKeyStore;
+use hekatekey_identity::storage::{
+    AdminStorage, AuthorizationStorage, FederatedIdentityStore, InitialAccessTokenStore,
+    JwtReplayStore, MfaChallengeStorage, OAuthClientStorage, Provisioner, RefreshTokenStorage,
+    Storage, SubjectSaltStore, TokenBindingStore,
+};
 
 pub mod administration;
+pub mod clients;
+pub mod grants;
 pub mod identity;
 pub mod login_hardening;
 pub mod password_reset;
 pub mod provision;
+pub mod tokens;
 
 /// The stores the scenarios use, all of one backend.
 #[derive(Clone)]
@@ -41,6 +54,20 @@ pub struct Stores {
     pub audit: Arc<dyn AuditStore>,
     pub mfa: Arc<dyn MfaStore>,
     pub mfa_challenges: Arc<dyn MfaChallengeStorage>,
+    pub clients: Arc<dyn ClientStore>,
+    pub agents: Arc<dyn AgentStore>,
+    pub signing_keys: Arc<dyn SigningKeyStore>,
+    pub refresh_tokens: Arc<dyn RefreshTokenStorage>,
+    pub token_bindings: Arc<dyn TokenBindingStore>,
+    pub authorization: Arc<dyn AuthorizationStorage>,
+    pub pushed_requests: Arc<dyn PushedRequestStore>,
+    pub device: Arc<dyn DeviceAuthorizationStore>,
+    pub backchannel: Arc<dyn BackchannelStore>,
+    pub oauth_clients: Arc<dyn OAuthClientStorage>,
+    pub initial_access_tokens: Arc<dyn InitialAccessTokenStore>,
+    pub jwt_replay: Arc<dyn JwtReplayStore>,
+    pub federated_identities: Arc<dyn FederatedIdentityStore>,
+    pub subject_salt: Arc<dyn SubjectSaltStore>,
 }
 
 impl From<Storage> for Stores {
@@ -59,6 +86,20 @@ impl From<Storage> for Stores {
             audit: s.audit,
             mfa: s.mfa,
             mfa_challenges: s.mfa_challenges,
+            clients: s.clients,
+            agents: s.agents,
+            signing_keys: s.signing_keys,
+            refresh_tokens: s.refresh_tokens,
+            token_bindings: s.token_bindings,
+            authorization: s.authorization,
+            pushed_requests: s.pushed_requests,
+            device: s.device,
+            backchannel: s.backchannel,
+            oauth_clients: s.oauth_clients,
+            initial_access_tokens: s.initial_access_tokens,
+            jwt_replay: s.jwt_replay,
+            federated_identities: s.federated_identities,
+            subject_salt: s.subject_salt,
         }
     }
 }
@@ -109,6 +150,32 @@ macro_rules! identity_contract {
             provision::an_invitation_is_redeemed_once_by_a_new_user,
             provision::an_existing_user_joins_and_a_failed_join_keeps_the_invitation_open,
             provision::an_expired_invitation_cannot_be_redeemed,
+            clients::api_key_secret_rotation_and_revocation,
+            clients::api_key_token_settings,
+            clients::oauth_clients_round_trip_and_deletion_removes_every_credential,
+            clients::abandoned_registrations_are_swept,
+            clients::initial_access_tokens_are_counted_atomically,
+            clients::a_jti_is_accepted_once_until_it_expires,
+            clients::federated_links_and_the_pairwise_salt,
+            clients::agents_are_disabled_once_and_go_with_their_client,
+            clients::deleting_an_organization_deletes_its_clients,
+            grants::a_pushed_request_is_used_once,
+            grants::an_authorization_code_is_redeemed_once,
+            grants::consent_accumulates_scopes_until_it_is_revoked,
+            grants::an_organizations_resource_wins_over_a_global_one,
+            grants::a_device_is_approved_and_its_grant_used_once,
+            grants::polling_a_device_too_fast_slows_it_down,
+            grants::a_backchannel_request_is_decided_by_its_user,
+            tokens::replaying_an_old_refresh_token_revokes_the_whole_family,
+            tokens::concurrent_exchanges_rotate_once_and_burn_the_family,
+            tokens::renewing_keeps_the_refresh_token,
+            tokens::rotation_is_audited_with_the_rotation,
+            tokens::ending_a_session_ends_its_families,
+            tokens::a_clients_families_are_revoked_together,
+            tokens::a_family_goes_with_its_organization,
+            tokens::a_family_is_bound_to_one_key_and_certificate,
+            tokens::revoking_a_token_revokes_all_exchanged_from_it,
+            tokens::signing_keys_rotate_and_retire,
         }
     };
 }

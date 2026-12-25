@@ -1,0 +1,614 @@
+//! Refresh families, their tokens, and the access-token denylist.
+//!
+//! A family is found through its tokens, so one read of the family decides
+//! for all of them. Like a session (see `session`), it remembers two epochs
+//! from just before it was created, its session's and its client's: revoking
+//! all families of either moves the epoch, and stamping each one follows.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use futures_util::{stream, StreamExt, TryStreamExt};
+use hekatekey_core::Error;
+use hekatekey_identity::audit::NewAuditEvent;
+use hekatekey_identity::client::ScopeSet;
+use hekatekey_identity::refresh::{
+    evaluate_refresh, AccessTokenDenylist, FamilyRevocationReason, FamilyStatus, NewRefreshFamily,
+    RefreshDecision, RefreshExchange, RefreshFamily, RefreshTokenRecord, RefreshTokenStore,
+};
+use hekatekey_identity::session::is_session_active;
+use hekatekey_identity::storage::{InspectedRefreshToken, RefreshTokenStorage};
+use uuid::Uuid;
+
+use super::audit::audit_item;
+use super::client::api_key;
+use super::session::{self, session_key, session_pk};
+use super::{
+    activity_key, change_once, get_array, in_live_org, lost_race, now, opt_from_json, org_is_live,
+    org_key, put_once, to_json, user_key, MAX_RACES,
+};
+use crate::item::{Item, TTL};
+use crate::key::{hashed, Key};
+use crate::table::Table;
+use crate::tx::{backoff, Expr, Tx};
+use crate::work::{self, Job};
+
+/// Families stamped at the same time by one walk.
+const CONCURRENCY: usize = 16;
+/// A client's families are listed in this many partitions: every sign-in to
+/// the server itself makes a family of the same client.
+const SHARDS: u8 = 8;
+
+store! {
+    /// Refresh families and the access-token denylist.
+    DynamoRefreshTokenStore
+}
+
+pub(crate) fn family_key(family_id: Uuid) -> Key {
+    Key::meta(format!("FAMILY#{family_id}"))
+}
+fn token_key(token_hash: &str) -> Key {
+    Key::meta(format!("RT#{token_hash}"))
+}
+pub(crate) fn denied_key(jti: Uuid) -> Key {
+    Key::meta(format!("DENY#{jti}"))
+}
+/// The epoch of a client's families. Not on the client: a client known by
+/// its metadata document, or the server itself, has no item.
+fn client_epoch_key(client_hash: &str) -> Key {
+    Key::meta(format!("CLIENTFAMILIES#{client_hash}"))
+}
+fn client_families_pk(client_hash: &str, shard: u8) -> String {
+    format!("CLIENTFAMILIES#{client_hash}#{shard}")
+}
+
+/// Whose families to revoke.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// Those of a session that end with it.
+    Session(Uuid),
+    /// Those of a client, by the hash of its id.
+    Client(String),
+}
+
+impl Scope {
+    /// The item with the epoch, and the family attribute compared to it.
+    fn gate(&self) -> (Key, &'static str) {
+        match self {
+            Scope::Session(id) => (session_key(*id), "session_family_epoch"),
+            Scope::Client(hash) => (client_epoch_key(hash), "client_family_epoch"),
+        }
+    }
+}
+
+fn epoch(gate: Option<&Item>) -> Result<i64, Error> {
+    Ok(match gate {
+        Some(item) => item.opt_int("family_epoch")?.unwrap_or(0),
+        None => 0,
+    })
+}
+
+type Revocation = (DateTime<Utc>, FamilyRevocationReason);
+
+/// The revocation a gate records, if its epoch is past the family's.
+fn revoked_by(gate: Option<&Item>, seen: i64) -> Result<Option<Revocation>, Error> {
+    if epoch(gate)? == seen {
+        return Ok(None);
+    }
+    let time = match gate {
+        Some(item) => item.opt_time("families_revoked_at")?,
+        None => None,
+    };
+    let reason = match gate {
+        Some(item) => item.opt_str("families_revoked_reason")?,
+        None => None,
+    };
+    let reason = reason.map_or(
+        FamilyRevocationReason::Revoked,
+        FamilyRevocationReason::parse,
+    );
+    Ok(Some((time.unwrap_or_else(now), reason)))
+}
+
+/// A family with everything that decides about it.
+struct Loaded {
+    item: Item,
+    status: FamilyStatus,
+}
+
+/// `None` also when its session, user or organization is gone.
+async fn load(table: &Table, family_id: Uuid) -> Result<Option<Loaded>, Error> {
+    let Some(item) = table.get(family_key(family_id)).await? else {
+        return Ok(None);
+    };
+    let (org_id, user_id) = (item.uuid("org_id")?, item.uuid("user_id")?);
+    let client_id = item.str("client_id")?;
+    let keys = [
+        session_key(item.uuid("session_id")?),
+        user_key(user_id),
+        org_key(org_id),
+        activity_key(org_id, user_id),
+        client_epoch_key(&hashed(&[client_id])),
+    ];
+    let [session, user, org, activity, client] = get_array(table, keys).await?;
+    let Some(session_item) = session else {
+        return Ok(None);
+    };
+    let Some(session) = session::resolve(&session_item, user, org, activity)? else {
+        return Ok(None);
+    };
+    let mut family = family_from(&item)?;
+    if family.revoked_at.is_none() {
+        let mut gates = vec![revoked_by(
+            client.as_ref(),
+            item.int("client_family_epoch")?,
+        )?];
+        if !family.offline {
+            let seen = item.int("session_family_epoch")?;
+            gates.push(revoked_by(Some(&session_item), seen)?);
+        }
+        if let Some((at, reason)) = gates.into_iter().flatten().min_by_key(|(at, _)| *at) {
+            family.revoked_at = Some(at);
+            family.revoked_reason = Some(reason);
+        }
+    }
+    let status = FamilyStatus {
+        family,
+        session_active: is_session_active(&session, Utc::now()),
+    };
+    Ok(Some(Loaded { item, status }))
+}
+
+fn family_from(item: &Item) -> Result<RefreshFamily, Error> {
+    let reason = item.opt_str("revoked_reason")?;
+    Ok(RefreshFamily {
+        family_id: item.uuid("family_id")?,
+        org_id: item.uuid("org_id")?,
+        user_id: item.uuid("user_id")?,
+        session_id: item.uuid("session_id")?,
+        client_id: item.str("client_id")?.to_string(),
+        offline: item.flag("is_offline")?,
+        context: opt_from_json(item, "context")?,
+        scopes: ScopeSet::from_stored(&item.strings("scopes")?),
+        created_at: item.time("created_at")?,
+        absolute_expires_at: item.time("absolute_expires_at")?,
+        revoked_at: item.opt_time("revoked_at")?,
+        revoked_reason: reason.map(FamilyRevocationReason::parse),
+    })
+}
+
+fn token_from(item: &Item) -> Result<RefreshTokenRecord, Error> {
+    Ok(RefreshTokenRecord {
+        family_id: item.uuid("family_id")?,
+        generation: i32::try_from(item.int("generation")?).unwrap_or(i32::MAX),
+        created_at: item.time("created_at")?,
+        idle_expires_at: item.time("idle_expires_at")?,
+        used_at: item.opt_time("used_at")?,
+    })
+}
+
+/// Tokens stay as long as their family: a used one must be recognized when
+/// it is replayed.
+fn token_item(
+    token_hash: &str,
+    family: &RefreshFamily,
+    generation: i32,
+    created_at: DateTime<Utc>,
+    idle_expires_at: DateTime<Utc>,
+) -> Item {
+    Item::new(token_key(token_hash), "refresh_token")
+        .with("family_id", family.family_id)
+        .with("generation", i64::from(generation))
+        .with("created_at", created_at)
+        .with("idle_expires_at", idle_expires_at)
+        .with_ttl(garbage_at(family.absolute_expires_at))
+}
+
+fn garbage_at(absolute_expires_at: DateTime<Utc>) -> DateTime<Utc> {
+    absolute_expires_at + Duration::days(1)
+}
+
+const LIVE: &str = "attribute_exists(pk) AND attribute_not_exists(revoked_at)";
+
+/// Revoke one family; `false` when it is revoked already, or unknown.
+async fn revoke_one(
+    table: &Table,
+    family_id: Uuid,
+    reason: FamilyRevocationReason,
+    at: DateTime<Utc>,
+) -> Result<bool, Error> {
+    let revoked = Expr::new("SET revoked_at = :now, revoked_reason = :reason")
+        .value(":now", at)
+        .value(":reason", reason.as_str());
+    change_once(table, family_key(family_id), revoked, Expr::new(LIVE)).await
+}
+
+/// Revoke the families in `scope`: at once by moving the epoch, then one by
+/// one. Returns how many this call revoked.
+async fn revoke_all(
+    table: &Table,
+    scope: Scope,
+    reason: FamilyRevocationReason,
+) -> Result<u64, Error> {
+    let moved = Expr::new(
+        "SET family_epoch = if_not_exists(family_epoch, :zero) + :one, \
+         families_revoked_at = :now, families_revoked_reason = :reason",
+    )
+    .value(":zero", 0)
+    .value(":one", 1)
+    .value(":now", now())
+    .value(":reason", reason.as_str());
+    let condition = match scope {
+        Scope::Session(_) => Some(Expr::exists()),
+        Scope::Client(_) => None,
+    };
+    let mut tx = Tx::new();
+    let gate = tx.update(table, scope.gate().0, moved, condition);
+    let work = work::enqueue(table, &mut tx, Job::RevokeFamilies(scope));
+    match table.commit(tx).await {
+        Ok(()) => work::finish(table, &work).await,
+        Err(e) if e.failed_at(gate) => Ok(0),
+        Err(e) => Err(e.unexpected("revoke refresh families")),
+    }
+}
+
+/// Stamp the families in `scope` older than its epoch. Returns how many were
+/// not revoked before.
+pub(crate) async fn stamp_revoked(table: &Table, scope: &Scope) -> Result<u64, Error> {
+    let (gate, seen) = scope.gate();
+    let gate = table.get(gate).await?;
+    let Some((at, reason)) = revoked_by(gate.as_ref(), 0)? else {
+        return Ok(0);
+    };
+    let epoch = epoch(gate.as_ref())?;
+    let pointers = match scope {
+        Scope::Session(id) => table.query(&session_pk(*id), "FAMILY#").await?,
+        Scope::Client(hash) => {
+            stream::iter(0..SHARDS)
+                .map(|shard| async move {
+                    let pk = client_families_pk(hash, shard);
+                    table.query(&pk, "FAMILY#").await
+                })
+                .buffer_unordered(SHARDS.into())
+                .try_concat()
+                .await?
+        }
+    };
+    let ids = pointers
+        .iter()
+        .map(|p| p.uuid("family_id"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ends_with_session = matches!(scope, Scope::Session(_));
+    stream::iter(ids.into_iter().map(|family_id| async move {
+        let revoked = Expr::new("SET revoked_at = :at, revoked_reason = :reason")
+            .value(":at", at)
+            .value(":reason", reason.as_str());
+        let mut older = Expr::new(format!("{LIVE} AND {seen} < :epoch")).value(":epoch", epoch);
+        if ends_with_session {
+            older = older.and("is_offline = :no").value(":no", false);
+        }
+        let updated = table.update(family_key(family_id), revoked, Some(older));
+        Ok::<u64, Error>(u64::from(updated.await?.is_some()))
+    }))
+    .buffer_unordered(CONCURRENCY)
+    .try_fold(0, |total, one| async move { Ok(total + one) })
+    .await
+}
+
+impl DynamoRefreshTokenStore {
+    async fn inspected(&self, token_hash: &str) -> Result<Option<(Item, Loaded)>, Error> {
+        let Some(token) = self.table.get(token_key(token_hash)).await? else {
+            return Ok(None);
+        };
+        let family = load(&self.table, token.uuid("family_id")?).await?;
+        Ok(family.map(|family| (token, family)))
+    }
+
+    /// Exchange a token for `next_hash`, or without it renew the token. The
+    /// token is marked used on condition that it was not, so of two at once
+    /// one rotates; the other reads it again, now as used, and the family is
+    /// revoked.
+    ///
+    /// The session is not a condition: if it ends meanwhile, the new token is
+    /// refused when it is used, as any other of the family.
+    async fn use_token(
+        &self,
+        presented_hash: &str,
+        next_hash: Option<&str>,
+        idle_timeout: Duration,
+        audit: Option<NewAuditEvent>,
+    ) -> Result<RefreshExchange, Error> {
+        let audit = audit.map(|event| audit_item(event).1);
+        for attempt in 0..MAX_RACES {
+            let Some((token, loaded)) = self.inspected(presented_hash).await? else {
+                return Ok(RefreshExchange::Unknown);
+            };
+            let token = token_from(&token)?;
+            let FamilyStatus {
+                mut family,
+                session_active,
+            } = loaded.status;
+            let at = now();
+            let next_idle_expires_at =
+                match evaluate_refresh(&family, &token, session_active, at, idle_timeout) {
+                    RefreshDecision::Rotate {
+                        next_idle_expires_at,
+                    } => next_idle_expires_at,
+                    RefreshDecision::Reject(rejection) => {
+                        if let Some(reason) = rejection.revokes_family() {
+                            if !revoke_one(&self.table, family.family_id, reason, at).await? {
+                                // Revoked since it was read, for another reason.
+                                backoff(attempt).await;
+                                continue;
+                            }
+                            family.revoked_at = Some(at);
+                            family.revoked_reason = Some(reason);
+                        }
+                        return Ok(RefreshExchange::Rejected { family, rejection });
+                    }
+                };
+            let mut tx = Tx::new();
+            let unused = Expr::new("attribute_exists(pk) AND attribute_not_exists(used_at)");
+            let (update, generation) = match next_hash {
+                Some(_) => (
+                    Expr::new("SET used_at = :now").value(":now", at),
+                    token.generation + 1,
+                ),
+                None => (
+                    Expr::new("SET idle_expires_at = :idle").value(":idle", next_idle_expires_at),
+                    token.generation,
+                ),
+            };
+            let presented = tx.update(&self.table, token_key(presented_hash), update, Some(unused));
+            let live = tx.check(&self.table, family_key(family.family_id), Expr::new(LIVE));
+            if let Some(next_hash) = next_hash {
+                let next = token_item(next_hash, &family, generation, at, next_idle_expires_at);
+                tx.put(&self.table, next, Some(Expr::absent()));
+            }
+            if let Some(event) = &audit {
+                tx.put(&self.table, event.clone(), None);
+            }
+            match self.table.commit(tx).await {
+                Ok(()) => {
+                    return Ok(RefreshExchange::Rotated {
+                        family,
+                        generation,
+                        next_idle_expires_at,
+                    })
+                }
+                Err(e) if e.failed_at(presented) || e.failed_at(live) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("the next refresh token is taken")),
+            }
+        }
+        Err(lost_race("refresh token"))
+    }
+}
+
+#[async_trait]
+impl RefreshTokenStore for DynamoRefreshTokenStore {
+    async fn create_family(
+        &self,
+        new: NewRefreshFamily,
+        first_token_hash: &str,
+        first_idle_expires_at: DateTime<Utc>,
+    ) -> Result<RefreshFamily, Error> {
+        let client_hash = hashed(&[&new.client_id]);
+        let keys = [
+            session_key(new.session_id),
+            user_key(new.user_id),
+            org_key(new.org_id),
+            client_epoch_key(&client_hash),
+        ];
+        let [session, user, org, client] = get_array(&self.table, keys).await?;
+        let (Some(session), Some(_), Some(_)) = (session, user, super::live(org)?) else {
+            return Err(Error::Database(
+                "a refresh family needs an existing session, user and organization".to_string(),
+            ));
+        };
+        let family_id = Uuid::now_v7();
+        let created_at = now();
+        let garbage_at = garbage_at(new.absolute_expires_at);
+        let context = new.context.as_ref().map(to_json).transpose()?;
+        let item = Item::new(family_key(family_id), "refresh_family")
+            .with("family_id", family_id)
+            .with("org_id", new.org_id)
+            .with("user_id", new.user_id)
+            .with("session_id", new.session_id)
+            .with("client_id", new.client_id)
+            .with("is_offline", new.offline)
+            .with_opt("context", context.as_ref())
+            .with("scopes", &new.scopes.to_stored()[..])
+            .with("created_at", created_at)
+            .with("absolute_expires_at", new.absolute_expires_at)
+            .with("session_family_epoch", epoch(Some(&session))?)
+            .with("client_family_epoch", epoch(client.as_ref())?)
+            .with_ttl(garbage_at);
+        let family = family_from(&item)?;
+
+        let mut tx = Tx::new();
+        tx.put(&self.table, item, Some(Expr::absent()));
+        let first = token_item(
+            first_token_hash,
+            &family,
+            1,
+            created_at,
+            first_idle_expires_at,
+        );
+        tx.put(&self.table, first, Some(Expr::absent()));
+        // The last byte of a version 7 UUID is random.
+        let shard = family_id.as_bytes()[15] % SHARDS;
+        for pk in [
+            session_pk(new.session_id),
+            client_families_pk(&client_hash, shard),
+        ] {
+            let key = Key::new(pk, format!("FAMILY#{family_id}"));
+            let pointer = Item::new(key, "family_pointer")
+                .with("family_id", family_id)
+                .with_ttl(garbage_at);
+            tx.put(&self.table, pointer, None);
+        }
+        // An offline family can outlive its session, whose item it still
+        // needs: PostgreSQL keeps sessions, and a family goes with its own.
+        if session
+            .opt_int(TTL)?
+            .is_some_and(|ttl| ttl < garbage_at.timestamp())
+        {
+            let keep = Expr::new("SET #ttl = :ttl")
+                .name("#ttl", TTL)
+                .value(":ttl", garbage_at.timestamp());
+            let key = session_key(new.session_id);
+            tx.update(&self.table, key, keep, Some(Expr::exists()));
+        }
+        self.table
+            .commit(tx)
+            .await
+            .map_err(|e| e.unexpected("the refresh token is taken"))?;
+        Ok(family)
+    }
+
+    async fn exchange(
+        &self,
+        presented_hash: &str,
+        next_hash: &str,
+        idle_timeout: Duration,
+    ) -> Result<RefreshExchange, Error> {
+        self.use_token(presented_hash, Some(next_hash), idle_timeout, None)
+            .await
+    }
+
+    async fn renew(
+        &self,
+        presented_hash: &str,
+        idle_timeout: Duration,
+    ) -> Result<RefreshExchange, Error> {
+        self.use_token(presented_hash, None, idle_timeout, None)
+            .await
+    }
+
+    async fn inspect(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<(FamilyStatus, RefreshTokenRecord)>, Error> {
+        match self.inspected(token_hash).await? {
+            Some((token, family)) => Ok(Some((family.status, token_from(&token)?))),
+            None => Ok(None),
+        }
+    }
+
+    async fn family_status(&self, family_id: Uuid) -> Result<Option<FamilyStatus>, Error> {
+        Ok(load(&self.table, family_id).await?.map(|f| f.status))
+    }
+
+    async fn revoke_family(
+        &self,
+        family_id: Uuid,
+        reason: FamilyRevocationReason,
+    ) -> Result<bool, Error> {
+        // It may be revoked with its session or client, and not stamped yet.
+        match load(&self.table, family_id).await? {
+            Some(family) if family.status.family.revoked_at.is_none() => {
+                revoke_one(&self.table, family_id, reason, now()).await
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn revoke_families_for_session(
+        &self,
+        session_id: Uuid,
+        reason: FamilyRevocationReason,
+    ) -> Result<u64, Error> {
+        revoke_all(&self.table, Scope::Session(session_id), reason).await
+    }
+}
+
+/// Deny `jti` until `expires_at`; `false` when it is denied already.
+pub(crate) async fn deny(
+    table: &Table,
+    jti: Uuid,
+    org_id: Uuid,
+    expires_at: DateTime<Utc>,
+) -> Result<bool, Error> {
+    put_once(table, denied_item(jti, org_id, expires_at), Expr::absent()).await
+}
+
+pub(crate) fn denied_item(jti: Uuid, org_id: Uuid, expires_at: DateTime<Utc>) -> Item {
+    Item::new(denied_key(jti), "denied_token")
+        .with("org_id", org_id)
+        .with("expires_at", expires_at)
+        .with_ttl(expires_at + Duration::hours(1))
+}
+
+#[async_trait]
+impl AccessTokenDenylist for DynamoRefreshTokenStore {
+    async fn deny(&self, jti: Uuid, org_id: Uuid, expires_at: DateTime<Utc>) -> Result<(), Error> {
+        if !org_is_live(&self.table, org_id).await? {
+            return Err(Error::Database(
+                "the organization does not exist".to_string(),
+            ));
+        }
+        deny(&self.table, jti, org_id, expires_at).await?;
+        Ok(())
+    }
+
+    async fn is_denied(&self, jti: Uuid) -> Result<bool, Error> {
+        Ok(self.table.get(denied_key(jti)).await?.is_some())
+    }
+
+    /// DynamoDB deletes them.
+    async fn purge_expired(&self, _now: DateTime<Utc>) -> Result<u64, Error> {
+        Ok(0)
+    }
+}
+
+#[async_trait]
+impl RefreshTokenStorage for DynamoRefreshTokenStore {
+    async fn revoke_families_for_client(&self, client_id: &str) -> Result<u64, Error> {
+        let scope = Scope::Client(hashed(&[client_id]));
+        revoke_all(&self.table, scope, FamilyRevocationReason::Revoked).await
+    }
+
+    async fn client_org(&self, client_id: Uuid) -> Result<Option<Uuid>, Error> {
+        let client = self.table.get(api_key(client_id)).await?;
+        let client = in_live_org(&self.table, client).await?;
+        client.map(|c| c.uuid("org_id")).transpose()
+    }
+
+    async fn inspect_bound(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<InspectedRefreshToken>, Error> {
+        let Some((token, family)) = self.inspected(token_hash).await? else {
+            return Ok(None);
+        };
+        let bound = |name: &str| -> Result<Option<String>, Error> {
+            Ok(family.item.opt_str(name)?.map(str::to_string))
+        };
+        Ok(Some(InspectedRefreshToken {
+            token: token_from(&token)?,
+            dpop_jkt: bound("dpop_jkt")?,
+            tls_x5t_s256: bound("tls_x5t_s256")?,
+            status: family.status,
+        }))
+    }
+
+    async fn exchange_recording(
+        &self,
+        presented_hash: &str,
+        next_hash: &str,
+        idle_timeout: Duration,
+        audit: Option<NewAuditEvent>,
+    ) -> Result<RefreshExchange, Error> {
+        self.use_token(presented_hash, Some(next_hash), idle_timeout, audit)
+            .await
+    }
+
+    async fn renew_recording(
+        &self,
+        presented_hash: &str,
+        idle_timeout: Duration,
+        audit: Option<NewAuditEvent>,
+    ) -> Result<RefreshExchange, Error> {
+        self.use_token(presented_hash, None, idle_timeout, audit)
+            .await
+    }
+}

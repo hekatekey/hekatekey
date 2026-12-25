@@ -22,6 +22,7 @@ base64 = { workspace = true }
 chrono = { workspace = true }
 futures-util = { workspace = true, features = ["alloc"] }
 rand_core = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }

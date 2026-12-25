@@ -109,7 +109,8 @@ as not found.
 | Organizations of a user | `USER#<user>` | `ORG#<org>` |
 | Password reset (+ pointer by token hash, + `USER#` pointer) | `RESET#<id>` | `META` |
 | The newest password reset, the only one that can be pending | `USER#<user>` | `LATESTRESET` |
-| Consent | `USER#<user>` | `CONSENT#<org>#<h(client)>` |
+| Consent (+ `ORG#` pointer) | `USER#<user>` | `CONSENT#<org>#<h(client)>` |
+| Federated identity | `ORG#<org>` | `FEDERATED#<h(issuer, subject)>` |
 
 Password hashes and TOTP secrets are separate items, so no profile query can
 return them.
@@ -122,7 +123,8 @@ return them.
 | Session pointers | `USER#<user>` and `ORG#<org>` | `SESSION#<id>` and `SESSION#<user>#<id>` | yes |
 | Clients granted in a session | `SESSION#<id>` | `CLIENT#<h(client)>` | yes |
 | Refresh family | `FAMILY#<id>` | `META` | yes |
-| Family pointers | `SESSION#<id>` | `FAMILY#<id>` | yes |
+| Family pointers | `SESSION#<id>` and `CLIENTFAMILIES#<h(client)>#<shard>` | `FAMILY#<id>` | yes |
+| Epoch of a client's families | `CLIENTFAMILIES#<h(client)>` | `META` | |
 | Refresh token | `RT#<hash>` | `META` | yes |
 | Denied access token | `DENY#<jti>` | `META` | yes |
 | Token lineage | `LINEAGE#<parent jti>` | `<jti>` | yes |
@@ -135,10 +137,11 @@ return them.
 | JWT / DPoP replay marker | `SEEN#<h(namespace, jti)>` | `META` | yes |
 | Rate limit window | `RL#<h(key)>` | `<window start>` | yes |
 | API key client (+ `ORG#` pointer) | `APIKEY#<id>` | `META` | |
-| OAuth client (+ `ORG#` pointer) | `CLIENT#<h(id)>` | `META`, `SECRET`, `POLICY`, `USAGE` | |
+| OAuth client (+ `ORG#` pointer, + pointer by registration token) | `CLIENT#<h(id)>` | `META`, `SECRET`, `AGENT`, `POLICY` | |
+| Initial access token (+ pointer by hash) | `ORG#<org>` | `IAT#<id>` | |
 | Agent (+ pointer by client) | `ORG#<org>` | `AGENT#<id>` | |
-| Resource server | `RESOURCE#<h(uri)>` | `GLOBAL` or `ORG#<org>` | |
-| Signing key / active key per algorithm | `KEYS` | `KEY#<kid>` / `ACTIVE#<alg>` | |
+| Resource server (+ pointer in `ORG#` or `RESOURCES`) | `RESOURCE#<h(uri)>` | `GLOBAL` or `ORG#<org>` | |
+| Signing key, public / active key per algorithm, the only one with a private half / revision | `KEYS` | `KEY#<kid>` / `ACTIVE#<alg>` / `META` | |
 
 ### Provisioning, events and deployment
 
@@ -195,7 +198,7 @@ still names this owner) and puts the new one, in one transaction.
 | SCIM `userName` per organization | organization and PRECIS key |
 | SCIM group name per organization | organization and lowercased name |
 | Custom domain | host name |
-| Device user code | user code; may be replaced once expired |
+| Device user code | user code; may be replaced a day after it expired, when PostgreSQL deletes the row |
 
 One correction to the issue's list: email is unique across the deployment, not
 per organization. An account is global and may belong to many organizations.
@@ -245,17 +248,22 @@ which rule was broken is read from an answer without one.
 1. Read the token, then its family and session, all strongly consistent.
 2. Run `evaluate_refresh`, the same function PostgreSQL uses.
 3. To rotate, in one transaction:
-   - mark the presented token used, if it is unused, recording `next_hash`;
+   - mark the presented token used, if it is unused;
    - put the new token, if absent;
    - check that the family is not revoked;
-   - check that the session is not revoked;
    - put the audit event.
 4. If a condition failed, start again from 1. The loser of a race now reads a
    used token, and `evaluate_refresh` reports reuse and revokes the family.
 
-If the response to step 3 is lost, the re-read finds the token used *with our
-own `next_hash`*. That is our own success, not reuse, and is returned as such.
-Without this check, a network timeout would sign the user out.
+If the response to step 3 is lost, the SDK sends the transaction again with the
+same `ClientRequestToken`, and DynamoDB answers as it did the first time
+instead of finding the token used. Without this, a network timeout would sign
+the user out. Other changes that happen once, such as consuming a code, are
+one-action transactions for the same reason.
+
+The session is not a condition of step 3. If it ends meanwhile, the result is
+that of a refresh just before it ended: the new token is refused when used,
+and an access token carrying `sid` is not accepted.
 
 ## 5. Revocation and the kill switch
 
@@ -291,8 +299,8 @@ Where PostgreSQL updates many rows, this backend adds a counter to the parent:
 | Revoke all sessions of a user | `session_epoch` on the user |
 | ... of a user in an organization | `session_epoch` on the activity item |
 | ... of an organization | `session_epoch` on the organization |
-| Revoke a session's families | `families_revoked` on the session (offline families have their own) |
-| Revoke a client's families | `family_epoch` on the client |
+| Revoke a session's families | `family_epoch` on the session; offline families ignore it |
+| Revoke a client's families | `family_epoch` on an item of its own: a client known by its metadata document has no other |
 
 A session stores the three epochs, read just before it is created. `get_session`
 reads the parents and reports the session as revoked if an epoch has moved. So
@@ -314,8 +322,8 @@ walk ends, so a worker finishes a walk that was interrupted.
 `BatchGetItem` of its parents.
 
 `revoke_descendants` (RFC 8693 lineage) walks `LINEAGE#` before returning, as
-PostgreSQL's recursive query does. Recording a new exchange also checks that
-the parent is not denied, so a token exchanged during the walk cannot escape.
+PostgreSQL's recursive query does. On both backends, a token whose exchange is
+recorded while its parent is being revoked can be missed by the walk.
 
 ### Cascading deletes
 
@@ -325,6 +333,9 @@ There are no foreign keys. Deleting an organization, user or client:
    sentinels, and adds a `work` item. The parent now reads as not found.
 2. Deletes the children in batches, in the same call when it can. A worker
    finishes whatever is left.
+
+An OAuth client has few children (secret, registration token, agent), so it is
+deleted with them in one transaction, without a tombstone.
 
 Until step 2 ends, children can exist without a parent. So a read of a child
 whose parent matters also reads the parent, and listings drop entries whose
@@ -514,7 +525,9 @@ Each step is a pull request that leaves `main` working.
 4. **OAuth and agents:** clients, keys, codes, consent, PAR, device, CIBA,
    refresh, lineage, agents, kill switch.
 5. **SCIM and Shared Signals.**
-6. **Server and command line:** `Storage` for DynamoDB, `init`, `serve`,
+6. **Server and command line:** the stores only the server uses (OpenID Connect
+   interactions and policies, logout, hosted UI, settings, seal), `Storage` for
+   DynamoDB, `init`, `serve`,
    `work --once`, end-to-end tests on both backends, operator documentation.
 7. **Keycloak on DynamoDB:** its item types (roles, composites, scopes, realm
    documents), `KeycloakStore`, and `import-keycloak`.

@@ -1,9 +1,9 @@
 //! Real-Postgres proof of OAuth client storage: clients scoped to their
 //! organization, metadata replaced (not merged) on update, secrets and
 //! their sealed copies, registration access token rotation, deletion
-//! cascading to every credential, the abandoned-registration sweep,
-//! single-use initial access tokens under concurrency, the JWT replay
-//! cache, federated identity links and the pairwise salt. Skipped when
+//! cascading to every credential, the abandoned-registration sweep and the
+//! JWT replay cache. What every backend must do is in `contract_e2e.rs`; this
+//! is what needs SQL or counts purged rows. Skipped when
 //! `HEKATEKEY_TEST_DATABASE_URL` isn't set.
 
 use std::str::FromStr;
@@ -13,12 +13,8 @@ use hekatekey_identity::oauth_client::{
     generate_client_id, ClientMetadata, ClientSource, NewOAuthClient, OAuthClientStore,
 };
 use hekatekey_identity::org_store::OrganizationStore;
-use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::signing_key::SealedPrivateKey;
-use hekatekey_postgres::{
-    PgFederatedIdentityStore, PgInitialAccessTokenStore, PgJwtReplayStore, PgOAuthClientStore,
-    PgOrganizationStore, PgSubjectSaltStore,
-};
+use hekatekey_postgres::{PgJwtReplayStore, PgOAuthClientStore, PgOrganizationStore};
 use serde_json::json;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
@@ -249,64 +245,6 @@ async fn clients_round_trip_and_deletion_removes_every_credential() {
     db.cleanup().await;
 }
 
-#[tokio::test]
-async fn initial_access_tokens_are_counted_atomically() {
-    let Some((pool, db)) = isolated_pool("oauth_iat").await else {
-        return;
-    };
-    let org = PgOrganizationStore::new(pool.clone())
-        .create_organization("Acme")
-        .await
-        .unwrap();
-    let tokens = PgInitialAccessTokenStore::new(pool.clone());
-    tokens
-        .create(
-            org.org_id,
-            "single",
-            Utc::now() + Duration::hours(1),
-            Some(1),
-            None,
-        )
-        .await
-        .unwrap();
-    let (a, b) = tokio::join!(tokens.consume("single"), tokens.consume("single"));
-    let successes = [a.unwrap(), b.unwrap()]
-        .into_iter()
-        .filter(Option::is_some)
-        .count();
-    assert_eq!(successes, 1);
-    tokens
-        .create(
-            org.org_id,
-            "expired",
-            Utc::now() - Duration::seconds(1),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(tokens.consume("expired").await.unwrap(), None);
-    let many = tokens
-        .create(
-            org.org_id,
-            "many",
-            Utc::now() + Duration::hours(1),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(tokens.consume("many").await.unwrap(), Some(org.org_id));
-    assert_eq!(tokens.consume("many").await.unwrap(), Some(org.org_id));
-    assert!(tokens.revoke(org.org_id, many.token_id).await.unwrap());
-    assert_eq!(tokens.consume("many").await.unwrap(), None);
-    assert!(!tokens.revoke(Uuid::now_v7(), many.token_id).await.unwrap());
-    assert_eq!(tokens.list(org.org_id).await.unwrap().len(), 3);
-    assert_eq!(tokens.consume("unknown").await.unwrap(), None);
-    pool.close().await;
-    db.cleanup().await;
-}
-
 // req: rfc7523-3-m
 #[tokio::test]
 async fn a_jti_is_accepted_once_until_it_expires() {
@@ -336,68 +274,6 @@ async fn a_jti_is_accepted_once_until_it_expires() {
         .await
         .unwrap());
     assert_eq!(replay.purge_expired(Utc::now()).await.unwrap(), 1);
-    pool.close().await;
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn federated_links_and_the_pairwise_salt() {
-    let Some((pool, db)) = isolated_pool("oauth_federation").await else {
-        return;
-    };
-    let orgs = PgOrganizationStore::new(pool.clone());
-    let org = orgs.create_organization("Acme").await.unwrap();
-    let user = orgs
-        .upsert_user(Uuid::now_v7(), "Ada@Example.com", None)
-        .await
-        .unwrap();
-    orgs.add_member(org.org_id, user.user_id, Role::Member, MemberStatus::Active)
-        .await
-        .unwrap();
-    let links = PgFederatedIdentityStore::new(pool.clone());
-    assert_eq!(
-        links
-            .member_by_email(org.org_id, "ada@example.com")
-            .await
-            .unwrap(),
-        Some(user.user_id)
-    );
-    assert_eq!(
-        links
-            .member_by_email(Uuid::now_v7(), "ada@example.com")
-            .await
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        links.find(org.org_id, "https://idp", "s1").await.unwrap(),
-        None
-    );
-    assert_eq!(
-        links
-            .link(org.org_id, "https://idp", "s1", user.user_id)
-            .await
-            .unwrap(),
-        user.user_id
-    );
-    assert_eq!(
-        links.find(org.org_id, "https://idp", "s1").await.unwrap(),
-        Some(user.user_id)
-    );
-    // A second link attempt keeps the first user.
-    assert_eq!(
-        links
-            .link(org.org_id, "https://idp", "s1", Uuid::now_v7())
-            .await
-            .unwrap(),
-        user.user_id
-    );
-
-    let salts = PgSubjectSaltStore::new(pool.clone());
-    let first = salts.get_or_create(&[1u8; 32]).await.unwrap();
-    let again = salts.get_or_create(&[2u8; 32]).await.unwrap();
-    assert_eq!(first, vec![1u8; 32]);
-    assert_eq!(again, first);
     pool.close().await;
     db.cleanup().await;
 }
