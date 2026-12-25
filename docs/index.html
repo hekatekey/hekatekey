@@ -428,8 +428,20 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
 .bench-table td.pqc { color: var(--ty-tessera); font-weight: 700; }
 .bench-table td.note { color: var(--ty-ink-2); font-size: 12.2px; }
 .bench-table code { font-family: var(--ty-font-mono); font-size: 12px; color: var(--ty-ink); font-weight: 600; }
-.bench-callout { margin-top: 14px; padding: 14px 16px; border: 1px solid var(--ty-line); border-left: 3px solid var(--ty-tessera); border-radius: var(--ty-radius); background: var(--ty-surface-raised); font-size: 13px; line-height: 1.55; color: var(--ty-ink-2); }
-.bench-callout strong { color: var(--ty-ink); }
+.bench-callout { margin-top: 16px; padding: 16px 18px; border: 1px solid var(--ty-line); border-left: 3px solid var(--ty-tessera); border-radius: var(--ty-radius); background: var(--ty-surface-raised); display: grid; gap: 11px; }
+.bench-callout-hd { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-family: var(--ty-font-mono); font-size: 11px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--ty-ink-3); }
+.bench-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+.bench-pill { display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px; border: 1px solid var(--ty-line); border-radius: 999px; background: var(--ty-surface); font-size: 12.2px; line-height: 1.3; color: var(--ty-ink-2); }
+.bench-pill svg { width: 14px; height: 14px; flex: 0 0 auto; color: var(--ty-ink-3); }
+.bench-pill strong { color: var(--ty-ink); font-weight: 600; }
+.bench-pill code { font-family: var(--ty-font-mono); font-size: 11.4px; color: var(--ty-ink); font-weight: 600; }
+.bench-pill .bp-sep { color: var(--ty-line-strong); }
+.bench-pill.ok { border-color: rgb(21 94 56 / 0.28); background: var(--ty-ok-soft); }
+.bench-pill.ok svg, .bench-pill.ok strong { color: var(--ty-ok); }
+.bench-pill.gold { border-color: rgb(165 119 34 / 0.34); background: var(--ty-tessera-soft); }
+.bench-pill.gold svg, .bench-pill.gold strong { color: var(--ty-tessera); }
+.bench-pill.brand { border-color: rgb(31 63 143 / 0.28); background: var(--ty-brand-soft); }
+.bench-pill.brand svg, .bench-pill.brand strong { color: var(--ty-brand); }
 .bench-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 18px; }
 .bchart { border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface-raised); padding: 18px 20px; display: grid; gap: 14px; align-content: start; }
 .bchart-hd { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px; }
@@ -1342,8 +1354,33 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
           </table>
         </div>
 
-        <div class="bench-callout" data-i18n="bench.aws.callout">
-          <strong>Setup &amp; Firecracker lifecycle:</strong> Same ARM64 Graviton Lambda MicroVM (server pinned to 2 vCPUs via taskset, k6 v2.4.0 on 6 vCPUs) over private Lambda Core VPC Egress Connector to Amazon Aurora Serverless v2 (PostgreSQL 17.12, 0.5–8.0 ACU, sslmode=require). Firecracker suspend→resume to HTTP 200 measured <strong>2.19 s</strong> (HekateKey) vs initial boot with DB migrations <strong>1.27 s</strong> vs <strong>20.3 s</strong> (Keycloak).
+        <div class="bench-callout">
+          <div class="bench-callout-hd">
+            <span data-i18n="bench.aws.setup_hd">Setup &amp; Firecracker Lifecycle</span>
+            <span>AWS us-east-1</span>
+          </div>
+          <div class="bench-pills">
+            <span class="bench-pill">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+              <strong>ARM64 Graviton MicroVM</strong><span class="bp-sep">·</span><span>2 vCPU server / 6 vCPU <code>k6 v2.4.0</code> (<code>taskset</code>)</span>
+            </span>
+            <span class="bench-pill">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <strong>Private VPC Egress</strong><span class="bp-sep">·</span><span>Lambda Core · <code>sslmode=require</code></span>
+            </span>
+            <span class="bench-pill">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/></svg>
+              <strong>Aurora Serverless v2</strong><span class="bp-sep">·</span><span>PostgreSQL 17.12 · 0.5–8.0 ACU</span>
+            </span>
+            <span class="bench-pill ok">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              <span>Firecracker Suspend → Resume</span><span class="bp-sep">·</span><strong>2.19 s</strong><span>(HTTP 200)</span>
+            </span>
+            <span class="bench-pill gold">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+              <span>Initial boot + migrations</span><span class="bp-sep">·</span><strong>1.27 s</strong><span>vs 20.3 s Keycloak</span>
+            </span>
+          </div>
         </div>
       </div>
 
@@ -1446,8 +1483,25 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
           </table>
         </div>
 
-        <div class="bench-callout" data-i18n="bench.web.callout">
-          <strong>Key AWS serverless finding:</strong> AWS Lambda MicroVM’s native <code>HTTP_INGRESS</code> connector enforces a ~41 req/s per-MicroVM rate limit (HTTP 429 — built for per-session agent sandboxes). For high-throughput public IdP traffic with true scale-to-zero and zero API Gateway, deploy HekateKey on <strong>AWS Lambda Web Functions</strong> (up to 10,000 req/s per endpoint, 200 ARM64 vCPUs).
+        <div class="bench-callout">
+          <div class="bench-callout-hd">
+            <span data-i18n="bench.web.setup_hd">Key AWS Serverless Finding</span>
+            <span>HTTP_INGRESS vs aws lambda-web</span>
+          </div>
+          <div class="bench-pills">
+            <span class="bench-pill">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+              <strong>MicroVM <code>HTTP_INGRESS</code></strong><span class="bp-sep">·</span><span>~41 req/s cap (HTTP 429 · per-session sandboxes)</span>
+            </span>
+            <span class="bench-pill brand">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+              <strong>AWS Lambda Web Functions</strong><span class="bp-sep">·</span><span>10,000 req/s · 200 ARM64 vCPUs · zero API Gateway</span>
+            </span>
+            <span class="bench-pill ok">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              <strong>Native Rust binary</strong><span class="bp-sep">·</span><span>Direct <code>AWS_LAMBDA_HTTP_ENDPOINT</code> · true scale-to-zero</span>
+            </span>
+          </div>
         </div>
       </div>
 
@@ -1523,7 +1577,28 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
         </div>
 
         <div class="bench-callout">
-          <strong>Local Docker highlights (2 CPUs / 2 GiB + local PostgreSQL 17):</strong> Introspection @ 64 VUs: <strong>3,404 req/s (+46%)</strong> · Discovery @ 64 VUs: <strong>28,945 req/s (+49%)</strong> · UserInfo @ 64 VUs: <strong>4,651 req/s (+71%)</strong> · Steady RSS: <strong>37 MiB</strong> vs <strong>1,006 MiB</strong> Keycloak 26.8.4.
+          <div class="bench-callout-hd">
+            <span data-i18n="bench.docker.setup_hd">Local Docker Highlights</span>
+            <span>2 CPUs / 2 GiB + PostgreSQL 17</span>
+          </div>
+          <div class="bench-pills">
+            <span class="bench-pill ok">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              <span>Introspection @ 64 VUs</span><span class="bp-sep">·</span><strong>3,404 req/s (+46%)</strong>
+            </span>
+            <span class="bench-pill ok">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              <span>Discovery @ 64 VUs</span><span class="bp-sep">·</span><strong>28,945 req/s (+49%)</strong>
+            </span>
+            <span class="bench-pill ok">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              <span>UserInfo @ 64 VUs</span><span class="bp-sep">·</span><strong>4,651 req/s (+71%)</strong>
+            </span>
+            <span class="bench-pill gold">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/></svg>
+              <span>Steady RSS</span><span class="bp-sep">·</span><strong>37 MiB</strong><span>vs 1,006 MiB Keycloak 26.8.4</span>
+            </span>
+          </div>
         </div>
       </div>
 
