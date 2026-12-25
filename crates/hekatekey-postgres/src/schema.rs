@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
-use sqlx::{Connection, PgPool, Row};
+use sqlx::{PgPool, Row};
 
 pub const MIGRATIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS hekatekey_organizations (
@@ -1022,23 +1022,19 @@ pub async fn applied_migrations(pool: &PgPool) -> Result<Vec<AppliedMigration>, 
 /// SHA-256 checksum in `hekatekey_schema_migrations`. Safe to call repeatedly,
 /// including concurrently from multiple processes at once — an advisory lock
 /// serializes callers around the DDL (a fresh database with several instances
-/// starting at once is the case this matters for). Warm restarts skip bundles
-/// whose recorded checksum already matches.
+/// starting at once is the case this matters for). Everything runs in one
+/// transaction that holds the lock: it ends with the transaction, also behind
+/// a pooler that hands each transaction another connection, and a failure
+/// leaves the schema as it was. Warm restarts skip bundles whose recorded
+/// checksum already matches.
 pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    sqlx::query("SELECT pg_advisory_lock($1)")
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(MIGRATION_LOCK_KEY)
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await?;
-
-    let result = run_statements(&mut conn).await;
-
-    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(MIGRATION_LOCK_KEY)
-        .execute(&mut *conn)
-        .await;
-
-    result
+    run_statements(&mut tx).await?;
+    tx.commit().await
 }
 
 async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
@@ -1074,7 +1070,6 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
             continue;
         }
 
-        let mut tx = conn.begin().await?;
         let without_comments: String = migration
             .sql
             .lines()
@@ -1086,7 +1081,7 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
             if statement.is_empty() {
                 continue;
             }
-            sqlx::query(statement).execute(&mut *tx).await?;
+            sqlx::query(statement).execute(&mut *conn).await?;
         }
 
         sqlx::query(
@@ -1100,10 +1095,8 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
         .bind(migration.version)
         .bind(migration.description)
         .bind(&checksum)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-
-        tx.commit().await?;
         tracing::info!(
             version = migration.version,
             description = migration.description,
@@ -1133,7 +1126,6 @@ async fn backfill_legacy_resources(conn: &mut sqlx::PgConnection) -> Result<(), 
         return Ok(());
     }
 
-    let mut tx = conn.begin().await?;
     sqlx::query(
         "INSERT INTO hekatekey_resources (resource_id, resource, org_id, name, created_at) \
          SELECT gen_random_uuid(), entry.value, NULL, left(entry.value, 120), now() \
@@ -1146,7 +1138,7 @@ async fn backfill_legacy_resources(conn: &mut sqlx::PgConnection) -> Result<(), 
          WHERE s.id = 'global' \
          ON CONFLICT DO NOTHING",
     )
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
 
     sqlx::query(
@@ -1155,10 +1147,8 @@ async fn backfill_legacy_resources(conn: &mut sqlx::PgConnection) -> Result<(), 
          WHERE id = 'global' AND jsonb_typeof(document -> 'tokens') = 'object' \
            AND (document -> 'tokens') ? 'resources'",
     )
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
-
-    tx.commit().await?;
     Ok(())
 }
 
