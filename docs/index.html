@@ -278,13 +278,51 @@ h1, h2, h3, .brand { font-family: var(--ty-font-display); }
 .section-hd p { margin: 0; font-size: 16.5px; color: var(--ty-ink-2); line-height: 1.6; }
 
 /* Section 2: Problem & Moat */
-.idea-grid { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 56px; align-items: start; }
-.idea-statement { font-family: var(--ty-font-display); font-size: clamp(22px, 2.4vw, 28px); line-height: 1.28; letter-spacing: -0.02em; color: var(--ty-ink); margin: 0 0 20px; font-weight: 600; }
-.idea-note { margin: 0; font-size: 15.5px; line-height: 1.68; color: var(--ty-ink-2); }
-.contrast-list { border-top: 1px solid var(--ty-line-strong); }
-.contrast-row { display: grid; grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.38fr); gap: 24px; padding: 20px 0; border-bottom: 1px solid var(--ty-line); align-items: baseline; }
-.contrast-k { font-size: 14.5px; font-weight: 700; color: var(--ty-ink); }
-.contrast-v { font-size: 14.8px; color: var(--ty-ink-2); line-height: 1.58; }
+.idea-grid { display: grid; grid-template-columns: minmax(0, 5.2fr) minmax(0, 6.8fr); gap: 40px; align-items: stretch; }
+.idea-lead { display: flex; flex-direction: column; gap: 18px; }
+.idea-statement { font-family: var(--ty-font-display); font-size: clamp(23px, 2.45vw, 30px); line-height: 1.22; letter-spacing: -0.022em; color: var(--ty-ink); margin: 0; font-weight: 700; }
+.idea-note { margin: 0; font-size: 15.2px; line-height: 1.65; color: var(--ty-ink-2); }
+
+/* Visual Containment & Trust Chain Diagram */
+.prob-diagram { margin-top: auto; border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface-raised); padding: 18px; box-shadow: var(--ty-shadow); display: grid; gap: 12px; }
+.pd-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-family: var(--ty-font-mono); font-size: 10.6px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--ty-ink-3); }
+.pd-badge { padding: 2.5px 8px; border-radius: 999px; background: var(--ty-ok-soft); color: var(--ty-ok); font-size: 10.2px; }
+.pd-chain { position: relative; display: grid; gap: 8px; padding-left: 18px; }
+.pd-chain::before { content: ""; position: absolute; left: 6px; top: 14px; bottom: 14px; width: 2px; background: linear-gradient(to bottom, var(--ty-brand), var(--ty-tessera), var(--ty-ok)); border-radius: 2px; opacity: 0.65; }
+.pd-node { position: relative; border: 1px solid var(--ty-line); border-radius: 8px; background: var(--ty-surface); padding: 10px 12px; display: grid; gap: 5px; }
+.pd-node::before { content: ""; position: absolute; left: -16px; top: 15px; width: 10px; height: 10px; border-radius: 999px; background: var(--ty-brand); border: 2px solid var(--ty-surface-raised); }
+.pd-node.tier2 { margin-left: 10px; }
+.pd-node.tier2::before { left: -26px; background: var(--ty-tessera); }
+.pd-node.tier3 { margin-left: 20px; border-color: rgb(21 94 56 / 0.30); background: var(--ty-ok-soft); }
+.pd-node.tier3::before { left: -36px; background: var(--ty-ok); }
+.pd-node-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.pd-role { font-size: 12.6px; font-weight: 700; color: var(--ty-ink); display: inline-flex; align-items: center; gap: 6px; }
+.pd-role svg { width: 13.5px; height: 13.5px; color: var(--ty-ink-3); flex: none; }
+.pd-node.tier3 .pd-role svg { color: var(--ty-ok); }
+.pd-who { font-family: var(--ty-font-mono); font-size: 11px; color: var(--ty-ink-3); }
+.pd-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.pd-tag { font-family: var(--ty-font-mono); font-size: 10.5px; padding: 2px 7px; border-radius: 5px; background: var(--ty-paper-tint); color: var(--ty-ink-2); }
+.pd-tag.narrow { background: var(--ty-surface-raised); color: var(--ty-ok); border: 1px solid rgb(21 94 56 / 0.25); font-weight: 600; }
+.pd-tag.blocked { background: var(--ty-err-soft); color: var(--ty-err); text-decoration: line-through; opacity: 0.9; }
+.pd-cutoff { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; border-radius: 7px; border: 1px solid rgb(156 43 33 / 0.26); background: var(--ty-err-soft); font-size: 11.8px; color: var(--ty-err); font-weight: 600; }
+.pd-cutoff span { display: inline-flex; align-items: center; gap: 6px; }
+.pd-cutoff svg { width: 14px; height: 14px; flex: none; }
+.pd-cutoff code { font-family: var(--ty-font-mono); font-size: 10.6px; padding: 2px 6px; border-radius: 4px; background: var(--ty-surface-raised); color: var(--ty-err); }
+
+/* Right 2x2 Feature Cards */
+.prob-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-content: stretch; }
+.prob-card { border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface-raised); padding: 20px 20px 18px; display: flex; flex-direction: column; gap: 10px; }
+.prob-ico { width: 32px; height: 32px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; background: var(--ty-paper-tint); color: var(--ty-brand); border: 1px solid var(--ty-line); }
+.prob-ico.gold { background: var(--ty-tessera-soft); color: var(--ty-tessera); border-color: rgb(165 119 34 / 0.28); }
+.prob-ico.ok { background: var(--ty-ok-soft); color: var(--ty-ok); border-color: rgb(21 94 56 / 0.24); }
+.prob-ico.err { background: var(--ty-err-soft); color: var(--ty-err); border-color: rgb(156 43 33 / 0.24); }
+.prob-ico svg { width: 16px; height: 16px; }
+.prob-card h3 { margin: 0; font-size: 15.5px; font-weight: 700; line-height: 1.3; color: var(--ty-ink); letter-spacing: -0.01em; }
+.prob-card p { margin: 0; font-size: 14px; line-height: 1.6; color: var(--ty-ink-2); }
+.prob-spec { margin-top: auto; padding-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
+.prob-spec span { font-family: var(--ty-font-mono); font-size: 10.8px; padding: 3px 8px; border-radius: 999px; background: var(--ty-paper-tint); color: var(--ty-ink-3); font-weight: 600; }
+@media (max-width: 980px) { .idea-grid { grid-template-columns: 1fr; gap: 28px; } }
+@media (max-width: 640px) { .prob-cards { grid-template-columns: 1fr; } .pd-node.tier2 { margin-left: 6px; } .pd-node.tier3 { margin-left: 12px; } }
 
 /* Section 3: Comparison Matrix */
 .cmp-section { background: var(--ty-paper-tint); }
@@ -721,29 +759,88 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
   <!-- Section 2: Why Legacy IAM Breaks for AI Agents (#problem) -->
   <section class="section" id="problem">
     <div class="container idea-grid">
-      <div>
+      <div class="idea-lead">
         <span class="eyebrow" data-i18n="prob.eyebrow">Why legacy auth breaks for agents</span>
         <p class="idea-statement" data-i18n="prob.statement">Human IAM was built for browsers and passwords — not autonomous agents calling MCP servers at 3 AM.</p>
-        <p class="idea-note" data-i18n="prob.note">Teams shipping AI agents today either paste God-mode static API keys into prompts or pay punitive per-MAU/M2M fees to legacy IAM vendors that still cannot track delegation chains. HekateKey treats every AI agent as a first-class cryptographic principal.</p>
+        <p class="idea-note" data-i18n="prob.note">Teams shipping AI agents today either paste all-access static API keys into prompts or pay steep per-agent fees to legacy IAM platforms that cannot track delegation. HekateKey gives every agent its own cryptographic identity with a human owner and strict scope ceilings.</p>
+
+        <div class="prob-diagram" aria-label="HekateKey trust chain and blast-radius containment model">
+          <div class="pd-hd">
+            <span data-i18n="prob.diag_hd">Monotonic Trust &amp; Containment Model</span>
+            <span class="pd-badge" data-i18n="prob.diag_badge">Scopes only narrow</span>
+          </div>
+          <div class="pd-chain">
+            <div class="pd-node">
+              <div class="pd-node-top">
+                <span class="pd-role"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><span data-i18n="prob.d1">1. Human Sponsor</span></span>
+                <span class="pd-who">usr_ada · Active Member</span>
+              </div>
+              <div class="pd-tags">
+                <span class="pd-tag">SCIM / OIDC lifecycle</span>
+                <span class="pd-tag">Accountable owner</span>
+              </div>
+            </div>
+
+            <div class="pd-node tier2">
+              <div class="pd-node-top">
+                <span class="pd-role"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="10" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4"/></svg><span data-i18n="prob.d2">2. Primary Agent</span></span>
+                <span class="pd-who">agt_triage · DPoP</span>
+              </div>
+              <div class="pd-tags">
+                <span class="pd-tag">invoices:read</span>
+                <span class="pd-tag">refunds:create</span>
+                <span class="pd-tag blocked">admin:write</span>
+              </div>
+            </div>
+
+            <div class="pd-node tier3">
+              <div class="pd-node-top">
+                <span class="pd-role"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span data-i18n="prob.d3">3. Delegated Sub-Agent</span></span>
+                <span class="pd-who">agt_refund · RFC 8693</span>
+              </div>
+              <div class="pd-tags">
+                <span class="pd-tag narrow">invoices:read only</span>
+                <span class="pd-tag narrow">mcp.acme.com/billing</span>
+                <span class="pd-tag blocked">refunds:create</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="pd-cutoff">
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg><span data-i18n="prob.d4">Offboard sponsor or trigger kill switch — entire chain dies at once</span></span>
+            <code>CAEP · RISC</code>
+          </div>
+        </div>
       </div>
 
-      <div class="contrast-list">
-        <div class="contrast-row">
-          <div class="contrast-k" data-i18n="prob.c1k">Human sponsor, zero orphan bots</div>
-          <div class="contrast-v" data-i18n="prob.c1v">Every agent belongs to an active org member (sponsor_user_id). Suspend or offboard the employee via SCIM or OIDC and every agent they sponsor stops working immediately.</div>
-        </div>
-        <div class="contrast-row">
-          <div class="contrast-k" data-i18n="prob.c2k">Delegation, never silent impersonation</div>
-          <div class="contrast-v" data-i18n="prob.c2v">RFC 8693 token exchange records every hop (human → agent → sub-agent) in the nested act claim. Impersonation is refused by default, so MCP servers and APIs always know who authorized and who acted.</div>
-        </div>
-        <div class="contrast-row">
-          <div class="contrast-k" data-i18n="prob.c3k">Hard blast-radius ceilings against prompt injection</div>
-          <div class="contrast-v" data-i18n="prob.c3v">Scopes and target resources (allowed_scopes, allowed_resources) can only narrow, never widen. Even a prompt-injected agent cannot escalate scopes or pivot to an unauthorized MCP server.</div>
-        </div>
-        <div class="contrast-row">
-          <div class="contrast-k" data-i18n="prob.c4k">Zero static secrets + instant cascade kill switch</div>
-          <div class="contrast-v" data-i18n="prob.c4v">Agents authenticate with private_key_jwt + DPoP proof-of-possession by default (copied tokens are useless), expire on schedule, and die across every delegated chain in one call (disable_agent).</div>
-        </div>
+      <div class="prob-cards">
+        <article class="prob-card">
+          <div class="prob-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><polyline points="16 11 18 13 22 9"/></svg></div>
+          <h3 data-i18n="prob.c1k">Human sponsor, zero orphan bots</h3>
+          <p data-i18n="prob.c1v">Every agent is tied to an active team member. When an employee is suspended or offboarded through SCIM or OIDC, every agent they sponsor loses access automatically.</p>
+          <div class="prob-spec"><span>sponsor_user_id</span><span>SCIM · OIDC</span></div>
+        </article>
+
+        <article class="prob-card">
+          <div class="prob-ico gold"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg></div>
+          <h3 data-i18n="prob.c2k">Auditable delegation, never silent impersonation</h3>
+          <p data-i18n="prob.c2v">Each token exchange appends the caller to a nested actor chain while refusing silent impersonation by default. Downstream MCP servers and APIs always know both who authorized the task and which agent executed it.</p>
+          <div class="prob-spec"><span>RFC 8693</span><span>nested act claim</span></div>
+        </article>
+
+        <article class="prob-card">
+          <div class="prob-ico ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></div>
+          <h3 data-i18n="prob.c3k">Hard ceilings against prompt injection</h3>
+          <p data-i18n="prob.c3v">Permissions and target MCP resources can only narrow as work is delegated, never expand. Even a hijacked agent cannot escalate scopes or pivot to another service.</p>
+          <div class="prob-spec"><span>RFC 8707</span><span>monotonic ceiling</span></div>
+        </article>
+
+        <article class="prob-card">
+          <div class="prob-ico err"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg></div>
+          <h3 data-i18n="prob.c4k">No static secrets and an instant kill switch</h3>
+          <p data-i18n="prob.c4v">Agents authenticate with short-lived, sender-constrained keys so stolen tokens cannot be replayed. One API call permanently disables an agent and invalidates every token it delegated.</p>
+          <div class="prob-spec"><span>private_key_jwt</span><span>DPoP</span><span>kill switch</span></div>
+        </article>
       </div>
     </div>
   </section>
