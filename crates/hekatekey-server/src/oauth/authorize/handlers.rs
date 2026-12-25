@@ -123,6 +123,7 @@ pub(super) async fn start(
            ("code_challenge_method" = Option<String>, Query, description = "`S256`")),
     responses((status = 303, description = "To the client (code or error) or to a sign-in page"),
               (status = 400, description = "Error page: unknown client or redirect URI")))]
+#[tracing::instrument(skip_all, name = "oauth.authorize", fields(http.method = "GET"))]
 pub async fn authorize_get(
     State(state): State<HekatekeyState>,
     client_ctx: ClientContext,
@@ -139,6 +140,7 @@ pub async fn authorize_get(
     request_body(content = String, content_type = "application/x-www-form-urlencoded"),
     responses((status = 303, description = "To the client (code or error) or to a sign-in page"),
               (status = 400, description = "Error page: unknown client or redirect URI")))]
+#[tracing::instrument(skip_all, name = "oauth.authorize", fields(http.method = "POST"))]
 pub async fn authorize_post(
     State(state): State<HekatekeyState>,
     client_ctx: ClientContext,

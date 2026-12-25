@@ -4,8 +4,22 @@ use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
+use async_trait::async_trait;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_http::{
+    Bytes, HttpClient, HttpError, Request as OtelRequest, Response as OtelResponse,
+};
+use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig};
+use opentelemetry_sdk::propagation::TraceContextPropagator;
+use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+use opentelemetry_sdk::Resource;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+use crate::config::{self, TelemetrySection, DEFAULT_SAMPLE_RATIO, DEFAULT_SERVICE_NAME};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -158,12 +172,32 @@ pub struct OpenapiArgs {
 }
 
 pub async fn run(cli: Cli) -> ExitCode {
-    init_logging(&cli.log_level, cli.log_format);
     let result = match cli.command {
-        Command::Init(args) => crate::init::init(args).await,
-        Command::Serve(args) => crate::serve::serve(args).await,
-        Command::Openapi(args) => crate::openapi::openapi(args),
-        Command::ImportKeycloak(args) => crate::import_keycloak::import_keycloak(args).await,
+        Command::Serve(args) => match config::load(args.database.config.as_deref()) {
+            Ok((config_path, cfg)) => {
+                match init_logging(&cli.log_level, cli.log_format, cfg.telemetry.as_ref()) {
+                    Ok(guard) => {
+                        let res = crate::serve::serve_loaded(args, config_path, cfg).await;
+                        guard.shutdown();
+                        res
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        },
+        Command::Init(args) => {
+            let _guard = init_logging(&cli.log_level, cli.log_format, None);
+            crate::init::init(args).await
+        }
+        Command::Openapi(args) => {
+            let _guard = init_logging(&cli.log_level, cli.log_format, None);
+            crate::openapi::openapi(args)
+        }
+        Command::ImportKeycloak(args) => {
+            let _guard = init_logging(&cli.log_level, cli.log_format, None);
+            crate::import_keycloak::import_keycloak(args).await
+        }
     };
     match result {
         Ok(code) => code,
@@ -174,17 +208,171 @@ pub async fn run(cli: Cli) -> ExitCode {
     }
 }
 
-fn init_logging(level: &str, format: LogFormat) {
+/// Flushes and shuts down the OpenTelemetry tracer provider on graceful exit.
+pub struct TelemetryGuard {
+    provider: Option<SdkTracerProvider>,
+}
+
+impl TelemetryGuard {
+    pub fn shutdown(mut self) {
+        if let Some(provider) = self.provider.take() {
+            if let Err(e) = provider.shutdown() {
+                eprintln!("hekatekey: flushing OpenTelemetry spans: {e}");
+            }
+        }
+    }
+}
+
+impl Drop for TelemetryGuard {
+    fn drop(&mut self) {
+        if let Some(provider) = self.provider.take() {
+            let _ = provider.shutdown();
+        }
+    }
+}
+
+/// OTLP/HTTP transport backed by the workspace `reqwest::Client` (rustls over
+/// AWS-LC with post-quantum hybrid TLS 1.3; zero `ring` or `native-tls`).
+/// Runs requests on a captured Tokio runtime handle so it works cleanly from
+/// `BatchSpanProcessor`'s dedicated background thread.
+#[derive(Debug)]
+struct ReqwestOtlpClient {
+    client: reqwest::Client,
+    handle: tokio::runtime::Handle,
+}
+
+impl ReqwestOtlpClient {
+    fn new() -> Result<Self, String> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .user_agent(concat!("hekatekey/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| format!("building OTLP HTTP client: {e}"))?;
+        Ok(Self {
+            client,
+            handle: tokio::runtime::Handle::current(),
+        })
+    }
+}
+
+#[async_trait]
+impl HttpClient for ReqwestOtlpClient {
+    async fn send_bytes(
+        &self,
+        request: OtelRequest<Bytes>,
+    ) -> Result<OtelResponse<Bytes>, HttpError> {
+        let client = self.client.clone();
+        let (parts, body) = request.into_parts();
+        let handle = self.handle.clone();
+        handle
+            .spawn(async move {
+                let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())?;
+                let mut builder = client.request(method, parts.uri.to_string()).body(body);
+                for (name, value) in &parts.headers {
+                    builder = builder.header(name.as_str(), value.as_bytes());
+                }
+                let resp = builder.send().await?;
+                let status = http::StatusCode::from_u16(resp.status().as_u16())?;
+                let mut out = OtelResponse::builder().status(status);
+                for (name, value) in resp.headers() {
+                    if let (Ok(n), Ok(v)) = (
+                        http::header::HeaderName::from_bytes(name.as_str().as_bytes()),
+                        http::header::HeaderValue::from_bytes(value.as_bytes()),
+                    ) {
+                        out = out.header(n, v);
+                    }
+                }
+                let resp_bytes = resp.bytes().await?;
+                Ok::<_, HttpError>(out.body(resp_bytes)?)
+            })
+            .await
+            .map_err(|e| Box::new(e) as HttpError)?
+    }
+}
+
+fn build_tracer_provider(
+    telemetry: Option<&TelemetrySection>,
+) -> Result<SdkTracerProvider, String> {
+    let service_name = telemetry
+        .map(TelemetrySection::service_name)
+        .unwrap_or(DEFAULT_SERVICE_NAME)
+        .to_string();
+    let sample_ratio = telemetry
+        .map(TelemetrySection::sample_ratio)
+        .unwrap_or(DEFAULT_SAMPLE_RATIO);
+
+    // `builder_empty()` never reads `OTEL_RESOURCE_ATTRIBUTES` / `OTEL_SERVICE_NAME`.
+    let resource = Resource::builder_empty()
+        .with_service_name(service_name)
+        .build();
+    let sampler = Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(sample_ratio)));
+
+    let mut builder = SdkTracerProvider::builder()
+        .with_resource(resource)
+        .with_sampler(sampler);
+
+    if let Some(endpoint) = telemetry.and_then(|t| t.otlp_endpoint.as_deref()) {
+        let http_client = ReqwestOtlpClient::new()?;
+        let exporter = opentelemetry_otlp::SpanExporter::builder()
+            .with_http()
+            .with_http_client(http_client)
+            .with_endpoint(endpoint.to_string())
+            .with_protocol(Protocol::HttpBinary)
+            .build()
+            .map_err(|e| format!("configuring OTLP trace exporter: {e}"))?;
+        builder = builder.with_batch_exporter(exporter);
+    }
+
+    Ok(builder.build())
+}
+
+fn init_logging(
+    level: &str,
+    format: LogFormat,
+    telemetry: Option<&TelemetrySection>,
+) -> Result<TelemetryGuard, String> {
+    // Always install the W3C TraceContext propagator so `traceparent` /
+    // `tracestate` extraction & injection work with or without an OTLP collector.
+    opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+
+    let provider = build_tracer_provider(telemetry)?;
+    opentelemetry::global::set_tracer_provider(provider.clone());
+    let tracer = provider.tracer("hekatekey");
+    let otel_layer = tracing_opentelemetry::layer().with_tracer(tracer);
+
     // An explicit filter, never `EnvFilter::from_default_env`: logging is
     // configured by flags like everything else.
     let filter = tracing_subscriber::EnvFilter::try_new(level)
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let builder = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_ansi(std::io::stderr().is_terminal())
-        .with_writer(std::io::stderr);
-    let _ = match format {
-        LogFormat::Text => builder.try_init(),
-        LogFormat::Json => builder.json().try_init(),
-    };
+
+    let ansi = std::io::stderr().is_terminal();
+    match format {
+        LogFormat::Text => {
+            let fmt_layer = tracing_subscriber::fmt::layer()
+                .with_ansi(ansi)
+                .with_writer(std::io::stderr);
+            let _ = tracing_subscriber::registry()
+                .with(filter)
+                .with(otel_layer)
+                .with(fmt_layer)
+                .try_init();
+        }
+        LogFormat::Json => {
+            let fmt_layer = tracing_subscriber::fmt::layer()
+                .json()
+                .with_ansi(false)
+                .with_writer(std::io::stderr);
+            let _ = tracing_subscriber::registry()
+                .with(filter)
+                .with(otel_layer)
+                .with(fmt_layer)
+                .try_init();
+        }
+    }
+
+    Ok(TelemetryGuard {
+        provider: Some(provider),
+    })
 }

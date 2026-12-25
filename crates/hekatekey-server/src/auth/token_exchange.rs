@@ -169,6 +169,7 @@ fn agent_of(client: &TokenClient) -> Option<&Agent> {
 }
 
 /// The grant.
+#[tracing::instrument(skip_all, name = "oauth.token_exchange")]
 pub(crate) async fn grant(
     auth: &HekatekeyState,
     global: &TokenConfig,

@@ -1,0 +1,237 @@
+//! Enterprise observability end-to-end against PostgreSQL:
+//! - `X-Request-Id` auto-generation, preservation, and response echoing
+//! - W3C `traceparent` / `tracestate` header acceptance without error
+//! - `GET /metrics` Prometheus/OpenMetrics exposition with live counters,
+//!   histograms, normalized Axum route templates (no ID cardinality explosion),
+//!   token issuance, auth failures, agent kill switch, and DB pool gauges
+//! - `metrics_enabled = false` disabling `GET /metrics`
+//!
+//! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
+
+use hekatekey_server::telemetry::{OPENMETRICS_CONTENT_TYPE, REQUEST_ID_HEADER};
+use hekatekey_server::testing::oauth::*;
+use hekatekey_server::testing::{isolated_pool, spawn, spawn_with_routes};
+use opentelemetry_sdk::propagation::TraceContextPropagator;
+use serde_json::json;
+use uuid::Uuid;
+
+#[tokio::test]
+async fn request_id_auto_generated_preserved_and_echoed() {
+    let Some((pool, db)) = isolated_pool("obs_req_id").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let http = reqwest::Client::new();
+
+    // Absent X-Request-Id -> auto-generated UUIDv7 echoed in response.
+    let resp = http
+        .get(app.url("/.well-known/oauth-authorization-server"))
+        .send()
+        .await
+        .expect("discovery request");
+    assert_eq!(resp.status(), 200);
+    let generated = resp
+        .headers()
+        .get(REQUEST_ID_HEADER.as_str())
+        .expect("x-request-id header echoed")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let parsed = Uuid::parse_str(&generated).expect("generated x-request-id is a valid UUID");
+    assert_eq!(
+        parsed.get_version_num(),
+        7,
+        "generated request id is UUIDv7"
+    );
+
+    // Valid client X-Request-Id -> preserved verbatim.
+    let custom = "client-corr-01J9XYZ";
+    let resp = http
+        .get(app.url("/.well-known/oauth-authorization-server"))
+        .header("x-request-id", custom)
+        .send()
+        .await
+        .expect("discovery request with custom id");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()
+            .get(REQUEST_ID_HEADER.as_str())
+            .and_then(|v| v.to_str().ok()),
+        Some(custom)
+    );
+
+    // Invalid X-Request-Id (whitespace) -> replaced with fresh UUIDv7.
+    let resp = http
+        .get(app.url("/.well-known/oauth-authorization-server"))
+        .header("x-request-id", "bad id with spaces")
+        .send()
+        .await
+        .expect("discovery request with invalid id");
+    assert_eq!(resp.status(), 200);
+    let replaced = resp
+        .headers()
+        .get(REQUEST_ID_HEADER.as_str())
+        .expect("x-request-id present")
+        .to_str()
+        .unwrap();
+    assert_ne!(replaced, "bad id with spaces");
+    assert!(Uuid::parse_str(replaced).is_ok());
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn w3c_traceparent_and_prometheus_metrics_live_e2e() {
+    let Some((pool, db)) = isolated_pool("obs_metrics").await else {
+        return;
+    };
+    opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+
+    let app = spawn(&pool, json!({})).await;
+    let http = reqwest::Client::new();
+
+    // Sign up an owner and mint an API key for client_credentials.
+    let (owner, _me) = signup(&app, "obs-owner@example.com", "Observability Org").await;
+    let (client_id, api_key) = create_api_key(&app, &owner, json!(["reports:read"])).await;
+
+    // Issue a real access token carrying W3C traceparent + tracestate headers.
+    let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let token_resp = http
+        .post(app.url("/oauth/token"))
+        .header("traceparent", traceparent)
+        .header("tracestate", "congo=t61rcWkgMzE")
+        .header("x-request-id", "tok-req-1")
+        .basic_auth(&client_id, Some(&api_key))
+        .form(&[
+            ("grant_type", "client_credentials"),
+            ("scope", "reports:read"),
+        ])
+        .send()
+        .await
+        .expect("token request");
+    assert_eq!(token_resp.status(), 200);
+    assert_eq!(
+        token_resp
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok()),
+        Some("tok-req-1")
+    );
+    let token_json: serde_json::Value = token_resp.json().await.expect("token json");
+    assert!(token_json["access_token"].is_string());
+
+    // Trigger an auth failure at /oauth/token (bad client secret -> 401 invalid_client).
+    let fail_resp = http
+        .post(app.url("/oauth/token"))
+        .header("traceparent", traceparent)
+        .basic_auth(&client_id, Some("wrong-secret"))
+        .form(&[("grant_type", "client_credentials")])
+        .send()
+        .await
+        .expect("failed token request");
+    assert_eq!(fail_resp.status(), 401);
+
+    // Register an agent and activate the kill switch (also verifies normalized route template).
+    let key = DpopKey::generate();
+    let agent = create_agent(&app, &owner, &key, json!({})).await;
+    let agent_id = agent["agentId"].as_str().unwrap();
+    let disable_resp = owner
+        .post(app.url(&format!("/organizations/current/agents/{agent_id}/disable")))
+        .json(&json!({ "reason": "observability e2e test" }))
+        .send()
+        .await
+        .expect("disable agent");
+    assert_eq!(disable_resp.status(), 200);
+
+    // Scrape GET /metrics.
+    let metrics_resp = http
+        .get(app.url("/metrics"))
+        .send()
+        .await
+        .expect("metrics scrape");
+    assert_eq!(metrics_resp.status(), 200);
+    assert_eq!(
+        metrics_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some(OPENMETRICS_CONTENT_TYPE)
+    );
+    let body = metrics_resp.text().await.expect("metrics text");
+
+    // Verify Prometheus/OpenMetrics counters, histograms, gauges, and normalized routes.
+    assert!(
+        body.contains(
+            "hekatekey_http_requests_total{method=\"POST\",route=\"/oauth/token\",status=\"200\"} 1"
+        ),
+        "expected /oauth/token 200 counter in:\n{body}"
+    );
+    assert!(
+        body.contains(
+            "hekatekey_http_requests_total{method=\"POST\",route=\"/oauth/token\",status=\"401\"} 1"
+        ),
+        "expected /oauth/token 401 counter in:\n{body}"
+    );
+    assert!(
+        body.contains("hekatekey_http_request_duration_seconds_count{method=\"POST\",route=\"/oauth/token\"} 2"),
+        "expected /oauth/token duration histogram count in:\n{body}"
+    );
+    assert!(
+        body.contains("hekatekey_oauth_tokens_issued_total{grant_type=\"client_credentials\"} 1"),
+        "expected client_credentials token counter in:\n{body}"
+    );
+    assert!(
+        body.contains("hekatekey_auth_failures_total{kind=\"invalid_client\"} 1"),
+        "expected invalid_client auth failure counter in:\n{body}"
+    );
+    assert!(
+        body.contains("hekatekey_agent_kill_switch_total 1"),
+        "expected agent kill switch counter in:\n{body}"
+    );
+    assert!(
+        body.contains("route=\"/organizations/current/agents/{agent_id}/disable\""),
+        "expected normalized MatchedPath route template in:\n{body}"
+    );
+    assert!(
+        !body.contains(agent_id),
+        "raw agent UUID must never appear in Prometheus metric labels:\n{body}"
+    );
+    assert!(
+        body.contains("hekatekey_db_pool_connections{state=\"active\"}"),
+        "expected db pool active gauge in:\n{body}"
+    );
+    assert!(
+        body.contains("hekatekey_db_pool_connections{state=\"idle\"}"),
+        "expected db pool idle gauge in:\n{body}"
+    );
+    assert!(body.ends_with("# EOF\n"));
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn metrics_endpoint_respects_metrics_enabled_false() {
+    let Some((pool, db)) = isolated_pool("obs_metrics_off").await else {
+        return;
+    };
+    let app = spawn_with_routes(
+        &pool,
+        json!({}),
+        |state| state.with_metrics_enabled(false),
+        Default::default(),
+    )
+    .await;
+
+    let resp = reqwest::Client::new()
+        .get(app.url("/metrics"))
+        .send()
+        .await
+        .expect("metrics request when disabled");
+    assert_eq!(resp.status(), 404);
+    assert!(
+        resp.headers().get("x-request-id").is_some(),
+        "x-request-id is echoed even on 404"
+    );
+
+    db.cleanup().await;
+}

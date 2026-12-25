@@ -52,6 +52,15 @@ fn main() -> ExitCode {
     for name in LIBPQ_VARIABLES {
         std::env::remove_var(name);
     }
+    // Telemetry is configured exclusively in `hekatekey.toml` (`[telemetry]`),
+    // never from `OTEL_*` environment variables.
+    let otel_vars: Vec<String> = std::env::vars()
+        .map(|(k, _)| k)
+        .filter(|k| k.starts_with("OTEL_"))
+        .collect();
+    for name in otel_vars {
+        std::env::remove_var(name);
+    }
     // Install the AWS-LC crypto provider process-wide so TLS 1.3 post-quantum
     // hybrid key exchange (X25519MLKEM768) is active on every outbound and
     // inbound TLS connection.

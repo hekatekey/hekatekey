@@ -301,7 +301,15 @@ pub async fn middleware(
             }
         }
         Ok(None) => {}
-        Err(rejection) => return rejection.into_response(),
+        Err(rejection) => {
+            let kind = if rejection.status() == StatusCode::UNAUTHORIZED {
+                "invalid_token"
+            } else {
+                "unauthorized"
+            };
+            state.metrics.record_auth_failure(kind);
+            return rejection.into_response();
+        }
     }
     next.run(request).await
 }

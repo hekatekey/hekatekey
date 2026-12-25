@@ -14,7 +14,7 @@ use hekatekey_server::setup::{self, NotReady};
 use hekatekey_server::HekatekeyState;
 use sqlx::PgPool;
 
-use super::{bind, serve_http, traced, Shutdown};
+use super::{bind, serve_http, Shutdown};
 use crate::cli::ServeArgs;
 use crate::config::{connect, database_url, read_secret_file, relative_to_config, ConfigFile};
 
@@ -53,7 +53,11 @@ pub async fn serve(
         }
         _ => None,
     };
-    let mut state = HekatekeyState::new(pool.clone());
+    let metrics_enabled = config
+        .telemetry
+        .as_ref()
+        .is_none_or(|t| t.metrics_enabled());
+    let mut state = HekatekeyState::new(pool.clone()).with_metrics_enabled(metrics_enabled);
     if let Some(tls) = &tls {
         state = state.with_client_cas(tls.client_cas().clone());
     }
@@ -108,13 +112,23 @@ pub async fn serve(
     // Sends back-channel logouts for sessions that ended, however they ended.
     let _logout_worker = state.spawn_logout_worker();
 
-    let app = traced(hekatekey_server::router(state).merge(health_router(pool)));
+    let health = health_router(pool).layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        hekatekey_server::telemetry::middleware,
+    ));
+    let app = hekatekey_server::router(state).merge(health);
 
     let shutdown = Shutdown::on_signal();
     let listener = bind(args.bind).await?;
     tracing::info!(
         address = %args.bind,
         tls = tls.is_some(),
+        metrics_enabled,
+        otlp_configured = config
+            .telemetry
+            .as_ref()
+            .and_then(|t| t.otlp_endpoint.as_ref())
+            .is_some(),
         "hekatekey listening"
     );
     listen(listener, app, tls, shutdown).await?;

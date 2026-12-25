@@ -111,14 +111,15 @@ impl BackchannelClient {
         let body = form_urlencoded::Serializer::new(String::new())
             .append_pair("logout_token", logout_token)
             .finish();
-        let request = self
-            .client
-            .post(url)
-            .header(
-                reqwest::header::CONTENT_TYPE,
-                "application/x-www-form-urlencoded",
-            )
-            .body(body);
+        let request = crate::telemetry::inject_trace_headers(
+            self.client
+                .post(url)
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .body(body),
+        );
         let exchange = async {
             let mut response = request.send().await?;
             let status = response.status().as_u16();

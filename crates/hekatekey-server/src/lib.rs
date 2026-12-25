@@ -39,6 +39,7 @@ pub mod setup;
 pub mod smtp;
 pub mod ssf;
 pub mod state;
+pub mod telemetry;
 #[cfg(feature = "test-support")]
 #[allow(clippy::unwrap_used)]
 pub mod testing;
@@ -427,16 +428,17 @@ pub fn router_with(state: HekatekeyState, extra: OpenApiRouter<HekatekeyState>) 
     // serves static assets at `/console` and authenticates its API calls via
     // the session cookie. The Keycloak-compatible realm routes
     // (`/realms/{realm}/…`, see [`keycloak`]) are served by this same router.
+    let mut api = api.merge(scim::router()).merge(console::router()).route(
+        "/openapi.json",
+        axum::routing::get(move || {
+            let openapi = openapi.clone();
+            async move { Json(openapi) }
+        }),
+    );
+    if state.metrics_enabled {
+        api = api.route("/metrics", axum::routing::get(telemetry::metrics_handler));
+    }
     let api = api
-        .merge(scim::router())
-        .merge(console::router())
-        .route(
-            "/openapi.json",
-            axum::routing::get(move || {
-                let openapi = openapi.clone();
-                async move { Json(openapi) }
-            }),
-        )
         // Path-appended metadata for an issuer with a path, else 404.
         .fallback(oauth::discovery::fallback)
         // CORS for the metadata, the JWKS and the endpoints browser-based
@@ -444,6 +446,13 @@ pub fn router_with(state: HekatekeyState, extra: OpenApiRouter<HekatekeyState>) 
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             cors::middleware,
+        ))
+        // Observability outermost: X-Request-Id, W3C traceparent extraction,
+        // structured request span, and Prometheus HTTP metrics (with
+        // normalized MatchedPath).
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            telemetry::middleware,
         ))
         .with_state(state.clone());
     if with_keycloak {

@@ -3,26 +3,21 @@
 mod identity;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use axum::Router;
 use tokio::sync::watch;
 
 use crate::cli::ServeArgs;
-use crate::config;
+use crate::config::ConfigFile;
 
-pub async fn serve(args: ServeArgs) -> Result<ExitCode, String> {
-    let (config_path, config) = config::load(args.database.config.as_deref())?;
+pub async fn serve_loaded(
+    args: ServeArgs,
+    config_path: Option<PathBuf>,
+    config: ConfigFile,
+) -> Result<ExitCode, String> {
     identity::serve(args, config_path, config).await
-}
-
-/// Request logging, as every listener has it.
-fn traced(app: Router) -> Router {
-    app.layer(
-        tower_http::trace::TraceLayer::new_for_http()
-            .make_span_with(tower_http::trace::DefaultMakeSpan::new().level(tracing::Level::INFO))
-            .on_response(tower_http::trace::DefaultOnResponse::new().level(tracing::Level::INFO)),
-    )
 }
 
 async fn bind(address: SocketAddr) -> Result<tokio::net::TcpListener, String> {

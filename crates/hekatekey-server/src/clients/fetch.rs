@@ -216,13 +216,12 @@ impl Fetcher for SafeFetcher {
             _ => {}
         }
         let exchange = async {
-            let mut response = self
-                .client
-                .get(url)
-                .header(reqwest::header::ACCEPT, "application/json, */*;q=0.1")
-                .send()
-                .await
-                .map_err(|e| classify(&e))?;
+            let request = crate::telemetry::inject_trace_headers(
+                self.client
+                    .get(url)
+                    .header(reqwest::header::ACCEPT, "application/json, */*;q=0.1"),
+            );
+            let mut response = request.send().await.map_err(|e| classify(&e))?;
             if response
                 .content_length()
                 .is_some_and(|len| len > limits.max_bytes as u64)
