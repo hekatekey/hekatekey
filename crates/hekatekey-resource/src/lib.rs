@@ -34,6 +34,8 @@
 //! This crate performs no database access and reads no environment: all
 //! configuration is passed in ([`server::ResourceServerConfig`]).
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod challenge;
 pub mod credentials;
 pub mod discovery;

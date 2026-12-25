@@ -29,6 +29,10 @@ use chrono::Duration;
 use hekatekey_core::Error;
 use hekatekey_identity::client::{is_valid_scope_name, ScopeCatalog, ScopeSet};
 use hekatekey_identity::lockout::LockoutPolicy;
+use hekatekey_identity::password_policy::{
+    PasswordPolicy, MAX_ALLOWED_MAX_LENGTH, MAX_ALLOWED_MIN_LENGTH, MIN_ALLOWED_MAX_LENGTH,
+    MIN_ALLOWED_MIN_LENGTH,
+};
 use hekatekey_identity::rate_limit::RateLimitPolicy;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::signing_key::SigningAlgorithm;
@@ -291,6 +295,40 @@ impl Default for OAuthRateLimitSettings {
     }
 }
 
+/// NIST SP 800-63B-4 password policy and breached-password defense.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct PasswordPolicySettings {
+    /// Minimum password length (8 to 128 characters; default 8).
+    pub min_length: usize,
+    /// Optional stricter minimum length when MFA is not enabled on the account
+    /// (e.g. `15` for NIST SP 800-63B-4 standalone single-factor passwords;
+    /// 8 to 128, or `null` to apply `minLength` uniformly).
+    pub min_length_without_mfa: Option<usize>,
+    /// Maximum password length (64 to 1024 characters; default 128).
+    pub max_length: usize,
+    /// Reject passwords in the built-in commonly breached password blocklist
+    /// (default `true`).
+    pub block_common_passwords: bool,
+    /// Query the Have I Been Pwned k-anonymity range API (`/range/{prefix5}`
+    /// with `Add-Padding: true`) so breached passwords are refused without
+    /// ever sending plaintext or full hashes (default `false`).
+    pub hibp_check_enabled: bool,
+}
+
+impl Default for PasswordPolicySettings {
+    fn default() -> Self {
+        let policy = PasswordPolicy::default();
+        PasswordPolicySettings {
+            min_length: policy.min_length,
+            min_length_without_mfa: policy.min_length_without_mfa,
+            max_length: policy.max_length,
+            block_common_passwords: policy.block_common_passwords,
+            hibp_check_enabled: policy.hibp_check_enabled,
+        }
+    }
+}
+
 /// The deployment-wide settings document. Every field is optional in a
 /// stored document and defaults to the value shown in
 /// `docs/configuration.md`; an unknown field is refused.
@@ -362,6 +400,8 @@ pub struct GlobalSettings {
     pub fapi_profile: crate::fapi::FapiProfile,
     /// OpenID Connect logout: RP-initiated, front- and back-channel.
     pub logout: crate::logout::settings::LogoutSettingsDocument,
+    /// NIST SP 800-63B-4 password length and breached-password policy.
+    pub password_policy: PasswordPolicySettings,
 }
 
 impl Default for GlobalSettings {
@@ -397,6 +437,7 @@ impl Default for GlobalSettings {
             authorization_details: Default::default(),
             fapi_profile: crate::fapi::FapiProfile::None,
             logout: crate::logout::settings::LogoutSettingsDocument::default(),
+            password_policy: PasswordPolicySettings::default(),
         }
     }
 }
@@ -831,6 +872,35 @@ impl GlobalSettings {
             &self.authorization_details.types,
         );
         self.logout.validate(&mut errors);
+        errors.range(
+            "passwordPolicy.minLength",
+            self.password_policy.min_length as i64,
+            MIN_ALLOWED_MIN_LENGTH as i64,
+            MAX_ALLOWED_MIN_LENGTH as i64,
+        );
+        errors.range(
+            "passwordPolicy.maxLength",
+            self.password_policy.max_length as i64,
+            MIN_ALLOWED_MAX_LENGTH as i64,
+            MAX_ALLOWED_MAX_LENGTH as i64,
+        );
+        if self.password_policy.min_length > self.password_policy.max_length {
+            errors.push("passwordPolicy.minLength", "must be at most maxLength");
+        }
+        if let Some(standalone) = self.password_policy.min_length_without_mfa {
+            errors.range(
+                "passwordPolicy.minLengthWithoutMfa",
+                standalone as i64,
+                MIN_ALLOWED_MIN_LENGTH as i64,
+                MAX_ALLOWED_MIN_LENGTH as i64,
+            );
+            if standalone > self.password_policy.max_length {
+                errors.push(
+                    "passwordPolicy.minLengthWithoutMfa",
+                    "must be at most maxLength",
+                );
+            }
+        }
         errors.into_result()
     }
 
@@ -962,6 +1032,13 @@ impl GlobalSettings {
             ),
             fapi_profile: self.fapi_profile,
             logout: self.logout.to_effective(),
+            password_policy: PasswordPolicy {
+                min_length: self.password_policy.min_length,
+                min_length_without_mfa: self.password_policy.min_length_without_mfa,
+                max_length: self.password_policy.max_length,
+                block_common_passwords: self.password_policy.block_common_passwords,
+                hibp_check_enabled: self.password_policy.hibp_check_enabled,
+            },
         }
     }
 }
@@ -1095,6 +1172,8 @@ pub struct EffectiveSettings {
     pub fapi_profile: crate::fapi::FapiProfile,
     /// OpenID Connect logout (deployment-wide).
     pub logout: crate::logout::settings::LogoutSettings,
+    /// NIST SP 800-63B-4 password length and breached-password policy.
+    pub password_policy: PasswordPolicy,
 }
 
 impl EffectiveSettings {
@@ -1639,7 +1718,45 @@ mod tests {
         let json = serde_json::to_value(GlobalSettings::default()).unwrap();
         assert!(json.get("sessionTtlHours").is_some());
         assert!(json["tokens"].get("accessTokenTtlSeconds").is_some());
+        assert!(json["passwordPolicy"].get("minLength").is_some());
         let back: GlobalSettings = serde_json::from_value(json).unwrap();
         assert_eq!(back, GlobalSettings::default());
+    }
+
+    #[test]
+    fn password_policy_settings_are_validated_and_applied() {
+        let bad = parse_global(&json!({
+            "passwordPolicy": {
+                "minLength": 4,
+                "minLengthWithoutMfa": 200,
+                "maxLength": 32
+            }
+        }))
+        .unwrap_err()
+        .to_string();
+        for field in [
+            "passwordPolicy.minLength",
+            "passwordPolicy.minLengthWithoutMfa",
+            "passwordPolicy.maxLength",
+        ] {
+            assert!(bad.contains(field), "{field}: {bad}");
+        }
+
+        let good = parse_global(&json!({
+            "passwordPolicy": {
+                "minLength": 8,
+                "minLengthWithoutMfa": 15,
+                "maxLength": 128,
+                "blockCommonPasswords": true,
+                "hibpCheckEnabled": true
+            }
+        }))
+        .unwrap()
+        .to_effective();
+        assert_eq!(good.password_policy.min_length, 8);
+        assert_eq!(good.password_policy.min_length_without_mfa, Some(15));
+        assert_eq!(good.password_policy.max_length, 128);
+        assert!(good.password_policy.block_common_passwords);
+        assert!(good.password_policy.hibp_check_enabled);
     }
 }

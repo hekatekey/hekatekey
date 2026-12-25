@@ -41,7 +41,7 @@ use hekatekey_identity::password_reset::{
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use super::routes::{normalize_email, validate_password};
+use super::routes::{normalize_email, validate_password_for_policy};
 use super::{clear_session_cookie, is_same_origin, HekatekeyState};
 use crate::{internal_error, ApiError, ErrorResponse};
 
@@ -218,7 +218,6 @@ pub async fn reset_password(
     if !is_well_formed_password_reset_token(token) {
         return Err(invalid_link());
     }
-    validate_password(&body.new_password)?;
 
     let reset = match auth
         .password_resets
@@ -234,6 +233,13 @@ pub async fn reset_password(
     {
         return Err(invalid_link());
     }
+    let has_mfa = auth
+        .hardening
+        .mfa
+        .is_totp_enabled(reset.user_id)
+        .await
+        .unwrap_or(false);
+    validate_password_for_policy(auth, &body.new_password, has_mfa).await?;
 
     // Hash first (slow, can fail) so the token is only spent once
     // everything needed to use it is in hand.

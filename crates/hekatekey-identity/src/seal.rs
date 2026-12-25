@@ -37,7 +37,7 @@ use async_trait::async_trait;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 pub use crate::pqc::{HybridMlKem768KeyProvider, MlKem768Keypair, HYBRID_ML_KEM_768_PROVIDER};
 
@@ -136,9 +136,11 @@ impl RootKey {
     }
 }
 
+impl ZeroizeOnDrop for RootKey {}
+
 impl std::fmt::Debug for RootKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RootKey(..)")
+        f.write_str("RootKey([REDACTED])")
     }
 }
 
@@ -252,6 +254,17 @@ impl PassphraseKdfParams {
 pub struct PassphraseKeyProvider {
     passphrase: Zeroizing<String>,
     params: PassphraseKdfParams,
+}
+
+impl ZeroizeOnDrop for PassphraseKeyProvider {}
+
+impl std::fmt::Debug for PassphraseKeyProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PassphraseKeyProvider")
+            .field("passphrase", &"[REDACTED]")
+            .field("params", &self.params)
+            .finish()
+    }
 }
 
 impl PassphraseKeyProvider {
@@ -507,9 +520,22 @@ mod tests {
 
     #[test]
     fn nothing_secret_is_printed() {
-        let root = RootKey::generate();
-        assert_eq!(format!("{root:?}"), "RootKey(..)");
-        let sealed = block_on(provider("correct horse battery").seal(&root)).unwrap();
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<RootKey>();
+        assert_zeroize_on_drop::<PassphraseKeyProvider>();
+
+        let root = RootKey::from_bytes(&[0xAB; 32]).unwrap();
+        let root_dbg = format!("{root:?}");
+        assert_eq!(root_dbg, "RootKey([REDACTED])");
+        assert!(!root_dbg.contains("171") && !root_dbg.contains("ab"));
+
+        let secret_passphrase = "ultra-secret-unseal-passphrase-99";
+        let prov = provider(secret_passphrase);
+        let prov_dbg = format!("{prov:?}");
+        assert!(prov_dbg.contains("[REDACTED]"), "{prov_dbg}");
+        assert!(!prov_dbg.contains(secret_passphrase), "{prov_dbg}");
+
+        let sealed = block_on(prov.seal(&root)).unwrap();
         assert!(!format!("{sealed:?}").contains("wrapped_key"));
     }
 }

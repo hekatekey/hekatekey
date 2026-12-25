@@ -29,7 +29,7 @@ use super::auth::Caller;
 use super::http::{internal, tag_matches};
 use super::render::{self, Base};
 use crate::auth::login_hardening::{record, ClientContext};
-use crate::auth::routes::{normalize_email, validate_password};
+use crate::auth::routes::{normalize_email, validate_password_for_policy};
 use crate::settings::EffectiveSettings;
 use crate::HekatekeyState;
 
@@ -248,9 +248,11 @@ fn account_display_name(input: &UserInput) -> Option<String> {
 
 /// Hash a password set through SCIM: the deployment's password rules,
 /// PRECIS OpaqueString preparation, then Argon2id off the async executor.
-async fn hash_new_password(password: &str) -> Result<String, ScimError> {
+async fn hash_new_password(ctx: &Ctx, password: &str) -> Result<String, ScimError> {
     let prepared = prepare_password(password);
-    validate_password(&prepared).map_err(|e| ScimError::invalid_value(e.message().to_string()))?;
+    validate_password_for_policy(&ctx.state, &prepared, false)
+        .await
+        .map_err(|e| ScimError::invalid_value(e.message().to_string()))?;
     tokio::task::spawn_blocking(move || hash_password(&prepared))
         .await
         .map_err(|e| internal("hashing a password", e))?
@@ -462,7 +464,7 @@ pub(crate) async fn create_user(ctx: &Ctx, body: &Value) -> Result<Outcome, Scim
     check_schemas(ResourceKind::User, object)?;
     let input = user_input(normalize(ResourceKind::User, body)?)?;
     let password_hash = match &input.password {
-        Some(password) => Some(hash_new_password(password).await?),
+        Some(password) => Some(hash_new_password(ctx, password).await?),
         None => None,
     };
     let write = input.write(&ctx.caller, password_hash);
@@ -561,7 +563,7 @@ async fn update_user(
             Some(password) => match &hashed {
                 Some((plain, hash)) if plain == password => Some(hash.clone()),
                 _ => {
-                    let hash = hash_new_password(password).await?;
+                    let hash = hash_new_password(ctx, password).await?;
                     hashed = Some((password.clone(), hash.clone()));
                     Some(hash)
                 }

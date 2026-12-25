@@ -6,6 +6,8 @@
 //! passphrase file, the seed file for `init`, and logging flags. Every
 //! identity setting lives in the database.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod cli;
 mod config;
 mod import_keycloak;

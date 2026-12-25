@@ -81,6 +81,7 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use totp_rs::{Builder, Secret, Totp};
 use uuid::Uuid;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::secret_hash;
 
@@ -98,11 +99,29 @@ const TOTP_ISSUER: &str = "Hekatekey";
 /// manual "can't scan the QR" entry path) and the ready-to-render
 /// `otpauth://` URI (for a QR code) — both derived from the SAME freshly
 /// generated secret.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TotpEnrollment {
     pub secret_base32: String,
     pub otpauth_url: String,
 }
+
+impl std::fmt::Debug for TotpEnrollment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TotpEnrollment")
+            .field("secret_base32", &"[REDACTED]")
+            .field("otpauth_url", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for TotpEnrollment {
+    fn drop(&mut self) {
+        self.secret_base32.zeroize();
+        self.otpauth_url.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for TotpEnrollment {}
 
 /// Generate a fresh, CSPRNG-random TOTP secret (RFC 4226 §4's recommended
 /// 160 bits) for `account_name`, and return both its base32 form and the
@@ -213,11 +232,30 @@ pub const DEFAULT_BACKUP_CODE_COUNT: u8 = 10;
 /// normalized (surrounding and inner whitespace dropped; backup codes
 /// uppercased, since [`generate_backup_code_plaintext`] emits uppercase hex
 /// and a person may well type it in lowercase).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SecondFactorCode {
     Totp(String),
     Backup(String),
 }
+
+impl std::fmt::Debug for SecondFactorCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SecondFactorCode::Totp(_) => f.write_str("SecondFactorCode::Totp([REDACTED])"),
+            SecondFactorCode::Backup(_) => f.write_str("SecondFactorCode::Backup([REDACTED])"),
+        }
+    }
+}
+
+impl Drop for SecondFactorCode {
+    fn drop(&mut self) {
+        match self {
+            SecondFactorCode::Totp(code) | SecondFactorCode::Backup(code) => code.zeroize(),
+        }
+    }
+}
+
+impl ZeroizeOnDrop for SecondFactorCode {}
 
 impl SecondFactorCode {
     pub fn classify(raw: &str) -> Self {
@@ -538,5 +576,28 @@ mod tests {
         let code = generate_backup_code_plaintext();
         let hash = hash_backup_code(&code).unwrap();
         assert!(verify_backup_code_hash(&code, &hash));
+    }
+
+    #[test]
+    fn mfa_secrets_zeroize_on_drop_and_redact_debug() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<TotpEnrollment>();
+        assert_zeroize_on_drop::<SecondFactorCode>();
+
+        let enrollment = generate_totp_enrollment("person@acme.test").unwrap();
+        let dbg = format!("{enrollment:?}");
+        assert!(dbg.contains("[REDACTED]"), "{dbg}");
+        assert!(!dbg.contains(&enrollment.secret_base32), "{dbg}");
+        assert!(!dbg.contains(&enrollment.otpauth_url), "{dbg}");
+
+        let totp = SecondFactorCode::classify("123456");
+        let totp_dbg = format!("{totp:?}");
+        assert!(totp_dbg.contains("[REDACTED]"), "{totp_dbg}");
+        assert!(!totp_dbg.contains("123456"), "{totp_dbg}");
+
+        let backup = SecondFactorCode::classify("ABCDE-12345");
+        let backup_dbg = format!("{backup:?}");
+        assert!(backup_dbg.contains("[REDACTED]"), "{backup_dbg}");
+        assert!(!backup_dbg.contains("ABCDE-12345"), "{backup_dbg}");
     }
 }

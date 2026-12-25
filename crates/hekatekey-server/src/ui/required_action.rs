@@ -383,11 +383,11 @@ pub async fn action_submit(
                     Ok(Err(_)) | Err(_) => Ok(Done::Again("action.error.profile")),
                 }
             }
-            RequiredAction::ConfigureTotp => match SecondFactorCode::classify(&field("totp")) {
+            RequiredAction::ConfigureTotp => match &SecondFactorCode::classify(&field("totp")) {
                 SecondFactorCode::Totp(code) => match state
                     .hardening
                     .mfa
-                    .confirm_totp_enrollment(user_id, &code)
+                    .confirm_totp_enrollment(user_id, code)
                     .await
                 {
                     Ok(()) => Ok(Done::Success),
@@ -469,7 +469,16 @@ async fn update_password(
     if new != confirm {
         return Ok(Done::Again("action.error.password_mismatch"));
     }
-    if crate::auth::routes::validate_password(new).is_err() {
+    let has_mfa = state
+        .hardening
+        .mfa
+        .is_totp_enabled(user_id)
+        .await
+        .unwrap_or(false);
+    if crate::auth::routes::validate_password_for_policy(state, new, has_mfa)
+        .await
+        .is_err()
+    {
         return Ok(Done::Again("action.error.password_weak"));
     }
     let new = new.to_string();

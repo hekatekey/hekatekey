@@ -602,12 +602,12 @@ async fn realm_info(state: &HekatekeyState, realm: &Realm, issuer: &str) -> Resp
         let _ = state.tokens.signer(SigningAlgorithm::Rs256).await;
     }
     if let Ok(jwks) = state.tokens.jwks().await {
-        if let Some(key) = jwks
-            .keys
-            .iter()
-            .find(|key| key.kty == "RSA" && key.n.is_some() && key.e.is_some())
-        {
-            if let Some(der) = rsa_spki(key.n.as_deref().unwrap(), key.e.as_deref().unwrap()) {
+        if let Some((n, e)) = jwks.keys.iter().find_map(|key| {
+            (key.kty == "RSA")
+                .then(|| key.n.as_deref().zip(key.e.as_deref()))
+                .flatten()
+        }) {
+            if let Some(der) = rsa_spki(n, e) {
                 public_key = json!(STANDARD.encode(der));
             }
         }

@@ -38,6 +38,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
+use zeroize::Zeroizing;
 
 /// Nothing a client legitimately signs comes close; refusing bigger input
 /// before decoding bounds the work an anonymous caller can cause.
@@ -839,7 +840,7 @@ pub fn check_times(
 pub enum JwsSigningKey {
     Hmac {
         alg: JwsAlgorithm,
-        secret: Vec<u8>,
+        secret: Zeroizing<Vec<u8>>,
     },
     Ecdsa {
         alg: JwsAlgorithm,
@@ -871,7 +872,7 @@ impl JwsSigningKey {
     pub fn hmac(alg: JwsAlgorithm, secret: &[u8]) -> Self {
         JwsSigningKey::Hmac {
             alg,
-            secret: secret.to_vec(),
+            secret: Zeroizing::new(secret.to_vec()),
         }
     }
 

@@ -133,6 +133,8 @@
 //! [`credential::AuthError`] is the same shape for a failed login, and
 //! converts into `Error::Forbidden` (403-shaped) via `From`.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod admin;
 pub mod agent;
 pub mod audit;
@@ -160,6 +162,7 @@ pub mod oauth_client;
 pub mod oidc;
 pub mod org_store;
 pub mod par;
+pub mod password_policy;
 pub mod password_reset;
 pub mod permission;
 pub mod pqc;
