@@ -27,7 +27,7 @@
   "name": "HekateKey",
     "applicationCategory": "DeveloperApplication",
   "operatingSystem": "Linux, macOS, Windows",
-  "softwareVersion": "0.2.0",
+  "softwareVersion": "0.2.1",
   "license": "https://www.apache.org/licenses/LICENSE-2.0",
   "url": "https://hekatekey.dev/",
   "downloadUrl": "https://crates.io/crates/hekatekey",
@@ -283,41 +283,90 @@ h1, h2, h3, .brand { font-family: var(--ty-font-display); }
 .idea-statement { font-family: var(--ty-font-display); font-size: clamp(23px, 2.45vw, 30px); line-height: 1.22; letter-spacing: -0.022em; color: var(--ty-ink); margin: 0; font-weight: 700; }
 .idea-note { margin: 0; font-size: 15.2px; line-height: 1.65; color: var(--ty-ink-2); }
 
-/* Visual Containment & Trust Chain Diagram */
-.prob-diagram { margin-top: auto; border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface-raised); padding: 18px; box-shadow: var(--ty-shadow); display: grid; gap: 12px; transition: border-color .25s ease; }
-.prob-diagram[data-killed="true"] { border-color: rgb(156 43 33 / 0.45); }
-.pd-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-family: var(--ty-font-mono); font-size: 10.6px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--ty-ink-3); }
-.pd-badge { padding: 2.5px 8px; border-radius: 999px; background: var(--ty-ok-soft); color: var(--ty-ok); font-size: 10.2px; transition: background .25s ease, color .25s ease; }
+/* Visual Containment & Trust Chain Simulator (Animated) */
+.prob-diagram { margin-top: auto; border: 1px solid var(--ty-line-strong); border-radius: 11px; background: var(--ty-surface-raised); padding: 18px; box-shadow: var(--ty-shadow); display: grid; gap: 12px; transition: border-color .28s ease, box-shadow .28s ease; }
+.prob-diagram[data-mode="attack"] { border-color: rgb(165 119 34 / 0.55); box-shadow: 0 8px 26px rgb(165 119 34 / 0.12); }
+.prob-diagram[data-killed="true"] { border-color: rgb(156 43 33 / 0.55); box-shadow: 0 8px 26px rgb(156 43 33 / 0.14); }
+.pd-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-family: var(--ty-font-mono); font-size: 10.6px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--ty-ink-3); }
+.pd-hd-title { display: inline-flex; align-items: center; gap: 7px; }
+.pd-live-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--ty-ok); box-shadow: 0 0 0 0 rgb(21 94 56 / 0.55); animation: pdLed 1.8s ease-out infinite; flex: none; }
+.prob-diagram[data-mode="attack"] .pd-live-dot { background: var(--ty-tessera); }
+.prob-diagram[data-killed="true"] .pd-live-dot { background: var(--ty-err); animation: none; }
+@keyframes pdLed {
+  0% { box-shadow: 0 0 0 0 rgb(21 94 56 / 0.55); }
+  70% { box-shadow: 0 0 0 7px rgb(21 94 56 / 0); }
+  100% { box-shadow: 0 0 0 0 rgb(21 94 56 / 0); }
+}
+.pd-badge { padding: 3px 9px; border-radius: 999px; background: var(--ty-ok-soft); color: var(--ty-ok); font-size: 10.2px; transition: background .25s ease, color .25s ease; }
+.prob-diagram[data-mode="attack"] .pd-badge { background: var(--ty-tessera-soft); color: var(--ty-tessera); }
 .prob-diagram[data-killed="true"] .pd-badge { background: var(--ty-err-soft); color: var(--ty-err); }
-.pd-chain { position: relative; display: grid; gap: 8px; padding-left: 18px; overflow: hidden; }
-.pd-chain::before { content: ""; position: absolute; left: 6px; top: 14px; bottom: 14px; width: 2px; background: linear-gradient(to bottom, var(--ty-brand), var(--ty-tessera), var(--ty-ok)); border-radius: 2px; opacity: 0.55; transition: background .25s ease, opacity .25s ease; }
-.prob-diagram[data-killed="true"] .pd-chain::before { background: var(--ty-err); opacity: 0.35; }
-.pd-pulse { position: absolute; left: 4px; top: 14px; width: 6px; height: 28px; border-radius: 999px; background: linear-gradient(to bottom, transparent, var(--ty-brand), var(--ty-tessera), transparent); pointer-events: none; animation: pdFlow 3.6s cubic-bezier(.4,0,.2,1) infinite; will-change: transform, opacity; }
+.pd-chain { position: relative; display: grid; gap: 9px; padding-left: 22px; overflow: hidden; }
+.pd-chain::before { content: ""; position: absolute; left: 7px; top: 14px; bottom: 14px; width: 2px; background: repeating-linear-gradient(to bottom, var(--ty-brand) 0 6px, transparent 6px 11px); background-size: 2px 22px; border-radius: 2px; opacity: 0.72; animation: pdRailFlow 1.1s linear infinite; transition: opacity .25s ease; }
+.prob-diagram[data-killed="true"] .pd-chain::before { background: repeating-linear-gradient(to bottom, var(--ty-err) 0 4px, transparent 4px 10px); animation: none; opacity: 0.55; }
+@keyframes pdRailFlow {
+  0% { background-position: 0 0; }
+  100% { background-position: 0 22px; }
+}
+.pd-pulse { position: absolute; left: 4px; top: 10px; width: 8px; height: 34px; border-radius: 999px; background: linear-gradient(to bottom, transparent, var(--ty-brand), var(--ty-ok), transparent); filter: drop-shadow(0 0 5px rgb(31 63 143 / 0.45)); pointer-events: none; animation: pdFlow 2.6s cubic-bezier(.4,0,.2,1) infinite; will-change: transform, opacity; }
+.prob-diagram[data-mode="attack"] .pd-pulse { background: linear-gradient(to bottom, transparent, var(--ty-tessera), var(--ty-err), transparent); filter: drop-shadow(0 0 6px rgb(156 43 33 / 0.5)); }
 .prob-diagram[data-killed="true"] .pd-pulse { animation: none; opacity: 0; }
 @keyframes pdFlow {
   0% { transform: translateY(0); opacity: 0; }
   12% { opacity: 1; }
-  85% { opacity: 1; }
-  100% { transform: translateY(195px); opacity: 0; }
+  86% { opacity: 1; }
+  100% { transform: translateY(228px); opacity: 0; }
 }
-.pd-node { position: relative; border: 1px solid var(--ty-line); border-radius: 8px; background: var(--ty-surface); padding: 10px 12px; display: grid; gap: 5px; transition: border-color .28s ease, box-shadow .28s ease, transform .28s ease, opacity .28s ease, background .28s ease; }
-.pd-node::before { content: ""; position: absolute; left: -16px; top: 15px; width: 10px; height: 10px; border-radius: 999px; background: var(--ty-brand); border: 2px solid var(--ty-surface-raised); transition: transform .28s ease, background .28s ease, box-shadow .28s ease; }
+.pd-node { position: relative; border: 1px solid var(--ty-line); border-radius: 8px; background: var(--ty-surface); padding: 10px 12px; display: grid; gap: 6px; cursor: pointer; transition: border-color .28s ease, box-shadow .28s ease, transform .28s ease, opacity .28s ease, background .28s ease; }
+.pd-node::before { content: ""; position: absolute; left: -20px; top: 16px; width: 11px; height: 11px; border-radius: 999px; background: var(--ty-brand); border: 2px solid var(--ty-surface-raised); z-index: 2; transition: transform .28s ease, background .28s ease, box-shadow .28s ease; }
+.pd-node::after { content: ""; position: absolute; left: -20px; top: 16px; width: 11px; height: 11px; border-radius: 999px; border: 2px solid var(--ty-brand); opacity: 0; pointer-events: none; }
 .pd-node.tier2 { margin-left: 10px; }
-.pd-node.tier2::before { left: -26px; background: var(--ty-tessera); }
+.pd-node.tier2::before, .pd-node.tier2::after { left: -30px; }
+.pd-node.tier2::before { background: var(--ty-tessera); }
+.pd-node.tier2::after { border-color: var(--ty-tessera); }
 .pd-node.tier3 { margin-left: 20px; border-color: rgb(21 94 56 / 0.30); background: var(--ty-ok-soft); }
-.pd-node.tier3::before { left: -36px; background: var(--ty-ok); }
-.pd-node.is-active { border-color: var(--ty-brand); box-shadow: 0 0 0 3px rgb(31 63 143 / 0.10); }
-.pd-node.is-active::before { transform: scale(1.25); box-shadow: 0 0 0 4px rgb(31 63 143 / 0.18); }
-.pd-node.tier2.is-active { border-color: var(--ty-tessera); box-shadow: 0 0 0 3px rgb(165 119 34 / 0.13); }
-.pd-node.tier2.is-active::before { box-shadow: 0 0 0 4px rgb(165 119 34 / 0.22); }
-.pd-node.tier3.is-active { border-color: var(--ty-ok); box-shadow: 0 0 0 3px rgb(21 94 56 / 0.13); }
-.pd-node.tier3.is-active::before { box-shadow: 0 0 0 4px rgb(21 94 56 / 0.22); }
+.pd-node.tier3::before, .pd-node.tier3::after { left: -40px; }
+.pd-node.tier3::before { background: var(--ty-ok); }
+.pd-node.tier3::after { border-color: var(--ty-ok); }
+.pd-node.is-active { border-color: var(--ty-brand); transform: translateX(3px); box-shadow: 0 4px 16px rgb(31 63 143 / 0.14), 0 0 0 2px rgb(31 63 143 / 0.14); }
+.pd-node.is-active::before { transform: scale(1.25); }
+.pd-node.is-active::after { animation: pdSonar 1.5s ease-out infinite; }
+.pd-node.tier2.is-active { border-color: var(--ty-tessera); box-shadow: 0 4px 16px rgb(165 119 34 / 0.16), 0 0 0 2px rgb(165 119 34 / 0.16); }
+.pd-node.tier3.is-active { border-color: var(--ty-ok); box-shadow: 0 4px 16px rgb(21 94 56 / 0.16), 0 0 0 2px rgb(21 94 56 / 0.16); }
+@keyframes pdSonar {
+  0% { transform: scale(1); opacity: 0.75; }
+  100% { transform: scale(2.5); opacity: 0; }
+}
+.pd-node.is-attacked { border-color: var(--ty-err) !important; box-shadow: 0 4px 18px rgb(156 43 33 / 0.22), 0 0 0 2px rgb(156 43 33 / 0.22) !important; animation: pdShake .45s cubic-bezier(.36,.07,.19,.97) both; }
+@keyframes pdShake {
+  10%, 90% { transform: translateX(-2px); }
+  20%, 80% { transform: translateX(3px); }
+  30%, 50%, 70% { transform: translateX(-3px); }
+  40%, 60% { transform: translateX(3px); }
+}
+.pd-meter { height: 4px; border-radius: 999px; background: var(--ty-line); overflow: hidden; position: relative; }
+.pd-meter-fill { height: 100%; border-radius: 999px; transition: width .55s cubic-bezier(.22,1,.36,1), background .28s ease; position: relative; }
+.pd-meter-fill.t1 { width: 100%; background: var(--ty-brand); }
+.pd-meter-fill.t2 { width: 56%; background: var(--ty-tessera); }
+.pd-meter-fill.t3 { width: 28%; background: var(--ty-ok); }
+.pd-node.is-active .pd-meter-fill::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.55), transparent); animation: pdSweep 1.3s ease-in-out infinite; }
+@keyframes pdSweep {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
+}
+.prob-diagram[data-killed="true"] .pd-node.tier2 .pd-meter-fill,
+.prob-diagram[data-killed="true"] .pd-node.tier3 .pd-meter-fill { width: 0% !important; background: var(--ty-err); }
+.pd-attack-pill { display: none; align-items: center; gap: 5px; font-family: var(--ty-font-mono); font-size: 10.2px; font-weight: 700; padding: 3px 8px; border-radius: 5px; background: var(--ty-err); color: #fff; margin-top: 2px; animation: pdPop .24s ease-out; }
+.pd-node.is-attacked .pd-attack-pill { display: inline-flex; }
+@keyframes pdPop {
+  0% { opacity: 0; transform: scale(0.92); }
+  100% { opacity: 1; transform: scale(1); }
+}
 .prob-diagram[data-killed="true"] .pd-node.tier2,
-.prob-diagram[data-killed="true"] .pd-node.tier3 { border-color: rgb(156 43 33 / 0.36); background: var(--ty-err-soft); opacity: 0.78; box-shadow: none; }
+.prob-diagram[data-killed="true"] .pd-node.tier3 { border-color: rgb(156 43 33 / 0.42); background: var(--ty-err-soft); opacity: 0.82; box-shadow: none; transform: none; }
 .prob-diagram[data-killed="true"] .pd-node.tier2::before,
 .prob-diagram[data-killed="true"] .pd-node.tier3::before { background: var(--ty-err); transform: none; box-shadow: none; }
 .pd-revoked { display: none; font-family: var(--ty-font-mono); font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px; background: var(--ty-err); color: #fff; letter-spacing: .04em; }
-.prob-diagram[data-killed="true"] .pd-revoked { display: inline-flex; }
+.prob-diagram[data-killed="true"] .pd-revoked { display: inline-flex; animation: pdPop .22s ease-out; }
 .prob-diagram[data-killed="true"] .pd-node.tier2 .pd-who,
 .prob-diagram[data-killed="true"] .pd-node.tier3 .pd-who { display: none; }
 .pd-node-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -329,18 +378,27 @@ h1, h2, h3, .brand { font-family: var(--ty-font-display); }
 .pd-tag { font-family: var(--ty-font-mono); font-size: 10.5px; padding: 2px 7px; border-radius: 5px; background: var(--ty-paper-tint); color: var(--ty-ink-2); }
 .pd-tag.narrow { background: var(--ty-surface-raised); color: var(--ty-ok); border: 1px solid rgb(21 94 56 / 0.25); font-weight: 600; }
 .pd-tag.blocked { background: var(--ty-err-soft); color: var(--ty-err); text-decoration: line-through; opacity: 0.9; }
-.pd-cutoff { width: 100%; text-align: left; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; border-radius: 7px; border: 1px solid rgb(156 43 33 / 0.30); background: var(--ty-err-soft); font-family: var(--ty-font-sans); font-size: 11.8px; color: var(--ty-err); font-weight: 600; transition: background .2s ease, border-color .2s ease, transform .15s ease; }
+.pd-controls { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; }
+.pd-attack-btn { cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 11px; border-radius: 7px; border: 1px solid rgb(165 119 34 / 0.38); background: var(--ty-tessera-soft); color: var(--ty-tessera); font-family: var(--ty-font-mono); font-size: 10.8px; font-weight: 700; white-space: nowrap; transition: background .18s ease, border-color .18s ease, transform .15s ease; }
+.pd-attack-btn:hover { border-color: var(--ty-tessera); transform: translateY(-1px); }
+.prob-diagram[data-mode="attack"] .pd-attack-btn { background: var(--ty-tessera); color: #fff; border-color: var(--ty-tessera); }
+.pd-attack-btn svg { width: 13px; height: 13px; flex: none; }
+.pd-cutoff { width: 100%; text-align: left; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 11px; border-radius: 7px; border: 1px solid rgb(156 43 33 / 0.34); background: var(--ty-err-soft); font-family: var(--ty-font-sans); font-size: 11.4px; color: var(--ty-err); font-weight: 600; transition: background .2s ease, border-color .2s ease, transform .15s ease; }
 .pd-cutoff:hover { border-color: var(--ty-err); transform: translateY(-1px); }
 .prob-diagram[data-killed="true"] .pd-cutoff { background: var(--ty-err); color: #fff; border-color: var(--ty-err); }
-.pd-cutoff span { display: inline-flex; align-items: center; gap: 6px; }
-.pd-cutoff svg { width: 14px; height: 14px; flex: none; }
-.pd-cutoff code { font-family: var(--ty-font-mono); font-size: 10.6px; padding: 2px 7px; border-radius: 4px; background: var(--ty-surface-raised); color: var(--ty-err); white-space: nowrap; flex: none; }
+.pd-cutoff span { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.pd-cutoff svg { width: 13.5px; height: 13.5px; flex: none; }
+.pd-cutoff code { font-family: var(--ty-font-mono); font-size: 10.4px; padding: 2px 7px; border-radius: 4px; background: var(--ty-surface-raised); color: var(--ty-err); white-space: nowrap; flex: none; }
 
 /* Right 2x2 Feature Cards */
 .prob-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-content: stretch; }
-.prob-card { border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface-raised); padding: 20px 20px 18px; display: flex; flex-direction: column; gap: 10px; transition: transform .22s ease, border-color .22s ease, box-shadow .22s ease; }
+.prob-card { position: relative; border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface-raised); padding: 20px 20px 18px; display: flex; flex-direction: column; gap: 10px; cursor: pointer; transition: transform .22s ease, border-color .22s ease, box-shadow .22s ease; }
 .prob-card:hover { transform: translateY(-2px); border-color: var(--ty-line-strong); box-shadow: var(--ty-shadow); }
-@media (prefers-reduced-motion: reduce) { .pd-pulse { animation: none; display: none; } .prob-card, .pd-node { transition: none; } }
+.prob-card.is-sync { border-color: var(--ty-brand); box-shadow: 0 6px 20px rgb(31 63 143 / 0.10); }
+.prob-card[data-pd-card="1"].is-sync { border-color: var(--ty-tessera); box-shadow: 0 6px 20px rgb(165 119 34 / 0.12); }
+.prob-card[data-pd-card="2"].is-sync { border-color: var(--ty-ok); box-shadow: 0 6px 20px rgb(21 94 56 / 0.12); }
+.prob-card[data-pd-card="3"].is-sync { border-color: var(--ty-err); box-shadow: 0 6px 20px rgb(156 43 33 / 0.12); }
+@media (prefers-reduced-motion: reduce) { .pd-pulse, .pd-live-dot, .pd-chain::before, .pd-node::after, .pd-meter-fill::after { animation: none !important; } .pd-pulse { display: none; } .prob-card, .pd-node, .pd-meter-fill { transition: none; } }
 .prob-ico { width: 32px; height: 32px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; background: var(--ty-paper-tint); color: var(--ty-brand); border: 1px solid var(--ty-line); }
 .prob-ico.gold { background: var(--ty-tessera-soft); color: var(--ty-tessera); border-color: rgb(165 119 34 / 0.28); }
 .prob-ico.ok { background: var(--ty-ok-soft); color: var(--ty-ok); border-color: rgb(21 94 56 / 0.24); }
@@ -351,7 +409,7 @@ h1, h2, h3, .brand { font-family: var(--ty-font-display); }
 .prob-spec { margin-top: auto; padding-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
 .prob-spec span { font-family: var(--ty-font-mono); font-size: 10.8px; padding: 3px 8px; border-radius: 999px; background: var(--ty-paper-tint); color: var(--ty-ink-3); font-weight: 600; }
 @media (max-width: 980px) { .idea-grid { grid-template-columns: 1fr; gap: 28px; } }
-@media (max-width: 640px) { .prob-cards { grid-template-columns: 1fr; } .pd-node.tier2 { margin-left: 6px; } .pd-node.tier3 { margin-left: 12px; } }
+@media (max-width: 640px) { .prob-cards, .pd-controls { grid-template-columns: 1fr; } .pd-node.tier2 { margin-left: 6px; } .pd-node.tier3 { margin-left: 12px; } }
 
 /* Section 3: Comparison Matrix */
 .cmp-section { background: var(--ty-paper-tint); }
@@ -572,12 +630,24 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
 @media (max-width: 900px) { .bench-charts { grid-template-columns: 1fr; } }
 @media (max-width: 520px) { .bchart-row { grid-template-columns: 118px minmax(0, 1fr) 72px; gap: 7px; font-size: 10.8px; } }
 .bench-foot { margin-top: 18px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; font-size: 13.5px; color: var(--ty-ink-2); }
+.bench-caveat { margin-top: 10px; padding: 8px 12px; border-radius: 7px; background: var(--ty-paper-tint); border: 1px solid var(--ty-line); font-size: 11.8px; line-height: 1.5; color: var(--ty-ink-3); }
+.bench-caveat strong { color: var(--ty-ink-2); }
+.bench-details { margin-top: 18px; border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface-raised); overflow: hidden; }
+.bench-details summary { list-style: none; cursor: pointer; padding: 13px 18px; display: flex; align-items: center; justify-content: space-between; gap: 12px; font-family: var(--ty-font-mono); font-size: 12px; font-weight: 700; color: var(--ty-brand); user-select: none; transition: background .15s ease; }
+.bench-details summary::-webkit-details-marker { display: none; }
+.bench-details summary:hover { background: var(--ty-paper-tint); }
+.bench-details summary::after { content: "+ Expand"; font-size: 11px; color: var(--ty-ink-3); }
+.bench-details[open] summary { border-bottom: 1px solid var(--ty-line); }
+.bench-details[open] summary::after { content: "− Collapse"; }
+.bench-details-body { padding: 18px; display: grid; gap: 18px; background: var(--ty-surface); }
+.bench-details-body .bench-charts { margin-top: 0; }
+.bench-details-body .bench-table-wrap { margin-top: 0; }
 
 /* Section 7: Verified Numbers Strip */
 .metrics-band { padding: 46px 0; border-bottom: 1px solid var(--ty-line); background: var(--ty-surface); }
 .metrics-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 24px; }
 .metric-item { padding-left: 18px; border-left: 2px solid var(--ty-line-strong); }
-.metric-num { font-family: var(--ty-font-mono); font-size: clamp(26px, 2.5vw, 34px); font-weight: 700; color: var(--ty-ink); line-height: 1.1; margin-bottom: 6px; }
+.metric-num { font-family: var(--ty-font-mono); font-size: clamp(22px, 2.2vw, 32px); font-weight: 700; color: var(--ty-ink); line-height: 1.1; margin-bottom: 6px; white-space: nowrap; }
 .metric-label { font-size: 14px; font-weight: 600; color: var(--ty-ink); }
 .metric-sub { font-size: 12.2px; color: var(--ty-ink-3); margin-top: 2px; font-family: var(--ty-font-mono); }
 
@@ -668,9 +738,7 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
     <nav class="nav-links" aria-label="Primary">
       <a href="#problem" data-i18n="nav.problem">Why Agents Break IAM</a>
       <a href="#compare" data-i18n="nav.compare">Compare</a>
-      <a href="#preview" data-i18n="nav.preview">Product</a>
       <a href="#architecture" data-i18n="nav.arch">Architecture</a>
-      <a href="#pqc" data-i18n="nav.pqc">Post-Quantum</a>
       <a href="#benchmark" data-i18n="nav.bench">Benchmarks</a>
       <a href="docs.html" data-i18n="nav.docs">Docs</a>
       <a href="#quickstart" data-i18n="nav.quickstart">Quickstart</a>
@@ -793,9 +861,9 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
         <p class="idea-statement" data-i18n="prob.statement">Human IAM was built for browsers and passwords — not autonomous agents calling MCP servers at 3 AM.</p>
         <p class="idea-note" data-i18n="prob.note">Teams shipping AI agents today either paste all-access static API keys into prompts or pay steep per-agent fees to legacy IAM platforms that cannot track delegation. HekateKey gives every agent its own cryptographic identity with a human owner and strict scope ceilings.</p>
 
-        <div class="prob-diagram" id="probDiagram" data-killed="false" aria-label="HekateKey trust chain and blast-radius containment model">
+        <div class="prob-diagram" id="probDiagram" data-killed="false" data-mode="flow" aria-label="HekateKey interactive trust chain and blast-radius containment simulator">
           <div class="pd-hd">
-            <span data-i18n="prob.diag_hd">Monotonic Trust &amp; Containment Model</span>
+            <span class="pd-hd-title"><span class="pd-live-dot" aria-hidden="true"></span><span data-i18n="prob.diag_hd">Monotonic Trust &amp; Containment Model</span></span>
             <span class="pd-badge" id="pdBadge" data-i18n="prob.diag_badge">Scopes only narrow</span>
           </div>
           <div class="pd-chain">
@@ -803,8 +871,9 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
             <div class="pd-node is-active" data-pd-step="0">
               <div class="pd-node-top">
                 <span class="pd-role"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><span data-i18n="prob.d1">1. Human Sponsor</span></span>
-                <span class="pd-who">usr_ada · Active Member</span>
+                <span class="pd-who">usr_ada · 100%</span>
               </div>
+              <div class="pd-meter" aria-hidden="true"><div class="pd-meter-fill t1"></div></div>
               <div class="pd-tags">
                 <span class="pd-tag">SCIM / OIDC lifecycle</span>
                 <span class="pd-tag">Accountable owner</span>
@@ -814,9 +883,10 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
             <div class="pd-node tier2" data-pd-step="1">
               <div class="pd-node-top">
                 <span class="pd-role"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="10" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4"/></svg><span data-i18n="prob.d2">2. Primary Agent</span></span>
-                <span class="pd-who">agt_triage · DPoP</span>
+                <span class="pd-who">agt_triage · 56%</span>
                 <span class="pd-revoked">REVOKED · 401</span>
               </div>
+              <div class="pd-meter" aria-hidden="true"><div class="pd-meter-fill t2"></div></div>
               <div class="pd-tags">
                 <span class="pd-tag">invoices:read</span>
                 <span class="pd-tag">refunds:create</span>
@@ -827,47 +897,55 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
             <div class="pd-node tier3" data-pd-step="2">
               <div class="pd-node-top">
                 <span class="pd-role"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span data-i18n="prob.d3">3. Delegated Sub-Agent</span></span>
-                <span class="pd-who">agt_refund · RFC 8693</span>
+                <span class="pd-who">agt_refund · 28%</span>
                 <span class="pd-revoked">REVOKED · 401</span>
               </div>
+              <div class="pd-meter" aria-hidden="true"><div class="pd-meter-fill t3"></div></div>
               <div class="pd-tags">
                 <span class="pd-tag narrow">invoices:read only</span>
                 <span class="pd-tag narrow">mcp.acme.com/billing</span>
                 <span class="pd-tag blocked">refunds:create</span>
               </div>
+              <span class="pd-attack-pill" id="pdAttackPill">⚡ invoices:delete → 400 BLOCKED (ScopeOverActorCeiling)</span>
             </div>
           </div>
 
-          <button type="button" class="pd-cutoff" id="pdKillBtn" aria-pressed="false">
-            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg><span id="pdKillText" data-i18n="prob.d4">Offboard sponsor or trigger kill switch — entire chain dies at once</span></span>
-            <code id="pdKillCode">Test Kill Switch</code>
-          </button>
+          <div class="pd-controls">
+            <button type="button" class="pd-attack-btn" id="pdAttackBtn" aria-pressed="false">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              <span id="pdAttackLabel" data-i18n="prob.btn_attack">Simulate Injection</span>
+            </button>
+            <button type="button" class="pd-cutoff" id="pdKillBtn" aria-pressed="false">
+              <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg><span id="pdKillText" data-i18n="prob.d4">Offboard sponsor or trigger kill switch — entire chain dies at once</span></span>
+              <code id="pdKillCode" data-i18n="prob.btn_kill">Test Kill Switch</code>
+            </button>
+          </div>
         </div>
       </div>
 
       <div class="prob-cards">
-        <article class="prob-card">
+        <article class="prob-card is-sync" data-pd-card="0">
           <div class="prob-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><polyline points="16 11 18 13 22 9"/></svg></div>
           <h3 data-i18n="prob.c1k">Human sponsor, zero orphan bots</h3>
           <p data-i18n="prob.c1v">Every agent is tied to an active team member. When an employee is suspended or offboarded through SCIM or OIDC, every agent they sponsor loses access automatically.</p>
           <div class="prob-spec"><span>sponsor_user_id</span><span>SCIM · OIDC</span></div>
         </article>
 
-        <article class="prob-card">
+        <article class="prob-card" data-pd-card="1">
           <div class="prob-ico gold"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg></div>
           <h3 data-i18n="prob.c2k">Auditable delegation, never silent impersonation</h3>
           <p data-i18n="prob.c2v">Each token exchange appends the caller to a nested actor chain while refusing silent impersonation by default. Downstream MCP servers and APIs always know both who authorized the task and which agent executed it.</p>
           <div class="prob-spec"><span>RFC 8693</span><span>nested act claim</span></div>
         </article>
 
-        <article class="prob-card">
+        <article class="prob-card" data-pd-card="2">
           <div class="prob-ico ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg></div>
           <h3 data-i18n="prob.c3k">Hard ceilings against prompt injection</h3>
           <p data-i18n="prob.c3v">Permissions and target MCP resources can only narrow as work is delegated, never expand. Even a hijacked agent cannot escalate scopes or pivot to another service.</p>
           <div class="prob-spec"><span>RFC 8707</span><span>monotonic ceiling</span></div>
         </article>
 
-        <article class="prob-card">
+        <article class="prob-card" data-pd-card="3">
           <div class="prob-ico err"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg></div>
           <h3 data-i18n="prob.c4k">No static secrets and an instant kill switch</h3>
           <p data-i18n="prob.c4v">Agents authenticate with short-lived, sender-constrained keys so stolen tokens cannot be replayed. One API call permanently disables an agent and invalidates every token it delegated.</p>
@@ -1009,7 +1087,7 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
                 <div class="pv-c-item">Signing Keys (PQC)</div>
                 <div class="pv-c-item">Organizations</div>
                 <div class="pv-c-item">OAuth / MCP Clients</div>
-                <div class="pv-c-item">OIDC Brokering</div>
+                <div class="pv-c-item">SCIM 2.0 Tokens</div>
                 <div class="pv-c-item">Audit &amp; SSF</div>
               </div>
               <div class="pv-c-main">
@@ -1052,25 +1130,25 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
             </div>
           </div>
 
-          <!-- Tab 3: Zero-JS Hosted Login (Passkeys + OIDC Brokering) -->
+          <!-- Tab 3: Zero-JS Hosted Login (Argon2id + TOTP MFA) -->
           <div class="pv-panel" data-pv-panel="login" hidden>
             <div class="pv-auth-card">
               <div class="pv-auth-hd">
                 <span class="pv-auth-brand"><img src="logo-mark.svg" alt="" width="22" height="22" style="border-radius:4px;"> Acme Workspace</span>
-                <span class="pv-org-pill">Passkeys · OIDC SSO</span>
+                <span class="pv-org-pill">Argon2id · TOTP MFA</span>
               </div>
               <div style="font-size:13px;color:var(--pv-muted);">Sign in as a human sponsor to authorize agents and manage ceilings.</div>
               <div class="pv-field">
                 <label>Work email</label>
                 <div class="pv-input">ada@acme.com</div>
               </div>
-              <div class="pv-submit">Sign in with Passkey (WebAuthn)</div>
-              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-                <div class="pv-ghost">Google OIDC</div>
-                <div class="pv-ghost">Microsoft Entra</div>
+              <div class="pv-field">
+                <label>TOTP Authenticator (RFC 6238)</label>
+                <div class="pv-input">482 · 917</div>
               </div>
+              <div class="pv-submit">Sign in (Zero-JS Strict CSP)</div>
               <div style="display:flex;justify-content:space-between;font-family:var(--ty-font-mono);font-size:11px;color:var(--pv-muted);">
-                <span>POST /auth/passkeys/login/finish</span>
+                <span>POST /login · HttpOnly SameSite=Lax</span>
                 <span>Zero-JS · Strict CSP</span>
               </div>
             </div>
@@ -1127,9 +1205,9 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
   <section class="section" id="pqc">
     <div class="container pqc-grid">
       <div>
-        <span class="eyebrow" data-i18n="pqc.eyebrow">Standards &amp; cryptographic moat · v0.2.0</span>
+        <span class="eyebrow" data-i18n="pqc.eyebrow">Standards &amp; cryptographic moat · v0.2.1</span>
         <h2 style="margin:0 0 14px;font-size:clamp(26px,3vw,36px);line-height:1.14;letter-spacing:-0.02em;color:var(--ty-ink);" data-i18n="pqc.title">815/815 OIDF conformance and post-quantum crypto — zero legacy baggage.</h2>
-        <p style="margin:0;font-size:16px;line-height:1.65;color:var(--ty-ink-2);" data-i18n="pqc.lead">Unlike bolt-on agent wrappers, HekateKey is a complete, standards-verified identity server in one ~25 MB Rust binary over PostgreSQL — with Passkeys, OIDC brokering, SCIM 2.0, Vault/AWS KMS auto-unseal, and NIST FIPS 203/204 out of the box.</p>
+        <p style="margin:0;font-size:16px;line-height:1.65;color:var(--ty-ink-2);" data-i18n="pqc.lead">Unlike bolt-on agent wrappers, HekateKey is a complete, standards-verified identity server in one ~25 MB Rust binary over PostgreSQL — with Keycloak realm parity, FAPI 2.0, SCIM 2.0, CIBA/RAR, Vault/AWS KMS auto-unseal, and NIST FIPS 203/204 out of the box.</p>
 
         <div class="reward-card">
           <h3 data-i18n="pqc.barTitle">CI-enforced cryptographic &amp; standards guarantees</h3>
@@ -1291,6 +1369,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
               <div class="bchart-row"><span class="bchart-name">Keycloak 26</span><div class="bchart-track"><div class="bchart-fill kc" style="width:84.7%"></div></div><span class="bchart-val muted">188 /s</span></div>
               <div class="bchart-row"><span class="bchart-name">HekateKey ES256</span><div class="bchart-track"><div class="bchart-fill hk" style="width:71.6%"></div></div><span class="bchart-val">159 /s</span></div>
             </div>
+            <div class="bench-caveat"><strong>Methodology note:</strong> ES256 ran first as Aurora warmed from 0.5 → 8.0 ACU; ML-DSA-65 ran second on warmed 7–8 ACU Aurora. See <a href="performance.md" target="_blank" rel="noopener">performance.md</a> for all 72 raw runs and fixed-CPU Docker results.</div>
           </div>
         </div>
 
@@ -1352,6 +1431,9 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
           </svg>
         </div>
 
+        <details class="bench-details">
+          <summary data-i18n="bench.details_toggle">Inspect all 8 scenarios &amp; 1 → 16 → 64 VU scaling curves (72 AWS runs)</summary>
+          <div class="bench-details-body">
         <div class="bench-charts" aria-label="Throughput scaling curves from 1 to 16 to 64 virtual users">
           <div class="bchart">
             <div class="bchart-hd">
@@ -1504,6 +1586,8 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
             </tbody>
           </table>
         </div>
+          </div>
+        </details>
 
         <div class="bench-callout">
           <div class="bench-callout-hd">
@@ -1804,8 +1888,8 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
       </div>
       <div class="metric-item">
         <div class="metric-num">0</div>
-        <div class="metric-label" data-i18n="m.c4">Shared agent secrets &amp; timing CVEs</div>
-        <div class="metric-sub">private_key_jwt + DPoP default</div>
+        <div class="metric-label" data-i18n="m.c4">Shared secrets, timing CVEs &amp; unsafe Rust</div>
+        <div class="metric-sub">private_key_jwt + DPoP · 108k LOC Rust</div>
       </div>
     </div>
   </section>
@@ -1822,6 +1906,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
           <div class="cli-tabs">
             <div class="cli-tab-group" role="tablist">
               <button type="button" class="wb-tab" role="tab" aria-selected="true" data-cli="agent">Register, Exchange &amp; Kill</button>
+              <button type="button" class="wb-tab" role="tab" aria-selected="false" data-cli="mcp">MCP Server</button>
               <button type="button" class="wb-tab" role="tab" aria-selected="false" data-cli="ts">TS / MCP SDK</button>
               <button type="button" class="wb-tab" role="tab" aria-selected="false" data-cli="axum">Rust (Axum)</button>
               <button type="button" class="wb-tab" role="tab" aria-selected="false" data-cli="deploy">Deploy / Helm</button>
@@ -1842,7 +1927,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
           <div class="gtm-card">
             <span class="gtm-tag" data-i18n="gtm.ossTag">Open Source · Apache-2.0</span>
             <h3 data-i18n="gtm.ossTitle">Self-host the full engine</h3>
-            <p data-i18n="gtm.ossDesc">Unlimited AI agents, Passkeys, OIDC brokering, FAPI 2.0, SCIM 2.0, CIBA/RAR, and post-quantum crypto in one Rust binary over your PostgreSQL.</p>
+            <p data-i18n="gtm.ossDesc">Unlimited AI agents, Keycloak realm parity, FAPI 2.0, SCIM 2.0, CIBA/RAR, SSF/CAEP, and post-quantum crypto in one Rust binary over your PostgreSQL.</p>
             <a class="gtm-cta" href="docs.html" data-i18n="gtm.ossCta">Read full documentation →</a>
           </div>
           <div class="gtm-card ent">
@@ -1870,8 +1955,12 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
             <span class="spec-path">WebCrypto Token Verifier</span>
             <span class="spec-desc">Sign/Verify ES256/RS256 &amp; AKP</span>
           </a>
+          <a class="spec-link-row" href="https://glama.ai/mcp/servers/hekatekey/hekatekey-mcp" target="_blank" rel="noopener">
+            <span class="spec-path">Official MCP Server (Glama.ai)</span>
+            <span class="spec-desc">hekatekey-mcp v0.2.2 · GHCR &amp; stdio</span>
+          </a>
           <a class="spec-link-row" href="openapi.json" target="_blank" rel="noopener">
-            <span class="spec-path">openapi.json (v0.2.0)</span>
+            <span class="spec-path">openapi.json (v0.2.1)</span>
             <span class="spec-desc">Complete OpenAPI 3.1 contract</span>
           </a>
         </div>
@@ -1931,12 +2020,13 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
 
   var CLI_SNIPPETS = {
     agent: '# 1. Register an AI agent with a human sponsor & hard ceilings (public keys only)\ncurl -sX POST https://auth.acme.com/organizations/current/agents \\\n  -H "Cookie: hekatekey_session=$SESSION" \\\n  -H "Content-Type: application/json" -d \'{\n    "name": "refund-subagent",\n    "sponsorUserId": "0192f000-7000-8000-ada",\n    "scopes": ["invoices:read", "refunds:create"],\n    "resources": ["https://mcp.acme.com/billing"],\n    "mayActFor": "sponsor",\n    "dpopBoundAccessTokens": true,\n    "jwks": { "keys": [{ "kty": "EC", "crv": "P-256", "x": "...", "y": "..." }] }\n  }\'\n\n# 2. RFC 8693 delegated token exchange (narrows scope & records nested act chain)\ncurl -sX POST https://auth.acme.com/oauth/token \\\n  -H "DPoP: $DPOP_PROOF_JWT" \\\n  -d "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \\\n  -d "client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer" \\\n  -d "client_assertion=$PRIVATE_KEY_JWT" \\\n  -d "subject_token=$USER_OR_PARENT_TOKEN" \\\n  -d "subject_token_type=urn:ietf:params:oauth:token-type:access_token" \\\n  -d "resource=https://mcp.acme.com/billing" \\\n  -d "scope=invoices:read"\n\n# 3. Instant one-way kill switch -> 200 OK (status: "disabled") + CAEP/RISC SSF\ncurl -sX POST https://auth.acme.com/organizations/current/agents/$AGENT_ID/disable \\\n  -H "Cookie: hekatekey_session=$SESSION" \\\n  -H "Content-Type: application/json" \\\n  -d \'{"reason":"anomalous refund volume"}\'',
-    ts: '// Zero-dependency TypeScript / Node 20+ SDK for MCP Servers & APIs\n// WebCrypto offline verification: ES256/ES384/RS256/PS256/EdDSA + DPoP + mTLS + act chain\nimport { WindsockResourceServer } from "@hekatekey/resource";\n\nconst rs = new WindsockResourceServer({\n  issuer: "https://auth.acme.com",\n  audience: "https://mcp.acme.com/billing",\n  requireDpop: true,\n});\n\nconst auth = await rs.authenticateRequest({\n  authorization: req.headers.authorization,\n  dpop: req.headers.dpop,\n  method: req.method,\n  url: req.url,\n  requiredScopes: ["invoices:read"],\n});\n\n// Always know BOTH the human authorizer and the acting agent chain:\nconsole.log(auth.sub, auth.claims.act);',
+    mcp: '# Official HekateKey MCP Server (v0.2.2) — live on Glama.ai & GHCR\n# Manage AI agents, inspect RFC 8693 delegations, and trigger the Kill Switch from Claude/Cursor\ndocker run --rm -i \\\n  -e HEKATEKEY_URL=https://auth.acme.com \\\n  -e HEKATEKEY_API_KEY=$HEKATEKEY_API_KEY \\\n  ghcr.io/hekatekey/hekatekey-mcp:0.2.2\n\n# Or add to claude_desktop_config.json / Cursor MCP settings:\n# {\n#   "mcpServers": {\n#     "hekatekey": {\n#       "command": "npx",\n#       "args": ["-y", "github:hekatekey/hekatekey-mcp"],\n#       "env": { "HEKATEKEY_URL": "https://auth.acme.com", "HEKATEKEY_API_KEY": "..." }\n#     }\n#   }\n# }',
+    ts: '// Zero-dependency TypeScript / Node 20+ SDK for MCP Servers & APIs\n// WebCrypto offline verification: ES256/ES384/RS256/PS256/EdDSA + DPoP + mTLS + act chain\nimport { HekateKeyResourceServer } from "@hekatekey/resource";\n\nconst rs = new HekateKeyResourceServer({\n  issuer: "https://auth.acme.com",\n  audience: "https://mcp.acme.com/billing",\n  requireDpop: true,\n});\n\nconst auth = await rs.authenticateRequest({\n  authorization: req.headers.authorization,\n  dpop: req.headers.dpop,\n  method: req.method,\n  url: req.url,\n  requiredScopes: ["invoices:read"],\n});\n\n// Always know BOTH the human authorizer and the acting agent chain:\nconsole.log(auth.sub, auth.claims.act);',
     axum: '// Cargo.toml: hekatekey-resource = "0.2" (offline ES256 + ML-DSA-65/87 + DPoP + RFC 9728)\nuse std::sync::Arc;\nuse axum::{routing::post, Router};\nuse hekatekey_resource::{DpopMode, ResourceServer, ResourceServerConfig};\nuse hekatekey_resource::axum::{metadata_router, ResourceLayer, Token};\n\nlet mut config = ResourceServerConfig::new(\n    "https://mcp.acme.com/billing",\n    "https://auth.acme.com",\n);\nconfig.dpop = DpopMode::Required;\nlet rs = Arc::new(ResourceServer::new(config)?);\n\nlet app = Router::new()\n    .route("/mcp", post(mcp_handler))\n    .layer(ResourceLayer::new(Arc::clone(&rs)).require_scopes(&["invoices:read"]))\n    .merge(metadata_router(rs)); // RFC 9728 Protected Resource Metadata for MCP clients\n\nasync fn mcp_handler(Token(auth): Token) -> String {\n    format!("human={} actor={:?}", auth.token.sub, auth.token.current_actor())\n}',
-    deploy: '# Run locally in 60 seconds\ncargo install hekatekey\ncreatedb hekatekey\necho \'database_url = "postgres://localhost/hekatekey"\' > hekatekey.toml\nwindsock init --hybrid-mlkem768\nwindsock serve --bind 127.0.0.1:8080\n\n# Or deploy multi-arch GHCR image to Kubernetes via Helm\ndocker pull ghcr.io/hekatekey/hekatekey:0.2.0\nhelm install hekatekey ./deploy/helm/hekatekey \\\n  --set configSecretName=hekatekey-config \\\n  --set metrics.scrape=true',
+    deploy: '# Run locally in 60 seconds\ncargo install hekatekey\ncreatedb hekatekey\necho \'database_url = "postgres://localhost/hekatekey"\' > hekatekey.toml\nhekatekey init --hybrid-mlkem768\nhekatekey serve --bind 127.0.0.1:8080\n\n# Or deploy multi-arch GHCR image to Kubernetes via Helm\ndocker pull ghcr.io/hekatekey/hekatekey:0.2.1\nhelm install hekatekey ./deploy/helm/hekatekey \\\n  --set configSecretName=hekatekey-config \\\n  --set metrics.scrape=true',
     kms: '# hekatekey.toml — zero env vars, auto-unseal via AWS KMS or Vault Transit\ndatabase_url = "postgres://hekatekey@db.internal/hekatekey?sslmode=verify-full"\n\n[unseal.aws_kms]\nregion = "us-east-1"\nkey_id = "alias/hekatekey-root"\ncredentials_file = "/run/secrets/aws-kms.toml"\n\n# Or HashiCorp Vault Transit:\n# [unseal.vault_transit]\n# address = "https://vault.internal:8200"\n# key_name = "hekatekey-root"\n# token_file = "/run/secrets/vault-token"'
   };
-  var CLI_LANG = { agent: 'bash', ts: 'rust', axum: 'rust', deploy: 'bash', kms: 'toml' };
+  var CLI_LANG = { agent: 'bash', mcp: 'bash', ts: 'rust', axum: 'rust', deploy: 'bash', kms: 'toml' };
 
   function b64url(bytes) {
     var bin = '';
@@ -2307,40 +2397,110 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
     });
   });
 
-  // Animated & Interactive Trust Chain Diagram (#problem)
+  // Animated & Interactive Trust Chain Simulator (#problem)
   var probDiagram = document.getElementById('probDiagram');
   var pdKillBtn = document.getElementById('pdKillBtn');
+  var pdAttackBtn = document.getElementById('pdAttackBtn');
+  var pdAttackLabel = document.getElementById('pdAttackLabel');
   var pdBadge = document.getElementById('pdBadge');
   var pdKillCode = document.getElementById('pdKillCode');
   if (probDiagram && pdKillBtn) {
     var pdNodes = probDiagram.querySelectorAll('[data-pd-step]');
-    var pdIdx = 0;
+    var pdCards = document.querySelectorAll('[data-pd-card]');
+    var pdPhase = 0; // 0: Sponsor, 1: Primary Agent, 2: Sub-Agent narrowed, 3: Prompt Injection Blocked!
     var pdHovered = false;
+    var pdManualAttack = false;
+
+    function pdDict() {
+      var lang = window.WindsockState ? window.WindsockState.getLang() : 'en';
+      return (window.WINDSOCK_I18N && window.WINDSOCK_I18N[lang]) || (window.WINDSOCK_I18N && window.WINDSOCK_I18N.en) || {};
+    }
+
+    function applyPdPhase(phase) {
+      if (probDiagram.getAttribute('data-killed') === 'true') return;
+      pdPhase = phase;
+      var d = pdDict();
+      var isAttack = phase === 3;
+      probDiagram.setAttribute('data-mode', isAttack ? 'attack' : 'flow');
+      if (pdAttackBtn) pdAttackBtn.setAttribute('aria-pressed', String(isAttack));
+      var nodeIdx = isAttack ? 2 : phase;
+      pdNodes.forEach(function (n, i) {
+        n.classList.toggle('is-active', !isAttack && i === nodeIdx);
+        n.classList.remove('is-attacked');
+      });
+      if (isAttack && pdNodes[2]) {
+        void pdNodes[2].offsetWidth; // trigger CSS shake cleanly
+        pdNodes[2].classList.add('is-attacked');
+      }
+      var cardIdx = isAttack ? 2 : phase;
+      pdCards.forEach(function (c, i) { c.classList.toggle('is-sync', i === cardIdx); });
+      if (pdBadge) {
+        if (isAttack) pdBadge.textContent = d['prob.badge_attack'] || 'Injection blocked · 400';
+        else if (phase === 0) pdBadge.textContent = d['prob.badge_s0'] || 'Step 1/4 · Sponsor verified';
+        else if (phase === 1) pdBadge.textContent = d['prob.badge_s1'] || 'Step 2/4 · Scopes narrowed';
+        else pdBadge.textContent = d['prob.diag_badge'] || 'Scopes only narrow';
+      }
+    }
+
     probDiagram.addEventListener('mouseenter', function () { pdHovered = true; });
     probDiagram.addEventListener('mouseleave', function () { pdHovered = false; });
+
+    pdNodes.forEach(function (n, i) {
+      n.addEventListener('click', function () {
+        if (probDiagram.getAttribute('data-killed') === 'true') return;
+        pdManualAttack = false;
+        applyPdPhase(i);
+      });
+    });
+
+    pdCards.forEach(function (card) {
+      var idx = parseInt(card.getAttribute('data-pd-card'), 10);
+      card.addEventListener('mouseenter', function () {
+        pdHovered = true;
+        if (idx === 3) return;
+        if (probDiagram.getAttribute('data-killed') === 'true') return;
+        applyPdPhase(idx === 2 ? 3 : idx);
+      });
+      card.addEventListener('mouseleave', function () { pdHovered = false; });
+      card.addEventListener('click', function () {
+        if (idx === 3) { pdKillBtn.click(); return; }
+        if (probDiagram.getAttribute('data-killed') === 'true') pdKillBtn.click();
+        applyPdPhase(idx === 2 ? 3 : idx);
+      });
+    });
+
+    if (pdAttackBtn) {
+      pdAttackBtn.addEventListener('click', function () {
+        if (probDiagram.getAttribute('data-killed') === 'true') pdKillBtn.click();
+        pdManualAttack = !pdManualAttack;
+        applyPdPhase(pdManualAttack ? 3 : 0);
+      });
+    }
+
     var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (!reduced) {
       setInterval(function () {
-        if (pdHovered || probDiagram.getAttribute('data-killed') === 'true') return;
-        pdIdx = (pdIdx + 1) % pdNodes.length;
-        pdNodes.forEach(function (n, i) { n.classList.toggle('is-active', i === pdIdx); });
-      }, 1800);
+        if (pdHovered || pdManualAttack || probDiagram.getAttribute('data-killed') === 'true') return;
+        applyPdPhase((pdPhase + 1) % 4);
+      }, 2100);
     }
+
     pdKillBtn.addEventListener('click', function () {
       var killed = probDiagram.getAttribute('data-killed') !== 'true';
+      var d = pdDict();
       probDiagram.setAttribute('data-killed', String(killed));
       pdKillBtn.setAttribute('aria-pressed', String(killed));
       if (killed) {
-        pdNodes.forEach(function (n) { n.classList.remove('is-active'); });
-        if (pdBadge) pdBadge.textContent = 'Chain severed · CAEP + RISC';
-        if (pdKillCode) pdKillCode.textContent = 'Reset Demo';
+        pdManualAttack = false;
+        probDiagram.setAttribute('data-mode', 'killed');
+        if (pdAttackBtn) pdAttackBtn.setAttribute('aria-pressed', 'false');
+        pdNodes.forEach(function (n) { n.classList.remove('is-active', 'is-attacked'); });
+        pdCards.forEach(function (c, i) { c.classList.toggle('is-sync', i === 3); });
+        if (pdBadge) pdBadge.textContent = d['prob.badge_killed'] || 'Chain severed · CAEP + RISC';
+        if (pdKillCode) pdKillCode.textContent = d['prob.btn_reset'] || 'Reset Demo';
       } else {
-        pdIdx = 0;
-        pdNodes.forEach(function (n, i) { n.classList.toggle('is-active', i === 0); });
-        var lang = window.WindsockState ? window.WindsockState.getLang() : 'en';
-        var dict = (window.WINDSOCK_I18N && window.WINDSOCK_I18N[lang]) || {};
-        if (pdBadge) pdBadge.textContent = dict['prob.diag_badge'] || 'Scopes only narrow';
-        if (pdKillCode) pdKillCode.textContent = 'Test Kill Switch';
+        if (pdKillCode) pdKillCode.textContent = d['prob.btn_kill'] || 'Test Kill Switch';
+        applyPdPhase(0);
       }
     });
   }

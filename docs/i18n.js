@@ -1,4 +1,4 @@
-// Complete 7-language catalog for HekateKey v0.2.0 (en, pt-BR, es, fr, de, ja, zh-CN).
+// Complete 7-language catalog for HekateKey v0.2.1 (en, pt-BR, es, fr, de, ja, zh-CN).
 // Positioned around AI Agent Authentication, Delegation, and Kill Switch —
 // backed by OAuth 2.1, FAPI 2.0 (815/815 OIDF), and NIST post-quantum crypto.
 window.WINDSOCK_LOCALES = [
@@ -143,9 +143,9 @@ window.WINDSOCK_I18N = {
     'arch.h4t': '4. Offline MCP/API SDKs',
     'arch.h4d': 'Rust (hekatekey-resource) verifies ES256, ML-DSA-65/87, DPoP, act chains, and RFC 9728 offline; zero-dep TS SDK verifies ES256/RS256/PS256/EdDSA, DPoP, mTLS, and act via WebCrypto.',
 
-    'pqc.eyebrow': 'Standards & cryptographic moat · v0.2.0',
+    'pqc.eyebrow': 'Standards & cryptographic moat · v0.2.1',
     'pqc.title': '815/815 OIDF conformance and post-quantum crypto — zero legacy baggage.',
-    'pqc.lead': 'Unlike bolt-on agent wrappers, HekateKey is a complete, standards-verified identity server in one ~25 MB Rust binary over PostgreSQL — with Passkeys, OIDC brokering, SCIM 2.0, Vault/AWS KMS auto-unseal, and NIST FIPS 203/204 out of the box.',
+    'pqc.lead': 'Unlike bolt-on agent wrappers, HekateKey is a complete, standards-verified identity server in one ~25 MB Rust binary over PostgreSQL — with Keycloak realm parity, FAPI 2.0, SCIM 2.0, CIBA/RAR, Vault/AWS KMS auto-unseal, and NIST FIPS 203/204 out of the box.',
     'pqc.barTitle': 'CI-enforced cryptographic & standards guarantees',
     'pqc.barNote': 'cargo-deny blocks ring, rsa 0.9, p256, and crypto-bigint. Zero runtime env vars; signing keys, TOTP seeds, and broker secrets stay AES-256-GCM encrypted at rest.',
     'pqc.l1t': 'Transport: Hybrid TLS 1.3 (FIPS 203)',
@@ -210,7 +210,7 @@ window.WINDSOCK_I18N = {
     'm.c1': 'OIDF conformance runs (0 failed)',
     'm.c2': 'Automated workspace tests',
     'm.c3': 'Per-agent / MAU tax (Apache-2.0)',
-    'm.c4': 'Shared agent secrets & timing CVEs',
+    'm.c4': 'Shared secrets, timing CVEs & unsafe Rust',
 
     'qs.eyebrow': '2-Minute Agent Auth Quickstart',
     'qs.title': 'Register your first agent, delegate, and verify offline.',
@@ -221,14 +221,22 @@ window.WINDSOCK_I18N = {
 
     'gtm.ossTag': 'Open Source · Apache-2.0',
     'gtm.ossTitle': 'Self-host the full engine',
-    'gtm.ossDesc': 'Unlimited AI agents, Passkeys, OIDC brokering, FAPI 2.0, SCIM 2.0, CIBA/RAR, and post-quantum crypto in one Rust binary over your PostgreSQL.',
+    'gtm.ossDesc': 'Unlimited AI agents, Keycloak realm parity, FAPI 2.0, SCIM 2.0, CIBA/RAR, SSF/CAEP, and post-quantum crypto in one Rust binary over your PostgreSQL.',
     'gtm.ossCta': 'Read full documentation →',
     'gtm.entTag': 'Enterprise & Design Partners',
     'gtm.entTitle': 'Dedicated PQC Cloud & Governance SLA',
     'gtm.entDesc': 'For teams deploying production agent fleets: dedicated managed clusters, FAPI/AI-governance architecture review, custom KMS/SIEM pipelines, and 24/7 engineering SLA.',
     'gtm.entCta': 'Talk to the founders →',
 
-    'footer.license': 'Apache-2.0 · Open-source AI agent identity · hekatekey.dev'
+    'footer.license': 'Apache-2.0 · Open-source AI agent identity · hekatekey.dev',
+    'prob.btn_attack': 'Simulate Injection',
+    'prob.btn_kill': 'Test Kill Switch',
+    'prob.btn_reset': 'Reset Demo',
+    'prob.badge_s0': 'Step 1/4 · Sponsor verified',
+    'prob.badge_s1': 'Step 2/4 · Scopes narrowed',
+    'prob.badge_attack': 'Injection blocked · 400',
+    'prob.badge_killed': 'Chain severed · CAEP + RISC',
+    'bench.details_toggle': 'Inspect all 8 scenarios & 1 → 16 → 64 VU scaling curves (72 AWS runs)'
   },
 
   pt: {
@@ -362,9 +370,9 @@ window.WINDSOCK_I18N = {
     'arch.h4t': '4. SDKs offline para MCP e APIs',
     'arch.h4d': 'Rust (hekatekey-resource) valida ES256, ML-DSA-65/87, DPoP, cadeias act e RFC 9728 offline; SDK TS zero-dep valida ES256/RS256/PS256/EdDSA, DPoP, mTLS e act via WebCrypto.',
 
-    'pqc.eyebrow': 'Moat de padrões e criptografia · v0.2.0',
+    'pqc.eyebrow': 'Moat de padrões e criptografia · v0.2.1',
     'pqc.title': '815/815 em conformidade OIDF e criptografia pós-quântica — zero peso legado.',
-    'pqc.lead': 'Diferente de wrappers improvisados para agentes, o HekateKey é um servidor de identidade completo em um binário Rust de ~25 MB sobre PostgreSQL — com Passkeys, brokering OIDC, SCIM 2.0, auto-unseal Vault/AWS KMS e NIST FIPS 203/204 nativos.',
+    'pqc.lead': 'Ao contrário de wrappers improvisados, o HekateKey é um servidor de identidade completo em um único binário Rust (~25 MB) sobre PostgreSQL — com paridade Keycloak, FAPI 2.0, SCIM 2.0, CIBA/RAR, auto-unseal via Vault/AWS KMS e NIST FIPS 203/204 nativos.',
     'pqc.barTitle': 'Garantias criptográficas e de padrões travadas no CI',
     'pqc.barNote': 'cargo-deny bloqueia ring, rsa 0.9, p256 e crypto-bigint. Zero env vars em runtime; chaves, sementes TOTP e segredos de broker ficam cifrados em AES-256-GCM.',
     'pqc.l1t': 'Transporte: TLS 1.3 Híbrido (FIPS 203)',
@@ -429,7 +437,7 @@ window.WINDSOCK_I18N = {
     'm.c1': 'Execuções OIDF (0 falhas)',
     'm.c2': 'Testes automatizados',
     'm.c3': 'Taxa por agente / MAU (Apache-2.0)',
-    'm.c4': 'Segredos compartilhados e CVEs',
+    'm.c4': 'Segredos compartilhados, CVEs e unsafe Rust',
 
     'qs.eyebrow': 'Início Rápido de Agentes (2 min)',
     'qs.title': 'Registre seu primeiro agente, delegue e valide offline.',
@@ -440,14 +448,22 @@ window.WINDSOCK_I18N = {
 
     'gtm.ossTag': 'Open Source · Apache-2.0',
     'gtm.ossTitle': 'Hospede o motor completo',
-    'gtm.ossDesc': 'Agentes de IA ilimitados, Passkeys, brokering OIDC, FAPI 2.0, SCIM 2.0, CIBA/RAR e criptografia pós-quântica em um binário Rust sobre seu PostgreSQL.',
+    'gtm.ossDesc': 'Agentes de IA ilimitados, paridade Keycloak, FAPI 2.0, SCIM 2.0, CIBA/RAR, SSF/CAEP e criptografia pós-quântica em um único binário Rust sobre seu PostgreSQL.',
     'gtm.ossCta': 'Ler documentação completa →',
     'gtm.entTag': 'Enterprise & Design Partners',
     'gtm.entTitle': 'Nuvem PQC Dedicada e SLA de Governança',
     'gtm.entDesc': 'Para times operando frotas de agentes em produção: clusters gerenciados dedicados, revisão arquitetural FAPI/governança de IA, integrações KMS/SIEM e SLA 24/7.',
     'gtm.entCta': 'Falar com os fundadores →',
 
-    'footer.license': 'Apache-2.0 · Identidade open-source para agentes de IA · hekatekey.dev'
+    'footer.license': 'Apache-2.0 · Identidade open-source para agentes de IA · hekatekey.dev',
+    'prob.btn_attack': 'Simular Ataque',
+    'prob.btn_kill': 'Testar Kill Switch',
+    'prob.btn_reset': 'Reiniciar Demo',
+    'prob.badge_s0': 'Passo 1/4 · Sponsor verificado',
+    'prob.badge_s1': 'Passo 2/4 · Escopos reduzidos',
+    'prob.badge_attack': 'Injeção bloqueada · 400',
+    'prob.badge_killed': 'Cadeia cortada · CAEP + RISC',
+    'bench.details_toggle': 'Inspecionar todos os 8 cenários e curvas 1 → 16 → 64 VUs (72 runs AWS)'
   },
 
   es: {
@@ -573,7 +589,7 @@ window.WINDSOCK_I18N = {
     'arch.h3d': 'CIBA + RAR para acciones sensibles y revocación instantánea disable_agent + CAEP/SSF.',
     'arch.h4t': '4. SDKs offline MCP/API',
     'arch.h4d': 'Rust (hekatekey-resource) verifica ES256, ML-DSA-65/87, DPoP, act y RFC 9728 offline; TS SDK sin deps verifica ES256/RS256/PS256/EdDSA, DPoP, mTLS y act vía WebCrypto.',
-    'pqc.eyebrow': 'Estándares y criptografía · v0.2.0',
+    'pqc.eyebrow': 'Estándares y criptografía · v0.2.1',
     'pqc.title': '815/815 OIDF y criptografía poscuántica — sin peso heredado.',
     'pqc.lead': 'Un binario Rust de ~25 MB sobre PostgreSQL con Passkeys, OIDC brokering, SCIM 2.0, Vault/AWS KMS y NIST FIPS 203/204.',
     'pqc.barTitle': 'Garantías verificadas en CI',
@@ -620,7 +636,7 @@ window.WINDSOCK_I18N = {
     'm.c1': 'Pruebas OIDF (0 fallos)',
     'm.c2': 'Tests automatizados',
     'm.c3': 'Impuesto por agente / MAU',
-    'm.c4': 'Secretos compartidos y CVEs',
+    'm.c4': 'Secretos compartidos, CVEs y unsafe Rust',
     'qs.eyebrow': 'Inicio Rápido (2 min)',
     'qs.title': 'Registra tu primer agente, delega y verifica offline.',
     'qs.sub': 'Copia comandos reales de curl, TypeScript/MCP, Axum o Kubernetes.',
@@ -635,7 +651,15 @@ window.WINDSOCK_I18N = {
     'gtm.entTitle': 'Nube PQC Dedicada y SLA',
     'gtm.entDesc': 'Clusters dedicados, arquitectura FAPI/gobernanza IA, integraciones KMS/SIEM y SLA 24/7.',
     'gtm.entCta': 'Hablar con los fundadores →',
-    'footer.license': 'Apache-2.0 · Identidad open-source para agentes de IA · hekatekey.dev'
+    'footer.license': 'Apache-2.0 · Identidad open-source para agentes de IA · hekatekey.dev',
+    'prob.btn_attack': 'Simular Inyección',
+    'prob.btn_kill': 'Probar Kill Switch',
+    'prob.btn_reset': 'Reiniciar Demo',
+    'prob.badge_s0': 'Paso 1/4 · Sponsor verificado',
+    'prob.badge_s1': 'Paso 2/4 · Permisos reducidos',
+    'prob.badge_attack': 'Inyección bloqueada · 400',
+    'prob.badge_killed': 'Cadena cortada · CAEP + RISC',
+    'bench.details_toggle': 'Inspeccionar los 8 escenarios y curvas 1 → 16 → 64 VUs (72 ejecuciones AWS)'
   },
 
   fr: {
@@ -761,7 +785,7 @@ window.WINDSOCK_I18N = {
     'arch.h3d': 'CIBA + RAR pour actions critiques et révocation immédiate disable_agent + CAEP/SSF.',
     'arch.h4t': '4. SDKs offline MCP/API',
     'arch.h4d': 'Rust (hekatekey-resource) vérifie ES256, ML-DSA-65/87, DPoP, act et RFC 9728 hors ligne ; TS SDK vérifie ES256/RS256/PS256/EdDSA, DPoP, mTLS et act via WebCrypto.',
-    'pqc.eyebrow': 'Standards & cryptographie · v0.2.0',
+    'pqc.eyebrow': 'Standards & cryptographie · v0.2.1',
     'pqc.title': '815/815 OIDF et crypto post-quantique — zéro dette.',
     'pqc.lead': 'Un binaire Rust ~25 Mo sur PostgreSQL avec Passkeys, OIDC, SCIM 2.0, Vault/AWS KMS et NIST FIPS 203/204.',
     'pqc.barTitle': 'Garanties vérifiées par la CI',
@@ -808,7 +832,7 @@ window.WINDSOCK_I18N = {
     'm.c1': 'Tests OIDF (0 échec)',
     'm.c2': 'Tests automatisés',
     'm.c3': 'Taxe agent / MAU (Apache-2.0)',
-    'm.c4': 'Secrets partagés & CVEs',
+    'm.c4': 'Secrets partagés, CVE et unsafe Rust',
     'qs.eyebrow': 'Démarrage rapide (2 min)',
     'qs.title': 'Enregistrez votre premier agent, déléguez et vérifiez offline.',
     'qs.sub': 'Copiez des commandes curl, TypeScript/MCP, Axum ou Kubernetes prêtes à l’emploi.',
@@ -823,7 +847,15 @@ window.WINDSOCK_I18N = {
     'gtm.entTitle': 'Cloud PQC Dédié & SLA',
     'gtm.entDesc': 'Clusters managés dédiés, revue FAPI/gouvernance IA, intégrations KMS/SIEM et SLA 24/7.',
     'gtm.entCta': 'Parler aux fondateurs →',
-    'footer.license': 'Apache-2.0 · Identité open-source pour agents IA · hekatekey.dev'
+    'footer.license': 'Apache-2.0 · Identité open-source pour agents IA · hekatekey.dev',
+    'prob.btn_attack': 'Simuler Injection',
+    'prob.btn_kill': 'Tester Kill Switch',
+    'prob.btn_reset': 'Réinitialiser',
+    'prob.badge_s0': 'Étape 1/4 · Sponsor vérifié',
+    'prob.badge_s1': 'Étape 2/4 · Droits réduits',
+    'prob.badge_attack': 'Injection bloquée · 400',
+    'prob.badge_killed': 'Chaîne coupée · CAEP + RISC',
+    'bench.details_toggle': 'Inspecter les 8 scénarios et courbes 1 → 16 → 64 VUs (72 runs AWS)'
   },
 
   de: {
@@ -949,7 +981,7 @@ window.WINDSOCK_I18N = {
     'arch.h3d': 'CIBA + RAR für kritische Aktionen plus disable_agent + CAEP/SSF-Widerruf.',
     'arch.h4t': '4. Offline MCP/API-SDKs',
     'arch.h4d': 'Rust (hekatekey-resource) prüft ES256, ML-DSA-65/87, DPoP, act und RFC 9728 offline; Zero-Dep-TS-SDK prüft ES256/RS256/PS256/EdDSA, DPoP, mTLS und act per WebCrypto.',
-    'pqc.eyebrow': 'Standards & Kryptographie · v0.2.0',
+    'pqc.eyebrow': 'Standards & Kryptographie · v0.2.1',
     'pqc.title': '815/815 OIDF-Konformität & Post-Quanten — null Altlast.',
     'pqc.lead': 'Eine ~25-MB-Rust-Binary auf PostgreSQL mit Passkeys, OIDC-Brokering, SCIM 2.0, Vault/AWS KMS und NIST FIPS 203/204.',
     'pqc.barTitle': 'CI-erzwungene Garantien',
@@ -996,7 +1028,7 @@ window.WINDSOCK_I18N = {
     'm.c1': 'OIDF-Tests (0 Fehler)',
     'm.c2': 'Automatisierte Tests',
     'm.c3': 'Agenten-/MAU-Steuer (Apache-2.0)',
-    'm.c4': 'Shared Secrets & Timing-CVEs',
+    'm.c4': 'Statische Secrets, CVEs & unsafe Rust',
     'qs.eyebrow': '2-Minuten Agent-Auth-Start',
     'qs.title': 'Ersten Agenten registrieren, delegieren und offline prüfen.',
     'qs.sub': 'Echte curl-, TypeScript/MCP-, Axum- und Kubernetes-Snippets.',
@@ -1011,7 +1043,15 @@ window.WINDSOCK_I18N = {
     'gtm.entTitle': 'Dedizierte PQC-Cloud & SLA',
     'gtm.entDesc': 'Dedizierte Cluster, FAPI/KI-Governance-Review, KMS/SIEM-Pipelines und 24/7-SLA.',
     'gtm.entCta': 'Mit den Gründern sprechen →',
-    'footer.license': 'Apache-2.0 · Open-Source KI-Agenten-Identität · hekatekey.dev'
+    'footer.license': 'Apache-2.0 · Open-Source KI-Agenten-Identität · hekatekey.dev',
+    'prob.btn_attack': 'Injection testen',
+    'prob.btn_kill': 'Kill Switch testen',
+    'prob.btn_reset': 'Zurücksetzen',
+    'prob.badge_s0': 'Schritt 1/4 · Sponsor verifiziert',
+    'prob.badge_s1': 'Schritt 2/4 · Scopes verengt',
+    'prob.badge_attack': 'Injection blockiert · 400',
+    'prob.badge_killed': 'Kette getrennt · CAEP + RISC',
+    'bench.details_toggle': 'Alle 8 Szenarien & 1 → 16 → 64 VU Kurven anzeigen (72 AWS-Läufe)'
   },
 
   ja: {
@@ -1137,7 +1177,7 @@ window.WINDSOCK_I18N = {
     'arch.h3d': '高リスク操作のCIBA+RAR承認と、disable_agent＋CAEP/SSF失効配信。',
     'arch.h4t': '4. オフラインMCP/API SDK',
     'arch.h4d': 'Rust（hekatekey-resource）はES256・ML-DSA-65/87・DPoP・act・RFC 9728をオフライン検証。依存ゼロTS SDKはWebCryptoでES256/RS256/PS256/EdDSA・DPoP・mTLS・actを検証。',
-    'pqc.eyebrow': '標準準拠＆耐量子暗号 · v0.2.0',
+    'pqc.eyebrow': '標準準拠＆耐量子暗号 · v0.2.1',
     'pqc.title': 'OIDF 815/815合格と耐量子暗号を標準搭載。',
     'pqc.lead': '約25MBの単一RustバイナリにPasskeys・OIDC連携・SCIM 2.0・Vault/AWS KMS・NIST FIPS 203/204を統合。',
     'pqc.barTitle': 'CIで強制される暗号・標準保証',
@@ -1184,7 +1224,7 @@ window.WINDSOCK_I18N = {
     'm.c1': 'OIDF準拠テスト (0失敗)',
     'm.c2': '自動テスト全合格',
     'm.c3': 'エージェント/MAU課金 (Apache-2.0)',
-    'm.c4': '共有秘密＆タイミングCVE',
+    'm.c4': '共有シークレット・CVE・unsafe Rust',
     'qs.eyebrow': '2分クイックスタート',
     'qs.title': '最初のエージェント登録・委任・オフライン検証。',
     'qs.sub': 'curl・TypeScript/MCP・Axum・Kubernetesの実行コードをそのままコピー。',
@@ -1199,7 +1239,15 @@ window.WINDSOCK_I18N = {
     'gtm.entTitle': '専用PQCクラウド＆ガバナンスSLA',
     'gtm.entDesc': '本番エージェント群向け専用クラスタ、FAPI/AIガバナンス設計レビュー、KMS/SIEM連携、24/7 SLA。',
     'gtm.entCta': '創業者に相談する →',
-    'footer.license': 'Apache-2.0 · オープンソースAIエージェント認証 · hekatekey.dev'
+    'footer.license': 'Apache-2.0 · オープンソースAIエージェント認証 · hekatekey.dev',
+    'prob.btn_attack': '注入をシミュレート',
+    'prob.btn_kill': 'Kill Switch を試す',
+    'prob.btn_reset': 'デモをリセット',
+    'prob.badge_s0': 'Step 1/4 · スポンサー確認済',
+    'prob.badge_s1': 'Step 2/4 · 権限を縮小',
+    'prob.badge_attack': 'プロンプト注入を拒否 · 400',
+    'prob.badge_killed': 'チェーン遮断 · CAEP + RISC',
+    'bench.details_toggle': '全8シナリオと 1 → 16 → 64 VU スケーリング曲線を見る（AWS 72回）'
   },
 
   zh: {
@@ -1325,7 +1373,7 @@ window.WINDSOCK_I18N = {
     'arch.h3d': '高危动作触发 CIBA + RAR 审批，disable_agent + CAEP/SSF 级联吊销。',
     'arch.h4t': '4. 离线 MCP / API SDK',
     'arch.h4d': 'Rust（hekatekey-resource）离线验证 ES256、ML-DSA-65/87、DPoP、act 与 RFC 9728；零依赖 TS SDK 通过 WebCrypto 验证 ES256/RS256/PS256/EdDSA、DPoP、mTLS 与 act。',
-    'pqc.eyebrow': '标准与密码学护城河 · v0.2.0',
+    'pqc.eyebrow': '标准与密码学护城河 · v0.2.1',
     'pqc.title': '815/815 OIDF 认证与后量子密码 — 零历史包袱。',
     'pqc.lead': '约 25 MB 单一 Rust 二进制集成 Passkeys、OIDC 联合登录、SCIM 2.0、Vault/AWS KMS 自动解封与 NIST FIPS 203/204。',
     'pqc.barTitle': 'CI 强制守护的密码与标准边界',
@@ -1372,7 +1420,7 @@ window.WINDSOCK_I18N = {
     'm.c1': 'OIDF 通过项 (0 失败)',
     'm.c2': '自动化测试通过',
     'm.c3': '智能体 / MAU 费用 (Apache-2.0)',
-    'm.c4': '共享密钥与时序 CVE',
+    'm.c4': '共享密钥、时序 CVE 与 unsafe Rust',
     'qs.eyebrow': '2 分钟智能体接入',
     'qs.title': '注册首个智能体、执行委派并离线验签。',
     'qs.sub': '复制真实 curl、TypeScript/MCP、Axum 或 Kubernetes 命令即刻运行。',
@@ -1387,6 +1435,14 @@ window.WINDSOCK_I18N = {
     'gtm.entTitle': '专属 PQC 托管云与治理 SLA',
     'gtm.entDesc': '面向生产级智能体集群：专属托管集群、FAPI/AI 治理架构评审、定制 KMS/SIEM 与 24/7 工程 SLA。',
     'gtm.entCta': '联系创始团队 →',
-    'footer.license': 'Apache-2.0 · 开源 AI 智能体身份认证 · hekatekey.dev'
+    'footer.license': 'Apache-2.0 · 开源 AI 智能体身份认证 · hekatekey.dev',
+    'prob.btn_attack': '模拟提示注入',
+    'prob.btn_kill': '测试 Kill Switch',
+    'prob.btn_reset': '重置演示',
+    'prob.badge_s0': '步骤 1/4 · 已验证负责人',
+    'prob.badge_s1': '步骤 2/4 · 权限已收窄',
+    'prob.badge_attack': '已拦截越权注入 · 400',
+    'prob.badge_killed': '调用链已切断 · CAEP + RISC',
+    'bench.details_toggle': '查看全部 8 项场景与 1 → 16 → 64 VU 扩展曲线（72 次 AWS 测试）'
   }
 };
