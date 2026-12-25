@@ -61,7 +61,7 @@ use axum::response::{IntoResponse, Response};
 use chrono::{Duration, Utc};
 use hekatekey_identity::client::{hash_client_secret, ScopeSet};
 use hekatekey_identity::role::{MemberStatus, Role};
-use hekatekey_identity::session::is_session_active;
+use hekatekey_identity::session::{is_session_active, SessionToken};
 use hekatekey_identity::token::AccessTokenClaims;
 use uuid::Uuid;
 
@@ -435,9 +435,7 @@ async fn resolve_principal(
         })));
     }
 
-    let Some(session_id) =
-        cookie_value(headers, SESSION_COOKIE).and_then(|raw| Uuid::parse_str(raw).ok())
-    else {
+    let Some(session_id) = cookie_session_id(headers) else {
         return Ok(None);
     };
     let Ok(session) = auth.sessions.get_session(session_id).await else {
@@ -655,8 +653,15 @@ pub(crate) fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a
         .map(|(_, value)| value)
 }
 
+/// The id of the session whose token the session cookie carries.
+pub(crate) fn cookie_session_id(headers: &HeaderMap) -> Option<Uuid> {
+    cookie_value(headers, SESSION_COOKIE)
+        .and_then(SessionToken::parse)
+        .map(|token| token.session_id())
+}
+
 /// `Set-Cookie` establishing the session.
-pub(crate) fn session_cookie(config: &AuthConfig, session_id: Uuid) -> HeaderValue {
+pub(crate) fn session_cookie(config: &AuthConfig, token: &SessionToken) -> HeaderValue {
     let max_age = config.session_ttl.num_seconds().max(0);
     let secure = if config.secure_cookies {
         "; Secure"
@@ -664,7 +669,8 @@ pub(crate) fn session_cookie(config: &AuthConfig, session_id: Uuid) -> HeaderVal
         ""
     };
     HeaderValue::from_str(&format!(
-        "{SESSION_COOKIE}={session_id}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
+        "{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}",
+        token.encode().as_str()
     ))
     .expect("cookie is ASCII")
 }
@@ -846,7 +852,7 @@ mod tests {
     #[test]
     fn session_cookies_are_http_only_and_optionally_secure() {
         let mut config = AuthConfig::default();
-        let cookie = session_cookie(&config, Uuid::nil());
+        let cookie = session_cookie(&config, &SessionToken::generate());
         let text = cookie.to_str().unwrap();
         assert!(text.contains("HttpOnly") && text.contains("SameSite=Lax"));
         assert!(!text.contains("Secure"));

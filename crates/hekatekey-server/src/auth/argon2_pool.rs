@@ -144,10 +144,13 @@ where
 
     match (user, verified) {
         (Ok(user), true) => {
-            if hash.as_deref().is_some_and(password_needs_rehash) {
+            if let Some(current) = hash.filter(|hash| password_needs_rehash(hash)) {
                 match hash_password(password.to_string()).await {
                     Ok(fresh) => {
-                        if let Err(e) = credentials.set_password_hash(user.user_id, &fresh).await {
+                        if let Err(e) = credentials
+                            .rehash_password(user.user_id, &current, &fresh)
+                            .await
+                        {
                             tracing::warn!(
                                 user_id = %user.user_id,
                                 error = %e,

@@ -34,7 +34,7 @@ use super::sp_routes::random_nonce;
 use super::{audit_saml, effective_base_url, resolve_org};
 use crate::auth::admin_routes::access_blocked;
 use crate::auth::login_hardening::ClientContext;
-use crate::auth::{clear_session_cookie, cookie_value, SESSION_COOKIE};
+use crate::auth::{clear_session_cookie, cookie_session_id};
 use crate::keycloak::Realm;
 use crate::oauth::no_store;
 use crate::state::HekatekeyState;
@@ -640,9 +640,7 @@ async fn serve_idp_slo(
     // only a Service Provider that signed the user in knows. Any other session
     // stays.
     let mut ended = false;
-    if let Some(session_id) =
-        cookie_value(headers, SESSION_COOKIE).and_then(|raw| Uuid::parse_str(raw).ok())
-    {
+    if let Some(session_id) = cookie_session_id(headers) {
         if let Ok(session) = state.sessions.get_session(session_id).await {
             if session.org_id == org_id
                 && logout_req.session_index == Some(session_index(session_id))
@@ -701,9 +699,7 @@ async fn authenticate_org_session(
     headers: &HeaderMap,
     now: chrono::DateTime<Utc>,
 ) -> Result<(Uuid, Uuid), ApiError> {
-    let session_id = cookie_value(headers, SESSION_COOKIE)
-        .and_then(|raw| Uuid::parse_str(raw).ok())
-        .ok_or_else(ApiError::unauthorized)?;
+    let session_id = cookie_session_id(headers).ok_or_else(ApiError::unauthorized)?;
     let session = state
         .sessions
         .get_session(session_id)

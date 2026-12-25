@@ -378,13 +378,15 @@ async fn passkey_register_list_login_and_delete_across_all_algorithms() {
         assert!(set_cookie.contains("HttpOnly"));
         assert!(set_cookie.contains("SameSite=Lax"));
 
-        let session_id_str = set_cookie
+        let token = set_cookie
             .split(';')
             .next()
             .unwrap()
             .strip_prefix("hekatekey_session=")
             .unwrap();
-        let session_id = Uuid::parse_str(session_id_str).unwrap();
+        let session_id = hekatekey_identity::session::SessionToken::parse(token)
+            .unwrap()
+            .session_id();
         let auth_info = oidc_store
             .session_authentication(session_id)
             .await

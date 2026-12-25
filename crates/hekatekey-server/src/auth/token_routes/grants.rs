@@ -45,8 +45,7 @@ pub async fn session_token(
         .await
         .map_err(|e| proof_error(&e, nonce.clone()))?;
     let service = &auth.tokens;
-    let cookie_session =
-        cookie_value(&headers, SESSION_COOKIE).and_then(|raw| Uuid::parse_str(raw).ok());
+    let cookie_session = cookie_session_id(&headers);
     if cookie_session != Some(user.session_id) {
         return Err(unauthorized().into());
     }
