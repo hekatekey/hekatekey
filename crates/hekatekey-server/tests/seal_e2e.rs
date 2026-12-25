@@ -389,6 +389,51 @@ async fn a_sealed_server_refuses_to_mint_until_unsealed_and_a_restart_needs_the_
         "the same signing key, reopened"
     );
 
+    // TOTP seeds are stored encrypted, so they need the root key too.
+    let password = json!({ "password": OPERATOR_PASSWORD });
+    let enroll = ops.post(restarted.url("/auth/mfa/enroll")).json(&password);
+    let (status, _, enrolled) = call(enroll).await;
+    assert_eq!(status, 200, "{enrolled}");
+    let seed = enrolled["secret"].as_str().unwrap();
+    let code = |at| hekatekey_identity::mfa::generate_current_totp_code(seed, at).unwrap();
+    let confirm = json!({ "code": code(chrono::Utc::now()) });
+    let confirm = ops.post(restarted.url("/auth/mfa/confirm")).json(&confirm);
+    assert_eq!(call(confirm).await.0, 200);
+    let stored = || async {
+        sqlx::query_scalar::<_, String>("SELECT secret_base32 FROM hekatekey_mfa")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert!(!stored().await.contains(seed));
+
+    // One stored before seeds were encrypted is encrypted by an unseal.
+    let again = start(&pool).await;
+    let login = json!({ "email": "ops@example.com", "password": OPERATOR_PASSWORD });
+    let verify = |at| {
+        let (login, code, again, anon) = (&login, code(at), &again, &anon);
+        async move {
+            let login = anon.post(again.url("/auth/login")).json(login);
+            let (status, _, challenge) = call(login).await;
+            assert_eq!(status, 202, "{challenge}");
+            let body = json!({ "challengeToken": challenge["challengeToken"], "code": code });
+            call(anon.post(again.url("/auth/mfa/verify")).json(&body))
+                .await
+                .0
+        }
+    };
+    let next = || chrono::Utc::now() + chrono::Duration::seconds(30);
+    assert_eq!(verify(next()).await, 503, "sealed");
+    sqlx::query("UPDATE hekatekey_mfa SET secret_base32 = $1")
+        .bind(seed)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let provider = PassphraseKeyProvider::new(PASSPHRASE).unwrap();
+    again.state.unseal(&provider).await.unwrap();
+    assert!(!stored().await.contains(seed));
+    assert_eq!(verify(next()).await, 200);
+
     pool.close().await;
     db.cleanup().await;
 }

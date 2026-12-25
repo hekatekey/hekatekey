@@ -134,6 +134,15 @@ impl RootKey {
         hasher.update(self.0.as_ref());
         Zeroizing::new(hasher.finalize().into())
     }
+
+    /// The key TOTP seeds are sealed under (see [`crate::totp_seed`]):
+    /// SHA-256(`hekatekey-totp-seed:v1:` || root).
+    pub fn totp_seed_key(&self) -> Zeroizing<[u8; 32]> {
+        let mut hasher = Sha256::new();
+        hasher.update(b"hekatekey-totp-seed:v1:");
+        hasher.update(self.0.as_ref());
+        Zeroizing::new(hasher.finalize().into())
+    }
 }
 
 impl ZeroizeOnDrop for RootKey {}

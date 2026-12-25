@@ -59,6 +59,8 @@ pub async fn drop_table(table: Table) {
 
 pub fn stores(table: &Table) -> Stores {
     let table = || table.clone();
+    let mfa = DynamoMfaStore::new(table());
+    hekatekey_identity::mfa::MfaStore::install_seed_key(&mfa, &[7; 32]);
     Stores {
         orgs: Arc::new(DynamoOrganizationStore::new(table())),
         sessions: Arc::new(DynamoSessionStore::new(table())),
@@ -71,7 +73,7 @@ pub fn stores(table: &Table) -> Stores {
         lockouts: Arc::new(DynamoLockoutStore::new(table())),
         rate_limits: Arc::new(DynamoRateLimitStore::new(table())),
         audit: Arc::new(DynamoAuditStore::new(table())),
-        mfa: Arc::new(DynamoMfaStore::new(table())),
+        mfa: Arc::new(mfa),
         mfa_challenges: Arc::new(DynamoMfaChallengeStore::new(table())),
         clients: Arc::new(DynamoClientStore::new(table())),
         agents: Arc::new(DynamoAgentStore::new(table())),

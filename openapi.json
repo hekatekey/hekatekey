@@ -3777,6 +3777,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "The server is sealed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -3821,6 +3831,16 @@
           },
           "404": {
             "description": "No enrollment in progress",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The server is sealed",
             "content": {
               "application/json": {
                 "schema": {
@@ -3882,6 +3902,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "The server is sealed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -3936,6 +3966,16 @@
           },
           "429": {
             "description": "Too many failed attempts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The server is sealed",
             "content": {
               "application/json": {
                 "schema": {
@@ -4006,7 +4046,7 @@
             }
           },
           "503": {
-            "description": "The rate limiter is unavailable; nothing was checked",
+            "description": "The rate limiter is unavailable, or the server is sealed; nothing was checked",
             "content": {
               "application/json": {
                 "schema": {

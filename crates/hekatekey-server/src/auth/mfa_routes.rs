@@ -135,6 +135,18 @@ fn too_many_attempts() -> ApiError {
     )
 }
 
+/// A failure of the MFA store. TOTP seeds need the root key, so a sealed
+/// server answers 503.
+fn mfa_error(auth: &HekatekeyState, context: &'static str, e: hekatekey_core::Error) -> ApiError {
+    if auth.is_sealed() {
+        return ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this server is sealed; TOTP works once an operator unseals it".to_string(),
+        );
+    }
+    internal_error(context, e)
+}
+
 /// Check a second-factor code for `user_id`: TOTP (replay-protected by the
 /// store) or a backup code (consumed on success). Returns the method used
 /// on success.
@@ -149,7 +161,7 @@ pub(crate) async fn check_second_factor(
         SecondFactorCode::Totp(totp) => mfa.verify_totp_code(user_id, totp).await,
         SecondFactorCode::Backup(backup) => mfa.consume_backup_code(user_id, backup).await,
     }
-    .map_err(|e| internal_error("checking a second factor", e))?;
+    .map_err(|e| mfa_error(auth, "checking a second factor", e))?;
     Ok(ok.then(|| code.method()))
 }
 
@@ -296,7 +308,7 @@ pub(crate) async fn begin_mfa_challenge(
         (status = 401, description = "Wrong code, or the challenge is unknown, used or expired", body = ErrorResponse),
         (status = 403, description = "Cross-site, or the account no longer belongs to any organization", body = ErrorResponse),
         (status = 429, description = "Too many attempts from this address or against this account", body = ErrorResponse),
-        (status = 503, description = "The rate limiter is unavailable; nothing was checked", body = ErrorResponse),
+        (status = 503, description = "The rate limiter is unavailable, or the server is sealed; nothing was checked", body = ErrorResponse),
     )
 )]
 pub async fn verify_mfa(
@@ -460,6 +472,7 @@ pub async fn mfa_status(
         (status = 400, description = "MFA is already on; disable it first", body = ErrorResponse),
         (status = 401, description = "Wrong password", body = ErrorResponse),
         (status = 429, description = "Too many failed attempts", body = ErrorResponse),
+        (status = 503, description = "The server is sealed", body = ErrorResponse),
     )
 )]
 pub async fn enroll_mfa(
@@ -484,7 +497,7 @@ pub async fn enroll_mfa(
                 StatusCode::BAD_REQUEST,
                 "MFA is already on; disable it first".to_string(),
             ),
-            _ => internal_error("starting MFA enrollment", e),
+            _ => mfa_error(auth, "starting MFA enrollment", e),
         })?;
     let email = auth
         .orgs
@@ -512,6 +525,7 @@ pub async fn enroll_mfa(
         (status = 200, description = "MFA is on; the backup codes", body = BackupCodes),
         (status = 400, description = "Wrong code", body = ErrorResponse),
         (status = 404, description = "No enrollment in progress", body = ErrorResponse),
+        (status = 503, description = "The server is sealed", body = ErrorResponse),
     )
 )]
 pub async fn confirm_mfa(
@@ -544,7 +558,7 @@ pub async fn confirm_mfa(
                 StatusCode::BAD_REQUEST,
                 "that code is not valid".to_string(),
             ),
-            _ => internal_error("confirming MFA enrollment", e),
+            _ => mfa_error(auth, "confirming MFA enrollment", e),
         })?;
     let backup_codes = fresh_backup_codes(auth, user.user_id).await?;
     record(
@@ -580,6 +594,7 @@ pub async fn confirm_mfa(
         (status = 400, description = "Neither a password nor a code was given", body = ErrorResponse),
         (status = 401, description = "Wrong password or code", body = ErrorResponse),
         (status = 429, description = "Too many failed attempts", body = ErrorResponse),
+        (status = 503, description = "The server is sealed", body = ErrorResponse),
     )
 )]
 pub async fn disable_mfa(
@@ -628,6 +643,7 @@ pub async fn disable_mfa(
         (status = 400, description = "MFA is off, or neither a password nor a code was given", body = ErrorResponse),
         (status = 401, description = "Wrong password or code", body = ErrorResponse),
         (status = 429, description = "Too many failed attempts", body = ErrorResponse),
+        (status = 503, description = "The server is sealed", body = ErrorResponse),
     )
 )]
 pub async fn regenerate_backup_codes(

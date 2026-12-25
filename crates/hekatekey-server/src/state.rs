@@ -417,6 +417,13 @@ impl HekatekeyState {
         let root = provider.unseal(&sealed).await?;
         self.install_root_key(&root);
         tracing::info!(provider = provider.kind(), "unsealed");
+        // Seeds that are not sealed yet still work, so this can fail and be
+        // done at the next unseal.
+        match self.hardening.mfa.seal_stored_seeds().await {
+            Ok(0) => {}
+            Ok(sealed) => tracing::info!(sealed, "sealed stored TOTP seeds"),
+            Err(e) => tracing::error!(error = %e, "sealing stored TOTP seeds"),
+        }
         Ok(())
     }
 
@@ -429,6 +436,7 @@ impl HekatekeyState {
         self.tokens
             .install_keys(KeyEncryptionKeyRing::new(root.key_encryption_key()));
         self.dpop.install_nonce_key(root.dpop_nonce_key());
+        self.hardening.mfa.install_seed_key(&root.totp_seed_key());
         for consumer in self.root_key_consumers.iter() {
             consumer.install_root_key(root);
         }

@@ -21,16 +21,14 @@
 //! not a password), not a shortcut this module takes. Consequences a host
 //! must know:
 //!
-//! - `PgMfaStore` (this crate's reference implementation) stores the secret
-//!   as plain base32 TEXT in its own table (`hekatekey_mfa`),
-//!   separate from `hekatekey_users`/`hekatekey_credentials`
-//!   — same "a listing/join query can never accidentally SELECT this"
-//!   discipline every other sensitive table in this crate already follows.
-//! - A host that wants encryption-at-rest for this specific column layers
-//!   it itself (a KMS-backed transparent column encryption, or envelope
-//!   encryption wrapped around each [`MfaStore`] call) — this reference
-//!   implementation does not encrypt it, the same "storage mechanics are a
-//!   host concern" split this crate keeps everywhere else.
+//! - The stores of this workspace keep it encrypted, under a key derived
+//!   from the root key and bound to the user (see [`crate::totp_seed`]).
+//!   TOTP therefore needs an unsealed process: until
+//!   [`MfaStore::install_seed_key`] is called, enrolling fails and so does
+//!   checking a code.
+//! - It is in a table of its own (`hekatekey_mfa`), separate from
+//!   `hekatekey_users`/`hekatekey_credentials`, so a listing or a join
+//!   never selects it by accident.
 //! - [`MfaStore::enroll_totp`]'s returned [`TotpEnrollment::secret_base32`]
 //!   is shown to the caller to seed a QR code / manual-entry flow. Treat it
 //!   exactly like a password in transit: TLS only, never logged.
@@ -319,6 +317,14 @@ pub fn generate_backup_code_plaintext() -> String {
 /// prevention discipline every conforming implementation must follow.
 #[async_trait]
 pub trait MfaStore: Send + Sync {
+    /// Seal and open TOTP seeds with `key` from now on
+    /// ([`crate::seal::RootKey::totp_seed_key`]). Called on every unseal.
+    fn install_seed_key(&self, key: &[u8; 32]);
+
+    /// Seal the seeds that are stored as they came: from before seeds were
+    /// sealed, or imported from another server. Returns how many.
+    async fn seal_stored_seeds(&self) -> Result<u64, Error>;
+
     /// Start TOTP enrollment for `user_id`: generates a fresh, random
     /// secret via [`generate_totp_enrollment`], persists it as PENDING
     /// (not yet [`is_totp_enabled`](Self::is_totp_enabled) — see
