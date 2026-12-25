@@ -25,6 +25,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 pub mod auth;
+pub mod broker;
 pub mod clients;
 pub mod console;
 pub mod cors;
@@ -84,6 +85,7 @@ const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
         (name = "ui", description = "Customizing the hosted pages: themes, custom stylesheets, template overrides and assets"),
         (name = "scim", description = "SCIM provisioning tokens. The SCIM 2.0 protocol itself is served at /scim/v2/{org_id} and described by its own discovery endpoints (RFC 7644 §4)"),
         (name = "shared-signals", description = "OpenID Shared Signals Framework 1.0 transmitter: metadata, SET keys, the Stream Management API, poll delivery (RFC 8936), and stream and key administration"),
+        (name = "broker", description = "Upstream OIDC Identity Brokering & Social Login: per-organization provider configuration and browser login/callback flows"),
     )
 )]
 struct ApiDoc;
@@ -167,6 +169,17 @@ fn api_routes() -> OpenApiRouter<HekatekeyState> {
         .routes(routes!(account::list_api_keys))
         .routes(routes!(account::create_api_key))
         .routes(routes!(account::revoke_api_key))
+        .routes(routes!(
+            broker::admin::list_identity_providers,
+            broker::admin::create_identity_provider
+        ))
+        .routes(routes!(
+            broker::admin::get_identity_provider,
+            broker::admin::update_identity_provider,
+            broker::admin::delete_identity_provider
+        ))
+        .routes(routes!(broker::flow::broker_login))
+        .routes(routes!(broker::flow::broker_callback))
         .routes(routes!(dpop::put_api_key_token_settings))
         .routes(routes!(
             agent_routes::create_agent,

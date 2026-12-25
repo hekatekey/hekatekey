@@ -74,6 +74,30 @@ pub enum FetchError {
 #[async_trait]
 pub trait Fetcher: Send + Sync {
     async fn get(&self, url: &str, limits: FetchLimits) -> Result<FetchedResponse, FetchError>;
+
+    /// Validate that `url` is `https` and does not resolve to a forbidden
+    /// special-use address (used before redirecting to or storing an upstream
+    /// endpoint URL).
+    async fn check_url(&self, url: &str) -> Result<(), FetchError>;
+
+    /// `GET` with an `Authorization: Bearer <token>` header (e.g. OIDC/OAuth2
+    /// UserInfo endpoints).
+    async fn get_with_bearer(
+        &self,
+        url: &str,
+        bearer: &str,
+        limits: FetchLimits,
+    ) -> Result<FetchedResponse, FetchError>;
+
+    /// `POST` an `application/x-www-form-urlencoded` body (e.g. upstream OAuth2
+    /// token exchange), with optional HTTP Basic credentials.
+    async fn post_form(
+        &self,
+        url: &str,
+        form: &[(String, String)],
+        basic_auth: Option<(&str, &str)>,
+        limits: FetchLimits,
+    ) -> Result<FetchedResponse, FetchError>;
 }
 
 /// The resolver error that marks a refused destination, recognised again
@@ -198,9 +222,8 @@ fn classify(e: &reqwest::Error) -> FetchError {
     }
 }
 
-#[async_trait]
-impl Fetcher for SafeFetcher {
-    async fn get(&self, raw: &str, limits: FetchLimits) -> Result<FetchedResponse, FetchError> {
+impl SafeFetcher {
+    fn parse_and_check_literal(&self, raw: &str) -> Result<url::Url, FetchError> {
         let url = url::Url::parse(raw).map_err(|_| FetchError::NotHttps)?;
         if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
             return Err(FetchError::NotHttps);
@@ -215,12 +238,15 @@ impl Fetcher for SafeFetcher {
             None => return Err(FetchError::NotHttps),
             _ => {}
         }
+        Ok(url)
+    }
+
+    async fn read_bounded(
+        request: reqwest::RequestBuilder,
+        limits: FetchLimits,
+    ) -> Result<FetchedResponse, FetchError> {
         let exchange = async {
-            let request = crate::telemetry::inject_trace_headers(
-                self.client
-                    .get(url)
-                    .header(reqwest::header::ACCEPT, "application/json, */*;q=0.1"),
-            );
+            let request = crate::telemetry::inject_trace_headers(request);
             let mut response = request.send().await.map_err(|e| classify(&e))?;
             if response
                 .content_length()
@@ -255,6 +281,83 @@ impl Fetcher for SafeFetcher {
         tokio::time::timeout(limits.timeout, exchange)
             .await
             .map_err(|_| FetchError::Timeout)?
+    }
+}
+
+#[async_trait]
+impl Fetcher for SafeFetcher {
+    async fn get(&self, raw: &str, limits: FetchLimits) -> Result<FetchedResponse, FetchError> {
+        let url = self.parse_and_check_literal(raw)?;
+        let req = self
+            .client
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/json, */*;q=0.1");
+        Self::read_bounded(req, limits).await
+    }
+
+    async fn check_url(&self, raw: &str) -> Result<(), FetchError> {
+        let url = self.parse_and_check_literal(raw)?;
+        if let Some(url::Host::Domain(host)) = url.host() {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 443))
+                .await
+                .map_err(|_| FetchError::Resolve)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(FetchError::Resolve);
+            }
+            if addrs
+                .iter()
+                .any(|addr| forbidden(addr.ip(), self.allow_loopback))
+            {
+                return Err(FetchError::ForbiddenAddress);
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_with_bearer(
+        &self,
+        raw: &str,
+        bearer: &str,
+        limits: FetchLimits,
+    ) -> Result<FetchedResponse, FetchError> {
+        let url = self.parse_and_check_literal(raw)?;
+        let req = self
+            .client
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .bearer_auth(bearer);
+        Self::read_bounded(req, limits).await
+    }
+
+    async fn post_form(
+        &self,
+        raw: &str,
+        form: &[(String, String)],
+        basic_auth: Option<(&str, &str)>,
+        limits: FetchLimits,
+    ) -> Result<FetchedResponse, FetchError> {
+        let url = self.parse_and_check_literal(raw)?;
+        let body = {
+            let mut encoded = form_urlencoded::Serializer::new(String::new());
+            for (k, v) in form {
+                encoded.append_pair(k, v);
+            }
+            encoded.finish()
+        };
+        let mut req = self
+            .client
+            .post(url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(body);
+        if let Some((user, pass)) = basic_auth {
+            req = req.basic_auth(user, Some(pass));
+        }
+        Self::read_bounded(req, limits).await
     }
 }
 

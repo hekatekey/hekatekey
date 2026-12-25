@@ -146,8 +146,14 @@ fn text(metadata: &Value, key: &str) -> Option<String> {
 fn user_event_type(event: &AuditEvent) -> Option<(&'static str, Option<&'static str>)> {
     use AuditEventType as T;
     Some(match event.event_type {
-        T::LoginSucceeded => ("LOGIN", None),
+        T::LoginSucceeded | T::BrokerLoginSucceeded => ("LOGIN", None),
         T::LoginFailed | T::MfaFailed => ("LOGIN_ERROR", Some("invalid_user_credentials")),
+        T::BrokerLoginFailed => (
+            "IDENTITY_PROVIDER_LOGIN_ERROR",
+            Some("identity_provider_login_failure"),
+        ),
+        T::BrokerIdentityLinked => ("IDENTITY_PROVIDER_LINK_ACCOUNT", None),
+        T::BrokerUserProvisioned => ("REGISTER", None),
         T::LockedOut => ("LOGIN_ERROR", Some("user_temporarily_disabled")),
         T::Logout => ("LOGOUT", None),
         T::PasswordChanged => ("UPDATE_PASSWORD", None),
@@ -193,11 +199,19 @@ fn admin_event_type(event: &AuditEvent) -> Option<(&'static str, &'static str, S
             .map(|id| format!("groups/{id}"))
             .unwrap_or_else(|| "groups".to_string())
     };
+    let idp = || {
+        text(&event.metadata, "alias")
+            .map(|alias| format!("identity-provider/instances/{alias}"))
+            .unwrap_or_else(|| "identity-provider/instances".to_string())
+    };
     Some(match event.event_type {
         T::ClientCreated => ("CREATE", "CLIENT", client()),
         T::ClientUpdated => ("UPDATE", "CLIENT", client()),
         T::ClientDeleted => ("DELETE", "CLIENT", client()),
         T::ClientSecretRotated => ("ACTION", "CLIENT", format!("{}/client-secret", client())),
+        T::IdentityProviderCreated => ("CREATE", "IDENTITY_PROVIDER", idp()),
+        T::IdentityProviderUpdated => ("UPDATE", "IDENTITY_PROVIDER", idp()),
+        T::IdentityProviderDeleted => ("DELETE", "IDENTITY_PROVIDER", idp()),
         T::ScimUserCreated => ("CREATE", "USER", user()),
         T::ScimUserUpdated => ("UPDATE", "USER", user()),
         T::ScimUserDeleted => ("DELETE", "USER", user()),

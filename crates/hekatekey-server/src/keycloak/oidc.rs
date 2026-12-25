@@ -159,6 +159,23 @@ async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) ->
                 _ => registrations(&state, &realm, &parts.headers).await,
             };
         }
+        if let Some(rest) = tail.strip_prefix("/broker/") {
+            let mut segments = rest.split('/');
+            if let (Some(alias), Some(action), None) =
+                (segments.next(), segments.next(), segments.next())
+            {
+                if !alias.is_empty() && matches!(action, "login" | "endpoint") {
+                    let mapped_action = if action == "endpoint" {
+                        "callback"
+                    } else {
+                        "login"
+                    };
+                    let route = format!("/auth/broker/{}/{alias}/{mapped_action}", realm.name);
+                    return handle(&state, api, &realm, &issuer, &route, request).await;
+                }
+            }
+            return error(StatusCode::NOT_FOUND, "not_found", "no such endpoint");
+        }
         let Some(route) = route_for(&tail) else {
             return error(StatusCode::NOT_FOUND, "not_found", "no such endpoint");
         };

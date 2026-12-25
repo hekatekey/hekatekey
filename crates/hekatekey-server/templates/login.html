@@ -17,4 +17,12 @@
   </div>
   <button class="ws-button" id="login-submit" type="submit">{{ t["login.submit"] }}</button>
 </form>
+{% if identity_providers %}
+<div class="ws-divider" role="separator"><span>{{ t["login.or"] }}</span></div>
+<div class="ws-idp-list">
+  {% for idp in identity_providers %}
+  <a class="ws-button ws-button-secondary ws-idp-button" id="idp-{{ idp.alias }}" href="{{ idp.href }}">{{ t["login.continue_with"] }} {{ idp.display_name }}</a>
+  {% endfor %}
+</div>
+{% endif %}
 {% endblock %}

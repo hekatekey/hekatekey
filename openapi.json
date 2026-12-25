@@ -3368,6 +3368,194 @@
         }
       }
     },
+    "/auth/broker/{org}/{alias}/callback": {
+      "get": {
+        "tags": [
+          "broker"
+        ],
+        "summary": "Complete an upstream OIDC brokered sign-in: atomically consumes the\nsingle-use CSRF `state`, exchanges the authorization code with PKCE\n`code_verifier` and decrypted `client_secret`, verifies the upstream ID\ntoken against SSRF-fetched JWKS (`iss`, `aud`, `exp`, `nonce`), resolves/\nlinks/JIT-provisions the user, establishes a standard `HttpOnly SameSite=Lax`\nsession cookie, logs an audit event, and redirects cleanly.",
+        "operationId": "broker_callback",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "alias",
+            "in": "path",
+            "description": "Identity provider alias",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "description": "Authorization code from upstream IdP",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "Single-use CSRF state",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "error",
+            "in": "query",
+            "description": "Optional error returned by upstream IdP",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "error_description",
+            "in": "query",
+            "description": "Optional error description",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "Signed in and redirected to target or OAuth interaction"
+          },
+          "400": {
+            "description": "Invalid/replayed state, token exchange or ID token error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Account linking or JIT provisioning refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown organization or disabled/unknown provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/auth/broker/{org}/{alias}/login": {
+      "get": {
+        "tags": [
+          "broker"
+        ],
+        "summary": "Start an upstream OIDC brokered sign-in: creates single-use CSRF `state`,\nOIDC `nonce`, and PKCE `S256` challenge, checks the upstream\n`authorization_endpoint` against SSRF rules, and redirects the browser.",
+        "operationId": "broker_login",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "alias",
+            "in": "path",
+            "description": "Identity provider alias",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "interaction",
+            "in": "query",
+            "description": "Pending OAuth interaction id",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "return_to",
+            "in": "query",
+            "description": "Safe relative return path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "login_hint",
+            "in": "query",
+            "description": "Optional upstream login hint",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "Redirect to upstream authorization_endpoint"
+          },
+          "400": {
+            "description": "Invalid request or blocked upstream URL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown organization or disabled/unknown provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
     "/auth/login": {
       "post": {
         "tags": [
@@ -7153,6 +7341,284 @@
         }
       }
     },
+    "/organizations/current/identity-providers": {
+      "get": {
+        "tags": [
+          "broker"
+        ],
+        "summary": "List upstream Identity Providers configured for the current organization.",
+        "operationId": "list_identity_providers",
+        "responses": {
+          "200": {
+            "description": "Configured identity providers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/IdentityProviderView"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires owner or admin role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "broker"
+        ],
+        "summary": "Configure a new upstream Identity Provider for the current organization.",
+        "operationId": "create_identity_provider",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateIdentityProviderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Identity provider created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityProviderView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires owner or admin role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Alias already exists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Server is sealed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/organizations/current/identity-providers/{alias}": {
+      "get": {
+        "tags": [
+          "broker"
+        ],
+        "summary": "Get one upstream Identity Provider by alias.",
+        "operationId": "get_identity_provider",
+        "parameters": [
+          {
+            "name": "alias",
+            "in": "path",
+            "description": "Identity provider alias",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Identity provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityProviderView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires owner or admin role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such identity provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "broker"
+        ],
+        "summary": "Update an upstream Identity Provider by alias.",
+        "operationId": "update_identity_provider",
+        "parameters": [
+          {
+            "name": "alias",
+            "in": "path",
+            "description": "Identity provider alias",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateIdentityProviderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Identity provider updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityProviderView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires owner or admin role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such identity provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Server is sealed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "broker"
+        ],
+        "summary": "Delete an upstream Identity Provider by alias.",
+        "operationId": "delete_identity_provider",
+        "parameters": [
+          {
+            "name": "alias",
+            "in": "path",
+            "description": "Identity provider alias",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Identity provider deleted"
+          },
+          "403": {
+            "description": "Requires owner or admin role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such identity provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/organizations/current/invitations": {
       "get": {
         "tags": [
@@ -9509,6 +9975,90 @@
           }
         }
       },
+      "CreateIdentityProviderRequest": {
+        "type": "object",
+        "description": "Request body for creating an upstream Identity Provider.",
+        "required": [
+          "alias",
+          "clientId"
+        ],
+        "properties": {
+          "alias": {
+            "type": "string"
+          },
+          "authorizationEndpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clientId": {
+            "type": "string"
+          },
+          "clientSecret": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "discover": {
+            "type": "boolean",
+            "description": "When `true`, fetch `{issuerUrl}/.well-known/openid-configuration` to\nfill any omitted endpoints."
+          },
+          "displayName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "issuerUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "jitProvisioning": {
+            "type": "boolean"
+          },
+          "jwksUri": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "linkByVerifiedEmail": {
+            "type": "boolean"
+          },
+          "providerPreset": {
+            "type": "string",
+            "description": "`google`, `github`, `microsoft`, `apple`, or `generic_oidc`."
+          },
+          "scopes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "tokenEndpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "userinfoEndpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "CreateInvitationRequest": {
         "type": "object",
         "required": [
@@ -10551,6 +11101,98 @@
             "type": "integer",
             "format": "int64",
             "description": "Increments on every write; 0 when nothing was ever stored."
+          }
+        }
+      },
+      "IdentityProviderView": {
+        "type": "object",
+        "description": "An upstream Identity Provider as returned by the API — never exposes the\n`clientSecret`.",
+        "required": [
+          "id",
+          "organizationId",
+          "alias",
+          "displayName",
+          "providerPreset",
+          "issuerUrl",
+          "authorizationEndpoint",
+          "tokenEndpoint",
+          "clientId",
+          "hasClientSecret",
+          "scopes",
+          "enabled",
+          "jitProvisioning",
+          "linkByVerifiedEmail",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "alias": {
+            "type": "string"
+          },
+          "authorizationEndpoint": {
+            "type": "string"
+          },
+          "clientId": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "hasClientSecret": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "issuerUrl": {
+            "type": "string"
+          },
+          "jitProvisioning": {
+            "type": "boolean"
+          },
+          "jwksUri": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "linkByVerifiedEmail": {
+            "type": "boolean"
+          },
+          "organizationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "providerPreset": {
+            "type": "string",
+            "description": "`google`, `github`, `microsoft`, `apple`, or `generic_oidc`."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tokenEndpoint": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "userinfoEndpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -13657,6 +14299,88 @@
           }
         }
       },
+      "UpdateIdentityProviderRequest": {
+        "type": "object",
+        "description": "Request body for replacing an upstream Identity Provider's configuration.",
+        "required": [
+          "clientId"
+        ],
+        "properties": {
+          "authorizationEndpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clientId": {
+            "type": "string"
+          },
+          "clientSecret": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Omit to keep the existing encrypted secret; pass `\"\"` to clear it; pass\na non-empty string to replace it."
+          },
+          "discover": {
+            "type": "boolean"
+          },
+          "displayName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "issuerUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "jitProvisioning": {
+            "type": "boolean"
+          },
+          "jwksUri": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "linkByVerifiedEmail": {
+            "type": "boolean"
+          },
+          "providerPreset": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scopes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "tokenEndpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "userinfoEndpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "UpdateOrganizationRequest": {
         "type": "object",
         "properties": {
@@ -13847,6 +14571,10 @@
     {
       "name": "shared-signals",
       "description": "OpenID Shared Signals Framework 1.0 transmitter: metadata, SET keys, the Stream Management API, poll delivery (RFC 8936), and stream and key administration"
+    },
+    {
+      "name": "broker",
+      "description": "Upstream OIDC Identity Brokering & Social Login: per-organization provider configuration and browser login/callback flows"
     }
   ]
 }

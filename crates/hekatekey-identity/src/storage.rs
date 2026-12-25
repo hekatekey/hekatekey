@@ -20,6 +20,9 @@ use crate::audit::AuditStore;
 use crate::audit::NewAuditEvent;
 use crate::authorization::{AuthorizationCodeStore, ConsentStore, ResourceStore};
 use crate::backchannel::BackchannelStore;
+use crate::broker::{
+    BrokerStateStore, FederatedIdentityStore as BrokerFederatedIdentityStore, IdentityProviderStore,
+};
 use crate::client::ClientStore;
 use crate::credential::CredentialStore;
 use crate::device::DeviceAuthorizationStore;
@@ -860,6 +863,12 @@ pub struct Storage {
     pub jwt_replay: Arc<dyn JwtReplayStore>,
     /// Accounts linked to an external issuer.
     pub federated_identities: Arc<dyn FederatedIdentityStore>,
+    /// Upstream OIDC identity providers configured per organization.
+    pub identity_providers: Arc<dyn IdentityProviderStore>,
+    /// Single-use upstream broker authorization states (PKCE + state + nonce).
+    pub broker_states: Arc<dyn BrokerStateStore>,
+    /// Accounts linked to upstream brokered identity providers.
+    pub broker_identities: Arc<dyn BrokerFederatedIdentityStore>,
     /// The pairwise subject salt.
     pub subject_salt: Arc<dyn SubjectSaltStore>,
     /// SCIM resources and tokens.

@@ -46,6 +46,7 @@ pub mod admin_store;
 pub mod agent_store;
 pub mod audit_store;
 pub mod authorization_store;
+pub mod broker_store;
 pub mod client_store;
 pub mod credential_store;
 pub mod grant_store;
@@ -87,6 +88,9 @@ pub use admin_store::PgAdminStore;
 pub use agent_store::PgAgentStore;
 pub use audit_store::PgAuditStore;
 pub use authorization_store::PgAuthorizationStore;
+pub use broker_store::{
+    PgBrokerFederatedIdentityStore, PgBrokerStateStore, PgIdentityProviderStore,
+};
 pub use client_store::PgClientStore;
 pub use credential_store::PgCredentialStore;
 pub use grant_store::{PgBackchannelStore, PgDeviceAuthorizationStore};
