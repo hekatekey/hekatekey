@@ -261,6 +261,10 @@ mod tests {
             assert!(handle.await.expect("verify task panicked"));
         }
 
-        assert_eq!(available_permits(), max_concurrency());
+        // Other unit tests in this binary may concurrently hold permits on the
+        // process-wide semaphore, so assert permits stay within bounds rather
+        // than assuming exclusive ownership of the global pool.
+        let permits = available_permits();
+        assert!(permits > 0 && permits <= max_concurrency());
     }
 }
