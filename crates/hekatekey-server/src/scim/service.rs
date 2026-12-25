@@ -634,6 +634,7 @@ pub(crate) async fn delete_user(
     let record = load_user(ctx, id).await?;
     let (_, etag) = render::user(&ctx.base, &record);
     precondition(if_match, &etag)?;
+    let agents = crate::ssf::events::sponsored_agents(&ctx.state, id, ctx.caller.org_id).await;
     let deleted = ctx
         .store()
         .delete_user(ctx.caller.org_id, id)
@@ -653,6 +654,7 @@ pub(crate) async fn delete_user(
             &ctx.state,
             id,
             &record.email,
+            &agents,
             ctx.caller.org_id,
             InitiatingEntity::Admin,
             "Deleted by the organization's identity provider (SCIM)",
