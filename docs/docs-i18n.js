@@ -1,5 +1,5 @@
 // Complete 7-language documentation catalog for docs.html (en, pt, es, fr, de, ja, zh).
-window.WINDSOCK_DOCS_I18N = {
+window.HEKATEKEY_DOCS_I18N = {
   en: {
     ui: {
       home: 'Home', inspector: 'Token Inspector', search: 'Search docs…',
@@ -28,7 +28,7 @@ window.WINDSOCK_DOCS_I18N = {
       overview_p: 'HekateKey replaces heavy JVM identity servers and per-MAU SaaS bills with one Apache-2.0 Rust binary (<code>hekatekey</code>) over PostgreSQL: WebAuthn Passkeys, encrypted TOTP, per-org OIDC brokering, OAuth 2.1, FAPI 2.0 (815/815 OIDF), AI agent delegation, Vault/AWS KMS auto-unseal, Prometheus <code>/metrics</code>, and end-to-end NIST post-quantum crypto.',
       overview_th1: 'Guarantee', overview_th2: 'Enforcement',
       overview_r1k: 'Zero environment variables',
-      overview_r1v: 'The server reads no env vars at runtime and clears <code>PG*</code> libpq vars on start. All tunables live validated in <code>windsock_settings</code> in PostgreSQL.',
+      overview_r1v: 'The server reads no env vars at runtime and clears <code>PG*</code> libpq vars on start. All tunables live validated in <code>hekatekey_settings</code> in PostgreSQL.',
       overview_r2k: 'Pure domain crate',
       overview_r2v: '<code>hekatekey-identity</code> performs zero I/O; storage is strictly behind traits implemented in <code>hekatekey-postgres</code>.',
       overview_r3k: 'Organization isolation',
@@ -95,7 +95,7 @@ window.WINDSOCK_DOCS_I18N = {
       crates_r2: 'Pure domain logic, OAuth/OIDC/FAPI/SCIM/SSF rules, <code>aws-lc-rs</code> + <code>ML-DSA-65/87</code> + <code>ML-KEM-768</code>, storage traits.',
       crates_r3: 'PostgreSQL storage implementations, schema migrations, settings, seal, and init.',
       crates_r4: 'Resource-server SDK with Axum layer: offline JWT/introspection, DPoP, mTLS binding, RFC 9728 metadata.',
-      crates_r5: 'Embeddable HTTP server (<code>router</code>, <code>WindsockState</code>), Tesseral hosted UI, <code>/console</code>, SMTP mailer.',
+      crates_r5: 'Embeddable HTTP server (<code>router</code>, <code>HekateKeyState</code>), HekateKey hosted UI, <code>/console</code>, SMTP mailer.',
       crates_r6: 'Standalone <code>hekatekey</code> CLI binary (<code>init</code>, <code>serve</code>, <code>openapi</code>).',
 
       conf_k: 'Verification',
@@ -134,7 +134,7 @@ window.WINDSOCK_DOCS_I18N = {
       overview_p: 'HekateKey substitui servidores JVM pesados e faturas por MAU por um único binário Rust Apache-2.0 (<code>hekatekey</code>) sobre PostgreSQL: Passkeys WebAuthn, TOTP cifrado, brokering OIDC por organização, OAuth 2.1, FAPI 2.0 (815/815 OIDF), delegação para agentes de IA, auto-unseal Vault/AWS KMS, Prometheus <code>/metrics</code> e criptografia pós-quântica NIST de ponta a ponta.',
       overview_th1: 'Garantia', overview_th2: 'Aplicação',
       overview_r1k: 'Zero variáveis de ambiente',
-      overview_r1v: 'O servidor não lê env vars em runtime e limpa variáveis <code>PG*</code> da libpq no boot. Todos os parâmetros ficam validados em <code>windsock_settings</code> no PostgreSQL.',
+      overview_r1v: 'O servidor não lê env vars em runtime e limpa variáveis <code>PG*</code> da libpq no boot. Todos os parâmetros ficam validados em <code>hekatekey_settings</code> no PostgreSQL.',
       overview_r2k: 'Crate de domínio pura',
       overview_r2v: '<code>hekatekey-identity</code> realiza zero I/O; persistência fica estritamente atrás de traits implementadas em <code>hekatekey-postgres</code>.',
       overview_r3k: 'Isolamento por organização',
@@ -201,7 +201,7 @@ window.WINDSOCK_DOCS_I18N = {
       crates_r2: 'Domínio puro, regras OAuth/OIDC/FAPI/SCIM/SSF, <code>aws-lc-rs</code> + <code>ML-DSA-65/87</code> + <code>ML-KEM-768</code> e traits de armazenamento.',
       crates_r3: 'Armazenamento PostgreSQL, migrações de esquema, configurações, selo e inicialização.',
       crates_r4: 'SDK de servidor de recursos com camada Axum: verificação offline JWT/introspecção, DPoP, mTLS e metadados RFC 9728.',
-      crates_r5: 'Servidor HTTP embutível (<code>router</code>, <code>WindsockState</code>), UI hospedada Tesseral, <code>/console</code> e envio SMTP.',
+      crates_r5: 'Servidor HTTP embutível (<code>router</code>, <code>HekateKeyState</code>), UI hospedada HekateKey, <code>/console</code> e envio SMTP.',
       crates_r6: 'Binário CLI standalone <code>hekatekey</code> (<code>init</code>, <code>serve</code>, <code>openapi</code>).',
 
       conf_k: 'Verificação',
@@ -240,7 +240,7 @@ window.WINDSOCK_DOCS_I18N = {
       overview_p: 'HekateKey es un servidor open-source de identidad y autenticación poscuántico escrito en Rust sobre PostgreSQL. Se distribuye como un binario único (<code>hekatekey</code>) con seis crates Apache-2.0, cero variables de entorno y cero APIs heredadas.',
       overview_th1: 'Garantía', overview_th2: 'Aplicación',
       overview_r1k: 'Cero variables de entorno',
-      overview_r1v: 'No lee variables de entorno en tiempo de ejecución y limpia las <code>PG*</code> al iniciar. Toda configuración se valida en <code>windsock_settings</code> en PostgreSQL.',
+      overview_r1v: 'No lee variables de entorno en tiempo de ejecución y limpia las <code>PG*</code> al iniciar. Toda configuración se valida en <code>hekatekey_settings</code> en PostgreSQL.',
       overview_r2k: 'Crate de dominio pura',
       overview_r2v: '<code>hekatekey-identity</code> no realiza E/S; la persistencia vive detrás de traits en <code>hekatekey-postgres</code>.',
       overview_r3k: 'Aislamiento por organización',
@@ -474,7 +474,7 @@ window.WINDSOCK_DOCS_I18N = {
       overview_k: 'HekateKey v0.2.0', overview_h: '概要とアーキテクチャ保証',
       overview_p: 'HekateKeyはPostgreSQLをバックエンドとするRust製の耐量子オープンソース認証サーバーです。6つのApache-2.0クレートで構成された単一バイナリ（<code>hekatekey</code>）として動作し、実行時の環境変数は一切不要です。',
       overview_th1: '保証項目', overview_th2: '実装',
-      overview_r1k: '環境変数ゼロ', overview_r1v: '実行時に環境変数を読み込まず起動時に<code>PG*</code>を消去。全設定はPostgreSQLの<code>windsock_settings</code>で検証管理されます。',
+      overview_r1k: '環境変数ゼロ', overview_r1v: '実行時に環境変数を読み込まず起動時に<code>PG*</code>を消去。全設定はPostgreSQLの<code>hekatekey_settings</code>で検証管理されます。',
       overview_r2k: '純粋ドメインクレート', overview_r2v: '<code>hekatekey-identity</code>はI/Oを行わず、永続化は<code>hekatekey-postgres</code>のトレイト背後に分離されます。',
       overview_r3k: '組織ごとの完全分離', overview_r3v: 'すべてのマルチテナントクエリは<code>org_id</code>で分離されます。',
       overview_r4k: '耐量子＆定数時間暗号', overview_r4v: '<code>aws-lc-rs</code>（TLS 1.3 <code>X25519MLKEM768</code>）+ <code>ML-DSA-65/87</code> + <code>ML-KEM-768</code>に統一。<code>ring</code>・<code>rsa 0.9</code>・<code>p256</code>ゼロ。',
@@ -551,7 +551,7 @@ window.WINDSOCK_DOCS_I18N = {
       overview_k: 'HekateKey v0.2.0', overview_h: '概览与架构保证',
       overview_p: 'HekateKey 是基于 Rust 和 PostgreSQL 构建的标准原生、后量子开源身份认证服务器，以单一独立二进制文件（<code>hekatekey</code>）发布，涵盖六个 Apache-2.0 crate，零运行时环境变量、零历史遗留接口负担。',
       overview_th1: '核心保证', overview_th2: '实现机制',
-      overview_r1k: '零环境变量', overview_r1v: '运行时不读取任何环境变量并在启动时清除 <code>PG*</code>；所有配置经校验后存储在 PostgreSQL <code>windsock_settings</code> 中。',
+      overview_r1k: '零环境变量', overview_r1v: '运行时不读取任何环境变量并在启动时清除 <code>PG*</code>；所有配置经校验后存储在 PostgreSQL <code>hekatekey_settings</code> 中。',
       overview_r2k: '纯领域 Crate', overview_r2v: '<code>hekatekey-identity</code> 零 I/O，存储通过 trait 严格隔离在 <code>hekatekey-postgres</code> 中。',
       overview_r3k: '多租户组织隔离', overview_r3v: '所有多租户查询均按 <code>org_id</code> 隔离，跨组织资源存在性与不存在完全不可区分。',
       overview_r4k: '后量子与恒定时间密码', overview_r4v: '全面统一至 <code>aws-lc-rs</code>（TLS 1.3 <code>X25519MLKEM768</code>）+ <code>ML-DSA-65/87</code>（FIPS 204）+ <code>ML-KEM-768</code> 混合封装（FIPS 203）。零 <code>ring</code>、<code>rsa 0.9</code>、<code>p256</code>。',

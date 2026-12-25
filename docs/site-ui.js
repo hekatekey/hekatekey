@@ -66,7 +66,7 @@
       var out = escHtml(main)
         .replace(/^(\s*)(\$\s)/, '$1<span class="tok-prompt">$2</span>')
         .replace(/(&quot;(?:\\.|[^&])*?&quot;|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/g, '<span class="tok-str">$1</span>')
-        .replace(/\b(cargo|windsock|createdb|docker|echo|curl|git)\b/g, '<span class="tok-kw">$1</span>')
+        .replace(/\b(cargo|hekatekey|createdb|docker|echo|curl|git)\b/g, '<span class="tok-kw">$1</span>')
         .replace(/(^|\s)(--[a-z0-9-]+|-[a-zA-Z])\b/g, '$1<span class="tok-key">$2</span>');
       return out + cmt;
     }).join('\n');
@@ -110,7 +110,7 @@
       return escHtml(line)
         .replace(/("(?:\\.|[^"\\])*")/g, '<span class="tok-str">$1</span>')
         .replace(/\b(use|let|mut|pub|fn|async|await|match|if|else|return|struct|enum|impl|true|false)\b/g, '<span class="tok-kw">$1</span>')
-        .replace(/\b(ResourceServer|ResourceServerConfig|Router|WindsockState|HybridMlKem768KeyProvider)\b/g, '<span class="tok-key">$1</span>');
+        .replace(/\b(ResourceServer|ResourceServerConfig|Router|HekateKeyState|HybridMlKem768KeyProvider)\b/g, '<span class="tok-key">$1</span>');
     }).join('\n');
   }
 
@@ -234,15 +234,15 @@
     items.forEach(function (btn) {
       btn.addEventListener('click', function () {
         var next = btn.getAttribute('data-set-lang');
-        if (global.WindsockState) global.WindsockState.setLang(next);
+        if (global.HekateKeyState) global.HekateKeyState.setLang(next);
         popover.hidden = true;
         trigger.setAttribute('aria-expanded', 'false');
       });
     });
 
-    if (global.WindsockState) {
-      global.WindsockState.subscribe({ onLang: sync });
-      sync(global.WindsockState.getLang());
+    if (global.HekateKeyState) {
+      global.HekateKeyState.subscribe({ onLang: sync });
+      sync(global.HekateKeyState.getLang());
     }
   }
 
@@ -267,7 +267,7 @@
       btn.className = 'code-copy-btn';
       btn.setAttribute('data-raw-copy', '1');
       var getLabels = function () {
-        var l = (global.WindsockState && global.WindsockState.getLang()) || 'en';
+        var l = (global.HekateKeyState && global.HekateKeyState.getLang()) || 'en';
         return COPY_LABEL[l] || COPY_LABEL.en;
       };
       btn.textContent = getLabels().copy;
@@ -279,8 +279,8 @@
           setTimeout(function () { btn.textContent = getLabels().copy; }, 1400);
         });
       });
-      if (global.WindsockState) {
-        global.WindsockState.subscribe({
+      if (global.HekateKeyState) {
+        global.HekateKeyState.subscribe({
           onLang: function () { btn.textContent = getLabels().copy; }
         });
       }
@@ -296,14 +296,14 @@
         var href = a.getAttribute('href') || '';
         if (!href.startsWith('#')) return;
         var url = global.location.origin + global.location.pathname + href;
-        var l = (global.WindsockState && global.WindsockState.getLang()) || 'en';
+        var l = (global.HekateKeyState && global.HekateKeyState.getLang()) || 'en';
         var lb = COPY_LABEL[l] || COPY_LABEL.en;
         copyText(url).then(function () { toast(lb.linkCopied); });
       });
     });
   }
 
-  global.WindsockUI = {
+  global.HekateKeyUI = {
     highlight: highlight,
     toast: toast,
     copyText: copyText,

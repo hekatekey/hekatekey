@@ -213,7 +213,7 @@ pre.json { margin: 0; padding: 12px; border-radius: 6px; background: var(--code)
 (function () {
   'use strict';
 
-  window.WindsockUI.mountLangPopover(document.getElementById('langMount'));
+  window.HekateKeyUI.mountLangPopover(document.getElementById('langMount'));
 
   var themeIcon = document.getElementById('themeIcon');
   function syncIcon(m) {
@@ -222,7 +222,7 @@ pre.json { margin: 0; padding: 12px; border-radius: 6px; background: var(--code)
       : '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>';
   }
   document.getElementById('themeToggle').addEventListener('click', function () {
-    window.WindsockState.setTheme(window.WindsockState.getTheme() === 'dark' ? 'light' : 'dark');
+    window.HekateKeyState.setTheme(window.HekateKeyState.getTheme() === 'dark' ? 'light' : 'dark');
   });
 
   // Mobile nav drawer
@@ -313,9 +313,9 @@ pre.json { margin: 0; padding: 12px; border-radius: 6px; background: var(--code)
       if (d[k]) el.textContent = d[k];
     });
   }
-  window.WindsockState.subscribe({ onTheme: syncIcon, onLang: syncTiLang });
-  syncIcon(window.WindsockState.getTheme());
-  syncTiLang(window.WindsockState.getLang());
+  window.HekateKeyState.subscribe({ onTheme: syncIcon, onLang: syncTiLang });
+  syncIcon(window.HekateKeyState.getTheme());
+  syncTiLang(window.HekateKeyState.getLang());
 
   var JWK_PRESETS = {
     'ML-DSA-65 (AKP)': JSON.stringify({
@@ -444,7 +444,7 @@ pre.json { margin: 0; padding: 12px; border-radius: 6px; background: var(--code)
     var alg = header.alg;
     if (!alg || alg === 'none' || /^HS/i.test(alg)) return null;
     if (/^ML-DSA/i.test(alg)) {
-      return { state: 'warn', msg: 'ML-DSA (FIPS 204): header/claims validated structurally. Browsers do not yet expose native ML-DSA in WebCrypto; verify with hekatekey-resource or windsock CLI.' };
+      return { state: 'warn', msg: 'ML-DSA (FIPS 204): header/claims validated structurally. Browsers do not yet expose native ML-DSA in WebCrypto; verify with hekatekey-resource or hekatekey CLI.' };
     }
     if (!pubJwkCandidate) return null;
     var checkPriv = await thumbprint(pubJwkCandidate);
@@ -497,14 +497,14 @@ pre.json { margin: 0; padding: 12px; border-radius: 6px; background: var(--code)
       btn.className = 'preset-btn';
       btn.textContent = 'Copy';
       btn.addEventListener('click', function () {
-        window.WindsockUI.copyText(rawText);
-        window.WindsockUI.toast('Copied');
+        window.HekateKeyUI.copyText(rawText);
+        window.HekateKeyUI.toast('Copied');
       });
       hd.appendChild(btn);
     }
     var pre = document.createElement('pre');
     pre.className = 'json';
-    pre.innerHTML = isJson ? window.WindsockUI.highlight(rawText, 'json') : rawText.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    pre.innerHTML = isJson ? window.HekateKeyUI.highlight(rawText, 'json') : rawText.replace(/&/g, '&amp;').replace(/</g, '&lt;');
     box.appendChild(hd);
     box.appendChild(pre);
     return box;

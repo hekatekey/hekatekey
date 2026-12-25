@@ -1,6 +1,6 @@
-// Interactive <windsock-architecture> Web Component for hekatekey.dev
+// Interactive <hekatekey-architecture> Web Component for hekatekey.dev
 // 7-stage AI Agent Authentication, Delegation, Kill Switch & Post-Quantum Lifecycle.
-// Full 7-language support (en, pt, es, fr, de, ja, zh) + light/dark sync via WindsockState.
+// Full 7-language support (en, pt, es, fr, de, ja, zh) + light/dark sync via HekateKeyState.
 (function () {
   'use strict';
 
@@ -232,7 +232,7 @@
     { id: 'e-resource-server', d: 'M 222 215 L 300 215', label: 'JWKS / SSF',  lx: 261, ly: 205 }
   ];
 
-  class WindsockArchitecture extends HTMLElement {
+  class HekateKeyArchitecture extends HTMLElement {
     constructor() {
       super();
       this.attachShadow({ mode: 'open' });
@@ -243,8 +243,8 @@
 
     connectedCallback() {
       this._render();
-      if (window.WindsockState) {
-        window.WindsockState.subscribe({
+      if (window.HekateKeyState) {
+        window.HekateKeyState.subscribe({
           onTheme: () => this._syncTheme(),
           onLang: () => this._updateStep()
         });
@@ -259,13 +259,13 @@
     }
 
     _syncTheme() {
-      var mode = (window.WindsockState && window.WindsockState.getTheme()) ||
+      var mode = (window.HekateKeyState && window.HekateKeyState.getTheme()) ||
         document.documentElement.getAttribute('data-ty-mode') || 'light';
       this.setAttribute('data-mode', mode);
     }
 
     _lang() {
-      var l = (window.WindsockState && window.WindsockState.getLang()) || 'en';
+      var l = (window.HekateKeyState && window.HekateKeyState.getLang()) || 'en';
       return UI_TEXT[l] ? l : 'en';
     }
 
@@ -475,7 +475,7 @@
     }
   }
 
-  if (!customElements.get('windsock-architecture')) {
-    customElements.define('windsock-architecture', WindsockArchitecture);
+  if (!customElements.get('hekatekey-architecture')) {
+    customElements.define('hekatekey-architecture', HekateKeyArchitecture);
   }
 })();

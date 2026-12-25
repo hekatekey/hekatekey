@@ -1,13 +1,13 @@
 // Shared cross-page theme & language synchronization for hekatekey.dev
 // Keeps dark/light theme and active 7-language locale unified across:
-//   index.html (including <windsock-architecture>), docs.html, token-check.html
+//   index.html (including <hekatekey-architecture>), docs.html, token-check.html
 (function (global) {
   'use strict';
 
   var SUPPORTED = { en: true, pt: true, es: true, fr: true, de: true, ja: true, zh: true };
   var LANG_TAGS = { en: 'en', pt: 'pt-BR', es: 'es', fr: 'fr', de: 'de', ja: 'ja', zh: 'zh-CN' };
-  var THEME_KEYS = ['windsock-theme', 'windsock-site-mode'];
-  var LANG_KEY = 'windsock-site-lang';
+  var THEME_KEYS = ['hekatekey-theme', 'hekatekey-site-mode'];
+  var LANG_KEY = 'hekatekey-site-lang';
   var INTERNAL_PAGES = /^(?:\/|(?:index|docs|architecture|token-check)(?:\.html)?|\/(?:docs|architecture|token-check)\/?)$/i;
 
   function normalizeLang(raw) {
@@ -224,7 +224,7 @@
     syncLinks();
   });
 
-  global.WindsockState = {
+  global.HekateKeyState = {
     LANG_TAGS: LANG_TAGS,
     normalizeLang: normalizeLang,
     normalizeTheme: normalizeTheme,

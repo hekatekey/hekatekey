@@ -1177,7 +1177,7 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
             <span data-i18n="arch.fullscreen">Fullscreen</span>
           </button>
         </div>
-        <windsock-architecture id="archPlayer" class="flow-player"></windsock-architecture>
+        <hekatekey-architecture id="archPlayer" class="flow-player"></hekatekey-architecture>
       </div>
 
       <div class="flow-hint-bar">
@@ -1994,13 +1994,13 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
     <button type="button" class="copy-btn" id="closeFlowModal">Close (Esc)</button>
   </div>
   <div class="modal-body">
-    <windsock-architecture id="archPlayerModal"></windsock-architecture>
+    <hekatekey-architecture id="archPlayerModal"></hekatekey-architecture>
   </div>
 </dialog>
 
 <script src="i18n.js"></script>
 <script src="site-ui.js"></script>
-<script src="windsock-architecture.js"></script>
+<script src="hekatekey-architecture.js"></script>
 <script>
 (function () {
   'use strict';
@@ -2083,9 +2083,9 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
     document.querySelectorAll('[data-case]').forEach(function (b) {
       b.setAttribute('aria-selected', String(b.getAttribute('data-case') === activeCase));
     });
-    var lang = window.WindsockState ? window.WindsockState.getLang() : 'en';
-    var dict = (window.WINDSOCK_I18N && window.WINDSOCK_I18N[lang]) || window.WINDSOCK_I18N.en;
-    document.getElementById('wbSentence').textContent = dict['wb.s_' + activeCase] || window.WINDSOCK_I18N.en['wb.s_' + activeCase];
+    var lang = window.HekateKeyState ? window.HekateKeyState.getLang() : 'en';
+    var dict = (window.HEKATEKEY_I18N && window.HEKATEKEY_I18N[lang]) || window.HEKATEKEY_I18N.en;
+    document.getElementById('wbSentence').textContent = dict['wb.s_' + activeCase] || window.HEKATEKEY_I18N.en['wb.s_' + activeCase];
 
     var actions = document.getElementById('wbActions');
     actions.innerHTML = '';
@@ -2094,7 +2094,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
     rightPre.hidden = false;
     rightEdit.hidden = true;
 
-    var t = function (k) { return dict[k] || window.WINDSOCK_I18N.en[k] || k; };
+    var t = function (k) { return dict[k] || window.HEKATEKEY_I18N.en[k] || k; };
 
     if (activeCase === 'delegation') {
       var tp = await computeRfc7638(AGENT_DPOP_JWK);
@@ -2120,7 +2120,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
 
       document.getElementById('wbLeftTitle').textContent = 'POST /oauth/token';
       document.getElementById('wbLeftMeta').textContent = 'RFC 8693 + 8707';
-      document.getElementById('wbLeft').innerHTML = window.WindsockUI.highlight(leftJson, 'json');
+      document.getElementById('wbLeft').innerHTML = window.HekateKeyUI.highlight(leftJson, 'json');
 
       if (delegationMode === 'valid') {
         var issued = JSON.stringify({
@@ -2138,7 +2138,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
         }, null, 2);
         document.getElementById('wbRightTitle').textContent = 'issued delegated jwt';
         document.getElementById('wbRightMeta').textContent = 'DPoP + act chain';
-        rightPre.innerHTML = window.WindsockUI.highlight(issued, 'json');
+        rightPre.innerHTML = window.HekateKeyUI.highlight(issued, 'json');
         setVerdict('ok', '200 issued', 'Narrowed scope & nested act · DPoP jkt: ' + dpopJktCache.slice(0, 18) + '…');
       } else if (delegationMode === 'escalate') {
         var errScope = JSON.stringify({
@@ -2150,7 +2150,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
         }, null, 2);
         document.getElementById('wbRightTitle').textContent = '400 policy refusal';
         document.getElementById('wbRightMeta').textContent = 'delegation.rs';
-        rightPre.innerHTML = window.WindsockUI.highlight(errScope, 'json');
+        rightPre.innerHTML = window.HekateKeyUI.highlight(errScope, 'json');
         setVerdict('err', 'rejected', 'ScopeOverActorCeiling — prompt injection blocked before minting');
       } else {
         var errTarget = JSON.stringify({
@@ -2161,7 +2161,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
         }, null, 2);
         document.getElementById('wbRightTitle').textContent = '400 policy refusal';
         document.getElementById('wbRightMeta').textContent = 'RFC 8707 ceiling';
-        rightPre.innerHTML = window.WindsockUI.highlight(errTarget, 'json');
+        rightPre.innerHTML = window.HekateKeyUI.highlight(errTarget, 'json');
         setVerdict('err', 'rejected', 'UnknownTarget — unauthorized MCP server pivot blocked');
       }
     } else if (activeCase === 'killswitch') {
@@ -2182,7 +2182,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
 
       document.getElementById('wbLeftTitle').textContent = 'agent principal';
       document.getElementById('wbLeftMeta').textContent = 'agent.rs';
-      document.getElementById('wbLeft').innerHTML = window.WindsockUI.highlight(agentState, 'json');
+      document.getElementById('wbLeft').innerHTML = window.HekateKeyUI.highlight(agentState, 'json');
 
       if (killMode === 'active') {
         var okOut = JSON.stringify({
@@ -2193,7 +2193,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
         }, null, 2);
         document.getElementById('wbRightTitle').textContent = 'live enforcement';
         document.getElementById('wbRightMeta').textContent = 'healthy';
-        rightPre.innerHTML = window.WindsockUI.highlight(okOut, 'json');
+        rightPre.innerHTML = window.HekateKeyUI.highlight(okOut, 'json');
         setVerdict('ok', 'active', 'Sponsor active · agent & delegated tokens honored');
       } else if (killMode === 'killed') {
         var killOut = JSON.stringify({
@@ -2204,7 +2204,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
         }, null, 2);
         document.getElementById('wbRightTitle').textContent = 'cascade cutoff';
         document.getElementById('wbRightMeta').textContent = '200 OK · CAEP + RISC';
-        rightPre.innerHTML = window.WindsockUI.highlight(killOut, 'json');
+        rightPre.innerHTML = window.HekateKeyUI.highlight(killOut, 'json');
         setVerdict('err', 'killed', '200 OK disabled · introspection & CAEP/RISC SSF immediate; offline JWT ≤ exp');
       } else {
         var spOut = JSON.stringify({
@@ -2215,7 +2215,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
         }, null, 2);
         document.getElementById('wbRightTitle').textContent = 'orphan bot defense';
         document.getElementById('wbRightMeta').textContent = 'agent_routes.rs';
-        rightPre.innerHTML = window.WindsockUI.highlight(spOut, 'json');
+        rightPre.innerHTML = window.HekateKeyUI.highlight(spOut, 'json');
         setVerdict('err', '401 invalid_client', 'Sponsor offboarded — zero orphan agents allowed to mint or exchange');
       }
     } else if (activeCase === 'rar') {
@@ -2236,7 +2236,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
       }, null, 2);
       document.getElementById('wbLeftTitle').textContent = 'ciba + rar request';
       document.getElementById('wbLeftMeta').textContent = 'RFC 9396';
-      document.getElementById('wbLeft').innerHTML = window.WindsockUI.highlight(rarReq, 'json');
+      document.getElementById('wbLeft').innerHTML = window.HekateKeyUI.highlight(rarReq, 'json');
 
       if (rarMode === 'pending') {
         var pendOut = JSON.stringify({
@@ -2248,7 +2248,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
         }, null, 2);
         document.getElementById('wbRightTitle').textContent = 'waiting for human';
         document.getElementById('wbRightMeta').textContent = 'CIBA poll/push';
-        rightPre.innerHTML = window.WindsockUI.highlight(pendOut, 'json');
+        rightPre.innerHTML = window.HekateKeyUI.highlight(pendOut, 'json');
         setVerdict('warn', 'pending', 'Paused — waiting for sponsor approval on Zero-JS /approve/{id}');
       } else if (rarMode === 'approved') {
         var appOut = JSON.stringify({
@@ -2265,7 +2265,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
         }, null, 2);
         document.getElementById('wbRightTitle').textContent = 'approved token';
         document.getElementById('wbRightMeta').textContent = 'ML-DSA-65 + DPoP';
-        rightPre.innerHTML = window.WindsockUI.highlight(appOut, 'json');
+        rightPre.innerHTML = window.HekateKeyUI.highlight(appOut, 'json');
         setVerdict('ok', 'approved', 'Human confirmed 4829 · scoped ML-DSA-65 token minted');
       } else {
         var denOut = JSON.stringify({
@@ -2276,7 +2276,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
         }, null, 2);
         document.getElementById('wbRightTitle').textContent = '403 denied';
         document.getElementById('wbRightMeta').textContent = 'audited';
-        rightPre.innerHTML = window.WindsockUI.highlight(denOut, 'json');
+        rightPre.innerHTML = window.HekateKeyUI.highlight(denOut, 'json');
         setVerdict('err', 'denied', 'access_denied — human sponsor blocked the autonomous transfer');
       }
     } else {
@@ -2303,13 +2303,13 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
       }, null, 2);
       document.getElementById('wbLeftTitle').textContent = 'pqc agent token';
       document.getElementById('wbLeftMeta').textContent = 'FIPS 204 ML-DSA-65';
-      document.getElementById('wbLeft').innerHTML = window.WindsockUI.highlight(jwtView, 'json');
+      document.getElementById('wbLeft').innerHTML = window.HekateKeyUI.highlight(jwtView, 'json');
       document.getElementById('wbRightTitle').textContent = 'akp-jwk.json';
       document.getElementById('wbRightMeta').textContent = 'Live WebCrypto SHA-256';
       rightEdit.value = pqcRaw;
       rightPre.hidden = pqcEdit;
       rightEdit.hidden = !pqcEdit;
-      rightPre.innerHTML = window.WindsockUI.highlight(pqcRaw, 'json');
+      rightPre.innerHTML = window.HekateKeyUI.highlight(pqcRaw, 'json');
       if (res.ok) setVerdict('ok', res.kty + ' valid', 'RFC 7638 kid: ' + res.kid);
       else setVerdict('err', 'rejected', res.msg);
     }
@@ -2325,7 +2325,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
 
   // Syntax highlight static code blocks
   document.querySelectorAll('pre[data-hl]').forEach(function (pre) {
-    pre.innerHTML = window.WindsockUI.highlight(pre.textContent, pre.getAttribute('data-hl'));
+    pre.innerHTML = window.HekateKeyUI.highlight(pre.textContent, pre.getAttribute('data-hl'));
   });
 
   // Interactive Product Preview (#preview)
@@ -2350,8 +2350,8 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
     pvKilled = !pvKilled;
     var badge = document.getElementById('pvAgentStatus');
     var btn = document.getElementById('pvKillBtn');
-    var l = window.WindsockState ? window.WindsockState.getLang() : 'en';
-    var d = (window.WINDSOCK_I18N && window.WINDSOCK_I18N[l]) || window.WINDSOCK_I18N.en;
+    var l = window.HekateKeyState ? window.HekateKeyState.getLang() : 'en';
+    var d = (window.HEKATEKEY_I18N && window.HEKATEKEY_I18N[l]) || window.HEKATEKEY_I18N.en;
     badge.textContent = pvKilled ? 'DISABLED · 200 OK + SSF' : 'ACTIVE · DPoP';
     badge.classList.toggle('dead', pvKilled);
     btn.textContent = pvKilled ? (d['pv.btnReset'] || 'Reset demo') : (d['pv.btnKill'] || 'Kill Switch');
@@ -2412,8 +2412,8 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
     var pdManualAttack = false;
 
     function pdDict() {
-      var lang = window.WindsockState ? window.WindsockState.getLang() : 'en';
-      return (window.WINDSOCK_I18N && window.WINDSOCK_I18N[lang]) || (window.WINDSOCK_I18N && window.WINDSOCK_I18N.en) || {};
+      var lang = window.HekateKeyState ? window.HekateKeyState.getLang() : 'en';
+      return (window.HEKATEKEY_I18N && window.HEKATEKEY_I18N[lang]) || (window.HEKATEKEY_I18N && window.HEKATEKEY_I18N.en) || {};
     }
 
     function applyPdPhase(phase) {
@@ -2524,7 +2524,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
     document.querySelectorAll('[data-cli]').forEach(function (b) {
       b.setAttribute('aria-selected', String(b.getAttribute('data-cli') === activeCli));
     });
-    document.getElementById('cliPre').innerHTML = window.WindsockUI.highlight(CLI_SNIPPETS[activeCli], CLI_LANG[activeCli] || 'bash');
+    document.getElementById('cliPre').innerHTML = window.HekateKeyUI.highlight(CLI_SNIPPETS[activeCli], CLI_LANG[activeCli] || 'bash');
   }
   document.querySelectorAll('[data-cli]').forEach(function (btn) {
     btn.addEventListener('click', function () {
@@ -2533,20 +2533,20 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
     });
   });
   document.getElementById('cliCopy').addEventListener('click', function (e) {
-    window.WindsockUI.copyText(CLI_SNIPPETS[activeCli]);
+    window.HekateKeyUI.copyText(CLI_SNIPPETS[activeCli]);
     var orig = e.target.textContent;
     e.target.textContent = '✓';
-    var l = window.WindsockState.getLang();
-    window.WindsockUI.toast((window.WindsockUI.COPY_LABEL[l] || window.WindsockUI.COPY_LABEL.en).copied);
+    var l = window.HekateKeyState.getLang();
+    window.HekateKeyUI.toast((window.HekateKeyUI.COPY_LABEL[l] || window.HekateKeyUI.COPY_LABEL.en).copied);
     setTimeout(function () { e.target.textContent = orig; }, 1400);
   });
   document.querySelectorAll('[data-copy]').forEach(function (btn) {
     btn.addEventListener('click', function () {
-      window.WindsockUI.copyText(btn.getAttribute('data-copy'));
+      window.HekateKeyUI.copyText(btn.getAttribute('data-copy'));
       var orig = btn.textContent;
       btn.textContent = '✓';
-      var l = window.WindsockState.getLang();
-      window.WindsockUI.toast((window.WindsockUI.COPY_LABEL[l] || window.WindsockUI.COPY_LABEL.en).copied);
+      var l = window.HekateKeyState.getLang();
+      window.HekateKeyUI.toast((window.HekateKeyUI.COPY_LABEL[l] || window.HekateKeyUI.COPY_LABEL.en).copied);
       setTimeout(function () { btn.textContent = orig; }, 1400);
     });
   });
@@ -2564,8 +2564,8 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
   var themeIcon = document.getElementById('themeIcon');
 
   function applyI18n(lang) {
-    var dict = (window.WINDSOCK_I18N && window.WINDSOCK_I18N[lang]) || {};
-    var en = window.WINDSOCK_I18N.en;
+    var dict = (window.HEKATEKEY_I18N && window.HEKATEKEY_I18N[lang]) || {};
+    var en = window.HEKATEKEY_I18N.en;
     document.querySelectorAll('[data-i18n]').forEach(function (el) {
       var k = el.getAttribute('data-i18n');
       var val = dict[k] || en[k];
@@ -2599,19 +2599,19 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
   });
   document.querySelectorAll('[data-set-lang]').forEach(function (btn) {
     btn.addEventListener('click', function () {
-      window.WindsockState.setLang(btn.getAttribute('data-set-lang'));
+      window.HekateKeyState.setLang(btn.getAttribute('data-set-lang'));
       langPopover.hidden = true;
       langTrigger.setAttribute('aria-expanded', 'false');
     });
   });
   themeToggle.addEventListener('click', function () {
-    var next = window.WindsockState.getTheme() === 'dark' ? 'light' : 'dark';
-    window.WindsockState.setTheme(next);
+    var next = window.HekateKeyState.getTheme() === 'dark' ? 'light' : 'dark';
+    window.HekateKeyState.setTheme(next);
   });
 
-  window.WindsockState.subscribe({ onLang: applyI18n, onTheme: applyThemeIcon });
-  applyI18n(window.WindsockState.getLang());
-  applyThemeIcon(window.WindsockState.getTheme());
+  window.HekateKeyState.subscribe({ onLang: applyI18n, onTheme: applyThemeIcon });
+  applyI18n(window.HekateKeyState.getLang());
+  applyThemeIcon(window.HekateKeyState.getTheme());
   renderCli();
 })();
 </script>

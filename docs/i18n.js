@@ -1,7 +1,7 @@
 // Complete 7-language catalog for HekateKey v0.2.1 (en, pt-BR, es, fr, de, ja, zh-CN).
 // Positioned around AI Agent Authentication, Delegation, and Kill Switch —
 // backed by OAuth 2.1, FAPI 2.0 (815/815 OIDF), and NIST post-quantum crypto.
-window.WINDSOCK_LOCALES = [
+window.HEKATEKEY_LOCALES = [
   { id: 'en', tag: 'en', native: 'English' },
   { id: 'pt', tag: 'pt-BR', native: 'Português' },
   { id: 'es', tag: 'es', native: 'Español' },
@@ -11,7 +11,7 @@ window.WINDSOCK_LOCALES = [
   { id: 'zh', tag: 'zh-CN', native: '简体中文' }
 ];
 
-window.WINDSOCK_I18N = {
+window.HEKATEKEY_I18N = {
   en: {
     'nav.problem': 'Why Agents Break IAM',
     'nav.compare': 'Compare',
