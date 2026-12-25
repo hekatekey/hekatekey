@@ -1,24 +1,16 @@
-//! Real-Postgres proof of the token layer: refresh-token rotation, reuse
-//! detection revoking the whole family (including under a concurrent
-//! double-spend), sessions ending their families, the access-token
-//! denylist, and signing-key rotation keeping tokens minted under the
-//! previous key verifiable until its window closes. Same isolated
-//! scratch-database pattern as `identity_e2e.rs`; skipped when
+//! What needs SQL, purged rows or real tokens to prove about the token layer:
+//! the access-token denylist, and signing-key rotation keeping tokens minted
+//! under the previous key verifiable until its window closes. Refresh
+//! families are in the shared scenarios (`contract_e2e.rs`). Skipped when
 //! `HEKATEKEY_TEST_DATABASE_URL` isn't set.
 
 use std::str::FromStr;
-use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use hekatekey_identity::client::{ClientStore, ScopeSet};
 use hekatekey_identity::org_store::OrganizationStore;
-use hekatekey_identity::refresh::{
-    family_absolute_expiry, generate_refresh_token, hash_refresh_token, next_idle_expiry,
-    AccessTokenDenylist, FamilyRevocationReason, NewRefreshFamily, RefreshExchange, RefreshPolicy,
-    RefreshRejection, RefreshTokenStore,
-};
+use hekatekey_identity::refresh::AccessTokenDenylist;
 use hekatekey_identity::role::Role;
-use hekatekey_identity::session::SessionStore;
 use hekatekey_identity::signing_key::{
     generate_signing_key, publishable_jwks, KeyEncryptionKey, KeyEncryptionKeyRing,
     LocalEs256Signer, SigningAlgorithm, SigningKeyState, SigningKeyStore,
@@ -28,7 +20,7 @@ use hekatekey_identity::token::{
     TokenSubjectKind, VerifyOptions, FIRST_PARTY_CLIENT_ID,
 };
 use hekatekey_postgres::{
-    PgClientStore, PgOrganizationStore, PgRefreshTokenStore, PgSessionStore, PgSigningKeyStore,
+    PgClientStore, PgOrganizationStore, PgRefreshTokenStore, PgSigningKeyStore,
 };
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
@@ -87,7 +79,6 @@ const ISS: &str = "https://id.example.test";
 struct Seeded {
     org_id: Uuid,
     user_id: Uuid,
-    session_id: Uuid,
 }
 
 async fn seed(pool: &sqlx::PgPool) -> Seeded {
@@ -101,203 +92,10 @@ async fn seed(pool: &sqlx::PgPool) -> Seeded {
         )
         .await
         .unwrap();
-    let session = PgSessionStore::new(pool.clone())
-        .create_session(user.user_id, org.org_id, Duration::days(7), None, None)
-        .await
-        .unwrap();
     Seeded {
         org_id: org.org_id,
         user_id: user.user_id,
-        session_id: session.session_id,
     }
-}
-
-/// A family plus its first plaintext token.
-async fn start_family(store: &PgRefreshTokenStore, seeded: &Seeded) -> (Uuid, String) {
-    let now = Utc::now();
-    let policy = RefreshPolicy::default();
-    let absolute = family_absolute_expiry(now, policy, now + Duration::days(7));
-    let token = generate_refresh_token();
-    let family = store
-        .create_family(
-            NewRefreshFamily {
-                org_id: seeded.org_id,
-                user_id: seeded.user_id,
-                session_id: seeded.session_id,
-                scopes: ScopeSet::parse(&["author", "read", "run"]).unwrap(),
-                absolute_expires_at: absolute,
-                client_id: FIRST_PARTY_CLIENT_ID.to_string(),
-                offline: false,
-                context: None,
-            },
-            &hash_refresh_token(&token),
-            next_idle_expiry(now, policy.idle_timeout, absolute),
-        )
-        .await
-        .unwrap();
-    (family.family_id, token)
-}
-
-async fn exchange(store: &PgRefreshTokenStore, presented: &str) -> (RefreshExchange, String) {
-    let next = generate_refresh_token();
-    let outcome = store
-        .exchange(
-            &hash_refresh_token(presented),
-            &hash_refresh_token(&next),
-            RefreshPolicy::default().idle_timeout,
-        )
-        .await
-        .unwrap();
-    (outcome, next)
-}
-
-#[tokio::test]
-async fn rotation_chains_and_replaying_an_old_token_revokes_the_whole_family() {
-    let Some((pool, db)) = isolated_pool("refresh_reuse").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
-        return;
-    };
-    let seeded = seed(&pool).await;
-    let store = PgRefreshTokenStore::new(pool.clone());
-    let (family_id, rt1) = start_family(&store, &seeded).await;
-
-    let (outcome, rt2) = exchange(&store, &rt1).await;
-    let RefreshExchange::Rotated {
-        family, generation, ..
-    } = outcome
-    else {
-        panic!("first use rotates: {outcome:?}");
-    };
-    assert_eq!(family.family_id, family_id);
-    assert_eq!(family.org_id, seeded.org_id);
-    assert_eq!(generation, 2);
-
-    let (outcome, rt3) = exchange(&store, &rt2).await;
-    assert!(matches!(
-        outcome,
-        RefreshExchange::Rotated { generation: 3, .. }
-    ));
-
-    // The attacker replays the first token.
-    let (outcome, _) = exchange(&store, &rt1).await;
-    let RefreshExchange::Rejected { family, rejection } = outcome else {
-        panic!("a replay is rejected: {outcome:?}");
-    };
-    assert_eq!(rejection, RefreshRejection::ReuseDetected);
-    assert_eq!(
-        family.revoked_reason,
-        Some(FamilyRevocationReason::ReuseDetected)
-    );
-
-    // ...which took the legitimate holder's current token down with it.
-    let (outcome, _) = exchange(&store, &rt3).await;
-    assert!(matches!(
-        outcome,
-        RefreshExchange::Rejected {
-            rejection: RefreshRejection::FamilyRevoked,
-            ..
-        }
-    ));
-    let status = store.family_status(family_id).await.unwrap().unwrap();
-    assert!(status.family.revoked_at.is_some());
-    assert_eq!(
-        status.family.revoked_reason,
-        Some(FamilyRevocationReason::ReuseDetected),
-        "the first revocation's reason sticks"
-    );
-
-    let (outcome, _) = exchange(&store, &generate_refresh_token()).await;
-    assert_eq!(outcome, RefreshExchange::Unknown);
-
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn two_concurrent_exchanges_of_one_token_rotate_once_and_burn_the_family() {
-    let Some((pool, db)) = isolated_pool("refresh_race").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
-        return;
-    };
-    let seeded = seed(&pool).await;
-    let store = Arc::new(PgRefreshTokenStore::new(pool.clone()));
-    let (family_id, rt1) = start_family(&store, &seeded).await;
-
-    let (a, b) = tokio::join!(exchange(&store, &rt1), exchange(&store, &rt1));
-    let outcomes = [a.0, b.0];
-    let rotated = outcomes
-        .iter()
-        .filter(|o| matches!(o, RefreshExchange::Rotated { .. }))
-        .count();
-    let reused = outcomes
-        .iter()
-        .filter(|o| {
-            matches!(
-                o,
-                RefreshExchange::Rejected {
-                    rejection: RefreshRejection::ReuseDetected,
-                    ..
-                }
-            )
-        })
-        .count();
-    assert_eq!((rotated, reused), (1, 1), "{outcomes:?}");
-    assert!(store
-        .family_status(family_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .family
-        .revoked_at
-        .is_some());
-
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn ending_the_session_ends_its_families() {
-    let Some((pool, db)) = isolated_pool("refresh_session").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
-        return;
-    };
-    let seeded = seed(&pool).await;
-    let store = PgRefreshTokenStore::new(pool.clone());
-    let (family_id, rt1) = start_family(&store, &seeded).await;
-    assert!(
-        store
-            .family_status(family_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .session_active
-    );
-
-    PgSessionStore::new(pool.clone())
-        .revoke_session(seeded.session_id)
-        .await
-        .unwrap();
-    let status = store.family_status(family_id).await.unwrap().unwrap();
-    assert!(!status.session_active);
-
-    let (outcome, _) = exchange(&store, &rt1).await;
-    let RefreshExchange::Rejected { family, rejection } = outcome else {
-        panic!("{outcome:?}");
-    };
-    assert_eq!(rejection, RefreshRejection::SessionEnded);
-    assert_eq!(
-        family.revoked_reason,
-        Some(FamilyRevocationReason::SessionEnded)
-    );
-
-    // The explicit hook is idempotent on an already-revoked family.
-    assert_eq!(
-        store
-            .revoke_families_for_session(seeded.session_id, FamilyRevocationReason::Revoked)
-            .await
-            .unwrap(),
-        0
-    );
-
-    db.cleanup().await;
 }
 
 #[tokio::test]

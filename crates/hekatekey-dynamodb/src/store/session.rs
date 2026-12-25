@@ -32,7 +32,7 @@ store! {
 pub(crate) fn session_pk(session_id: Uuid) -> String {
     format!("SESSION#{session_id}")
 }
-fn session_key(session_id: Uuid) -> Key {
+pub(crate) fn session_key(session_id: Uuid) -> Key {
     Key::meta(session_pk(session_id))
 }
 pub(crate) fn user_session_key(user_id: Uuid, session_id: Uuid) -> Key {
@@ -51,7 +51,7 @@ fn epoch(parent: Option<&Item>) -> Result<i64, Error> {
 
 /// A session whose user or organization is gone is not found; one whose
 /// epoch moved is revoked.
-fn resolve(
+pub(crate) fn resolve(
     item: &Item,
     user: Option<Item>,
     org: Option<Item>,

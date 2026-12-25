@@ -15,7 +15,10 @@ use crate::item::Item;
 use crate::key::Key;
 use crate::schema::Index;
 use crate::store::session::{session_pk, stamp_revoked, user_session_key, Scope};
-use crate::store::{group, invitation, mfa, now, org_key, org_pk, time_key, user_org_key};
+use crate::store::{
+    authorization, client, group, invitation, mfa, now, oauth_client, org_key, org_pk, refresh,
+    registration, time_key, user_org_key,
+};
 use crate::table::Table;
 use crate::tx::Tx;
 
@@ -27,23 +30,32 @@ const GRACE: Duration = Duration::seconds(60);
 
 const CONCURRENCY: usize = 16;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Job {
     DeleteOrganization(Uuid),
     /// Organization, group.
     DeleteGroup(Uuid, Uuid),
     RevokeSessions(Scope),
+    RevokeFamilies(refresh::Scope),
 }
 
 impl Job {
-    fn write(self, item: Item) -> Item {
-        let (kind, org_id, other) = match self {
+    fn write(&self, item: Item) -> Item {
+        let (kind, org_id, other) = match *self {
             Job::DeleteOrganization(org) => ("delete_organization", Some(org), None),
             Job::DeleteGroup(org, group) => ("delete_group", Some(org), Some(group)),
             Job::RevokeSessions(Scope::User(user)) => ("revoke_user", None, Some(user)),
             Job::RevokeSessions(Scope::Org(org)) => ("revoke_org", Some(org), None),
             Job::RevokeSessions(Scope::Member(org, user)) => {
                 ("revoke_member", Some(org), Some(user))
+            }
+            Job::RevokeFamilies(refresh::Scope::Session(session)) => {
+                ("revoke_session_families", None, Some(session))
+            }
+            Job::RevokeFamilies(refresh::Scope::Client(ref client)) => {
+                return item
+                    .with("job", "revoke_client_families")
+                    .with("client_hash", client.as_str());
             }
         };
         item.with("job", kind)
@@ -60,6 +72,11 @@ impl Job {
             "revoke_user" => Job::RevokeSessions(Scope::User(other()?)),
             "revoke_org" => Job::RevokeSessions(Scope::Org(org()?)),
             "revoke_member" => Job::RevokeSessions(Scope::Member(org()?, other()?)),
+            "revoke_session_families" => Job::RevokeFamilies(refresh::Scope::Session(other()?)),
+            "revoke_client_families" => {
+                let client = item.str("client_hash")?.to_string();
+                Job::RevokeFamilies(refresh::Scope::Client(client))
+            }
             kind => return Err(Error::Internal(format!("unknown job {kind:?}"))),
         })
     }
@@ -82,10 +99,11 @@ pub(crate) fn enqueue(table: &Table, tx: &mut Tx, job: Job) -> Work {
     Work { key, job }
 }
 
-/// Do the job and remove its work item. Returns how many sessions it
-/// revoked, 0 for the other jobs.
+/// Do the job and remove its work item. Returns how many sessions or
+/// families it revoked, 0 for the other jobs.
 pub(crate) async fn finish(table: &Table, work: &Work) -> Result<u64, Error> {
     let revoked = match work.job {
+        Job::RevokeFamilies(ref scope) => refresh::stamp_revoked(table, scope).await?,
         Job::DeleteOrganization(org_id) => {
             sweep_organization(table, org_id).await?;
             0
@@ -148,6 +166,7 @@ async fn sweep_organization(table: &Table, org_id: Uuid) -> Result<(), Error> {
     let mut sessions = Vec::new();
     let mut invitations = Vec::new();
     let mut enrolled = Vec::new();
+    let mut clients = Vec::new();
     for item in table.query(&org_pk(org_id), "").await? {
         let key = item.key()?;
         if key == own {
@@ -160,6 +179,21 @@ async fn sweep_organization(table: &Table, org_id: Uuid) -> Result<(), Error> {
                 outside.push(user_session_key(item.uuid("user_id")?, session_id));
                 sessions.push(session_id);
             }
+            "APIKEY" => outside.push(client::api_key(item.uuid("client_id")?)),
+            "CLIENT" => clients.push(item.str("client_id")?.to_string()),
+            "CONSENT" => {
+                let client = item.str("client_hash")?;
+                outside.push(authorization::consent_key(
+                    item.uuid("user_id")?,
+                    org_id,
+                    client,
+                ));
+            }
+            "RESOURCE" => {
+                let resource = item.str("resource_hash")?;
+                outside.push(authorization::resource_key(resource, Some(org_id)));
+            }
+            "IAT" => outside.push(registration::token_hash_key(item.str("token_hash")?)),
             "MFA" => enrolled.push(item.uuid("user_id")?),
             "INVITE" => invitations.push(item.uuid("invitation_id")?),
             _ => {}
@@ -178,6 +212,13 @@ async fn sweep_organization(table: &Table, org_id: Uuid) -> Result<(), Error> {
     stream::iter(enrolled.into_iter().map(Ok))
         .try_for_each_concurrent(CONCURRENCY, |user_id| {
             mfa::delete_enrolled_in(table, org_id, user_id)
+        })
+        .await?;
+    stream::iter(clients.iter().map(Ok))
+        .try_for_each_concurrent(CONCURRENCY, |client_id| async move {
+            oauth_client::delete_client(table, client_id, None)
+                .await
+                .map(|_| ())
         })
         .await?;
     // The items inside lead to those outside, so they go after them.

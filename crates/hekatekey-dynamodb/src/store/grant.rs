@@ -1,0 +1,439 @@
+//! Decoupled grants: device authorizations (RFC 8628) and CIBA requests.
+//! Both are polled by a client while a user decides, so they share how a
+//! poll, a decision and the one use of an approval are written.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use hekatekey_core::Error;
+use hekatekey_identity::backchannel::{
+    BackchannelPoll, BackchannelRequest, BackchannelStatus, BackchannelStore, DeliveryMode,
+    NewBackchannelRequest,
+};
+use hekatekey_identity::device::{
+    poll_decision, ApprovedGrant, DeviceAuthorization, DeviceAuthorizationStore, DevicePoll,
+    DeviceStatus, NewDeviceAuthorization, PollDecision,
+};
+use uuid::Uuid;
+
+use super::{
+    change_once, from_json, in_live_org, live, lost_race, now, opt_from_json, org_key,
+    require_account, time_key, to_json, user_pk, MAX_RACES,
+};
+use crate::item::Item;
+use crate::key::Key;
+use crate::table::Table;
+use crate::tx::{backoff, Expr, Tx};
+
+/// How long a decided or expired request is kept, so that a late poll still
+/// reads `expired_token` or `access_denied` rather than `invalid_grant`.
+fn retention() -> Duration {
+    Duration::days(1)
+}
+
+/// Record a poll at `now`. Returns the request as it was, and whether the
+/// poll was on time: judged against the poll before it, never a concurrent
+/// one.
+async fn poll(
+    table: &Table,
+    key: Key,
+    now: DateTime<Utc>,
+) -> Result<Option<(Item, PollDecision)>, Error> {
+    for attempt in 0..MAX_RACES {
+        let Some(item) = in_live_org(table, table.get(key.clone()).await?).await? else {
+            return Ok(None);
+        };
+        let last = item.opt_time("last_polled_at")?;
+        let current = item.int("interval_seconds")?;
+        let decision = poll_decision(last, current, now);
+        let interval = match decision {
+            PollDecision::SlowDown { interval } => interval,
+            PollDecision::OnTime => current,
+        };
+        let polled = Expr::new("SET last_polled_at = :now, interval_seconds = :interval")
+            .value(":now", now)
+            .value(":interval", interval);
+        let unchanged = match last {
+            Some(last) => Expr::new("last_polled_at = :last AND interval_seconds = :current")
+                .value(":last", last)
+                .value(":current", current),
+            None => Expr::new("attribute_exists(pk) AND attribute_not_exists(last_polled_at)"),
+        };
+        if change_once(table, key.clone(), polled, unchanged).await? {
+            return Ok(Some((item, decision)));
+        }
+        backoff(attempt).await;
+    }
+    Err(lost_race("poll"))
+}
+
+/// Approve (with a grant) or deny a pending request; `false` when it is not
+/// pending, or has expired and `even_expired` is not set.
+async fn decide(
+    table: &Table,
+    key: Key,
+    grant: Option<&ApprovedGrant>,
+    now: DateTime<Utc>,
+    even_expired: bool,
+) -> Result<bool, Error> {
+    if in_live_org(table, table.get(key.clone()).await?)
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    let decided = match grant {
+        Some(grant) => {
+            Expr::new("SET grant_status = :status, decided_at = :now, grant_data = :grant")
+                .value(":status", "approved")
+                .value(":grant", &to_json(grant)?)
+        }
+        None => {
+            Expr::new("SET grant_status = :status, decided_at = :now").value(":status", "denied")
+        }
+    }
+    .value(":now", now);
+    let pending = Expr::new(match even_expired {
+        true => "grant_status = :pending",
+        false => "grant_status = :pending AND expires_at > :now",
+    })
+    .value(":pending", "pending");
+    change_once(table, key, decided, pending).await
+}
+
+/// Use an approval, once.
+async fn consume(
+    table: &Table,
+    key: Key,
+    now: DateTime<Utc>,
+) -> Result<Option<ApprovedGrant>, Error> {
+    // An approved grant does not change, so what is read here is what the
+    // condition below finds.
+    let Some(item) = in_live_org(table, table.get(key.clone()).await?).await? else {
+        return Ok(None);
+    };
+    if item.str("grant_status")? != "approved" || item.time("expires_at")? <= now {
+        return Ok(None);
+    }
+    let consumed = Expr::new("SET grant_status = :consumed, consumed_at = :now")
+        .value(":consumed", "consumed")
+        .value(":now", now);
+    let approved =
+        Expr::new("grant_status = :approved AND expires_at > :now").value(":approved", "approved");
+    if !change_once(table, key, consumed, approved).await? {
+        return Ok(None);
+    }
+    opt_from_json(&item, "grant_data")
+}
+
+store! {
+    /// Device authorizations (RFC 8628).
+    DynamoDeviceAuthorizationStore
+}
+
+fn device_key(device_code_hash: &str) -> Key {
+    Key::meta(format!("DEVICE#{device_code_hash}"))
+}
+fn user_code_key(user_code: &str) -> Key {
+    Key::meta(format!("USERCODE#{user_code}"))
+}
+
+fn device_from(item: &Item) -> Result<DeviceAuthorization, Error> {
+    let status = item.str("grant_status")?;
+    Ok(DeviceAuthorization {
+        device_code_hash: item.str("device_code_hash")?.to_string(),
+        user_code: item.str("user_code")?.to_string(),
+        client_id: item.str("client_id")?.to_string(),
+        request: from_json(item, "request")?,
+        status: DeviceStatus::parse(status)
+            .ok_or_else(|| Error::Internal(format!("unknown device status {status}")))?,
+        grant: opt_from_json(item, "grant_data")?,
+        interval_seconds: item.int("interval_seconds")?,
+        last_polled_at: item.opt_time("last_polled_at")?,
+        created_at: item.time("created_at")?,
+        expires_at: item.time("expires_at")?,
+    })
+}
+
+#[async_trait]
+impl DeviceAuthorizationStore for DynamoDeviceAuthorizationStore {
+    async fn create(&self, new: NewDeviceAuthorization) -> Result<(), Error> {
+        let at = now();
+        let garbage_at = new.expires_at + retention();
+        let item = Item::new(device_key(&new.device_code_hash), "device_authorization")
+            .with("device_code_hash", new.device_code_hash.as_str())
+            .with("user_code", new.user_code.as_str())
+            .with("client_id", new.client_id)
+            .with_opt("org_id", new.org_id)
+            .with("request", &to_json(&new.request)?)
+            .with("grant_status", "pending")
+            .with("interval_seconds", new.interval_seconds)
+            .with("created_at", at)
+            .with("expires_at", new.expires_at)
+            .with_ttl(garbage_at);
+        let code = Item::new(user_code_key(&new.user_code), "user_code")
+            .with("device_code_hash", new.device_code_hash.as_str())
+            .with("expires_at", new.expires_at)
+            .with_ttl(garbage_at);
+        // One past its retention is garbage DynamoDB has not deleted yet.
+        let free = || {
+            Expr::new("attribute_not_exists(pk) OR expires_at < :garbage")
+                .value(":garbage", at - retention())
+        };
+        let mut tx = Tx::new();
+        let device = tx.put(&self.table, item, Some(free()));
+        let code = tx.put(&self.table, code, Some(free()));
+        if let Some(org_id) = new.org_id {
+            tx.check(&self.table, org_key(org_id), Expr::live());
+        }
+        match self.table.commit(tx).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.failed_at(device) || e.failed_at(code) => {
+                Err(Error::invalid("user_code", "this user code is taken"))
+            }
+            Err(e) => Err(e.unexpected("the organization does not exist")),
+        }
+    }
+
+    async fn find_pending_by_user_code(
+        &self,
+        user_code: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DeviceAuthorization>, Error> {
+        let Some(code) = self.table.get(user_code_key(user_code)).await? else {
+            return Ok(None);
+        };
+        let found = self.get(code.str("device_code_hash")?).await?;
+        Ok(found.filter(|d| d.status == DeviceStatus::Pending && d.expires_at > now))
+    }
+
+    async fn get(&self, device_code_hash: &str) -> Result<Option<DeviceAuthorization>, Error> {
+        let item = self.table.get(device_key(device_code_hash)).await?;
+        let item = in_live_org(&self.table, item).await?;
+        item.as_ref().map(device_from).transpose()
+    }
+
+    async fn poll(&self, device_code_hash: &str, now: DateTime<Utc>) -> Result<DevicePoll, Error> {
+        Ok(
+            match poll(&self.table, device_key(device_code_hash), now).await? {
+                Some((item, decision)) => DevicePoll::Found {
+                    authorization: Box::new(device_from(&item)?),
+                    decision,
+                },
+                None => DevicePoll::Unknown,
+            },
+        )
+    }
+
+    async fn approve(
+        &self,
+        device_code_hash: &str,
+        grant: &ApprovedGrant,
+        now: DateTime<Utc>,
+    ) -> Result<bool, Error> {
+        let key = device_key(device_code_hash);
+        decide(&self.table, key, Some(grant), now, false).await
+    }
+
+    async fn deny(&self, device_code_hash: &str, now: DateTime<Utc>) -> Result<bool, Error> {
+        decide(&self.table, device_key(device_code_hash), None, now, true).await
+    }
+
+    async fn consume(
+        &self,
+        device_code_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ApprovedGrant>, Error> {
+        consume(&self.table, device_key(device_code_hash), now).await
+    }
+}
+
+store! {
+    /// Backchannel authentication requests (CIBA).
+    DynamoBackchannelStore
+}
+
+/// The most pending requests a user is shown.
+const MAX_PENDING: usize = 100;
+
+fn ciba_key(auth_req_id_hash: &str) -> Key {
+    Key::meta(format!("CIBA#{auth_req_id_hash}"))
+}
+fn approval_key(approval_id: Uuid) -> Key {
+    Key::meta(format!("CIBAAPPROVAL#{approval_id}"))
+}
+
+fn backchannel_from(item: &Item) -> Result<BackchannelRequest, Error> {
+    let status = item.str("grant_status")?;
+    let mode = item.str("delivery_mode")?;
+    Ok(BackchannelRequest {
+        auth_req_id_hash: item.str("auth_req_id_hash")?.to_string(),
+        approval_id: item.uuid("approval_id")?,
+        client_id: item.str("client_id")?.to_string(),
+        org_id: item.uuid("org_id")?,
+        user_id: item.uuid("user_id")?,
+        agent_id: item.opt_uuid("agent_id")?,
+        delivery_mode: DeliveryMode::parse(mode)
+            .ok_or_else(|| Error::Internal(format!("unknown delivery mode {mode}")))?,
+        notification_endpoint: item.opt_str("notification_endpoint")?.map(str::to_string),
+        notification_token_sealed: item.opt_json("notification_token")?,
+        parameters: from_json(item, "parameters")?,
+        status: BackchannelStatus::parse(status)
+            .ok_or_else(|| Error::Internal(format!("unknown backchannel status {status}")))?,
+        grant: opt_from_json(item, "grant_data")?,
+        csrf: item.str("csrf")?.to_string(),
+        interval_seconds: item.int("interval_seconds")?,
+        last_polled_at: item.opt_time("last_polled_at")?,
+        created_at: item.time("created_at")?,
+        expires_at: item.time("expires_at")?,
+        decided_at: item.opt_time("decided_at")?,
+    })
+}
+
+impl DynamoBackchannelStore {
+    async fn key_of_approval(&self, approval_id: Uuid) -> Result<Option<Key>, Error> {
+        let pointer = self.table.get(approval_key(approval_id)).await?;
+        pointer
+            .map(|p| Ok(ciba_key(p.str("auth_req_id_hash")?)))
+            .transpose()
+    }
+
+    async fn decide(
+        &self,
+        approval_id: Uuid,
+        grant: Option<&ApprovedGrant>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, Error> {
+        match self.key_of_approval(approval_id).await? {
+            Some(key) => decide(&self.table, key, grant, now, false).await,
+            None => Ok(false),
+        }
+    }
+}
+
+#[async_trait]
+impl BackchannelStore for DynamoBackchannelStore {
+    async fn create(&self, new: NewBackchannelRequest) -> Result<(), Error> {
+        require_account(&self.table, new.org_id, new.user_id).await?;
+        let at = now();
+        let garbage_at = new.expires_at + retention();
+        let hash = new.auth_req_id_hash.as_str();
+        let item = Item::new(ciba_key(hash), "backchannel_request")
+            .with("auth_req_id_hash", hash)
+            .with("approval_id", new.approval_id)
+            .with("client_id", new.client_id)
+            .with("org_id", new.org_id)
+            .with("user_id", new.user_id)
+            .with_opt("agent_id", new.agent_id)
+            .with("delivery_mode", new.delivery_mode.as_str())
+            .with_opt("notification_endpoint", new.notification_endpoint)
+            .with_opt("notification_token", new.notification_token_sealed.as_ref())
+            .with("parameters", &to_json(&new.parameters)?)
+            .with("grant_status", "pending")
+            .with("csrf", new.csrf)
+            .with("interval_seconds", new.interval_seconds)
+            .with("created_at", at)
+            .with("expires_at", new.expires_at)
+            .with_ttl(garbage_at);
+        let of_user = format!("CIBA#{}#{}", time_key(at), new.approval_id);
+        let mut tx = Tx::new();
+        tx.put(&self.table, item, Some(Expr::absent()));
+        for key in [
+            approval_key(new.approval_id),
+            Key::new(user_pk(new.user_id), of_user),
+        ] {
+            let pointer = Item::new(key, "backchannel_pointer")
+                .with("auth_req_id_hash", hash)
+                .with("expires_at", new.expires_at)
+                .with_ttl(garbage_at);
+            tx.put(&self.table, pointer, Some(Expr::absent()));
+        }
+        self.table
+            .commit(tx)
+            .await
+            .map_err(|e| e.unexpected("the request or approval id is taken"))
+    }
+
+    async fn get(&self, auth_req_id_hash: &str) -> Result<Option<BackchannelRequest>, Error> {
+        let item = self.table.get(ciba_key(auth_req_id_hash)).await?;
+        let item = in_live_org(&self.table, item).await?;
+        item.as_ref().map(backchannel_from).transpose()
+    }
+
+    async fn get_by_approval(
+        &self,
+        approval_id: Uuid,
+    ) -> Result<Option<BackchannelRequest>, Error> {
+        let Some(key) = self.key_of_approval(approval_id).await? else {
+            return Ok(None);
+        };
+        let item = in_live_org(&self.table, self.table.get(key).await?).await?;
+        item.as_ref().map(backchannel_from).transpose()
+    }
+
+    async fn pending_for_user(
+        &self,
+        user_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<BackchannelRequest>, Error> {
+        let mut keys = Vec::new();
+        for pointer in self.table.query(&user_pk(user_id), "CIBA#").await? {
+            if pointer.time("expires_at")? > now {
+                keys.push(ciba_key(pointer.str("auth_req_id_hash")?));
+            }
+        }
+        let mut pending = Vec::new();
+        for item in self.table.get_many(&keys).await?.iter().flatten() {
+            let request = backchannel_from(item)?;
+            if request.status == BackchannelStatus::Pending {
+                pending.push(request);
+            }
+        }
+        let orgs: Vec<Key> = pending.iter().map(|r| org_key(r.org_id)).collect();
+        let mut current = Vec::with_capacity(pending.len());
+        for (request, org) in pending.into_iter().zip(self.table.get_many(&orgs).await?) {
+            if live(org)?.is_some() {
+                current.push(request);
+            }
+        }
+        current.sort_by_key(|r| std::cmp::Reverse((r.created_at, r.approval_id)));
+        current.truncate(MAX_PENDING);
+        Ok(current)
+    }
+
+    async fn poll(
+        &self,
+        auth_req_id_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<BackchannelPoll, Error> {
+        Ok(
+            match poll(&self.table, ciba_key(auth_req_id_hash), now).await? {
+                Some((item, decision)) => BackchannelPoll::Found {
+                    request: Box::new(backchannel_from(&item)?),
+                    decision,
+                },
+                None => BackchannelPoll::Unknown,
+            },
+        )
+    }
+
+    async fn approve(
+        &self,
+        approval_id: Uuid,
+        grant: &ApprovedGrant,
+        now: DateTime<Utc>,
+    ) -> Result<bool, Error> {
+        self.decide(approval_id, Some(grant), now).await
+    }
+
+    async fn deny(&self, approval_id: Uuid, now: DateTime<Utc>) -> Result<bool, Error> {
+        self.decide(approval_id, None, now).await
+    }
+
+    async fn consume(
+        &self,
+        auth_req_id_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ApprovedGrant>, Error> {
+        consume(&self.table, ciba_key(auth_req_id_hash), now).await
+    }
+}

@@ -71,6 +71,11 @@ impl Expr {
     pub fn live() -> Self {
         Expr::new("attribute_exists(pk) AND attribute_not_exists(deleted_at)")
     }
+    /// And also `text`.
+    pub fn and(mut self, text: &str) -> Self {
+        self.text = format!("({}) AND ({text})", self.text);
+        self
+    }
     /// The item is still at the revision it was read at.
     pub fn at_revision(revision: i64) -> Self {
         Expr::new("v = :at_revision").value(":at_revision", revision)
