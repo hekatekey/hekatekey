@@ -8,7 +8,9 @@ cargo test --workspace
 
 Database tests create and drop their own scratch databases next to
 `hekatekey_test` and are skipped when the variable is unset. It is read by
-the tests only; the server reads no environment.
+the tests only; the server reads no environment. In CI (`CI` set), a missing
+backend fails the run instead
+(`crates/hekatekey-storage-contract/tests/ci_backends.rs`).
 
 Scenarios that every storage backend must pass are in
 `crates/hekatekey-storage-contract`, written against the storage traits. Each
@@ -90,8 +92,9 @@ the device warning and authorization details, the outcome, a code from
 `40-approve-sign-in.png` to `44-approve-declined-dark.png` for a
 backchannel (CIBA) approval an agent asked for (sign-in, the approval page
 with the binding message and the payment it asks for, approving, and
-declining in dark mode). CI runs the same tests in the `browser` job and
-keeps the screenshots as an artifact.
+declining in dark mode). The `browser` job in CI runs these tests and
+keycloak-js in Chrome (`keycloak_js_e2e`), and keeps the screenshots as an
+artifact.
 
 ## OpenID conformance suite
 

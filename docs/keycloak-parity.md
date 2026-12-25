@@ -2,7 +2,8 @@
 
 Baseline: Keycloak **26.8.4** (tag `26.8.4`, source read at that tag; `KC:` paths
 below are relative to the Keycloak repository root) and Hekatekey at branch
-`audit/2026-12-24`. Hekatekey paths are relative to this repository.
+`audit/2026-12-24`; the brokering, SAML and passkey rows at `main` `de89531`
+(2026-12-25). Hekatekey paths are relative to this repository.
 
 Evidence was gathered by reading both code bases and by running, against a
 scratch PostgreSQL server, the end-to-end suites `keycloak_oidc_e2e` (2),
@@ -44,7 +45,7 @@ in `WS-KC/mod.rs:22-38` and `RENAMED` (`WS-KC/mod.rs:97-117`).
 | `protocol/openid-connect/logout` (GET/POST RP-initiated) | `KC-OIDC/endpoints/LogoutEndpoint.java:172,388` | `implemented` | `crates/hekatekey-server/src/logout/endpoint.rs:250,290`; `logout_e2e` | P0 | — |
 | `protocol/openid-connect/logout` with `refresh_token` (adapter back-channel style) | `KC-OIDC/endpoints/LogoutEndpoint.java:388` | `implemented` (rewritten to revocation, 204) | `WS-KC/oidc.rs:161-182` | P0 | — |
 | `protocol/openid-connect/logout/logout-confirm` | `KC-OIDC/endpoints/LogoutEndpoint.java:405,442` | `implemented` under Hekatekey's own path `/oauth/logout/confirm` | `crates/hekatekey-server/src/logout/endpoint.rs:527` | P2 | — |
-| `protocol/openid-connect/logout/backchannel-logout` (Keycloak as RP of a brokered IdP) | `KC-OIDC/endpoints/LogoutEndpoint.java:636` | `missing` (no brokering) | — | P2 | M (with brokering) |
+| `protocol/openid-connect/logout/backchannel-logout` (Keycloak as RP of a brokered IdP) | `KC-OIDC/endpoints/LogoutEndpoint.java:636` | `missing` | — | P2 | M |
 | `protocol/openid-connect/revoke` | `KC-OIDC/OIDCLoginProtocolService.java:230`, `TokenRevocationEndpoint.java:90` | `implemented` | `WS-KC/mod.rs:107` | P1 | — |
 | `protocol/openid-connect/login-status-iframe.html` (+ `/init`) | `KC-OIDC/OIDCLoginProtocolService.java:182`, `endpoints/LoginStatusIframeEndpoint.java:76` | `implemented`: Keycloak's page, `postMessage` protocol and `KEYCLOAK_SESSION` cookie (base64url SHA-384 of the session `sid`), `/init` origin check (204/403). Because a Hekatekey access token's `sid` is its refresh family, the iframe maps it once per `sid` through `…/login-status-iframe.html/session`; keycloak-js sees Keycloak's answers. Under a realm, `session_state` is the session `sid` | `crates/hekatekey-server/src/keycloak/login_status.rs`; `keycloak_js_e2e` (real keycloak-js 26.2.5 in headless Chrome with `--features browser-tests`) | **P0** | — |
 | `protocol/openid-connect/3p-cookies/step1.html`, `step2.html` | `KC-OIDC/OIDCLoginProtocolService.java:187` | `implemented` (Keycloak's two pages: test cookies, then `supported`/`unsupported`) | `crates/hekatekey-server/src/keycloak/login_status.rs`; `keycloak_js_e2e` | P1 | — |
@@ -56,9 +57,9 @@ in `WS-KC/mod.rs:22-38` and `RENAMED` (`WS-KC/mod.rs:97-117`).
 | `protocol/openid-connect/ext/ciba/auth/callback` (decoupled authentication channel) | `KC-OIDC/grants/ciba/endpoints` | `different` (Hekatekey approves on its own `/approve/` pages; no HTTP authentication-channel SPI) | `crates/hekatekey-server/src/oauth/ciba/auth.rs` | P2 | M |
 | `clients-registrations/openid-connect` (RFC 7591) and `clients-registrations/default` (Keycloak representation) | `KC:services/src/main/java/org/keycloak/services/resources/RealmsResource.java:170` | `partial`: RFC 7591/7592 served at Keycloak's `/realms/{r}/clients-registrations/openid-connect[/{client_id}]` (and `registration_client_uri` points there); the `default` (ClientRepresentation) provider is missing | `crates/hekatekey-server/src/clients/registration.rs`; `WS-KC/mod.rs` (`RENAMED_TREES`); `keycloak_js_e2e` | P1 | M (`default` provider) |
 | `/realms/{realm}/account` (Account REST + console) | `KC:services/src/main/java/org/keycloak/services/resources/RealmsResource.java:197`; `…/resources/account/AccountRestService.java` | `partial`: the REST API for JSON requests (see §8); no account console under the realm (a browser request is `404`) | `WS-KC/account.rs`; test `keycloak_account_e2e::the_account_api_reads_and_updates_the_signed_in_user` | P1 | — |
-| `/realms/{realm}/broker/{alias}/endpoint` | `RealmsResource.java:210` | `missing` (no brokering) | — | P1 | XL |
+| `/realms/{realm}/broker/{alias}/endpoint` | `RealmsResource.java:210` | `implemented` for OpenID Connect and social providers; SAML providers use `/saml/{org}/{alias}/acs` | `WS-KC/oidc.rs`; `crates/hekatekey-server/src/broker`; `oidc_broker_e2e` | P1 | S (SAML path) |
 | `/realms/{realm}/login-actions/*` (required actions, reset, email links) | `RealmsResource.java:163` | `different` (Hekatekey's `/login`, `/interaction/{id}/{step}`) | `crates/hekatekey-server/src/lib.rs` (`/interaction/{id}`) | P2 | — |
-| `/realms/{realm}/protocol/saml` | `KC:services/src/main/java/org/keycloak/protocol/saml` | `missing` | `crates/hekatekey-identity/src/lib.rs:8,119` (explicit non-goal) | P1 | XL |
+| `/realms/{realm}/protocol/saml` | `KC:services/src/main/java/org/keycloak/protocol/saml` | `partial`: SP-initiated sign-on (Redirect, POST) and `/descriptor`; the browser must already be signed in, request signatures are not checked, and single logout is only at `/saml/{org}/idp/slo` | `WS-KC/oidc.rs`; `crates/hekatekey-server/src/saml/idp_routes.rs`; `saml2_e2e` | P1 | L |
 | `/realms/{realm}/authz/protection/*` (UMA Protection API) | `KC:services/src/main/java/org/keycloak/authorization/protection` | `missing` | — | P2 | XL |
 
 ## 2. Discovery document differences
@@ -118,7 +119,7 @@ in `WS-KC/mod.rs:22-38` and `RENAMED` (`WS-KC/mod.rs:97-117`).
 | `dpop_jkt` | `:156` | `implemented` | `dpop_e2e` | P2 | — |
 | `resource` (RFC 8707) | `:91` | `implemented` | `crates/hekatekey-server/src/oauth/resources.rs` | P2 | — |
 | `authorization_details` (RFC 9396) | `KC-OIDC/rar` | `implemented` | `crates/hekatekey-identity/src/authorization_details.rs`; `rar_e2e` | P2 | — |
-| `kc_idp_hint` | `KC:core/src/main/java/org/keycloak/constants/AdapterConstants.java:51` | `missing` (no brokering) | grep: no match in `crates/` | P1 | S once brokering exists |
+| `kc_idp_hint` | `KC:core/src/main/java/org/keycloak/constants/AdapterConstants.java:51` | `implemented` for OpenID Connect and social providers (`idp_hint` too) | `crates/hekatekey-server/src/oauth/authorize/handlers.rs`; `oidc_broker_e2e` | P1 | — |
 | `kc_action` (application-initiated actions: `UPDATE_PASSWORD`, `CONFIGURE_TOTP`, `delete_account`, …) | `KC:server-spi-private/src/main/java/org/keycloak/models/Constants.java:119` | `implemented`: realm requests only; the action runs after sign-in and before consent, re-authenticating a session older than 300 s; the redirect carries `kc_action` + `kc_action_status` (`success`, `cancelled` on `cancel-aia`, `error` for an unknown alias) | `crates/hekatekey-server/src/ui/required_action.rs`; `oauth/authorize/flow.rs` (`advance`, `needs_fresh_login`, `issue_code`); test `keycloak_account_e2e::kc_action_runs_a_required_action_and_reports_its_status` | P1 | — |
 | `kc_locale` | `KC:server-spi/src/main/java/org/keycloak/locale/LocaleSelectorProvider.java:28` | `missing` (`ui_locales` works) | — | P2 | S |
 | `organization` scope / parameter (Keycloak organizations) | `KC:services/src/main/java/org/keycloak/organization` | `different`: Hekatekey has `organization=` (vendor) and realm = organization | `discovery.rs:144` | P2 | — |
@@ -181,7 +182,7 @@ Router: `WS-KC/admin/mod.rs:75-262`. Keycloak root: `KC-ADM/RealmAdminResource.j
 | `users/{id}/impersonation` | `UserResource.java:395` | `missing` | — | P2 | M |
 | `users/{id}/consents[/{client}]` | `UserResource.java:703,778` | `missing` | — | P2 | S |
 | `users/{id}/offline-sessions/{clientUuid}` | `UserResource.java:480` | `missing` | — | P2 | S |
-| `users/{id}/federated-identity[/{provider}]` | `UserResource.java:507-680` | `missing` (no brokering) | — | P1 | S with brokering |
+| `users/{id}/federated-identity[/{provider}]` | `UserResource.java:507-680` | `missing` | — | P1 | S |
 | `users/{id}/reset-password-email` (deprecated) | `UserResource.java:1132` | `missing` | — | P2 | S |
 | `users/profile` (declarative user profile) | `UsersResource.java:535`, `UserProfileResource.java` | `partial`: GET (Keycloak's default config), PUT (validated: names, `username`/`email` kept), `metadata`; stored and read back, not enforced on user writes | `WS-KC/admin/profile.rs`; `keycloak_admin_breadth_e2e::keys_events_credentials_and_the_user_profile` | P1 | M (enforcement) |
 | Groups: list, count, CRUD, `children`, `members`, `group-by-path` | `KC-ADM/GroupResource.java:183-343`, `RealmAdminResource.java:1298-1304` | `implemented` | `WS-KC/admin/mod.rs:150-166`; `groups.rs` | P0 | — |
@@ -199,7 +200,7 @@ Router: `WS-KC/admin/mod.rs:75-262`. Keycloak root: `KC-ADM/RealmAdminResource.j
 | `clients/{id}/authz/resource-server/*` (Authorization Services) | `ClientResource.java:751` | `missing` | — | P1 | XL |
 | `client-scopes` CRUD + `protocol-mappers` + `scope-mappings` | `RealmAdminResource.java:230`, `ClientScopeResource.java:94,106` | `partial`: CRUD `implemented` (Keycloak's built-in OIDC scopes seeded per realm, name pattern, 409, in-use 400); `protocol-mappers`, `scope-mappings` `missing` (package E) | `WS-KC/admin/scopes.rs`; `keycloak_admin_breadth_e2e::client_scopes_and_their_defaults` | P1 | M |
 | `default-default-client-scopes`, `default-optional-client-scopes` | `RealmAdminResource.java:251-369` | `implemented` (Admin side; Keycloak's defaults for a new realm) | `WS-KC/admin/scopes.rs`; `keycloak_admin_breadth_e2e::client_scopes_and_their_defaults` | P1 | — |
-| `identity-provider/instances[/{alias}]`, `mappers`, `import-config`, `providers/{id}` | `KC-ADM/IdentityProvidersResource.java:111-320`, `IdentityProviderResource.java:309-588` | `missing` | — | P1 | XL (with brokering) |
+| `identity-provider/instances[/{alias}]`, `mappers`, `import-config`, `providers/{id}` | `KC-ADM/IdentityProvidersResource.java:111-320`, `IdentityProviderResource.java:309-588` | `partial`: `instances` CRUD for OpenID Connect and social providers (secrets masked); `mappers`, `import-config`, `providers/{id}` and SAML providers `missing` | `WS-KC/admin/identity_providers.rs` | P1 | M |
 | `authentication/*` (flows, executions, required actions, authenticator providers, config) | `KC-ADM/AuthenticationManagementResource.java:128-1665` | `missing` (fixed login: password + TOTP) | — | P1 (Terraform, admin scripts register required actions) | L (read-only facade) / XL (real flows) |
 | `attack-detection/brute-force/users[/{id}]` | `KC-ADM/AttackDetectionResource.java:84-173` | `implemented` over Hekatekey's lockout (temporary locks only; `numSecondaryAuthFailures` always 0) | `WS-KC/admin/attack.rs`; `keycloak_admin_breadth_e2e::realm_sessions_and_brute_force_detection` | P1 | — |
 | `sessions/{session}` DELETE, `logout-all`, `client-session-stats`, `push-revocation` | `RealmAdminResource.java:699-777` | `partial`: `sessions/{session}` DELETE, `logout-all` (sessions + refresh tokens + SSF, realm `notBefore` set but not enforced on access tokens), `push-revocation` (no admin URLs: empty result) `implemented`; `client-session-stats` `missing` (sessions do not record their clients) | `WS-KC/admin/sessions.rs`; `keycloak_admin_breadth_e2e::realm_sessions_and_brute_force_detection` | P1 | S |
@@ -224,10 +225,10 @@ Router: `WS-KC/admin/mod.rs:75-262`. Keycloak root: `KC-ADM/RealmAdminResource.j
 | Account console (UI) | `AccountConsole.java` | `different` (Hekatekey account pages) | `crates/hekatekey-server/src/ui` | P2 | — |
 | Login themes (FreeMarker `login`, `account`, `email`, `admin`) | Server Developer Guide, Themes | `different`: Hekatekey UI contract + CSS theme (`docs/ui-customization.md`) | `crates/hekatekey-server/src/ui/render.rs` | P1 (branded Keycloak themes need porting) | — |
 | Required actions (`VERIFY_EMAIL`, `UPDATE_PASSWORD`, `CONFIGURE_TOTP`, `UPDATE_PROFILE`, `TERMS_AND_CONDITIONS`, `webauthn-register`, `delete_account`) | Server Admin Guide, Required actions | `partial`: as application-initiated actions (`kc_action`), on `/login/action`: `UPDATE_PASSWORD` (`password-new`/`password-confirm`, sign out other sessions), `UPDATE_PROFILE`, `CONFIGURE_TOTP` (one authenticator per account: `error` when one exists), `TERMS_AND_CONDITIONS` (`terms_and_conditions` attribute; decline → `access_denied`), `delete_account` (leaves the realm; info page; an owner is refused); `VERIFY_EMAIL` succeeds for a verified address, `error` otherwise (no verification mail yet). Missing: required actions stored on the user (Admin `requiredActions`, enforced at login), per-realm enable/disable, `webauthn-register` | `crates/hekatekey-server/src/ui/required_action.rs`, `templates/required_action.html`; `WS-KC/admin/users.rs` (`execute-actions-email`) | P1 | M (stored actions) |
-| Identity brokering (OIDC, SAML, social: Google, GitHub, Microsoft, …), first-broker-login, account linking | `KC:services/src/main/java/org/keycloak/broker` | `missing` | `crates/hekatekey-identity/src/lib.rs:119` ("host concern") | P1 | XL |
+| Identity brokering (OIDC, SAML, social: Google, GitHub, Microsoft, …), first-broker-login, account linking | `KC:services/src/main/java/org/keycloak/broker` | `partial`: OpenID Connect, Google, GitHub, Microsoft and SAML 2.0 sign-in, just-in-time provisioning and linking of members; first-broker-login flow, user-driven account linking, mappers and stored provider tokens `missing` | `crates/hekatekey-server/src/broker`, `src/saml/sp_routes.rs`; `oidc_broker_e2e`, `saml2_e2e` | P1 | L |
 | User federation (LDAP/AD, Kerberos), user storage SPI | `KC:federation/ldap` | `missing`; SCIM 2.0 inbound provisioning is offered instead | `crates/hekatekey-server/src/scim`; `scim_*_e2e` | P1 | XL |
-| SAML 2.0 IdP | `KC:services/src/main/java/org/keycloak/protocol/saml` | `missing` | `crates/hekatekey-identity/src/lib.rs:8` | P1 | XL |
-| WebAuthn / passkeys | Server Admin Guide, WebAuthn | `missing` | `crates/hekatekey-identity/src/mfa.rs:63` (explicit non-goal) | P1 | L |
+| SAML 2.0 IdP | `KC:services/src/main/java/org/keycloak/protocol/saml` | `partial`: signed responses and assertions, metadata, single logout; no sign-in page for a signed-out browser, `ForceAuthn`, request signature checks, encryption or IdP-initiated sign-on | `crates/hekatekey-server/src/saml/idp_routes.rs`; `saml2_e2e` | P1 | L |
+| WebAuthn / passkeys | Server Admin Guide, WebAuthn | `partial`: registration, sign-in, listing and removal through Hekatekey's API and `webauthn-register`; no passkey button on the hosted sign-in page and no separate WebAuthn policies | `crates/hekatekey-server/src/auth/webauthn_routes.rs`; `webauthn_e2e` | P1 | M |
 | TOTP / HOTP / recovery codes | OTP policy | `partial`: TOTP SHA-1/6/30 + backup codes; HOTP and other policies not | `docs/migrating-from-keycloak.md` | P2 | M |
 | Password policy (length, digits, history, hash) | Realm `passwordPolicy` | `partial`: fixed 8-char minimum | `docs/migrating-from-keycloak.md` | P1 | M |
 | Brute-force: Keycloak's growing wait, permanent lockout | Realm `bruteForceProtected` | `partial`: fixed lock window, deployment-wide | `crates/hekatekey-server/src/auth/login_hardening.rs` | P2 | S |
@@ -301,7 +302,7 @@ Router: `WS-KC/admin/mod.rs:75-262`. Keycloak root: `KC-ADM/RealmAdminResource.j
 | SCIM 2.0 RFC 7643/7644 | Users, Groups, Bulk, filter, PATCH, `/Me`, discovery | `implemented` | `scim_*_e2e` (6 suites) | — | — | — |
 | SSF 1.0 / CAEP / RISC | transmitter, streams, verification, push/poll | `implemented` | `ssf_e2e` | — | — | — |
 | UMA 2.0 Grant / Federated Authorization | | `missing` | — | — | P1 (Keycloak Authorization Services users) | XL |
-| SAML 2.0 Web SSO | | `missing` | — | — | P1 | XL |
+| SAML 2.0 Web SSO | | `partial` (service provider and identity provider, §8) | `saml2_e2e` | — | P1 | L |
 | OpenID4VCI | | `missing` | — | — | P2 | XL |
 
 ## 11. Intentional differences worth stating up front
@@ -325,13 +326,13 @@ two statuses counted by the first).
 
 | Status | Rows | of which P0 | P1 | P2 | no priority |
 |---|---|---|---|---|---|
-| implemented | 103 | 35 | 21 | 19 | 28 |
-| partial | 27 | 10 | 11 | 6 | 0 |
-| missing | 66 | 2 | 34 | 30 | 0 |
-| different | 18 | 3 | 3 | 12 | 0 |
+| implemented | 118 | 41 | 27 | 20 | 30 |
+| partial | 35 | 4 | 24 | 7 | 0 |
+| missing | 42 | 0 | 14 | 28 | 0 |
+| different | 19 | 3 | 4 | 12 | 0 |
 | **total** | **214** | | | | |
 
-Open (partial + missing + different): P0 15, P1 48, P2 48.
+Open (partial + missing + different): P0 7, P1 42, P2 47.
 
 ## 13. Top P0/P1 gaps and work packages
 
@@ -357,8 +358,8 @@ Ranked by how many Keycloak-written applications break.
 | 16 | User credentials Admin API (list, delete) and `users/profile` (stored, not enforced) done (package D); credential labels/order and profile enforcement open | P1 | §7 |
 | 17 | ~~`clients-registrations/openid-connect` alias; `registrations` endpoint; `prompt=create`~~ closed by package B (a realm sign-up page and the `default` registration provider stay open) | P1 | §1, §4 |
 | 18 | Offline tokens (`typ: Offline`, lifetimes, listing) | P1 | §3 |
-| 19 | Identity brokering (OIDC/social first, then SAML) with `kc_idp_hint` | P1 | §8 |
-| 20 | WebAuthn/passkeys; partial import REST endpoint; LDAP federation; UMA | P1 | §7, §8 |
+| 19 | Identity brokering, `kc_idp_hint` and SAML 2.0 done; mappers, first-broker-login flow and a full SAML identity provider open | P1 | §1, §7, §8 |
+| 20 | Passkeys on the hosted sign-in page; partial import REST endpoint; LDAP federation; UMA | P1 | §7, §8 |
 
 Suggested parallel packages (disjoint file ownership):
 
@@ -371,4 +372,4 @@ Suggested parallel packages (disjoint file ownership):
 | E. Mapper model | 11 (+10 token side) | new `crates/hekatekey-identity/src/mappers.rs`, migration in `crates/hekatekey-postgres/src/schema.rs`, `admin/clients.rs` protocol-mappers handlers (after D lands `scopes.rs`) |
 | F. Grants | 7, 18 | `crates/hekatekey-server/src/auth/token_routes/grants.rs`, `crates/hekatekey-identity/src/refresh.rs` (coordinate with the refresh optimizer) |
 | G. Account and actions | 12, 13 | new `crates/hekatekey-server/src/keycloak/account.rs`, `crates/hekatekey-server/src/ui/*` for required actions |
-| H. Federation (long) | 19, 20 | new crates/modules: `crates/hekatekey-identity/src/broker/`, `webauthn`; separate milestones |
+| H. Federation (long) | 19, 20 | `crates/hekatekey-identity/src/broker.rs`, `src/saml/`, `src/webauthn.rs`; separate milestones |
