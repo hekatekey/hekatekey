@@ -7,58 +7,13 @@
 //! `AWS_SESSION_TOKEN` and the region in `AWS_REGION`. Tables are named
 //! `hekatekey_test_*`; one is left behind when its test fails.
 
-use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials, Region};
+mod support;
+
 use hekatekey_dynamodb::schema::{self, Index, TableOptions};
 use hekatekey_dynamodb::tx::{Expr, MAX_ACTIONS};
 use hekatekey_dynamodb::unique::Unique;
-use hekatekey_dynamodb::{Client, Item, Key, Table, Tx};
-
-const LOCAL: TableOptions = TableOptions {
-    deletion_protection: false,
-    point_in_time_recovery: false,
-};
-
-/// The endpoint that means the real service.
-const AWS: &str = "aws";
-
-fn unmade_table() -> Option<Table> {
-    let endpoint = std::env::var("HEKATEKEY_TEST_DYNAMODB_ENDPOINT").ok()?;
-    let config = aws_sdk_dynamodb::Config::builder().behavior_version(BehaviorVersion::latest());
-    let config = if endpoint == AWS {
-        let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
-        let session = std::env::var("AWS_SESSION_TOKEN").ok();
-        let (id, secret) = (var("AWS_ACCESS_KEY_ID"), var("AWS_SECRET_ACCESS_KEY"));
-        config
-            .region(Region::new(var("AWS_REGION")))
-            .credentials_provider(Credentials::new(id, secret, session, None, "test"))
-    } else {
-        config
-            .region(Region::new("us-east-1"))
-            .credentials_provider(Credentials::new("test", "test", None, None, "test"))
-            .endpoint_url(endpoint)
-    };
-    let config = config.build();
-    let name = format!("hekatekey_test_{}", uuid::Uuid::new_v4().simple());
-    Some(Table::new(Client::from_conf(config), name))
-}
-
-async fn test_table() -> Option<Table> {
-    let table = unmade_table()?;
-    schema::create(&table, LOCAL).await.expect("create table");
-    Some(table)
-}
-
-/// Delete the table, waiting while a change to it is still in progress.
-async fn drop_table(table: Table) {
-    for _ in 0..60 {
-        let delete = table.client().delete_table().table_name(table.name());
-        if delete.send().await.is_ok() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-    }
-    panic!("table {} is left behind", table.name());
-}
+use hekatekey_dynamodb::{Item, Key, Table, Tx};
+use support::{drop_table, test_table, unmade_table, AWS, LOCAL};
 
 fn key(n: usize) -> Key {
     Key::new("P#1", format!("I#{n:04}"))

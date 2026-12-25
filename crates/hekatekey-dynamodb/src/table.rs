@@ -26,6 +26,23 @@ pub struct Table {
     name: String,
 }
 
+/// Sort keys from `from` to `to`, both included, in one partition.
+#[derive(Clone, Copy, Debug)]
+pub struct Range<'a> {
+    /// `None`: the table itself.
+    pub index: Option<Index>,
+    pub partition: &'a str,
+    pub from: &'a str,
+    pub to: &'a str,
+    pub newest_first: bool,
+    /// Items per page.
+    pub page: i32,
+}
+
+/// Where a page of [`Table::range`] starts.
+#[derive(Clone, Debug)]
+pub struct PageStart(HashMap<String, AttributeValue>);
+
 pub(crate) fn sdk_error<E, R>(operation: &str, error: SdkError<E, R>) -> Error
 where
     E: std::error::Error + 'static,
@@ -186,6 +203,47 @@ impl Table {
             .into_iter()
             .map(|item| Item::from_attributes(item).key())
             .collect()
+    }
+
+    /// One page of `range`, starting after `start`, and where the next page
+    /// starts. Strongly consistent on the table itself; on an index, items
+    /// have only their keys and may be stale.
+    pub async fn range(
+        &self,
+        range: &Range<'_>,
+        start: Option<PageStart>,
+    ) -> Result<(Vec<Item>, Option<PageStart>), Error> {
+        // DynamoDB refuses a BETWEEN whose bounds are reversed.
+        if range.from > range.to {
+            return Ok((Vec::new(), None));
+        }
+        let (pk, sk) = match range.index {
+            Some(index) => index.attributes(),
+            None => ("pk", "sk"),
+        };
+        let output = self
+            .client
+            .query()
+            .table_name(&self.name)
+            .set_index_name(range.index.map(|i| i.name().to_string()))
+            .consistent_read(range.index.is_none())
+            .key_condition_expression("#pk = :pk AND #sk BETWEEN :from AND :to")
+            .expression_attribute_names("#pk", pk)
+            .expression_attribute_names("#sk", sk)
+            .expression_attribute_values(":pk", AttributeValue::S(range.partition.to_string()))
+            .expression_attribute_values(":from", AttributeValue::S(range.from.to_string()))
+            .expression_attribute_values(":to", AttributeValue::S(range.to.to_string()))
+            .scan_index_forward(!range.newest_first)
+            .limit(range.page)
+            .set_exclusive_start_key(start.map(|s| s.0))
+            .send()
+            .await
+            .map_err(|e| sdk_error("Query", e))?;
+        let items = output.items.unwrap_or_default();
+        Ok((
+            items.into_iter().map(Item::from_attributes).collect(),
+            output.last_evaluated_key.map(PageStart),
+        ))
     }
 
     /// Put `item`; `false` when `condition` did not hold.

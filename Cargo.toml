@@ -5,6 +5,7 @@ members = [
     "crates/hekatekey-identity",
     "crates/hekatekey-postgres",
     "crates/hekatekey-dynamodb",
+    "crates/hekatekey-storage-contract",
     "crates/hekatekey-server",
     "crates/hekatekey-resource",
     "crates/hekatekey",
@@ -33,6 +34,8 @@ hekatekey-core = { path = "crates/hekatekey-core", version = "0.2.1" }
 hekatekey-identity = { path = "crates/hekatekey-identity", version = "0.2.1" }
 hekatekey-postgres = { path = "crates/hekatekey-postgres", version = "0.2.1" }
 hekatekey-dynamodb = { path = "crates/hekatekey-dynamodb", version = "0.2.1" }
+# Tests only, never published: no version, so `cargo publish` drops it.
+hekatekey-storage-contract = { path = "crates/hekatekey-storage-contract" }
 hekatekey-server = { path = "crates/hekatekey-server", version = "0.2.1" }
 hekatekey-resource = { path = "crates/hekatekey-resource", version = "0.2.1" }
 

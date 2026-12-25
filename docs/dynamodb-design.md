@@ -1,7 +1,7 @@
 # DynamoDB storage backend: design
 
-Status: accepted; steps 1 and 2 of section 13 are done ([#48](https://github.com/hekatekey/hekatekey/issues/48)).
-The stores, the command line and `work` are not implemented yet.
+Status: accepted; steps 1 to 3 of section 13 are done ([#48](https://github.com/hekatekey/hekatekey/issues/48)).
+The other stores, the command line and `work` are not implemented yet.
 
 An optional `hekatekey-dynamodb` crate stores everything `hekatekey-postgres`
 stores in one Amazon DynamoDB table, so a deployment on AWS Lambda has no
@@ -96,17 +96,19 @@ as not found.
 | Item | `pk` | `sk` |
 |---|---|---|
 | Organization | `ORG#<org>` | `META` |
-| Membership (role, status, suspension, last sign-in, last seen) | `ORG#<org>` | `MEMBER#<user>` |
+| Membership (role, status, suspension) | `ORG#<org>` | `MEMBER#<user>` |
+| Activity (last sign-in, last seen, session epoch) | `ORG#<org>` | `ACTIVITY#<user>` |
 | Group | `ORG#<org>` | `GROUP#<group>` |
 | Group member / its reverse | `ORG#<org>` | `GM#<group>#<user>` / `UG#<user>#<group>` |
-| Invitation (+ pointer by token hash) | `ORG#<org>` | `INVITE#<id>` |
+| Invitation (+ pointer by token hash, + `ORG#` pointer) | `INVITE#<id>` | `META` |
 | User profile and disabled flag | `USER#<user>` | `META` |
 | Password hash | `USER#<user>` | `CREDENTIAL` |
-| TOTP enrollment / backup code | `USER#<user>` | `MFA` / `MFACODE#<id>` |
+| TOTP enrollment (+ pointer in the `ORG#` it was made in) / unused backup codes | `USER#<user>` | `MFA` / `MFACODES` |
 | Lockout | `USER#<user>` | `LOCKOUT` |
 | Platform admin | `USER#<user>` | `PLATFORM` |
 | Organizations of a user | `USER#<user>` | `ORG#<org>` |
-| Password reset (+ pointer by token hash) | `USER#<user>` | `RESET#<id>` |
+| Password reset (+ pointer by token hash, + `USER#` pointer) | `RESET#<id>` | `META` |
+| The newest password reset, the only one that can be pending | `USER#<user>` | `LATESTRESET` |
 | Consent | `USER#<user>` | `CONSENT#<org>#<h(client)>` |
 
 Password hashes and TOTP secrets are separate items, so no profile query can
@@ -151,6 +153,8 @@ return them.
 | Security event outbox | `EVENT#<uuidv7>` | `META` |
 | Audit event | `AUDIT#<org or none>#<shard>` | `<time>#<event id>` |
 | Settings, seal, pairwise salt, installation marker | `DEPLOYMENT` | `SETTINGS#<scope>`, `SEAL`, `SALT`, `INSTALLED` |
+| There is an account | `DEPLOYMENT` | `ACCOUNTS` |
+| Unfinished cascade | `WORK#<uuidv7>` | `META` |
 | Asset, stylesheet, template | `UI#<scope>` | `ASSET#<id>`, `CSS#<version>`, `TPL#<page>#<version>` |
 | Asset bytes | `ASSET#<id>` | `CHUNK#<n>` |
 
@@ -159,7 +163,7 @@ return them.
 | Index | Items | Used by |
 |---|---|---|
 | `work` (`wpk` = queue and shard, `wsk` = due time) | outbox events, pending deliveries, back-channel logouts, unfinished cascades | background workers |
-| `scan` (`spk` = kind and shard, `ssk` = time) | organizations, dynamic clients by last use, audit events by day | installation-wide listings and sweeps |
+| `scan` (`spk` = kind and shard, `ssk` = time) | organizations, dynamic clients by last use, audit events by shard | installation-wide listings and sweeps |
 
 Two of the default quota of 20. Both are sparse: an item leaves the `work`
 index when its queue attributes are removed.
@@ -230,6 +234,12 @@ locks become one of:
 a cancelled transaction, so the crate does, at most 8 times, then returns
 `Error::Database`. A failed condition is never blindly retried.
 
+One cancellation can report a conflict on one action and a failed condition on
+another. DynamoDB Local never does this; the real service did, when requests
+changed one user's email at the same time. The failed condition may only be an
+effect of the transaction it conflicted with, so this counts as a conflict:
+which rule was broken is read from an answer without one.
+
 ### Refresh token rotation
 
 1. Read the token, then its family and session, all strongly consistent.
@@ -279,15 +289,21 @@ Where PostgreSQL updates many rows, this backend adds a counter to the parent:
 | Operation | Gate |
 |---|---|
 | Revoke all sessions of a user | `session_epoch` on the user |
-| ... of a user in an organization | `session_epoch` on the membership |
+| ... of a user in an organization | `session_epoch` on the activity item |
 | ... of an organization | `session_epoch` on the organization |
 | Revoke a session's families | `families_revoked` on the session (offline families have their own) |
 | Revoke a client's families | `family_epoch` on the client |
 
-A session stores the three epochs it was created under, and its creation
-transaction checks they are still current. `get_session` reads the parents and
-reports the session as revoked if an epoch has moved. Counters are used and
-not timestamps, because Lambda instances' clocks differ.
+A session stores the three epochs, read just before it is created. `get_session`
+reads the parents and reports the session as revoked if an epoch has moved. So
+a session created during a revocation is born revoked, and creating one needs
+no check of its parents in the transaction: that check would make the sign-ins
+to one organization conflict with each other. Counters are used and not
+timestamps, because Lambda instances' clocks differ.
+
+The epoch of a user in an organization is not on the membership. A session can
+exist without one, and removing and adding a member again would reset it and
+revive revoked sessions.
 
 After the gate, the same call walks the pointers and stamps `revoked_at` on
 each item. This gives the count the trait returns, and queues back-channel
@@ -312,7 +328,9 @@ There are no foreign keys. Deleting an organization, user or client:
 
 Until step 2 ends, children can exist without a parent. So a read of a child
 whose parent matters also reads the parent, and listings drop entries whose
-parent is gone. Audit events are never deleted, as today.
+parent is gone. A sign-in that read an organization just before its deletion
+can leave its session, which no read finds and which expires, and one activity
+item. Audit events are never deleted, as today.
 
 ## 6. SCIM
 

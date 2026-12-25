@@ -1,79 +1,27 @@
-//! Real-Postgres tests for `PgAdminStore` (member suspension, account
-//! disable, organization suspension, the platform-operator registry and
-//! organization-scoped session administration). Same isolated scratch
-//! database per test as `identity_e2e.rs`; skipped when `HEKATEKEY_TEST_DATABASE_URL`
-//! isn't set.
-
-use std::str::FromStr;
+//! See the crate documentation.
 
 use chrono::Duration;
-use hekatekey_identity::admin::{session_ref, MemberQuery, SessionAdminStore, UserAdminStore};
+use hekatekey_identity::admin::{session_ref, MemberQuery};
 use hekatekey_identity::org_store::{Organization, OrganizationStore, User};
 use hekatekey_identity::role::{MemberStatus, Role};
-use hekatekey_identity::session::SessionStore;
-use hekatekey_postgres::{PgAdminStore, PgOrganizationStore, PgSessionStore};
-use sqlx::postgres::PgConnectOptions;
-use sqlx::ConnectOptions;
 use uuid::Uuid;
 
-struct TestDb {
-    admin_opts: PgConnectOptions,
-    db_name: String,
-}
+use crate::Stores;
 
-impl TestDb {
-    async fn cleanup(self) {
-        let Ok(mut admin_conn) = self.admin_opts.connect().await else {
-            return;
-        };
-        let _ = sqlx::query(&format!(
-            "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
-            self.db_name
-        ))
-        .execute(&mut admin_conn)
-        .await;
-    }
-}
-
-async fn isolated_pool(label: &str) -> Option<(sqlx::PgPool, TestDb)> {
-    let base_url = std::env::var("HEKATEKEY_TEST_DATABASE_URL").ok()?;
-    let opts = PgConnectOptions::from_str(&base_url).expect("valid HEKATEKEY_TEST_DATABASE_URL");
-    let admin_opts = opts.clone().database("postgres");
-    let db_name = format!("hekatekey_admin_{label}_{}", Uuid::new_v4().simple());
-
-    let mut admin_conn = admin_opts
-        .clone()
-        .connect()
-        .await
-        .expect("connect to admin database to create a scratch db");
-    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
-        .execute(&mut admin_conn)
-        .await
-        .expect("create scratch database");
-
-    let pool = hekatekey_postgres::connect_and_migrate_with_options(
-        hekatekey_postgres::PgPoolOptions::new().max_connections(10),
-        opts.database(&db_name),
-    )
-    .await
-    .expect("connect + migrate scratch database");
-
-    Some((
-        pool,
-        TestDb {
-            admin_opts,
-            db_name,
-        },
-    ))
-}
-
-async fn user(orgs: &PgOrganizationStore, email: &str, name: Option<&str>) -> User {
+async fn user(
+    orgs: &std::sync::Arc<dyn OrganizationStore>,
+    email: &str,
+    name: Option<&str>,
+) -> User {
     orgs.upsert_user(Uuid::now_v7(), email, name).await.unwrap()
 }
 
 /// An organization with an active owner, an active admin, an active member
 /// and a pending viewer.
-async fn seeded_org(orgs: &PgOrganizationStore, name: &str) -> (Organization, [User; 4]) {
+async fn seeded_org(
+    orgs: &std::sync::Arc<dyn OrganizationStore>,
+    name: &str,
+) -> (Organization, [User; 4]) {
     let org = orgs.create_organization(name).await.unwrap();
     let slug = name.to_ascii_lowercase().replace(' ', "");
     let owner = user(orgs, &format!("owner@{slug}.test"), Some("Olga Owner")).await;
@@ -105,15 +53,10 @@ fn page(limit: u32) -> MemberQuery {
     }
 }
 
-#[tokio::test]
-async fn member_directory_searches_filters_pages_and_reports_activity() {
-    let Some((pool, db)) = isolated_pool("directory").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
-        return;
-    };
-    let orgs = PgOrganizationStore::new(pool.clone());
-    let sessions = PgSessionStore::new(pool.clone());
-    let admin_store = PgAdminStore::new(pool.clone());
+pub async fn member_directory_searches_filters_pages_and_reports_activity(stores: &Stores) {
+    let orgs = stores.orgs.clone();
+    let sessions = stores.sessions.clone();
+    let admin_store = stores.admin.clone();
     let (org, [owner, admin, member, viewer]) = seeded_org(&orgs, "Acme").await;
     let (other, _) = seeded_org(&orgs, "Other Co").await;
 
@@ -248,18 +191,13 @@ async fn member_directory_searches_filters_pages_and_reports_activity() {
         .await
         .unwrap_err();
     assert_eq!(err.status_code(), 404);
-
-    db.cleanup().await;
 }
 
-#[tokio::test]
-async fn suspension_disable_and_org_suspension_drive_access_state_and_owner_count() {
-    let Some((pool, db)) = isolated_pool("access").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
-        return;
-    };
-    let orgs = PgOrganizationStore::new(pool.clone());
-    let admin_store = PgAdminStore::new(pool.clone());
+pub async fn suspension_disable_and_org_suspension_drive_access_state_and_owner_count(
+    stores: &Stores,
+) {
+    let orgs = stores.orgs.clone();
+    let admin_store = stores.admin.clone();
     let (org, [owner, admin, member, _]) = seeded_org(&orgs, "Blocky").await;
 
     assert!(!admin_store
@@ -399,18 +337,11 @@ async fn suspension_disable_and_org_suspension_drive_access_state_and_owner_coun
             .status_code(),
         404
     );
-
-    db.cleanup().await;
 }
 
-#[tokio::test]
-async fn platform_admin_registry_grants_and_revokes_idempotently() {
-    let Some((pool, db)) = isolated_pool("operators").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
-        return;
-    };
-    let orgs = PgOrganizationStore::new(pool.clone());
-    let admin_store = PgAdminStore::new(pool.clone());
+pub async fn platform_admin_registry_grants_and_revokes_idempotently(stores: &Stores) {
+    let orgs = stores.orgs.clone();
+    let admin_store = stores.admin.clone();
     let operator = user(&orgs, "ops@platform.test", None).await;
 
     assert!(!admin_store
@@ -441,19 +372,12 @@ async fn platform_admin_registry_grants_and_revokes_idempotently() {
         .is_platform_admin(operator.user_id)
         .await
         .unwrap());
-
-    db.cleanup().await;
 }
 
-#[tokio::test]
-async fn session_administration_never_crosses_the_organization_boundary() {
-    let Some((pool, db)) = isolated_pool("sessions").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
-        return;
-    };
-    let orgs = PgOrganizationStore::new(pool.clone());
-    let sessions = PgSessionStore::new(pool.clone());
-    let admin_store = PgAdminStore::new(pool.clone());
+pub async fn session_administration_never_crosses_the_organization_boundary(stores: &Stores) {
+    let orgs = stores.orgs.clone();
+    let sessions = stores.sessions.clone();
+    let admin_store = stores.admin.clone();
     let (org, [owner, _, member, _]) = seeded_org(&orgs, "Home").await;
     let (other, _) = seeded_org(&orgs, "Away").await;
     orgs.add_member(
@@ -572,6 +496,4 @@ async fn session_administration_never_crosses_the_organization_boundary() {
             .len(),
         1
     );
-
-    db.cleanup().await;
 }
