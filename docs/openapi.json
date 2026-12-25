@@ -3368,6 +3368,194 @@
         }
       }
     },
+    "/auth/broker/{org}/{alias}/callback": {
+      "get": {
+        "tags": [
+          "broker"
+        ],
+        "summary": "Complete an upstream OIDC brokered sign-in: atomically consumes the\nsingle-use CSRF `state`, exchanges the authorization code with PKCE\n`code_verifier` and decrypted `client_secret`, verifies the upstream ID\ntoken against SSRF-fetched JWKS (`iss`, `aud`, `exp`, `nonce`), resolves/\nlinks/JIT-provisions the user, establishes a standard `HttpOnly SameSite=Lax`\nsession cookie, logs an audit event, and redirects cleanly.",
+        "operationId": "broker_callback",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "alias",
+            "in": "path",
+            "description": "Identity provider alias",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "code",
+            "in": "query",
+            "description": "Authorization code from upstream IdP",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "Single-use CSRF state",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "error",
+            "in": "query",
+            "description": "Optional error returned by upstream IdP",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "error_description",
+            "in": "query",
+            "description": "Optional error description",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "Signed in and redirected to target or OAuth interaction"
+          },
+          "400": {
+            "description": "Invalid/replayed state, token exchange or ID token error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Account linking or JIT provisioning refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown organization or disabled/unknown provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/auth/broker/{org}/{alias}/login": {
+      "get": {
+        "tags": [
+          "broker"
+        ],
+        "summary": "Start an upstream OIDC brokered sign-in: creates single-use CSRF `state`,\nOIDC `nonce`, and PKCE `S256` challenge, checks the upstream\n`authorization_endpoint` against SSRF rules, and redirects the browser.",
+        "operationId": "broker_login",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "alias",
+            "in": "path",
+            "description": "Identity provider alias",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "interaction",
+            "in": "query",
+            "description": "Pending OAuth interaction id",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "return_to",
+            "in": "query",
+            "description": "Safe relative return path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "login_hint",
+            "in": "query",
+            "description": "Optional upstream login hint",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "Redirect to upstream authorization_endpoint"
+          },
+          "400": {
+            "description": "Invalid request or blocked upstream URL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown organization or disabled/unknown provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
     "/auth/login": {
       "post": {
         "tags": [
@@ -3855,6 +4043,333 @@
         "security": [
           {}
         ]
+      }
+    },
+    "/auth/passkeys": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "List all passkeys registered on the signed-in account.",
+        "operationId": "list_passkeys",
+        "responses": {
+          "200": {
+            "description": "Registered passkeys",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/passkeys/login/finish": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Complete a passwordless passkey sign-in and issue a session cookie.",
+        "operationId": "login_passkey_finish",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeyLoginFinishRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Signed in with passkey",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid assertion, unknown/replayed challenge, locked account, or clone detected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Cross-site request, disabled account, or account has no active organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this address",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Rate limiter unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/auth/passkeys/login/start": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Start a passwordless passkey sign-in ceremony.",
+        "operationId": "login_passkey_start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeyLoginStartRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Authentication challenge and PublicKeyCredentialRequestOptions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyLoginStartResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "WebAuthn relying party is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Cross-site request refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this address",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Rate limiter unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/auth/passkeys/register/finish": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Complete passkey registration by verifying the authenticator attestation.",
+        "operationId": "register_passkey_finish",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeyRegisterFinishRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Passkey registered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid attestation, duplicate credential, or expired challenge",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/passkeys/register/start": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Start registering a new passkey for the signed-in account.",
+        "operationId": "register_passkey_start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeyRegisterStartRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Registration challenge and PublicKeyCredentialCreationOptions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyRegisterStartResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "WebAuthn relying party is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/passkeys/{id}": {
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Delete a passkey belonging to the signed-in account.",
+        "operationId": "delete_passkey",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Passkey identifier",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Passkey deleted"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such passkey on this account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/auth/password": {
@@ -6826,6 +7341,284 @@
         }
       }
     },
+    "/organizations/current/identity-providers": {
+      "get": {
+        "tags": [
+          "broker"
+        ],
+        "summary": "List upstream Identity Providers configured for the current organization.",
+        "operationId": "list_identity_providers",
+        "responses": {
+          "200": {
+            "description": "Configured identity providers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/IdentityProviderView"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires owner or admin role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "broker"
+        ],
+        "summary": "Configure a new upstream Identity Provider for the current organization.",
+        "operationId": "create_identity_provider",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateIdentityProviderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Identity provider created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityProviderView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires owner or admin role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Alias already exists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Server is sealed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/organizations/current/identity-providers/{alias}": {
+      "get": {
+        "tags": [
+          "broker"
+        ],
+        "summary": "Get one upstream Identity Provider by alias.",
+        "operationId": "get_identity_provider",
+        "parameters": [
+          {
+            "name": "alias",
+            "in": "path",
+            "description": "Identity provider alias",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Identity provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityProviderView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires owner or admin role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such identity provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "broker"
+        ],
+        "summary": "Update an upstream Identity Provider by alias.",
+        "operationId": "update_identity_provider",
+        "parameters": [
+          {
+            "name": "alias",
+            "in": "path",
+            "description": "Identity provider alias",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateIdentityProviderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Identity provider updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityProviderView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires owner or admin role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such identity provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Server is sealed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "broker"
+        ],
+        "summary": "Delete an upstream Identity Provider by alias.",
+        "operationId": "delete_identity_provider",
+        "parameters": [
+          {
+            "name": "alias",
+            "in": "path",
+            "description": "Identity provider alias",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Identity provider deleted"
+          },
+          "403": {
+            "description": "Requires owner or admin role",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such identity provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/organizations/current/invitations": {
       "get": {
         "tags": [
@@ -7215,6 +8008,508 @@
         }
       }
     },
+    "/organizations/current/saml/clients": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "List downstream SAML 2.0 Service Provider clients registered for the current organization.",
+        "operationId": "list_saml_clients",
+        "responses": {
+          "200": {
+            "description": "Registered SAML SP clients",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SamlClientView"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Register a downstream SAML 2.0 Service Provider client for the current organization.",
+        "operationId": "create_saml_client",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSamlClientRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created SAML SP client",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SamlClientView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/organizations/current/saml/clients/{client_id}": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Get one downstream SAML 2.0 Service Provider client of the current organization.",
+        "operationId": "get_saml_client",
+        "parameters": [
+          {
+            "name": "client_id",
+            "in": "path",
+            "description": "SAML SP client id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SAML SP client",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SamlClientView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Update a downstream SAML 2.0 Service Provider client of the current organization.",
+        "operationId": "update_saml_client",
+        "parameters": [
+          {
+            "name": "client_id",
+            "in": "path",
+            "description": "SAML SP client id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSamlClientRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated SAML SP client",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SamlClientView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Delete a downstream SAML 2.0 Service Provider client of the current organization.",
+        "operationId": "delete_saml_client",
+        "parameters": [
+          {
+            "name": "client_id",
+            "in": "path",
+            "description": "SAML SP client id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/organizations/current/saml/providers": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "List upstream SAML 2.0 Identity Providers configured for the current organization.",
+        "operationId": "list_saml_providers",
+        "responses": {
+          "200": {
+            "description": "Configured SAML IdPs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SamlProviderView"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Register a new upstream SAML 2.0 Identity Provider for the current organization.",
+        "operationId": "create_saml_provider",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSamlProviderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created SAML IdP",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SamlProviderView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid configuration or metadata XML",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/organizations/current/saml/providers/{provider_id}": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Get one upstream SAML 2.0 Identity Provider of the current organization.",
+        "operationId": "get_saml_provider",
+        "parameters": [
+          {
+            "name": "provider_id",
+            "in": "path",
+            "description": "SAML IdP id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SAML IdP",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SamlProviderView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Update an upstream SAML 2.0 Identity Provider of the current organization.",
+        "operationId": "update_saml_provider",
+        "parameters": [
+          {
+            "name": "provider_id",
+            "in": "path",
+            "description": "SAML IdP id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSamlProviderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated SAML IdP",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SamlProviderView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Delete an upstream SAML 2.0 Identity Provider of the current organization.",
+        "operationId": "delete_saml_provider",
+        "parameters": [
+          {
+            "name": "provider_id",
+            "in": "path",
+            "description": "SAML IdP id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/organizations/current/slug": {
       "put": {
         "tags": [
@@ -7298,6 +8593,478 @@
             }
           }
         }
+      }
+    },
+    "/saml/{org}/idp/metadata": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Publish SAML 2.0 Identity Provider metadata XML for an organization.",
+        "operationId": "idp_metadata",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SAML 2.0 IdP Metadata XML",
+            "content": {
+              "application/samlmetadata+xml": {}
+            }
+          },
+          "404": {
+            "description": "Organization not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Server is sealed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/saml/{org}/idp/slo": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "SAML 2.0 IdP Single Logout endpoint (HTTP-Redirect binding).",
+        "operationId": "idp_slo_get",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "SAMLRequest",
+            "in": "query",
+            "description": "DEFLATE + base64 encoded LogoutRequest",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "RelayState",
+            "in": "query",
+            "description": "Opaque SP RelayState",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Auto-submit HTTP-POST form containing signed LogoutResponse",
+            "content": {
+              "text/html": {}
+            }
+          },
+          "400": {
+            "description": "Invalid LogoutRequest or unregistered SP",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      },
+      "post": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "SAML 2.0 IdP Single Logout endpoint (HTTP-POST binding).",
+        "operationId": "idp_slo_post",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Auto-submit HTTP-POST form containing signed LogoutResponse",
+            "content": {
+              "text/html": {}
+            }
+          },
+          "400": {
+            "description": "Invalid LogoutRequest or unregistered SP",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/saml/{org}/idp/sso": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "SAML 2.0 IdP Single Sign-On endpoint (HTTP-Redirect binding).",
+        "operationId": "idp_sso_get",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "SAMLRequest",
+            "in": "query",
+            "description": "DEFLATE + base64 encoded AuthnRequest",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "RelayState",
+            "in": "query",
+            "description": "Opaque SP RelayState",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Auto-submit HTTP-POST form containing signed SAMLResponse",
+            "content": {
+              "text/html": {}
+            }
+          },
+          "400": {
+            "description": "Invalid AuthnRequest or unregistered SP",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Active user session required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Server is sealed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      },
+      "post": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "SAML 2.0 IdP Single Sign-On endpoint (HTTP-POST binding).",
+        "operationId": "idp_sso_post",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Auto-submit HTTP-POST form containing signed SAMLResponse",
+            "content": {
+              "text/html": {}
+            }
+          },
+          "400": {
+            "description": "Invalid AuthnRequest or unregistered SP",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Active user session required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Server is sealed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/saml/{org}/metadata": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Publish SAML 2.0 Service Provider metadata XML for an organization.",
+        "operationId": "sp_metadata",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "alias",
+            "in": "query",
+            "description": "Optional IdP alias to specialize the ACS URL",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SAML 2.0 SP Metadata XML",
+            "content": {
+              "application/samlmetadata+xml": {}
+            }
+          },
+          "404": {
+            "description": "Organization not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/saml/{org}/{alias}/acs": {
+      "post": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Assertion Consumer Service (ACS): receive and validate an HTTP-POST `SAMLResponse`,\nenforce single-use `InResponseTo` & assertion ID replay protection, link or JIT-provision\nthe user, issue an `HttpOnly SameSite=Lax` session cookie, and record an audit event.",
+        "operationId": "sp_acs",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "alias",
+            "in": "path",
+            "description": "Configured SAML IdP alias",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "Signed in; session cookie set and redirected"
+          },
+          "400": {
+            "description": "Invalid, tampered, replayed, or expired SAMLResponse",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "User not provisioned or account suspended",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Organization or SAML IdP not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/saml/{org}/{alias}/login": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Initiate SP-initiated SAML 2.0 SSO against a configured upstream Identity Provider.",
+        "operationId": "sp_login",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "alias",
+            "in": "path",
+            "description": "Configured SAML IdP alias",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "binding",
+            "in": "query",
+            "description": "`redirect` (default) or `post`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "relay_state",
+            "in": "query",
+            "description": "Optional safe relative RelayState",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Auto-submitting HTTP-POST form (when binding=post)"
+          },
+          "303": {
+            "description": "Redirect to upstream IdP with deflated SAMLRequest"
+          },
+          "404": {
+            "description": "Organization or SAML IdP not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
       }
     },
     "/ssf/jwks.json": {
@@ -9182,6 +10949,90 @@
           }
         }
       },
+      "CreateIdentityProviderRequest": {
+        "type": "object",
+        "description": "Request body for creating an upstream Identity Provider.",
+        "required": [
+          "alias",
+          "clientId"
+        ],
+        "properties": {
+          "alias": {
+            "type": "string"
+          },
+          "authorizationEndpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clientId": {
+            "type": "string"
+          },
+          "clientSecret": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "discover": {
+            "type": "boolean",
+            "description": "When `true`, fetch `{issuerUrl}/.well-known/openid-configuration` to\nfill any omitted endpoints."
+          },
+          "displayName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "issuerUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "jitProvisioning": {
+            "type": "boolean"
+          },
+          "jwksUri": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "linkByVerifiedEmail": {
+            "type": "boolean"
+          },
+          "providerPreset": {
+            "type": "string",
+            "description": "`google`, `github`, `microsoft`, `apple`, or `generic_oidc`."
+          },
+          "scopes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "tokenEndpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "userinfoEndpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "CreateInvitationRequest": {
         "type": "object",
         "required": [
@@ -9208,6 +11059,105 @@
             "type": "string"
           }
         }
+      },
+      "CreateSamlClientRequest": {
+        "type": "object",
+        "required": [
+          "entityId",
+          "acsUrl"
+        ],
+        "properties": {
+          "acsUrl": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "nameIdFormat": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "signAssertion": {
+            "type": "boolean"
+          },
+          "signResponse": {
+            "type": "boolean"
+          },
+          "sloUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "spX509CertPem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateSamlProviderRequest": {
+        "type": "object",
+        "description": "Request to register an upstream SAML 2.0 Identity Provider.\nSupply either `metadataXml` (auto-populating `entityId`, `ssoUrl`, `x509CertPem`,\n`nameIdFormat`) or explicit manual fields.",
+        "required": [
+          "alias",
+          "displayName"
+        ],
+        "properties": {
+          "alias": {
+            "type": "string"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "entityId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "jitProvisioning": {
+            "type": "boolean"
+          },
+          "metadataXml": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nameIdFormat": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ssoUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wantAssertionsSigned": {
+            "type": "boolean"
+          },
+          "x509CertPem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "CreatedApiKey": {
         "type": "object",
@@ -9980,6 +11930,21 @@
               "windowSeconds": 60
             }
           },
+          "passwordPolicy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PasswordPolicySettings",
+                "description": "NIST SP 800-63B-4 password length and breached-password policy."
+              }
+            ],
+            "default": {
+              "blockCommonPasswords": true,
+              "hibpCheckEnabled": false,
+              "maxLength": 128,
+              "minLength": 8,
+              "minLengthWithoutMfa": null
+            }
+          },
           "publicUrl": {
             "type": [
               "string",
@@ -10161,6 +12126,21 @@
             },
             "description": "Networks of this deployment's own reverse proxies (CIDR or bare\naddress). Empty: the TCP peer is always the client.",
             "default": []
+          },
+          "webauthn": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WebAuthnSettings",
+                "description": "WebAuthn / Passkeys (FIDO2) relying party settings."
+              }
+            ],
+            "default": {
+              "allowedOrigins": [],
+              "challengeTtlSeconds": 300,
+              "requireUserVerification": false,
+              "rpId": null,
+              "rpName": "Hekatekey"
+            }
           }
         },
         "additionalProperties": false
@@ -10194,6 +12174,98 @@
             "type": "integer",
             "format": "int64",
             "description": "Increments on every write; 0 when nothing was ever stored."
+          }
+        }
+      },
+      "IdentityProviderView": {
+        "type": "object",
+        "description": "An upstream Identity Provider as returned by the API — never exposes the\n`clientSecret`.",
+        "required": [
+          "id",
+          "organizationId",
+          "alias",
+          "displayName",
+          "providerPreset",
+          "issuerUrl",
+          "authorizationEndpoint",
+          "tokenEndpoint",
+          "clientId",
+          "hasClientSecret",
+          "scopes",
+          "enabled",
+          "jitProvisioning",
+          "linkByVerifiedEmail",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "alias": {
+            "type": "string"
+          },
+          "authorizationEndpoint": {
+            "type": "string"
+          },
+          "clientId": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "hasClientSecret": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "issuerUrl": {
+            "type": "string"
+          },
+          "jitProvisioning": {
+            "type": "boolean"
+          },
+          "jwksUri": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "linkByVerifiedEmail": {
+            "type": "boolean"
+          },
+          "organizationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "providerPreset": {
+            "type": "string",
+            "description": "`google`, `github`, `microsoft`, `apple`, or `generic_oidc`."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tokenEndpoint": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "userinfoEndpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -11381,6 +13453,288 @@
           }
         }
       },
+      "PasskeyListResponse": {
+        "type": "object",
+        "required": [
+          "passkeys"
+        ],
+        "properties": {
+          "passkeys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PasskeyView"
+            }
+          }
+        }
+      },
+      "PasskeyLoginFinishRequest": {
+        "type": "object",
+        "required": [
+          "id",
+          "clientDataJson",
+          "authenticatorData",
+          "signature"
+        ],
+        "properties": {
+          "authenticatorData": {
+            "type": "string",
+            "description": "Base64url-encoded `response.authenticatorData`."
+          },
+          "challengeId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Challenge identifier returned by `/auth/passkeys/login/start`.\nOptional: if omitted, matched by the challenge inside `clientDataJSON`."
+          },
+          "clientDataJson": {
+            "type": "string",
+            "description": "Base64url-encoded `response.clientDataJSON`."
+          },
+          "id": {
+            "type": "string",
+            "description": "Base64url-encoded credential ID."
+          },
+          "organizationId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Optional target organization override."
+          },
+          "signature": {
+            "type": "string",
+            "description": "Base64url-encoded assertion signature."
+          },
+          "userHandle": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional base64url-encoded `response.userHandle`."
+          }
+        }
+      },
+      "PasskeyLoginStartRequest": {
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional account email for non-discoverable passkeys. Omit for\ndiscoverable (usernameless) passkey sign-in.",
+            "default": null
+          },
+          "organizationId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Sign in to this organization when the user belongs to it; otherwise\nthe first active organization.",
+            "default": null
+          }
+        }
+      },
+      "PasskeyLoginStartResponse": {
+        "type": "object",
+        "required": [
+          "challengeId",
+          "expiresAt",
+          "options"
+        ],
+        "properties": {
+          "challengeId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Server-side challenge identifier to echo back to `/login/finish`."
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "options": {
+            "type": "object",
+            "description": "W3C `PublicKeyCredentialRequestOptions` JSON."
+          }
+        }
+      },
+      "PasskeyRegisterFinishRequest": {
+        "type": "object",
+        "required": [
+          "clientDataJson",
+          "attestationObject"
+        ],
+        "properties": {
+          "attestationObject": {
+            "type": "string",
+            "description": "Base64url-encoded `response.attestationObject`."
+          },
+          "challengeId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Challenge identifier returned by `/auth/passkeys/register/start`.\nOptional: if omitted, matched by the challenge inside `clientDataJSON`."
+          },
+          "clientDataJson": {
+            "type": "string",
+            "description": "Base64url-encoded `response.clientDataJSON`."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional base64url credential ID (if supplied, verified against `authData`)."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-friendly passkey label (e.g. `\"MacBook Touch ID\"`)."
+          },
+          "transports": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional authenticator transports (`internal`, `hybrid`, `usb`, `nfc`, `ble`, `smart-card`)."
+          }
+        }
+      },
+      "PasskeyRegisterStartRequest": {
+        "type": "object",
+        "properties": {
+          "requireResidentKey": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Request a discoverable (resident) credential from the authenticator.\nDefaults to `false` (`residentKey: \"preferred\"`).",
+            "default": null
+          }
+        }
+      },
+      "PasskeyRegisterStartResponse": {
+        "type": "object",
+        "required": [
+          "challengeId",
+          "expiresAt",
+          "options"
+        ],
+        "properties": {
+          "challengeId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Server-side challenge identifier to echo back to `/register/finish`."
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "options": {
+            "type": "object",
+            "description": "W3C `PublicKeyCredentialCreationOptions` JSON."
+          }
+        }
+      },
+      "PasskeyView": {
+        "type": "object",
+        "required": [
+          "id",
+          "credentialId",
+          "algorithm",
+          "label",
+          "transports",
+          "backupEligible",
+          "backupState",
+          "createdAt"
+        ],
+        "properties": {
+          "algorithm": {
+            "type": "string",
+            "description": "COSE algorithm name (`ES256`, `EdDSA`, `RS256`)."
+          },
+          "backupEligible": {
+            "type": "boolean"
+          },
+          "backupState": {
+            "type": "boolean"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "credentialId": {
+            "type": "string",
+            "description": "Base64url-encoded authenticator credential ID."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "label": {
+            "type": "string"
+          },
+          "lastUsedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "transports": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "PasswordPolicySettings": {
+        "type": "object",
+        "description": "NIST SP 800-63B-4 password policy and breached-password defense.",
+        "properties": {
+          "blockCommonPasswords": {
+            "type": "boolean",
+            "description": "Reject passwords in the built-in commonly breached password blocklist\n(default `true`).",
+            "default": true
+          },
+          "hibpCheckEnabled": {
+            "type": "boolean",
+            "description": "Query the Have I Been Pwned k-anonymity range API (`/range/{prefix5}`\nwith `Add-Padding: true`) so breached passwords are refused without\never sending plaintext or full hashes (default `false`).",
+            "default": false
+          },
+          "maxLength": {
+            "type": "integer",
+            "description": "Maximum password length (64 to 1024 characters; default 128).",
+            "default": 128,
+            "minimum": 0
+          },
+          "minLength": {
+            "type": "integer",
+            "description": "Minimum password length (8 to 128 characters; default 8).",
+            "default": 8,
+            "minimum": 0
+          },
+          "minLengthWithoutMfa": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Optional stricter minimum length when MFA is not enabled on the account\n(e.g. `15` for NIST SP 800-63B-4 standalone single-factor passwords;\n8 to 128, or `null` to apply `minLength` uniformly).",
+            "default": null,
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "PendingApproval": {
         "type": "object",
         "description": "A request awaiting the current user.",
@@ -11889,6 +14243,132 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "SamlClientView": {
+        "type": "object",
+        "required": [
+          "id",
+          "organizationId",
+          "entityId",
+          "acsUrl",
+          "signResponse",
+          "signAssertion",
+          "nameIdFormat",
+          "enabled",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "acsUrl": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "nameIdFormat": {
+            "type": "string"
+          },
+          "organizationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "signAssertion": {
+            "type": "boolean"
+          },
+          "signResponse": {
+            "type": "boolean"
+          },
+          "sloUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "spX509CertPem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SamlProviderView": {
+        "type": "object",
+        "required": [
+          "id",
+          "organizationId",
+          "alias",
+          "displayName",
+          "entityId",
+          "ssoUrl",
+          "x509CertPem",
+          "nameIdFormat",
+          "wantAssertionsSigned",
+          "enabled",
+          "jitProvisioning",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "alias": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "jitProvisioning": {
+            "type": "boolean"
+          },
+          "nameIdFormat": {
+            "type": "string"
+          },
+          "organizationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "ssoUrl": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "wantAssertionsSigned": {
+            "type": "boolean"
+          },
+          "x509CertPem": {
+            "type": "string"
           }
         }
       },
@@ -13018,6 +15498,88 @@
           }
         }
       },
+      "UpdateIdentityProviderRequest": {
+        "type": "object",
+        "description": "Request body for replacing an upstream Identity Provider's configuration.",
+        "required": [
+          "clientId"
+        ],
+        "properties": {
+          "authorizationEndpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clientId": {
+            "type": "string"
+          },
+          "clientSecret": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Omit to keep the existing encrypted secret; pass `\"\"` to clear it; pass\na non-empty string to replace it."
+          },
+          "discover": {
+            "type": "boolean"
+          },
+          "displayName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "issuerUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "jitProvisioning": {
+            "type": "boolean"
+          },
+          "jwksUri": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "linkByVerifiedEmail": {
+            "type": "boolean"
+          },
+          "providerPreset": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scopes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "tokenEndpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "userinfoEndpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "UpdateOrganizationRequest": {
         "type": "object",
         "properties": {
@@ -13035,6 +15597,100 @@
             "description": "An IANA time zone name, e.g. `America/Sao_Paulo`."
           }
         }
+      },
+      "UpdateSamlClientRequest": {
+        "type": "object",
+        "required": [
+          "entityId",
+          "acsUrl"
+        ],
+        "properties": {
+          "acsUrl": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "nameIdFormat": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "signAssertion": {
+            "type": "boolean"
+          },
+          "signResponse": {
+            "type": "boolean"
+          },
+          "sloUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "spX509CertPem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpdateSamlProviderRequest": {
+        "type": "object",
+        "required": [
+          "displayName"
+        ],
+        "properties": {
+          "displayName": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "entityId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "jitProvisioning": {
+            "type": "boolean"
+          },
+          "metadataXml": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nameIdFormat": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ssoUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wantAssertionsSigned": {
+            "type": "boolean"
+          },
+          "x509CertPem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "UserCodeRateLimitDocument": {
         "type": "object",
@@ -13104,6 +15760,45 @@
             "format": "int32"
           }
         }
+      },
+      "WebAuthnSettings": {
+        "type": "object",
+        "description": "WebAuthn / Passkeys (FIDO2) relying party settings.",
+        "properties": {
+          "allowedOrigins": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Additional allowed WebAuthn origins (`scheme://host[:port]`) besides\nthe origin(s) derived from `issuer` and `publicUrl`.",
+            "default": []
+          },
+          "challengeTtlSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Lifetime of a WebAuthn registration or login challenge (30 to 600\nseconds).",
+            "default": 300
+          },
+          "requireUserVerification": {
+            "type": "boolean",
+            "description": "Require user verification (biometric / PIN) during registration and\nsign-in ceremonies.",
+            "default": false
+          },
+          "rpId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Relying Party ID (domain name, e.g. `auth.example.com`).\n`null`: derived from the configured `issuer` or `publicUrl` host.",
+            "default": null
+          },
+          "rpName": {
+            "type": "string",
+            "description": "Human-readable Relying Party display name shown by authenticators\n(1 to 120 characters).",
+            "default": "Hekatekey"
+          }
+        },
+        "additionalProperties": false
       }
     },
     "securitySchemes": {
@@ -13169,6 +15864,14 @@
     {
       "name": "shared-signals",
       "description": "OpenID Shared Signals Framework 1.0 transmitter: metadata, SET keys, the Stream Management API, poll delivery (RFC 8936), and stream and key administration"
+    },
+    {
+      "name": "broker",
+      "description": "Upstream OIDC Identity Brokering & Social Login: per-organization provider configuration and browser login/callback flows"
+    },
+    {
+      "name": "saml",
+      "description": "SAML 2.0 Web SSO: Service Provider (enterprise SSO broker), Identity Provider (signed assertions & metadata), and organization admin CRUD"
     }
   ]
 }

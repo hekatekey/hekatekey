@@ -1130,26 +1130,26 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
             </div>
           </div>
 
-          <!-- Tab 3: Zero-JS Hosted Login (Argon2id + TOTP MFA) -->
+          <!-- Tab 3: Zero-JS Hosted Login (Passkeys + OIDC/SAML SSO + TOTP) -->
           <div class="pv-panel" data-pv-panel="login" hidden>
             <div class="pv-auth-card">
               <div class="pv-auth-hd">
                 <span class="pv-auth-brand"><img src="logo-mark.svg" alt="" width="22" height="22" style="border-radius:4px;"> Acme Workspace</span>
-                <span class="pv-org-pill">Argon2id · TOTP MFA</span>
+                <span class="pv-org-pill">Passkeys · OIDC · SAML 2.0</span>
               </div>
-              <div style="font-size:13px;color:var(--pv-muted);">Sign in as a human sponsor to authorize agents and manage ceilings.</div>
+              <div style="font-size:13px;color:var(--pv-muted);">Sign in as a human sponsor with Passkeys (FIDO2), upstream OIDC/SAML SSO, or Argon2id + TOTP.</div>
               <div class="pv-field">
                 <label>Work email</label>
                 <div class="pv-input">ada@acme.com</div>
               </div>
-              <div class="pv-field">
-                <label>TOTP Authenticator (RFC 6238)</label>
-                <div class="pv-input">482 · 917</div>
+              <div class="pv-submit">Sign in with Passkey (WebAuthn)</div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                <div class="pv-ghost">Google / GitHub OIDC</div>
+                <div class="pv-ghost">Enterprise SAML 2.0</div>
               </div>
-              <div class="pv-submit">Sign in (Zero-JS Strict CSP)</div>
               <div style="display:flex;justify-content:space-between;font-family:var(--ty-font-mono);font-size:11px;color:var(--pv-muted);">
-                <span>POST /login · HttpOnly SameSite=Lax</span>
-                <span>Zero-JS · Strict CSP</span>
+                <span>POST /auth/passkeys/login/finish</span>
+                <span>Strict CSP · Zero-JS fallback</span>
               </div>
             </div>
           </div>
@@ -1207,7 +1207,7 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
       <div>
         <span class="eyebrow" data-i18n="pqc.eyebrow">Standards &amp; cryptographic moat · v0.2.1</span>
         <h2 style="margin:0 0 14px;font-size:clamp(26px,3vw,36px);line-height:1.14;letter-spacing:-0.02em;color:var(--ty-ink);" data-i18n="pqc.title">815/815 OIDF conformance and post-quantum crypto — zero legacy baggage.</h2>
-        <p style="margin:0;font-size:16px;line-height:1.65;color:var(--ty-ink-2);" data-i18n="pqc.lead">Unlike bolt-on agent wrappers, HekateKey is a complete, standards-verified identity server in one ~25 MB Rust binary over PostgreSQL — with Keycloak realm parity, FAPI 2.0, SCIM 2.0, CIBA/RAR, Vault/AWS KMS auto-unseal, and NIST FIPS 203/204 out of the box.</p>
+        <p style="margin:0;font-size:16px;line-height:1.65;color:var(--ty-ink-2);" data-i18n="pqc.lead">Unlike bolt-on agent wrappers, HekateKey is a complete, standards-verified identity server in one ~25 MB Rust binary over PostgreSQL — with WebAuthn Passkeys, OIDC Brokering, SAML 2.0, Keycloak parity, FAPI 2.0, SCIM 2.0, CIBA/RAR, OpenTelemetry OTLP, Prometheus /metrics, and NIST FIPS 203/204 out of the box.</p>
 
         <div class="reward-card">
           <h3 data-i18n="pqc.barTitle">CI-enforced cryptographic &amp; standards guarantees</h3>
@@ -1243,10 +1243,10 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
 
         <article class="layer-card">
           <div class="layer-card-top">
-            <h3 data-i18n="pqc.l3t">Custody: ML-KEM-768, Vault Transit &amp; AWS KMS</h3>
-            <span class="layer-mod" data-i18n="pqc.l3m">Sealed root key · Prometheus /metrics</span>
+            <h3 data-i18n="pqc.l3t">Custody &amp; Observability: ML-KEM-768, OpenTelemetry &amp; Helm</h3>
+            <span class="layer-mod" data-i18n="pqc.l3m">Sealed root key · OTLP · /metrics</span>
           </div>
-          <p data-i18n="pqc.l3d">Unseal via passphrase, Hybrid ML-KEM-768, Vault Transit, or AWS KMS. Native /metrics and Helm chart ready for Kubernetes.</p>
+          <p data-i18n="pqc.l3d">Hybrid ML-KEM-768 root-key sealing, NIST SP 800-63B-4 breached-password defense, W3C traceparent OTLP tracing, native Prometheus /metrics, and a hardened Helm chart for Kubernetes.</p>
         </article>
       </div>
     </div>
@@ -1877,19 +1877,19 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
         <div class="metric-sub">OIDC, FAPI 2.0, CIBA, SSF</div>
       </div>
       <div class="metric-item">
-        <div class="metric-num">1,060 / 1,060</div>
-        <div class="metric-label" data-i18n="m.c2">Automated workspace tests</div>
-        <div class="metric-sub">Real PostgreSQL + E2E suites</div>
+        <div class="metric-num">89.2%</div>
+        <div class="metric-label" data-i18n="m.c2">Measured Rust line coverage</div>
+        <div class="metric-sub">93.1% domain · 1,100+ E2E &amp; proptests</div>
       </div>
       <div class="metric-item">
         <div class="metric-num">$0</div>
         <div class="metric-label" data-i18n="m.c3">Per-agent / MAU tax (Apache-2.0)</div>
-        <div class="metric-sub">6 Rust crates + TS SDK</div>
+        <div class="metric-sub">Passkeys · OIDC · SAML · PQC</div>
       </div>
       <div class="metric-item">
         <div class="metric-num">0</div>
-        <div class="metric-label" data-i18n="m.c4">Shared secrets, timing CVEs &amp; unsafe Rust</div>
-        <div class="metric-sub">private_key_jwt + DPoP · 108k LOC Rust</div>
+        <div class="metric-label" data-i18n="m.c4">unsafe Rust, prod unwrap() &amp; timing CVEs</div>
+        <div class="metric-sub">forbid(unsafe_code) · aws-lc-rs</div>
       </div>
     </div>
   </section>
@@ -1910,7 +1910,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
               <button type="button" class="wb-tab" role="tab" aria-selected="false" data-cli="ts">TS / MCP SDK</button>
               <button type="button" class="wb-tab" role="tab" aria-selected="false" data-cli="axum">Rust (Axum)</button>
               <button type="button" class="wb-tab" role="tab" aria-selected="false" data-cli="deploy">Deploy / Helm</button>
-              <button type="button" class="wb-tab" role="tab" aria-selected="false" data-cli="kms">KMS &amp; PQC</button>
+              <button type="button" class="wb-tab" role="tab" aria-selected="false" data-cli="kms">OTel &amp; Config</button>
             </div>
             <button type="button" class="copy-btn" id="cliCopy" data-i18n="ui.copy">Copy</button>
           </div>
@@ -1927,7 +1927,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
           <div class="gtm-card">
             <span class="gtm-tag" data-i18n="gtm.ossTag">Open Source · Apache-2.0</span>
             <h3 data-i18n="gtm.ossTitle">Self-host the full engine</h3>
-            <p data-i18n="gtm.ossDesc">Unlimited AI agents, Keycloak realm parity, FAPI 2.0, SCIM 2.0, CIBA/RAR, SSF/CAEP, and post-quantum crypto in one Rust binary over your PostgreSQL.</p>
+            <p data-i18n="gtm.ossDesc">Unlimited AI agents, Passkeys (FIDO2), OIDC Brokering, SAML 2.0, Keycloak parity, FAPI 2.0, SCIM 2.0, CIBA/RAR, OpenTelemetry OTLP, /metrics, and post-quantum crypto in one Rust binary over PostgreSQL.</p>
             <a class="gtm-cta" href="docs.html" data-i18n="gtm.ossCta">Read full documentation →</a>
           </div>
           <div class="gtm-card ent">
@@ -1955,9 +1955,9 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
             <span class="spec-path">WebCrypto Token Verifier</span>
             <span class="spec-desc">Sign/Verify ES256/RS256 &amp; AKP</span>
           </a>
-          <a class="spec-link-row" href="https://glama.ai/mcp/servers/hekatekey/hekatekey-mcp" target="_blank" rel="noopener">
-            <span class="spec-path">Official MCP Server (Glama.ai)</span>
-            <span class="spec-desc">hekatekey-mcp v0.2.2 · GHCR &amp; stdio</span>
+          <a class="spec-link-row" href="https://registry.modelcontextprotocol.io/v0/servers?search=hekatekey" target="_blank" rel="noopener">
+            <span class="spec-path">Official MCP Registry &amp; Glama.ai</span>
+            <span class="spec-desc">io.github.hekatekey/hekatekey-mcp v0.2.3</span>
           </a>
           <a class="spec-link-row" href="openapi.json" target="_blank" rel="noopener">
             <span class="spec-path">openapi.json (v0.2.1)</span>
@@ -2020,11 +2020,11 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
 
   var CLI_SNIPPETS = {
     agent: '# 1. Register an AI agent with a human sponsor & hard ceilings (public keys only)\ncurl -sX POST https://auth.acme.com/organizations/current/agents \\\n  -H "Cookie: hekatekey_session=$SESSION" \\\n  -H "Content-Type: application/json" -d \'{\n    "name": "refund-subagent",\n    "sponsorUserId": "0192f000-7000-8000-ada",\n    "scopes": ["invoices:read", "refunds:create"],\n    "resources": ["https://mcp.acme.com/billing"],\n    "mayActFor": "sponsor",\n    "dpopBoundAccessTokens": true,\n    "jwks": { "keys": [{ "kty": "EC", "crv": "P-256", "x": "...", "y": "..." }] }\n  }\'\n\n# 2. RFC 8693 delegated token exchange (narrows scope & records nested act chain)\ncurl -sX POST https://auth.acme.com/oauth/token \\\n  -H "DPoP: $DPOP_PROOF_JWT" \\\n  -d "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \\\n  -d "client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer" \\\n  -d "client_assertion=$PRIVATE_KEY_JWT" \\\n  -d "subject_token=$USER_OR_PARENT_TOKEN" \\\n  -d "subject_token_type=urn:ietf:params:oauth:token-type:access_token" \\\n  -d "resource=https://mcp.acme.com/billing" \\\n  -d "scope=invoices:read"\n\n# 3. Instant one-way kill switch -> 200 OK (status: "disabled") + CAEP/RISC SSF\ncurl -sX POST https://auth.acme.com/organizations/current/agents/$AGENT_ID/disable \\\n  -H "Cookie: hekatekey_session=$SESSION" \\\n  -H "Content-Type: application/json" \\\n  -d \'{"reason":"anomalous refund volume"}\'',
-    mcp: '# Official HekateKey MCP Server (v0.2.2) — live on Glama.ai & GHCR\n# Manage AI agents, inspect RFC 8693 delegations, and trigger the Kill Switch from Claude/Cursor\ndocker run --rm -i \\\n  -e HEKATEKEY_URL=https://auth.acme.com \\\n  -e HEKATEKEY_API_KEY=$HEKATEKEY_API_KEY \\\n  ghcr.io/hekatekey/hekatekey-mcp:0.2.2\n\n# Or add to claude_desktop_config.json / Cursor MCP settings:\n# {\n#   "mcpServers": {\n#     "hekatekey": {\n#       "command": "npx",\n#       "args": ["-y", "github:hekatekey/hekatekey-mcp"],\n#       "env": { "HEKATEKEY_URL": "https://auth.acme.com", "HEKATEKEY_API_KEY": "..." }\n#     }\n#   }\n# }',
+    mcp: '# Official HekateKey MCP Server (v0.2.3) — Official MCP Registry, Glama.ai & GHCR\n# Manage AI agents, inspect RFC 8693 delegations, and trigger the Kill Switch from Claude/Cursor\ndocker run --rm -i \\\n  -e HEKATEKEY_URL=https://auth.acme.com \\\n  -e HEKATEKEY_API_KEY=$HEKATEKEY_API_KEY \\\n  ghcr.io/hekatekey/hekatekey-mcp:0.2.3\n\n# Or add to claude_desktop_config.json / Cursor MCP settings:\n# {\n#   "mcpServers": {\n#     "hekatekey": {\n#       "command": "npx",\n#       "args": ["-y", "github:hekatekey/hekatekey-mcp"],\n#       "env": { "HEKATEKEY_URL": "https://auth.acme.com", "HEKATEKEY_API_KEY": "..." }\n#     }\n#   }\n# }',
     ts: '// Zero-dependency TypeScript / Node 20+ SDK for MCP Servers & APIs\n// WebCrypto offline verification: ES256/ES384/RS256/PS256/EdDSA + DPoP + mTLS + act chain\nimport { HekateKeyResourceServer } from "@hekatekey/resource";\n\nconst rs = new HekateKeyResourceServer({\n  issuer: "https://auth.acme.com",\n  audience: "https://mcp.acme.com/billing",\n  requireDpop: true,\n});\n\nconst auth = await rs.authenticateRequest({\n  authorization: req.headers.authorization,\n  dpop: req.headers.dpop,\n  method: req.method,\n  url: req.url,\n  requiredScopes: ["invoices:read"],\n});\n\n// Always know BOTH the human authorizer and the acting agent chain:\nconsole.log(auth.sub, auth.claims.act);',
     axum: '// Cargo.toml: hekatekey-resource = "0.2" (offline ES256 + ML-DSA-65/87 + DPoP + RFC 9728)\nuse std::sync::Arc;\nuse axum::{routing::post, Router};\nuse hekatekey_resource::{DpopMode, ResourceServer, ResourceServerConfig};\nuse hekatekey_resource::axum::{metadata_router, ResourceLayer, Token};\n\nlet mut config = ResourceServerConfig::new(\n    "https://mcp.acme.com/billing",\n    "https://auth.acme.com",\n);\nconfig.dpop = DpopMode::Required;\nlet rs = Arc::new(ResourceServer::new(config)?);\n\nlet app = Router::new()\n    .route("/mcp", post(mcp_handler))\n    .layer(ResourceLayer::new(Arc::clone(&rs)).require_scopes(&["invoices:read"]))\n    .merge(metadata_router(rs)); // RFC 9728 Protected Resource Metadata for MCP clients\n\nasync fn mcp_handler(Token(auth): Token) -> String {\n    format!("human={} actor={:?}", auth.token.sub, auth.token.current_actor())\n}',
     deploy: '# Run locally in 60 seconds\ncargo install hekatekey\ncreatedb hekatekey\necho \'database_url = "postgres://localhost/hekatekey"\' > hekatekey.toml\nhekatekey init --hybrid-mlkem768\nhekatekey serve --bind 127.0.0.1:8080\n\n# Or deploy multi-arch GHCR image to Kubernetes via Helm\ndocker pull ghcr.io/hekatekey/hekatekey:0.2.1\nhelm install hekatekey ./deploy/helm/hekatekey \\\n  --set configSecretName=hekatekey-config \\\n  --set metrics.scrape=true',
-    kms: '# hekatekey.toml — zero env vars, auto-unseal via AWS KMS or Vault Transit\ndatabase_url = "postgres://hekatekey@db.internal/hekatekey?sslmode=verify-full"\n\n[unseal.aws_kms]\nregion = "us-east-1"\nkey_id = "alias/hekatekey-root"\ncredentials_file = "/run/secrets/aws-kms.toml"\n\n# Or HashiCorp Vault Transit:\n# [unseal.vault_transit]\n# address = "https://vault.internal:8200"\n# key_name = "hekatekey-root"\n# token_file = "/run/secrets/vault-token"'
+    kms: '# hekatekey.toml — zero runtime env vars (PG* and OTEL_* cleared at boot)\ndatabase_url = "postgres://hekatekey@db.internal/hekatekey?sslmode=verify-full"\n\n[telemetry]\notlp_endpoint = "https://otel-collector.internal:4318/v1/traces"\nservice_name = "hekatekey-prod"\nsample_ratio = 1.0\nmetrics_enabled = true   # exposes OpenMetrics /metrics + W3C traceparent\n\n# Unseal root key via Hybrid ML-KEM-768 passphrase file at boot:\n# hekatekey serve --bind 0.0.0.0:8080 --log-format json --unseal-passphrase-file /run/secrets/unseal'
   };
   var CLI_LANG = { agent: 'bash', mcp: 'bash', ts: 'rust', axum: 'rust', deploy: 'bash', kms: 'toml' };
 
