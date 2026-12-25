@@ -60,6 +60,16 @@ impl AuthorizationCodeStore for DynamoAuthorizationStore {
             };
             let mut code = code_from(&item)?;
             if code.consumed_at.is_some() {
+                // Written before `issued` is read, as record_issued writes
+                // before it reads this: one of the two sees the other.
+                let replayed = Expr::new("SET replayed_at = if_not_exists(replayed_at, :now)")
+                    .value(":now", now);
+                self.table
+                    .update(code_key(code_hash), replayed, Some(Expr::exists()))
+                    .await?;
+                let Some(item) = self.table.get(code_key(code_hash)).await? else {
+                    return Ok(CodeRedemption::Unknown);
+                };
                 return Ok(CodeRedemption::AlreadyUsed {
                     code,
                     issued: IssuedFromCode {
@@ -79,7 +89,7 @@ impl AuthorizationCodeStore for DynamoAuthorizationStore {
         }
     }
 
-    async fn record_issued(&self, code_hash: &str, issued: &IssuedFromCode) -> Result<(), Error> {
+    async fn record_issued(&self, code_hash: &str, issued: &IssuedFromCode) -> Result<bool, Error> {
         let mut set = Vec::new();
         let mut remove = Vec::new();
         let mut present = |name: &'static str, value: bool| match value {
@@ -112,7 +122,11 @@ impl AuthorizationCodeStore for DynamoAuthorizationStore {
         self.table
             .update(code_key(code_hash), update, Some(Expr::exists()))
             .await?;
-        Ok(())
+        let item = self.table.get(code_key(code_hash)).await?;
+        Ok(match item {
+            Some(item) => item.opt_time("replayed_at")?.is_some(),
+            None => false,
+        })
     }
 
     /// DynamoDB deletes them.

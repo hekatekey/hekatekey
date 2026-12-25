@@ -95,11 +95,13 @@ impl AuthorizationCodeStore for PgAuthorizationStore {
             return Ok(CodeRedemption::Redeemed(code_from_row(&row)?));
         }
         let Some(row) = sqlx::query(
-            "SELECT grant_data, expires_at, consumed_at, family_id, access_token_jti, \
-                    access_token_expires_at \
-             FROM hekatekey_authorization_codes WHERE code_hash = $1",
+            "UPDATE hekatekey_authorization_codes \
+             SET replayed_at = COALESCE(replayed_at, $2) WHERE code_hash = $1 \
+             RETURNING grant_data, expires_at, consumed_at, family_id, access_token_jti, \
+                       access_token_expires_at",
         )
         .bind(code_hash)
+        .bind(now)
         .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?
@@ -113,20 +115,20 @@ impl AuthorizationCodeStore for PgAuthorizationStore {
     }
 
     #[tracing::instrument(skip_all)]
-    async fn record_issued(&self, code_hash: &str, issued: &IssuedFromCode) -> Result<(), Error> {
-        sqlx::query(
+    async fn record_issued(&self, code_hash: &str, issued: &IssuedFromCode) -> Result<bool, Error> {
+        let replayed = sqlx::query_scalar(
             "UPDATE hekatekey_authorization_codes \
              SET family_id = $2, access_token_jti = $3, access_token_expires_at = $4 \
-             WHERE code_hash = $1",
+             WHERE code_hash = $1 RETURNING replayed_at IS NOT NULL",
         )
         .bind(code_hash)
         .bind(issued.family_id)
         .bind(issued.access_token_jti)
         .bind(issued.access_token_expires_at)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(())
+        Ok(replayed.unwrap_or(false))
     }
 
     #[tracing::instrument(skip(self))]

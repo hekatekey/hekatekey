@@ -122,12 +122,45 @@ pub async fn an_authorization_code_is_redeemed_once(stores: &Stores) {
         access_token_jti: Some(Uuid::now_v7()),
         access_token_expires_at: Some(at),
     };
-    store.record_issued("hash", &issued).await.unwrap();
-    store.record_issued("other", &issued).await.unwrap();
+    // The second redemption above came before there was anything to revoke:
+    // the record says so.
+    assert!(store.record_issued("hash", &issued).await.unwrap());
+    assert!(!store.record_issued("other", &issued).await.unwrap());
     assert_eq!(redeem("hash").await.unwrap(), used(issued));
     let nothing = IssuedFromCode::default();
     store.record_issued("hash", &nothing).await.unwrap();
     assert_eq!(redeem("hash").await.unwrap(), used(nothing));
+}
+
+pub async fn a_code_and_its_replay_never_miss_each_other(stores: &Stores) {
+    let store = &stores.authorization;
+    let (org, user) = account(stores).await;
+    let at = now();
+    for round in 0..10 {
+        let hash = format!("hash-{round}");
+        store.create_code(&code(&hash, org, user)).await.unwrap();
+        let first = store.redeem_code(&hash, at).await.unwrap();
+        assert!(matches!(first, CodeRedemption::Redeemed(_)), "{first:?}");
+        let issued = IssuedFromCode {
+            family_id: Some(Uuid::now_v7()),
+            access_token_jti: Some(Uuid::now_v7()),
+            access_token_expires_at: Some(at),
+        };
+        let (replay, replayed) = tokio::join!(
+            store.redeem_code(&hash, at),
+            store.record_issued(&hash, &issued)
+        );
+        let CodeRedemption::AlreadyUsed { issued: seen, .. } = replay.unwrap() else {
+            panic!("a used code was redeemed again");
+        };
+        assert!(replayed.unwrap() || seen == issued, "round {round}");
+    }
+
+    // With no replay, there is nothing to report.
+    store.create_code(&code("once", org, user)).await.unwrap();
+    store.redeem_code("once", at).await.unwrap();
+    let nothing = IssuedFromCode::default();
+    assert!(!store.record_issued("once", &nothing).await.unwrap());
 }
 
 pub async fn consent_accumulates_scopes_until_it_is_revoked(stores: &Stores) {
