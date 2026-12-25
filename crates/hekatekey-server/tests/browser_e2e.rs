@@ -151,8 +151,27 @@ impl Chrome {
             .unwrap_or_default()
     }
 
+    /// Click `selector` on the current document. A navigation can replace the
+    /// document between finding the element and reaching it; Chrome then
+    /// answers that the node is gone, before any click, and it is found again.
+    async fn press(&self, selector: &str) -> chromiumoxide::Element {
+        let mut attempts = 0;
+        loop {
+            let pressed = match self.page.find_element(selector).await {
+                Ok(element) => element.click().await.map(|_| ()).map(|()| element),
+                Err(e) => Err(e),
+            };
+            match pressed {
+                Ok(element) => return element,
+                Err(e) if attempts == 50 => panic!("pressing {selector}: {e}"),
+                Err(_) => attempts += 1,
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     async fn fill(&self, selector: &str, value: &str) {
-        let field = self.page.find_element(selector).await.unwrap();
+        let field = self.press(selector).await;
         // Clear what the page prefilled (the email after a failed sign-in).
         self.page
             .evaluate(format!(
@@ -161,17 +180,11 @@ impl Chrome {
             ))
             .await
             .unwrap();
-        field.click().await.unwrap().type_str(value).await.unwrap();
+        field.type_str(value).await.unwrap();
     }
 
     async fn click(&self, selector: &str) {
-        self.page
-            .find_element(selector)
-            .await
-            .unwrap()
-            .click()
-            .await
-            .unwrap();
+        self.press(selector).await;
         // Let the navigation the click started finish.
         let _ =
             tokio::time::timeout(Duration::from_secs(10), self.page.wait_for_navigation()).await;
