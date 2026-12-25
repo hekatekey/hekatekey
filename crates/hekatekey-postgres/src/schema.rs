@@ -1104,6 +1104,55 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
             "applied schema migration"
         );
     }
+
+    // Idempotent data backfill: if a legacy `tokens.resources` setting document
+    // was restored or written after `0005_fapi` was already recorded, promote
+    // its entries into `hekatekey_resources` and strip the obsolete key.
+    backfill_legacy_resources(conn).await?;
+    Ok(())
+}
+
+async fn backfill_legacy_resources(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    let has_legacy: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+             SELECT 1 FROM hekatekey_settings \
+             WHERE id = 'global' \
+               AND jsonb_typeof(document -> 'tokens') = 'object' \
+               AND (document -> 'tokens') ? 'resources' \
+         )",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if !has_legacy {
+        return Ok(());
+    }
+
+    let mut tx = conn.begin().await?;
+    sqlx::query(
+        "INSERT INTO hekatekey_resources (resource_id, resource, org_id, name, created_at) \
+         SELECT gen_random_uuid(), entry.value, NULL, left(entry.value, 120), now() \
+         FROM hekatekey_settings AS s \
+         CROSS JOIN LATERAL jsonb_array_elements_text( \
+             CASE WHEN jsonb_typeof(s.document -> 'tokens' -> 'resources') = 'array' \
+                  THEN s.document -> 'tokens' -> 'resources' \
+                  ELSE '[]'::jsonb END \
+         ) AS entry(value) \
+         WHERE s.id = 'global' \
+         ON CONFLICT DO NOTHING",
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE hekatekey_settings \
+         SET document = document #- '{tokens,resources}', version = version + 1, updated_at = now() \
+         WHERE id = 'global' AND jsonb_typeof(document -> 'tokens') = 'object' \
+           AND (document -> 'tokens') ? 'resources'",
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
     Ok(())
 }
 
