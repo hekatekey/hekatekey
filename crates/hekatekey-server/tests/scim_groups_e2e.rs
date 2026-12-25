@@ -284,7 +284,7 @@ async fn groups_created_outside_scim_are_visible_and_sub_groups_protect_their_pa
             .bind(org)
             .bind(name)
             .bind(parent_id)
-            .execute(scim.app.state.pool())
+            .execute(&scim.pool)
             .await
             .unwrap();
     }

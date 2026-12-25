@@ -802,6 +802,45 @@ pub trait ScimStorage: ScimStore + ScimTokenStore {}
 
 impl<T: ScimStore + ScimTokenStore> ScimStorage for T {}
 
+/// Connection-pool utilization snapshot reported by pooled storage backends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PoolStats {
+    pub active: u32,
+    pub idle: u32,
+}
+
+/// Backend health probe and optional connection-pool diagnostics.
+#[async_trait]
+pub trait StorageDiagnostics: Send + Sync {
+    async fn ping(&self) -> Result<(), Error>;
+    fn pool_stats(&self) -> Option<PoolStats> {
+        None
+    }
+}
+
+/// Summary of one expired-row garbage-collection pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    pub total_deleted: u64,
+}
+
+/// Unified background TTL / garbage-collection port for expired ephemeral records.
+#[async_trait]
+pub trait StoragePruner: Send + Sync {
+    async fn prune_expired(&self, now: DateTime<Utc>) -> Result<PruneReport, Error>;
+}
+
+/// Default no-op [`StoragePruner`] for backends with native TTL (e.g. DynamoDB).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopPruner;
+
+#[async_trait]
+impl StoragePruner for NoopPruner {
+    async fn prune_expired(&self, _now: DateTime<Utc>) -> Result<PruneReport, Error> {
+        Ok(PruneReport::default())
+    }
+}
+
 /// One backend: every store a server needs. Each backend crate builds its
 /// own (`hekatekey_postgres::storage`). Cheap to clone.
 #[derive(Clone)]
@@ -888,6 +927,10 @@ pub struct Storage {
     pub saml: Arc<dyn SamlStorage>,
     /// The Keycloak-compatible surface; its routes exist only when it does.
     pub keycloak: Option<Arc<dyn KeycloakStore>>,
+    /// Backend health probe and optional connection-pool diagnostics.
+    pub diagnostics: Arc<dyn StorageDiagnostics>,
+    /// Unified background TTL / expired-row pruner.
+    pub pruner: Arc<dyn StoragePruner>,
 }
 
 impl std::fmt::Debug for Storage {

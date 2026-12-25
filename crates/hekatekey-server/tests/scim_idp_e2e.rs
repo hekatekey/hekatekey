@@ -105,7 +105,7 @@ async fn an_entra_id_provisioning_cycle() {
     let email: String =
         sqlx::query_scalar("SELECT email FROM hekatekey_users WHERE user_id = $1::uuid")
             .bind(&id)
-            .fetch_one(scim.app.state.pool())
+            .fetch_one(&scim.pool)
             .await
             .unwrap();
     assert_eq!(email, "patricia.doe@contoso.example");

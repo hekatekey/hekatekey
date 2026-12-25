@@ -10,13 +10,16 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use axum::Router;
 use hekatekey_identity::seal::PassphraseKeyProvider;
+use hekatekey_identity::storage::StorageDiagnostics;
 use hekatekey_server::setup::{self, NotReady};
 use hekatekey_server::HekatekeyState;
-use sqlx::PgPool;
 
 use super::{bind, serve_http, Shutdown};
 use crate::cli::ServeArgs;
 use crate::config::{connect, database_url, read_secret_file, relative_to_config, ConfigFile};
+
+/// Interval between background TTL garbage-collection passes.
+const PRUNE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 pub async fn serve(
     args: ServeArgs,
@@ -57,7 +60,7 @@ pub async fn serve(
         .telemetry
         .as_ref()
         .is_none_or(|t| t.metrics_enabled());
-    let mut state = HekatekeyState::new(pool.clone()).with_metrics_enabled(metrics_enabled);
+    let mut state = HekatekeyState::new(pool).with_metrics_enabled(metrics_enabled);
     if let Some(tls) = &tls {
         state = state.with_client_cas(tls.client_cas().clone());
     }
@@ -107,18 +110,22 @@ pub async fn serve(
         ),
     }
 
+    let shutdown = Shutdown::on_signal();
+
     // Delivers Shared Signals events (a no-op pass while the transmitter is off).
     let _ssf_worker = state.spawn_ssf_worker();
     // Sends back-channel logouts for sessions that ended, however they ended.
     let _logout_worker = state.spawn_logout_worker();
+    // Periodically prunes expired ephemeral rows; exits cleanly on shutdown.
+    let prune_worker = spawn_prune_worker(state.clone(), shutdown.clone());
 
-    let health = health_router(pool).layer(axum::middleware::from_fn_with_state(
-        state.clone(),
-        hekatekey_server::telemetry::middleware,
-    ));
+    let health =
+        health_router(state.diagnostics().clone()).layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            hekatekey_server::telemetry::middleware,
+        ));
     let app = hekatekey_server::router(state).merge(health);
 
-    let shutdown = Shutdown::on_signal();
     let listener = bind(args.bind).await?;
     tracing::info!(
         address = %args.bind,
@@ -131,8 +138,47 @@ pub async fn serve(
             .is_some(),
         "hekatekey listening"
     );
-    listen(listener, app, tls, shutdown).await?;
+    let serve_result = listen(listener, app, tls, shutdown).await;
+    if serve_result.is_err() {
+        prune_worker.abort();
+    }
+    let _ = prune_worker.await;
+    serve_result?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn spawn_prune_worker(
+    state: HekatekeyState,
+    mut shutdown: Shutdown,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(PRUNE_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip the immediate startup tick so boot does not contend with
+        // initial readiness probes.
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown.wait() => {
+                    tracing::info!("storage prune worker shutting down");
+                    break;
+                }
+                _ = interval.tick() => {
+                    match state.prune_expired_once().await {
+                        Ok(report) => {
+                            tracing::info!(
+                                total_deleted = report.total_deleted,
+                                "storage ttl prune pass completed"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "storage ttl prune pass failed");
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 async fn listen(
@@ -151,16 +197,16 @@ async fn listen(
     }
 }
 
-fn health_router(pool: PgPool) -> Router {
+fn health_router(diagnostics: Arc<dyn StorageDiagnostics>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/readyz", get(readyz))
-        .with_state(pool)
+        .with_state(diagnostics)
 }
 
-async fn readyz(State(pool): State<PgPool>) -> StatusCode {
-    match sqlx::query("SELECT 1").execute(&pool).await {
-        Ok(_) => StatusCode::OK,
+async fn readyz(State(diagnostics): State<Arc<dyn StorageDiagnostics>>) -> StatusCode {
+    match diagnostics.ping().await {
+        Ok(()) => StatusCode::OK,
         Err(e) => {
             tracing::warn!(error = %e, "readiness check failed");
             StatusCode::SERVICE_UNAVAILABLE

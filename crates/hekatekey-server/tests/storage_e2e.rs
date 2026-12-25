@@ -1,8 +1,6 @@
 //! The server over a `Storage` alone, as it runs on a backend that is not
-//! PostgreSQL: `HekatekeyState::with_storage` has no pool to fall back on,
-//! so a route that still needs one fails here.
-
-use std::panic::{catch_unwind, AssertUnwindSafe};
+//! PostgreSQL: `HekatekeyState` holds only storage port traits, never a raw
+//! `PgPool`.
 
 use hekatekey_identity::seal::RootKey;
 use hekatekey_server::testing::{isolated_pool, serve, spawn};
@@ -20,8 +18,8 @@ async fn a_state_built_from_storage_serves_accounts_and_tokens_without_a_pool() 
     let refresh = std::time::Duration::ZERO;
     let state = HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()))
         .with_settings_refresh(refresh);
-    assert!(state.postgres_pool().is_none());
-    assert!(catch_unwind(AssertUnwindSafe(|| state.pool().clone())).is_err());
+    state.diagnostics().ping().await.unwrap();
+    assert!(state.diagnostics().pool_stats().is_some());
     state.install_root_key(&RootKey::generate());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

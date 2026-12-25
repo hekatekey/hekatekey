@@ -47,11 +47,14 @@ pub mod telemetry;
 pub mod testing;
 pub mod ui;
 
+use std::time::Duration;
+
 use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use serde::Serialize;
+use tower_http::timeout::TimeoutLayer;
 use utoipa::{OpenApi, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -62,6 +65,9 @@ pub use state::{HekatekeyState, RootKeyConsumer, UnsealError};
 /// Largest request body accepted. Every route here takes a small JSON or
 /// form body; nothing legitimate comes close.
 const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+
+/// Global per-request wall-clock timeout applied across the HTTP router.
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// OpenAPI metadata — the paths and schemas come from each handler's
 /// `#[utoipa::path(...)]` attribute, collected by `routes!(...)` in
@@ -492,6 +498,12 @@ pub fn router_with(state: HekatekeyState, extra: OpenApiRouter<HekatekeyState>) 
     let api = api
         // Path-appended metadata for an issuer with a path, else 404.
         .fallback(oauth::discovery::fallback)
+        // Global request timeout so no stalled handler or slow downstream call
+        // can tie up a connection indefinitely.
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            HTTP_REQUEST_TIMEOUT,
+        ))
         // CORS for the metadata, the JWKS and the endpoints browser-based
         // clients call; outermost, so preflights reach it (see `cors`).
         .layer(axum::middleware::from_fn_with_state(

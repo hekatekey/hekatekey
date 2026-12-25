@@ -65,7 +65,39 @@ pub fn storage(pool: PgPool) -> Storage {
         settings: Arc::new(PgSettingsStore::new(pool.clone())),
         seal: Arc::new(PgSealStore::new(pool.clone())),
         saml: Arc::new(PgSamlStore::new(pool.clone())),
-        keycloak: Some(Arc::new(PgKeycloakStore::new(pool))),
+        keycloak: Some(Arc::new(PgKeycloakStore::new(pool.clone()))),
+        diagnostics: Arc::new(PgDiagnostics::new(pool.clone())),
+        pruner: Arc::new(PgPruner::new(pool)),
+    }
+}
+
+/// PostgreSQL health probe and connection-pool diagnostics.
+#[derive(Clone, Debug)]
+pub struct PgDiagnostics {
+    pool: PgPool,
+}
+
+impl PgDiagnostics {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl StorageDiagnostics for PgDiagnostics {
+    async fn ping(&self) -> Result<(), Error> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| Error::Database(e.to_string()))
+    }
+
+    fn pool_stats(&self) -> Option<PoolStats> {
+        let total = self.pool.size();
+        let idle = u32::try_from(self.pool.num_idle()).unwrap_or(u32::MAX);
+        let active = total.saturating_sub(idle);
+        Some(PoolStats { active, idle })
     }
 }
 

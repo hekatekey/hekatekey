@@ -14,9 +14,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use hekatekey_identity::seal::RootKey;
 use hekatekey_identity::security_event::{SecurityEvent, SecurityEventSink};
-use hekatekey_identity::signing_key::{
-    open_signer, KeyEncryptionKeyRing, SigningAlgorithm, SigningKeyStore,
-};
+use hekatekey_identity::signing_key::{open_signer, KeyEncryptionKeyRing, SigningAlgorithm};
 use hekatekey_server::HekatekeyState;
 use serde_json::{json, Value};
 use testing::oidc::*;
@@ -302,8 +300,14 @@ async fn sign_as_server(
     alg: SigningAlgorithm,
     claims: &Value,
 ) -> String {
-    let store = hekatekey_postgres::PgSigningKeyStore::new(app.state.pool().clone());
-    let (key, sealed) = store.active_key_material(alg).await.unwrap().unwrap();
+    let (key, sealed) = app
+        .state
+        .storage()
+        .signing_keys
+        .active_key_material(alg)
+        .await
+        .unwrap()
+        .unwrap();
     let signer = open_signer(
         &KeyEncryptionKeyRing::new(root.key_encryption_key()),
         &key,

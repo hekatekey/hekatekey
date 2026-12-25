@@ -203,7 +203,7 @@ async fn unauthenticated_expired_and_revoked_credentials_get_401_with_a_challeng
     assert_eq!(send(short.get(scim.url("/Users"))).await.status, 200);
     sqlx::query("UPDATE hekatekey_scim_tokens SET expires_at = now() - interval '1 second' WHERE token_id = $1::uuid")
         .bind(minted["tokenId"].as_str().unwrap())
-        .execute(scim.app.state.pool())
+        .execute(&scim.pool)
         .await
         .unwrap();
     send(short.get(scim.url("/Users")))

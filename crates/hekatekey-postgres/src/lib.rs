@@ -68,6 +68,7 @@ pub mod password_reset_store;
 pub mod permission;
 mod ports;
 pub mod provision;
+pub mod prune;
 pub mod rate_limit_store;
 pub mod refresh_token_store;
 pub mod saml_store;
@@ -110,8 +111,9 @@ pub use oidc_store::{InteractionRow, PgOidcStore, SessionAuthentication, StoredC
 pub use par_store::PgPushedRequestStore;
 pub use password_reset_store::PgPasswordResetStore;
 pub use permission::PgPermissionCatalog;
-pub use ports::storage;
+pub use ports::{storage, PgDiagnostics};
 pub use provision::{NewAccount, PgProvisioner};
+pub use prune::PgPruner;
 pub use rate_limit_store::PgRateLimitStore;
 pub use refresh_token_store::{InspectedRefreshToken, PgRefreshTokenStore};
 pub use saml_store::PgSamlStore;

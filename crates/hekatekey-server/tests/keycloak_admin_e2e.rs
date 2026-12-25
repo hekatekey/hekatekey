@@ -43,8 +43,8 @@ async fn password_grant(app: &App, username: &str, password: &str) -> Resp {
 /// admin-cli. Returns a client sending its bearer token.
 async fn operator(app: &App) -> reqwest::Client {
     let (_, me) = signup(app, "ops@example.com", "Platform").await;
-    use hekatekey_identity::admin::UserAdminStore as _;
-    hekatekey_postgres::PgAdminStore::new(app.state.pool().clone())
+    let admin = &app.state.storage().admin;
+    admin
         .grant_platform_admin(me["user"]["userId"].as_str().unwrap().parse().unwrap())
         .await
         .unwrap();

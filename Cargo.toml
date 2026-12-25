@@ -48,7 +48,7 @@ hekatekey-server = { path = "crates/hekatekey-server", version = "0.2.1" }
 hekatekey-resource = { path = "crates/hekatekey-resource", version = "0.2.1" }
 
 axum = "0.8"
-tower-http = { version = "0.6", features = ["trace"] }
+tower-http = { version = "0.6", features = ["trace", "timeout"] }
 utoipa = { version = "5", features = ["uuid", "chrono"] }
 utoipa-axum = "0.2"
 tokio = { version = "1", features = ["full"] }
