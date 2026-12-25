@@ -60,3 +60,30 @@ Create the name of the service account to use.
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
 {{- end }}
+
+{{/*
+Name of the headless Service used for direct per-pod addressing (e.g. unseal).
+*/}}
+{{- define "hekatekey.headlessServiceName" -}}
+{{- printf "%s-headless" (include "hekatekey.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/*
+Protocol scheme spoken by the Hekatekey listener (`https` when native TLS is
+enabled via `server.tls.secretName`, otherwise `http`).
+*/}}
+{{- define "hekatekey.scheme" -}}
+{{- if .Values.server.tls.secretName -}}https{{- else -}}http{{- end -}}
+{{- end }}
+
+{{/*
+Render a liveness/readiness probe, defaulting `httpGet.scheme` to `HTTPS`
+whenever native TLS is enabled and the caller has not set an explicit scheme.
+*/}}
+{{- define "hekatekey.renderProbe" -}}
+{{- $probe := deepCopy .probe -}}
+{{- if and .tlsEnabled (hasKey $probe "httpGet") (not (hasKey $probe.httpGet "scheme")) -}}
+{{- $_ := set $probe.httpGet "scheme" "HTTPS" -}}
+{{- end -}}
+{{- toYaml $probe -}}
+{{- end }}

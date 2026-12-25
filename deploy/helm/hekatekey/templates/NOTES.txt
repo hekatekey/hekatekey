@@ -1,20 +1,35 @@
+{{- $scheme := include "hekatekey.scheme" . -}}
 Hekatekey {{ .Chart.AppVersion }} has been deployed!
 
 1. Ensure the database was initialized once with `hekatekey init` before serving traffic.
 2. Verify the pods are ready:
    kubectl --namespace {{ .Release.Namespace }} get pods -l "app.kubernetes.io/name={{ include "hekatekey.name" . }},app.kubernetes.io/instance={{ .Release.Name }}"
 
-3. Health & readiness endpoints:
+3. Health & readiness endpoints ({{ upper $scheme }}):
    - Liveness:  GET /healthz
-   - Readiness: GET /readyz
+   - Readiness: GET /readyz (returns 503 while sealed or if PostgreSQL is unreachable)
 {{- if or .Values.metrics.scrape .Values.metrics.serviceMonitor.enabled }}
    - Metrics:   GET {{ .Values.metrics.path }}
 {{- end }}
 
 {{- if not .Values.unsealSecretName }}
 
-NOTE: `unsealSecretName` is not set. Pods start sealed and return 503 on
-signing-key routes until an operator unseals each instance via `POST /admin/unseal`.
+NOTE: `unsealSecretName` is not set. Newly started pods boot sealed and return
+503 on `/readyz` (so they stay out of Service rotation) until each pod is
+unsealed individually via `POST /admin/unseal`.
+{{- if .Values.service.headless.enabled }}
+   Address individual pods (including NotReady sealed pods) via the headless
+   Service `{{ include "hekatekey.headlessServiceName" . }}` or per-pod port-forward:
+{{- else }}
+   Address each pod individually via per-pod port-forward:
+{{- end }}
+   kubectl --namespace {{ .Release.Namespace }} port-forward pod/<pod-name> 8080:{{ .Values.server.bindPort }}
+{{- if or .Values.autoscaling.enabled (gt (int .Values.replicaCount) 1) }}
+
+WARNING: Multiple replicas or HPA are enabled without `unsealSecretName`.
+Any restarted, rolled, or autoscaled pod will remain NotReady until manually
+unsealed. Configure `unsealSecretName` for unattended multi-replica operation.
+{{- end }}
 {{- end }}
 
 {{- if .Values.ingress.enabled }}
@@ -24,8 +39,21 @@ signing-key routes until an operator unseals each instance via `POST /admin/unse
   https://{{ $host.host }}{{ .path }}
   {{- end }}
 {{- end }}
+
+WARNING: `GET {{ .Values.metrics.path }}` is unauthenticated on the same listener
+as application traffic. Ensure your Ingress controller, Gateway, or reverse proxy
+blocks external access to `{{ .Values.metrics.path }}` when routing `/`.
+{{- if .Values.server.tls.secretName }}
+NOTE: Native TLS is enabled (`server.tls.secretName`). Verify your Ingress
+controller forwards HTTPS to the backend (via Service `appProtocol: https` or
+a controller-specific backend-protocol annotation).
+{{- end }}
 {{- else }}
 4. Port-forward locally for testing:
    kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "hekatekey.fullname" . }} 8080:{{ .Values.service.port }}
+{{- if eq $scheme "https" }}
+   curl -fsSk https://127.0.0.1:8080/readyz
+{{- else }}
    curl -fsS http://127.0.0.1:8080/readyz
+{{- end }}
 {{- end }}
