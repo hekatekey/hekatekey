@@ -951,6 +951,28 @@ async fn kc_idp_hint_redirects_directly_and_login_page_renders_idp_buttons() {
         "broker callback must resume OAuth interaction: {next_loc}"
     );
 
+    // A sign-in whose authorization request has expired starts no session.
+    let late = server.client();
+    let auth = late
+        .get(server.url(&format!(
+            "/realms/acme/protocol/openid-connect/auth?client_id={client_id}&response_type=code&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid+email&state=rp-state-2&code_challenge={challenge}&code_challenge_method=S256&kc_idp_hint=corp-sso"
+        )))
+        .send()
+        .await
+        .unwrap();
+    let location =
+        |response: &reqwest::Response| response.headers()["location"].to_str().unwrap().to_string();
+    let upstream_redirect = late.get(location(&auth)).send().await.unwrap();
+    let callback = upstream.simulate_authorize_redirect(&location(&upstream_redirect));
+    sqlx::query("UPDATE hekatekey_interactions SET expires_at = now() - interval '1 minute'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let refused = late.get(&callback).send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let me = late.get(server.url("/auth/me")).send().await.unwrap();
+    assert_eq!(me.status(), StatusCode::UNAUTHORIZED);
+
     server.db.cleanup().await;
 }
 
