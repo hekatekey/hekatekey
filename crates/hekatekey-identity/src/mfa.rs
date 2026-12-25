@@ -60,8 +60,8 @@
 //!
 //! # What this module is NOT
 //!
-//! Not SMS/push/email OTP, not WebAuthn/U2F/passkeys, not a policy engine
-//! ("require MFA for every `Owner`" is an authorization decision a host
+//! Not SMS/push/email OTP, not a policy engine (WebAuthn/passkeys live in
+//! [`crate::webauthn`];"require MFA for every `Owner`" is an authorization decision a host
 //! makes using [`MfaStore::is_totp_enabled`] as one input, not something
 //! this module enforces itself — same "primitive, not the authorization
 //! decision" split as the rest of this crate). Not rate-limiting: repeated

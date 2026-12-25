@@ -1705,6 +1705,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "shake",
+ "subtle",
  "thiserror",
  "tokio",
  "totp-rs",
@@ -1721,6 +1722,8 @@ name = "hekatekey-postgres"
 version = "0.2.1"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
+ "base64 0.22.1",
  "chrono",
  "hekatekey-core",
  "hekatekey-identity",
@@ -1764,6 +1767,7 @@ dependencies = [
  "aes-gcm",
  "argon2",
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "base64 0.22.1",
  "chromiumoxide",

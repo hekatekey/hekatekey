@@ -3857,6 +3857,333 @@
         ]
       }
     },
+    "/auth/passkeys": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "List all passkeys registered on the signed-in account.",
+        "operationId": "list_passkeys",
+        "responses": {
+          "200": {
+            "description": "Registered passkeys",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/passkeys/login/finish": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Complete a passwordless passkey sign-in and issue a session cookie.",
+        "operationId": "login_passkey_finish",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeyLoginFinishRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Signed in with passkey",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MeResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid assertion, unknown/replayed challenge, locked account, or clone detected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Cross-site request, disabled account, or account has no active organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this address",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Rate limiter unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/auth/passkeys/login/start": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Start a passwordless passkey sign-in ceremony.",
+        "operationId": "login_passkey_start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeyLoginStartRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Authentication challenge and PublicKeyCredentialRequestOptions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyLoginStartResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "WebAuthn relying party is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Cross-site request refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this address",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Rate limiter unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/auth/passkeys/register/finish": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Complete passkey registration by verifying the authenticator attestation.",
+        "operationId": "register_passkey_finish",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeyRegisterFinishRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Passkey registered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid attestation, duplicate credential, or expired challenge",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/passkeys/register/start": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Start registering a new passkey for the signed-in account.",
+        "operationId": "register_passkey_start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PasskeyRegisterStartRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Registration challenge and PublicKeyCredentialCreationOptions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasskeyRegisterStartResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "WebAuthn relying party is not configured",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/passkeys/{id}": {
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Delete a passkey belonging to the signed-in account.",
+        "operationId": "delete_passkey",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Passkey identifier",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Passkey deleted"
+          },
+          "401": {
+            "description": "Not signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such passkey on this account",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/auth/password": {
       "post": {
         "tags": [
@@ -10176,6 +10503,21 @@
             },
             "description": "Networks of this deployment's own reverse proxies (CIDR or bare\naddress). Empty: the TCP peer is always the client.",
             "default": []
+          },
+          "webauthn": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WebAuthnSettings",
+                "description": "WebAuthn / Passkeys (FIDO2) relying party settings."
+              }
+            ],
+            "default": {
+              "allowedOrigins": [],
+              "challengeTtlSeconds": 300,
+              "requireUserVerification": false,
+              "rpId": null,
+              "rpName": "Hekatekey"
+            }
           }
         },
         "additionalProperties": false
@@ -11393,6 +11735,250 @@
           },
           "timezone": {
             "type": "string"
+          }
+        }
+      },
+      "PasskeyListResponse": {
+        "type": "object",
+        "required": [
+          "passkeys"
+        ],
+        "properties": {
+          "passkeys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PasskeyView"
+            }
+          }
+        }
+      },
+      "PasskeyLoginFinishRequest": {
+        "type": "object",
+        "required": [
+          "id",
+          "clientDataJson",
+          "authenticatorData",
+          "signature"
+        ],
+        "properties": {
+          "authenticatorData": {
+            "type": "string",
+            "description": "Base64url-encoded `response.authenticatorData`."
+          },
+          "challengeId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Challenge identifier returned by `/auth/passkeys/login/start`.\nOptional: if omitted, matched by the challenge inside `clientDataJSON`."
+          },
+          "clientDataJson": {
+            "type": "string",
+            "description": "Base64url-encoded `response.clientDataJSON`."
+          },
+          "id": {
+            "type": "string",
+            "description": "Base64url-encoded credential ID."
+          },
+          "organizationId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Optional target organization override."
+          },
+          "signature": {
+            "type": "string",
+            "description": "Base64url-encoded assertion signature."
+          },
+          "userHandle": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional base64url-encoded `response.userHandle`."
+          }
+        }
+      },
+      "PasskeyLoginStartRequest": {
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional account email for non-discoverable passkeys. Omit for\ndiscoverable (usernameless) passkey sign-in.",
+            "default": null
+          },
+          "organizationId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Sign in to this organization when the user belongs to it; otherwise\nthe first active organization.",
+            "default": null
+          }
+        }
+      },
+      "PasskeyLoginStartResponse": {
+        "type": "object",
+        "required": [
+          "challengeId",
+          "expiresAt",
+          "options"
+        ],
+        "properties": {
+          "challengeId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Server-side challenge identifier to echo back to `/login/finish`."
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "options": {
+            "type": "object",
+            "description": "W3C `PublicKeyCredentialRequestOptions` JSON."
+          }
+        }
+      },
+      "PasskeyRegisterFinishRequest": {
+        "type": "object",
+        "required": [
+          "clientDataJson",
+          "attestationObject"
+        ],
+        "properties": {
+          "attestationObject": {
+            "type": "string",
+            "description": "Base64url-encoded `response.attestationObject`."
+          },
+          "challengeId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Challenge identifier returned by `/auth/passkeys/register/start`.\nOptional: if omitted, matched by the challenge inside `clientDataJSON`."
+          },
+          "clientDataJson": {
+            "type": "string",
+            "description": "Base64url-encoded `response.clientDataJSON`."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional base64url credential ID (if supplied, verified against `authData`)."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-friendly passkey label (e.g. `\"MacBook Touch ID\"`)."
+          },
+          "transports": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional authenticator transports (`internal`, `hybrid`, `usb`, `nfc`, `ble`, `smart-card`)."
+          }
+        }
+      },
+      "PasskeyRegisterStartRequest": {
+        "type": "object",
+        "properties": {
+          "requireResidentKey": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Request a discoverable (resident) credential from the authenticator.\nDefaults to `false` (`residentKey: \"preferred\"`).",
+            "default": null
+          }
+        }
+      },
+      "PasskeyRegisterStartResponse": {
+        "type": "object",
+        "required": [
+          "challengeId",
+          "expiresAt",
+          "options"
+        ],
+        "properties": {
+          "challengeId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Server-side challenge identifier to echo back to `/register/finish`."
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "options": {
+            "type": "object",
+            "description": "W3C `PublicKeyCredentialCreationOptions` JSON."
+          }
+        }
+      },
+      "PasskeyView": {
+        "type": "object",
+        "required": [
+          "id",
+          "credentialId",
+          "algorithm",
+          "label",
+          "transports",
+          "backupEligible",
+          "backupState",
+          "createdAt"
+        ],
+        "properties": {
+          "algorithm": {
+            "type": "string",
+            "description": "COSE algorithm name (`ES256`, `EdDSA`, `RS256`)."
+          },
+          "backupEligible": {
+            "type": "boolean"
+          },
+          "backupState": {
+            "type": "boolean"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "credentialId": {
+            "type": "string",
+            "description": "Base64url-encoded authenticator credential ID."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "label": {
+            "type": "string"
+          },
+          "lastUsedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "transports": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -13157,6 +13743,45 @@
             "format": "int32"
           }
         }
+      },
+      "WebAuthnSettings": {
+        "type": "object",
+        "description": "WebAuthn / Passkeys (FIDO2) relying party settings.",
+        "properties": {
+          "allowedOrigins": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Additional allowed WebAuthn origins (`scheme://host[:port]`) besides\nthe origin(s) derived from `issuer` and `publicUrl`.",
+            "default": []
+          },
+          "challengeTtlSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Lifetime of a WebAuthn registration or login challenge (30 to 600\nseconds).",
+            "default": 300
+          },
+          "requireUserVerification": {
+            "type": "boolean",
+            "description": "Require user verification (biometric / PIN) during registration and\nsign-in ceremonies.",
+            "default": false
+          },
+          "rpId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Relying Party ID (domain name, e.g. `auth.example.com`).\n`null`: derived from the configured `issuer` or `publicUrl` host.",
+            "default": null
+          },
+          "rpName": {
+            "type": "string",
+            "description": "Human-readable Relying Party display name shown by authenticators\n(1 to 120 characters).",
+            "default": "Hekatekey"
+          }
+        },
+        "additionalProperties": false
       }
     },
     "securitySchemes": {

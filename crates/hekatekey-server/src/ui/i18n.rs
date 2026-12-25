@@ -321,6 +321,18 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ),
     ("action.totp_code", "One-time code", "Código de uso único"),
     ("action.error.totp", "Invalid authenticator code.", "Código do autenticador inválido."),
+    ("action.webauthn-register.heading", "Register passkey", "Registrar chave de acesso"),
+    (
+        "action.webauthn_help",
+        "Use your security key or device biometric to register a passkey.",
+        "Use sua chave de segurança ou biometria do dispositivo para registrar uma chave de acesso.",
+    ),
+    ("action.webauthn_label", "Passkey name", "Nome da chave de acesso"),
+    (
+        "action.error.webauthn",
+        "Passkey registration failed. Please try again.",
+        "Falha ao registrar a chave de acesso. Tente novamente.",
+    ),
     ("action.TERMS_AND_CONDITIONS.heading", "Terms and Conditions", "Termos e condições"),
     (
         "action.terms_text",

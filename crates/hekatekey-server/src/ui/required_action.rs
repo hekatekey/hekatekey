@@ -34,9 +34,14 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::credential::hash_password;
 use hekatekey_identity::mfa::{otpauth_url_for, SecondFactorCode};
-use hekatekey_identity::security_event::InitiatingEntity;
+use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
+use hekatekey_identity::webauthn::{
+    build_registration_options, generate_challenge, normalize_label, verify_registration,
+    NewWebAuthnCredential, RegistrationResponse, WebAuthnChallengeKind,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -66,16 +71,18 @@ pub enum RequiredAction {
     UpdateProfile,
     VerifyEmail,
     ConfigureTotp,
+    WebAuthnRegister,
     TermsAndConditions,
     DeleteAccount,
 }
 
 impl RequiredAction {
-    pub const ALL: [RequiredAction; 6] = [
+    pub const ALL: [RequiredAction; 7] = [
         RequiredAction::UpdatePassword,
         RequiredAction::UpdateProfile,
         RequiredAction::VerifyEmail,
         RequiredAction::ConfigureTotp,
+        RequiredAction::WebAuthnRegister,
         RequiredAction::TermsAndConditions,
         RequiredAction::DeleteAccount,
     ];
@@ -87,6 +94,7 @@ impl RequiredAction {
             RequiredAction::UpdateProfile => "UPDATE_PROFILE",
             RequiredAction::VerifyEmail => "VERIFY_EMAIL",
             RequiredAction::ConfigureTotp => "CONFIGURE_TOTP",
+            RequiredAction::WebAuthnRegister => "webauthn-register",
             RequiredAction::TermsAndConditions => "TERMS_AND_CONDITIONS",
             RequiredAction::DeleteAccount => "delete_account",
         }
@@ -255,6 +263,9 @@ pub async fn action_page(
         RequiredAction::ConfigureTotp => {
             totp_page(&state, &headers, &client_ctx, interaction, user_id, org_id).await
         }
+        RequiredAction::WebAuthnRegister => {
+            webauthn_page(&state, &headers, &client_ctx, interaction, user_id, org_id).await
+        }
         RequiredAction::UpdateProfile => match account::member(&state, org_id, user_id).await {
             Ok(record) => {
                 let profile = account::profile_fields(&record);
@@ -317,6 +328,78 @@ async fn totp_page(
         interaction,
         RequiredAction::ConfigureTotp,
         json!({ "totp": { "secret": enrollment.secret_base32, "url": url } }),
+    )
+    .await
+}
+
+/// `webauthn-register`: issue a WebAuthn registration challenge for the page.
+async fn webauthn_page(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+    client_ctx: &ClientContext,
+    interaction: Interaction,
+    user_id: Uuid,
+    org_id: Uuid,
+) -> Response {
+    let (rp, cfg) = match crate::auth::webauthn_routes::resolve_relying_party(state).await {
+        Ok(resolved) => resolved,
+        Err(_) => return finish(state, headers, client_ctx, interaction, "error").await,
+    };
+    let user = match state.orgs.get_user(user_id).await {
+        Ok(user) => user,
+        Err(e) => return crate::internal_error("loading the user", e).into_response(),
+    };
+    let existing = match state
+        .storage
+        .webauthn
+        .list_credentials_for_account(user_id)
+        .await
+    {
+        Ok(list) => list,
+        Err(e) => return crate::internal_error("listing passkeys", e).into_response(),
+    };
+    let challenge = match state
+        .storage
+        .webauthn
+        .create_challenge(
+            &generate_challenge(),
+            WebAuthnChallengeKind::Registration,
+            Some(user_id),
+            Some(org_id),
+            cfg.require_user_verification,
+            cfg.challenge_ttl,
+        )
+        .await
+    {
+        Ok(ch) => ch,
+        Err(e) => {
+            return crate::internal_error("starting WebAuthn registration", e).into_response()
+        }
+    };
+    let options = build_registration_options(
+        &rp,
+        user_id,
+        &user.email,
+        user.display_name.as_deref(),
+        &challenge.challenge,
+        &existing,
+        cfg.require_user_verification,
+        false,
+        cfg.challenge_ttl,
+    );
+    let options_json = serde_json::to_string(&options).unwrap_or_else(|_| "{}".to_string());
+    render(
+        state,
+        headers,
+        interaction,
+        RequiredAction::WebAuthnRegister,
+        json!({
+            "webauthn": {
+                "challengeId": challenge.id,
+                "challenge": challenge.challenge,
+                "optionsJson": options_json,
+            }
+        }),
     )
     .await
 }
@@ -398,6 +481,21 @@ pub async fn action_submit(
                 },
                 SecondFactorCode::Backup(_) => Ok(Done::Again("action.error.totp")),
             },
+            RequiredAction::WebAuthnRegister => {
+                register_webauthn(
+                    &state,
+                    &client_ctx,
+                    user_id,
+                    org_id,
+                    &field("challenge-id"),
+                    &field("credential-id"),
+                    &field("client-data-json"),
+                    &field("attestation-object"),
+                    &field("transports"),
+                    &field("label"),
+                )
+                .await
+            }
             RequiredAction::TermsAndConditions => {
                 terms(&state, org_id, user_id, !present("cancel")).await
             }
@@ -526,6 +624,111 @@ async fn update_password(
             }
         }
     }
+    Ok(Done::Success)
+}
+
+/// `webauthn-register`: verify and store a submitted passkey attestation.
+#[allow(clippy::too_many_arguments)]
+async fn register_webauthn(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    user_id: Uuid,
+    org_id: Uuid,
+    challenge_id: &str,
+    credential_id: &str,
+    client_data_json: &str,
+    attestation_object: &str,
+    transports_csv: &str,
+    raw_label: &str,
+) -> Result<Done, crate::ApiError> {
+    let Ok((rp, _cfg)) = crate::auth::webauthn_routes::resolve_relying_party(state).await else {
+        return Ok(Done::Again("action.error.webauthn"));
+    };
+    let Ok(parsed_id) = Uuid::parse_str(challenge_id.trim()) else {
+        return Ok(Done::Again("action.error.webauthn"));
+    };
+    let Some(challenge) = state
+        .storage
+        .webauthn
+        .consume_challenge(parsed_id, WebAuthnChallengeKind::Registration, Utc::now())
+        .await
+        .map_err(|e| crate::internal_error("consuming WebAuthn challenge", e))?
+    else {
+        return Ok(Done::Again("action.error.webauthn"));
+    };
+    if challenge.account_id != Some(user_id) {
+        return Ok(Done::Again("action.error.webauthn"));
+    }
+    let transports: Vec<String> = transports_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let id = Some(credential_id.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let Ok(verified) = verify_registration(
+        &rp,
+        &challenge.challenge,
+        challenge.require_user_verification,
+        &RegistrationResponse {
+            id,
+            client_data_json: client_data_json.trim().to_string(),
+            attestation_object: attestation_object.trim().to_string(),
+            transports,
+        },
+    ) else {
+        return Ok(Done::Again("action.error.webauthn"));
+    };
+    let label = normalize_label(Some(raw_label)).unwrap_or_else(|_| "Passkey".to_string());
+    let stored = match state
+        .storage
+        .webauthn
+        .create_credential(NewWebAuthnCredential {
+            account_id: user_id,
+            credential_id: verified.credential_id,
+            public_key_cose: verified.public_key_cose,
+            algorithm: verified.algorithm,
+            sign_count: verified.sign_count,
+            transports: verified.transports.clone(),
+            label,
+            backup_eligible: verified.backup_eligible,
+            backup_state: verified.backup_state,
+        })
+        .await
+    {
+        Ok(cred) => cred,
+        Err(e) if e.status_code() == 400 => return Ok(Done::Again("action.error.webauthn")),
+        Err(e) => return Err(crate::internal_error("storing passkey", e)),
+    };
+    crate::auth::login_hardening::record(
+        state,
+        client_ctx
+            .event(AuditEventType::PasskeyRegistered)
+            .org(org_id)
+            .actor_user(user_id)
+            .metadata(json!({
+                "credentialId": stored.id,
+                "algorithm": stored.algorithm.as_str(),
+                "source": "kc_action",
+            })),
+    )
+    .await;
+    let cred_type = if stored.transports.iter().any(|t| t == "internal") {
+        CredentialType::Fido2Platform
+    } else {
+        CredentialType::Fido2Roaming
+    };
+    crate::ssf::events::credential_changed(
+        state,
+        user_id,
+        cred_type,
+        CredentialChangeType::Create,
+        InitiatingEntity::User,
+        "A WebAuthn passkey was registered (kc_action webauthn-register)",
+    )
+    .await;
     Ok(Done::Success)
 }
 

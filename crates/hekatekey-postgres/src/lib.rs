@@ -81,6 +81,7 @@ pub mod ssf_store;
 pub mod store;
 pub mod token_binding_store;
 pub mod ui_store;
+pub mod webauthn_store;
 
 pub use admin_store::PgAdminStore;
 pub use agent_store::PgAgentStore;
@@ -117,6 +118,7 @@ pub use ssf_store::{PgSecurityEventSink, PgSsfStore};
 pub use store::PgOrganizationStore;
 pub use token_binding_store::{ClientTokenSettings, PgTokenBindingStore};
 pub use ui_store::{PgUiStore, UiAsset, UiVersion};
+pub use webauthn_store::PgWebAuthnStore;
 
 pub use sqlx::postgres::PgPoolOptions;
 pub use sqlx::PgPool;

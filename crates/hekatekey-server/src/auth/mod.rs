@@ -47,6 +47,7 @@ pub mod routes;
 pub mod settings_routes;
 pub mod token_exchange;
 pub mod token_routes;
+pub mod webauthn_routes;
 
 use std::sync::{Arc, LazyLock};
 

@@ -509,7 +509,36 @@ async fn credentials(state: &HekatekeyState, user: &AccountUser) -> Result<Respo
         "removeable": true,
         "userCredentialMetadatas": if totp { vec![metadata("otp")] } else { vec![] },
     });
-    Ok(Json(json!([password, otp])).into_response())
+    let passkeys = state
+        .storage
+        .webauthn
+        .list_credentials_for_account(user.user_id)
+        .await
+        .map_err(|e| crate::internal_error("listing passkeys", e))?;
+    let webauthn_metadatas: Vec<Value> = passkeys
+        .iter()
+        .map(|cred| {
+            json!({
+                "credential": {
+                    "id": cred.id,
+                    "type": "webauthn",
+                    "userLabel": cred.label,
+                    "createdDate": millis(cred.created_at),
+                }
+            })
+        })
+        .collect();
+    let webauthn = json!({
+        "type": "webauthn",
+        "category": "two-factor",
+        "displayName": "webauthn-display-name",
+        "helptext": "webauthn-help-text",
+        "iconCssClass": "kcAuthenticatorWebAuthnClass",
+        "createAction": "webauthn-register",
+        "removeable": true,
+        "userCredentialMetadatas": webauthn_metadatas,
+    });
+    Ok(Json(json!([password, otp, webauthn])).into_response())
 }
 
 // ── sessions ─────────────────────────────────────────────────────────────

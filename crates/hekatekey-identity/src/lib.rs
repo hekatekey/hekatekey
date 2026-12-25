@@ -86,6 +86,10 @@
 //!   [`rate_limit::RateLimitStore`]; its errors mean "deny" (fail closed).
 //! - [`mfa_challenge`] — the short-lived, single-use step between a
 //!   passed password check and a passed second factor.
+//! - [`webauthn`] — WebAuthn Level 2 / Passkeys (FIDO2): registration and
+//!   assertion verification over `aws-lc-rs` (ES256, EdDSA, RS256), minimal
+//!   CBOR/COSE parsing, sign-count rollback detection, and
+//!   [`webauthn::WebAuthnStore`].
 //! - [`audit`] — [`audit::AuditStore`]: an append-only security audit
 //!   trail any feature emits into with one `record` call.
 //! - [`oauth_client`] — OAuth 2.0 / OpenID Connect clients (applications
@@ -185,3 +189,4 @@ pub mod ssrf;
 pub mod storage;
 pub mod subject;
 pub mod token;
+pub mod webauthn;
