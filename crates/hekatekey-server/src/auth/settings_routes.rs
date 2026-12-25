@@ -76,12 +76,7 @@ pub(crate) async fn require_operator(
     auth: &HekatekeyState,
     user: &CurrentUser,
 ) -> Result<(), ApiError> {
-    let operator = auth
-        .storage
-        .admin
-        .is_platform_admin(user.user_id)
-        .await
-        .map_err(|e| internal_error("checking platform operator", e))?;
+    let operator = crate::auth::federated::is_operator(auth, user.user_id, user.session_id).await?;
     if operator {
         Ok(())
     } else {

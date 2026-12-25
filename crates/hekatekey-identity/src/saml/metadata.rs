@@ -1,7 +1,7 @@
 //! SAML 2.0 Metadata XML parsing (IdP metadata import) and generation
 //! (SP metadata and IdP metadata descriptors).
 
-use super::c14n::{parse_xml_strict, xml_escape};
+use super::c14n::{element_text, parse_xml_strict, xml_escape};
 use super::models::ParsedIdpMetadata;
 use super::xmldsig::{
     cert_pem_to_base64_body, der_to_pem, extract_public_key_from_der, parse_x509_cert_der,
@@ -90,8 +90,11 @@ pub fn parse_idp_metadata(xml: &str) -> Result<ParsedIdpMetadata, SamlError> {
                 }
             }
             "NameIDFormat" => {
-                if let Some(fmt) = child.text().map(str::trim).filter(|s| !s.is_empty()) {
-                    name_id_formats.push(fmt.to_string());
+                if let Some(fmt) = element_text(child)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    name_id_formats.push(fmt);
                 }
             }
             "KeyDescriptor" => {
@@ -141,7 +144,7 @@ fn find_x509_certificate_text(key_descriptor: roxmltree::Node<'_, '_>) -> Option
                 && n.tag_name().namespace() == Some(NS_DS)
                 && n.tag_name().name() == "X509Certificate"
         })
-        .and_then(|n| n.text())
+        .and_then(element_text)
         .map(|t| t.chars().filter(|c| !c.is_whitespace()).collect::<String>())
         .filter(|s| !s.is_empty())
 }

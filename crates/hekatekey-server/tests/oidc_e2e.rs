@@ -3412,6 +3412,21 @@ async fn an_id_token_is_a_subject_token_for_the_client_it_was_issued_to() {
     let (_, access) = decode_jwt(body["access_token"].as_str().unwrap());
     assert_eq!(access["sub"], user.user_id.as_str());
     assert_eq!(access["org_id"], user.org.as_str());
+    // It is worth the grant it came from, not everything the user may do.
+    let (_, granted) = decode_jwt(tokens["access_token"].as_str().unwrap());
+    let scopes = |claims: &Value| -> std::collections::BTreeSet<String> {
+        claims["scope"]
+            .as_str()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()
+    };
+    assert!(
+        scopes(&access).is_subset(&scopes(&granted)),
+        "{access} exceeds {granted}"
+    );
+    assert_eq!(access["sid"], granted["sid"], "it ends with the grant");
     // Another client cannot use it.
     let (status, _) = token_call(
         &app,
@@ -3420,6 +3435,13 @@ async fn an_id_token_is_a_subject_token_for_the_client_it_was_issued_to() {
         None,
     )
     .await;
+    assert_eq!(status, 400);
+    // Once the grant has ended, neither can its own.
+    sqlx::query("UPDATE hekatekey_refresh_families SET revoked_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, _) = token_call(&app, &form, (&client_id, &secret), None).await;
     assert_eq!(status, 400);
     db.cleanup().await;
 }

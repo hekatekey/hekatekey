@@ -7,12 +7,7 @@ pub(super) async fn require_key_admin(
     config: &TokenConfig,
     user: &CurrentUser,
 ) -> Result<(), ApiError> {
-    let operator = auth
-        .storage
-        .admin
-        .is_platform_admin(user.user_id)
-        .await
-        .map_err(|e| internal_error("checking platform operator", e))?;
+    let operator = crate::auth::federated::is_operator(auth, user.user_id, user.session_id).await?;
     let allowed = operator
         || user.role == Role::SuperAdmin
         || (user.role == Role::Owner && config.settings.key_admin_org == Some(user.org_id));

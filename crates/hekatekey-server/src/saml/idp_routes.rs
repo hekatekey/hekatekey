@@ -9,6 +9,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Form;
 use chrono::{Duration, Utc};
+use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::role::MemberStatus;
 use hekatekey_identity::saml::idp::{
@@ -18,7 +19,7 @@ use hekatekey_identity::saml::idp::{
 };
 use hekatekey_identity::saml::metadata::generate_idp_metadata;
 use hekatekey_identity::saml::models::ParsedAuthnRequest;
-use hekatekey_identity::session::is_session_active;
+use hekatekey_identity::session::{is_session_active, Session};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
@@ -423,7 +424,7 @@ async fn serve_idp_sso(
     } else {
         user.email.clone()
     };
-    let session_index = format!("_{}", session_id.simple());
+    let session_index = session_index(session_id);
     let given_name = profile.as_ref().and_then(|p| p.given_name.as_deref());
     let surname = profile.as_ref().and_then(|p| p.family_name.as_deref());
     let display_name = profile
@@ -498,6 +499,12 @@ async fn serve_idp_sso(
     Ok(response)
 }
 
+/// The `SessionIndex` a Service Provider sees: a one-way reference, since the
+/// session id itself is what the session cookie holds.
+fn session_index(session_id: Uuid) -> String {
+    format!("_{}", session_ref(session_id).simple())
+}
+
 async fn serve_idp_slo(
     state: &HekatekeyState,
     org_id: Uuid,
@@ -526,13 +533,20 @@ async fn serve_idp_slo(
         )
     })?;
 
-    // Revoke caller's active session if present and belonging to this organization.
+    // End the browser's session when it is the one the request names. Any
+    // other session stays: the one named is already gone.
+    let mut ended = false;
     if let Some(session_id) =
         cookie_value(headers, SESSION_COOKIE).and_then(|raw| Uuid::parse_str(raw).ok())
     {
         if let Ok(session) = state.sessions.get_session(session_id).await {
-            if session.org_id == org_id {
-                let _ = state.sessions.revoke_session(session_id).await;
+            if session.org_id == org_id && names_session(state, logout_req, &session).await? {
+                state
+                    .sessions
+                    .revoke_session(session_id)
+                    .await
+                    .map_err(|e| internal_error("ending the session", e))?;
+                ended = true;
             }
         }
     }
@@ -549,9 +563,11 @@ async fn serve_idp_slo(
     let csp = post_binding_csp(slo_url, &nonce);
 
     let mut response = (StatusCode::OK, html).into_response();
-    response
-        .headers_mut()
-        .append(header::SET_COOKIE, clear_session_cookie(&settings.auth));
+    if ended {
+        response
+            .headers_mut()
+            .append(header::SET_COOKIE, clear_session_cookie(&settings.auth));
+    }
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
@@ -566,6 +582,25 @@ async fn serve_idp_slo(
         .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     no_store(&mut response);
     Ok(response)
+}
+
+/// Whether a `LogoutRequest` is about `session`: by its `SessionIndex`, or,
+/// without one, by its subject.
+async fn names_session(
+    state: &HekatekeyState,
+    request: &hekatekey_identity::saml::models::ParsedLogoutRequest,
+    session: &Session,
+) -> Result<bool, ApiError> {
+    if let Some(index) = &request.session_index {
+        return Ok(*index == session_index(session.session_id));
+    }
+    let user = state
+        .orgs
+        .get_user(session.user_id)
+        .await
+        .map_err(|e| internal_error("loading the user", e))?;
+    Ok(request.name_id == session.user_id.to_string()
+        || request.name_id.eq_ignore_ascii_case(&user.email))
 }
 
 async fn authenticate_org_session(

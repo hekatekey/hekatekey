@@ -438,7 +438,7 @@ impl RefreshTokenStore for PgRefreshTokenStore {
         Ok(revoked)
     }
 
-    #[tracing::instrument(skip(self), fields(%session_id))]
+    #[tracing::instrument(skip(self, session_id))]
     async fn revoke_families_for_session(
         &self,
         session_id: Uuid,

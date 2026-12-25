@@ -1031,3 +1031,115 @@ async fn production_fetcher_blocks_ssrf_authorization_endpoint() {
 
     db.cleanup().await;
 }
+
+/// Create a provider that provisions and links, and return the callback URL
+/// of a sign-in `browser` started for `user`.
+async fn started_sign_in(
+    server: &BrokerServer,
+    upstream: &MockUpstreamIdp,
+    browser: &reqwest::Client,
+    org_id: &str,
+    user: MockUserSpec,
+) -> String {
+    upstream.set_next_user(user);
+    let login = browser
+        .get(server.url(&format!("/auth/broker/{org_id}/corp/login")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::SEE_OTHER);
+    upstream.simulate_authorize_redirect(login.headers().get("location").unwrap().to_str().unwrap())
+}
+
+#[tokio::test]
+async fn a_federated_sign_in_stays_in_its_organization_and_its_browser() {
+    let secret = "scope-secret-1";
+    let upstream = MockUpstreamIdp::start(secret).await;
+    let Some(server) = BrokerServer::start("broker_scope", &upstream).await else {
+        return;
+    };
+    let outsider = server.client();
+    server
+        .signup_owner(&outsider, "outsider@elsewhere.test", "Elsewhere")
+        .await;
+    let owner = server.client();
+    let (_, org_id) = server
+        .signup_owner(&owner, "owner@scope.test", "Scope Org")
+        .await;
+    let org_id = org_id.to_string();
+    let created = owner
+        .post(server.url("/organizations/current/identity-providers"))
+        .json(&json!({
+            "alias": "corp",
+            "displayName": "Corp",
+            "providerPreset": "generic_oidc",
+            "issuerUrl": upstream.issuer(),
+            "clientId": "scope-client",
+            "clientSecret": secret,
+            "discover": true,
+            "enabled": true,
+            "jitProvisioning": true,
+            "linkByVerifiedEmail": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let user = |sub: &str, email: &str| MockUserSpec {
+        sub: sub.to_string(),
+        email: email.to_string(),
+        email_verified: true,
+        name: "Someone".to_string(),
+        override_nonce: None,
+    };
+
+    // An account that exists outside the organization joins by invitation.
+    let browser = server.client();
+    let callback = started_sign_in(
+        &server,
+        &upstream,
+        &browser,
+        &org_id,
+        user("s-1", "outsider@elsewhere.test"),
+    )
+    .await;
+    let refused = browser.get(&callback).send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(refused.headers().get("set-cookie").is_none());
+
+    // Another browser cannot finish the sign-in; the one that started it can.
+    let callback = started_sign_in(
+        &server,
+        &upstream,
+        &browser,
+        &org_id,
+        user("s-2", "new@scope.test"),
+    )
+    .await;
+    let elsewhere = server.client().get(&callback).send().await.unwrap();
+    assert_eq!(elsewhere.status(), StatusCode::BAD_REQUEST);
+    assert!(elsewhere.headers().get("set-cookie").is_none());
+    let finished = browser.get(&callback).send().await.unwrap();
+    assert_eq!(finished.status(), StatusCode::SEE_OTHER);
+
+    // The session works in the organization and reaches nothing beyond it.
+    let me = browser.get(server.url("/auth/me")).send().await.unwrap();
+    assert_eq!(me.status(), StatusCode::OK);
+    for (path, body) in [
+        (
+            "/auth/switch-organization",
+            json!({ "organizationId": org_id }),
+        ),
+        ("/organizations", json!({ "name": "Mine" })),
+    ] {
+        let response = browser
+            .post(server.url(path))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+
+    server.db.cleanup().await;
+}

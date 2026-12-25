@@ -415,25 +415,19 @@ impl SettingsSnapshot {
 /// The in-memory copy of the settings; see the module doc comment.
 pub struct SettingsCache {
     pub(crate) store: Arc<dyn SettingsStore>,
-    /// What [`Self::store`] returns, when built from a PostgreSQL pool.
-    postgres: Option<hekatekey_postgres::PgSettingsStore>,
     cached: RwLock<Option<(Arc<SettingsSnapshot>, Instant)>>,
     refresh: StdDuration,
 }
 
 impl SettingsCache {
     pub fn new(pool: PgPool) -> Self {
-        Self {
-            postgres: Some(hekatekey_postgres::PgSettingsStore::new(pool.clone())),
-            ..Self::with_storage(&hekatekey_postgres::storage(pool))
-        }
+        Self::with_storage(&hekatekey_postgres::storage(pool))
     }
 
     /// The same over any backend.
     pub fn with_storage(storage: &Storage) -> Self {
         SettingsCache {
             store: storage.settings.clone(),
-            postgres: None,
             cached: RwLock::new(None),
             refresh: SETTINGS_REFRESH,
         }
@@ -443,17 +437,6 @@ impl SettingsCache {
     pub fn with_refresh(mut self, refresh: StdDuration) -> Self {
         self.refresh = refresh;
         self
-    }
-
-    /// The PostgreSQL store.
-    ///
-    /// # Panics
-    ///
-    /// When built with [`Self::with_storage`].
-    pub fn store(&self) -> &hekatekey_postgres::PgSettingsStore {
-        self.postgres
-            .as_ref()
-            .expect("built with `with_storage`: there is no PostgreSQL store")
     }
 
     /// The current settings, re-read when the cached copy is older than the

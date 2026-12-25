@@ -12,7 +12,10 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use flate2::read::DeflateDecoder;
 use url::Url;
 
-use super::c14n::{html_escape, parse_xml_strict, validate_unique_ids, xml_escape, MAX_XML_BYTES};
+use super::c14n::{
+    element_text, html_escape, parse_protocol_message, validate_unique_ids, xml_escape,
+    MAX_XML_BYTES,
+};
 use super::models::{ParsedAuthnRequest, ParsedLogoutRequest};
 use super::sp::{generate_saml_id, parse_saml_instant};
 use super::xmldsig::{sign_enveloped_xml, SamlXmlSigner};
@@ -84,7 +87,7 @@ fn decode_post_xml(b64: &str) -> Result<String, SamlError> {
 
 /// Strictly parse an `<samlp:AuthnRequest>` XML string (XXE-proof).
 pub fn parse_authn_request_xml(xml: &str) -> Result<ParsedAuthnRequest, SamlError> {
-    let doc = parse_xml_strict(xml)?;
+    let doc = parse_protocol_message(xml)?;
     validate_unique_ids(&doc)?;
     let root = doc.root_element();
     if root.tag_name().namespace() != Some(NS_SAMLP) || root.tag_name().name() != "AuthnRequest" {
@@ -111,11 +114,10 @@ pub fn parse_authn_request_xml(xml: &str) -> Result<ParsedAuthnRequest, SamlErro
                 && c.tag_name().namespace() == Some(NS_SAML)
                 && c.tag_name().name() == "Issuer"
         })
-        .and_then(|n| n.text())
-        .map(str::trim)
+        .and_then(element_text)
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| SamlError::InvalidRequest("AuthnRequest missing saml:Issuer".into()))?
-        .to_string();
+        .ok_or_else(|| SamlError::InvalidRequest("AuthnRequest missing saml:Issuer".into()))?;
 
     let acs_url = root
         .attribute("AssertionConsumerServiceURL")
@@ -380,7 +382,7 @@ pub fn parse_logout_request_post(saml_request_b64: &str) -> Result<ParsedLogoutR
 
 /// Parse a SAML 2.0 `<samlp:LogoutRequest>` XML document (XXE-proof).
 pub fn parse_logout_request_xml(xml: &str) -> Result<ParsedLogoutRequest, SamlError> {
-    let doc = parse_xml_strict(xml)?;
+    let doc = parse_protocol_message(xml)?;
     validate_unique_ids(&doc)?;
     let root = doc.root_element();
     if root.tag_name().namespace() != Some(NS_SAMLP) || root.tag_name().name() != "LogoutRequest" {
@@ -401,11 +403,10 @@ pub fn parse_logout_request_xml(xml: &str) -> Result<ParsedLogoutRequest, SamlEr
                 && c.tag_name().namespace() == Some(NS_SAML)
                 && c.tag_name().name() == "Issuer"
         })
-        .and_then(|n| n.text())
-        .map(str::trim)
+        .and_then(element_text)
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| SamlError::InvalidRequest("LogoutRequest missing saml:Issuer".into()))?
-        .to_string();
+        .ok_or_else(|| SamlError::InvalidRequest("LogoutRequest missing saml:Issuer".into()))?;
     let name_id = root
         .children()
         .find(|c| {
@@ -413,11 +414,10 @@ pub fn parse_logout_request_xml(xml: &str) -> Result<ParsedLogoutRequest, SamlEr
                 && c.tag_name().namespace() == Some(NS_SAML)
                 && c.tag_name().name() == "NameID"
         })
-        .and_then(|n| n.text())
-        .map(str::trim)
+        .and_then(element_text)
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| SamlError::InvalidRequest("LogoutRequest missing saml:NameID".into()))?
-        .to_string();
+        .ok_or_else(|| SamlError::InvalidRequest("LogoutRequest missing saml:NameID".into()))?;
     let session_index = root
         .children()
         .find(|c| {
@@ -425,10 +425,9 @@ pub fn parse_logout_request_xml(xml: &str) -> Result<ParsedLogoutRequest, SamlEr
                 && c.tag_name().namespace() == Some(NS_SAMLP)
                 && c.tag_name().name() == "SessionIndex"
         })
-        .and_then(|n| n.text())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .and_then(element_text)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let destination = root
         .attribute("Destination")
         .map(str::trim)

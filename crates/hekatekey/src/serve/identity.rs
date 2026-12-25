@@ -10,7 +10,6 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use axum::Router;
 use hekatekey_identity::seal::PassphraseKeyProvider;
-use hekatekey_identity::storage::StorageDiagnostics;
 use hekatekey_server::setup::{self, NotReady};
 use hekatekey_server::HekatekeyState;
 
@@ -119,11 +118,10 @@ pub async fn serve(
     // Periodically prunes expired ephemeral rows; exits cleanly on shutdown.
     let prune_worker = spawn_prune_worker(state.clone(), shutdown.clone());
 
-    let health =
-        health_router(state.diagnostics().clone()).layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            hekatekey_server::telemetry::middleware,
-        ));
+    let health = health_router(state.clone()).layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        hekatekey_server::telemetry::middleware,
+    ));
     let app = hekatekey_server::router(state).merge(health);
 
     let listener = bind(args.bind).await?;
@@ -197,15 +195,21 @@ async fn listen(
     }
 }
 
-fn health_router(diagnostics: Arc<dyn StorageDiagnostics>) -> Router {
+fn health_router(state: HekatekeyState) -> Router {
     Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/readyz", get(readyz))
-        .with_state(diagnostics)
+        .with_state(state)
 }
 
-async fn readyz(State(diagnostics): State<Arc<dyn StorageDiagnostics>>) -> StatusCode {
-    match diagnostics.ping().await {
+/// Ready to take traffic: the database answers and the instance is unsealed.
+/// A sealed one can sign nothing, so a load balancer should pass it by until
+/// an operator unseals it (`POST /admin/unseal`, sent to that instance).
+async fn readyz(State(state): State<HekatekeyState>) -> StatusCode {
+    if state.is_sealed() {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    match state.diagnostics().ping().await {
         Ok(()) => StatusCode::OK,
         Err(e) => {
             tracing::warn!(error = %e, "readiness check failed");

@@ -348,16 +348,21 @@ impl KeycloakStore for PgKeycloakStore {
         Ok(())
     }
 
-    async fn held_roles(&self, holder: RoleHolder) -> Result<Vec<KeycloakRole>, Error> {
+    async fn held_roles(
+        &self,
+        org_id: Uuid,
+        holder: RoleHolder,
+    ) -> Result<Vec<KeycloakRole>, Error> {
         let (table, column, id) = match holder {
             RoleHolder::User(id) => ("hekatekey_keycloak_user_roles", "user_id", id),
             RoleHolder::Group(id) => ("hekatekey_keycloak_group_roles", "group_id", id),
         };
         sqlx::query_as::<_, RoleTuple>(&format!(
             "SELECT {COLUMNS} FROM hekatekey_keycloak_roles r JOIN {table} m ON m.role_id = r.role_id \
-             WHERE m.{column} = $1 ORDER BY r.name"
+             WHERE m.{column} = $1 AND r.org_id = $2 ORDER BY r.name"
         ))
         .bind(id)
+        .bind(org_id)
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)

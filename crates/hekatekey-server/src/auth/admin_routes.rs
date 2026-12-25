@@ -213,10 +213,7 @@ async fn actor_role(
     user: &CurrentUser,
     org_id: Uuid,
 ) -> Result<(Option<Role>, bool), ApiError> {
-    let operator = admin_store(auth)
-        .is_platform_admin(user.user_id)
-        .await
-        .map_err(|e| internal_error("checking platform operator", e))?;
+    let operator = crate::auth::federated::is_operator(auth, user.user_id, user.session_id).await?;
     Ok((
         effective_admin_role(operator, user.org_id, user.role, org_id),
         operator,
@@ -787,10 +784,7 @@ async fn require_operator(
     target_user: Option<Uuid>,
     action: PlatformAction,
 ) -> Result<(), ApiError> {
-    let operator = admin_store(auth)
-        .is_platform_admin(user.user_id)
-        .await
-        .map_err(|e| internal_error("checking platform operator", e))?;
+    let operator = crate::auth::federated::is_operator(auth, user.user_id, user.session_id).await?;
     authorize_platform_action(operator, target_user == Some(user.user_id), action)
         .map_err(|denied| platform("authorizing", denied.into()))
 }

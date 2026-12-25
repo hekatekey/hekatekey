@@ -798,6 +798,15 @@ pub struct TimeRules {
     pub max_lifetime_seconds: Option<i64>,
 }
 
+impl TimeRules {
+    /// How long a replay cache must remember the `jti` of a token expiring at
+    /// `exp`: as long as [`check_times`] still accepts it, leeway included.
+    pub fn accepted_until(&self, exp: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(exp.saturating_add(self.leeway_seconds).saturating_add(1), 0)
+            .unwrap_or(DateTime::<Utc>::MAX_UTC)
+    }
+}
+
 /// Check `exp`, `nbf` and `iat` (RFC 7519 §4.1.4-4.1.6). Returns `exp`.
 pub fn check_times(
     claims: &Map<String, Value>,
@@ -1503,6 +1512,11 @@ mod tests {
             Err(ClaimError::Expired)
         );
         assert!(check_times(&claims(json!({"exp": t - 29})), &rules).is_ok());
+        // A replay cache remembers a token for as long as it is accepted.
+        let exp = t - 30;
+        assert!(check_times(&claims(json!({"exp": exp})), &rules).is_ok());
+        assert!(rules.accepted_until(exp).timestamp() > t);
+        assert_eq!(rules.accepted_until(i64::MAX), DateTime::<Utc>::MAX_UTC);
         assert_eq!(
             check_times(&claims(json!({"exp": t + 60, "nbf": t + 31})), &rules),
             Err(ClaimError::NotYetValid)

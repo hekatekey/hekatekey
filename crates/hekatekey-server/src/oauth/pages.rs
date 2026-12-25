@@ -130,6 +130,7 @@ pub(crate) async fn login(
             user_id: user.user_id,
             auth_time: Utc::now(),
             amr: amr_for(None),
+            federated_org: None,
         });
     }
     interaction::save(state, interaction).await?;
@@ -221,6 +222,7 @@ pub(crate) async fn second_factor(
         user_id: pending.user_id,
         auth_time: Utc::now(),
         amr: amr_for(Some(method)),
+        federated_org: None,
     });
     interaction::save(state, interaction).await?;
     Ok(Outcome::Advanced)

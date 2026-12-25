@@ -344,8 +344,11 @@ fn conflict(e: KcError) -> KcError {
 }
 
 async fn set_email_verified(state: &HekatekeyState, user_id: Uuid, verified: bool) -> KcResult<()> {
-    // Only the account's own flag: a member whose account another
-    // organization shares keeps what that account has.
+    // A member whose account another organization shares keeps what that
+    // account has: every organization's clients read this flag.
+    if state.orgs.list_organizations_for_user(user_id).await?.len() > 1 {
+        return Ok(());
+    }
     state
         .storage
         .oidc

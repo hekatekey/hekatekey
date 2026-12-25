@@ -728,9 +728,13 @@ pub(crate) async fn id_token_with(
         );
     }
     // The organization the grant acts in (a Hekatekey claim, as in access
-    // tokens): what token exchange needs to accept this ID token as a
-    // subject token.
+    // tokens), and the grant itself: what token exchange needs to accept
+    // this ID token as a subject token.
     extra.insert("org_id".into(), Value::String(family.org_id.to_string()));
+    extra.insert(
+        crate::auth::token_exchange::GRANT_ID_CLAIM.into(),
+        Value::String(family.family_id.to_string()),
+    );
     extra.extend(more);
     if let Some(realm) = crate::keycloak::current() {
         let scopes: Vec<String> = hekatekey_identity::token::scope_string(&family.scopes)

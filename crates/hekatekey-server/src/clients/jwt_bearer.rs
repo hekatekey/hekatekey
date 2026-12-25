@@ -59,7 +59,7 @@
 
 use axum::http::StatusCode;
 use axum::response::Response;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{Duration, Utc};
 use hekatekey_identity::client::ScopeSet;
 use hekatekey_identity::client_assertion::{
     grant_issuer, single_jwt, verify_authorization_grant, AssertionError, AssertionRules,
@@ -453,7 +453,7 @@ async fn jwt_bearer(
             .record(
                 &format!("grant:{}", grant.issuer),
                 jti,
-                DateTime::from_timestamp(grant.exp, 0).unwrap_or(now),
+                rules.time.accepted_until(grant.exp),
             )
             .await
             .map_err(|e| OAuthError::server("recording an assertion", e))?;
