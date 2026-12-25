@@ -17,7 +17,7 @@ Hekatekey {{ .Chart.AppVersion }} has been deployed!
 NOTE: `unsealSecretName` is not set. Newly started pods boot sealed and return
 503 on `/readyz` (so they stay out of Service rotation) until each pod is
 unsealed individually via `POST /admin/unseal`.
-{{- if .Values.service.headless.enabled }}
+{{- if include "hekatekey.headlessEnabled" . }}
    Address individual pods (including NotReady sealed pods) via the headless
    Service `{{ include "hekatekey.headlessServiceName" . }}` or per-pod port-forward:
 {{- else }}

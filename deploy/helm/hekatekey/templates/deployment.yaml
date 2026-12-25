@@ -86,11 +86,11 @@ spec:
             {{- toYaml .Values.securityContext | nindent 12 }}
           {{- with .Values.livenessProbe }}
           livenessProbe:
-            {{- include "hekatekey.renderProbe" (dict "probe" . "tlsEnabled" (ne $.Values.server.tls.secretName "")) | nindent 12 }}
+            {{- include "hekatekey.renderProbe" (dict "probe" . "tlsEnabled" (eq (include "hekatekey.scheme" $) "https")) | nindent 12 }}
           {{- end }}
           {{- with .Values.readinessProbe }}
           readinessProbe:
-            {{- include "hekatekey.renderProbe" (dict "probe" . "tlsEnabled" (ne $.Values.server.tls.secretName "")) | nindent 12 }}
+            {{- include "hekatekey.renderProbe" (dict "probe" . "tlsEnabled" (eq (include "hekatekey.scheme" $) "https")) | nindent 12 }}
           {{- end }}
           {{- with .Values.lifecycle }}
           lifecycle:

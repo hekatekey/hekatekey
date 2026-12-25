@@ -69,6 +69,20 @@ Name of the headless Service used for direct per-pod addressing (e.g. unseal).
 {{- end }}
 
 {{/*
+Whether the headless Service should be rendered: defaults to enabled only when
+`unsealSecretName` is empty (so sealed NotReady pods remain addressable for
+per-pod unsealing), and disabled when unattended unsealing is configured. Set
+`service.headless.enabled` explicitly to `true` or `false` to override.
+*/}}
+{{- define "hekatekey.headlessEnabled" -}}
+{{- if kindIs "bool" .Values.service.headless.enabled -}}
+{{- if .Values.service.headless.enabled -}}true{{- end -}}
+{{- else if not .Values.unsealSecretName -}}
+true
+{{- end -}}
+{{- end }}
+
+{{/*
 Protocol scheme spoken by the Hekatekey listener (`https` when native TLS is
 enabled via `server.tls.secretName`, otherwise `http`).
 */}}

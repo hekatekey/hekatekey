@@ -79,8 +79,10 @@ service:
   annotations: {}
   # Headless Service with `publishNotReadyAddresses: true` so operators can
   # address individual pods directly (including sealed pods that are not Ready).
+  # Defaults to enabled only when `unsealSecretName` is empty; set `true` or
+  # `false` to override.
   headless:
-    enabled: true
+    enabled: null
     annotations: {}
 
 # Prometheus / OpenMetrics scraping of `GET /metrics`.

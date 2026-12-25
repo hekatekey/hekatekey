@@ -1,4 +1,4 @@
-{{- if .Values.service.headless.enabled -}}
+{{- if include "hekatekey.headlessEnabled" . -}}
 apiVersion: v1
 kind: Service
 metadata:
