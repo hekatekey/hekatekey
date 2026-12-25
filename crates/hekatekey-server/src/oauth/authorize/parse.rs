@@ -77,6 +77,53 @@ pub(super) async fn resolve_pushed(
     ))
 }
 
+struct ResolvedClient {
+    client: OAuthClient,
+    policy: ClientPolicy,
+    profile: crate::fapi::FapiProfile,
+    pushed_client_signed: Option<bool>,
+}
+
+struct ResolvedParams {
+    params: Params,
+    pushed: Option<PushedSource>,
+    signed: bool,
+    from_par: bool,
+    object_error: Option<(&'static str, String)>,
+}
+
+struct PkceParams {
+    nonce: Option<String>,
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
+}
+
+struct OidcParams {
+    prompt: Prompt,
+    max_age: Option<i64>,
+    ui_locales: Vec<String>,
+    claims_locales: Vec<String>,
+    acr_values: Vec<String>,
+    display: Option<String>,
+    kc_action: Option<String>,
+    idp_hint: Option<String>,
+    login_hint: Option<String>,
+    claims: Option<Value>,
+    id_token_hint_sub: Option<String>,
+}
+
+fn get_param(params: &Params, name: &str) -> Option<String> {
+    params.get(name).ok().flatten().map(str::to_string)
+}
+
+fn split_space(raw: Option<String>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(' ')
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Validate `params` into an [`AuthorizationRequest`] and its client. See
 /// the module doc comment for the order.
 pub(crate) async fn parse_request(
@@ -86,8 +133,87 @@ pub(crate) async fn parse_request(
     headers: &HeaderMap,
     origin: Origin,
 ) -> Result<(AuthorizationRequest, OAuthClient, ClientPolicy), Rejection> {
-    let mut params = params;
     // 1. The client and where to answer it.
+    let resolved_client = resolve_client_and_profile(state, &params, origin).await?;
+    let client = resolved_client.client;
+    let policy = resolved_client.policy;
+    let profile = resolved_client.profile;
+
+    // 2. Pushed requests (RFC 9126) and request objects (RFC 9101).
+    let resolved = resolve_par_or_jar(
+        state,
+        &client,
+        profile,
+        params,
+        resolved_client.pushed_client_signed,
+    )
+    .await?;
+    let (requested_redirect, effective_redirect_uri) =
+        validate_client_redirect(state, &client, &resolved.params).await?;
+
+    // 3. From here on, errors go to the client.
+    let state_param = get_param(&resolved.params, "state");
+    let mut target = RequestTarget {
+        redirect_uri: effective_redirect_uri.clone(),
+        mode: ResponseMode::Query,
+        state: state_param.clone(),
+        client_id: client.client_id.clone(),
+    };
+    let response_mode = parse_response_mode(&client, profile, &resolved.params, &mut target)?;
+    validate_transport_and_response_type(state, &client, profile, &resolved, &target).await?;
+
+    let (scopes, openid) = parse_scopes(state, &client, &resolved.params, &target).await?;
+    let pkce = parse_pkce(&client, &policy, profile, openid, &resolved.params, &target)?;
+    let oidc = parse_oidc_parameters(state, config, &client, &resolved.params, &target).await?;
+    let resources =
+        parse_resources(state, config, &client, &policy, &resolved.params, &target).await?;
+    let (dpop_jkt, authorization_details) =
+        parse_dpop_and_rar(state, &client, &policy, &resolved.params, &target).await?;
+    let organization =
+        parse_organization(state, &client, &policy, &resolved.params, headers, &target).await?;
+
+    Ok((
+        AuthorizationRequest {
+            client_id: client.client_id.clone(),
+            redirect_uri: requested_redirect,
+            effective_redirect_uri,
+            response_mode,
+            state: state_param,
+            scopes,
+            openid,
+            nonce: pkce.nonce,
+            code_challenge: pkce.code_challenge,
+            code_challenge_method: pkce.code_challenge_method,
+            prompt: oidc.prompt,
+            max_age: oidc.max_age,
+            id_token_hint_sub: oidc.id_token_hint_sub,
+            login_hint: oidc.login_hint,
+            ui_locales: oidc.ui_locales,
+            claims_locales: oidc.claims_locales,
+            acr_values: oidc.acr_values,
+            display: oidc.display,
+            claims: oidc.claims,
+            resources,
+            organization,
+            dpop_jkt,
+            authorization_details,
+            device: None,
+            approval: None,
+            pushed_request: resolved.pushed.map(|source| source.request_uri_hash),
+            fapi_profile: profile,
+            kc_action: oidc.kc_action,
+            idp_hint: oidc.idp_hint,
+        },
+        client,
+        policy,
+    ))
+}
+
+async fn resolve_client_and_profile(
+    state: &HekatekeyState,
+    params: &Params,
+    origin: Origin,
+) -> Result<ResolvedClient, Rejection> {
     let (client, pushed_client_signed, pushed_profile) = match origin {
         Origin::Pushed {
             client,
@@ -114,59 +240,102 @@ pub(crate) async fn parse_request(
         Some(profile) => profile,
         None => crate::fapi::profile_for(state, &client).await?,
     };
+    Ok(ResolvedClient {
+        client,
+        policy,
+        profile,
+        pushed_client_signed,
+    })
+}
 
-    // 2. Pushed requests (RFC 9126) and request objects (RFC 9101): when
-    // the request carries one, its parameters are the ONLY ones used
-    // (RFC 9126 §4, RFC 9101 §5, §6.3). Where to answer a bad one is the
-    // redirect_uri it names, if that one is registered.
-    let mut pushed: Option<PushedSource> = None;
-    let mut signed = pushed_client_signed.unwrap_or(false);
+/// Pushed requests (RFC 9126) and request objects (RFC 9101): when the request
+/// carries one, its parameters are the ONLY ones used (RFC 9126 §4,
+/// RFC 9101 §5, §6.3).
+async fn resolve_par_or_jar(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    profile: crate::fapi::FapiProfile,
+    mut params: Params,
+    pushed_client_signed: Option<bool>,
+) -> Result<ResolvedParams, Rejection> {
+    if let Some(signed) = pushed_client_signed {
+        return Ok(ResolvedParams {
+            params,
+            pushed: None,
+            signed,
+            from_par: true,
+            object_error: None,
+        });
+    }
     let pushed_uri = params
         .get("request_uri")
         .ok()
         .flatten()
         .filter(|uri| uri.starts_with(hekatekey_identity::par::REQUEST_URI_PREFIX))
         .map(str::to_string);
-    let object_error = if pushed_client_signed.is_some() {
-        None
-    } else if let Some(uri) = pushed_uri {
+    if let Some(uri) = pushed_uri {
         if params.get("request").ok().flatten().is_some() {
             return Err(page("invalid_request", "error.invalid_request"));
         }
-        let (stored, source) = resolve_pushed(state, &client, &uri).await?;
-        params = stored;
-        signed = source.signed;
-        pushed = Some(source);
-        None
-    } else {
-        match crate::clients::request_object::verify_authorization_request_under(
-            state,
-            &client,
-            params.get("client_id").ok().flatten(),
-            params.get("request").ok().flatten(),
-            params.get("request_uri").ok().flatten(),
-            profile,
-        )
-        .await
-        {
-            Ok(Some(object)) => {
-                let mut pairs: Vec<(String, String)> = object
-                    .parameters
-                    .keys()
-                    .filter_map(|name| object.get(name).map(|value| (name.clone(), value)))
-                    .collect();
-                pairs.retain(|(name, _)| name != "request" && name != "request_uri");
-                if !pairs.iter().any(|(name, _)| name == "client_id") {
-                    pairs.push(("client_id".to_string(), client.client_id.clone()));
-                }
-                params = Params::from_pairs(pairs);
-                signed = true;
-                None
-            }
-            Ok(None) => None,
-            Err(e) => Some((e.code(), e.description())),
+        let (stored, source) = resolve_pushed(state, client, &uri).await?;
+        let signed = source.signed;
+        return Ok(ResolvedParams {
+            params: stored,
+            pushed: Some(source),
+            signed,
+            from_par: true,
+            object_error: None,
+        });
+    }
+    let mut signed = false;
+    let object_error = match crate::clients::request_object::verify_authorization_request_under(
+        state,
+        client,
+        params.get("client_id").ok().flatten(),
+        params.get("request").ok().flatten(),
+        params.get("request_uri").ok().flatten(),
+        profile,
+    )
+    .await
+    {
+        Ok(Some(object)) => {
+            params = params_from_request_object(object, &client.client_id);
+            signed = true;
+            None
         }
+        Ok(None) => None,
+        Err(e) => Some((e.code(), e.description())),
     };
+    Ok(ResolvedParams {
+        params,
+        pushed: None,
+        signed,
+        from_par: false,
+        object_error,
+    })
+}
+
+fn params_from_request_object(
+    object: hekatekey_identity::request_object::RequestParameters,
+    client_id: &str,
+) -> Params {
+    let mut pairs: Vec<(String, String)> = object
+        .parameters
+        .keys()
+        .filter_map(|name| object.get(name).map(|value| (name.clone(), value)))
+        .collect();
+    pairs.retain(|(name, _)| name != "request" && name != "request_uri");
+    if !pairs.iter().any(|(name, _)| name == "client_id") {
+        pairs.push(("client_id".to_string(), client_id.to_string()));
+    }
+    Params::from_pairs(pairs)
+}
+
+async fn validate_client_redirect(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    params: &Params,
+) -> Result<(Option<String>, String), Rejection> {
     let requested_redirect = params
         .get("redirect_uri")
         .map_err(|_| page("invalid_request", "error.invalid_redirect_uri"))?
@@ -176,18 +345,18 @@ pub(crate) async fn parse_request(
         .await?
         .oauth
         .allow_loopback_http_redirects;
-    let effective_redirect_uri = resolve_redirect_uri(&client, requested_redirect.as_deref())
-        .filter(|uri| redirect_scheme_allowed(&client, uri, loopback_http))
+    let effective_redirect_uri = resolve_redirect_uri(client, requested_redirect.as_deref())
+        .filter(|uri| redirect_scheme_allowed(client, uri, loopback_http))
         .ok_or_else(|| page("invalid_request", "error.invalid_redirect_uri"))?;
+    Ok((requested_redirect, effective_redirect_uri))
+}
 
-    // 3. From here on, errors go to the client.
-    let state_param = params.get("state").ok().flatten().map(str::to_string);
-    let mut target = RequestTarget {
-        redirect_uri: effective_redirect_uri.clone(),
-        mode: ResponseMode::Query,
-        state: state_param.clone(),
-        client_id: client.client_id.clone(),
-    };
+fn parse_response_mode(
+    client: &OAuthClient,
+    profile: crate::fapi::FapiProfile,
+    params: &Params,
+    target: &mut RequestTarget,
+) -> Result<ResponseMode, Rejection> {
     let response_mode = match params.get("response_mode") {
         Ok(None) => ResponseMode::Query,
         Ok(Some(raw)) => match ResponseMode::parse(raw) {
@@ -217,15 +386,24 @@ pub(crate) async fn parse_request(
             "under FAPI 2.0 Message Signing the response_mode must be jwt, query.jwt or form_post.jwt",
         ));
     }
-    if let Some((error, description)) = object_error {
-        return Err(target.error(error, description));
+    Ok(response_mode)
+}
+
+async fn validate_transport_and_response_type(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    profile: crate::fapi::FapiProfile,
+    resolved: &ResolvedParams,
+    target: &RequestTarget,
+) -> Result<(), Rejection> {
+    if let Some((error, description)) = &resolved.object_error {
+        return Err(target.error(error, description.clone()));
     }
-    if let Some(reason) = pushed.as_ref().and_then(|source| source.unusable) {
+    if let Some(reason) = resolved.pushed.as_ref().and_then(|source| source.unusable) {
         return Err(target.error("invalid_request_uri", reason));
     }
     // RFC 9126 §5, §6: pushed authorization requests only, server-wide or
     // for this client.
-    let from_par = pushed.is_some() || pushed_client_signed.is_some();
     let par_required = state
         .global_settings()
         .await?
@@ -234,7 +412,7 @@ pub(crate) async fn parse_request(
         || client.metadata.requires_pushed_requests()
         // FAPI 2.0 §5.3.2.2-3.
         || profile.is_fapi();
-    if par_required && !from_par {
+    if par_required && !resolved.from_par {
         return Err(target.error(
             "invalid_request",
             "this client must push its authorization requests to the pushed authorization request endpoint",
@@ -242,7 +420,7 @@ pub(crate) async fn parse_request(
     }
     // RFC 9101 §10.5, RFC 9126 §2.3: a pushed request that had to be a
     // signed request object.
-    if from_par && !signed {
+    if resolved.from_par && !resolved.signed {
         let settings = match client.org_id {
             Some(org) => state.org_settings(org).await?,
             None => state.global_settings().await?,
@@ -257,15 +435,13 @@ pub(crate) async fn parse_request(
             ));
         }
     }
-    if let Some(name) = params.first_repeated(&["resource"]) {
+    if let Some(name) = resolved.params.first_repeated(&["resource"]) {
         return Err(target.error(
             "invalid_request",
             format!("{name} must appear at most once"),
         ));
     }
-    let get = |name: &str| params.get(name).ok().flatten().map(str::to_string);
-
-    match get("response_type").as_deref() {
+    match get_param(&resolved.params, "response_type").as_deref() {
         None => return Err(target.error("invalid_request", "response_type is required")),
         Some("code") => {}
         Some(_) => {
@@ -281,7 +457,15 @@ pub(crate) async fn parse_request(
             "this client may not use the authorization code grant",
         ));
     }
+    Ok(())
+}
 
+async fn parse_scopes(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    params: &Params,
+    target: &RequestTarget,
+) -> Result<(Vec<String>, bool), Rejection> {
     // Scope: the OpenID Connect scopes, and the API scopes the client
     // registered (as far as the catalog still has them).
     let catalog = state
@@ -290,9 +474,9 @@ pub(crate) async fn parse_request(
         .scope_catalog
         .scopes()
         .clone();
-    let registered = crate::clients::jwt_bearer::registered_scopes(&client).intersect(&catalog);
+    let registered = crate::clients::jwt_bearer::registered_scopes(client).intersect(&catalog);
     let mut scopes: Vec<String> = Vec::new();
-    for token in get("scope")
+    for token in get_param(params, "scope")
         .unwrap_or_default()
         .split(' ')
         .filter(|t| !t.is_empty())
@@ -321,12 +505,21 @@ pub(crate) async fn parse_request(
     if !openid || !client.allows_grant(GRANT_REFRESH_TOKEN) {
         scopes.retain(|scope| scope != "offline_access");
     }
+    Ok((scopes, openid))
+}
 
-    // PKCE.
-    let nonce = get("nonce");
-    let challenge = get("code_challenge");
-    let method = get("code_challenge_method");
-    match (&challenge, method.as_deref()) {
+fn parse_pkce(
+    client: &OAuthClient,
+    policy: &ClientPolicy,
+    profile: crate::fapi::FapiProfile,
+    openid: bool,
+    params: &Params,
+    target: &RequestTarget,
+) -> Result<PkceParams, Rejection> {
+    let nonce = get_param(params, "nonce");
+    let code_challenge = get_param(params, "code_challenge");
+    let code_challenge_method = get_param(params, "code_challenge_method");
+    match (&code_challenge, code_challenge_method.as_deref()) {
         (None, Some(_)) => {
             return Err(target.error(
                 "invalid_request",
@@ -354,13 +547,13 @@ pub(crate) async fn parse_request(
         _ => {}
     }
     // FAPI 2.0 §5.3.2.2-5: PKCE always, no exception.
-    if challenge.is_none() && profile.is_fapi() {
+    if code_challenge.is_none() && profile.is_fapi() {
         return Err(target.error(
             "invalid_request",
             "code_challenge is required (PKCE with S256, FAPI 2.0)",
         ));
     }
-    if challenge.is_none() {
+    if code_challenge.is_none() {
         let confidential = client.client_type() == ClientType::Confidential;
         let nonce_exception = confidential && openid && nonce.is_some();
         let registered_exception = confidential && openid && !policy.require_pkce;
@@ -371,10 +564,16 @@ pub(crate) async fn parse_request(
             ));
         }
     }
+    Ok(PkceParams {
+        nonce,
+        code_challenge,
+        code_challenge_method,
+    })
+}
 
-    // prompt, max_age, display, locales, acr.
+fn parse_prompt(params: &Params, target: &RequestTarget) -> Result<Prompt, Rejection> {
     let mut prompt = Prompt::default();
-    for value in get("prompt")
+    for value in get_param(params, "prompt")
         .unwrap_or_default()
         .split(' ')
         .filter(|v| !v.is_empty())
@@ -399,7 +598,18 @@ pub(crate) async fn parse_request(
             "prompt=none cannot be combined with other values",
         ));
     }
-    let max_age_param = match get("max_age") {
+    Ok(prompt)
+}
+
+async fn parse_oidc_parameters(
+    state: &HekatekeyState,
+    config: &TokenConfig,
+    client: &OAuthClient,
+    params: &Params,
+    target: &RequestTarget,
+) -> Result<OidcParams, Rejection> {
+    let prompt = parse_prompt(params, target)?;
+    let max_age_param = match get_param(params, "max_age") {
         None => None,
         Some(raw) => match raw.parse::<i64>() {
             Ok(value) if value >= 0 => Some(value),
@@ -410,62 +620,82 @@ pub(crate) async fn parse_request(
             }
         },
     };
-    let split = |raw: Option<String>| -> Vec<String> {
-        raw.unwrap_or_default()
-            .split(' ')
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-            .collect()
-    };
     // The client's registered default_max_age applies when the request
     // names none (OpenID Connect Registration §2).
     let max_age = client.effective_max_age(max_age_param);
-    let ui_locales = split(get("ui_locales"));
-    let claims_locales = split(get("claims_locales"));
-    let acr_values = client.effective_acr_values(Some(&split(get("acr_values"))));
-    let display = get("display");
+    let ui_locales = split_space(get_param(params, "ui_locales"));
+    let claims_locales = split_space(get_param(params, "claims_locales"));
+    let acr_values =
+        client.effective_acr_values(Some(&split_space(get_param(params, "acr_values"))));
+    let display = get_param(params, "display");
     // Keycloak's `kc_action` (`AuthorizationEndpoint.java:484-491`): the
     // alias before any `:parameter`. A realm parameter only.
     let kc_action = crate::keycloak::current()
-        .and(get("kc_action"))
+        .and(get_param(params, "kc_action"))
         .and_then(|raw| raw.split(':').next().map(str::to_string))
         .filter(|alias| !alias.is_empty());
-    let idp_hint = get("kc_idp_hint")
-        .or_else(|| get("idp_hint"))
+    let idp_hint = get_param(params, "kc_idp_hint")
+        .or_else(|| get_param(params, "idp_hint"))
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty() && s.len() <= hekatekey_identity::broker::MAX_ALIAS_LEN);
-    let login_hint = get("login_hint").filter(|hint| hint.len() <= 320);
+    let login_hint = get_param(params, "login_hint").filter(|hint| hint.len() <= 320);
 
-    // claims.
-    let claims = match get("claims") {
+    let claims = match get_param(params, "claims") {
         None => None,
         Some(raw) => match ClaimsRequest::parse(&raw) {
             Ok(_) => serde_json::from_str::<Value>(&raw).ok(),
             Err(e) => return Err(target.error("invalid_request", e.to_string())),
         },
     };
+    let id_token_hint_sub =
+        verify_id_token_hint_param(state, config, client, params, target).await?;
+    Ok(OidcParams {
+        prompt,
+        max_age,
+        ui_locales,
+        claims_locales,
+        acr_values,
+        display,
+        kc_action,
+        idp_hint,
+        login_hint,
+        claims,
+        id_token_hint_sub,
+    })
+}
 
-    // id_token_hint: an ID token this issuer signed for this client.
-    let id_token_hint_sub = match get("id_token_hint") {
-        None => None,
-        Some(hint) => {
-            let jwks =
-                state.tokens.jwks().await.map_err(|e| {
-                    Rejection::Server(crate::internal_error("loading the key set", e))
-                })?;
-            match verify_id_token_hint(&hint, &jwks, &config.issuer) {
-                Ok(claims) if claims.aud.contains(&client.client_id) => Some(claims.sub),
-                _ => {
-                    return Err(target.error(
-                        "invalid_request",
-                        "id_token_hint is not an ID token this server issued to this client",
-                    ))
-                }
-            }
-        }
+async fn verify_id_token_hint_param(
+    state: &HekatekeyState,
+    config: &TokenConfig,
+    client: &OAuthClient,
+    params: &Params,
+    target: &RequestTarget,
+) -> Result<Option<String>, Rejection> {
+    let Some(hint) = get_param(params, "id_token_hint") else {
+        return Ok(None);
     };
+    let jwks = state
+        .tokens
+        .jwks()
+        .await
+        .map_err(|e| Rejection::Server(crate::internal_error("loading the key set", e)))?;
+    match verify_id_token_hint(&hint, &jwks, &config.issuer) {
+        Ok(claims) if claims.aud.contains(&client.client_id) => Ok(Some(claims.sub)),
+        _ => Err(target.error(
+            "invalid_request",
+            "id_token_hint is not an ID token this server issued to this client",
+        )),
+    }
+}
 
-    // resource (RFC 8707).
+async fn parse_resources(
+    state: &HekatekeyState,
+    config: &TokenConfig,
+    client: &OAuthClient,
+    policy: &ClientPolicy,
+    params: &Params,
+    target: &RequestTarget,
+) -> Result<Vec<String>, Rejection> {
     let mut resources: Vec<String> = Vec::new();
     for resource in params.all("resource") {
         if validate_resource_indicator(resource).is_err() {
@@ -484,10 +714,19 @@ pub(crate) async fn parse_request(
             resources.push(resource.to_string());
         }
     }
+    Ok(resources)
+}
 
+async fn parse_dpop_and_rar(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    policy: &ClientPolicy,
+    params: &Params,
+    target: &RequestTarget,
+) -> Result<(Option<String>, Option<Value>), Rejection> {
     // dpop_jkt (RFC 9449 §10): the code is redeemable only with a proof by
     // this key.
-    let dpop_jkt = match get("dpop_jkt") {
+    let dpop_jkt = match get_param(params, "dpop_jkt") {
         None => None,
         Some(raw) if crate::auth::dpop::is_valid_dpop_jkt(&raw) => Some(raw),
         Some(_) => {
@@ -502,12 +741,12 @@ pub(crate) async fn parse_request(
     // client's organization (for a client of several organizations, the
     // global one now, the chosen organization's after sign-in).
     let authorization_details =
-        match get("authorization_details") {
+        match get_param(params, "authorization_details") {
             None => None,
             Some(raw) => {
                 let only_org = client.org_id.filter(|_| !policy.all_organizations);
                 let registry = super::super::rar::registry_for(state, only_org).await?;
-                match super::super::rar::check(&raw, &registry, &client) {
+                match super::super::rar::check(&raw, &registry, client) {
                     Ok(entries) => Some(Value::Array(entries)),
                     Err(e) => return Err(target.error(
                         hekatekey_identity::authorization_details::INVALID_AUTHORIZATION_DETAILS,
@@ -516,9 +755,18 @@ pub(crate) async fn parse_request(
                 }
             }
         };
+    Ok((dpop_jkt, authorization_details))
+}
 
-    // organization (vendor extension) or the custom domain.
-    let organization = match get("organization") {
+async fn parse_organization(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    policy: &ClientPolicy,
+    params: &Params,
+    headers: &HeaderMap,
+    target: &RequestTarget,
+) -> Result<Option<RequestedOrganization>, Rejection> {
+    let organization = match get_param(params, "organization") {
         Some(raw) => {
             let org_id = match Uuid::parse_str(&raw) {
                 Ok(id) => state.orgs_exists(id).await?.then_some(id),
@@ -550,42 +798,7 @@ pub(crate) async fn parse_request(
             ));
         }
     }
-
-    Ok((
-        AuthorizationRequest {
-            client_id: client.client_id.clone(),
-            redirect_uri: requested_redirect,
-            effective_redirect_uri,
-            response_mode,
-            state: state_param,
-            scopes,
-            openid,
-            nonce,
-            code_challenge: challenge,
-            code_challenge_method: method,
-            prompt,
-            max_age,
-            id_token_hint_sub,
-            login_hint,
-            ui_locales,
-            claims_locales,
-            acr_values,
-            display,
-            claims,
-            resources,
-            organization,
-            dpop_jkt,
-            authorization_details,
-            device: None,
-            approval: None,
-            pushed_request: pushed.map(|source| source.request_uri_hash),
-            fapi_profile: profile,
-            kc_action,
-            idp_hint,
-        },
-        client,
-        policy,
-    ))
+    Ok(organization)
 }
 
 /// RFC 9700 §2.6, checked again at request time whatever the registration

@@ -323,6 +323,52 @@ fn is_unassigned(value: &Value) -> bool {
     }
 }
 
+struct ResolvedTarget {
+    container: Option<&'static str>,
+    attr: &'static AttrDef,
+    sub: Option<&'static AttrDef>,
+}
+
+fn check_immutable(
+    current: Option<&Value>,
+    def: &AttrDef,
+    new_value: &Value,
+    label: &str,
+) -> Result<(), ScimError> {
+    if def.mutability == Mutability::Immutable
+        && current.is_some_and(|c| !is_unassigned(c) && c != new_value)
+    {
+        return Err(ScimError::mutability(format!("{label} is immutable")));
+    }
+    Ok(())
+}
+
+fn ensure_array_mut<'a>(
+    root: &'a mut Map<String, Value>,
+    name: &str,
+) -> Result<&'a mut Vec<Value>, ScimError> {
+    let items = root
+        .entry(name.to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !items.is_array() {
+        *items = Value::Array(values_of(items));
+    }
+    items.as_array_mut().ok_or_else(ScimError::internal)
+}
+
+fn ensure_object_mut<'a>(
+    root: &'a mut Map<String, Value>,
+    name: &str,
+) -> Result<&'a mut Map<String, Value>, ScimError> {
+    let object = root
+        .entry(name.to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !object.is_object() {
+        *object = Value::Object(Map::new());
+    }
+    object.as_object_mut().ok_or_else(ScimError::internal)
+}
+
 fn apply_at(
     kind: ResourceKind,
     resource: &mut Value,
@@ -330,47 +376,68 @@ fn apply_at(
     path: &PatchPath,
     value: Option<&Value>,
 ) -> Result<(), ScimError> {
-    // A bare extension URN: the whole extension object.
     if path.attr.is_schema_only() {
-        let urn = path.attr.schema.as_deref().unwrap_or_default();
-        let extension = kind.extension(urn).ok_or_else(|| {
-            ScimError::invalid_path(format!("{urn} is not an extension of a {}", kind.name()))
-        })?;
-        return match op {
-            OpKind::Remove => {
-                if let Some(root) = resource.as_object_mut() {
-                    root.remove(extension.id);
-                }
-                Ok(())
-            }
-            _ => {
-                let object = value.and_then(Value::as_object).ok_or_else(|| {
-                    ScimError::invalid_value(format!("{urn} takes an object of attributes"))
-                })?;
-                for (key, item) in object {
-                    let attr = AttrPath::parse(key).map_err(|e| {
-                        ScimError::invalid_path(format!("{urn} value key {key:?}: {e}"))
-                    })?;
-                    if attr.schema.is_some() {
-                        return Err(ScimError::invalid_path(format!(
-                            "{key:?} inside {urn} must be a plain attribute name"
-                        )));
-                    }
-                    let inner = PatchPath {
-                        attr: AttrPath {
-                            schema: Some(extension.id.to_string()),
-                            ..attr
-                        },
-                        filter: None,
-                        sub: None,
-                    };
-                    apply_at(kind, resource, op, &inner, Some(item))?;
-                }
-                Ok(())
-            }
-        };
+        return apply_extension_object(kind, resource, op, path, value);
     }
 
+    let target = resolve_target(kind, path)?;
+    if op == OpKind::Remove {
+        return apply_remove(resource, &target, path.filter.as_ref(), value);
+    }
+
+    let value = value.ok_or_else(|| ScimError::invalid_value("the operation needs a value"))?;
+    let root = container(resource, target.container, true).ok_or_else(ScimError::internal)?;
+
+    match op {
+        OpKind::Add => apply_add(root, &target, path.filter.as_ref(), value),
+        OpKind::Replace => apply_replace(root, &target, path.filter.as_ref(), value),
+        OpKind::Remove => Ok(()),
+    }
+}
+
+/// Apply an operation targeting a bare extension URN (the whole extension object).
+fn apply_extension_object(
+    kind: ResourceKind,
+    resource: &mut Value,
+    op: OpKind,
+    path: &PatchPath,
+    value: Option<&Value>,
+) -> Result<(), ScimError> {
+    let urn = path.attr.schema.as_deref().unwrap_or_default();
+    let extension = kind.extension(urn).ok_or_else(|| {
+        ScimError::invalid_path(format!("{urn} is not an extension of a {}", kind.name()))
+    })?;
+    if op == OpKind::Remove {
+        if let Some(root) = resource.as_object_mut() {
+            root.remove(extension.id);
+        }
+        return Ok(());
+    }
+    let object = value
+        .and_then(Value::as_object)
+        .ok_or_else(|| ScimError::invalid_value(format!("{urn} takes an object of attributes")))?;
+    for (key, item) in object {
+        let attr = AttrPath::parse(key)
+            .map_err(|e| ScimError::invalid_path(format!("{urn} value key {key:?}: {e}")))?;
+        if attr.schema.is_some() {
+            return Err(ScimError::invalid_path(format!(
+                "{key:?} inside {urn} must be a plain attribute name"
+            )));
+        }
+        let inner = PatchPath {
+            attr: AttrPath {
+                schema: Some(extension.id.to_string()),
+                ..attr
+            },
+            filter: None,
+            sub: None,
+        };
+        apply_at(kind, resource, op, &inner, Some(item))?;
+    }
+    Ok(())
+}
+
+fn resolve_target(kind: ResourceKind, path: &PatchPath) -> Result<ResolvedTarget, ScimError> {
     let resolved = resolve_path(kind, &path.attr)?;
     let attr = resolved.attr;
     check_writable(attr, attr.name)?;
@@ -380,19 +447,7 @@ fn apply_at(
     // The sub-attribute addressed, from `a.b` or `a[filter].b`.
     let sub_name = path.sub.as_deref().or(path.attr.sub.as_deref());
     let sub = match sub_name {
-        Some(name) => {
-            if !attr.is_complex() {
-                return Err(ScimError::invalid_path(format!(
-                    "{} has no sub-attributes",
-                    attr.name
-                )));
-            }
-            let sub = attr.sub(name).ok_or_else(|| {
-                ScimError::invalid_path(format!("{} has no sub-attribute {name}", attr.name))
-            })?;
-            check_writable(sub, &format!("{}.{}", attr.name, sub.name))?;
-            Some(sub)
-        }
+        Some(name) => Some(resolve_writable_sub(attr, name)?),
         None => None,
     };
     if let Some(filter) = &path.filter {
@@ -406,247 +461,279 @@ fn apply_at(
             .validate_element(attr)
             .map_err(|e| ScimError::invalid_path(e.detail))?;
     }
+    Ok(ResolvedTarget {
+        container: resolved.container,
+        attr,
+        sub,
+    })
+}
 
-    if op == OpKind::Remove {
-        let target = sub.unwrap_or(attr);
-        if target.required && path.filter.is_none() {
-            return Err(ScimError::mutability(format!(
-                "{} is required and cannot be removed",
-                target.name
+fn resolve_writable_sub(attr: &'static AttrDef, name: &str) -> Result<&'static AttrDef, ScimError> {
+    if !attr.is_complex() {
+        return Err(ScimError::invalid_path(format!(
+            "{} has no sub-attributes",
+            attr.name
+        )));
+    }
+    let sub = attr.sub(name).ok_or_else(|| {
+        ScimError::invalid_path(format!("{} has no sub-attribute {name}", attr.name))
+    })?;
+    check_writable(sub, &format!("{}.{}", attr.name, sub.name))?;
+    Ok(sub)
+}
+
+fn apply_add(
+    root: &mut Map<String, Value>,
+    target: &ResolvedTarget,
+    filter: Option<&Filter>,
+    value: &Value,
+) -> Result<(), ScimError> {
+    if let Some(filter) = filter {
+        return apply_filtered(root, OpKind::Add, target, filter, value);
+    }
+    if let Some(sub) = target.sub {
+        return apply_sub_attribute(root, target.attr, sub, value);
+    }
+    if target.attr.multi_valued {
+        return add_multi_valued(root, target.attr, value);
+    }
+    if target.attr.is_complex() {
+        return merge_complex_attribute(root, target.attr, value);
+    }
+    set_scalar_attribute(root, target.attr, value)
+}
+
+fn apply_replace(
+    root: &mut Map<String, Value>,
+    target: &ResolvedTarget,
+    filter: Option<&Filter>,
+    value: &Value,
+) -> Result<(), ScimError> {
+    if let Some(filter) = filter {
+        return apply_filtered(root, OpKind::Replace, target, filter, value);
+    }
+    if let Some(sub) = target.sub {
+        return apply_sub_attribute(root, target.attr, sub, value);
+    }
+    if target.attr.multi_valued {
+        return replace_multi_valued(root, target.attr, value);
+    }
+    if target.attr.is_complex() {
+        return merge_complex_attribute(root, target.attr, value);
+    }
+    set_scalar_attribute(root, target.attr, value)
+}
+
+/// Apply `add` or `replace` to `attr[filter]` or `attr[filter].sub`.
+fn apply_filtered(
+    root: &mut Map<String, Value>,
+    op: OpKind,
+    target: &ResolvedTarget,
+    filter: &Filter,
+    value: &Value,
+) -> Result<(), ScimError> {
+    let items = ensure_array_mut(root, target.attr.name)?;
+    let matching: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.is_object() && filter.matches_element(target.attr, item))
+        .map(|(index, _)| index)
+        .collect();
+    if matching.is_empty() {
+        if op == OpKind::Replace {
+            return Err(ScimError::no_target(format!(
+                "no value of {} matches the filter",
+                target.attr.name
             )));
         }
-        if sub.is_none() && attr.required {
-            return Err(ScimError::mutability(format!(
-                "{} is required and cannot be removed",
-                attr.name
-            )));
-        }
-        return remove(
-            resource,
-            resolved.container,
-            attr,
-            sub,
-            path.filter.as_ref(),
-            value,
-        );
+        return create_filtered_element(items, target.attr, target.sub, filter, value);
     }
 
-    let value = value.ok_or_else(|| ScimError::invalid_value("the operation needs a value"))?;
-    let root = container(resource, resolved.container, true).ok_or_else(ScimError::internal)?;
+    let mut primaries = Vec::new();
+    for index in matching {
+        let element = items[index]
+            .as_object_mut()
+            .ok_or_else(ScimError::internal)?;
+        update_filtered_element(element, target.attr, target.sub, value)?;
+        if is_primary(&items[index]) {
+            primaries.push(index);
+        }
+    }
+    if !primaries.is_empty() {
+        clear_other_primaries(items, &primaries);
+    }
+    Ok(())
+}
 
-    // Immutable, single-valued: only settable while unassigned or unchanged.
-    let immutable_conflict = |current: Option<&Value>, def: &AttrDef| {
-        def.mutability == Mutability::Immutable
-            && current.is_some_and(|c| !is_unassigned(c) && c != value)
+/// `add` through a filter that matches nothing: create the value described by
+/// the filter's equality tests.
+fn create_filtered_element(
+    items: &mut Vec<Value>,
+    attr: &AttrDef,
+    sub: Option<&AttrDef>,
+    filter: &Filter,
+    value: &Value,
+) -> Result<(), ScimError> {
+    let mut created = equality_template(filter).ok_or_else(|| {
+        ScimError::no_target(format!(
+            "no value of {} matches the filter, and the filter does not describe a new one",
+            attr.name
+        ))
+    })?;
+    match sub {
+        Some(sub) => {
+            created.insert(sub.name.to_string(), value.clone());
+        }
+        None => created.extend(complex_value(attr, value)?),
+    }
+    let set_primary = created.get("primary").and_then(as_bool) == Some(true);
+    items.push(Value::Object(created));
+    if set_primary {
+        let keep = items.len() - 1;
+        clear_other_primaries(items, &[keep]);
+    }
+    Ok(())
+}
+
+fn update_filtered_element(
+    element: &mut Map<String, Value>,
+    attr: &AttrDef,
+    sub: Option<&AttrDef>,
+    value: &Value,
+) -> Result<(), ScimError> {
+    if let Some(sub) = sub {
+        let label = format!("{}.{}", attr.name, sub.name);
+        check_immutable(element.get(sub.name), sub, value, &label)?;
+        element.insert(sub.name.to_string(), value.clone());
+        return Ok(());
+    }
+    for (key, v) in complex_value(attr, value)? {
+        if let Some(sub) = attr.sub(&key) {
+            let label = format!("{}.{}", attr.name, sub.name);
+            check_writable(sub, &label)?;
+            check_immutable(element.get(sub.name), sub, &v, &label)?;
+        }
+        element.insert(key, v);
+    }
+    Ok(())
+}
+
+/// Apply `add` or `replace` to `attr.sub` (without a filter).
+fn apply_sub_attribute(
+    root: &mut Map<String, Value>,
+    attr: &AttrDef,
+    sub: &AttrDef,
+    value: &Value,
+) -> Result<(), ScimError> {
+    if attr.multi_valued {
+        // Every existing value (or a new one when there is none).
+        let items = ensure_array_mut(root, attr.name)?;
+        if items.is_empty() {
+            let mut created = Map::new();
+            created.insert(sub.name.to_string(), value.clone());
+            items.push(Value::Object(created));
+            return Ok(());
+        }
+        for item in items.iter_mut().filter_map(Value::as_object_mut) {
+            item.insert(sub.name.to_string(), value.clone());
+        }
+        return Ok(());
+    }
+    let object = ensure_object_mut(root, attr.name)?;
+    let label = format!("{}.{}", attr.name, sub.name);
+    check_immutable(object.get(sub.name), sub, value, &label)?;
+    object.insert(sub.name.to_string(), value.clone());
+    Ok(())
+}
+
+fn replace_multi_valued(
+    root: &mut Map<String, Value>,
+    attr: &AttrDef,
+    value: &Value,
+) -> Result<(), ScimError> {
+    let mut items = Vec::new();
+    for item in values_of(value) {
+        items.push(if attr.is_complex() {
+            Value::Object(complex_value(attr, &item)?)
+        } else {
+            item
+        });
+    }
+    root.insert(attr.name.to_string(), Value::Array(items));
+    Ok(())
+}
+
+fn add_multi_valued(
+    root: &mut Map<String, Value>,
+    attr: &AttrDef,
+    value: &Value,
+) -> Result<(), ScimError> {
+    let items = ensure_array_mut(root, attr.name)?;
+    for item in values_of(value) {
+        if attr.is_complex() {
+            add_complex_element(items, attr, &item)?;
+        } else if !items.contains(&item) {
+            items.push(item);
+        }
+    }
+    Ok(())
+}
+
+fn add_complex_element(
+    items: &mut Vec<Value>,
+    attr: &AttrDef,
+    item: &Value,
+) -> Result<(), ScimError> {
+    let element = complex_value(attr, item)?;
+    let existing = items.iter().position(|current| {
+        current
+            .as_object()
+            .is_some_and(|current| same_element(attr, current, &element))
+    });
+    let primary = element.get("primary").and_then(as_bool) == Some(true);
+    let index = if let Some(index) = existing {
+        // Already there: nothing to add (but a primary flag on the repeat still
+        // moves primary).
+        if primary {
+            if let Some(current) = items[index].as_object_mut() {
+                current.insert("primary".into(), Value::Bool(true));
+            }
+        }
+        index
+    } else {
+        items.push(Value::Object(element));
+        items.len() - 1
     };
-
-    match (&path.filter, sub) {
-        // attr[filter] or attr[filter].sub
-        (Some(filter), sub) => {
-            let items = root
-                .entry(attr.name.to_string())
-                .or_insert_with(|| Value::Array(Vec::new()));
-            if !items.is_array() {
-                *items = Value::Array(values_of(items));
-            }
-            let items = items.as_array_mut().ok_or_else(ScimError::internal)?;
-            let matching: Vec<usize> = items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| item.is_object() && filter.matches_element(attr, item))
-                .map(|(index, _)| index)
-                .collect();
-            if matching.is_empty() {
-                if op == OpKind::Replace {
-                    return Err(ScimError::no_target(format!(
-                        "no value of {} matches the filter",
-                        attr.name
-                    )));
-                }
-                // add through a filter that matches nothing: create the
-                // value the filter's equality tests describe.
-                let mut created = equality_template(filter).ok_or_else(|| {
-                    ScimError::no_target(format!(
-                        "no value of {} matches the filter, and the filter does not describe a new one",
-                        attr.name
-                    ))
-                })?;
-                match sub {
-                    Some(sub) => {
-                        created.insert(sub.name.to_string(), value.clone());
-                    }
-                    None => created.extend(complex_value(attr, value)?),
-                }
-                let set_primary = created.get("primary").and_then(as_bool) == Some(true);
-                items.push(Value::Object(created));
-                if set_primary {
-                    let keep = items.len() - 1;
-                    clear_other_primaries(items, &[keep]);
-                }
-                return Ok(());
-            }
-            let mut primaries = Vec::new();
-            for index in &matching {
-                let element = items[*index]
-                    .as_object_mut()
-                    .ok_or_else(ScimError::internal)?;
-                match sub {
-                    Some(sub) => {
-                        if immutable_conflict(element.get(sub.name), sub) {
-                            return Err(ScimError::mutability(format!(
-                                "{}.{} is immutable",
-                                attr.name, sub.name
-                            )));
-                        }
-                        element.insert(sub.name.to_string(), value.clone());
-                    }
-                    None => {
-                        for (key, v) in complex_value(attr, value)? {
-                            if let Some(sub) = attr.sub(&key) {
-                                check_writable(sub, &format!("{}.{}", attr.name, sub.name))?;
-                                if immutable_conflict(element.get(sub.name), sub) {
-                                    return Err(ScimError::mutability(format!(
-                                        "{}.{} is immutable",
-                                        attr.name, sub.name
-                                    )));
-                                }
-                            }
-                            element.insert(key, v);
-                        }
-                    }
-                }
-                if is_primary(&items[*index]) {
-                    primaries.push(*index);
-                }
-            }
-            if !primaries.is_empty() {
-                clear_other_primaries(items, &primaries);
-            }
-            Ok(())
-        }
-
-        // attr.sub (no filter)
-        (None, Some(sub)) => {
-            if attr.multi_valued {
-                // Every existing value (or a new one when there is none).
-                let items = root
-                    .entry(attr.name.to_string())
-                    .or_insert_with(|| Value::Array(Vec::new()));
-                if !items.is_array() {
-                    *items = Value::Array(values_of(items));
-                }
-                let items = items.as_array_mut().ok_or_else(ScimError::internal)?;
-                if items.is_empty() {
-                    let mut created = Map::new();
-                    created.insert(sub.name.to_string(), value.clone());
-                    items.push(Value::Object(created));
-                } else {
-                    for item in items.iter_mut() {
-                        if let Some(element) = item.as_object_mut() {
-                            element.insert(sub.name.to_string(), value.clone());
-                        }
-                    }
-                }
-                return Ok(());
-            }
-            let object = root
-                .entry(attr.name.to_string())
-                .or_insert_with(|| Value::Object(Map::new()));
-            if !object.is_object() {
-                *object = Value::Object(Map::new());
-            }
-            let object = object.as_object_mut().ok_or_else(ScimError::internal)?;
-            if immutable_conflict(object.get(sub.name), sub) {
-                return Err(ScimError::mutability(format!(
-                    "{}.{} is immutable",
-                    attr.name, sub.name
-                )));
-            }
-            object.insert(sub.name.to_string(), value.clone());
-            Ok(())
-        }
-
-        // attr (no filter, no sub)
-        (None, None) => {
-            if attr.multi_valued {
-                let new_values = values_of(value);
-                if op == OpKind::Replace {
-                    let mut items = Vec::new();
-                    for item in &new_values {
-                        items.push(if attr.is_complex() {
-                            Value::Object(complex_value(attr, item)?)
-                        } else {
-                            item.clone()
-                        });
-                    }
-                    root.insert(attr.name.to_string(), Value::Array(items));
-                    return Ok(());
-                }
-                let items = root
-                    .entry(attr.name.to_string())
-                    .or_insert_with(|| Value::Array(Vec::new()));
-                if !items.is_array() {
-                    *items = Value::Array(values_of(items));
-                }
-                let items = items.as_array_mut().ok_or_else(ScimError::internal)?;
-                for item in new_values {
-                    if attr.is_complex() {
-                        let element = complex_value(attr, &item)?;
-                        let existing = items.iter().position(|current| {
-                            current
-                                .as_object()
-                                .is_some_and(|current| same_element(attr, current, &element))
-                        });
-                        let primary = element.get("primary").and_then(as_bool) == Some(true);
-                        let index = match existing {
-                            // Already there: nothing to add (but a primary
-                            // flag on the repeat still moves primary).
-                            Some(index) => {
-                                if primary {
-                                    if let Some(current) = items[index].as_object_mut() {
-                                        current.insert("primary".into(), Value::Bool(true));
-                                    }
-                                }
-                                index
-                            }
-                            None => {
-                                items.push(Value::Object(element));
-                                items.len() - 1
-                            }
-                        };
-                        if primary {
-                            clear_other_primaries(items, &[index]);
-                        }
-                    } else if !items.contains(&item) {
-                        items.push(item);
-                    }
-                }
-                return Ok(());
-            }
-            if attr.is_complex() {
-                let incoming = complex_value(attr, value)?;
-                let object = root
-                    .entry(attr.name.to_string())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if !object.is_object() {
-                    *object = Value::Object(Map::new());
-                }
-                let object = object.as_object_mut().ok_or_else(ScimError::internal)?;
-                for (key, v) in incoming {
-                    if let Some(sub) = attr.sub(&key) {
-                        check_writable(sub, &format!("{}.{}", attr.name, sub.name))?;
-                    }
-                    object.insert(key, v);
-                }
-                return Ok(());
-            }
-            if immutable_conflict(root.get(attr.name), attr) {
-                return Err(ScimError::mutability(format!("{} is immutable", attr.name)));
-            }
-            root.insert(attr.name.to_string(), value.clone());
-            Ok(())
-        }
+    if primary {
+        clear_other_primaries(items, &[index]);
     }
+    Ok(())
+}
+
+fn merge_complex_attribute(
+    root: &mut Map<String, Value>,
+    attr: &AttrDef,
+    value: &Value,
+) -> Result<(), ScimError> {
+    let incoming = complex_value(attr, value)?;
+    let object = ensure_object_mut(root, attr.name)?;
+    for (key, v) in incoming {
+        if let Some(sub) = attr.sub(&key) {
+            check_writable(sub, &format!("{}.{}", attr.name, sub.name))?;
+        }
+        object.insert(key, v);
+    }
+    Ok(())
+}
+
+fn set_scalar_attribute(
+    root: &mut Map<String, Value>,
+    attr: &AttrDef,
+    value: &Value,
+) -> Result<(), ScimError> {
+    check_immutable(root.get(attr.name), attr, value, attr.name)?;
+    root.insert(attr.name.to_string(), value.clone());
+    Ok(())
 }
 
 /// `{"type": "work"}` from `type eq "work"` (and conjunctions of such
@@ -674,99 +761,127 @@ fn equality_template(filter: &Filter) -> Option<Map<String, Value>> {
     collect(filter, &mut template).then_some(template)
 }
 
-fn remove(
+fn apply_remove(
     resource: &mut Value,
-    urn: Option<&'static str>,
-    attr: &'static AttrDef,
-    sub: Option<&'static AttrDef>,
+    target: &ResolvedTarget,
     filter: Option<&Filter>,
     value: Option<&Value>,
 ) -> Result<(), ScimError> {
-    let Some(root) = container(resource, urn, false) else {
+    let checked = target.sub.unwrap_or(target.attr);
+    if checked.required && filter.is_none() {
+        return Err(ScimError::mutability(format!(
+            "{} is required and cannot be removed",
+            checked.name
+        )));
+    }
+    if target.sub.is_none() && target.attr.required {
+        return Err(ScimError::mutability(format!(
+            "{} is required and cannot be removed",
+            target.attr.name
+        )));
+    }
+    let Some(root) = container(resource, target.container, false) else {
         return Ok(());
     };
-    let Some(current) = root.get_mut(attr.name) else {
+    let Some(current) = root.get_mut(target.attr.name) else {
         return Ok(());
     };
-    match (filter, sub) {
-        (Some(filter), sub) => {
-            let Some(items) = current.as_array_mut() else {
-                return Ok(());
-            };
-            match sub {
-                Some(sub) => {
-                    for item in items.iter_mut() {
-                        if item.is_object() && filter.matches_element(attr, item) {
-                            if let Some(element) = item.as_object_mut() {
-                                element.remove(sub.name);
-                            }
-                        }
-                    }
-                    items.retain(|item| !is_unassigned(item));
-                }
-                None => {
-                    items.retain(|item| !(item.is_object() && filter.matches_element(attr, item)))
-                }
-            }
-        }
-        (None, Some(sub)) => match current {
-            Value::Array(items) => {
-                for item in items.iter_mut() {
-                    if let Some(element) = item.as_object_mut() {
-                        element.remove(sub.name);
-                    }
-                }
-                items.retain(|item| !is_unassigned(item));
-            }
-            Value::Object(object) => {
-                object.remove(sub.name);
-            }
-            _ => {}
-        },
+
+    match (filter, target.sub) {
+        (Some(filter), sub) => remove_filtered(current, target.attr, sub, filter),
+        (None, Some(sub)) => remove_sub_attribute(current, sub),
         (None, None) => {
             let listed = value.map(values_of).filter(|listed| !listed.is_empty());
             match (listed, current.as_array_mut()) {
                 // Entra ID: remove only the listed values.
-                (Some(listed), Some(items)) if attr.multi_valued => {
-                    let mut targets = Vec::new();
-                    for item in &listed {
-                        targets.push(if attr.is_complex() {
-                            complex_value(attr, item)?
-                        } else {
-                            let mut m = Map::new();
-                            m.insert("value".into(), item.clone());
-                            m
-                        });
-                    }
-                    items.retain(|item| {
-                        let element = match item {
-                            Value::Object(object) => object.clone(),
-                            other => {
-                                let mut m = Map::new();
-                                m.insert("value".into(), other.clone());
-                                m
-                            }
-                        };
-                        !targets
-                            .iter()
-                            .any(|target| same_element(attr, &element, target))
-                    });
+                (Some(listed), Some(items)) if target.attr.multi_valued => {
+                    remove_listed_values(items, target.attr, &listed)?;
                 }
                 _ => {
-                    root.remove(attr.name);
+                    root.remove(target.attr.name);
                     return Ok(());
                 }
             }
         }
     }
-    if root.get(attr.name).is_some_and(is_unassigned) {
-        root.remove(attr.name);
+
+    if root.get(target.attr.name).is_some_and(is_unassigned) {
+        root.remove(target.attr.name);
     }
-    if let (Some(urn), Some(resource)) = (urn, resource.as_object_mut()) {
+    if let (Some(urn), Some(resource)) = (target.container, resource.as_object_mut()) {
         if resource.get(urn).is_some_and(is_unassigned) {
             resource.remove(urn);
         }
     }
+    Ok(())
+}
+
+fn remove_filtered(
+    current: &mut Value,
+    attr: &'static AttrDef,
+    sub: Option<&'static AttrDef>,
+    filter: &Filter,
+) {
+    let Some(items) = current.as_array_mut() else {
+        return;
+    };
+    let Some(sub) = sub else {
+        items.retain(|item| !(item.is_object() && filter.matches_element(attr, item)));
+        return;
+    };
+    for item in items.iter_mut() {
+        if item.is_object() && filter.matches_element(attr, item) {
+            if let Some(element) = item.as_object_mut() {
+                element.remove(sub.name);
+            }
+        }
+    }
+    items.retain(|item| !is_unassigned(item));
+}
+
+fn remove_sub_attribute(current: &mut Value, sub: &AttrDef) {
+    match current {
+        Value::Array(items) => {
+            for element in items.iter_mut().filter_map(Value::as_object_mut) {
+                element.remove(sub.name);
+            }
+            items.retain(|item| !is_unassigned(item));
+        }
+        Value::Object(object) => {
+            object.remove(sub.name);
+        }
+        _ => {}
+    }
+}
+
+fn remove_listed_values(
+    items: &mut Vec<Value>,
+    attr: &AttrDef,
+    listed: &[Value],
+) -> Result<(), ScimError> {
+    let mut targets = Vec::new();
+    for item in listed {
+        targets.push(if attr.is_complex() {
+            complex_value(attr, item)?
+        } else {
+            let mut m = Map::new();
+            m.insert("value".into(), item.clone());
+            m
+        });
+    }
+    items.retain(|item| {
+        let element = match item {
+            Value::Object(object) => object.clone(),
+            other => {
+                let mut m = Map::new();
+                m.insert("value".into(), other.clone());
+                m
+            }
+        };
+        !targets
+            .iter()
+            .any(|target| same_element(attr, &element, target))
+    });
     Ok(())
 }
 
