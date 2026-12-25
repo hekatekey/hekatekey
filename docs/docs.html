@@ -326,9 +326,9 @@ docker pull ghcr.io/hekatekey/hekatekey:0.2.0</code></pre>
 host = "smtp.example.com"
 port = 587
 from = "HekateKey &lt;auth@example.com&gt;"
-tls = "starttls" # "starttls" | "implicit" | "none"
+tls = "starttls" # "starttls" | "tls" | "none"
 username = "smtp-user"
-password = "smtp-password"</code></pre>
+password_file = "smtp-password"</code></pre>
       <h3 data-doc-s="config_h3">Unattended first-boot seeding</h3>
       <p data-doc-html="config_p2">Run <code>hekatekey init --seed seed.toml</code> to atomically provision the initial operator, organizations, users, RFC 8707 resources, OAuth clients, and deployment settings in a single transaction:</p>
       <pre data-code-lang="toml"><code>unseal_passphrase_file = "passphrase.txt"

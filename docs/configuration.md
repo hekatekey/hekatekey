@@ -25,13 +25,13 @@ section.
 ```toml
 database_url = "postgres://hekatekey@db.internal/hekatekey?sslmode=verify-full"
 
-[smtp]                                 # optional; without it, mail logs to stdout
+[smtp]                                 # optional; without it, no email is delivered
 host = "smtp.example.com"
 port = 587
 from = "Hekatekey <auth@example.com>"
-tls = "starttls"                       # "starttls" | "implicit" | "none"
+tls = "starttls"                       # "starttls" | "tls" | "none"
 username = "smtp-user"
-password = "smtp-password"
+password_file = "smtp-password"        # relative to this file
 ```
 
 The binary also clears libpq's `PG*` variables (`PGHOST`, `PGPASSWORD`, …) at start, so the driver cannot fill in what the URL leaves out: put host, user, password, database and `sslmode` in the URL.
@@ -81,7 +81,7 @@ normalized: trimmed, without a trailing slash.
 |---|---|---|---|---|
 | `publicUrl` | URL or `null` | `null` | global | Absolute `http(s)` URL of the web application people use. Password-reset and invitation emails link here (`/reset-password?token=…`, `/invite/{token}`); links are never built from request headers. `null`: those emails are not sent (the invitation token is still returned to the inviter). |
 | `signup` | string | `"invite-only"` | global | `open` (anyone may create an account and organization), `first-account-only` (only while no account exists — after `hekatekey init` this means invitation only), `invite-only` (accounts are created only by accepting an invitation). An identity provider on the internet should not let strangers create organizations; opt into `open` deliberately. |
-| `mailer` | string | `"log"` | global | `log` writes each email to the log (recipient redacted at `info`, full body only at `debug`); `none` drops them. Production deployments supply their own delivery provider through the library (`HekatekeyState::with_mailer`); an SMTP mailer is not built yet. |
+| `mailer` | string | `"log"` | global | `log` writes each email to the log (recipient redacted at `info`, full body only at `debug`); `none` drops them. Neither delivers. With an `[smtp]` section in `hekatekey.toml`, email goes through that relay and this setting is not used; without one, the server warns at start. A host can also plug in a provider through the library (`HekatekeyState::with_mailer`). |
 | `secureCookies` | bool | `false` | global | Add `Secure` to the session cookie. Turn on whenever the server is reached over HTTPS. |
 | `sessionTtlHours` | integer 1–8760 | `168` | global, **organization** | Lifetime of a sign-in session in that organization. |
 
@@ -431,7 +431,6 @@ Owners and admins set, per API key, with
 
 ## Not configurable yet
 
-- An SMTP (or other) mailer — plug one in through the library.
 - A KMS or Vault key provider, or the hybrid ML-KEM-768 one.
 - Rotating the root key or changing the unseal passphrase.
 - Per-organization lockout, password policy or MFA enforcement.

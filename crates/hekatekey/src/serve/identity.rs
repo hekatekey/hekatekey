@@ -86,6 +86,11 @@ pub async fn serve(
         })?;
         tracing::info!(host = %smtp.host, from = %smtp.from, "SMTP mailer configured");
         state = state.with_mailer(Arc::new(mailer));
+    } else {
+        tracing::warn!(
+            "no [smtp] section in the configuration: password resets, invitations and \
+             approval requests are not delivered by email"
+        );
     }
 
     // Fail at start, not at the first request, when the stored settings

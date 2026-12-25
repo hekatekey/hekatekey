@@ -72,6 +72,41 @@ fn seal() -> SealedRootKey {
     }
 }
 
+/// Several instances that start at once on an empty schema migrate it once,
+/// and none of them leaves the migration lock behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn instances_starting_together_migrate_an_empty_schema() {
+    let Some((pool, db)) = isolated_pool("migrate_together").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    for statement in ["DROP SCHEMA public CASCADE", "CREATE SCHEMA public"] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    let migrate = || hekatekey_postgres::schema::migrate(&pool);
+    let (a, b, c, d) = tokio::join!(migrate(), migrate(), migrate(), migrate());
+    for outcome in [a, b, c, d] {
+        outcome.unwrap();
+    }
+    let applied = hekatekey_postgres::schema::applied_migrations(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        applied.len(),
+        hekatekey_postgres::schema::ALL_MIGRATIONS.len()
+    );
+    let locks: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' \
+         AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(locks, 0);
+    pool.close().await;
+    db.cleanup().await;
+}
+
 #[tokio::test]
 async fn migrations_are_idempotent() {
     let Some((pool, db)) = isolated_pool("remigrate").await else {
