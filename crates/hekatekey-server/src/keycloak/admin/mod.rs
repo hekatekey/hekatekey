@@ -518,12 +518,11 @@ impl FromRequestParts<HekatekeyState> for Admin {
             ));
         };
         let operator = match &principal {
-            Principal::User { user_id, .. } => state
-                .storage
-                .admin
-                .is_platform_admin(*user_id)
-                .await
-                .map_err(|e| KcError::internal("checking platform operator", e))?,
+            Principal::User {
+                user_id,
+                session_id,
+                ..
+            } => crate::auth::federated::is_operator(state, *user_id, *session_id).await?,
             Principal::ApiKey { .. } => false,
             // An agent never administers identities.
             Principal::Agent { .. } => return Err(KcError::forbidden()),

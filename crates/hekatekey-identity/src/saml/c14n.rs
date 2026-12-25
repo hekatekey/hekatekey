@@ -18,6 +18,10 @@ pub const MAX_XML_BYTES: usize = 512 * 1024;
 /// Maximum XML nodes permitted in a single parsed SAML document.
 pub const MAX_XML_NODES: u32 = 10_000;
 
+/// Maximum nesting of elements. Canonicalization recurses into children, and
+/// real SAML documents stay well under twenty levels.
+pub const MAX_XML_DEPTH: usize = 64;
+
 /// Reject any XML containing `<!DOCTYPE` or `<!ENTITY` declarations (case-insensitive)
 /// or exceeding [`MAX_XML_BYTES`].
 ///
@@ -56,7 +60,57 @@ pub fn parse_xml_strict(xml: &str) -> Result<Document<'_>, SamlError> {
         allow_dtd: false,
         nodes_limit: MAX_XML_NODES,
     };
-    Document::parse_with_options(xml, opts).map_err(|e| SamlError::InvalidXml(e.to_string()))
+    let doc = Document::parse_with_options(xml, opts)
+        .map_err(|e| SamlError::InvalidXml(e.to_string()))?;
+    refuse_deep_nesting(&doc)?;
+    Ok(doc)
+}
+
+fn refuse_deep_nesting(doc: &Document<'_>) -> Result<(), SamlError> {
+    // Document order: a node's parent always comes before it.
+    let mut depths: Vec<usize> = Vec::new();
+    for node in doc.descendants() {
+        let depth = node
+            .parent()
+            .and_then(|parent| depths.get(parent.id().get_usize()))
+            .map_or(0, |depth| depth + 1);
+        if depth > MAX_XML_DEPTH {
+            return Err(SamlError::InvalidXml(format!(
+                "elements are nested more than {MAX_XML_DEPTH} levels deep"
+            )));
+        }
+        depths.push(depth);
+    }
+    Ok(())
+}
+
+/// Parse a SAML protocol message (a request, response or logout message).
+///
+/// On top of [`parse_xml_strict`], comments and processing instructions are
+/// refused. Canonicalization leaves comments out, so a signature does not
+/// cover them, while they still split the text around them: what was signed
+/// and what is read would differ. No SAML implementation needs to send them.
+pub fn parse_protocol_message(xml: &str) -> Result<Document<'_>, SamlError> {
+    let doc = parse_xml_strict(xml)?;
+    if doc.descendants().any(|n| n.is_comment() || n.is_pi()) {
+        return Err(SamlError::InvalidXml(
+            "comments and processing instructions are not allowed in SAML messages".into(),
+        ));
+    }
+    Ok(doc)
+}
+
+/// The whole text of `node`, or `None` when it is empty or holds anything
+/// but text. `roxmltree`'s own `text()` returns only the first piece.
+pub fn element_text(node: Node<'_, '_>) -> Option<String> {
+    let mut text = String::new();
+    for child in node.children() {
+        if !child.is_text() {
+            return None;
+        }
+        text.push_str(child.text()?);
+    }
+    (!text.is_empty()).then_some(text)
 }
 
 /// Validate that no two elements in `doc` share the same `ID` (or `Id`/`id`/`xml:id`)

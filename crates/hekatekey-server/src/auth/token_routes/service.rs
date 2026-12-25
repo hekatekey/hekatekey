@@ -739,10 +739,8 @@ pub(super) async fn live_principal(
                     }
                     (family.org_id, family.session_id, Some(family))
                 }
-                // Only token exchange from a subject without a refresh
-                // family (an ID token) mints these: live while the member
-                // is.
-                None => (claims.org_id, Uuid::nil(), None),
+                // Every user token belongs to a grant.
+                None => return Err(ApiError::invalid_token()),
             };
             let role = member_in_good_standing(auth, org_id, subject)
                 .await?

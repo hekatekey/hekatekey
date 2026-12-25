@@ -69,7 +69,7 @@ impl PgOidcStore {
     // ── sessions ────────────────────────────────────────────────────────
 
     /// Record how `session_id` was authenticated.
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip(self, session_id))]
     pub async fn set_session_authentication(
         &self,
         session_id: Uuid,
@@ -88,7 +88,7 @@ impl PgOidcStore {
 
     /// How `session_id` was authenticated (`auth_time` falls back to the
     /// session's creation).
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip(self, session_id))]
     pub async fn session_authentication(
         &self,
         session_id: Uuid,
@@ -336,7 +336,7 @@ impl PgOidcStore {
 
     // ── interactions ────────────────────────────────────────────────────
 
-    #[tracing::instrument(skip(self, state))]
+    #[tracing::instrument(skip(self, browser_hash, state))]
     pub async fn create_interaction(
         &self,
         interaction_id: Uuid,

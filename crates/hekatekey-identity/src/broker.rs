@@ -387,6 +387,10 @@ pub enum BrokerError {
     UnverifiedEmailLinkRefused,
     #[error("account linking by verified email is disabled for this identity provider")]
     AutoLinkDisabled,
+    #[error(
+        "an account with this email already exists outside this organization; it joins by invitation"
+    )]
+    NotAMember,
     #[error("just-in-time user provisioning is disabled for this identity provider")]
     JitProvisioningDisabled,
     #[error("upstream identity provider did not supply an email address")]
@@ -406,6 +410,7 @@ impl From<BrokerError> for Error {
             | BrokerError::MissingEmail => Error::bad_request(e.to_string()),
             BrokerError::UnverifiedEmailLinkRefused
             | BrokerError::AutoLinkDisabled
+            | BrokerError::NotAMember
             | BrokerError::JitProvisioningDisabled => Error::forbidden(e.to_string()),
         }
     }
@@ -802,6 +807,7 @@ fn claim_error_message(e: ClaimError) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExistingUserMatch {
     pub user_id: Uuid,
+    /// An active member, not merely invited.
     pub is_member_of_org: bool,
 }
 
@@ -817,15 +823,14 @@ pub struct AccountResolutionPolicy {
 pub enum AccountResolution {
     /// Already linked to `(provider_id, external_subject)`.
     ExistingLinked { user_id: Uuid },
-    /// Link the upstream subject to an existing local user matched by a
-    /// **verified** email address.
-    LinkExistingUser { user_id: Uuid, add_membership: bool },
+    /// Link the upstream subject to an existing member of the organization
+    /// matched by a **verified** email address.
+    LinkExistingUser { user_id: Uuid },
     /// Create a new local user, add them to the organization, and link the
     /// upstream subject.
     ProvisionNewUser {
         email: String,
         display_name: Option<String>,
-        email_verified: bool,
     },
 }
 
@@ -838,7 +843,11 @@ pub enum AccountResolution {
 ///      ([`BrokerError::UnverifiedEmailLinkRefused`]).
 ///    - Refuse if `!policy.link_by_verified_email`
 ///      ([`BrokerError::AutoLinkDisabled`]).
-///    - Otherwise link to the existing user (and add org membership if absent).
+///    - Refuse if the account is not a member of the organization
+///      ([`BrokerError::NotAMember`]). The organization chooses its identity
+///      provider, so that provider's word cannot bring in an account other
+///      organizations rely on: its owner joins by accepting an invitation.
+///    - Otherwise link to the existing member.
 /// 3. Else (no existing link and no local user with that email):
 ///    - Refuse if `!policy.jit_provisioning`
 ///      ([`BrokerError::JitProvisioningDisabled`]).
@@ -860,9 +869,11 @@ pub fn resolve_broker_identity(
         if !policy.link_by_verified_email {
             return Err(BrokerError::AutoLinkDisabled);
         }
+        if !existing.is_member_of_org {
+            return Err(BrokerError::NotAMember);
+        }
         return Ok(AccountResolution::LinkExistingUser {
             user_id: existing.user_id,
-            add_membership: !existing.is_member_of_org,
         });
     }
     if !policy.jit_provisioning {
@@ -876,7 +887,6 @@ pub fn resolve_broker_identity(
     Ok(AccountResolution::ProvisionNewUser {
         email,
         display_name: identity.display_name.clone(),
-        email_verified: identity.email_verified,
     })
 }
 
@@ -1246,22 +1256,29 @@ mod tests {
             Err(BrokerError::AutoLinkDisabled)
         );
 
-        // 4. Verified email matching existing user succeeds when enabled.
-        assert_eq!(
-            resolve_broker_identity(
-                None,
-                Some(ExistingUserMatch {
+        // 4. Verified email links an existing member, and nobody else.
+        for (is_member_of_org, expected) in [
+            (
+                true,
+                Ok(AccountResolution::LinkExistingUser {
                     user_id: existing_uid,
-                    is_member_of_org: false
                 }),
-                &verified_id,
-                all_on
             ),
-            Ok(AccountResolution::LinkExistingUser {
-                user_id: existing_uid,
-                add_membership: true
-            })
-        );
+            (false, Err(BrokerError::NotAMember)),
+        ] {
+            assert_eq!(
+                resolve_broker_identity(
+                    None,
+                    Some(ExistingUserMatch {
+                        user_id: existing_uid,
+                        is_member_of_org
+                    }),
+                    &verified_id,
+                    all_on
+                ),
+                expected
+            );
+        }
 
         // 5. New user refused when JIT is disabled.
         assert_eq!(
@@ -1275,7 +1292,6 @@ mod tests {
             Ok(AccountResolution::ProvisionNewUser {
                 email: "ada@example.com".into(),
                 display_name: Some("Ada".into()),
-                email_verified: true
             })
         );
 

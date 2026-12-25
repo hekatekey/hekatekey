@@ -109,6 +109,17 @@ impl RequiredAction {
         request.kc_action.as_deref().and_then(Self::parse)
     }
 
+    /// Whether the action sets how the account signs in, which a federated
+    /// session may not do (see [`crate::auth::federated`]).
+    fn changes_credentials(self) -> bool {
+        matches!(
+            self,
+            RequiredAction::UpdatePassword
+                | RequiredAction::ConfigureTotp
+                | RequiredAction::WebAuthnRegister
+        )
+    }
+
     /// Whether a sign-in at `auth_time` is too old to run the action now.
     pub fn needs_recent_login(self, auth_time: DateTime<Utc>, now: DateTime<Utc>) -> bool {
         auth_time + Duration::seconds(KC_ACTION_MAX_AGE) < now
@@ -138,6 +149,25 @@ pub(crate) fn pending(
         user_id,
         org_id,
     })
+}
+
+/// Answer a requested credential change with `error` instead of showing its
+/// page: the sign-in is an identity provider's word, which holds in one
+/// organization, and the account's credentials open all of them.
+pub(crate) async fn refuse_credential_change(
+    state: &HekatekeyState,
+    flow: &mut Flow,
+) -> Result<(), crate::ApiError> {
+    if !RequiredAction::requested(&flow.request).is_some_and(RequiredAction::changes_credentials) {
+        return Ok(());
+    }
+    if let Some(interaction) = flow.interaction.as_mut() {
+        if interaction.state.kc_action_status.is_none() {
+            interaction.state.kc_action_status = Some("error".to_string());
+            interaction::save(state, interaction).await?;
+        }
+    }
+    Ok(())
 }
 
 /// `kc_action` and `kc_action_status` for the client's redirect.

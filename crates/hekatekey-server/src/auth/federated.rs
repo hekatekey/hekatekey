@@ -1,0 +1,208 @@
+//! Limits of a session an organization's own identity provider vouched for
+//! (SAML 2.0 or a brokered OpenID Provider).
+//!
+//! **One organization.** An organization's owners and admins choose its
+//! identity provider, so what that provider says about a user holds in that
+//! organization only. Accounts are shared between organizations: a federated
+//! session therefore never moves to another organization, and never changes
+//! how the account signs in. For either, the user signs in directly.
+//!
+//! **One browser.** A federated sign-in ends in the browser that started it.
+//! Starting one sets a short-lived cookie named after the request, and the
+//! answer is accepted only with that cookie, so nobody can sign another
+//! person in to an account of their choosing (login CSRF).
+
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use super::{cookie_value, CurrentUser, HekatekeyState};
+use crate::ApiError;
+
+/// The `amr` value of every federated session.
+pub(crate) const AMR_FEDERATED: &str = "fed";
+
+/// Whether these authentication methods are an identity provider's word.
+pub(crate) fn is_federated(amr: &[String]) -> bool {
+    amr.iter().any(|method| method == AMR_FEDERATED)
+}
+
+/// Whether session `session_id` was started by an identity provider.
+pub(crate) async fn is_federated_session(
+    state: &HekatekeyState,
+    session_id: Uuid,
+) -> Result<bool, ApiError> {
+    Ok(state
+        .provider
+        .oidc
+        .session_authentication(session_id)
+        .await
+        .map_err(|e| crate::internal_error("reading the session's authentication", e))?
+        .is_some_and(|authentication| is_federated(&authentication.amr)))
+}
+
+/// `403` for a federated session: the operation reaches beyond the
+/// organization whose identity provider vouched for the user.
+pub(crate) async fn require_direct_sign_in(
+    state: &HekatekeyState,
+    user: &CurrentUser,
+) -> Result<(), ApiError> {
+    if is_federated_session(state, user.session_id).await? {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "you signed in through your organization's identity provider; sign in directly to do this",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the user operates the whole deployment in this session. Never in a
+/// federated one: an organization's identity provider cannot vouch for that.
+pub(crate) async fn is_operator(
+    state: &HekatekeyState,
+    user_id: Uuid,
+    session_id: Uuid,
+) -> Result<bool, ApiError> {
+    let operator = state
+        .storage
+        .admin
+        .is_platform_admin(user_id)
+        .await
+        .map_err(|e| crate::internal_error("checking platform operator", e))?;
+    Ok(operator && !is_federated_session(state, session_id).await?)
+}
+
+/// The protocol a [`binding_cookie`] belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FederatedFlow {
+    /// The answer is a top-level `GET`, which carries `SameSite=Lax` cookies.
+    Oidc,
+    /// The answer is a cross-site `POST`, which carries only `SameSite=None`
+    /// cookies.
+    Saml,
+}
+
+/// `__Host-` keeps a sibling subdomain from planting the cookie; browsers
+/// accept the prefix only with `Secure`.
+fn binding_name(flow: FederatedFlow, request: &str, secure: bool) -> String {
+    let prefix = if secure { "__Host-" } else { "" };
+    let digest: String = Sha256::digest(request.as_bytes())[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    match flow {
+        FederatedFlow::Oidc => format!("{prefix}hekatekey_oidc_{digest}"),
+        FederatedFlow::Saml => format!("{prefix}hekatekey_saml_{digest}"),
+    }
+}
+
+fn set_cookie(flow: FederatedFlow, request: &str, max_age: i64, secure: bool) -> HeaderValue {
+    // Browsers accept `SameSite=None` only with `Secure`. Without it (plain
+    // HTTP, development only) the attribute is left out, and the browser's
+    // default applies.
+    let attributes = match (flow, secure) {
+        (FederatedFlow::Oidc, true) => "; SameSite=Lax; Secure",
+        (FederatedFlow::Oidc, false) => "; SameSite=Lax",
+        (FederatedFlow::Saml, true) => "; SameSite=None; Secure",
+        (FederatedFlow::Saml, false) => "",
+    };
+    HeaderValue::from_str(&format!(
+        "{}=1; Path=/; HttpOnly; Max-Age={max_age}{attributes}",
+        binding_name(flow, request, secure)
+    ))
+    .expect("cookie is ASCII")
+}
+
+/// `Set-Cookie` binding `request` (the `state` or `AuthnRequest` id) to this
+/// browser for `ttl`.
+pub(crate) fn binding_cookie(
+    flow: FederatedFlow,
+    request: &str,
+    ttl: chrono::Duration,
+    secure: bool,
+) -> HeaderValue {
+    set_cookie(flow, request, ttl.num_seconds().max(0), secure)
+}
+
+/// `Set-Cookie` removing the binding of an answered `request`.
+pub(crate) fn clear_binding_cookie(
+    flow: FederatedFlow,
+    request: &str,
+    secure: bool,
+) -> HeaderValue {
+    set_cookie(flow, request, 0, secure)
+}
+
+/// Whether this browser started `request`.
+pub(crate) fn started_here(
+    headers: &HeaderMap,
+    flow: FederatedFlow,
+    request: &str,
+    secure: bool,
+) -> bool {
+    cookie_value(headers, &binding_name(flow, request, secure)) == Some("1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::header;
+
+    fn sent_back(cookie: &HeaderValue) -> HeaderMap {
+        let pair = cookie.to_str().unwrap().split(';').next().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, HeaderValue::from_str(pair).unwrap());
+        headers
+    }
+
+    #[test]
+    fn a_request_is_answered_only_in_the_browser_that_started_it() {
+        for flow in [FederatedFlow::Oidc, FederatedFlow::Saml] {
+            let cookie = binding_cookie(flow, "request-1", chrono::Duration::minutes(10), true);
+            let headers = sent_back(&cookie);
+            assert!(started_here(&headers, flow, "request-1", true));
+            assert!(!started_here(&headers, flow, "request-2", true));
+            assert!(!started_here(&HeaderMap::new(), flow, "request-1", true));
+        }
+    }
+
+    #[test]
+    fn a_binding_belongs_to_one_protocol() {
+        let cookie = binding_cookie(
+            FederatedFlow::Oidc,
+            "request-1",
+            chrono::Duration::minutes(10),
+            true,
+        );
+        assert!(!started_here(
+            &sent_back(&cookie),
+            FederatedFlow::Saml,
+            "request-1",
+            true
+        ));
+    }
+
+    #[test]
+    fn only_the_saml_binding_crosses_sites_and_only_when_secure() {
+        let ttl = chrono::Duration::minutes(10);
+        let text = |flow, secure| {
+            binding_cookie(flow, "r", ttl, secure)
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(text(FederatedFlow::Saml, true).ends_with("SameSite=None; Secure"));
+        assert!(!text(FederatedFlow::Saml, false).contains("SameSite"));
+        assert!(text(FederatedFlow::Oidc, true).ends_with("SameSite=Lax; Secure"));
+        assert!(text(FederatedFlow::Oidc, false).contains("HttpOnly; Max-Age=600"));
+        assert!(text(FederatedFlow::Oidc, true).starts_with("__Host-"));
+        assert!(!text(FederatedFlow::Oidc, false).starts_with("__Host-"));
+    }
+
+    #[test]
+    fn federated_sessions_are_known_by_their_methods() {
+        assert!(is_federated(&["fed".to_string(), "saml".to_string()]));
+        assert!(!is_federated(&["pwd".to_string(), "otp".to_string()]));
+        assert!(!is_federated(&[]));
+    }
+}

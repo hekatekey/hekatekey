@@ -15,7 +15,8 @@ pub mod store;
 pub mod xmldsig;
 
 pub use c14n::{
-    canonicalize_exclusive, parse_xml_strict, reject_dtd_and_entities, validate_unique_ids,
+    canonicalize_exclusive, element_text, parse_protocol_message, parse_xml_strict,
+    reject_dtd_and_entities, validate_unique_ids,
 };
 pub use idp::{
     build_signed_logout_response, build_signed_saml_response, parse_authn_request_post,
@@ -196,6 +197,38 @@ mod tests {
             reject_dtd_and_entities(entity_only).unwrap_err(),
             SamlError::XxeRejected
         );
+    }
+
+    #[test]
+    fn protocol_messages_refuse_comments_and_processing_instructions() {
+        assert!(parse_protocol_message("<a><b>text</b></a>").is_ok());
+        for xml in ["<a><!-- note --></a>", "<a><?pi data?></a>"] {
+            assert!(matches!(
+                parse_protocol_message(xml).unwrap_err(),
+                SamlError::InvalidXml(_)
+            ));
+        }
+        // Metadata files often carry comments; only messages are held to this.
+        assert!(parse_xml_strict("<a><!-- note --></a>").is_ok());
+    }
+
+    #[test]
+    fn nesting_is_bounded() {
+        let nested = |levels: usize| format!("{}{}", "<a>".repeat(levels), "</a>".repeat(levels));
+        assert!(parse_xml_strict(&nested(c14n::MAX_XML_DEPTH)).is_ok());
+        assert!(matches!(
+            parse_xml_strict(&nested(c14n::MAX_XML_DEPTH + 1)).unwrap_err(),
+            SamlError::InvalidXml(_)
+        ));
+    }
+
+    #[test]
+    fn element_text_is_the_whole_text_or_nothing() {
+        let text = |xml: &str| element_text(parse_xml_strict(xml).unwrap().root_element());
+        assert_eq!(text("<a>one &amp; two</a>").as_deref(), Some("one & two"));
+        assert_eq!(text("<a>one<b/>two</a>"), None);
+        assert_eq!(text("<a>one<!-- note -->two</a>"), None);
+        assert_eq!(text("<a/>"), None);
     }
 
     #[test]

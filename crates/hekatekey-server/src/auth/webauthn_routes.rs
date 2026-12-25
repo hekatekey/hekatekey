@@ -243,6 +243,7 @@ pub async fn register_passkey_start(
     user: CurrentUser,
     Json(body): Json<PasskeyRegisterStartRequest>,
 ) -> Result<Json<PasskeyRegisterStartResponse>, ApiError> {
+    super::federated::require_direct_sign_in(&state, &user).await?;
     let (rp, cfg) = resolve_relying_party(&state).await?;
     let account = state
         .orgs
@@ -310,6 +311,7 @@ pub async fn register_passkey_finish(
     client: ClientContext,
     Json(body): Json<PasskeyRegisterFinishRequest>,
 ) -> Result<(StatusCode, Json<PasskeyView>), ApiError> {
+    super::federated::require_direct_sign_in(&state, &user).await?;
     let (rp, _cfg) = resolve_relying_party(&state).await?;
     let label = normalize_label(body.label.as_deref())
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -439,6 +441,7 @@ pub async fn delete_passkey(
     client: ClientContext,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
+    super::federated::require_direct_sign_in(&state, &user).await?;
     let existing = state
         .storage
         .webauthn
@@ -759,6 +762,15 @@ pub async fn login_passkey_finish(
                 "this account does not belong to any organization".to_string(),
             )
         })?;
+
+    // Without user verification the passkey is one factor, like a password.
+    if !verified.user_verified {
+        if let Some(challenge) =
+            super::mfa_routes::begin_mfa_challenge(auth, user_id, chosen, &client).await?
+        {
+            return Ok(challenge);
+        }
+    }
 
     let amr = amr_for_passkey(verified.user_verified);
     let acr = acr_for(&amr).to_string();

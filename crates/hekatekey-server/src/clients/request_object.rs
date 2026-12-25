@@ -27,7 +27,7 @@
 //!   (`clients.requestObjects.rejectReplayedJti`), remembered until `exp`
 //!   (or one hour when there is none).
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{Duration, Utc};
 use hekatekey_identity::client_assertion::single_jwt;
 use hekatekey_identity::jose::{JwsAlgorithm, TimeRules, VerificationKeys};
 use hekatekey_identity::oauth_client::{is_https_url, OAuthClient};
@@ -233,7 +233,7 @@ pub async fn verify_authorization_request_under(
         if let Some(jti) = &parameters.jti {
             let until = parameters
                 .exp
-                .and_then(|exp| DateTime::from_timestamp(exp, 0))
+                .map(|exp| rules.time.accepted_until(exp))
                 .unwrap_or(now + Duration::hours(1));
             let first_use = state
                 .oauth

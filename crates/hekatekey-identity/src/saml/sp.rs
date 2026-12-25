@@ -14,7 +14,9 @@ use flate2::Compression;
 use rand_core::{OsRng, RngCore as _};
 use roxmltree::Node;
 
-use super::c14n::{parse_xml_strict, validate_unique_ids, xml_escape, MAX_XML_BYTES};
+use super::c14n::{
+    element_text, parse_protocol_message, validate_unique_ids, xml_escape, MAX_XML_BYTES,
+};
 use super::models::ValidatedSamlAssertion;
 use super::xmldsig::{extract_public_key_from_pem, verify_enveloped_signature};
 use super::{SamlError, BINDING_HTTP_POST, CM_BEARER, NS_DS, NS_SAML, NS_SAMLP, STATUS_SUCCESS};
@@ -169,7 +171,7 @@ pub fn validate_saml_response_xml(
     params: &SamlResponseValidationParams<'_>,
 ) -> Result<ValidatedSamlAssertion, SamlError> {
     // 1. XXE-proof parse + duplicate ID rejection across the entire XML document.
-    let doc = parse_xml_strict(xml)?;
+    let doc = parse_protocol_message(xml)?;
     validate_unique_ids(&doc)?;
 
     // 2. Root element MUST be <samlp:Response Version="2.0" ID="...">
@@ -287,7 +289,8 @@ pub fn validate_saml_response_xml(
 
     // 7. Check Response/@Issuer if present.
     if let Some(resp_issuer) = direct_child(root, NS_SAML, "Issuer") {
-        let issuer_text = resp_issuer.text().unwrap_or("").trim();
+        let issuer_text = element_text(resp_issuer).unwrap_or_default();
+        let issuer_text = issuer_text.trim();
         if issuer_text != params.idp_entity_id {
             return Err(SamlError::IssuerMismatch {
                 expected: params.idp_entity_id.to_string(),
@@ -327,8 +330,8 @@ pub fn validate_saml_response_xml(
 
     // Assertion Issuer MUST be present and match configured IdP entityID.
     let assertion_issuer = direct_child(assertion, NS_SAML, "Issuer")
-        .and_then(|n| n.text())
-        .map(str::trim)
+        .and_then(element_text)
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| SamlError::InvalidResponse("Assertion missing saml:Issuer".into()))?;
     if assertion_issuer != params.idp_entity_id {
@@ -345,12 +348,10 @@ pub fn validate_saml_response_xml(
         .ok_or_else(|| SamlError::InvalidResponse("Assertion missing saml:Subject".into()))?;
     let name_id_node = direct_child(subject, NS_SAML, "NameID")
         .ok_or_else(|| SamlError::InvalidResponse("Subject missing saml:NameID".into()))?;
-    let name_id = name_id_node
-        .text()
-        .map(str::trim)
+    let name_id = element_text(name_id_node)
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| SamlError::InvalidResponse("empty saml:NameID".into()))?
-        .to_string();
+        .ok_or_else(|| SamlError::InvalidResponse("empty saml:NameID".into()))?;
     let name_id_format = name_id_node
         .attribute("Format")
         .map(str::trim)
@@ -445,7 +446,7 @@ pub fn validate_saml_response_xml(
                 aud.is_element()
                     && aud.tag_name().namespace() == Some(NS_SAML)
                     && aud.tag_name().name() == "Audience"
-                    && aud.text().map(str::trim) == Some(params.sp_entity_id)
+                    && element_text(aud).is_some_and(|text| text.trim() == params.sp_entity_id)
             })
         });
     if !audience_matched {
@@ -487,9 +488,9 @@ pub fn validate_saml_response_xml(
                         && v.tag_name().namespace() == Some(NS_SAML)
                         && v.tag_name().name() == "AttributeValue"
                 })
-                .filter_map(|v| v.text().map(str::trim))
+                .filter_map(element_text)
+                .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .map(str::to_string)
                 .collect();
             if !values.is_empty() {
                 attributes

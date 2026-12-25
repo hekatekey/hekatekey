@@ -643,8 +643,16 @@ async fn an_organizations_theme_and_stylesheet_are_what_the_browser_renders() {
     assert_eq!(transform, "uppercase", "the custom stylesheet applies");
     chrome.shot("08-themed-login").await;
     chrome.color_scheme("dark").await;
-    let dark =
-        style("getComputedStyle(document.querySelector('#login-submit')).backgroundColor").await;
+    // The button fades between colors.
+    let mut dark = String::new();
+    for _ in 0..50 {
+        dark = style("getComputedStyle(document.querySelector('#login-submit')).backgroundColor")
+            .await;
+        if dark == "rgb(251, 113, 133)" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert_eq!(dark, "rgb(251, 113, 133)", "the dark palette");
     chrome.shot("09-themed-login-dark").await;
     chrome.close().await;
