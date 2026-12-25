@@ -284,17 +284,42 @@ h1, h2, h3, .brand { font-family: var(--ty-font-display); }
 .idea-note { margin: 0; font-size: 15.2px; line-height: 1.65; color: var(--ty-ink-2); }
 
 /* Visual Containment & Trust Chain Diagram */
-.prob-diagram { margin-top: auto; border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface-raised); padding: 18px; box-shadow: var(--ty-shadow); display: grid; gap: 12px; }
+.prob-diagram { margin-top: auto; border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface-raised); padding: 18px; box-shadow: var(--ty-shadow); display: grid; gap: 12px; transition: border-color .25s ease; }
+.prob-diagram[data-killed="true"] { border-color: rgb(156 43 33 / 0.45); }
 .pd-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-family: var(--ty-font-mono); font-size: 10.6px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--ty-ink-3); }
-.pd-badge { padding: 2.5px 8px; border-radius: 999px; background: var(--ty-ok-soft); color: var(--ty-ok); font-size: 10.2px; }
-.pd-chain { position: relative; display: grid; gap: 8px; padding-left: 18px; }
-.pd-chain::before { content: ""; position: absolute; left: 6px; top: 14px; bottom: 14px; width: 2px; background: linear-gradient(to bottom, var(--ty-brand), var(--ty-tessera), var(--ty-ok)); border-radius: 2px; opacity: 0.65; }
-.pd-node { position: relative; border: 1px solid var(--ty-line); border-radius: 8px; background: var(--ty-surface); padding: 10px 12px; display: grid; gap: 5px; }
-.pd-node::before { content: ""; position: absolute; left: -16px; top: 15px; width: 10px; height: 10px; border-radius: 999px; background: var(--ty-brand); border: 2px solid var(--ty-surface-raised); }
+.pd-badge { padding: 2.5px 8px; border-radius: 999px; background: var(--ty-ok-soft); color: var(--ty-ok); font-size: 10.2px; transition: background .25s ease, color .25s ease; }
+.prob-diagram[data-killed="true"] .pd-badge { background: var(--ty-err-soft); color: var(--ty-err); }
+.pd-chain { position: relative; display: grid; gap: 8px; padding-left: 18px; overflow: hidden; }
+.pd-chain::before { content: ""; position: absolute; left: 6px; top: 14px; bottom: 14px; width: 2px; background: linear-gradient(to bottom, var(--ty-brand), var(--ty-tessera), var(--ty-ok)); border-radius: 2px; opacity: 0.55; transition: background .25s ease, opacity .25s ease; }
+.prob-diagram[data-killed="true"] .pd-chain::before { background: var(--ty-err); opacity: 0.35; }
+.pd-pulse { position: absolute; left: 4px; top: 14px; width: 6px; height: 28px; border-radius: 999px; background: linear-gradient(to bottom, transparent, var(--ty-brand), var(--ty-tessera), transparent); pointer-events: none; animation: pdFlow 3.6s cubic-bezier(.4,0,.2,1) infinite; will-change: transform, opacity; }
+.prob-diagram[data-killed="true"] .pd-pulse { animation: none; opacity: 0; }
+@keyframes pdFlow {
+  0% { transform: translateY(0); opacity: 0; }
+  12% { opacity: 1; }
+  85% { opacity: 1; }
+  100% { transform: translateY(195px); opacity: 0; }
+}
+.pd-node { position: relative; border: 1px solid var(--ty-line); border-radius: 8px; background: var(--ty-surface); padding: 10px 12px; display: grid; gap: 5px; transition: border-color .28s ease, box-shadow .28s ease, transform .28s ease, opacity .28s ease, background .28s ease; }
+.pd-node::before { content: ""; position: absolute; left: -16px; top: 15px; width: 10px; height: 10px; border-radius: 999px; background: var(--ty-brand); border: 2px solid var(--ty-surface-raised); transition: transform .28s ease, background .28s ease, box-shadow .28s ease; }
 .pd-node.tier2 { margin-left: 10px; }
 .pd-node.tier2::before { left: -26px; background: var(--ty-tessera); }
 .pd-node.tier3 { margin-left: 20px; border-color: rgb(21 94 56 / 0.30); background: var(--ty-ok-soft); }
 .pd-node.tier3::before { left: -36px; background: var(--ty-ok); }
+.pd-node.is-active { border-color: var(--ty-brand); box-shadow: 0 0 0 3px rgb(31 63 143 / 0.10); }
+.pd-node.is-active::before { transform: scale(1.25); box-shadow: 0 0 0 4px rgb(31 63 143 / 0.18); }
+.pd-node.tier2.is-active { border-color: var(--ty-tessera); box-shadow: 0 0 0 3px rgb(165 119 34 / 0.13); }
+.pd-node.tier2.is-active::before { box-shadow: 0 0 0 4px rgb(165 119 34 / 0.22); }
+.pd-node.tier3.is-active { border-color: var(--ty-ok); box-shadow: 0 0 0 3px rgb(21 94 56 / 0.13); }
+.pd-node.tier3.is-active::before { box-shadow: 0 0 0 4px rgb(21 94 56 / 0.22); }
+.prob-diagram[data-killed="true"] .pd-node.tier2,
+.prob-diagram[data-killed="true"] .pd-node.tier3 { border-color: rgb(156 43 33 / 0.36); background: var(--ty-err-soft); opacity: 0.78; box-shadow: none; }
+.prob-diagram[data-killed="true"] .pd-node.tier2::before,
+.prob-diagram[data-killed="true"] .pd-node.tier3::before { background: var(--ty-err); transform: none; box-shadow: none; }
+.pd-revoked { display: none; font-family: var(--ty-font-mono); font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px; background: var(--ty-err); color: #fff; letter-spacing: .04em; }
+.prob-diagram[data-killed="true"] .pd-revoked { display: inline-flex; }
+.prob-diagram[data-killed="true"] .pd-node.tier2 .pd-who,
+.prob-diagram[data-killed="true"] .pd-node.tier3 .pd-who { display: none; }
 .pd-node-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .pd-role { font-size: 12.6px; font-weight: 700; color: var(--ty-ink); display: inline-flex; align-items: center; gap: 6px; }
 .pd-role svg { width: 13.5px; height: 13.5px; color: var(--ty-ink-3); flex: none; }
@@ -304,14 +329,18 @@ h1, h2, h3, .brand { font-family: var(--ty-font-display); }
 .pd-tag { font-family: var(--ty-font-mono); font-size: 10.5px; padding: 2px 7px; border-radius: 5px; background: var(--ty-paper-tint); color: var(--ty-ink-2); }
 .pd-tag.narrow { background: var(--ty-surface-raised); color: var(--ty-ok); border: 1px solid rgb(21 94 56 / 0.25); font-weight: 600; }
 .pd-tag.blocked { background: var(--ty-err-soft); color: var(--ty-err); text-decoration: line-through; opacity: 0.9; }
-.pd-cutoff { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; border-radius: 7px; border: 1px solid rgb(156 43 33 / 0.26); background: var(--ty-err-soft); font-size: 11.8px; color: var(--ty-err); font-weight: 600; }
+.pd-cutoff { width: 100%; text-align: left; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; border-radius: 7px; border: 1px solid rgb(156 43 33 / 0.30); background: var(--ty-err-soft); font-family: var(--ty-font-sans); font-size: 11.8px; color: var(--ty-err); font-weight: 600; transition: background .2s ease, border-color .2s ease, transform .15s ease; }
+.pd-cutoff:hover { border-color: var(--ty-err); transform: translateY(-1px); }
+.prob-diagram[data-killed="true"] .pd-cutoff { background: var(--ty-err); color: #fff; border-color: var(--ty-err); }
 .pd-cutoff span { display: inline-flex; align-items: center; gap: 6px; }
 .pd-cutoff svg { width: 14px; height: 14px; flex: none; }
 .pd-cutoff code { font-family: var(--ty-font-mono); font-size: 10.6px; padding: 2px 7px; border-radius: 4px; background: var(--ty-surface-raised); color: var(--ty-err); white-space: nowrap; flex: none; }
 
 /* Right 2x2 Feature Cards */
 .prob-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; align-content: stretch; }
-.prob-card { border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface-raised); padding: 20px 20px 18px; display: flex; flex-direction: column; gap: 10px; }
+.prob-card { border: 1px solid var(--ty-line); border-radius: 10px; background: var(--ty-surface-raised); padding: 20px 20px 18px; display: flex; flex-direction: column; gap: 10px; transition: transform .22s ease, border-color .22s ease, box-shadow .22s ease; }
+.prob-card:hover { transform: translateY(-2px); border-color: var(--ty-line-strong); box-shadow: var(--ty-shadow); }
+@media (prefers-reduced-motion: reduce) { .pd-pulse { animation: none; display: none; } .prob-card, .pd-node { transition: none; } }
 .prob-ico { width: 32px; height: 32px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; background: var(--ty-paper-tint); color: var(--ty-brand); border: 1px solid var(--ty-line); }
 .prob-ico.gold { background: var(--ty-tessera-soft); color: var(--ty-tessera); border-color: rgb(165 119 34 / 0.28); }
 .prob-ico.ok { background: var(--ty-ok-soft); color: var(--ty-ok); border-color: rgb(21 94 56 / 0.24); }
@@ -764,13 +793,14 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
         <p class="idea-statement" data-i18n="prob.statement">Human IAM was built for browsers and passwords — not autonomous agents calling MCP servers at 3 AM.</p>
         <p class="idea-note" data-i18n="prob.note">Teams shipping AI agents today either paste all-access static API keys into prompts or pay steep per-agent fees to legacy IAM platforms that cannot track delegation. HekateKey gives every agent its own cryptographic identity with a human owner and strict scope ceilings.</p>
 
-        <div class="prob-diagram" aria-label="HekateKey trust chain and blast-radius containment model">
+        <div class="prob-diagram" id="probDiagram" data-killed="false" aria-label="HekateKey trust chain and blast-radius containment model">
           <div class="pd-hd">
             <span data-i18n="prob.diag_hd">Monotonic Trust &amp; Containment Model</span>
-            <span class="pd-badge" data-i18n="prob.diag_badge">Scopes only narrow</span>
+            <span class="pd-badge" id="pdBadge" data-i18n="prob.diag_badge">Scopes only narrow</span>
           </div>
           <div class="pd-chain">
-            <div class="pd-node">
+            <span class="pd-pulse" aria-hidden="true"></span>
+            <div class="pd-node is-active" data-pd-step="0">
               <div class="pd-node-top">
                 <span class="pd-role"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><span data-i18n="prob.d1">1. Human Sponsor</span></span>
                 <span class="pd-who">usr_ada · Active Member</span>
@@ -781,10 +811,11 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
               </div>
             </div>
 
-            <div class="pd-node tier2">
+            <div class="pd-node tier2" data-pd-step="1">
               <div class="pd-node-top">
                 <span class="pd-role"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="10" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4"/></svg><span data-i18n="prob.d2">2. Primary Agent</span></span>
                 <span class="pd-who">agt_triage · DPoP</span>
+                <span class="pd-revoked">REVOKED · 401</span>
               </div>
               <div class="pd-tags">
                 <span class="pd-tag">invoices:read</span>
@@ -793,10 +824,11 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
               </div>
             </div>
 
-            <div class="pd-node tier3">
+            <div class="pd-node tier3" data-pd-step="2">
               <div class="pd-node-top">
                 <span class="pd-role"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg><span data-i18n="prob.d3">3. Delegated Sub-Agent</span></span>
                 <span class="pd-who">agt_refund · RFC 8693</span>
+                <span class="pd-revoked">REVOKED · 401</span>
               </div>
               <div class="pd-tags">
                 <span class="pd-tag narrow">invoices:read only</span>
@@ -806,10 +838,10 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
             </div>
           </div>
 
-          <div class="pd-cutoff">
-            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg><span data-i18n="prob.d4">Offboard sponsor or trigger kill switch — entire chain dies at once</span></span>
-            <code>CAEP · RISC</code>
-          </div>
+          <button type="button" class="pd-cutoff" id="pdKillBtn" aria-pressed="false">
+            <span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg><span id="pdKillText" data-i18n="prob.d4">Offboard sponsor or trigger kill switch — entire chain dies at once</span></span>
+            <code id="pdKillCode">Test Kill Switch</code>
+          </button>
         </div>
       </div>
 
@@ -2274,6 +2306,44 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
       mobileMenuBtn.setAttribute('aria-expanded', 'false');
     });
   });
+
+  // Animated & Interactive Trust Chain Diagram (#problem)
+  var probDiagram = document.getElementById('probDiagram');
+  var pdKillBtn = document.getElementById('pdKillBtn');
+  var pdBadge = document.getElementById('pdBadge');
+  var pdKillCode = document.getElementById('pdKillCode');
+  if (probDiagram && pdKillBtn) {
+    var pdNodes = probDiagram.querySelectorAll('[data-pd-step]');
+    var pdIdx = 0;
+    var pdHovered = false;
+    probDiagram.addEventListener('mouseenter', function () { pdHovered = true; });
+    probDiagram.addEventListener('mouseleave', function () { pdHovered = false; });
+    var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (!reduced) {
+      setInterval(function () {
+        if (pdHovered || probDiagram.getAttribute('data-killed') === 'true') return;
+        pdIdx = (pdIdx + 1) % pdNodes.length;
+        pdNodes.forEach(function (n, i) { n.classList.toggle('is-active', i === pdIdx); });
+      }, 1800);
+    }
+    pdKillBtn.addEventListener('click', function () {
+      var killed = probDiagram.getAttribute('data-killed') !== 'true';
+      probDiagram.setAttribute('data-killed', String(killed));
+      pdKillBtn.setAttribute('aria-pressed', String(killed));
+      if (killed) {
+        pdNodes.forEach(function (n) { n.classList.remove('is-active'); });
+        if (pdBadge) pdBadge.textContent = 'Chain severed · CAEP + RISC';
+        if (pdKillCode) pdKillCode.textContent = 'Reset Demo';
+      } else {
+        pdIdx = 0;
+        pdNodes.forEach(function (n, i) { n.classList.toggle('is-active', i === 0); });
+        var lang = window.WindsockState ? window.WindsockState.getLang() : 'en';
+        var dict = (window.WINDSOCK_I18N && window.WINDSOCK_I18N[lang]) || {};
+        if (pdBadge) pdBadge.textContent = dict['prob.diag_badge'] || 'Scopes only narrow';
+        if (pdKillCode) pdKillCode.textContent = 'Test Kill Switch';
+      }
+    });
+  }
 
   // Benchmark environment tabs
   document.querySelectorAll('[data-bench-tab]').forEach(function (btn) {
