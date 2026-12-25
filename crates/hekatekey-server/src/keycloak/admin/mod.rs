@@ -36,6 +36,7 @@ mod clients;
 mod credentials;
 mod events;
 mod groups;
+mod identity_providers;
 mod keys;
 mod profile;
 mod realms;
@@ -346,6 +347,17 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
         .at(
             &format!("{r}/clients/{{id}}/roles/{{name}}/users"),
             get(roles::client_role_users),
+        )
+        // identity providers
+        .at(
+            &format!("{r}/identity-provider/instances"),
+            get(identity_providers::list).post(identity_providers::create),
+        )
+        .at(
+            &format!("{r}/identity-provider/instances/{{alias}}"),
+            get(identity_providers::get)
+                .put(identity_providers::update)
+                .delete(identity_providers::delete),
         )
         .0
 }

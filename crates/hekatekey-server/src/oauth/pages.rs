@@ -526,6 +526,39 @@ pub async fn login_page(
             .map(|u| u.email),
         _ => None,
     };
+    let client = client_of(&state, &interaction).await.ok();
+    let org = theme_org(&state, &interaction, client.as_ref()).await;
+    let base = render::base_path(&state).await;
+    let identity_providers: Vec<Value> = match org {
+        Some(org_id) => state
+            .storage
+            .identity_providers
+            .list_enabled(org_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| {
+                let href = if crate::keycloak::current().is_some() {
+                    format!(
+                        "{base}/broker/{}/login?interaction={}",
+                        p.alias, interaction.id
+                    )
+                } else {
+                    format!(
+                        "{base}/auth/broker/{org_id}/{}/login?interaction={}",
+                        p.alias, interaction.id
+                    )
+                };
+                json!({
+                    "alias": p.alias,
+                    "display_name": p.display_name,
+                    "preset": p.provider_preset.as_str(),
+                    "href": href,
+                })
+            })
+            .collect(),
+        None => Vec::new(),
+    };
     render_step_page(
         &state,
         &headers,
@@ -540,6 +573,7 @@ pub async fn login_page(
                         .or(interaction.state.request.login_hint.clone())
                         .or(session_email),
                 },
+                "identity_providers": identity_providers,
             })
         },
         StatusCode::OK,

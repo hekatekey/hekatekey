@@ -186,6 +186,11 @@ pub struct AuthorizationRequest {
     /// (see `crate::ui::required_action`).
     #[serde(default)]
     pub kc_action: Option<String>,
+    /// Upstream Identity Provider hint (`kc_idp_hint` or `idp_hint`): when
+    /// login is required and an enabled broker provider matches this alias,
+    /// redirect directly to it.
+    #[serde(default)]
+    pub idp_hint: Option<String>,
 }
 
 impl AuthorizationRequest {

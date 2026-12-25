@@ -145,6 +145,7 @@ pub mod audit;
 pub mod authorization;
 pub mod authorization_details;
 pub mod backchannel;
+pub mod broker;
 pub mod cimd;
 pub mod client;
 pub mod client_assertion;

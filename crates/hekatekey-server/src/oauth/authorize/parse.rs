@@ -430,6 +430,10 @@ pub(crate) async fn parse_request(
         .and(get("kc_action"))
         .and_then(|raw| raw.split(':').next().map(str::to_string))
         .filter(|alias| !alias.is_empty());
+    let idp_hint = get("kc_idp_hint")
+        .or_else(|| get("idp_hint"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s.len() <= hekatekey_identity::broker::MAX_ALIAS_LEN);
     let login_hint = get("login_hint").filter(|hint| hint.len() <= 320);
 
     // claims.
@@ -577,6 +581,7 @@ pub(crate) async fn parse_request(
             pushed_request: pushed.map(|source| source.request_uri_hash),
             fapi_profile: profile,
             kc_action,
+            idp_hint,
         },
         client,
         policy,

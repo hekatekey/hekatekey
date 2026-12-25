@@ -102,12 +102,61 @@ pub(super) async fn start(
         Ok(created) => created,
         Err(e) => return e.into_response(),
     };
+    let mut cookies = std::mem::take(&mut flow.cookies);
+    cookies.extend(binding_cookie);
+
+    // Honor `kc_idp_hint` / `idp_hint`: when sign-in is required and the hint
+    // matches an enabled upstream Identity Provider for the target organization,
+    // redirect directly to the broker login endpoint carrying this interaction.
+    if matches!(step, Step::Login) {
+        if let Some(alias) = flow.request.idp_hint.as_deref() {
+            let target_org = flow
+                .request
+                .organization
+                .as_ref()
+                .and_then(|o| o.org_id)
+                .or(flow.client.org_id);
+            if let Some(org_id) = target_org {
+                if let Ok(Some(provider)) = state
+                    .storage
+                    .identity_providers
+                    .get_by_alias(org_id, alias)
+                    .await
+                {
+                    if provider.enabled {
+                        let mut broker_url = if crate::keycloak::current().is_some() {
+                            format!(
+                                "{}/broker/{}/login?interaction={}",
+                                flow.config.issuer.trim_end_matches('/'),
+                                provider.alias,
+                                created.id
+                            )
+                        } else {
+                            format!(
+                                "{}/auth/broker/{org_id}/{}/login?interaction={}",
+                                flow.config.issuer.trim_end_matches('/'),
+                                provider.alias,
+                                created.id
+                            )
+                        };
+                        if let Some(hint) = flow.request.login_hint.as_deref() {
+                            broker_url =
+                                super::super::append_query(&broker_url, &[("login_hint", hint)]);
+                        }
+                        return interaction::with_cookies(
+                            super::super::see_other(&broker_url),
+                            cookies,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let Some(location) = step_url(&flow.config, &flow.policy, &step, created.id) else {
         return ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "no page for this step")
             .into_response();
     };
-    let mut cookies = std::mem::take(&mut flow.cookies);
-    cookies.extend(binding_cookie);
     interaction::with_cookies(super::super::see_other(&location), cookies)
 }
 

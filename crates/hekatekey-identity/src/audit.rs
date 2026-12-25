@@ -165,10 +165,24 @@ pub enum AuditEventType {
     /// A read by reference was refused. `metadata`: `reference`,
     /// `reason`, and who asked, as for `VaultCredentialRead`.
     VaultReadDenied,
+    /// An upstream Identity Provider was configured for an organization.
+    IdentityProviderCreated,
+    /// An upstream Identity Provider configuration was updated.
+    IdentityProviderUpdated,
+    /// An upstream Identity Provider was deleted.
+    IdentityProviderDeleted,
+    /// A user signed in via an upstream brokered Identity Provider.
+    BrokerLoginSucceeded,
+    /// A brokered upstream login failed (invalid state, bad token, policy).
+    BrokerLoginFailed,
+    /// An upstream external subject was linked to an existing local account.
+    BrokerIdentityLinked,
+    /// A new local user was JIT-provisioned from an upstream Identity Provider.
+    BrokerUserProvisioned,
 }
 
 impl AuditEventType {
-    pub const ALL: [AuditEventType; 44] = [
+    pub const ALL: [AuditEventType; 51] = [
         AuditEventType::LoginSucceeded,
         AuditEventType::LoginFailed,
         AuditEventType::LockedOut,
@@ -213,6 +227,13 @@ impl AuditEventType {
         AuditEventType::VaultCredentialRevoked,
         AuditEventType::VaultCredentialRead,
         AuditEventType::VaultReadDenied,
+        AuditEventType::IdentityProviderCreated,
+        AuditEventType::IdentityProviderUpdated,
+        AuditEventType::IdentityProviderDeleted,
+        AuditEventType::BrokerLoginSucceeded,
+        AuditEventType::BrokerLoginFailed,
+        AuditEventType::BrokerIdentityLinked,
+        AuditEventType::BrokerUserProvisioned,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -261,6 +282,13 @@ impl AuditEventType {
             AuditEventType::VaultCredentialRevoked => "vault_credential_revoked",
             AuditEventType::VaultCredentialRead => "vault_credential_read",
             AuditEventType::VaultReadDenied => "vault_read_denied",
+            AuditEventType::IdentityProviderCreated => "identity_provider_created",
+            AuditEventType::IdentityProviderUpdated => "identity_provider_updated",
+            AuditEventType::IdentityProviderDeleted => "identity_provider_deleted",
+            AuditEventType::BrokerLoginSucceeded => "broker_login_succeeded",
+            AuditEventType::BrokerLoginFailed => "broker_login_failed",
+            AuditEventType::BrokerIdentityLinked => "broker_identity_linked",
+            AuditEventType::BrokerUserProvisioned => "broker_user_provisioned",
         }
     }
 

@@ -920,6 +920,7 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
         crate::keycloak_store::MIGRATIONS,
         crate::keycloak_admin_store::MIGRATIONS,
         crate::webauthn_store::MIGRATIONS,
+        crate::broker_store::MIGRATIONS,
     ] {
         let without_comments: String = migrations
             .lines()

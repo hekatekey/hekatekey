@@ -770,3 +770,34 @@ a:focus-visible {
 .ws-logged-out .ws-alert { margin-top: 16px; }
 .ws-frames { position: absolute; width: 0; height: 0; overflow: hidden; }
 .ws-frames iframe { width: 0; height: 0; border: 0; }
+
+/* Identity Brokering (social & upstream OIDC sign-in buttons) */
+.ws-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 20px 0 16px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ws-muted);
+}
+
+.ws-divider::before,
+.ws-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--ws-border);
+}
+
+.ws-idp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ws-idp-button {
+  text-decoration: none;
+}
