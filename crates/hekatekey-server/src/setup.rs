@@ -20,8 +20,6 @@ use std::collections::{BTreeSet, HashMap};
 use chrono::Utc;
 use hekatekey_core::Error;
 use hekatekey_identity::authorization::{validate_resource_indicator, ResourceServer};
-use hekatekey_identity::client::hash_client_secret;
-use hekatekey_identity::credential::hash_password;
 use hekatekey_identity::oauth_client::{
     generate_client_id, looks_like_client_id, validate_metadata, ClientMetadata, ClientSource,
     NewOAuthClient, TokenEndpointAuthMethod,
@@ -191,10 +189,7 @@ pub async fn initialize(pool: &PgPool, request: InitRequest) -> Result<InitResul
     )
     .await?;
 
-    let password = request.operator_password;
-    let password_hash = tokio::task::spawn_blocking(move || hash_password(&password))
-        .await
-        .map_err(|e| Error::Internal(e.to_string()))??;
+    let password_hash = crate::auth::argon2_pool::hash_password(request.operator_password).await?;
     let root = RootKey::generate();
     let seal = provider.seal(&root).await?;
 
@@ -270,15 +265,11 @@ fn seed_error(what: impl std::fmt::Display, message: impl std::fmt::Display) -> 
 }
 
 async fn argon2(secret: String, client: bool) -> Result<String, Error> {
-    tokio::task::spawn_blocking(move || {
-        if client {
-            hash_client_secret(&secret)
-        } else {
-            hash_password(&secret)
-        }
-    })
-    .await
-    .map_err(|e| Error::Internal(e.to_string()))?
+    if client {
+        crate::auth::argon2_pool::hash_client_secret(secret).await
+    } else {
+        crate::auth::argon2_pool::hash_password(secret).await
+    }
 }
 
 /// Check everything a seed provisions, hash its passwords and secrets, and

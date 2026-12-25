@@ -1,0 +1,22 @@
+apiVersion: v2
+name: hekatekey
+description: Production-hardened Helm chart for Hekatekey — open-source identity, OAuth 2.1, OIDC, FAPI 2.0, SCIM 2.0, WebAuthn, and SAML 2.0 server in Rust.
+type: application
+version: 0.2.1
+appVersion: "0.2.1"
+home: https://hekatekey.dev
+sources:
+  - https://github.com/hekatekey/hekatekey
+keywords:
+  - identity
+  - authentication
+  - oauth2
+  - oidc
+  - fapi
+  - saml
+  - scim
+  - webauthn
+  - rust
+maintainers:
+  - name: The Hekatekey Authors
+    url: https://github.com/hekatekey/hekatekey

@@ -35,7 +35,6 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration, Utc};
 use hekatekey_identity::audit::{AuditEventType, AuditStore, NewAuditEvent};
-use hekatekey_identity::credential::{Authenticator, PasswordAuthenticator};
 use hekatekey_identity::lockout::{is_locked, LockoutPolicy, LockoutStore};
 use hekatekey_identity::mfa::MfaStore;
 use hekatekey_identity::mfa_challenge::DEFAULT_MFA_CHALLENGE_TTL_SECS;
@@ -447,8 +446,10 @@ pub(crate) async fn check_password(
     let known_id = known.as_ref().map(|user| user.user_id);
     let locked = is_account_locked(auth, known_id.unwrap_or(Uuid::nil())).await?;
 
-    let authenticator = PasswordAuthenticator::new(auth.orgs.clone(), auth.credentials.clone());
-    let verified = authenticator.authenticate(email, password).await.ok();
+    let verified =
+        super::argon2_pool::authenticate_password(&auth.orgs, &auth.credentials, email, password)
+            .await
+            .ok();
 
     match (verified, locked) {
         (Some(user), false) => Ok(Some(user)),

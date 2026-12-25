@@ -1,0 +1,31 @@
+Hekatekey {{ .Chart.AppVersion }} has been deployed!
+
+1. Ensure the database was initialized once with `hekatekey init` before serving traffic.
+2. Verify the pods are ready:
+   kubectl --namespace {{ .Release.Namespace }} get pods -l "app.kubernetes.io/name={{ include "hekatekey.name" . }},app.kubernetes.io/instance={{ .Release.Name }}"
+
+3. Health & readiness endpoints:
+   - Liveness:  GET /healthz
+   - Readiness: GET /readyz
+{{- if or .Values.metrics.scrape .Values.metrics.serviceMonitor.enabled }}
+   - Metrics:   GET {{ .Values.metrics.path }}
+{{- end }}
+
+{{- if not .Values.unsealSecretName }}
+
+NOTE: `unsealSecretName` is not set. Pods start sealed and return 503 on
+signing-key routes until an operator unseals each instance via `POST /admin/unseal`.
+{{- end }}
+
+{{- if .Values.ingress.enabled }}
+4. Access Hekatekey via Ingress:
+{{- range $host := .Values.ingress.hosts }}
+  {{- range .paths }}
+  https://{{ $host.host }}{{ .path }}
+  {{- end }}
+{{- end }}
+{{- else }}
+4. Port-forward locally for testing:
+   kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "hekatekey.fullname" . }} 8080:{{ .Values.service.port }}
+   curl -fsS http://127.0.0.1:8080/readyz
+{{- end }}

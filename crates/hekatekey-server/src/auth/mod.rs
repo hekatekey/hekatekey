@@ -36,6 +36,7 @@
 
 pub mod admin_routes;
 pub mod agent_routes;
+pub mod argon2_pool;
 pub mod audit_routes;
 pub mod client_ip;
 pub mod dpop;
@@ -57,7 +58,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use chrono::{Duration, Utc};
-use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash, ScopeSet};
+use hekatekey_identity::client::{hash_client_secret, ScopeSet};
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::session::is_session_active;
 use hekatekey_identity::token::AccessTokenClaims;
@@ -511,16 +512,10 @@ async fn verify_api_key(
         Err(e) if e.status_code() == 404 => None,
         Err(e) => return Err(crate::internal_error("api key verification", e)),
     };
-    let secret = secret.to_string();
-    let verified = tokio::task::spawn_blocking(move || match stored {
-        Some(hash) => verify_client_secret_hash(&secret, &hash),
-        None => {
-            let _ = verify_client_secret_hash(&secret, &UNKNOWN_KEY_HASH);
-            false
-        }
-    })
-    .await
-    .map_err(|e| crate::internal_error("api key verification", e))?;
+    let verified =
+        argon2_pool::verify_client_secret_or_dummy(stored, secret.to_string(), &UNKNOWN_KEY_HASH)
+            .await
+            .map_err(|e| crate::internal_error("api key verification", e))?;
 
     if !verified {
         return Ok(None);

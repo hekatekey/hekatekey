@@ -1,0 +1,112 @@
+name: Coverage
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  COVERAGE_FLOOR_PERCENT: "80.0"
+
+jobs:
+  coverage:
+    name: Workspace Line Coverage (cargo-llvm-cov)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: hekatekey_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d hekatekey_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: taiki-e/install-action@cargo-llvm-cov
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests with LLVM coverage
+        env:
+          HEKATEKEY_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/hekatekey_test
+        run: |
+          cargo llvm-cov --workspace --no-report
+          cargo llvm-cov report --lcov --output-path lcov.info
+          cargo llvm-cov report --json --summary-only --output-path coverage-summary.json
+
+      - name: Upload lcov.info artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hekatekey-coverage-lcov
+          path: |
+            lcov.info
+            coverage-summary.json
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Publish coverage summary and enforce 80% line floor
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          floor = float(os.environ.get("COVERAGE_FLOOR_PERCENT", "80.0"))
+          with open("coverage-summary.json", "r", encoding="utf-8") as fh:
+              report = json.load(fh)
+
+          totals = report["data"][0]["totals"]
+          lines = totals["lines"]
+          functions = totals["functions"]
+          regions = totals["regions"]
+
+          line_pct = float(lines["percent"])
+          fn_pct = float(functions["percent"])
+          reg_pct = float(regions["percent"])
+
+          status = "PASS" if line_pct >= floor else "FAIL"
+          md = [
+              "## Workspace Coverage Summary (`cargo-llvm-cov`)",
+              "",
+              "| Metric | Covered | Total | Coverage | Gate |",
+              "| --- | ---: | ---: | ---: | :---: |",
+              f"| **Lines** | {lines['covered']} | {lines['count']} | **{line_pct:.2f}%** | {status} (>= {floor:.1f}%) |",
+              f"| Functions | {functions['covered']} | {functions['count']} | {fn_pct:.2f}% | — |",
+              f"| Regions | {regions['covered']} | {regions['count']} | {reg_pct:.2f}% | — |",
+              "",
+          ]
+          summary_text = "\n".join(md)
+          print(summary_text)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as out:
+                  out.write(summary_text)
+
+          if line_pct < floor:
+              print(
+                  f"::error::Workspace line coverage {line_pct:.2f}% is below the {floor:.1f}% gate.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY

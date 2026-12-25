@@ -4,7 +4,12 @@
 //! `hekatekey_`, so the schema can share a database with other applications
 //! without colliding.
 
-use sqlx::PgPool;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
+use sqlx::{Connection, PgPool, Row};
 
 pub const MIGRATIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS hekatekey_organizations (
@@ -882,11 +887,137 @@ pub const SCHEMA_VERSION: i32 = 1;
 /// contend for it.
 const MIGRATION_LOCK_KEY: i64 = 0x5749_4E44_534F_434B;
 
-/// Run every `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS` in
-/// [`MIGRATIONS`]. Safe to call repeatedly, including concurrently from
-/// multiple processes at once — an advisory lock serializes callers around
-/// the DDL (a fresh database with several instances starting at once is the
-/// case this matters for).
+/// DDL for the versioned migration tracking table. Prefixed `hekatekey_` like
+/// every other table this crate owns so shared databases never collide.
+const SCHEMA_MIGRATIONS_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS hekatekey_schema_migrations (
+    version          TEXT        PRIMARY KEY,
+    description      TEXT        NOT NULL,
+    checksum_sha256  TEXT        NOT NULL,
+    applied_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+)
+"#;
+
+/// A single logical DDL migration bundle applied in order by [`migrate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Migration {
+    pub version: &'static str,
+    pub description: &'static str,
+    pub sql: &'static str,
+}
+
+/// One recorded migration row from `hekatekey_schema_migrations`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedMigration {
+    pub version: String,
+    pub description: String,
+    pub checksum_sha256: String,
+    pub applied_at: DateTime<Utc>,
+}
+
+/// Ordered registry of every schema migration bundle owned by this crate.
+pub const ALL_MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: "0001_core",
+        description:
+            "Core organizations, users, sessions, tokens, OAuth/OIDC, SCIM, settings and seal",
+        sql: MIGRATIONS,
+    },
+    Migration {
+        version: "0002_delegation",
+        description: "Agent delegation and human approval tables",
+        sql: crate::schema_delegation::MIGRATIONS,
+    },
+    Migration {
+        version: "0003_ssf",
+        description: "Shared Signals Framework (SSF) streams, subjects and delivery queue",
+        sql: crate::ssf_store::MIGRATIONS,
+    },
+    Migration {
+        version: "0004_par",
+        description: "OAuth 2.0 Pushed Authorization Requests (RFC 9126)",
+        sql: crate::par_store::MIGRATIONS,
+    },
+    Migration {
+        version: "0005_fapi",
+        description: "FAPI 2.0 token binding and client security settings",
+        sql: crate::schema_fapi::MIGRATIONS,
+    },
+    Migration {
+        version: "0006_logout",
+        description: "OpenID Connect back-channel and front-channel logout",
+        sql: crate::logout_store::MIGRATIONS,
+    },
+    Migration {
+        version: "0007_grants",
+        description: "Device Authorization (RFC 8628) and CIBA backchannel grants",
+        sql: crate::grant_store::MIGRATIONS,
+    },
+    Migration {
+        version: "0008_keycloak",
+        description: "Keycloak compatibility realm and client metadata",
+        sql: crate::keycloak_store::MIGRATIONS,
+    },
+    Migration {
+        version: "0009_keycloak_admin",
+        description: "Keycloak Admin API parity tables",
+        sql: crate::keycloak_admin_store::MIGRATIONS,
+    },
+    Migration {
+        version: "0010_webauthn",
+        description: "WebAuthn / FIDO2 passkey credentials and ceremonies",
+        sql: crate::webauthn_store::MIGRATIONS,
+    },
+    Migration {
+        version: "0011_broker",
+        description: "OIDC upstream identity brokering providers and federated links",
+        sql: crate::broker_store::MIGRATIONS,
+    },
+    Migration {
+        version: "0012_saml",
+        description: "SAML 2.0 Web SSO Service Provider and Identity Provider tables",
+        sql: crate::saml_store::MIGRATIONS,
+    },
+];
+
+/// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.
+pub fn checksum_sha256(sql: &str) -> String {
+    let digest = Sha256::digest(sql.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// List every recorded migration in `hekatekey_schema_migrations`, ordered by
+/// `version` ascending.
+pub async fn applied_migrations(pool: &PgPool) -> Result<Vec<AppliedMigration>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT version, description, checksum_sha256, applied_at \
+         FROM hekatekey_schema_migrations \
+         ORDER BY version ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| AppliedMigration {
+            version: row.get("version"),
+            description: row.get("description"),
+            checksum_sha256: row.get("checksum_sha256"),
+            applied_at: row.get("applied_at"),
+        })
+        .collect())
+}
+
+/// Run every versioned migration bundle in [`ALL_MIGRATIONS`] and record its
+/// SHA-256 checksum in `hekatekey_schema_migrations`. Safe to call repeatedly,
+/// including concurrently from multiple processes at once — an advisory lock
+/// serializes callers around the DDL (a fresh database with several instances
+/// starting at once is the case this matters for). Warm restarts skip bundles
+/// whose recorded checksum already matches.
 pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
     let mut conn = pool.acquire().await?;
     sqlx::query("SELECT pg_advisory_lock($1)")
@@ -905,25 +1036,41 @@ pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
 }
 
 async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query(SCHEMA_MIGRATIONS_DDL)
+        .execute(&mut *conn)
+        .await?;
+
+    let existing_rows =
+        sqlx::query("SELECT version, checksum_sha256 FROM hekatekey_schema_migrations")
+            .fetch_all(&mut *conn)
+            .await?;
+    let mut recorded: HashMap<String, String> = HashMap::with_capacity(existing_rows.len());
+    for row in existing_rows {
+        let version: String = row.get("version");
+        let checksum: String = row.get("checksum_sha256");
+        recorded.insert(version, checksum);
+    }
+
     // Strip full-line `--` comments before splitting on `;`: a `;` inside a
     // comment would otherwise split a statement in two. No statement may
     // contain a `;` inside a string literal or a `$$` body for the same
     // reason.
-    for migrations in [
-        MIGRATIONS,
-        crate::schema_delegation::MIGRATIONS,
-        crate::ssf_store::MIGRATIONS,
-        crate::par_store::MIGRATIONS,
-        crate::schema_fapi::MIGRATIONS,
-        crate::logout_store::MIGRATIONS,
-        crate::grant_store::MIGRATIONS,
-        crate::keycloak_store::MIGRATIONS,
-        crate::keycloak_admin_store::MIGRATIONS,
-        crate::webauthn_store::MIGRATIONS,
-        crate::broker_store::MIGRATIONS,
-        crate::saml_store::MIGRATIONS,
-    ] {
-        let without_comments: String = migrations
+    for migration in ALL_MIGRATIONS {
+        let checksum = checksum_sha256(migration.sql);
+        if recorded
+            .get(migration.version)
+            .is_some_and(|stored| stored == &checksum)
+        {
+            tracing::debug!(
+                version = migration.version,
+                "schema migration already applied with matching checksum; skipping"
+            );
+            continue;
+        }
+
+        let mut tx = conn.begin().await?;
+        let without_comments: String = migration
+            .sql
             .lines()
             .filter(|line| !line.trim_start().starts_with("--"))
             .collect::<Vec<_>>()
@@ -933,8 +1080,29 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
             if statement.is_empty() {
                 continue;
             }
-            sqlx::query(statement).execute(&mut *conn).await?;
+            sqlx::query(statement).execute(&mut *tx).await?;
         }
+
+        sqlx::query(
+            "INSERT INTO hekatekey_schema_migrations (version, description, checksum_sha256, applied_at) \
+             VALUES ($1, $2, $3, now()) \
+             ON CONFLICT (version) DO UPDATE \
+             SET description = EXCLUDED.description, \
+                 checksum_sha256 = EXCLUDED.checksum_sha256, \
+                 applied_at = now()",
+        )
+        .bind(migration.version)
+        .bind(migration.description)
+        .bind(&checksum)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        tracing::info!(
+            version = migration.version,
+            description = migration.description,
+            "applied schema migration"
+        );
     }
     Ok(())
 }
@@ -944,6 +1112,36 @@ mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
     use uuid::Uuid;
+
+    #[test]
+    fn migration_registry_has_12_unique_ordered_versions_with_sha256_checksums() {
+        assert_eq!(ALL_MIGRATIONS.len(), 12);
+        let versions: Vec<&str> = ALL_MIGRATIONS.iter().map(|m| m.version).collect();
+        assert_eq!(
+            versions,
+            vec![
+                "0001_core",
+                "0002_delegation",
+                "0003_ssf",
+                "0004_par",
+                "0005_fapi",
+                "0006_logout",
+                "0007_grants",
+                "0008_keycloak",
+                "0009_keycloak_admin",
+                "0010_webauthn",
+                "0011_broker",
+                "0012_saml",
+            ]
+        );
+        for migration in ALL_MIGRATIONS {
+            assert!(!migration.description.is_empty());
+            assert!(!migration.sql.trim().is_empty());
+            let sum = checksum_sha256(migration.sql);
+            assert_eq!(sum.len(), 64);
+            assert!(sum.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        }
+    }
 
     /// Regression test for issue #19: re-running `migrate` on an existing
     /// database that already holds two active signing keys (one per algorithm,
@@ -986,10 +1184,22 @@ mod tests {
             .expect("insert active key");
         }
 
-        // Second migrate (simulating server restart / upgrade) must succeed.
+        // Second migrate (warm restart with matching checksum) skips cleanly.
         run_statements(&mut conn)
             .await
             .expect("second migrate with ES256 + RS256 active keys must succeed");
+
+        // Simulating a pre-1.0 additive schema update on 0001_core must also
+        // re-execute idempotently without tripping the active-key unique index.
+        sqlx::query(
+            "UPDATE hekatekey_schema_migrations SET checksum_sha256 = 'stale' WHERE version = '0001_core'",
+        )
+        .execute(&mut *conn)
+        .await
+        .expect("mark 0001_core stale");
+        run_statements(&mut conn)
+            .await
+            .expect("re-running 0001_core with ES256 + RS256 active keys must succeed");
 
         let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE"))
             .execute(&pool)

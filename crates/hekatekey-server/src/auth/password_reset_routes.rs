@@ -30,7 +30,6 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration, Utc};
-use hekatekey_identity::credential::hash_password;
 use hekatekey_identity::mailer::{password_reset_email, public_link, redact_email};
 use hekatekey_identity::password_reset::{
     generate_password_reset_token, hash_password_reset_token, is_well_formed_password_reset_token,
@@ -243,10 +242,8 @@ pub async fn reset_password(
 
     // Hash first (slow, can fail) so the token is only spent once
     // everything needed to use it is in hand.
-    let new_password = body.new_password;
-    let password_hash = tokio::task::spawn_blocking(move || hash_password(&new_password))
+    let password_hash = super::argon2_pool::hash_password(body.new_password)
         .await
-        .map_err(|e| internal_error("hashing a password", e))?
         .map_err(|e| internal_error("hashing a password", e))?;
 
     // The single conditional update that makes the token single-use: of two
