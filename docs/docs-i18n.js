@@ -20,12 +20,12 @@ window.HEKATEKEY_DOCS_I18N = {
       'scim-ssf': 'SCIM 2.0 & Shared Signals',
       'ui-console': 'Tesseral UI & Admin Console',
       'crates-sdk': '6 Crates & Axum SDK',
-      conformance: 'OIDF 815/815 Conformance'
+      conformance: 'OIDF Conformance'
     },
     s: {
       overview_k: 'HekateKey v0.2.0',
       overview_h: 'Overview & Architectural Guarantees',
-      overview_p: 'HekateKey replaces heavy JVM identity servers and per-MAU SaaS bills with one Apache-2.0 Rust binary (<code>hekatekey</code>) over PostgreSQL: WebAuthn Passkeys, encrypted TOTP, per-org OIDC brokering, OAuth 2.1, FAPI 2.0 (815/815 OIDF), AI agent delegation, Prometheus <code>/metrics</code>, and end-to-end NIST post-quantum crypto.',
+      overview_p: 'HekateKey replaces heavy JVM identity servers and per-MAU SaaS bills with one Apache-2.0 Rust binary (<code>hekatekey</code>) over PostgreSQL: WebAuthn Passkeys, encrypted TOTP, per-org OIDC brokering, OAuth 2.1, FAPI 2.0, AI agent delegation, Prometheus <code>/metrics</code>, and end-to-end NIST post-quantum crypto.',
       overview_th1: 'Guarantee', overview_th2: 'Enforcement',
       overview_r1k: 'Zero environment variables',
       overview_r1v: 'The server reads no env vars at runtime and clears <code>PG*</code> libpq vars on start. All tunables live validated in <code>hekatekey_settings</code> in PostgreSQL.',
@@ -99,10 +99,10 @@ window.HEKATEKEY_DOCS_I18N = {
       crates_r6: 'Standalone <code>hekatekey</code> CLI binary (<code>init</code>, <code>serve</code>, <code>openapi</code>).',
 
       conf_k: 'Verification',
-      conf_h: 'OIDF Conformance (815 / 815 Passed)',
+      conf_h: 'OIDF Conformance (815 runs, 0 failed)',
       conf_th1: 'Suite', conf_th2: 'Profiles', conf_th3: 'Status',
-      conf_badge: 'PASS · 0 failed',
-      conf_p: 'Full OpenAPI 3.1 contract: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
+      conf_badge: '0 failed',
+      conf_p: 'Suite 5.3.1, run locally on 2026-09-26: 763 passed, 18 with warnings, 26 for manual review, 8 skipped, 0 failed. This is not an OpenID certification. Full OpenAPI 3.1 contract: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
     }
   },
 
@@ -126,12 +126,12 @@ window.HEKATEKEY_DOCS_I18N = {
       'scim-ssf': 'SCIM 2.0 e Shared Signals',
       'ui-console': 'UI Tesseral e Console Admin',
       'crates-sdk': '6 Crates e SDK Axum',
-      conformance: 'Conformidade OIDF 815/815'
+      conformance: 'Conformidade OIDF'
     },
     s: {
       overview_k: 'HekateKey v0.2.0',
       overview_h: 'Visão Geral e Garantias Arquiteturais',
-      overview_p: 'HekateKey substitui servidores JVM pesados e faturas por MAU por um único binário Rust Apache-2.0 (<code>hekatekey</code>) sobre PostgreSQL: Passkeys WebAuthn, TOTP cifrado, brokering OIDC por organização, OAuth 2.1, FAPI 2.0 (815/815 OIDF), delegação para agentes de IA, Prometheus <code>/metrics</code> e criptografia pós-quântica NIST de ponta a ponta.',
+      overview_p: 'HekateKey substitui servidores JVM pesados e faturas por MAU por um único binário Rust Apache-2.0 (<code>hekatekey</code>) sobre PostgreSQL: Passkeys WebAuthn, TOTP cifrado, brokering OIDC por organização, OAuth 2.1, FAPI 2.0, delegação para agentes de IA, Prometheus <code>/metrics</code> e criptografia pós-quântica NIST de ponta a ponta.',
       overview_th1: 'Garantia', overview_th2: 'Aplicação',
       overview_r1k: 'Zero variáveis de ambiente',
       overview_r1v: 'O servidor não lê env vars em runtime e limpa variáveis <code>PG*</code> da libpq no boot. Todos os parâmetros ficam validados em <code>hekatekey_settings</code> no PostgreSQL.',
@@ -205,10 +205,10 @@ window.HEKATEKEY_DOCS_I18N = {
       crates_r6: 'Binário CLI standalone <code>hekatekey</code> (<code>init</code>, <code>serve</code>, <code>openapi</code>).',
 
       conf_k: 'Verificação',
-      conf_h: 'Conformidade OIDF (815 / 815 Aprovados)',
+      conf_h: 'Conformidade OIDF (815 execuções, 0 falhas)',
       conf_th1: 'Suíte', conf_th2: 'Perfis', conf_th3: 'Status',
-      conf_badge: 'PASS · 0 falhas',
-      conf_p: 'Contrato OpenAPI 3.1 completo: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
+      conf_badge: '0 falhas',
+      conf_p: 'Suíte 5.3.1, execução local em 26/09/2026: 763 aprovadas, 18 com avisos, 26 para revisão manual, 8 puladas, 0 falhas. Não é uma certificação OpenID. Contrato OpenAPI 3.1 completo: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
     }
   },
 
@@ -232,7 +232,7 @@ window.HEKATEKEY_DOCS_I18N = {
       'scim-ssf': 'SCIM 2.0 y Shared Signals',
       'ui-console': 'UI Tesseral y Consola Admin',
       'crates-sdk': '6 Crates y SDK Axum',
-      conformance: 'Conformidad OIDF 815/815'
+      conformance: 'Conformidad OIDF'
     },
     s: {
       overview_k: 'HekateKey v0.2.0',
@@ -287,10 +287,10 @@ window.HEKATEKEY_DOCS_I18N = {
       crates_r4: 'SDK Axum con verificación offline JWT, DPoP, mTLS y RFC 9728.',
       crates_r5: 'Servidor HTTP embebible, UI Tesseral, <code>/console</code> y SMTP.',
       crates_r6: 'Binario CLI standalone <code>hekatekey</code>.',
-      conf_k: 'Verificación', conf_h: 'Conformidad OIDF (815 / 815 Aprobados)',
+      conf_k: 'Verificación', conf_h: 'Conformidad OIDF (815 ejecuciones, 0 fallos)',
       conf_th1: 'Suite', conf_th2: 'Perfiles', conf_th3: 'Estado',
-      conf_badge: 'PASS · 0 fallos',
-      conf_p: 'Contrato OpenAPI 3.1 completo: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
+      conf_badge: '0 fallos',
+      conf_p: 'Suite 5.3.1, ejecución local del 26/09/2026: 763 aprobadas, 18 con avisos, 26 para revisión manual, 8 omitidas, 0 fallos. No es una certificación OpenID. Contrato OpenAPI 3.1 completo: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
     }
   },
 
@@ -314,7 +314,7 @@ window.HEKATEKEY_DOCS_I18N = {
       'scim-ssf': 'SCIM 2.0 & Shared Signals',
       'ui-console': 'UI Tesseral & Console Admin',
       'crates-sdk': '6 Crates & SDK Axum',
-      conformance: 'Conformité OIDF 815/815'
+      conformance: 'Conformité OIDF'
     },
     s: {
       overview_k: 'HekateKey v0.2.0', overview_h: 'Vue d’ensemble et Garanties Architecturales',
@@ -364,10 +364,10 @@ window.HEKATEKEY_DOCS_I18N = {
       crates_r4: 'SDK Axum : vérification hors ligne JWT, DPoP, mTLS et RFC 9728.',
       crates_r5: 'Serveur HTTP embarquable, UI Tesseral, <code>/console</code> et SMTP.',
       crates_r6: 'Binaire CLI autonome <code>hekatekey</code>.',
-      conf_k: 'Vérification', conf_h: 'Conformité OIDF (815 / 815 Réussis)',
+      conf_k: 'Vérification', conf_h: 'Conformité OIDF (815 exécutions, 0 échec)',
       conf_th1: 'Suite', conf_th2: 'Profils', conf_th3: 'Statut',
-      conf_badge: 'PASS · 0 échec',
-      conf_p: 'Contrat OpenAPI 3.1 complet : <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
+      conf_badge: '0 échec',
+      conf_p: 'Suite 5.3.1, exécution locale du 26/09/2026 : 763 réussies, 18 avec avertissements, 26 à vérifier manuellement, 8 ignorées, 0 échec. Ce n’est pas une certification OpenID. Contrat OpenAPI 3.1 complet : <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
     }
   },
 
@@ -391,7 +391,7 @@ window.HEKATEKEY_DOCS_I18N = {
       'scim-ssf': 'SCIM 2.0 & Shared Signals',
       'ui-console': 'Tesseral UI & Admin-Konsole',
       'crates-sdk': '6 Crates & Axum SDK',
-      conformance: 'OIDF 815/815 Konformität'
+      conformance: 'OIDF-Konformität'
     },
     s: {
       overview_k: 'HekateKey v0.2.0', overview_h: 'Überblick & Architekturgarantien',
@@ -441,10 +441,10 @@ window.HEKATEKEY_DOCS_I18N = {
       crates_r4: 'Axum-SDK für Offline-JWT, DPoP, mTLS und RFC 9728.',
       crates_r5: 'Einbettbarer HTTP-Server, Tesseral UI, <code>/console</code> und SMTP.',
       crates_r6: 'Eigenständige CLI-Binary <code>hekatekey</code>.',
-      conf_k: 'Verifikation', conf_h: 'OIDF-Konformität (815 / 815 Bestanden)',
+      conf_k: 'Verifikation', conf_h: 'OIDF-Konformität (815 Läufe, 0 Fehler)',
       conf_th1: 'Suite', conf_th2: 'Profile', conf_th3: 'Status',
-      conf_badge: 'PASS · 0 Fehler',
-      conf_p: 'Vollständiger OpenAPI-3.1-Vertrag: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
+      conf_badge: '0 Fehler',
+      conf_p: 'Suite 5.3.1, lokal ausgeführt am 26.09.2026: 763 bestanden, 18 mit Warnungen, 26 zur manuellen Prüfung, 8 übersprungen, 0 Fehler. Dies ist keine OpenID-Zertifizierung. Vollständiger OpenAPI-3.1-Vertrag: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.'
     }
   },
 
@@ -468,7 +468,7 @@ window.HEKATEKEY_DOCS_I18N = {
       'scim-ssf': 'SCIM 2.0・Shared Signals',
       'ui-console': 'Tesseral UI・管理コンソール',
       'crates-sdk': '6クレートとAxum SDK',
-      conformance: 'OIDF 815/815 準拠'
+      conformance: 'OIDF準拠テスト'
     },
     s: {
       overview_k: 'HekateKey v0.2.0', overview_h: '概要とアーキテクチャ保証',
@@ -518,10 +518,10 @@ window.HEKATEKEY_DOCS_I18N = {
       crates_r4: 'オフラインJWT・DPoP・mTLS・RFC 9728対応のAxum SDK。',
       crates_r5: '組み込み可能HTTPサーバー、Tesseral UI、<code>/console</code>、SMTP。',
       crates_r6: '単体CLIバイナリ<code>hekatekey</code>。',
-      conf_k: '検証結果', conf_h: 'OIDF準拠テスト (815 / 815 合格)',
+      conf_k: '検証結果', conf_h: 'OIDF準拠テスト (815回実行、失敗0)',
       conf_th1: 'スイート', conf_th2: 'プロファイル', conf_th3: '結果',
-      conf_badge: 'PASS · 0 失敗',
-      conf_p: '完全なOpenAPI 3.1仕様：<a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>'
+      conf_badge: '0 失敗',
+      conf_p: 'スイート5.3.1を2026年9月26日にローカルで実行：合格763、警告18、手動確認26、スキップ8、失敗0。OpenID認定ではありません。完全なOpenAPI 3.1仕様：<a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>'
     }
   },
 
@@ -545,7 +545,7 @@ window.HEKATEKEY_DOCS_I18N = {
       'scim-ssf': 'SCIM 2.0 与共享信号',
       'ui-console': 'Tesseral UI 与管理控制台',
       'crates-sdk': '6 个 Crate 与 Axum SDK',
-      conformance: 'OIDF 815/815 一致性认证'
+      conformance: 'OIDF 一致性测试'
     },
     s: {
       overview_k: 'HekateKey v0.2.0', overview_h: '概览与架构保证',
@@ -595,10 +595,10 @@ window.HEKATEKEY_DOCS_I18N = {
       crates_r4: 'Axum 资源服务器 SDK：离线 JWT、DPoP、mTLS 与 RFC 9728。',
       crates_r5: '可嵌入 HTTP 服务、Tesseral UI、<code>/console</code> 与 SMTP。',
       crates_r6: '独立 <code>hekatekey</code> CLI 二进制文件。',
-      conf_k: '验证', conf_h: 'OIDF 一致性认证 (815 / 815 全部通过)',
+      conf_k: '验证', conf_h: 'OIDF 一致性测试 (815 次运行，0 失败)',
       conf_th1: '测试套件', conf_th2: '覆盖配置', conf_th3: '状态',
-      conf_badge: 'PASS · 0 失败',
-      conf_p: '完整 OpenAPI 3.1 契约：<a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>。'
+      conf_badge: '0 失败',
+      conf_p: '测试套件 5.3.1，2026 年 9 月 26 日本地运行：763 项通过，18 项有警告，26 项需人工复核，8 项跳过，0 项失败。这不是 OpenID 认证。完整 OpenAPI 3.1 契约：<a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>。'
     }
   }
 };

@@ -200,13 +200,13 @@
         zh: '约 25 MB 单二进制完整身份平台'
       },
       desc: {
-        en: 'Ships WebAuthn Passkeys, Google/Entra/Okta OIDC brokering, SCIM 2.0, 815/815 OIDF conformance, Zero-JS hosted auth pages, embedded /console, Prometheus /metrics, and Helm chart with zero runtime env vars.',
-        pt: 'Inclui Passkeys WebAuthn, brokering OIDC (Google/Entra/Okta), SCIM 2.0, 815/815 OIDF, páginas Zero-JS, /console embutido, Prometheus /metrics e Helm chart sem env vars em runtime.',
-        es: 'Incluye Passkeys WebAuthn, brokering OIDC, SCIM 2.0, 815/815 OIDF, páginas Zero-JS, /console, Prometheus /metrics y Helm sin variables de entorno.',
-        fr: 'Inclut Passkeys WebAuthn, brokering OIDC, SCIM 2.0, 815/815 OIDF, pages Zero-JS, /console, Prometheus /metrics et Helm sans env vars.',
-        de: 'Enthält WebAuthn Passkeys, OIDC-Brokering, SCIM 2.0, 815/815 OIDF, Zero-JS-Seiten, /console, Prometheus /metrics und Helm ohne Env-Vars.',
-        ja: 'WebAuthn Passkeys、OIDC連携、SCIM 2.0、OIDF 815/815、Zero-JS画面、/console、Prometheus /metrics、Helmを環境変数ゼロで同梱。',
-        zh: '内置 WebAuthn Passkeys、OIDC 联合登录、SCIM 2.0、815/815 OIDF、零 JS 页面、/console、Prometheus /metrics 与 Helm，零运行时环境变量。'
+        en: 'Ships WebAuthn Passkeys, Google/Entra/Okta OIDC brokering, SCIM 2.0, OIDF conformance tests, Zero-JS hosted auth pages, embedded /console, Prometheus /metrics, and Helm chart with zero runtime env vars.',
+        pt: 'Inclui Passkeys WebAuthn, brokering OIDC (Google/Entra/Okta), SCIM 2.0, testes de conformidade OIDF, páginas Zero-JS, /console embutido, Prometheus /metrics e Helm chart sem env vars em runtime.',
+        es: 'Incluye Passkeys WebAuthn, brokering OIDC, SCIM 2.0, pruebas de conformidad OIDF, páginas Zero-JS, /console, Prometheus /metrics y Helm sin variables de entorno.',
+        fr: 'Inclut Passkeys WebAuthn, brokering OIDC, SCIM 2.0, tests de conformité OIDF, pages Zero-JS, /console, Prometheus /metrics et Helm sans env vars.',
+        de: 'Enthält WebAuthn Passkeys, OIDC-Brokering, SCIM 2.0, OIDF-Konformitätstests, Zero-JS-Seiten, /console, Prometheus /metrics und Helm ohne Env-Vars.',
+        ja: 'WebAuthn Passkeys、OIDC連携、SCIM 2.0、OIDF準拠テスト、Zero-JS画面、/console、Prometheus /metrics、Helmを環境変数ゼロで同梱。',
+        zh: '内置 WebAuthn Passkeys、OIDC 联合登录、SCIM 2.0、OIDF 一致性测试、零 JS 页面、/console、Prometheus /metrics 与 Helm，零运行时环境变量。'
       },
       file: 'crates/hekatekey-server/src/metrics.rs',
       code: 'GET /console           -> Agents, Sponsors, Kill Switch, PQC Keys\nGET /metrics           -> Native Prometheus OpenMetrics\nPOST /auth/passkeys/*  -> WebAuthn / FIDO2 on aws-lc-rs\nGET /oauth/broker/*    -> Google / Entra ID / Okta OIDC SSO'

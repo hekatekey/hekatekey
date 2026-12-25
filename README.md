@@ -60,7 +60,7 @@ Licensed under the [Apache License, Version 2.0](https://github.com/hekatekey/he
 - **Website:** [https://hekatekey.dev/](https://hekatekey.dev/)
 - **Brand & Press Kit:** [https://hekatekey.dev/brand.html](https://hekatekey.dev/brand.html) ([TRADEMARK.md](https://github.com/hekatekey/hekatekey/blob/main/TRADEMARK.md))
 - **Benchmarks vs Keycloak 26.8.4:** [docs/performance.md](https://github.com/hekatekey/hekatekey/blob/main/docs/performance.md)
-- **OIDF Conformance:** 0 failures across **815** OpenID Foundation conformance suite runs (OIDC OP, Logout, FAPI 2.0, FAPI-CIBA, and SSF/CAEP)
+- **OIDF Conformance:** 0 failures across **815** OpenID Foundation conformance suite runs (OIDC OP, Logout, FAPI 2.0, FAPI-CIBA, and SSF/CAEP), run locally on 2026-09-26: 763 passed, 18 with warnings, 26 for manual review, 8 skipped. This is not a certification
 - **Cryptographic Stack:** `aws-lc-rs` for every JWS algorithm (ML-DSA-65/87, RSA, ECDSA, Ed25519, HMAC) and TLS 1.3 hybrid `X25519MLKEM768`; `ML-DSA-65` (FIPS 204, `kty: "AKP"`) is the default token signature; RustCrypto `ml-kem` for the library's hybrid `ML-KEM-768` key provider (FIPS 203); the binary seals the root key with Argon2id + AES-256-GCM.
 
 ## Post-Quantum Cryptography
