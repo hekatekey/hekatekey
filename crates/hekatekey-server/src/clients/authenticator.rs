@@ -52,7 +52,7 @@ use axum::http::{header, HeaderMap};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::cimd::is_metadata_document_client_id;
-use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
+use hekatekey_identity::client::hash_client_secret;
 use hekatekey_identity::client_assertion::{
     claimed_client_id, single_jwt, verify_client_assertion, AssertionError, AssertionRules,
     CLIENT_ASSERTION_TYPE_JWT,
@@ -283,14 +283,11 @@ static UNKNOWN_CLIENT_HASH: LazyLock<String> =
     LazyLock::new(|| hash_client_secret("hekatekey unknown oauth client").unwrap_or_default());
 
 async fn verify_secret(stored: Option<String>, presented: &str) -> Result<bool, ClientAuthError> {
-    let presented = presented.to_string();
-    tokio::task::spawn_blocking(move || match stored {
-        Some(hash) => verify_client_secret_hash(&presented, &hash),
-        None => {
-            let _ = verify_client_secret_hash(&presented, &UNKNOWN_CLIENT_HASH);
-            false
-        }
-    })
+    crate::auth::argon2_pool::verify_client_secret_or_dummy(
+        stored,
+        presented.to_string(),
+        &UNKNOWN_CLIENT_HASH,
+    )
     .await
     .map_err(|e| ClientAuthError::server("client secret verification", e))
 }

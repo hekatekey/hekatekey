@@ -35,7 +35,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::credential::hash_password;
 use hekatekey_identity::mfa::{otpauth_url_for, SecondFactorCode};
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
 use hekatekey_identity::webauthn::{
@@ -579,10 +578,8 @@ async fn update_password(
     {
         return Ok(Done::Again("action.error.password_weak"));
     }
-    let new = new.to_string();
-    let hash = tokio::task::spawn_blocking(move || hash_password(&new))
+    let hash = crate::auth::argon2_pool::hash_password(new.to_string())
         .await
-        .map_err(|e| crate::internal_error("hashing a password", e))?
         .map_err(|e| crate::internal_error("hashing a password", e))?;
     state
         .credentials

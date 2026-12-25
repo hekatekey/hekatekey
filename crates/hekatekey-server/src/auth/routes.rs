@@ -20,8 +20,7 @@ use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::client::{hash_client_secret, ScopeCatalog, ScopeSet};
-use hekatekey_identity::credential::{hash_password, Authenticator, PasswordAuthenticator};
+use hekatekey_identity::client::{ScopeCatalog, ScopeSet};
 use hekatekey_identity::invitation::{
     generate_invitation_token, hash_invitation_token, invitation_state, validate_invitation_role,
     Invitation, InvitationState, DEFAULT_INVITATION_TTL_DAYS,
@@ -424,18 +423,15 @@ pub(crate) fn optional_display_name(raw: Option<&str>) -> Result<Option<String>,
     }
 }
 
-/// Argon2id is deliberately slow; keep it off the async executor.
+/// Argon2id is deliberately slow; keep it off the async executor under the
+/// bounded process-wide Argon2id semaphore.
 async fn hash_secret(secret: String, for_client: bool) -> Result<String, ApiError> {
-    tokio::task::spawn_blocking(move || {
-        if for_client {
-            hash_client_secret(&secret)
-        } else {
-            hash_password(&secret)
-        }
-    })
-    .await
-    .map_err(|e| internal_error("hashing a secret", e))?
-    .map_err(|e| internal_error("hashing a secret", e))
+    let result = if for_client {
+        super::argon2_pool::hash_client_secret(secret).await
+    } else {
+        super::argon2_pool::hash_password(secret).await
+    };
+    result.map_err(|e| internal_error("hashing a secret", e))
 }
 
 /// Signup and login do not carry a session yet, so the middleware's
@@ -1007,11 +1003,14 @@ pub async fn change_password(
             "too many failed sign-in attempts; try again in a few minutes".to_string(),
         ));
     }
-    let authenticator = PasswordAuthenticator::new(auth.orgs.clone(), auth.credentials.clone());
-    if authenticator
-        .authenticate(&email, &body.current_password)
-        .await
-        .is_err()
+    if super::argon2_pool::authenticate_password(
+        &auth.orgs,
+        &auth.credentials,
+        &email,
+        &body.current_password,
+    )
+    .await
+    .is_err()
     {
         login_hardening::record_credential_failure(auth, user.user_id, Some(user.org_id), &client)
             .await;

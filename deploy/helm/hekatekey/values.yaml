@@ -1,0 +1,144 @@
+# Default values for hekatekey.
+#
+# Hekatekey reads zero runtime environment variables: process-level connection
+# configuration lives in a mounted `hekatekey.toml` Secret (`configSecretName`),
+# and optional unattended unsealing reads from a separate mounted passphrase
+# Secret (`unsealSecretName`). Every other runtime setting lives in PostgreSQL.
+
+replicaCount: 2
+
+image:
+  repository: ghcr.io/hekatekey/hekatekey
+  pullPolicy: IfNotPresent
+  tag: "0.2.1"
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Name of an existing Kubernetes Secret holding `hekatekey.toml`.
+# Mounted read-only at /etc/hekatekey/hekatekey.toml.
+configSecretName: "hekatekey-config"
+configSecretKey: "hekatekey.toml"
+
+# Optional name of an existing Kubernetes Secret holding the unseal passphrase.
+# When set, mounted read-only at /etc/hekatekey/unseal/passphrase and passed via
+# `--unseal-passphrase-file`. When empty, pods start sealed until an operator
+# calls `POST /admin/unseal`.
+unsealSecretName: ""
+unsealSecretKey: "passphrase"
+
+server:
+  bindPort: 8080
+  maxConnections: 20
+  logLevel: info
+  logFormat: json
+  # Optional native TLS 1.3 (post-quantum hybrid X25519MLKEM768) and mTLS
+  # (RFC 8705) termination directly on Hekatekey.
+  tls:
+    secretName: ""
+    certKey: "tls.crt"
+    keyKey: "tls.key"
+    clientCaSecretName: ""
+    clientCaKey: "ca.crt"
+  extraArgs: []
+
+serviceAccount:
+  create: true
+  automount: false
+  annotations: {}
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 10001
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 8080
+  targetPort: 8080
+  annotations: {}
+
+# Prometheus / OpenMetrics scraping of `GET /metrics`.
+metrics:
+  scrape: false
+  path: "/metrics"
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+    relabelings: []
+    metricRelabelings: []
+
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: http
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: "2"
+    memory: 1Gi
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+  # maxUnavailable: 1
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: id.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+terminationGracePeriodSeconds: 30
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []

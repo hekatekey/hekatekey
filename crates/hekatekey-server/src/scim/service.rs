@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::credential::{hash_password, verify_password};
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::scim::patch;
@@ -253,9 +252,8 @@ async fn hash_new_password(ctx: &Ctx, password: &str) -> Result<String, ScimErro
     validate_password_for_policy(&ctx.state, &prepared, false)
         .await
         .map_err(|e| ScimError::invalid_value(e.message().to_string()))?;
-    tokio::task::spawn_blocking(move || hash_password(&prepared))
+    crate::auth::argon2_pool::hash_password(prepared)
         .await
-        .map_err(|e| internal("hashing a password", e))?
         .map_err(|e| internal("hashing a password", e))
 }
 
@@ -269,7 +267,7 @@ async fn is_current_password(ctx: &Ctx, user_id: Uuid, password: &str) -> Result
         Err(e) => return Err(internal("reading a password hash", e)),
     };
     let prepared = prepare_password(password);
-    tokio::task::spawn_blocking(move || verify_password(&prepared, &stored))
+    crate::auth::argon2_pool::verify_password(prepared, stored)
         .await
         .map_err(|e| internal("verifying a password", e))
 }

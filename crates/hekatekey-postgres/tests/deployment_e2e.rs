@@ -78,8 +78,64 @@ async fn migrations_are_idempotent() {
         eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
         return;
     };
+    let initial = hekatekey_postgres::schema::applied_migrations(&pool)
+        .await
+        .unwrap();
+    assert_eq!(initial.len(), 12, "all 12 versioned migrations recorded");
+    let expected_versions: Vec<&str> = hekatekey_postgres::schema::ALL_MIGRATIONS
+        .iter()
+        .map(|m| m.version)
+        .collect();
+    let actual_versions: Vec<&str> = initial.iter().map(|m| m.version.as_str()).collect();
+    assert_eq!(actual_versions, expected_versions);
+    for (row, spec) in initial
+        .iter()
+        .zip(hekatekey_postgres::schema::ALL_MIGRATIONS.iter())
+    {
+        assert_eq!(row.description, spec.description);
+        assert_eq!(
+            row.checksum_sha256,
+            hekatekey_postgres::schema::checksum_sha256(spec.sql)
+        );
+    }
+
+    // Re-running migrate on a warm database must skip already-applied bundles
+    // (preserving applied_at timestamps) and remain strictly idempotent.
     hekatekey_postgres::schema::migrate(&pool).await.unwrap();
     hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+    let after_rerun = hekatekey_postgres::schema::applied_migrations(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        after_rerun, initial,
+        "warm re-runs skip matching migrations without rewriting applied_at"
+    );
+
+    // If a migration checksum changes during additive pre-1.0 evolution,
+    // re-running migrate re-applies that bundle idempotently and updates its
+    // recorded checksum.
+    sqlx::query(
+        "UPDATE hekatekey_schema_migrations SET checksum_sha256 = 'stale' WHERE version = '0012_saml'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+    let after_evolve = hekatekey_postgres::schema::applied_migrations(&pool)
+        .await
+        .unwrap();
+    let saml_spec = hekatekey_postgres::schema::ALL_MIGRATIONS
+        .last()
+        .expect("0012_saml present");
+    let saml_row = after_evolve
+        .iter()
+        .find(|m| m.version == "0012_saml")
+        .expect("0012_saml recorded");
+    assert_eq!(
+        saml_row.checksum_sha256,
+        hekatekey_postgres::schema::checksum_sha256(saml_spec.sql)
+    );
+
     let tables: i64 =
         sqlx::query("SELECT count(*) AS n FROM pg_tables WHERE tablename LIKE 'hekatekey\\_%'")
             .fetch_one(&pool)

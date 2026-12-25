@@ -26,7 +26,6 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::credential::{Authenticator, PasswordAuthenticator};
 use hekatekey_identity::mfa::{otpauth_url_for, SecondFactorCode, DEFAULT_BACKUP_CODE_COUNT};
 use hekatekey_identity::mfa_challenge::{generate_challenge_token, hash_challenge_token};
 use hekatekey_identity::role::MemberStatus;
@@ -178,10 +177,14 @@ async fn require_step_up(
                 .await
                 .map_err(|e| internal_error("loading the user", e))?
                 .email;
-            PasswordAuthenticator::new(auth.orgs.clone(), auth.credentials.clone())
-                .authenticate(&email, password)
-                .await
-                .is_ok()
+            super::argon2_pool::authenticate_password(
+                &auth.orgs,
+                &auth.credentials,
+                &email,
+                password,
+            )
+            .await
+            .is_ok()
         }
         (None, Some(code)) => {
             let passed = check_second_factor(auth, user.user_id, code)

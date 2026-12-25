@@ -55,7 +55,6 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
 use hekatekey_identity::oauth_client::{
     check_sector_identifier, generate_client_id, generate_client_secret,
     generate_registration_access_token, validate_metadata, ClientMetadata, ClientSource,
@@ -362,10 +361,8 @@ pub(crate) async fn issue_given_secret(
     } else {
         None
     };
-    let for_hash = plaintext.clone();
-    let hash = tokio::task::spawn_blocking(move || hash_client_secret(&for_hash))
+    let hash = crate::auth::argon2_pool::hash_client_secret(plaintext.clone())
         .await
-        .map_err(|e| server_error("hashing a client secret", e))?
         .map_err(|e| server_error("hashing a client secret", e))?;
     Ok(NewSecret {
         plaintext,
@@ -889,11 +886,12 @@ async fn update(
             .secret_hash(&client.client_id)
             .await
             .map_err(|e| server_error("reading a client secret", e))?;
-        let matches = tokio::task::spawn_blocking(move || {
-            stored.is_some_and(|hash| verify_client_secret_hash(&presented, &hash))
-        })
-        .await
-        .map_err(|e| server_error("verifying a client secret", e))?;
+        let matches = match stored {
+            Some(hash) => crate::auth::argon2_pool::verify_client_secret_hash(presented, hash)
+                .await
+                .map_err(|e| server_error("verifying a client secret", e))?,
+            None => false,
+        };
         if !matches {
             return Err(metadata_error(
                 "client_secret does not match the current secret (it cannot be chosen by the client)",

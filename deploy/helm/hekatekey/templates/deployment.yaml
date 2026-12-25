@@ -1,0 +1,176 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "hekatekey.fullname" . }}
+  labels:
+    {{- include "hekatekey.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "hekatekey.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- if or .Values.podAnnotations .Values.metrics.scrape }}
+      annotations:
+        {{- if .Values.metrics.scrape }}
+        prometheus.io/scrape: "true"
+        prometheus.io/path: {{ .Values.metrics.path | quote }}
+        prometheus.io/port: {{ .Values.server.bindPort | quote }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      labels:
+        {{- include "hekatekey.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "hekatekey.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automount }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: {{ .Chart.Name }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # Hekatekey intentionally reads zero runtime environment variables.
+          # All process configuration is supplied via CLI flags and mounted
+          # read-only Secret files.
+          args:
+            - "--log-level"
+            - {{ .Values.server.logLevel | quote }}
+            - "--log-format"
+            - {{ .Values.server.logFormat | quote }}
+            - "serve"
+            - "--bind"
+            - {{ printf "0.0.0.0:%v" .Values.server.bindPort | quote }}
+            - "--max-connections"
+            - {{ .Values.server.maxConnections | quote }}
+            {{- if .Values.configSecretName }}
+            - "--config"
+            - "/etc/hekatekey/hekatekey.toml"
+            {{- end }}
+            {{- if .Values.unsealSecretName }}
+            - "--unseal-passphrase-file"
+            - "/etc/hekatekey/unseal/passphrase"
+            {{- end }}
+            {{- if .Values.server.tls.secretName }}
+            - "--tls-cert"
+            - "/etc/hekatekey/tls/tls.crt"
+            - "--tls-key"
+            - "/etc/hekatekey/tls/tls.key"
+            {{- if .Values.server.tls.clientCaSecretName }}
+            - "--tls-client-ca"
+            - "/etc/hekatekey/tls-ca/ca.crt"
+            {{- end }}
+            {{- end }}
+            {{- range .Values.server.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.server.bindPort }}
+              protocol: TCP
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          {{- with .Values.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.readinessProbe }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            {{- if .Values.configSecretName }}
+            - name: config
+              mountPath: /etc/hekatekey/hekatekey.toml
+              subPath: hekatekey.toml
+              readOnly: true
+            {{- end }}
+            {{- if .Values.unsealSecretName }}
+            - name: unseal
+              mountPath: /etc/hekatekey/unseal
+              readOnly: true
+            {{- end }}
+            {{- if .Values.server.tls.secretName }}
+            - name: tls
+              mountPath: /etc/hekatekey/tls
+              readOnly: true
+            {{- if .Values.server.tls.clientCaSecretName }}
+            - name: tls-client-ca
+              mountPath: /etc/hekatekey/tls-ca
+              readOnly: true
+            {{- end }}
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        {{- if .Values.configSecretName }}
+        - name: config
+          secret:
+            secretName: {{ .Values.configSecretName }}
+            defaultMode: 0400
+            items:
+              - key: {{ .Values.configSecretKey }}
+                path: hekatekey.toml
+        {{- end }}
+        {{- if .Values.unsealSecretName }}
+        - name: unseal
+          secret:
+            secretName: {{ .Values.unsealSecretName }}
+            defaultMode: 0400
+            items:
+              - key: {{ .Values.unsealSecretKey }}
+                path: passphrase
+        {{- end }}
+        {{- if .Values.server.tls.secretName }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.server.tls.secretName }}
+            defaultMode: 0400
+            items:
+              - key: {{ .Values.server.tls.certKey }}
+                path: tls.crt
+              - key: {{ .Values.server.tls.keyKey }}
+                path: tls.key
+        {{- if .Values.server.tls.clientCaSecretName }}
+        - name: tls-client-ca
+          secret:
+            secretName: {{ .Values.server.tls.clientCaSecretName }}
+            defaultMode: 0444
+            items:
+              - key: {{ .Values.server.tls.clientCaKey }}
+                path: ca.crt
+        {{- end }}
+        {{- end }}
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
