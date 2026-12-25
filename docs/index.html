@@ -1096,7 +1096,7 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
                     <div style="font-weight:700;font-size:15px;">Registered AI Agents · Acme Corp</div>
                     <div style="font-size:12px;color:var(--pv-muted);">Public keys only (private_key_jwt + DPoP) · Auto-killed if sponsor leaves</div>
                   </div>
-                  <span class="pv-c-badge">UNSEALED · ML-KEM-768</span>
+                  <span class="pv-c-badge">UNSEALED · ARGON2ID</span>
                 </div>
                 <div class="pv-c-table-wrap">
                   <table class="pv-c-table">
@@ -1243,10 +1243,10 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
 
         <article class="layer-card">
           <div class="layer-card-top">
-            <h3 data-i18n="pqc.l3t">Custody &amp; Observability: ML-KEM-768, OpenTelemetry &amp; Helm</h3>
+            <h3 data-i18n="pqc.l3t">Custody &amp; Observability: Argon2id, OpenTelemetry &amp; Helm</h3>
             <span class="layer-mod" data-i18n="pqc.l3m">Sealed root key · OTLP · /metrics</span>
           </div>
-          <p data-i18n="pqc.l3d">Hybrid ML-KEM-768 root-key sealing, NIST SP 800-63B-4 breached-password defense, W3C traceparent OTLP tracing, native Prometheus /metrics, and a hardened Helm chart for Kubernetes.</p>
+          <p data-i18n="pqc.l3d">Argon2id root-key sealing, NIST SP 800-63B-4 breached-password defense, W3C traceparent OTLP tracing, native Prometheus /metrics, and a hardened Helm chart for Kubernetes.</p>
         </article>
       </div>
     </div>
@@ -2023,8 +2023,8 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
     mcp: '# Official HekateKey MCP Server (v0.2.3) — Official MCP Registry, Glama.ai & GHCR\n# Manage AI agents, inspect RFC 8693 delegations, and trigger the Kill Switch from Claude/Cursor\ndocker run --rm -i \\\n  -e HEKATEKEY_URL=https://auth.acme.com \\\n  -e HEKATEKEY_API_KEY=$HEKATEKEY_API_KEY \\\n  ghcr.io/hekatekey/hekatekey-mcp:0.2.3\n\n# Or add to claude_desktop_config.json / Cursor MCP settings:\n# {\n#   "mcpServers": {\n#     "hekatekey": {\n#       "command": "npx",\n#       "args": ["-y", "github:hekatekey/hekatekey-mcp"],\n#       "env": { "HEKATEKEY_URL": "https://auth.acme.com", "HEKATEKEY_API_KEY": "..." }\n#     }\n#   }\n# }',
     ts: '// Zero-dependency TypeScript / Node 20+ SDK for MCP Servers & APIs\n// WebCrypto offline verification: ES256/ES384/RS256/PS256/EdDSA + DPoP + mTLS + act chain\nimport { HekateKeyResourceServer } from "@hekatekey/resource";\n\nconst rs = new HekateKeyResourceServer({\n  issuer: "https://auth.acme.com",\n  audience: "https://mcp.acme.com/billing",\n  requireDpop: true,\n});\n\nconst auth = await rs.authenticateRequest({\n  authorization: req.headers.authorization,\n  dpop: req.headers.dpop,\n  method: req.method,\n  url: req.url,\n  requiredScopes: ["invoices:read"],\n});\n\n// Always know BOTH the human authorizer and the acting agent chain:\nconsole.log(auth.sub, auth.claims.act);',
     axum: '// Cargo.toml: hekatekey-resource = "0.2" (offline ES256 + ML-DSA-65/87 + DPoP + RFC 9728)\nuse std::sync::Arc;\nuse axum::{routing::post, Router};\nuse hekatekey_resource::{DpopMode, ResourceServer, ResourceServerConfig};\nuse hekatekey_resource::axum::{metadata_router, ResourceLayer, Token};\n\nlet mut config = ResourceServerConfig::new(\n    "https://mcp.acme.com/billing",\n    "https://auth.acme.com",\n);\nconfig.dpop = DpopMode::Required;\nlet rs = Arc::new(ResourceServer::new(config)?);\n\nlet app = Router::new()\n    .route("/mcp", post(mcp_handler))\n    .layer(ResourceLayer::new(Arc::clone(&rs)).require_scopes(&["invoices:read"]))\n    .merge(metadata_router(rs)); // RFC 9728 Protected Resource Metadata for MCP clients\n\nasync fn mcp_handler(Token(auth): Token) -> String {\n    format!("human={} actor={:?}", auth.token.sub, auth.token.current_actor())\n}',
-    deploy: '# Run locally in 60 seconds\ncargo install hekatekey\ncreatedb hekatekey\necho \'database_url = "postgres://localhost/hekatekey"\' > hekatekey.toml\nhekatekey init --hybrid-mlkem768\nhekatekey serve --bind 127.0.0.1:8080\n\n# Or deploy multi-arch GHCR image to Kubernetes via Helm\ndocker pull ghcr.io/hekatekey/hekatekey:0.2.1\nhelm install hekatekey ./deploy/helm/hekatekey \\\n  --set configSecretName=hekatekey-config \\\n  --set metrics.scrape=true',
-    kms: '# hekatekey.toml — zero runtime env vars (PG* and OTEL_* cleared at boot)\ndatabase_url = "postgres://hekatekey@db.internal/hekatekey?sslmode=verify-full"\n\n[telemetry]\notlp_endpoint = "https://otel-collector.internal:4318/v1/traces"\nservice_name = "hekatekey-prod"\nsample_ratio = 1.0\nmetrics_enabled = true   # exposes OpenMetrics /metrics + W3C traceparent\n\n# Unseal root key via Hybrid ML-KEM-768 passphrase file at boot:\n# hekatekey serve --bind 0.0.0.0:8080 --log-format json --unseal-passphrase-file /run/secrets/unseal'
+    deploy: '# Run locally in 60 seconds\ncargo install hekatekey\ncreatedb hekatekey\necho \'database_url = "postgres://localhost/hekatekey"\' > hekatekey.toml\nhekatekey init\nhekatekey serve --bind 127.0.0.1:8080\n\n# Or deploy multi-arch GHCR image to Kubernetes via Helm\ndocker pull ghcr.io/hekatekey/hekatekey:0.2.1\nhelm install hekatekey ./deploy/helm/hekatekey \\\n  --set configSecretName=hekatekey-config \\\n  --set metrics.scrape=true',
+    kms: '# hekatekey.toml — zero runtime env vars (PG* and OTEL_* cleared at boot)\ndatabase_url = "postgres://hekatekey@db.internal/hekatekey?sslmode=verify-full"\n\n[telemetry]\notlp_endpoint = "https://otel-collector.internal:4318/v1/traces"\nservice_name = "hekatekey-prod"\nsample_ratio = 1.0\nmetrics_enabled = true   # exposes OpenMetrics /metrics + W3C traceparent\n\n# Unseal the root key with a passphrase file at boot:\n# hekatekey serve --bind 0.0.0.0:8080 --log-format json --unseal-passphrase-file /run/secrets/unseal'
   };
   var CLI_LANG = { agent: 'bash', mcp: 'bash', ts: 'rust', axum: 'rust', deploy: 'bash', kms: 'toml' };
 
