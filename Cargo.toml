@@ -135,3 +135,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls", "aws-lc-rs", "webpki-roots", "smtp-transport", "builder", "hostname"] }
 # Property-based fuzzing for untrusted-input parsers (dev-dependency only).
 proptest = "1"
+# SAML 2.0 Web SSO: zero-unsafe XXE-proof XML parsing and pure-Rust raw DEFLATE
+# for HTTP-Redirect binding (RFC 1951).
+roxmltree = "0.20"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

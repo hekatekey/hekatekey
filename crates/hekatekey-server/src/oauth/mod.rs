@@ -168,6 +168,7 @@ pub fn authenticates_itself(path: &str) -> bool {
         || path.starts_with("/approve/")
         || path.starts_with("/ui/")
         || path.starts_with("/auth/broker/")
+        || path.starts_with("/saml/")
 }
 
 /// `Cache-Control: no-store` + `Pragma: no-cache`, for every response that

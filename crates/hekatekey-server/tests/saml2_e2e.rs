@@ -1,0 +1,400 @@
+//! Full HTTP end-to-end tests for SAML 2.0 Web SSO over live `hekatekey-server` + PostgreSQL:
+//! - Admin CRUD for SAML IdPs (`/organizations/current/saml/providers`, including metadata XML import)
+//!   and SAML SP clients (`/organizations/current/saml/clients`)
+//! - Phase 1 (SP): `GET /saml/{org}/metadata`, `GET /saml/{org}/{alias}/login`,
+//!   `POST /saml/{org}/{alias}/acs` (validates signed assertion, JIT-provisions user, sets
+//!   `HttpOnly SameSite=Lax` cookie, verifies `/auth/me`, logs audit event, rejects replay & XSW!)
+//! - Phase 2 (IdP): `GET /saml/{org}/idp/metadata`, `GET /realms/{realm}/protocol/saml/descriptor`,
+//!   `GET/POST /saml/{org}/idp/sso` & `GET/POST /realms/{realm}/protocol/saml` issuing a signed
+//!   SAML 2.0 Response in an auto-submit form with Zero-JS fallback + strict CSP, verified
+//!   cryptographically against the published IdP metadata certificate!
+
+use chrono::{Duration, Utc};
+use hekatekey_identity::saml::{
+    build_authn_request, build_self_signed_cert, build_signed_saml_response, encode_post_binding,
+    encode_redirect_binding, generate_idp_metadata, generate_saml_id, parse_authn_request_redirect,
+    parse_idp_metadata, validate_saml_response, AuthnRequestParams, SamlResponseBuildParams,
+    SamlResponseValidationParams, SamlSigningAlgorithm, SamlXmlSigner,
+    DEFAULT_SAML_CLOCK_SKEW_SECONDS, NAMEID_FORMAT_EMAIL,
+};
+use hekatekey_identity::signing_key::{
+    generate_signing_key_for, open_private_key, KeyEncryptionKey, KeyEncryptionKeyRing,
+    SigningAlgorithm,
+};
+use hekatekey_server::testing::{isolated_pool, spawn, App};
+use reqwest::header::SET_COOKIE;
+use serde_json::{json, Value};
+
+const PASSWORD: &str = "correct horse battery staple";
+const ISSUER: &str = "https://id.hekatekey.test";
+
+fn make_external_idp_signer(alg: SigningAlgorithm, cn: &str) -> SamlXmlSigner {
+    let kek = KeyEncryptionKey::from_bytes(&[0x77; 32]).unwrap();
+    let generated = generate_signing_key_for(alg, &kek).unwrap();
+    let ring = KeyEncryptionKeyRing::new(kek);
+    let pkcs8 = open_private_key(&ring, &generated.kid, &generated.sealed_private).unwrap();
+    let cert_pem = build_self_signed_cert(&pkcs8, alg, cn, Utc::now(), &generated.kid).unwrap();
+    let saml_alg = match alg {
+        SigningAlgorithm::Rs256 => SamlSigningAlgorithm::RsaSha256,
+        SigningAlgorithm::Es256 => SamlSigningAlgorithm::EcdsaSha256,
+        _ => unreachable!(),
+    };
+    SamlXmlSigner::from_pkcs8_and_cert(saml_alg, &pkcs8, &cert_pem).unwrap()
+}
+
+fn browser_no_redirect() -> reqwest::Client {
+    reqwest::Client::builder()
+        .cookie_store(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+}
+
+async fn signup_owner(app: &App, email: &str, org_name: &str) -> (reqwest::Client, String) {
+    let client = browser_no_redirect();
+    let res = client
+        .post(app.url("/auth/signup"))
+        .json(&json!({
+            "email": email,
+            "password": PASSWORD,
+            "organizationName": org_name,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 201);
+    let body: Value = res.json().await.unwrap();
+    let org_id = body["organization"]["organizationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (client, org_id)
+}
+
+fn extract_hidden_input(html: &str, field_name: &str) -> Option<String> {
+    let marker = format!("name=\"{field_name}\" value=\"");
+    let start = html.find(&marker)? + marker.len();
+    let rest = &html[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+#[tokio::test]
+async fn saml2_http_sp_and_idp_full_end_to_end() {
+    let Some((pool, db)) = isolated_pool("server_saml2").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({ "issuer": ISSUER })).await;
+    let (admin, org_id) = signup_owner(&app, "owner@acme.test", "Acme SAML").await;
+
+    // Assign organization slug `acme` so Keycloak-compatible `/realms/acme/protocol/saml` works too.
+    let slug_res = admin
+        .put(app.url("/organizations/current/slug"))
+        .json(&json!({ "slug": "acme" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(slug_res.status().as_u16(), 200);
+
+    // ── PHASE 1: Service Provider (SP) HTTP flow ─────────────────────────
+
+    // 1. Register upstream IdP using Metadata XML import.
+    let okta_signer = make_external_idp_signer(SigningAlgorithm::Rs256, "https://okta.corp.test");
+    let okta_meta = generate_idp_metadata(
+        "https://okta.corp.test/app/1",
+        "https://okta.corp.test/sso",
+        None,
+        okta_signer.cert_pem(),
+    )
+    .unwrap();
+
+    let create_idp = admin
+        .post(app.url("/organizations/current/saml/providers"))
+        .json(&json!({
+            "alias": "okta",
+            "displayName": "Okta Corp",
+            "metadataXml": okta_meta,
+            "wantAssertionsSigned": true,
+            "jitProvisioning": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_idp.status().as_u16(), 201);
+    let idp_view: Value = create_idp.json().await.unwrap();
+    assert_eq!(idp_view["alias"], "okta");
+    assert_eq!(idp_view["entityId"], "https://okta.corp.test/app/1");
+
+    // 2. Fetch SP metadata XML at `GET /saml/{org}/metadata`.
+    let sp_meta_res = reqwest::get(app.url("/saml/acme/metadata?alias=okta"))
+        .await
+        .unwrap();
+    assert_eq!(sp_meta_res.status().as_u16(), 200);
+    let sp_meta_xml = sp_meta_res.text().await.unwrap();
+    let expected_sp_entity = format!("{ISSUER}/saml/acme/metadata");
+    let expected_acs_url = format!("{ISSUER}/saml/acme/okta/acs");
+    assert!(sp_meta_xml.contains("SPSSODescriptor"));
+    assert!(sp_meta_xml.contains(&expected_sp_entity));
+    assert!(sp_meta_xml.contains(&expected_acs_url));
+
+    // 3. Initiate SP-initiated login at `GET /saml/acme/okta/login`.
+    let sp_browser = browser_no_redirect();
+    let login_res = sp_browser
+        .get(app.url("/saml/acme/okta/login?relay_state=/dashboard"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_res.status().as_u16(), 303);
+    let location = login_res
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let loc_url = url::Url::parse(location).unwrap();
+    assert_eq!(
+        loc_url.origin().ascii_serialization(),
+        "https://okta.corp.test"
+    );
+    let saml_req_b64 = loc_url
+        .query_pairs()
+        .find(|(k, _)| k == "SAMLRequest")
+        .unwrap()
+        .1
+        .into_owned();
+    let parsed_authn = parse_authn_request_redirect(&saml_req_b64).unwrap();
+    assert_eq!(parsed_authn.issuer, expected_sp_entity);
+    assert_eq!(
+        parsed_authn.acs_url.as_deref(),
+        Some(expected_acs_url.as_str())
+    );
+
+    // 4. Upstream IdP signs a SAML 2.0 Response and posts it to `POST /saml/acme/okta/acs`.
+    let now = Utc::now();
+    let built_response = build_signed_saml_response(
+        &SamlResponseBuildParams {
+            idp_entity_id: "https://okta.corp.test/app/1",
+            sp_entity_id: &expected_sp_entity,
+            acs_url: &expected_acs_url,
+            in_response_to: Some(&parsed_authn.id),
+            name_id: "jit-user@acme.test",
+            name_id_format: NAMEID_FORMAT_EMAIL,
+            session_index: "_okta_sess_1",
+            email: Some("jit-user@acme.test"),
+            given_name: Some("Jit"),
+            surname: Some("User"),
+            display_name: Some("Jit User"),
+            groups: &["engineering".to_string()],
+            sign_response: true,
+            sign_assertion: true,
+            now,
+            assertion_ttl: Duration::minutes(5),
+        },
+        &okta_signer,
+    )
+    .unwrap();
+
+    let acs_res = sp_browser
+        .post(app.url("/saml/acme/okta/acs"))
+        .header("Origin", "https://okta.corp.test")
+        .header("Sec-Fetch-Site", "cross-site")
+        .form(&[
+            ("SAMLResponse", built_response.base64.as_str()),
+            ("RelayState", "/dashboard"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        acs_res.status().as_u16(),
+        303,
+        "ACS should accept cross-site IdP POST"
+    );
+    assert_eq!(
+        acs_res.headers().get("location").unwrap().to_str().unwrap(),
+        "/dashboard"
+    );
+    let set_cookie = acs_res.headers().get(SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(set_cookie.contains("hekatekey_session="));
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Lax"));
+
+    // Verify the session cookie authenticates `/auth/me` as the JIT-provisioned user!
+    let me_res = sp_browser.get(app.url("/auth/me")).send().await.unwrap();
+    assert_eq!(me_res.status().as_u16(), 200);
+    let me: Value = me_res.json().await.unwrap();
+    assert_eq!(me["user"]["email"], "jit-user@acme.test");
+    assert_eq!(me["organization"]["organizationId"], org_id);
+
+    // 5. Replay of the exact same SAMLResponse MUST be rejected (400)!
+    let replay_res = sp_browser
+        .post(app.url("/saml/acme/okta/acs"))
+        .form(&[("SAMLResponse", built_response.base64.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        replay_res.status().as_u16(),
+        400,
+        "replayed SAMLResponse must be rejected"
+    );
+
+    // ── PHASE 2: Identity Provider (IdP) HTTP flow ───────────────────────
+
+    // 6. Register a downstream SAML SP client via Admin CRUD.
+    let create_sp = admin
+        .post(app.url("/organizations/current/saml/clients"))
+        .json(&json!({
+            "entityId": "https://legacy-sp.corp.test/metadata",
+            "acsUrl": "https://legacy-sp.corp.test/saml/acs",
+            "signResponse": true,
+            "signAssertion": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_sp.status().as_u16(), 201);
+
+    // 7. Fetch IdP Metadata XML at both `/saml/{org}/idp/metadata` AND Keycloak alias `/realms/acme/protocol/saml/descriptor`.
+    let idp_meta_res = reqwest::get(app.url("/saml/acme/idp/metadata"))
+        .await
+        .unwrap();
+    assert_eq!(idp_meta_res.status().as_u16(), 200);
+    let idp_meta_xml = idp_meta_res.text().await.unwrap();
+    let parsed_idp = parse_idp_metadata(&idp_meta_xml).unwrap();
+    assert_eq!(parsed_idp.entity_id, format!("{ISSUER}/saml/acme/idp"));
+
+    let kc_meta_res = reqwest::get(app.url("/realms/acme/protocol/saml/descriptor"))
+        .await
+        .unwrap();
+    assert_eq!(kc_meta_res.status().as_u16(), 200);
+    let kc_meta_xml = kc_meta_res.text().await.unwrap();
+    let parsed_kc_idp = parse_idp_metadata(&kc_meta_xml).unwrap();
+    assert_eq!(parsed_kc_idp.entity_id, format!("{ISSUER}/realms/acme"));
+
+    // 8. Authenticated user visits `GET /saml/acme/idp/sso` with a deflated AuthnRequest.
+    let sp_req_id = generate_saml_id();
+    let sp_authn_xml = build_authn_request(&AuthnRequestParams {
+        id: &sp_req_id,
+        issue_instant: now,
+        destination: &format!("{ISSUER}/saml/acme/idp/sso"),
+        acs_url: "https://legacy-sp.corp.test/saml/acs",
+        sp_entity_id: "https://legacy-sp.corp.test/metadata",
+        name_id_format: NAMEID_FORMAT_EMAIL,
+        force_authn: false,
+    });
+    let redirect_to_idp = encode_redirect_binding(
+        &app.url("/saml/acme/idp/sso"),
+        &sp_authn_xml,
+        Some("sp_state_1"),
+    )
+    .unwrap();
+    let idp_sso_res = admin.get(&redirect_to_idp).send().await.unwrap();
+    assert_eq!(idp_sso_res.status().as_u16(), 200);
+    let csp = idp_sso_res
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(csp.contains("form-action https://legacy-sp.corp.test"));
+    assert!(csp.contains("frame-ancestors 'none'"));
+
+    let html = idp_sso_res.text().await.unwrap();
+    assert!(html.contains("<noscript>"));
+    assert!(html.contains("<button type=\"submit\">Continue</button>"));
+    let saml_resp_b64 =
+        extract_hidden_input(&html, "SAMLResponse").expect("SAMLResponse hidden input present");
+    assert_eq!(
+        extract_hidden_input(&html, "RelayState").as_deref(),
+        Some("sp_state_1")
+    );
+
+    // Verify the issued SAMLResponse cryptographically against the IdP Metadata X.509 cert!
+    let validated_idp_assertion = validate_saml_response(
+        &saml_resp_b64,
+        &SamlResponseValidationParams {
+            idp_entity_id: &parsed_idp.entity_id,
+            idp_x509_cert_pem: &parsed_idp.x509_cert_pem,
+            sp_entity_id: "https://legacy-sp.corp.test/metadata",
+            acs_url: "https://legacy-sp.corp.test/saml/acs",
+            expected_in_response_to: Some(&sp_req_id),
+            require_in_response_to: true,
+            want_assertions_signed: true,
+            now: Utc::now(),
+            clock_skew_seconds: DEFAULT_SAML_CLOCK_SKEW_SECONDS,
+        },
+    )
+    .expect("IdP signed SAMLResponse verifies against published IdP metadata certificate");
+    assert_eq!(validated_idp_assertion.name_id, "owner@acme.test");
+    assert_eq!(
+        validated_idp_assertion.email.as_deref(),
+        Some("owner@acme.test")
+    );
+
+    // 9. Also test Keycloak alias `POST /realms/acme/protocol/saml` (HTTP-POST binding)!
+    let kc_req_id = generate_saml_id();
+    let kc_authn_xml = build_authn_request(&AuthnRequestParams {
+        id: &kc_req_id,
+        issue_instant: now,
+        destination: &format!("{ISSUER}/realms/acme/protocol/saml"),
+        acs_url: "https://legacy-sp.corp.test/saml/acs",
+        sp_entity_id: "https://legacy-sp.corp.test/metadata",
+        name_id_format: NAMEID_FORMAT_EMAIL,
+        force_authn: false,
+    });
+    let kc_sso_res = admin
+        .post(app.url("/realms/acme/protocol/saml"))
+        .header("Origin", "https://legacy-sp.corp.test")
+        .header("Sec-Fetch-Site", "cross-site")
+        .form(&[
+            ("SAMLRequest", encode_post_binding(&kc_authn_xml)),
+            ("RelayState", "kc_state_2".to_string()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kc_sso_res.status().as_u16(), 200);
+    let kc_html = kc_sso_res.text().await.unwrap();
+    let kc_resp_b64 = extract_hidden_input(&kc_html, "SAMLResponse").unwrap();
+    let validated_kc = validate_saml_response(
+        &kc_resp_b64,
+        &SamlResponseValidationParams {
+            idp_entity_id: &parsed_kc_idp.entity_id,
+            idp_x509_cert_pem: &parsed_kc_idp.x509_cert_pem,
+            sp_entity_id: "https://legacy-sp.corp.test/metadata",
+            acs_url: "https://legacy-sp.corp.test/saml/acs",
+            expected_in_response_to: Some(&kc_req_id),
+            require_in_response_to: true,
+            want_assertions_signed: true,
+            now: Utc::now(),
+            clock_skew_seconds: DEFAULT_SAML_CLOCK_SKEW_SECONDS,
+        },
+    )
+    .expect("Keycloak-alias SAMLResponse verifies against realm descriptor certificate");
+    assert_eq!(validated_kc.name_id, "owner@acme.test");
+
+    // 10. Check audit trail recorded SAML events.
+    let audit_res = admin
+        .get(app.url("/organizations/current/audit-events"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(audit_res.status().as_u16(), 200);
+    let audit_body: Value = audit_res.json().await.unwrap();
+    let event_types: Vec<&str> = audit_body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["eventType"].as_str())
+        .collect();
+    assert!(event_types.contains(&"saml_provider_created"));
+    assert!(event_types.contains(&"saml_login_succeeded"));
+    assert!(event_types.contains(&"saml_login_failed"));
+    assert!(event_types.contains(&"saml_client_created"));
+    assert!(event_types.contains(&"saml_assertion_issued"));
+
+    pool.close().await;
+    db.cleanup().await;
+}

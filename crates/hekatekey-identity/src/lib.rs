@@ -177,6 +177,7 @@ pub mod refresh;
 pub mod request_object;
 pub mod role;
 pub mod rules;
+pub mod saml;
 pub mod scim;
 pub mod seal;
 mod secret_hash;

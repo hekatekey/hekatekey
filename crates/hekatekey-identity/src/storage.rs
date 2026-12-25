@@ -43,6 +43,7 @@ use crate::rate_limit::RateLimitStore;
 use crate::refresh::{
     AccessTokenDenylist, FamilyStatus, RefreshExchange, RefreshTokenRecord, RefreshTokenStore,
 };
+use crate::saml::store::SamlStorage;
 use crate::scim::store::{ScimStore, ScimTokenStore};
 use crate::seal::SealedRootKey;
 use crate::security_event::SecurityEventSink;
@@ -883,6 +884,8 @@ pub struct Storage {
     pub settings: Arc<dyn SettingsStore>,
     /// The sealed root key.
     pub seal: Arc<dyn SealStore>,
+    /// SAML 2.0 Service Provider & Identity Provider stores.
+    pub saml: Arc<dyn SamlStorage>,
     /// The Keycloak-compatible surface; its routes exist only when it does.
     pub keycloak: Option<Arc<dyn KeycloakStore>>,
 }
