@@ -23,8 +23,11 @@ configSecretKey: "hekatekey.toml"
 
 # Optional name of an existing Kubernetes Secret holding the unseal passphrase.
 # When set, mounted read-only at /etc/hekatekey/unseal/passphrase and passed via
-# `--unseal-passphrase-file`. When empty, pods start sealed until an operator
-# calls `POST /admin/unseal`.
+# `--unseal-passphrase-file`. When empty, pods start sealed and `/readyz`
+# returns 503 (keeping them out of Service rotation) until an operator unseals
+# each pod via `POST /admin/unseal` (for example through the headless Service).
+# Multi-replica and HPA deployments should set `unsealSecretName` unless manual
+# per-pod unsealing on restarts and scale-outs is intended.
 unsealSecretName: ""
 unsealSecretKey: "passphrase"
 
@@ -74,6 +77,13 @@ service:
   port: 8080
   targetPort: 8080
   annotations: {}
+  # Headless Service with `publishNotReadyAddresses: true` so operators can
+  # address individual pods directly (including sealed pods that are not Ready).
+  # Defaults to enabled only when `unsealSecretName` is empty; set `true` or
+  # `false` to override.
+  headless:
+    enabled: null
+    annotations: {}
 
 # Prometheus / OpenMetrics scraping of `GET /metrics`.
 metrics:
@@ -81,12 +91,20 @@ metrics:
   path: "/metrics"
   serviceMonitor:
     enabled: false
+    # Defaults to `https` when `server.tls.secretName` is set, otherwise `http`.
+    scheme: ""
+    # TLS configuration for HTTPS scraping. When `server.tls.secretName` is set
+    # and `tlsConfig` is left empty, the chart sets `insecureSkipVerify: true`
+    # so scraping works against pod IPs; set `ca`/`serverName` in production.
+    tlsConfig: {}
     interval: 30s
     scrapeTimeout: 10s
     labels: {}
     relabelings: []
     metricRelabelings: []
 
+# When `server.tls.secretName` is set and `httpGet.scheme` is omitted, both
+# probes automatically use `scheme: HTTPS`.
 livenessProbe:
   httpGet:
     path: /healthz
@@ -104,6 +122,15 @@ readinessProbe:
   periodSeconds: 10
   timeoutSeconds: 3
   failureThreshold: 3
+
+# Allow kube-proxy / Ingress endpoints to drain before SIGTERM starts the
+# 30s in-flight request shutdown window. Set to `{}` on distroless images.
+lifecycle:
+  preStop:
+    exec:
+      command:
+        - sleep
+        - "5"
 
 resources:
   requests:
@@ -125,6 +152,13 @@ autoscaling:
   targetCPUUtilizationPercentage: 70
   targetMemoryUtilizationPercentage: 80
 
+# NOTE: `GET /metrics` is unauthenticated on the same listener as application
+# traffic. When exposing `/` via Ingress, block `/metrics` at your Ingress
+# controller, Gateway, or WAF (for example via a Traefik Middleware, Envoy
+# route rule, or NGINX deny rule). If `server.tls.secretName` is enabled and
+# your controller ignores Service `appProtocol: https`, also set the
+# controller's HTTPS backend annotation (e.g.
+# `nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"`).
 ingress:
   enabled: false
   className: ""
@@ -136,7 +170,8 @@ ingress:
           pathType: Prefix
   tls: []
 
-terminationGracePeriodSeconds: 30
+# 5s preStop drain + 30s HTTP request timeout + headroom.
+terminationGracePeriodSeconds: 45
 
 nodeSelector: {}
 tolerations: []

@@ -17,6 +17,7 @@ spec:
       annotations:
         {{- if .Values.metrics.scrape }}
         prometheus.io/scrape: "true"
+        prometheus.io/scheme: {{ include "hekatekey.scheme" . | quote }}
         prometheus.io/path: {{ .Values.metrics.path | quote }}
         prometheus.io/port: {{ .Values.server.bindPort | quote }}
         {{- end }}
@@ -85,10 +86,14 @@ spec:
             {{- toYaml .Values.securityContext | nindent 12 }}
           {{- with .Values.livenessProbe }}
           livenessProbe:
-            {{- toYaml . | nindent 12 }}
+            {{- include "hekatekey.renderProbe" (dict "probe" . "tlsEnabled" (eq (include "hekatekey.scheme" $) "https")) | nindent 12 }}
           {{- end }}
           {{- with .Values.readinessProbe }}
           readinessProbe:
+            {{- include "hekatekey.renderProbe" (dict "probe" . "tlsEnabled" (eq (include "hekatekey.scheme" $) "https")) | nindent 12 }}
+          {{- end }}
+          {{- with .Values.lifecycle }}
+          lifecycle:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           resources:
@@ -122,7 +127,7 @@ spec:
         - name: config
           secret:
             secretName: {{ .Values.configSecretName }}
-            defaultMode: 0400
+            defaultMode: 0440
             items:
               - key: {{ .Values.configSecretKey }}
                 path: hekatekey.toml
@@ -131,7 +136,7 @@ spec:
         - name: unseal
           secret:
             secretName: {{ .Values.unsealSecretName }}
-            defaultMode: 0400
+            defaultMode: 0440
             items:
               - key: {{ .Values.unsealSecretKey }}
                 path: passphrase
@@ -140,7 +145,7 @@ spec:
         - name: tls
           secret:
             secretName: {{ .Values.server.tls.secretName }}
-            defaultMode: 0400
+            defaultMode: 0440
             items:
               - key: {{ .Values.server.tls.certKey }}
                 path: tls.crt
