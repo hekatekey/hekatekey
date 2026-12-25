@@ -457,6 +457,29 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
 .bchart-fill.web { background: var(--ty-brand); }
 .bchart-val { text-align: right; font-family: var(--ty-font-mono); font-variant-numeric: tabular-nums; font-weight: 600; color: var(--ty-ink); white-space: nowrap; }
 .bchart-val.muted { color: var(--ty-ink-2); font-weight: 500; }
+.bchart-wide { margin-top: 16px; }
+.ts-svg { width: 100%; height: auto; display: block; overflow: visible; }
+.ts-grid { stroke: var(--ty-line); stroke-width: 1; }
+.ts-phase { font-family: var(--ty-font-mono); font-size: 9.8px; font-weight: 600; fill: var(--ty-ink-2); }
+.ts-axis { font-family: var(--ty-font-mono); font-size: 10px; fill: var(--ty-ink-3); }
+.ts-axis-r { fill: var(--ty-brand); }
+.ts-axtitle { font-family: var(--ty-font-mono); font-size: 9.5px; letter-spacing: .06em; font-weight: 700; fill: var(--ty-ink-3); }
+.ts-area-acu { fill: var(--ty-tessera); opacity: 0.14; }
+.ts-line-acu { fill: none; stroke: var(--ty-tessera); stroke-width: 2.4; stroke-linejoin: round; stroke-linecap: round; }
+.ts-line-conn { fill: none; stroke: var(--ty-brand); stroke-width: 2; stroke-dasharray: 5 3; stroke-linejoin: round; }
+.ts-pt-ok { fill: var(--ty-ok); stroke: var(--ty-surface-raised); stroke-width: 2; }
+.ts-pt-web { fill: var(--ty-brand); stroke: var(--ty-surface-raised); stroke-width: 2; }
+.ts-ann { font-family: var(--ty-font-mono); font-size: 10.5px; font-weight: 700; }
+.ts-ann-ok { fill: var(--ty-ok); }
+.ts-ann-web { fill: var(--ty-brand); }
+.sc-line { fill: none; stroke-width: 2.4; stroke-linejoin: round; stroke-linecap: round; }
+.sc-line.sc-hk { stroke: var(--ty-ok); }
+.sc-line.sc-pqc { stroke: var(--ty-tessera); }
+.sc-line.sc-kc { stroke: var(--ty-ink-3); stroke-dasharray: 4 3; opacity: 0.75; }
+.sc-pt { stroke: var(--ty-surface-raised); stroke-width: 1.8; }
+.sc-pt.sc-hk { fill: var(--ty-ok); }
+.sc-pt.sc-pqc { fill: var(--ty-tessera); }
+.sc-pt.sc-kc { fill: var(--ty-ink-3); }
 @media (max-width: 900px) { .bench-charts { grid-template-columns: 1fr; } }
 @media (max-width: 520px) { .bchart-row { grid-template-columns: 92px minmax(0, 1fr) 74px; gap: 7px; font-size: 11px; } }
 .bench-foot { margin-top: 18px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; font-size: 13.5px; color: var(--ty-ink-2); }
@@ -1105,6 +1128,143 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
               <div class="bchart-row"><span class="bchart-name">Keycloak 26</span><div class="bchart-track"><div class="bchart-fill kc" style="width:84.7%"></div></div><span class="bchart-val muted">188 /s</span></div>
               <div class="bchart-row"><span class="bchart-name">HK ES256</span><div class="bchart-track"><div class="bchart-fill hk" style="width:71.6%"></div></div><span class="bchart-val">159 /s</span></div>
             </div>
+          </div>
+        </div>
+
+        <div class="bchart bchart-wide" aria-label="Aurora Serverless v2 ACU scale-up, scale-down, and database connections over time">
+          <div class="bchart-hd">
+            <h3>Scale-Up &amp; Scale-Down Timeline (CloudWatch 1-min · AWS us-east-1)</h3>
+            <span class="bchart-sub">71 real datapoints · Aurora ACU (left) &amp; DB Connections (right)</span>
+          </div>
+          <div class="bchart-legend">
+            <span class="bchart-leg"><i class="bchart-dot pqc"></i>Aurora Serverless v2 ACU (0.5–8.0)</span>
+            <span class="bchart-leg"><i class="bchart-dot web"></i>PostgreSQL Connections (dashed · peak 209)</span>
+            <span class="bchart-leg"><i class="bchart-dot hk"></i>Auto scale-down: 7.0 → 1.5 ACU in ~3 min</span>
+          </div>
+          <svg class="ts-svg" viewBox="0 0 920 250" role="img" aria-label="Time series of Aurora Serverless v2 ACU scaling up to 8.0 under HekateKey load, scaling down to 1.5 ACU in 3 minutes between runs, holding 2 to 3 ACU under Keycloak, and spiking to 8.0 ACU with 209 connections under 10 auto-scaled AWS Lambda Web Function environments">
+            <rect x="54.0" y="38.0" width="191.1" height="176.0" fill="rgba(21,94,56,0.08)" />
+            <text x="149.5" y="28.0" text-anchor="middle" class="ts-phase">HekateKey ES256</text>
+            <rect x="268.9" y="38.0" width="191.1" height="176.0" fill="rgba(165,119,34,0.09)" />
+            <text x="364.5" y="28.0" text-anchor="middle" class="ts-phase">HekateKey ML-DSA-65</text>
+            <rect x="460.0" y="38.0" width="119.4" height="176.0" fill="rgba(93,87,79,0.08)" />
+            <text x="519.7" y="28.0" text-anchor="middle" class="ts-phase">Scale-Down</text>
+            <rect x="579.4" y="38.0" width="131.4" height="176.0" fill="rgba(93,87,79,0.05)" />
+            <text x="645.1" y="28.0" text-anchor="middle" class="ts-phase">Keycloak 26</text>
+            <rect x="722.7" y="38.0" width="71.6" height="176.0" fill="rgba(31,63,143,0.10)" />
+            <text x="758.5" y="28.0" text-anchor="middle" class="ts-phase">Lambda Web (10 envs)</text>
+            <line x1="54.0" y1="214.0" x2="866.0" y2="214.0" class="ts-grid" />
+            <text x="46.0" y="217.5" text-anchor="end" class="ts-axis">0</text>
+            <text x="874.0" y="217.5" text-anchor="start" class="ts-axis ts-axis-r">0</text>
+            <line x1="54.0" y1="172.6" x2="866.0" y2="172.6" class="ts-grid" />
+            <text x="46.0" y="176.1" text-anchor="end" class="ts-axis">2</text>
+            <text x="874.0" y="176.1" text-anchor="start" class="ts-axis ts-axis-r">55</text>
+            <line x1="54.0" y1="131.2" x2="866.0" y2="131.2" class="ts-grid" />
+            <text x="46.0" y="134.7" text-anchor="end" class="ts-axis">4</text>
+            <text x="874.0" y="134.7" text-anchor="start" class="ts-axis ts-axis-r">110</text>
+            <line x1="54.0" y1="89.8" x2="866.0" y2="89.8" class="ts-grid" />
+            <text x="46.0" y="93.3" text-anchor="end" class="ts-axis">6</text>
+            <text x="874.0" y="93.3" text-anchor="start" class="ts-axis ts-axis-r">165</text>
+            <line x1="54.0" y1="48.4" x2="866.0" y2="48.4" class="ts-grid" />
+            <text x="46.0" y="51.9" text-anchor="end" class="ts-axis">8</text>
+            <text x="874.0" y="51.9" text-anchor="start" class="ts-axis ts-axis-r">220</text>
+            <polygon points="54.0,214.0 54.0,182.9 65.9,178.6 77.9,177.8 89.8,130.7 101.8,131.2 113.7,131.2 125.6,124.3 137.6,109.3 149.5,110.1 161.5,110.1 173.4,76.8 185.4,48.4 197.3,48.4 209.2,48.4 221.2,48.4 233.1,50.9 245.1,58.7 257.0,58.7 268.9,58.7 280.9,58.7 292.8,65.3 304.8,69.1 316.7,68.0 328.6,68.4 340.6,57.7 352.5,48.4 364.5,48.4 376.4,48.4 388.4,48.4 400.3,48.4 412.2,65.8 424.2,69.1 436.1,69.1 448.1,69.1 460.0,79.1 471.9,182.6 483.9,181.4 495.8,182.9 507.8,182.9 519.7,182.9 531.6,181.6 543.6,182.9 555.5,182.9 567.5,182.9 579.4,182.9 591.4,162.2 603.3,151.7 615.2,151.9 627.2,151.9 639.1,151.9 651.1,157.1 663.0,172.2 674.9,172.6 686.9,172.6 698.8,172.6 710.8,172.6 722.7,169.7 734.6,143.1 746.6,116.5 758.5,49.2 770.5,48.4 782.4,48.4 794.4,48.4 806.3,48.4 818.2,48.4 830.2,48.4 842.1,48.4 854.1,48.4 866.0,48.4 866.0,214.0" class="ts-area-acu" />
+            <polyline points="54.0,182.9 65.9,178.6 77.9,177.8 89.8,130.7 101.8,131.2 113.7,131.2 125.6,124.3 137.6,109.3 149.5,110.1 161.5,110.1 173.4,76.8 185.4,48.4 197.3,48.4 209.2,48.4 221.2,48.4 233.1,50.9 245.1,58.7 257.0,58.7 268.9,58.7 280.9,58.7 292.8,65.3 304.8,69.1 316.7,68.0 328.6,68.4 340.6,57.7 352.5,48.4 364.5,48.4 376.4,48.4 388.4,48.4 400.3,48.4 412.2,65.8 424.2,69.1 436.1,69.1 448.1,69.1 460.0,79.1 471.9,182.6 483.9,181.4 495.8,182.9 507.8,182.9 519.7,182.9 531.6,181.6 543.6,182.9 555.5,182.9 567.5,182.9 579.4,182.9 591.4,162.2 603.3,151.7 615.2,151.9 627.2,151.9 639.1,151.9 651.1,157.1 663.0,172.2 674.9,172.6 686.9,172.6 698.8,172.6 710.8,172.6 722.7,169.7 734.6,143.1 746.6,116.5 758.5,49.2 770.5,48.4 782.4,48.4 794.4,48.4 806.3,48.4 818.2,48.4 830.2,48.4 842.1,48.4 854.1,48.4 866.0,48.4" class="ts-line-acu" />
+            <polyline points="54.0,198.0 65.9,214.0 77.9,214.0 89.8,198.0 101.8,198.0 113.7,198.0 125.6,198.0 137.6,198.0 149.5,198.0 161.5,198.0 173.4,198.0 185.4,198.0 197.3,198.0 209.2,198.0 221.2,198.0 233.1,198.0 245.1,198.0 257.0,198.0 268.9,196.4 280.9,182.0 292.8,182.0 304.8,182.0 316.7,182.0 328.6,182.0 340.6,198.0 352.5,198.0 364.5,198.0 376.4,198.0 388.4,198.0 400.3,198.0 412.2,198.0 424.2,198.0 436.1,198.0 448.1,198.0 460.0,197.2 471.9,198.0 483.9,198.0 495.8,198.0 507.8,198.0 519.7,198.0 531.6,212.4 543.6,214.0 555.5,213.2 567.5,213.2 579.4,212.4 591.4,212.4 603.3,174.0 615.2,173.2 627.2,173.2 639.1,173.2 651.1,173.2 663.0,173.2 674.9,173.2 686.9,173.2 698.8,173.2 710.8,173.2 722.7,205.2 734.6,172.4 746.6,170.0 758.5,88.4 770.5,46.8 782.4,52.4 794.4,54.0 806.3,54.0 818.2,54.0 830.2,214.0 842.1,214.0 854.1,214.0 866.0,214.0" class="ts-line-conn" />
+            <circle cx="483.9" cy="181.5" r="4.2" class="ts-pt-ok" />
+            <text x="489.9" y="173.5" class="ts-ann ts-ann-ok">7.0 → 1.5 ACU (~3 min)</text>
+            <circle cx="770.5" cy="46.8" r="4.2" class="ts-pt-web" />
+            <text x="762.5" y="39.8" text-anchor="end" class="ts-ann ts-ann-web">209 conns · 10 envs · 648k reqs</text>
+            <text x="54.0" y="232.0" text-anchor="middle" class="ts-axis">17:14</text>
+            <text x="173.4" y="232.0" text-anchor="middle" class="ts-axis">17:24</text>
+            <text x="292.8" y="232.0" text-anchor="middle" class="ts-axis">17:34</text>
+            <text x="412.2" y="232.0" text-anchor="middle" class="ts-axis">17:44</text>
+            <text x="531.6" y="232.0" text-anchor="middle" class="ts-axis">17:54</text>
+            <text x="651.1" y="232.0" text-anchor="middle" class="ts-axis">18:04</text>
+            <text x="770.5" y="232.0" text-anchor="middle" class="ts-axis">18:14</text>
+            <text x="866.0" y="232.0" text-anchor="middle" class="ts-axis">18:22</text>
+            <text x="14" y="128" text-anchor="middle" transform="rotate(-90 14 128)" class="ts-axtitle">AURORA ACU</text>
+            <text x="906" y="128" text-anchor="middle" transform="rotate(90 906 128)" class="ts-axtitle ts-axis-r">CONNECTIONS</text>
+          </svg>
+        </div>
+
+        <div class="bench-charts" aria-label="Throughput scaling curves from 1 to 16 to 64 virtual users">
+          <div class="bchart">
+            <div class="bchart-hd">
+              <h3>Concurrency Scaling: jwks (1 → 16 → 64 VUs)</h3>
+              <span class="bchart-sub">req/s · Higher is better</span>
+            </div>
+            <div class="bchart-legend">
+              <span class="bchart-leg"><i class="bchart-dot hk"></i>HekateKey ES256</span>
+              <span class="bchart-leg"><i class="bchart-dot pqc"></i>HekateKey ML-DSA-65</span>
+              <span class="bchart-leg"><i class="bchart-dot kc"></i>Keycloak 26</span>
+            </div>
+            <svg class="ts-svg" viewBox="0 0 430 172" role="img" aria-label="Concurrency Scaling: jwks (1 → 16 → 64 VUs)">
+              <line x1="52.0" y1="144.0" x2="404.0" y2="144.0" class="ts-grid" />
+              <text x="44.0" y="147.5" text-anchor="end" class="ts-axis">0</text>
+              <line x1="52.0" y1="109.1" x2="404.0" y2="109.1" class="ts-grid" />
+              <text x="44.0" y="112.6" text-anchor="end" class="ts-axis">20k</text>
+              <line x1="52.0" y1="74.3" x2="404.0" y2="74.3" class="ts-grid" />
+              <text x="44.0" y="77.8" text-anchor="end" class="ts-axis">40k</text>
+              <line x1="52.0" y1="39.4" x2="404.0" y2="39.4" class="ts-grid" />
+              <text x="44.0" y="42.9" text-anchor="end" class="ts-axis">60k</text>
+              <line x1="52.0" y1="22.0" x2="52.0" y2="144.0" class="ts-grid" />
+              <text x="52.0" y="161.0" text-anchor="middle" class="ts-axis">1 VU</text>
+              <line x1="228.0" y1="22.0" x2="228.0" y2="144.0" class="ts-grid" />
+              <text x="228.0" y="161.0" text-anchor="middle" class="ts-axis">16 VUs</text>
+              <line x1="404.0" y1="22.0" x2="404.0" y2="144.0" class="ts-grid" />
+              <text x="404.0" y="161.0" text-anchor="middle" class="ts-axis">64 VUs</text>
+              <polyline points="52.0,124.0 228.0,31.7 404.0,32.2" class="sc-line sc-hk" />
+              <circle cx="52.0" cy="124.0" r="3.6" class="sc-pt sc-hk" />
+              <circle cx="228.0" cy="31.7" r="3.6" class="sc-pt sc-hk" />
+              <circle cx="404.0" cy="32.2" r="3.6" class="sc-pt sc-hk" />
+              <polyline points="52.0,130.2 228.0,51.3 404.0,52.1" class="sc-line sc-pqc" />
+              <circle cx="52.0" cy="130.2" r="3.6" class="sc-pt sc-pqc" />
+              <circle cx="228.0" cy="51.3" r="3.6" class="sc-pt sc-pqc" />
+              <circle cx="404.0" cy="52.1" r="3.6" class="sc-pt sc-pqc" />
+              <polyline points="52.0,139.1 228.0,132.0 404.0,130.2" class="sc-line sc-kc" />
+              <circle cx="52.0" cy="139.1" r="3.6" class="sc-pt sc-kc" />
+              <circle cx="228.0" cy="132.0" r="3.6" class="sc-pt sc-kc" />
+              <circle cx="404.0" cy="130.2" r="3.6" class="sc-pt sc-kc" />
+            </svg>
+          </div>
+          <div class="bchart">
+            <div class="bchart-hd">
+              <h3>Concurrency Scaling: client_credentials (1 → 16 → 64 VUs)</h3>
+              <span class="bchart-sub">req/s · Higher is better</span>
+            </div>
+            <div class="bchart-legend">
+              <span class="bchart-leg"><i class="bchart-dot hk"></i>HekateKey ES256</span>
+              <span class="bchart-leg"><i class="bchart-dot pqc"></i>HekateKey ML-DSA-65</span>
+              <span class="bchart-leg"><i class="bchart-dot kc"></i>Keycloak 26</span>
+            </div>
+            <svg class="ts-svg" viewBox="0 0 430 172" role="img" aria-label="Concurrency Scaling: client_credentials (1 → 16 → 64 VUs)">
+              <line x1="52.0" y1="144.0" x2="404.0" y2="144.0" class="ts-grid" />
+              <text x="44.0" y="147.5" text-anchor="end" class="ts-axis">0</text>
+              <line x1="52.0" y1="105.0" x2="404.0" y2="105.0" class="ts-grid" />
+              <text x="44.0" y="108.5" text-anchor="end" class="ts-axis">800</text>
+              <line x1="52.0" y1="65.9" x2="404.0" y2="65.9" class="ts-grid" />
+              <text x="44.0" y="69.4" text-anchor="end" class="ts-axis">1.6k</text>
+              <line x1="52.0" y1="26.9" x2="404.0" y2="26.9" class="ts-grid" />
+              <text x="44.0" y="30.4" text-anchor="end" class="ts-axis">2.4k</text>
+              <line x1="52.0" y1="22.0" x2="52.0" y2="144.0" class="ts-grid" />
+              <text x="52.0" y="161.0" text-anchor="middle" class="ts-axis">1 VU</text>
+              <line x1="228.0" y1="22.0" x2="228.0" y2="144.0" class="ts-grid" />
+              <text x="228.0" y="161.0" text-anchor="middle" class="ts-axis">16 VUs</text>
+              <line x1="404.0" y1="22.0" x2="404.0" y2="144.0" class="ts-grid" />
+              <text x="404.0" y="161.0" text-anchor="middle" class="ts-axis">64 VUs</text>
+              <polyline points="52.0,132.9 228.0,34.8 404.0,30.7" class="sc-line sc-pqc" />
+              <circle cx="52.0" cy="132.9" r="3.6" class="sc-pt sc-pqc" />
+              <circle cx="228.0" cy="34.8" r="3.6" class="sc-pt sc-pqc" />
+              <circle cx="404.0" cy="30.7" r="3.6" class="sc-pt sc-pqc" />
+              <polyline points="52.0,130.8 228.0,65.2 404.0,55.3" class="sc-line sc-kc" />
+              <circle cx="52.0" cy="130.8" r="3.6" class="sc-pt sc-kc" />
+              <circle cx="228.0" cy="65.2" r="3.6" class="sc-pt sc-kc" />
+              <circle cx="404.0" cy="55.3" r="3.6" class="sc-pt sc-kc" />
+              <polyline points="52.0,138.1 228.0,70.2 404.0,68.8" class="sc-line sc-hk" />
+              <circle cx="52.0" cy="138.1" r="3.6" class="sc-pt sc-hk" />
+              <circle cx="228.0" cy="70.2" r="3.6" class="sc-pt sc-hk" />
+              <circle cx="404.0" cy="68.8" r="3.6" class="sc-pt sc-hk" />
+            </svg>
           </div>
         </div>
 
