@@ -422,6 +422,7 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
 .bc-pill { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 10px; border-radius: 7px; font-family: var(--ty-font-mono); font-size: 11.2px; font-weight: 600; line-height: 1.25; white-space: nowrap; font-variant-numeric: tabular-nums; border: 1px solid var(--ty-line); background: var(--ty-surface); color: var(--ty-ink-2); }
 .bc-lbl { display: inline-flex; align-items: center; gap: 6px; font-family: var(--ty-font-sans); font-size: 11.8px; font-weight: 600; }
 .bc-pill svg { width: 12px; height: 12px; flex: 0 0 auto; }
+.bc-ico { width: 15px; height: 15px; border-radius: 3.5px; flex: 0 0 auto; display: block; }
 .bc-pill.hk { border-color: rgb(21 94 56 / 0.28); background: var(--ty-ok-soft); color: var(--ty-ok); }
 .bc-pill.pqc { border-color: rgb(165 119 34 / 0.34); background: var(--ty-tessera-soft); color: var(--ty-tessera); }
 .bc-pill.web { border-color: rgb(31 63 143 / 0.28); background: var(--ty-brand-soft); color: var(--ty-brand); }
@@ -1066,32 +1067,32 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
             <div class="bench-k" data-i18n="bench.aws.k1">Cold start · Aurora v2</div>
             <div class="bench-num ok" data-i18n="bench.aws.g1">20× faster</div>
             <div class="bench-cmp">
-              <span class="bc-pill hk"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>HekateKey</span><span>0.40 s</span></span>
-              <span class="bc-pill kc"><span class="bc-lbl">Keycloak 26</span><span>8.06 s</span></span>
+              <span class="bc-pill hk"><span class="bc-lbl"><img class="bc-ico" src="logo-mark.svg" alt="" width="15" height="15">HekateKey</span><span>0.40 s</span></span>
+              <span class="bc-pill kc"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/></svg>Keycloak 26</span><span>8.06 s</span></span>
             </div>
           </div>
           <div class="bench-card">
             <div class="bench-k" data-i18n="bench.aws.k2">RAM · 64 VUs</div>
             <div class="bench-num ok" data-i18n="bench.aws.g2">12× less RAM</div>
             <div class="bench-cmp">
-              <span class="bc-pill hk"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/></svg>HekateKey</span><span>39–107 MiB</span></span>
-              <span class="bc-pill kc"><span class="bc-lbl">Keycloak 26</span><span>501–730 MiB</span></span>
+              <span class="bc-pill hk"><span class="bc-lbl"><img class="bc-ico" src="logo-mark.svg" alt="" width="15" height="15">HekateKey</span><span>39–107 MiB</span></span>
+              <span class="bc-pill kc"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/></svg>Keycloak 26</span><span>501–730 MiB</span></span>
             </div>
           </div>
           <div class="bench-card">
             <div class="bench-k" data-i18n="bench.aws.k3">JWKS · 64 VUs</div>
             <div class="bench-num ok" data-i18n="bench.aws.g3">8.1× faster</div>
             <div class="bench-cmp">
-              <span class="bc-pill hk"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg>HekateKey</span><span>64,170 /s</span></span>
-              <span class="bc-pill kc"><span class="bc-lbl">Keycloak 26</span><span>7,898 /s</span></span>
+              <span class="bc-pill hk"><span class="bc-lbl"><img class="bc-ico" src="logo-mark.svg" alt="" width="15" height="15">HekateKey</span><span>64,170 /s</span></span>
+              <span class="bc-pill kc"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/></svg>Keycloak 26</span><span>7,898 /s</span></span>
             </div>
           </div>
           <div class="bench-card">
             <div class="bench-k" data-i18n="bench.aws.k4">Post-Quantum ML-DSA-65</div>
             <div class="bench-num gold" data-i18n="bench.aws.g4">+28% PQC</div>
             <div class="bench-cmp">
-              <span class="bc-pill pqc"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>HekateKey PQC</span><span>2,322 /s</span></span>
-              <span class="bc-pill kc"><span class="bc-lbl">Keycloak ES256</span><span>1,817 /s</span></span>
+              <span class="bc-pill pqc"><span class="bc-lbl"><img class="bc-ico" src="logo-mark.svg" alt="" width="15" height="15">HekateKey PQC</span><span>2,322 /s</span></span>
+              <span class="bc-pill kc"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/></svg>Keycloak ES256</span><span>1,817 /s</span></span>
             </div>
           </div>
         </div>
@@ -1412,7 +1413,7 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
             <div class="bench-k" data-i18n="bench.web.k1">Scale-to-zero cold start</div>
             <div class="bench-num ok">2.12 s</div>
             <div class="bench-cmp">
-              <span class="bc-pill hk"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>HekateKey HTTPS</span><span>200 OK</span></span>
+              <span class="bc-pill hk"><span class="bc-lbl"><img class="bc-ico" src="logo-mark.svg" alt="" width="15" height="15">HekateKey HTTPS</span><span>200 OK</span></span>
               <span class="bc-pill kc"><span class="bc-lbl">Route</span><span>BR → us-east-1</span></span>
             </div>
           </div>
@@ -1545,32 +1546,32 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
             <div class="bench-k" data-i18n="bench.k1">Cold start · 200 OK</div>
             <div class="bench-num ok" data-i18n="bench.g1">119× faster</div>
             <div class="bench-cmp">
-              <span class="bc-pill hk"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>HekateKey</span><span>0.34 s</span></span>
-              <span class="bc-pill kc"><span class="bc-lbl">Keycloak 26.8</span><span>40.4 s</span></span>
+              <span class="bc-pill hk"><span class="bc-lbl"><img class="bc-ico" src="logo-mark.svg" alt="" width="15" height="15">HekateKey</span><span>0.34 s</span></span>
+              <span class="bc-pill kc"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/></svg>Keycloak 26.8</span><span>40.4 s</span></span>
             </div>
           </div>
           <div class="bench-card">
             <div class="bench-k" data-i18n="bench.k2">RAM · 64 VUs</div>
             <div class="bench-num ok" data-i18n="bench.g2">10–27× less</div>
             <div class="bench-cmp">
-              <span class="bc-pill hk"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/></svg>HekateKey</span><span>26–98 MiB</span></span>
-              <span class="bc-pill kc"><span class="bc-lbl">Keycloak 26.8</span><span>650–1,009 MiB</span></span>
+              <span class="bc-pill hk"><span class="bc-lbl"><img class="bc-ico" src="logo-mark.svg" alt="" width="15" height="15">HekateKey</span><span>26–98 MiB</span></span>
+              <span class="bc-pill kc"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/></svg>Keycloak 26.8</span><span>650–1,009 MiB</span></span>
             </div>
           </div>
           <div class="bench-card">
             <div class="bench-k" data-i18n="bench.k3">JWKS · 64 VUs</div>
             <div class="bench-num ok" data-i18n="bench.g3">3.9× faster</div>
             <div class="bench-cmp">
-              <span class="bc-pill hk"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg>HekateKey</span><span>67,183 /s</span></span>
-              <span class="bc-pill kc"><span class="bc-lbl">Keycloak 26.8</span><span>17,133 /s</span></span>
+              <span class="bc-pill hk"><span class="bc-lbl"><img class="bc-ico" src="logo-mark.svg" alt="" width="15" height="15">HekateKey</span><span>67,183 /s</span></span>
+              <span class="bc-pill kc"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/></svg>Keycloak 26.8</span><span>17,133 /s</span></span>
             </div>
           </div>
           <div class="bench-card">
             <div class="bench-k" data-i18n="bench.k4">ML-DSA-65 (FIPS 204)</div>
             <div class="bench-num gold" data-i18n="bench.g4">Native PQC</div>
             <div class="bench-cmp">
-              <span class="bc-pill pqc"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>HekateKey</span><span>3,156 /s</span></span>
-              <span class="bc-pill kc"><span class="bc-lbl">Keycloak 26.8</span><span>Not supported</span></span>
+              <span class="bc-pill pqc"><span class="bc-lbl"><img class="bc-ico" src="logo-mark.svg" alt="" width="15" height="15">HekateKey</span><span>3,156 /s</span></span>
+              <span class="bc-pill kc"><span class="bc-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/></svg>Keycloak 26.8</span><span>Not supported</span></span>
             </div>
           </div>
         </div>
