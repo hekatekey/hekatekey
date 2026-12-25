@@ -23,7 +23,9 @@ struct Account {
 
 async fn sign_in(stores: &Stores, org: Uuid, user: Uuid) -> Uuid {
     let ttl = Duration::days(7);
-    let session = stores.sessions.create_session(user, org, ttl, None, None);
+    let session = stores
+        .sessions
+        .create_session(Uuid::new_v4(), user, org, ttl, None, None);
     session.await.unwrap().session_id
 }
 

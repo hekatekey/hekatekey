@@ -74,7 +74,7 @@ async fn call_with_headers(request: reqwest::RequestBuilder) -> (u16, HeaderMap,
     )
 }
 
-/// The session id a response's `Set-Cookie` establishes, if any.
+/// The session token a response's `Set-Cookie` establishes, if any.
 fn session_from(headers: &HeaderMap) -> Option<String> {
     headers
         .get_all(SET_COOKIE)
@@ -86,7 +86,7 @@ fn session_from(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Signs up `email` with a new organization named `organization`. Returns
-/// the signed-in client, the `/auth/me`-shaped response and the session id.
+/// the signed-in client, the `/auth/me`-shaped response and the session token.
 async fn signup(app: &App, email: &str, organization: &str) -> (reqwest::Client, Value, String) {
     let client = browser();
     let (status, headers, me) =

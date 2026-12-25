@@ -9,36 +9,29 @@
 //! implements over its own storage (`hekatekey-postgres`'s
 //! `PgSessionStore` is the reference implementation).
 //!
-//! # The token IS the session id, and it is a bearer credential
+//! # The token and the session id
 //!
-//! [`Session::session_id`] doubles as the opaque session token a client
-//! presents on every subsequent request (`SessionStore::get_session` takes
-//! it directly) — there is no separate "token" field to keep in sync with
-//! the row's identity. It is minted with [`Uuid::now_v7`]: time-ordered in
-//! its upper bits (which is why it's a fine primary key — sequential
-//! inserts, no random-insert index fragmentation, same reasoning
-//! `PgOrganizationStore::create_organization` already uses `Uuid::now_v7`
-//! for `org_id`) but still carrying 74 bits of CSPRNG randomness in its
-//! lower bits — the same practical unguessability a `Uuid::new_v4` token
-//! would have, per RFC 9562. That said: **treat a session id/token exactly
-//! like a password once minted.** It must travel only over TLS, must never
-//! appear in a log line, error message, or URL query string a host writes,
-//! and anything holding it can act as the session's user until it's
-//! revoked or expires. [`SessionStore::get_session`] intentionally returns
-//! the raw stored row (including an already-revoked or already-expired
-//! one) rather than silently treating either as "not found" — see that
-//! method's own doc comment for why, and use [`is_session_active`] to
-//! decide whether a row a caller just fetched is actually usable, the same
-//! "storage returns truth, a pure function decides what it means" split
-//! `rules.rs` already established for organization membership.
+//! A client presents a [`SessionToken`]: 256 random bits, shown once, in the
+//! cookie that establishes the session, and never stored. The row is found by
+//! [`SessionToken::session_id`], a one-way function of it, so reading the
+//! database does not give anyone a session. Treat the token like a password:
+//! TLS only, never in a log line, an error message or a URL.
+//!
+//! [`SessionStore::get_session`] intentionally returns the raw stored row
+//! (including an already-revoked or already-expired one) rather than
+//! silently treating either as "not found" — see that method's own doc
+//! comment for why, and use [`is_session_active`] to decide whether a row a
+//! caller just fetched is actually usable, the same "storage returns truth,
+//! a pure function decides what it means" split `rules.rs` already
+//! established for organization membership.
 //!
 //! # What this module is NOT
 //!
 //! Not a JWT/access-token minter — no signing key, no claims, no `exp`
 //! encoded INTO a token a client can decode; every property (`expires_at`,
 //! `revoked_at`, who it belongs to) lives server-side, in the row this
-//! module's [`SessionStore`] persists, which a host queries by presenting
-//! the opaque id back. A host that wants a short-lived, self-contained,
+//! module's [`SessionStore`] persists, which a host queries by the id of
+//! the token presented. A host that wants a short-lived, self-contained,
 //! horizontally-verifiable access token in front of this (the way many
 //! deployments pair a long-lived server-side "refresh session" with
 //! short-lived stateless JWTs) builds that layer itself — [`Session`] is
@@ -48,15 +41,57 @@
 //! `rules.rs`.
 
 use async_trait::async_trait;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
+use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use zeroize::Zeroizing;
+
+const SESSION_ID_DOMAIN: &[u8] = b"hekatekey-identity/session-id/v1\0";
+
+/// What the client of a session holds. Neither `Debug` nor `Display`: see
+/// the module doc comment.
+pub struct SessionToken(Zeroizing<[u8; 32]>);
+
+impl SessionToken {
+    /// A fresh token from the OS CSPRNG.
+    pub fn generate() -> Self {
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(bytes.as_mut());
+        Self(bytes)
+    }
+
+    /// The token a client sent, or `None` if it does not look like one.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let bytes = Zeroizing::new(URL_SAFE_NO_PAD.decode(raw).ok()?);
+        Some(Self(Zeroizing::new(bytes.as_slice().try_into().ok()?)))
+    }
+
+    /// The token as the client keeps it.
+    pub fn encode(&self) -> Zeroizing<String> {
+        Zeroizing::new(URL_SAFE_NO_PAD.encode(self.0.as_ref()))
+    }
+
+    /// The id of its session: the first 128 bits of a domain-separated
+    /// SHA-256 of it.
+    pub fn session_id(&self) -> Uuid {
+        let digest = Sha256::new()
+            .chain_update(SESSION_ID_DOMAIN)
+            .chain_update(self.0.as_ref())
+            .finalize();
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&digest[..16]);
+        Uuid::from_bytes(id)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
-    /// Also the opaque bearer token a client presents — see the module doc
-    /// comment.
+    /// [`SessionToken::session_id`] of the token the client presents.
     pub session_id: Uuid,
     pub user_id: Uuid,
     /// The organization active in this session at creation time. A user
@@ -97,13 +132,15 @@ pub fn is_session_active(session: &Session, now: DateTime<Utc>) -> bool {
 /// storage.
 #[async_trait]
 pub trait SessionStore: Send + Sync {
-    /// Create a new active session for `user_id` with `org_id` as its
+    /// Create a new active session, `session_id` (of a fresh
+    /// [`SessionToken`]), for `user_id` with `org_id` as its
     /// active organization, valid for `ttl` from now. `ip_address`/
     /// `user_agent` are opaque metadata this trait never interprets (a
     /// host may want them for an audit trail or a "your active sessions"
     /// UI) — pass `None` for either if unavailable.
     async fn create_session(
         &self,
+        session_id: Uuid,
         user_id: Uuid,
         org_id: Uuid,
         ttl: Duration,
@@ -179,6 +216,18 @@ mod tests {
             ip_address: None,
             user_agent: None,
         }
+    }
+
+    #[test]
+    fn a_token_reads_back_and_names_its_session_one_way() {
+        let token = SessionToken::generate();
+        let sent = token.encode();
+        let read = SessionToken::parse(&sent).unwrap();
+        assert_eq!(read.session_id(), token.session_id());
+        assert_ne!(SessionToken::generate().session_id(), token.session_id());
+        // The id is not a token.
+        assert!(SessionToken::parse(&token.session_id().to_string()).is_none());
+        assert!(SessionToken::parse("").is_none());
     }
 
     #[test]

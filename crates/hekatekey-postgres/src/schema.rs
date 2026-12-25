@@ -143,7 +143,7 @@ CREATE TABLE IF NOT EXISTS hekatekey_credentials (
 );
 
 -- Server-side session registry — see hekatekey-identity's session module doc
--- comment (opaque UUIDv7 token = session_id, not a JWT).
+-- comment. session_id is a hash of the client's token, which is not stored.
 CREATE TABLE IF NOT EXISTS hekatekey_sessions (
     session_id    UUID        PRIMARY KEY,
     user_id       UUID        NOT NULL REFERENCES hekatekey_users (user_id) ON DELETE CASCADE,

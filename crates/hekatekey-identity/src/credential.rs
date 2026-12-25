@@ -209,6 +209,16 @@ pub trait CredentialStore: Send + Sync {
     /// trait has no create/update split either.
     async fn set_password_hash(&self, user_id: Uuid, password_hash: &str) -> Result<(), Error>;
 
+    /// Store the same password as `rehashed` if the hash is still `current`.
+    /// Not an error if it is not: the password was changed while the old one
+    /// was being hashed again, and the new one stays.
+    async fn rehash_password(
+        &self,
+        user_id: Uuid,
+        current: &str,
+        rehashed: &str,
+    ) -> Result<(), Error>;
+
     /// Errors with [`Error::NotFound`] if `user_id` has no
     /// password set at all (a user who only ever signs in through a host's
     /// own federated-SSO path, for instance, may legitimately have no row
@@ -320,12 +330,12 @@ where
                 // after a successful verification, so this extra work never
                 // happens on a path that could reveal whether an account
                 // exists. A failure here leaves the old hash working.
-                if hash.as_deref().is_some_and(password_needs_rehash) {
+                if let Some(current) = hash.filter(|hash| password_needs_rehash(hash)) {
                     match hash_password(password) {
                         Ok(fresh) => {
                             if let Err(e) = self
                                 .credential_store
-                                .set_password_hash(user.user_id, &fresh)
+                                .rehash_password(user.user_id, &current, &fresh)
                                 .await
                             {
                                 tracing::warn!(user_id = %user.user_id, error = %e, "rehashing an imported password failed");

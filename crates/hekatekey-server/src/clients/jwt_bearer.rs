@@ -538,7 +538,15 @@ async fn jwt_bearer(
     let ttl = config.access_token_ttl();
     let session = state
         .sessions
-        .create_session(user_id, org_id, ttl, None, Some("jwt-bearer grant"))
+        .create_session(
+            // Nobody holds the token: this session has no browser.
+            hekatekey_identity::session::SessionToken::generate().session_id(),
+            user_id,
+            org_id,
+            ttl,
+            None,
+            Some("jwt-bearer grant"),
+        )
         .await
         .map_err(|e| OAuthError::server("starting a session", e))?;
     let policy = config.refresh_policy();

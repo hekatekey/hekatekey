@@ -12,6 +12,7 @@ use hekatekey_server::testing;
 use testing::{isolated_pool, spawn, App};
 
 use hekatekey_identity::admin::UserAdminStore;
+use hekatekey_identity::session::SessionToken;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, COOKIE, SET_COOKIE};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -72,7 +73,7 @@ async fn call_with_headers(request: reqwest::RequestBuilder) -> (u16, HeaderMap,
     )
 }
 
-/// The session id a response's `Set-Cookie` establishes, if any.
+/// The session token a response's `Set-Cookie` establishes, if any.
 fn session_from(headers: &HeaderMap) -> Option<String> {
     headers
         .get_all(SET_COOKIE)
@@ -84,7 +85,7 @@ fn session_from(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Signs up `email` with a new organization named `organization`. Returns
-/// the signed-in client, the `/auth/me`-shaped response and the session id.
+/// the signed-in client, the `/auth/me`-shaped response and the session token.
 async fn signup(app: &App, email: &str, organization: &str) -> (reqwest::Client, Value, String) {
     let client = browser();
     let (status, headers, me) =
@@ -214,10 +215,11 @@ async fn a_user_lists_and_ends_their_own_sessions_without_ever_seeing_a_token() 
     let list = list.as_array().expect("array").clone();
     assert_eq!(list.len(), 3);
     let text = serde_json::to_string(&list).unwrap();
+    let id_of = |token: &str| SessionToken::parse(token).unwrap().session_id();
     for token in [&first, &second, &third] {
         assert!(
-            !text.contains(token.as_str()),
-            "a listing leaked a session token"
+            !text.contains(token.as_str()) && !text.contains(&id_of(token).to_string()),
+            "a listing leaked a session token or id"
         );
     }
     let current: Vec<&Value> = list
@@ -236,7 +238,7 @@ async fn a_user_lists_and_ends_their_own_sessions_without_ever_seeing_a_token() 
 
     // The raw session id is not a ref.
     assert_eq!(
-        status_of(a.delete(app.url(&format!("/auth/sessions/{second}")))).await,
+        status_of(a.delete(app.url(&format!("/auth/sessions/{}", id_of(&second))))).await,
         404
     );
 

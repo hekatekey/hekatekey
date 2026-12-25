@@ -580,6 +580,22 @@ pub async fn authenticate_with_correct_wrong_and_unknown_credentials(stores: &St
         wrong_password_err.to_string(),
         "the public error message must not leak which case occurred"
     );
+
+    // Hashing the same password again replaces only the hash it was read as.
+    let rehash = |current: &'static str, new: &'static str| {
+        let store = credential_store.clone();
+        async move {
+            store
+                .rehash_password(user.user_id, current, new)
+                .await
+                .unwrap();
+            store.get_password_hash(user.user_id).await.unwrap()
+        }
+    };
+    let set = credential_store.set_password_hash(user.user_id, "first");
+    set.await.unwrap();
+    assert_eq!(rehash("first", "second").await, "second");
+    assert_eq!(rehash("first", "third").await, "second");
 }
 
 /// A session, once created, is active; once revoked, `get_session` still
@@ -602,6 +618,7 @@ pub async fn session_created_then_revoked_is_no_longer_active(stores: &Stores) {
 
     let session = session_store
         .create_session(
+            Uuid::new_v4(),
             user.user_id,
             org.org_id,
             Duration::hours(1),
@@ -677,7 +694,14 @@ pub async fn revoke_all_sessions_for_user_signs_out_everywhere(stores: &Stores) 
 
     for _ in 0..3 {
         session_store
-            .create_session(user.user_id, org.org_id, Duration::hours(1), None, None)
+            .create_session(
+                Uuid::new_v4(),
+                user.user_id,
+                org.org_id,
+                Duration::hours(1),
+                None,
+                None,
+            )
             .await
             .unwrap();
     }

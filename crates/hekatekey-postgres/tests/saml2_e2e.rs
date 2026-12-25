@@ -404,7 +404,14 @@ async fn saml2_sp_initiated_login_acs_session_and_replay_rejection() {
     assert_eq!(linked, user.user_id);
 
     let session = sessions
-        .create_session(user.user_id, org.org_id, Duration::hours(1), None, None)
+        .create_session(
+            Uuid::new_v4(),
+            user.user_id,
+            org.org_id,
+            Duration::hours(1),
+            None,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(session.org_id, org.org_id);
