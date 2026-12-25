@@ -357,6 +357,24 @@ pub fn validate_metadata(
 ) -> Result<ClientMetadata, RegistrationError> {
     // A client never chooses its own secret, and a registration response's
     // server-assigned members are not metadata.
+    let method = validate_client_auth_and_signing_alg(&mut metadata, policy)?;
+    let (grant_types, response_types) =
+        validate_grant_and_response_types(&mut metadata, method, policy)?;
+    validate_redirect_uris(&mut metadata, &grant_types)?;
+    validate_client_keys(&metadata, method, policy)?;
+    validate_subject_type(&mut metadata, policy)?;
+    validate_response_signing_algs(&mut metadata, &response_types, policy)?;
+    validate_encryption_algs(&metadata)?;
+    validate_request_objects(&metadata, policy)?;
+    validate_token_and_logout_uris(&metadata)?;
+    validate_localized_strings_and_profile(&mut metadata, policy)?;
+    Ok(metadata)
+}
+
+fn validate_client_auth_and_signing_alg(
+    metadata: &mut ClientMetadata,
+    policy: &RegistrationPolicy,
+) -> Result<TokenEndpointAuthMethod, RegistrationError> {
     let method_raw = metadata
         .token_endpoint_auth_method
         .clone()
@@ -403,8 +421,14 @@ pub fn validate_metadata(
             )));
         }
     }
+    Ok(method)
+}
 
-    // Grant and response types, and their consistency.
+fn validate_grant_and_response_types(
+    metadata: &mut ClientMetadata,
+    method: TokenEndpointAuthMethod,
+    policy: &RegistrationPolicy,
+) -> Result<(Vec<String>, Vec<String>), RegistrationError> {
     let grant_types = metadata.grant_types();
     let response_types = metadata.response_types();
     for grant in &grant_types {
@@ -451,8 +475,13 @@ pub fn validate_metadata(
     }
     metadata.grant_types = Some(grant_types.clone());
     metadata.response_types = Some(response_types.clone());
+    Ok((grant_types, response_types))
+}
 
-    // Application type and redirect URIs.
+fn validate_redirect_uris(
+    metadata: &mut ClientMetadata,
+    grant_types: &[String],
+) -> Result<(), RegistrationError> {
     let app_raw = metadata
         .application_type
         .clone()
@@ -461,6 +490,7 @@ pub fn validate_metadata(
         RegistrationError::metadata(format!("application_type {app_raw:?} is not supported"))
     })?;
     metadata.application_type = Some(app.as_str().to_string());
+
     let redirect_based = grant_types
         .iter()
         .any(|grant| REDIRECT_GRANTS.contains(&grant.as_str()));
@@ -469,16 +499,16 @@ pub fn validate_metadata(
             "redirect_uris is required for the authorization_code grant",
         ));
     }
+    let has_implicit = grant_types.iter().any(|g| g == GRANT_IMPLICIT);
     for uri in &metadata.redirect_uris {
         validate_redirect_uri(uri, app).map_err(RegistrationError::redirect)?;
-        if has(GRANT_IMPLICIT) {
+        if has_implicit && app == ApplicationType::Web {
             // OpenID Connect Registration §2: implicit web clients use https
             // and never localhost.
             let url = url::Url::parse(uri).ok();
-            if app == ApplicationType::Web
-                && url
-                    .as_ref()
-                    .is_none_or(|u| u.scheme() != "https" || is_loopback_host(u))
+            if url
+                .as_ref()
+                .is_none_or(|u| u.scheme() != "https" || is_loopback_host(u))
             {
                 return Err(RegistrationError::redirect(format!(
                     "{uri:?}: an implicit web client's redirect URI must be https and not localhost"
@@ -490,8 +520,14 @@ pub fn validate_metadata(
         validate_redirect_uri(uri, app)
             .map_err(|e| RegistrationError::metadata(format!("post_logout_redirect_uris: {e}")))?;
     }
+    Ok(())
+}
 
-    // Keys.
+fn validate_client_keys(
+    metadata: &ClientMetadata,
+    method: TokenEndpointAuthMethod,
+    policy: &RegistrationPolicy,
+) -> Result<(), RegistrationError> {
     if metadata.jwks.is_some() && metadata.jwks_uri.is_some() {
         return Err(RegistrationError::metadata(
             "jwks and jwks_uri must not both be registered",
@@ -514,10 +550,14 @@ pub fn validate_metadata(
             "private_key_jwt needs jwks or jwks_uri",
         ));
     }
-    validate_mtls_metadata(&metadata, method)?;
-    validate_grant_extension_metadata(&metadata, method, policy)?;
+    validate_mtls_metadata(metadata, method)?;
+    validate_grant_extension_metadata(metadata, method, policy)
+}
 
-    // Subject type.
+fn validate_subject_type(
+    metadata: &mut ClientMetadata,
+    policy: &RegistrationPolicy,
+) -> Result<(), RegistrationError> {
     let subject_raw = metadata
         .subject_type
         .clone()
@@ -528,6 +568,7 @@ pub fn validate_metadata(
             RegistrationError::metadata(format!("subject_type {subject_raw:?} is not supported"))
         })?;
     metadata.subject_type = Some(subject.as_str().to_string());
+
     if let Some(uri) = &metadata.sector_identifier_uri {
         if !is_https_url(uri) {
             return Err(RegistrationError::metadata(
@@ -549,8 +590,14 @@ pub fn validate_metadata(
             ));
         }
     }
+    Ok(())
+}
 
-    // Signed and encrypted responses.
+fn validate_response_signing_algs(
+    metadata: &mut ClientMetadata,
+    response_types: &[String],
+    policy: &RegistrationPolicy,
+) -> Result<(), RegistrationError> {
     let signing_alg = |name: &str, value: &Option<String>| -> Result<(), RegistrationError> {
         match value {
             Some(alg) if !policy.id_token_algs.contains(alg) => Err(RegistrationError::metadata(
@@ -606,6 +653,10 @@ pub fn validate_metadata(
             )));
         }
     }
+    Ok(())
+}
+
+fn validate_encryption_algs(metadata: &ClientMetadata) -> Result<(), RegistrationError> {
     for (alg_name, alg, enc_name, enc) in [
         (
             "id_token_encrypted_response_alg",
@@ -649,6 +700,13 @@ pub fn validate_metadata(
             )));
         }
     }
+    Ok(())
+}
+
+fn validate_request_objects(
+    metadata: &ClientMetadata,
+    policy: &RegistrationPolicy,
+) -> Result<(), RegistrationError> {
     if let Some(alg) = &metadata.request_object_signing_alg {
         if JwsAlgorithm::parse(alg)
             .filter(|parsed| policy.request_object_algs.contains(parsed))
@@ -669,8 +727,10 @@ pub fn validate_metadata(
             )));
         }
     }
+    Ok(())
+}
 
-    // Everything else.
+fn validate_token_and_logout_uris(metadata: &ClientMetadata) -> Result<(), RegistrationError> {
     if let Some(age) = metadata.default_max_age {
         if age < 0 {
             return Err(RegistrationError::metadata(
@@ -702,6 +762,13 @@ pub fn validate_metadata(
         crate::logout::validate_frontchannel_logout_uri(uri, &metadata.redirect_uris)
             .map_err(|e| RegistrationError::metadata(format!("frontchannel_logout_uri {e}")))?;
     }
+    Ok(())
+}
+
+fn validate_localized_strings_and_profile(
+    metadata: &mut ClientMetadata,
+    policy: &RegistrationPolicy,
+) -> Result<(), RegistrationError> {
     let redirect_hosts: Vec<String> = metadata
         .redirect_uris
         .iter()
@@ -758,7 +825,7 @@ pub fn validate_metadata(
             .collect();
         metadata.scope = (!kept.is_empty()).then(|| kept.join(" "));
     }
-    Ok(metadata)
+    Ok(())
 }
 
 /// OpenID Connect Registration §5: the JSON array fetched from
