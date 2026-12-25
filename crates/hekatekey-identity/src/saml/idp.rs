@@ -18,10 +18,11 @@ use super::c14n::{
 };
 use super::models::{ParsedAuthnRequest, ParsedLogoutRequest};
 use super::sp::{generate_saml_id, parse_saml_instant};
-use super::xmldsig::{sign_enveloped_xml, SamlXmlSigner};
-use super::{
-    SamlError, AUTHN_CONTEXT_PASSWORD_PROTECTED, CM_BEARER, NS_SAML, NS_SAMLP, STATUS_SUCCESS,
+use super::xmldsig::{
+    sign_enveloped_xml, verify_enveloped_signature, SamlSigningAlgorithm, SamlXmlSigner,
+    X509PublicKey,
 };
+use super::{SamlError, CM_BEARER, NS_DS, NS_SAML, NS_SAMLP, STATUS_SUCCESS};
 
 /// Maximum decompressed size for an incoming HTTP-Redirect `SAMLRequest` (zip-bomb guard).
 const MAX_DEFLATED_REQUEST_BYTES: usize = 256 * 1024;
@@ -40,6 +41,81 @@ pub fn parse_authn_request_redirect(
 pub fn parse_authn_request_post(saml_request_b64: &str) -> Result<ParsedAuthnRequest, SamlError> {
     let xml = decode_post_xml(saml_request_b64)?;
     parse_authn_request_xml(&xml)
+}
+
+/// A request as it arrived, for checking the Service Provider's signature.
+#[derive(Clone, Copy, Debug)]
+pub enum ReceivedRequest<'a> {
+    /// The raw query string: the signature covers its exact encoding.
+    Redirect { query: &'a str },
+    /// The `SAMLRequest` form field: the signature is inside the XML.
+    Post { saml_request: &'a str },
+}
+
+/// Verify that the holder of `key` signed the request.
+pub fn verify_request_signature(
+    request: ReceivedRequest<'_>,
+    key: &X509PublicKey,
+) -> Result<(), SamlError> {
+    match request {
+        ReceivedRequest::Redirect { query } => verify_redirect_signature(query, key),
+        ReceivedRequest::Post { saml_request } => {
+            let xml = decode_post_xml(saml_request)?;
+            let doc = parse_protocol_message(&xml)?;
+            validate_unique_ids(&doc)?;
+            let root = doc.root_element();
+            let mut signatures = root.children().filter(|c| {
+                c.is_element()
+                    && c.tag_name().namespace() == Some(NS_DS)
+                    && c.tag_name().name() == "Signature"
+            });
+            match (signatures.next(), signatures.next()) {
+                (Some(signature), None) => verify_enveloped_signature(root, signature, key),
+                _ => Err(SamlError::InvalidSignature(
+                    "the request must carry exactly one signature".into(),
+                )),
+            }
+        }
+    }
+}
+
+/// The HTTP-Redirect binding's signature (SAML Bindings §3.4.4.1), over
+/// `SAMLRequest=…[&RelayState=…]&SigAlg=…` as the query encodes them.
+fn verify_redirect_signature(query: &str, key: &X509PublicKey) -> Result<(), SamlError> {
+    // The raw value and the decoded one of the only parameter named `name`.
+    let parameter = |name: &str| -> Result<Option<(&str, String)>, SamlError> {
+        let mut found = None;
+        for pair in query.split('&') {
+            let Some((decoded_name, value)) = url::form_urlencoded::parse(pair.as_bytes()).next()
+            else {
+                continue;
+            };
+            if decoded_name != name {
+                continue;
+            }
+            let raw = pair.split_once('=').map_or("", |(_, raw)| raw);
+            if found.replace((raw, value.into_owned())).is_some() {
+                return Err(SamlError::InvalidRequest(format!("repeated {name}")));
+            }
+        }
+        Ok(found)
+    };
+    let missing = |name: &str| SamlError::InvalidSignature(format!("missing {name}"));
+    let (request, _) = parameter("SAMLRequest")?.ok_or_else(|| missing("SAMLRequest"))?;
+    let (raw_algorithm, algorithm) = parameter("SigAlg")?.ok_or_else(|| missing("SigAlg"))?;
+    let (_, signature) = parameter("Signature")?.ok_or_else(|| missing("Signature"))?;
+    let relay_state = parameter("RelayState")?
+        .map(|(raw, _)| format!("&RelayState={raw}"))
+        .unwrap_or_default();
+    let signature: String = signature.chars().filter(|c| !c.is_whitespace()).collect();
+    let signature = STANDARD
+        .decode(signature)
+        .map_err(|_| SamlError::InvalidSignature("invalid base64 in Signature".into()))?;
+    key.verify(
+        SamlSigningAlgorithm::parse_uri(&algorithm)?,
+        format!("SAMLRequest={request}{relay_state}&SigAlg={raw_algorithm}").as_bytes(),
+        &signature,
+    )
 }
 
 fn decode_redirect_xml(b64: &str) -> Result<String, SamlError> {
@@ -129,8 +205,10 @@ pub fn parse_authn_request_xml(xml: &str) -> Result<ParsedAuthnRequest, SamlErro
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let force_authn = root.attribute("ForceAuthn") == Some("true");
-    let is_passive = root.attribute("IsPassive") == Some("true");
+    // xs:boolean is `true` or `1`.
+    let flag = |name: &str| matches!(root.attribute(name).map(str::trim), Some("true" | "1"));
+    let force_authn = flag("ForceAuthn");
+    let is_passive = flag("IsPassive");
     let issue_instant = root
         .attribute("IssueInstant")
         .map(parse_saml_instant)
@@ -178,6 +256,10 @@ pub struct SamlResponseBuildParams<'a> {
     pub sign_response: bool,
     pub sign_assertion: bool,
     pub now: DateTime<Utc>,
+    /// When the user authenticated, which may be long before `now`.
+    pub authn_instant: DateTime<Utc>,
+    /// How they did (an `AuthnContextClassRef`).
+    pub authn_context: &'a str,
     pub assertion_ttl: Duration,
 }
 
@@ -247,9 +329,9 @@ pub fn build_signed_saml_response(
          <saml:Audience>{sp_entity_id}</saml:Audience>\
          </saml:AudienceRestriction>\
          </saml:Conditions>\
-         <saml:AuthnStatement AuthnInstant=\"{issue_instant}\" SessionIndex=\"{session_index}\">\
+         <saml:AuthnStatement AuthnInstant=\"{authn_instant}\" SessionIndex=\"{session_index}\">\
          <saml:AuthnContext>\
-         <saml:AuthnContextClassRef>{AUTHN_CONTEXT_PASSWORD_PROTECTED}</saml:AuthnContextClassRef>\
+         <saml:AuthnContextClassRef>{authn_context}</saml:AuthnContextClassRef>\
          </saml:AuthnContext>\
          </saml:AuthnStatement>\
          {attr_statement}\
@@ -260,6 +342,10 @@ pub fn build_signed_saml_response(
         acs = xml_escape(params.acs_url),
         sp_entity_id = xml_escape(params.sp_entity_id),
         session_index = xml_escape(params.session_index),
+        authn_instant = params
+            .authn_instant
+            .to_rfc3339_opts(SecondsFormat::Secs, true),
+        authn_context = xml_escape(params.authn_context),
     );
 
     let assertion_xml = if params.sign_assertion {

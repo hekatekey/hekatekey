@@ -627,6 +627,12 @@ async fn update_password(
     .await;
     if logout_sessions {
         let keep = current_session(interaction);
+        state
+            .tokens
+            .refresh
+            .revoke_families_for_user(user_id, keep)
+            .await
+            .map_err(|e| crate::internal_error("revoking refresh tokens", e))?;
         let sessions = state
             .sessions
             .list_active_sessions_for_user(user_id)

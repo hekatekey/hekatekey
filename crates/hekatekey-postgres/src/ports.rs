@@ -609,6 +609,14 @@ impl RefreshTokenStorage for PgRefreshTokenStore {
         PgRefreshTokenStore::revoke_families_for_client(self, client_id).await
     }
 
+    async fn revoke_families_for_user(
+        &self,
+        user_id: Uuid,
+        except_session: Option<Uuid>,
+    ) -> Result<(), Error> {
+        PgRefreshTokenStore::revoke_families_for_user(self, user_id, except_session).await
+    }
+
     async fn client_org(&self, client_id: Uuid) -> Result<Option<Uuid>, Error> {
         PgRefreshTokenStore::client_org(self, client_id).await
     }

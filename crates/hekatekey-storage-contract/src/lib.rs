@@ -172,6 +172,7 @@ macro_rules! identity_contract {
             tokens::rotation_is_audited_with_the_rotation,
             tokens::ending_a_session_ends_its_families,
             tokens::a_clients_families_are_revoked_together,
+            tokens::a_users_families_are_revoked_together,
             tokens::a_family_goes_with_its_organization,
             tokens::a_family_is_bound_to_one_key_and_certificate,
             tokens::revoking_a_token_revokes_all_exchanged_from_it,

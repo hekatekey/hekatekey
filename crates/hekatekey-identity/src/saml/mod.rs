@@ -64,6 +64,8 @@ pub const CM_BEARER: &str = "urn:oasis:names:tc:SAML:2.0:cm:bearer";
 pub const STATUS_SUCCESS: &str = "urn:oasis:names:tc:SAML:2.0:status:Success";
 pub const AUTHN_CONTEXT_PASSWORD_PROTECTED: &str =
     "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport";
+/// Any method this list has no class for (passkeys, brokered sign-ins).
+pub const AUTHN_CONTEXT_UNSPECIFIED: &str = "urn:oasis:names:tc:SAML:2.0:ac:classes:unspecified";
 
 pub const ALG_EXC_C14N: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
 pub const ALG_EXC_C14N_COMMENTS: &str = "http://www.w3.org/2001/10/xml-exc-c14n#WithComments";
@@ -254,6 +256,8 @@ mod tests {
                     sign_response: true,
                     sign_assertion: true,
                     now,
+                    authn_instant: now,
+                    authn_context: AUTHN_CONTEXT_PASSWORD_PROTECTED,
                     assertion_ttl: Duration::minutes(5),
                 },
                 &signer,
@@ -306,6 +310,8 @@ mod tests {
                 sign_response: false,
                 sign_assertion: true,
                 now,
+                authn_instant: now,
+                authn_context: AUTHN_CONTEXT_PASSWORD_PROTECTED,
                 assertion_ttl: Duration::minutes(5),
             },
             &signer,
@@ -373,6 +379,8 @@ mod tests {
                 sign_response: false,
                 sign_assertion: true,
                 now,
+                authn_instant: now,
+                authn_context: AUTHN_CONTEXT_PASSWORD_PROTECTED,
                 assertion_ttl: Duration::minutes(5),
             },
             &signer,
@@ -427,6 +435,8 @@ mod tests {
                 sign_response: true,
                 sign_assertion: true,
                 now,
+                authn_instant: now,
+                authn_context: AUTHN_CONTEXT_PASSWORD_PROTECTED,
                 assertion_ttl: Duration::minutes(5),
             },
             &signer,
@@ -477,6 +487,8 @@ mod tests {
                 sign_response: true,
                 sign_assertion: true,
                 now,
+                authn_instant: now,
+                authn_context: AUTHN_CONTEXT_PASSWORD_PROTECTED,
                 assertion_ttl: Duration::minutes(5),
             },
             &signer,
@@ -621,6 +633,8 @@ mod tests {
                 sign_response: false,
                 sign_assertion: true,
                 now,
+                authn_instant: now,
+                authn_context: AUTHN_CONTEXT_PASSWORD_PROTECTED,
                 assertion_ttl: Duration::minutes(5),
             },
             &signer,
@@ -698,6 +712,8 @@ mod tests {
                 sign_response: true,
                 sign_assertion: false,
                 now,
+                authn_instant: now,
+                authn_context: AUTHN_CONTEXT_PASSWORD_PROTECTED,
                 assertion_ttl: Duration::minutes(5),
             },
             &signer,

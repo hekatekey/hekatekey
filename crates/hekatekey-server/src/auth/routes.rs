@@ -25,6 +25,7 @@ use hekatekey_identity::invitation::{
     generate_invitation_token, hash_invitation_token, invitation_state, validate_invitation_role,
     Invitation, InvitationState, DEFAULT_INVITATION_TTL_DAYS,
 };
+use hekatekey_identity::oidc::amr_for;
 use hekatekey_identity::org_store::Membership;
 use hekatekey_identity::password_policy::{
     hibp_k_anonymity_prefix_and_suffix, hibp_response_contains_suffix, PasswordPolicy,
@@ -33,6 +34,7 @@ use hekatekey_identity::password_policy::{
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules;
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
+use hekatekey_identity::storage::SessionAuthentication;
 use hekatekey_postgres::NewAccount;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -463,32 +465,52 @@ pub(crate) struct NewSession {
 }
 
 /// Start a session for `user_id` in `org_id`, with that organization's
-/// session lifetime.
+/// session lifetime. `authentication` is when and how the user signed in: for
+/// a session that replaces another, that session's
+/// ([`session_authentication`]), so moving between organizations never counts
+/// as signing in again.
 pub(crate) async fn start_session(
     auth: &HekatekeyState,
     user_id: Uuid,
     org_id: Uuid,
     client: &ClientContext,
+    authentication: &SessionAuthentication,
 ) -> Result<NewSession, ApiError> {
-    let settings = auth.org_settings(org_id).await?;
-    // The address comes from `ClientContext`, which only believes a
-    // forwarded-for header when the TCP peer is a trusted proxy — see
-    // `super::client_ip`.
-    let session = auth
-        .sessions
-        .create_session(
-            user_id,
-            org_id,
-            settings.auth.session_ttl,
-            client.ip_string().as_deref(),
-            client.user_agent.as_deref(),
-        )
-        .await
-        .map_err(|e| platform("starting a session", e))?;
+    let session = start_oidc_session(
+        auth,
+        user_id,
+        org_id,
+        client,
+        authentication.auth_time,
+        &authentication.amr,
+    )
+    .await?;
     Ok(NewSession {
-        cookie: session_cookie(&settings.auth, session.session_id),
+        cookie: session.cookie,
         session_id: session.session_id,
     })
+}
+
+/// A password sign-in now, with the second factor used, if any (`totp`, or
+/// another method such as a backup code).
+pub(crate) fn password_authentication(second_factor: Option<&str>) -> SessionAuthentication {
+    SessionAuthentication {
+        auth_time: Utc::now(),
+        amr: amr_for(second_factor),
+    }
+}
+
+/// When and how the user of this session signed in.
+async fn session_authentication(
+    auth: &HekatekeyState,
+    session_id: Uuid,
+) -> Result<SessionAuthentication, ApiError> {
+    auth.provider
+        .oidc
+        .session_authentication(session_id)
+        .await
+        .map_err(|e| platform("reading the session's authentication", e))?
+        .ok_or_else(super::unauthorized)
 }
 
 /// `body` as JSON with `status`, setting the session cookie.
@@ -554,6 +576,9 @@ pub(crate) async fn start_oidc_session(
     amr: &[String],
 ) -> Result<OidcSession, ApiError> {
     let settings = auth.org_settings(org_id).await?;
+    // The address comes from `ClientContext`, which only believes a
+    // forwarded-for header when the TCP peer is a trusted proxy — see
+    // `super::client_ip`.
     let session = auth
         .sessions
         .create_session(
@@ -757,7 +782,14 @@ pub async fn signup(
         )
         .await
         .map_err(|e| platform("signing up", e))?;
-    let session = start_session(auth, user.user_id, organization.org_id, &client).await?;
+    let session = start_session(
+        auth,
+        user.user_id,
+        organization.org_id,
+        &client,
+        &password_authentication(None),
+    )
+    .await?;
     crate::ssf::events::session_established(
         auth,
         user.user_id,
@@ -831,7 +863,14 @@ pub async fn login(
     {
         return Ok(challenge);
     }
-    let session = start_session(auth, user.user_id, chosen, &client).await?;
+    let session = start_session(
+        auth,
+        user.user_id,
+        chosen,
+        &client,
+        &password_authentication(None),
+    )
+    .await?;
     login_hardening::record_sign_in(auth, user.user_id, chosen, &client, "password").await;
     crate::ssf::events::session_established(auth, user.user_id, chosen, session.session_id, None)
         .await;
@@ -943,6 +982,7 @@ pub async fn switch_organization(
 ) -> Result<Response, ApiError> {
     super::federated::require_direct_sign_in(&state, &user).await?;
     let auth = &state;
+    let authentication = session_authentication(auth, user.session_id).await?;
     let member = auth
         .orgs
         .get_membership(body.organization_id, user.user_id)
@@ -951,7 +991,14 @@ pub async fn switch_organization(
     if !member {
         return Err(forbidden("you are not a member of that organization"));
     }
-    let session = start_session(auth, user.user_id, body.organization_id, &client).await?;
+    let session = start_session(
+        auth,
+        user.user_id,
+        body.organization_id,
+        &client,
+        &authentication,
+    )
+    .await?;
     if let Err(e) = auth.sessions.revoke_session(user.session_id).await {
         tracing::warn!(error = %e, "could not revoke the previous session");
     } else {
@@ -1048,6 +1095,11 @@ pub async fn change_password(
 
     // The password has changed; a failure from here on is a 500 rather than
     // a silent success, because other sessions might still be alive.
+    auth.tokens
+        .refresh
+        .revoke_families_for_user(user.user_id, Some(user.session_id))
+        .await
+        .map_err(|e| internal_error("revoking refresh tokens after a password change", e))?;
     let sessions = auth
         .sessions
         .list_active_sessions_for_user(user.user_id)
@@ -1126,6 +1178,7 @@ pub async fn create_organization(
 ) -> Result<Response, ApiError> {
     super::federated::require_direct_sign_in(&state, &user).await?;
     let auth = &state;
+    let authentication = session_authentication(auth, user.session_id).await?;
     let name = validate_name(&body.name, "organization name")?;
     let organization = auth
         .orgs
@@ -1146,7 +1199,14 @@ pub async fn create_organization(
         let _ = auth.orgs.delete_organization(organization.org_id).await;
         return Err(platform("adding the organization owner", e));
     }
-    let session = start_session(auth, user.user_id, organization.org_id, &client).await?;
+    let session = start_session(
+        auth,
+        user.user_id,
+        organization.org_id,
+        &client,
+        &authentication,
+    )
+    .await?;
     if let Err(e) = auth.sessions.revoke_session(user.session_id).await {
         tracing::warn!(error = %e, "could not revoke the previous session");
     } else {
@@ -1344,6 +1404,7 @@ pub async fn leave_organization(
 ) -> Result<Response, ApiError> {
     let federated = super::federated::is_federated_session(&state, user.session_id).await?;
     let auth = &state;
+    let authentication = session_authentication(auth, user.session_id).await?;
     let membership = membership_of(auth, user.org_id, user.user_id).await?;
     let owners = active_owner_count(auth, user.org_id).await?;
     rules::validate_leave(membership.role, membership.status, owners)
@@ -1388,7 +1449,7 @@ pub async fn leave_organization(
         return Ok(response);
     };
     let org_id = next.organization_id;
-    let session = start_session(auth, user.user_id, org_id, &client).await?;
+    let session = start_session(auth, user.user_id, org_id, &client, &authentication).await?;
     let me = me_response(auth, user.user_id, org_id).await?;
     Ok(with_session(session, StatusCode::OK, me))
 }
@@ -1639,6 +1700,10 @@ pub async fn accept_invitation(
     }
     let existing = auth.orgs.get_user_by_email(&invitation.email).await.ok();
 
+    let authentication = match &signed_in {
+        Some(current) => session_authentication(auth, current.session_id).await?,
+        None => password_authentication(None),
+    };
     let user_id = match (signed_in, existing) {
         (Some(current), _) => {
             let profile = auth
@@ -1727,7 +1792,7 @@ pub async fn accept_invitation(
     if let Err(e) = auth.provider.oidc.set_email_verified(user_id, true).await {
         tracing::warn!(error = %e, "could not mark the email verified");
     }
-    let session = start_session(auth, user_id, invitation.org_id, &client).await?;
+    let session = start_session(auth, user_id, invitation.org_id, &client, &authentication).await?;
     crate::ssf::events::session_established(
         auth,
         user_id,

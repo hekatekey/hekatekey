@@ -248,6 +248,47 @@ pub async fn a_clients_families_are_revoked_together(stores: &Stores) {
     assert_eq!(revoked_for(stores, later).await, None);
 }
 
+pub async fn a_users_families_are_revoked_together(stores: &Stores) {
+    let mine = account(stores).await;
+    let theirs = account(stores).await;
+    let tokens = &stores.refresh_tokens;
+    let (online, _) = start(stores, &mine, "app", false).await;
+    let (offline, _) = start(stores, &mine, "other", true).await;
+    let (unrelated, _) = start(stores, &theirs, "app", true).await;
+
+    let elsewhere = Account {
+        session: sign_in(stores, mine.org, mine.user).await,
+        ..mine
+    };
+    let (other_session, _) = start(stores, &elsewhere, "app", true).await;
+
+    // Those of the session that is kept stay, however often it is kept.
+    for _ in 0..2 {
+        let keep = tokens.revoke_families_for_user(mine.user, Some(mine.session));
+        keep.await.unwrap();
+        assert_eq!(revoked_for(stores, online).await, None);
+        assert_eq!(revoked_for(stores, offline).await, None);
+        assert!(revoked_for(stores, other_session).await.is_some());
+    }
+    // Keeping a session does not bring back what was revoked before.
+    let keep = tokens.revoke_families_for_user(mine.user, Some(elsewhere.session));
+    keep.await.unwrap();
+    assert!(revoked_for(stores, other_session).await.is_some());
+    assert!(revoked_for(stores, online).await.is_some());
+    let (online, _) = start(stores, &mine, "app", false).await;
+    let (offline, _) = start(stores, &mine, "other", true).await;
+
+    let all = tokens.revoke_families_for_user(mine.user, None);
+    all.await.unwrap();
+    let revoked = Some(FamilyRevocationReason::Revoked);
+    assert_eq!(revoked_for(stores, online).await, revoked);
+    assert_eq!(revoked_for(stores, offline).await, revoked);
+    assert_eq!(revoked_for(stores, unrelated).await, None);
+    // One started afterwards is not affected.
+    let (later, _) = start(stores, &mine, "app", true).await;
+    assert_eq!(revoked_for(stores, later).await, None);
+}
+
 pub async fn a_family_goes_with_its_organization(stores: &Stores) {
     let account = account(stores).await;
     let (id, token) = start(stores, &account, "app", true).await;

@@ -279,8 +279,8 @@ async fn sign_out_in_org(
     org_id: Uuid,
     user_id: Uuid,
 ) -> Result<u64, ApiError> {
-    // refresh-tokens: once refresh-token families exist, revoke this user's
-    // families for `org_id` here too, or a refresh would mint a new session.
+    // Refresh families end with their session, and offline ones are refused
+    // while the user is not an active member (`member_in_good_standing`).
     admin_store(auth)
         .revoke_sessions_for_user_in_org(org_id, user_id)
         .await
@@ -420,7 +420,6 @@ pub async fn revoke_other_sessions(
             Err(e) => return Err(internal_error("revoking sessions", e)),
         }
     }
-    // refresh-tokens: revoke the user's other refresh-token families here.
     // audit: sessions_revoked (actor = user, count = revoked)
     Ok(Json(RevokedSessions { revoked }))
 }
@@ -818,7 +817,11 @@ pub async fn disable_user(
         .set_user_disabled(user_id, true)
         .await
         .map_err(|e| platform("disabling an account", e))?;
-    // refresh-tokens: revoke every refresh-token family of `user_id` here too.
+    auth.tokens
+        .refresh
+        .revoke_families_for_user(user_id, None)
+        .await
+        .map_err(|e| internal_error("revoking refresh tokens", e))?;
     let revoked = auth
         .sessions
         .revoke_all_sessions_for_user(user_id)
@@ -905,7 +908,6 @@ pub async fn suspend_organization(
         .set_organization_suspended(org_id, true)
         .await
         .map_err(|e| platform("suspending an organization", e))?;
-    // refresh-tokens: revoke every refresh-token family scoped to `org_id`.
     let revoked = store
         .revoke_all_sessions_for_org(org_id)
         .await

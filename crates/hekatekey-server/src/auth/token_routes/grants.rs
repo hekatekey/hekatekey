@@ -860,7 +860,14 @@ pub(crate) async fn operator_password_grant(
         .await
         .map_err(|e| internal_error("reading a membership", e))?;
     let config = unsealed(auth, Some(org_id)).await?;
-    let session = crate::auth::routes::start_session(auth, user.user_id, org_id, client).await?;
+    let session = crate::auth::routes::start_session(
+        auth,
+        user.user_id,
+        org_id,
+        client,
+        &crate::auth::routes::password_authentication(None),
+    )
+    .await?;
     login_hardening::record_sign_in(auth, user.user_id, org_id, client, "password").await;
     let session_row = auth
         .sessions

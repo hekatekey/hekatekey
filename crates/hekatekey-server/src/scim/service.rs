@@ -349,18 +349,9 @@ pub(crate) async fn end_member_access(ctx: &Ctx, user_id: Uuid) {
 /// password reset does.
 async fn end_all_sessions(ctx: &Ctx, user_id: Uuid) {
     let sessions = &ctx.state.sessions;
-    if let Ok(active) = sessions.list_active_sessions_for_user(user_id).await {
-        for session in active {
-            if let Err(e) = ctx
-                .state
-                .tokens
-                .refresh
-                .revoke_families_for_session(session.session_id, FamilyRevocationReason::Revoked)
-                .await
-            {
-                tracing::error!(error = %e, "scim: revoking refresh tokens");
-            }
-        }
+    let refresh = &ctx.state.tokens.refresh;
+    if let Err(e) = refresh.revoke_families_for_user(user_id, None).await {
+        tracing::error!(error = %e, "scim: revoking refresh tokens");
     }
     if let Err(e) = sessions.revoke_all_sessions_for_user(user_id).await {
         tracing::error!(error = %e, "scim: revoking sessions");

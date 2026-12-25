@@ -4,7 +4,7 @@
 //! - `GET /saml/{org}/idp/slo` & `POST /saml/{org}/idp/slo` (Single Logout)
 
 use axum::body::to_bytes;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{Path, Query, RawQuery, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Form;
@@ -15,10 +15,16 @@ use hekatekey_identity::role::MemberStatus;
 use hekatekey_identity::saml::idp::{
     build_signed_logout_response, build_signed_saml_response, parse_authn_request_post,
     parse_authn_request_redirect, parse_logout_request_post, parse_logout_request_redirect,
-    post_binding_csp, render_post_binding_html, SamlResponseBuildParams,
+    post_binding_csp, render_post_binding_html, verify_request_signature, ReceivedRequest,
+    SamlResponseBuildParams,
 };
 use hekatekey_identity::saml::metadata::generate_idp_metadata;
-use hekatekey_identity::saml::models::ParsedAuthnRequest;
+use hekatekey_identity::saml::models::{
+    ParsedAuthnRequest, ParsedLogoutRequest, SamlServiceProvider,
+};
+use hekatekey_identity::saml::sp::DEFAULT_SAML_CLOCK_SKEW_SECONDS;
+use hekatekey_identity::saml::xmldsig::extract_public_key_from_pem;
+use hekatekey_identity::saml::{AUTHN_CONTEXT_PASSWORD_PROTECTED, AUTHN_CONTEXT_UNSPECIFIED};
 use hekatekey_identity::session::is_session_active;
 use serde::Deserialize;
 use serde_json::json;
@@ -92,7 +98,7 @@ pub async fn idp_metadata(
     responses(
         (status = 200, description = "Auto-submit HTTP-POST form containing signed SAMLResponse", content_type = "text/html"),
         (status = 400, description = "Invalid AuthnRequest or unregistered SP", body = ErrorResponse),
-        (status = 401, description = "Active user session required", body = ErrorResponse),
+        (status = 401, description = "Not signed in, or the request asks for a new sign-in", body = ErrorResponse),
         (status = 503, description = "Server is sealed", body = ErrorResponse),
     )
 )]
@@ -102,6 +108,7 @@ pub async fn idp_sso_get(
     headers: HeaderMap,
     ctx: ClientContext,
     Query(query): Query<IdpSsoQuery>,
+    RawQuery(raw_query): RawQuery,
 ) -> Result<Response, ApiError> {
     let (org_id, org_ref) = resolve_org(&state, &org).await?;
     let base = effective_base_url(&state, org_id).await?;
@@ -114,7 +121,13 @@ pub async fn idp_sso_get(
         &idp_entity_id,
         &headers,
         &authn_req,
-        query.relay_state.as_deref(),
+        Received {
+            request: ReceivedRequest::Redirect {
+                query: raw_query.as_deref().unwrap_or_default(),
+            },
+            endpoint: &format!("{idp_entity_id}/sso"),
+            relay_state: query.relay_state.as_deref(),
+        },
         &ctx,
     )
     .await
@@ -130,7 +143,7 @@ pub async fn idp_sso_get(
     responses(
         (status = 200, description = "Auto-submit HTTP-POST form containing signed SAMLResponse", content_type = "text/html"),
         (status = 400, description = "Invalid AuthnRequest or unregistered SP", body = ErrorResponse),
-        (status = 401, description = "Active user session required", body = ErrorResponse),
+        (status = 401, description = "Not signed in, or the request asks for a new sign-in", body = ErrorResponse),
         (status = 503, description = "Server is sealed", body = ErrorResponse),
     )
 )]
@@ -152,7 +165,13 @@ pub async fn idp_sso_post(
         &idp_entity_id,
         &headers,
         &authn_req,
-        form.relay_state.as_deref(),
+        Received {
+            request: ReceivedRequest::Post {
+                saml_request: &form.saml_request,
+            },
+            endpoint: &format!("{idp_entity_id}/sso"),
+            relay_state: form.relay_state.as_deref(),
+        },
         &ctx,
     )
     .await
@@ -179,6 +198,7 @@ pub async fn idp_slo_get(
     Path(org): Path<String>,
     headers: HeaderMap,
     Query(query): Query<IdpSsoQuery>,
+    RawQuery(raw_query): RawQuery,
 ) -> Result<Response, ApiError> {
     let (org_id, org_ref) = resolve_org(&state, &org).await?;
     let base = effective_base_url(&state, org_id).await?;
@@ -191,7 +211,13 @@ pub async fn idp_slo_get(
         &idp_entity_id,
         &headers,
         &logout_req,
-        query.relay_state.as_deref(),
+        Received {
+            request: ReceivedRequest::Redirect {
+                query: raw_query.as_deref().unwrap_or_default(),
+            },
+            endpoint: &format!("{idp_entity_id}/slo"),
+            relay_state: query.relay_state.as_deref(),
+        },
     )
     .await
 }
@@ -225,7 +251,13 @@ pub async fn idp_slo_post(
         &idp_entity_id,
         &headers,
         &logout_req,
-        form.relay_state.as_deref(),
+        Received {
+            request: ReceivedRequest::Post {
+                saml_request: &form.saml_request,
+            },
+            endpoint: &format!("{idp_entity_id}/slo"),
+            relay_state: form.relay_state.as_deref(),
+        },
     )
     .await
 }
@@ -323,7 +355,19 @@ pub(crate) async fn serve_realm_idp_sso(
         realm_issuer,
         &parts.headers,
         &authn_req,
-        relay_state.as_deref(),
+        Received {
+            request: if is_post {
+                ReceivedRequest::Post {
+                    saml_request: &saml_req_raw,
+                }
+            } else {
+                ReceivedRequest::Redirect {
+                    query: parts.uri.query().unwrap_or_default(),
+                }
+            },
+            endpoint: &format!("{realm_issuer}/protocol/saml"),
+            relay_state: relay_state.as_deref(),
+        },
         &ctx,
     )
     .await
@@ -352,13 +396,42 @@ async fn serve_idp_metadata(
     Ok(response)
 }
 
+/// How a request reached the identity provider.
+struct Received<'a> {
+    request: ReceivedRequest<'a>,
+    /// The published URL of the endpoint it was sent to.
+    endpoint: &'a str,
+    relay_state: Option<&'a str>,
+}
+
+impl Received<'_> {
+    /// Check the request against what the Service Provider registered. With a
+    /// certificate, every request must be signed and say where it was sent.
+    fn verify(&self, sp: &SamlServiceProvider, destination: Option<&str>) -> Result<(), ApiError> {
+        let refused = |message: String| ApiError::new(StatusCode::BAD_REQUEST, message);
+        if destination.is_some_and(|destination| destination != self.endpoint) {
+            return Err(refused("the request's Destination is another URL".into()));
+        }
+        let Some(cert) = sp.sp_x509_cert_pem.as_deref() else {
+            return Ok(());
+        };
+        let key = extract_public_key_from_pem(cert)
+            .map_err(|e| internal_error("reading the SAML Service Provider's certificate", e))?;
+        verify_request_signature(self.request, &key).map_err(|e| refused(e.to_string()))?;
+        if destination.is_none() {
+            return Err(refused("a signed request must have a Destination".into()));
+        }
+        Ok(())
+    }
+}
+
 async fn serve_idp_sso(
     state: &HekatekeyState,
     org_id: Uuid,
     idp_entity_id: &str,
     headers: &HeaderMap,
     authn_req: &ParsedAuthnRequest,
-    relay_state: Option<&str>,
+    received: Received<'_>,
     ctx: &ClientContext,
 ) -> Result<Response, ApiError> {
     // 1. Validate registered, enabled SP client matching AuthnRequest Issuer.
@@ -376,6 +449,8 @@ async fn serve_idp_sso(
             )
         })?;
 
+    received.verify(&sp, authn_req.destination.as_deref())?;
+
     // If the AuthnRequest names an AssertionConsumerServiceURL, it MUST match the registered acs_url.
     if let Some(req_acs) = authn_req.acs_url.as_deref() {
         if req_acs != sp.acs_url {
@@ -389,6 +464,31 @@ async fn serve_idp_sso(
     // 2. Authenticate active browser session belonging to `org_id`.
     let now = Utc::now();
     let (user_id, session_id) = authenticate_org_session(state, org_id, headers, now).await?;
+    let authentication = state
+        .provider
+        .oidc
+        .session_authentication(session_id)
+        .await
+        .map_err(|e| internal_error("reading the session's authentication", e))?
+        .ok_or_else(ApiError::unauthorized)?;
+    // ForceAuthn: a sign-in from before the request does not count.
+    if authn_req.force_authn {
+        let requested = authn_req.issue_instant.ok_or_else(|| {
+            ApiError::new(StatusCode::BAD_REQUEST, "ForceAuthn needs an IssueInstant")
+        })?;
+        if authentication.auth_time + Duration::seconds(DEFAULT_SAML_CLOCK_SKEW_SECONDS) < requested
+        {
+            return Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "the application asks you to sign in again",
+            ));
+        }
+    }
+    let authn_context = if authentication.amr.iter().any(|method| method == "pwd") {
+        AUTHN_CONTEXT_PASSWORD_PROTECTED
+    } else {
+        AUTHN_CONTEXT_UNSPECIFIED
+    };
 
     // 3. Load user, profile, and direct org groups.
     let user = state
@@ -449,6 +549,8 @@ async fn serve_idp_sso(
             sign_response: sp.sign_response,
             sign_assertion: sp.sign_assertion,
             now,
+            authn_instant: authentication.auth_time,
+            authn_context,
             assertion_ttl: Duration::minutes(ASSERTION_TTL_MINUTES),
         },
         &signer,
@@ -477,7 +579,7 @@ async fn serve_idp_sso(
         &sp.acs_url,
         "SAMLResponse",
         &built.base64,
-        relay_state,
+        received.relay_state,
         &nonce,
     );
     let csp = post_binding_csp(&sp.acs_url, &nonce);
@@ -510,8 +612,8 @@ async fn serve_idp_slo(
     org_id: Uuid,
     idp_entity_id: &str,
     headers: &HeaderMap,
-    logout_req: &hekatekey_identity::saml::models::ParsedLogoutRequest,
-    relay_state: Option<&str>,
+    logout_req: &ParsedLogoutRequest,
+    received: Received<'_>,
 ) -> Result<Response, ApiError> {
     let sp = state
         .saml
@@ -526,6 +628,7 @@ async fn serve_idp_slo(
                 "unregistered or disabled SAML Service Provider",
             )
         })?;
+    received.verify(&sp, logout_req.destination.as_deref())?;
     let slo_url = sp.slo_url.as_deref().ok_or_else(|| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -561,8 +664,13 @@ async fn serve_idp_slo(
 
     let settings = state.org_settings(org_id).await?;
     let nonce = random_nonce();
-    let html =
-        render_post_binding_html(slo_url, "SAMLResponse", &built.base64, relay_state, &nonce);
+    let html = render_post_binding_html(
+        slo_url,
+        "SAMLResponse",
+        &built.base64,
+        received.relay_state,
+        &nonce,
+    );
     let csp = post_binding_csp(slo_url, &nonce);
 
     let mut response = (StatusCode::OK, html).into_response();

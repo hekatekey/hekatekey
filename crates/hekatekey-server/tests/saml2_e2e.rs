@@ -9,7 +9,10 @@
 //!   SAML 2.0 Response in an auto-submit form with Zero-JS fallback + strict CSP, verified
 //!   cryptographically against the published IdP metadata certificate!
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use chrono::{Duration, Utc};
+use hekatekey_identity::saml::xmldsig::sign_enveloped_xml;
 use hekatekey_identity::saml::{
     build_authn_request, build_self_signed_cert, build_signed_saml_response, encode_post_binding,
     encode_redirect_binding, generate_idp_metadata, generate_saml_id, parse_authn_request_redirect,
@@ -188,6 +191,8 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
             sign_response: true,
             sign_assertion: true,
             now,
+            authn_instant: now,
+            authn_context: hekatekey_identity::saml::AUTHN_CONTEXT_PASSWORD_PROTECTED,
             assertion_ttl: Duration::minutes(5),
         },
         &okta_signer,
@@ -518,6 +523,8 @@ async fn saml_provisioning_refuses_an_account_of_another_organization() {
             sign_response: true,
             sign_assertion: true,
             now: Utc::now(),
+            authn_instant: Utc::now(),
+            authn_context: hekatekey_identity::saml::AUTHN_CONTEXT_PASSWORD_PROTECTED,
             assertion_ttl: Duration::minutes(5),
         },
         &signer,
@@ -533,4 +540,112 @@ async fn saml_provisioning_refuses_an_account_of_another_organization() {
     assert!(refused.headers().get(SET_COOKIE).is_none());
 
     db.cleanup().await;
+}
+
+/// `xml` over the HTTP-Redirect binding, signed (SAML Bindings §3.4.4.1).
+fn signed_redirect(url: &str, xml: &str, signer: &SamlXmlSigner) -> String {
+    let unsigned = encode_redirect_binding(url, xml, Some("state")).unwrap();
+    let algorithm: String =
+        form_urlencoded::byte_serialize(signer.algorithm().uri().as_bytes()).collect();
+    let signed = format!("{unsigned}&SigAlg={algorithm}");
+    let (_, query) = signed.split_once('?').unwrap();
+    let signature = STANDARD.encode(signer.sign_bytes(query.as_bytes()).unwrap());
+    let signature: String = form_urlencoded::byte_serialize(signature.as_bytes()).collect();
+    format!("{signed}&Signature={signature}")
+}
+
+#[tokio::test]
+async fn a_service_provider_with_a_certificate_must_sign_its_requests() {
+    let Some((pool, db)) = isolated_pool("server_saml2_signed").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({ "issuer": ISSUER })).await;
+    let (admin, _) = signup_owner(&app, "owner@acme.test", "Acme").await;
+    let slug = admin
+        .put(app.url("/organizations/current/slug"))
+        .json(&json!({ "slug": "acme" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(slug.status().as_u16(), 200);
+    let signer = make_external_idp_signer(SigningAlgorithm::Rs256, "signing-sp");
+    let another = make_external_idp_signer(SigningAlgorithm::Rs256, "another-sp");
+    let entity_id = "https://sp.corp.test/metadata";
+    let created = admin
+        .post(app.url("/organizations/current/saml/clients"))
+        .json(&json!({
+            "entityId": entity_id,
+            "acsUrl": "https://sp.corp.test/saml/acs",
+            "spX509CertPem": signer.cert_pem(),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status().as_u16(), 201);
+
+    let sso = app.url("/saml/acme/idp/sso");
+    let published = format!("{ISSUER}/saml/acme/idp/sso");
+    let id = generate_saml_id();
+    let request = |destination: &str, issue_instant, force_authn| {
+        build_authn_request(&AuthnRequestParams {
+            id: &id,
+            issue_instant,
+            destination,
+            acs_url: "https://sp.corp.test/saml/acs",
+            sp_entity_id: entity_id,
+            name_id_format: NAMEID_FORMAT_EMAIL,
+            force_authn,
+        })
+    };
+    let get = |url: String| {
+        let admin = admin.clone();
+        async move { admin.get(url).send().await.unwrap().status().as_u16() }
+    };
+    let xml = request(&published, Utc::now(), false);
+
+    // HTTP-Redirect.
+    assert_eq!(get(signed_redirect(&sso, &xml, &signer)).await, 200);
+    assert_eq!(get(signed_redirect(&sso, &xml, &another)).await, 400);
+    let unsigned = encode_redirect_binding(&sso, &xml, Some("state")).unwrap();
+    assert_eq!(get(unsigned).await, 400);
+    let changed = signed_redirect(&sso, &xml, &signer).replace("=state&", "=other&");
+    assert_eq!(get(changed).await, 400, "RelayState is signed too");
+    let elsewhere = request("https://elsewhere.test/sso", Utc::now(), false);
+    assert_eq!(get(signed_redirect(&sso, &elsewhere, &signer)).await, 400);
+
+    // HTTP-POST.
+    for (body, expected) in [
+        (sign_enveloped_xml(&xml, &id, &signer).unwrap(), 200),
+        (sign_enveloped_xml(&xml, &id, &another).unwrap(), 400),
+        (xml.clone(), 400),
+    ] {
+        let response = admin
+            .post(&sso)
+            .form(&[("SAMLRequest", encode_post_binding(&body))])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), expected);
+    }
+
+    // ForceAuthn needs a sign-in no older than the request.
+    let forced = request(&published, Utc::now(), true);
+    assert_eq!(get(signed_redirect(&sso, &forced, &signer)).await, 200);
+    age_sessions(&pool).await;
+    assert_eq!(get(signed_redirect(&sso, &forced, &signer)).await, 401);
+    assert_eq!(get(signed_redirect(&sso, &xml, &signer)).await, 200);
+
+    pool.close().await;
+    db.cleanup().await;
+}
+
+/// Make every session's sign-in an hour old.
+async fn age_sessions(pool: &sqlx::PgPool) {
+    sqlx::query(
+        "UPDATE hekatekey_sessions SET auth_time = now() - interval '1 hour', \
+         created_at = now() - interval '1 hour'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
 }

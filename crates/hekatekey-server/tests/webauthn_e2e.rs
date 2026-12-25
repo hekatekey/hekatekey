@@ -813,3 +813,45 @@ async fn passkey_login_supports_email_hint_and_lookup_without_challenge_id() {
 
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn changing_passkeys_needs_a_recent_sign_in() {
+    let Some((pool, db)) = isolated_pool("webauthn_recent").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let user = hekatekey_server::testing::oidc::signup(&app, "ada@example.com", "Acme").await;
+    let start = || async {
+        user.api
+            .post(app.url("/auth/passkeys/register/start"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let fresh = start().await;
+    assert_ne!(fresh, 403);
+    sqlx::query(
+        "UPDATE hekatekey_sessions SET auth_time = now() - interval '1 hour', \
+         created_at = now() - interval '1 hour'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(start().await, 403);
+
+    // Another organization is another session, not another sign-in.
+    let created = user
+        .api
+        .post(app.url("/organizations"))
+        .json(&json!({ "name": "Second" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(created.status().is_success(), "{}", created.status());
+    assert_eq!(start().await, 403);
+
+    db.cleanup().await;
+}

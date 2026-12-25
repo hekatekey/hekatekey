@@ -1686,3 +1686,33 @@ async fn authentication_responses_carry_a_session_state_that_follows_the_session
     );
     db.cleanup().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_password_ends_offline_access_granted_before() {
+    let Some((pool, db)) = isolated_pool("logout_password").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let user = signup(&app, "ada@example.com", "Acme").await;
+    let (client_id, secret) = register(&app, &user, logout_client(json!({}))).await;
+    let secret = secret.unwrap();
+    let browser = Browser::new(&app);
+    let scope = "openid offline_access";
+    let offline = sign_in(&app, &browser, &user, &client_id, &secret, scope).await;
+    let changed = user
+        .api
+        .post(app.url("/auth/password"))
+        .json(&json!({
+            "currentPassword": PASSWORD,
+            "newPassword": "another long passphrase",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(changed.status().as_u16(), 204);
+    assert_eq!(
+        refresh_status(&app, &client_id, &secret, &offline.refresh_token).await,
+        400
+    );
+    db.cleanup().await;
+}
