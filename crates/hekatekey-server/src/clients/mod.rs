@@ -81,8 +81,6 @@ pub const OIDC_SCOPES: [&str; 7] = hekatekey_identity::oidc::OPENID_SCOPES;
 /// process, on [`HekatekeyState`].
 pub struct OAuthClients {
     pub(crate) store: Arc<dyn OAuthClientStorage>,
-    /// What [`Self::store`] returns, when built from a PostgreSQL pool.
-    postgres: Option<hekatekey_postgres::PgOAuthClientStore>,
     pub(crate) initial_tokens: Arc<dyn InitialAccessTokenStore>,
     pub(crate) replay: Arc<dyn JwtReplayStore>,
     pub(crate) federation: Arc<dyn FederatedIdentityStore>,
@@ -99,17 +97,13 @@ pub struct OAuthClients {
 
 impl OAuthClients {
     pub fn new(pool: PgPool) -> Self {
-        Self {
-            postgres: Some(hekatekey_postgres::PgOAuthClientStore::new(pool.clone())),
-            ..Self::with_storage(&hekatekey_postgres::storage(pool))
-        }
+        Self::with_storage(&hekatekey_postgres::storage(pool))
     }
 
     /// The same over any backend.
     pub fn with_storage(storage: &Storage) -> Self {
         OAuthClients {
             store: storage.oauth_clients.clone(),
-            postgres: None,
             initial_tokens: storage.initial_access_tokens.clone(),
             replay: storage.jwt_replay.clone(),
             federation: storage.federated_identities.clone(),
@@ -127,17 +121,6 @@ impl OAuthClients {
     pub fn with_fetcher(mut self, fetcher: Arc<dyn Fetcher>) -> Self {
         self.fetcher = fetcher;
         self
-    }
-
-    /// The PostgreSQL store.
-    ///
-    /// # Panics
-    ///
-    /// When built with [`Self::with_storage`].
-    pub fn store(&self) -> &hekatekey_postgres::PgOAuthClientStore {
-        self.postgres
-            .as_ref()
-            .expect("built with `with_storage`: there is no PostgreSQL store")
     }
 
     /// The subject resolver, with the deployment's pairwise salt (created

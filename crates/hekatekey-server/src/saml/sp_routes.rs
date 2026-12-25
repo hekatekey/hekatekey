@@ -5,7 +5,7 @@
 //!   InResponseTo replay protection, links/JIT-provisions user, starts session cookie, audits)
 
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Form;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -30,8 +30,8 @@ use uuid::Uuid;
 
 use super::{audit_saml, effective_base_url, resolve_org};
 use crate::auth::admin_routes::access_blocked;
+use crate::auth::federated::{self, FederatedFlow, AMR_FEDERATED};
 use crate::auth::login_hardening::ClientContext;
-use crate::auth::session_cookie;
 use crate::oauth::no_store;
 use crate::state::HekatekeyState;
 use crate::{internal_error, ApiError, ErrorResponse};
@@ -159,6 +159,13 @@ pub async fn sp_login(
         .await
         .map_err(|e| internal_error("storing SAML AuthnRequest", e))?;
 
+    let binding = federated::binding_cookie(
+        FederatedFlow::Saml,
+        &request_id,
+        Duration::minutes(AUTHN_REQUEST_TTL_MINUTES),
+        state.org_settings(org_id).await?.auth.secure_cookies,
+    );
+
     let authn_xml = build_authn_request(&AuthnRequestParams {
         id: &request_id,
         issue_instant: now,
@@ -195,6 +202,7 @@ pub async fn sp_login(
         }
         resp.headers_mut()
             .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        resp.headers_mut().append(header::SET_COOKIE, binding);
         no_store(&mut resp);
         return Ok(resp);
     }
@@ -206,6 +214,7 @@ pub async fn sp_login(
     let loc = HeaderValue::from_str(&redirect_url)
         .map_err(|e| internal_error("building SAML redirect Location header", e))?;
     resp.headers_mut().insert(header::LOCATION, loc);
+    resp.headers_mut().append(header::SET_COOKIE, binding);
     no_store(&mut resp);
     Ok(resp)
 }
@@ -233,6 +242,7 @@ pub async fn sp_acs(
     State(state): State<HekatekeyState>,
     Path((org, alias)): Path<(String, String)>,
     ctx: ClientContext,
+    headers: HeaderMap,
     Form(form): Form<AcsForm>,
 ) -> Result<Response, ApiError> {
     let (org_id, org_ref) = resolve_org(&state, &org).await?;
@@ -290,6 +300,27 @@ pub async fn sp_acs(
         .in_response_to
         .as_deref()
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "missing InResponseTo"))?;
+    let secure = state.org_settings(org_id).await?.auth.secure_cookies;
+    if !federated::started_here(&headers, FederatedFlow::Saml, in_response_to, secure) {
+        audit_saml(
+            &state,
+            AuditEventType::SamlLoginFailed,
+            org_id,
+            None,
+            None,
+            &ctx,
+            json!({
+                "providerId": provider.id,
+                "alias": provider.alias,
+                "reason": "the sign-in was not started in this browser",
+            }),
+        )
+        .await;
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "this sign-in was not started in this browser; start it again",
+        ));
+    }
     let consumed = state
         .saml
         .store
@@ -396,43 +427,49 @@ pub async fn sp_acs(
                     .map_err(|e| internal_error("linking federated SAML identity", e))?;
                 user_id = Some(linked);
             } else if provider.jit_provisioning {
-                // Create or reuse global user, add active membership to org, and link.
-                let resolved_uid = match state.orgs.get_user_by_email(email_addr).await {
-                    Ok(existing_user) => existing_user.user_id,
-                    Err(e) if e.is_not_found() => {
-                        let created = state
-                            .orgs
-                            .upsert_user(Uuid::now_v7(), email_addr, display_name.as_deref())
-                            .await
-                            .map_err(|e| internal_error("JIT provisioning SAML user", e))?;
-                        created.user_id
+                // An account that exists outside this organization joins by
+                // accepting an invitation, never on this provider's word.
+                match state.orgs.get_user_by_email(email_addr).await {
+                    Ok(_) => {
+                        audit_saml(
+                            &state,
+                            AuditEventType::SamlLoginFailed,
+                            org_id,
+                            None,
+                            None,
+                            &ctx,
+                            json!({
+                                "providerId": provider.id,
+                                "alias": provider.alias,
+                                "reason": "the account exists outside this organization",
+                            }),
+                        )
+                        .await;
+                        return Err(ApiError::new(
+                            StatusCode::FORBIDDEN,
+                            "no matching user in this organization; ask for an invitation",
+                        ));
                     }
+                    Err(e) if e.is_not_found() => {}
                     Err(e) => return Err(internal_error("looking up user by email", e)),
-                };
-                if state
-                    .orgs
-                    .get_membership(org_id, resolved_uid)
-                    .await
-                    .is_err()
-                {
-                    state
-                        .orgs
-                        .add_member(org_id, resolved_uid, Role::Member, MemberStatus::Active)
-                        .await
-                        .map_err(|e| internal_error("JIT adding SAML member", e))?;
                 }
+                let created = state
+                    .orgs
+                    .upsert_user(Uuid::now_v7(), email_addr, display_name.as_deref())
+                    .await
+                    .map_err(|e| internal_error("JIT provisioning SAML user", e))?
+                    .user_id;
+                state
+                    .orgs
+                    .add_member(org_id, created, Role::Member, MemberStatus::Active)
+                    .await
+                    .map_err(|e| internal_error("JIT adding SAML member", e))?;
                 let linked = state
                     .storage
                     .federated_identities
-                    .link(
-                        org_id,
-                        &provider.entity_id,
-                        &assertion.name_id,
-                        resolved_uid,
-                    )
+                    .link(org_id, &provider.entity_id, &assertion.name_id, created)
                     .await
                     .map_err(|e| internal_error("linking JIT SAML user", e))?;
-                let _ = state.provider.oidc.set_email_verified(linked, true).await;
                 if assertion.given_name.is_some()
                     || assertion.surname.is_some()
                     || display_name.is_some()
@@ -534,28 +571,15 @@ pub async fn sp_acs(
     }
 
     // 7. Create session, record authentication AMR, emit audit event, and set HttpOnly SameSite=Lax cookie.
-    let settings = state.org_settings(org_id).await?;
-    let ip_str = ctx.ip.map(|ip| ip.to_string());
-    let session = state
-        .sessions
-        .create_session(
-            user_id,
-            org_id,
-            settings.auth.session_ttl,
-            ip_str.as_deref(),
-            ctx.user_agent.as_deref(),
-        )
-        .await
-        .map_err(|e| internal_error("creating session after SAML ACS", e))?;
-    let _ = state
-        .provider
-        .oidc
-        .set_session_authentication(
-            session.session_id,
-            now,
-            &["fed".to_string(), "saml".to_string()],
-        )
-        .await;
+    let session = crate::auth::routes::start_oidc_session(
+        &state,
+        user_id,
+        org_id,
+        &ctx,
+        now,
+        &[AMR_FEDERATED.to_string(), "saml".to_string()],
+    )
+    .await?;
 
     audit_saml(
         &state,
@@ -586,9 +610,12 @@ pub async fn sp_acs(
         .unwrap_or("/");
 
     let mut response = StatusCode::SEE_OTHER.into_response();
+    response
+        .headers_mut()
+        .append(header::SET_COOKIE, session.cookie);
     response.headers_mut().append(
         header::SET_COOKIE,
-        session_cookie(&settings.auth, session.session_id),
+        federated::clear_binding_cookie(FederatedFlow::Saml, in_response_to, secure),
     );
     if let Ok(loc) = HeaderValue::from_str(redirect_target) {
         response.headers_mut().insert(header::LOCATION, loc);

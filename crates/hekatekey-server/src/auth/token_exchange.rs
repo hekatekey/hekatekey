@@ -76,7 +76,8 @@ use hekatekey_identity::delegation::{
     NarrowingError, RequestedTokenType,
 };
 use hekatekey_identity::refresh::{
-    hash_refresh_token, is_refresh_token_active, looks_like_refresh_token,
+    hash_refresh_token, is_family_live, is_refresh_token_active, looks_like_refresh_token,
+    RefreshFamily,
 };
 use hekatekey_identity::role::Role;
 use hekatekey_identity::token::{
@@ -595,19 +596,7 @@ async fn delegate(
             .map_err(|e| OAuthError::server("listing resources", e.message()))?,
     )
     .map_err(narrowing_error)?;
-    let default = config.audience();
-    for aud in &audiences {
-        let allowed = if *aud == default {
-            agent.allowed_resources.is_empty()
-        } else {
-            agent.allows_resource(aud)
-        };
-        if !allowed {
-            return Err(OAuthError::invalid_target(format!(
-                "this agent may not get tokens for `{aud}`"
-            )));
-        }
-    }
+    refuse_other_resources(config, agent, &audiences)?;
     let ttl = ttl_within(config, subject, None)?;
     Ok(Outcome {
         mode: "delegation",
@@ -622,6 +611,29 @@ async fn delegate(
             authorization_details: None,
         },
     })
+}
+
+/// An agent gets tokens only for the resources it is allowed
+/// (`allowedResources`), or for the deployment itself when it lists none.
+fn refuse_other_resources(
+    config: &TokenConfig,
+    agent: &Agent,
+    audiences: &[String],
+) -> Result<(), OAuthError> {
+    let default = config.audience();
+    for aud in audiences {
+        let allowed = if *aud == default {
+            agent.allowed_resources.is_empty()
+        } else {
+            agent.allows_resource(aud)
+        };
+        if !allowed {
+            return Err(OAuthError::invalid_target(format!(
+                "this agent may not get tokens for `{aud}`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 async fn downscope(
@@ -648,7 +660,9 @@ async fn downscope(
             .map_err(|e| OAuthError::server("listing resources", e.message()))?,
     )
     .map_err(narrowing_error)?;
-    let _ = auth;
+    if let Some(agent) = agent_of(client) {
+        refuse_other_resources(config, agent, &audiences)?;
+    }
     let ttl = ttl_within(config, subject, None)?;
     // The chain's current agent, if any, is still the one acting.
     let agent_id = subject
@@ -780,6 +794,9 @@ async fn impersonate(
 
 // ── reading subject and actor tokens ─────────────────────────────────────
 
+/// The ID token claim naming the grant (the refresh family) it came from.
+pub(crate) const GRANT_ID_CLAIM: &str = "grant_id";
+
 async fn subject_facts(
     auth: &HekatekeyState,
     config: &TokenConfig,
@@ -862,55 +879,78 @@ async fn refresh_token_facts(
     if !is_refresh_token_active(&family, &record, status.session_active, Utc::now()) {
         return Err(invalid_subject("the refresh token is not active"));
     }
+    let expires = record.idle_expires_at.min(family.absolute_expires_at);
+    family_facts(auth, config, family, expires.timestamp()).await
+}
+
+/// What a grant allows: never more than the user consented to and their role
+/// still holds, for the client it was issued to, through the agent it was
+/// delegated to (if any), and only while it lives.
+async fn family_facts(
+    auth: &HekatekeyState,
+    config: &TokenConfig,
+    family: RefreshFamily,
+    exp: i64,
+) -> Result<TokenFacts, OAuthError> {
     let role = member_in_good_standing(auth, family.org_id, family.user_id)
         .await
         .map_err(|_| OAuthError::server("checking membership", "membership check failed"))?
-        .ok_or_else(|| invalid_subject("the user is no longer a member"))?;
+        .ok_or_else(|| invalid_subject("the user is not a member in good standing"))?;
     let scopes = family.scopes.intersect(
         &role_scopes(auth, family.org_id, role)
             .await
             .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?,
     );
-    let cnf_jkt = auth
-        .dpop
-        .bindings()
+    let context = family.context.as_ref();
+    let act = match context.and_then(|context| context.agent_id) {
+        Some(agent_id) => {
+            live_agent(auth, family.org_id, agent_id)
+                .await
+                .map_err(|_| OAuthError::server("agent lookup", "agent lookup failed"))?
+                .ok_or_else(|| invalid_subject("the agent it was granted to is not active"))?;
+            Some(DelegationChain::extend(&agent_id.to_string(), TokenSubjectKind::Agent, None).act)
+        }
+        None => None,
+    };
+    // The audience of the grant's own access tokens.
+    let mut audiences = context.map_or_else(Vec::new, |context| context.resources.clone());
+    if (audiences.is_empty()
+        || context.is_some_and(|context| context.openid && context.agent_id.is_none()))
+        && !audiences.contains(&config.audience())
+    {
+        audiences.push(config.audience());
+    }
+    let bindings = auth.dpop.bindings();
+    let cnf_jkt = bindings
         .family_jkt(family.family_id)
         .await
-        .map_err(|e| OAuthError::server("reading a refresh token", e))?;
-    let cnf_x5t = auth
-        .dpop
-        .bindings()
+        .map_err(|e| OAuthError::server("reading a grant", e))?;
+    let cnf_x5t = bindings
         .family_x5t(family.family_id)
         .await
-        .map_err(|e| OAuthError::server("reading a refresh token", e))?;
+        .map_err(|e| OAuthError::server("reading a grant", e))?;
     Ok(TokenFacts {
         kind: TokenSubjectKind::User,
         sub: family.user_id,
         org_id: family.org_id,
         scopes,
-        client_id: FIRST_PARTY_CLIENT_ID.to_string(),
-        aud: Audience::One(config.audience()),
-        act: None,
+        authorization_details: context.and_then(|context| context.authorization_details.clone()),
+        client_id: family.client_id,
+        aud: audience_of(audiences),
+        act,
         may_act: None,
         cnf_jkt,
         cnf_x5t,
         family_id: Some(family.family_id),
         jti: None,
-        exp: record
-            .idle_expires_at
-            .min(family.absolute_expires_at)
-            .timestamp(),
+        exp,
         role: Some(role),
-        authorization_details: family
-            .context
-            .as_ref()
-            .and_then(|context| context.authorization_details.clone()),
     })
 }
 
 /// An ID token (or other non-access-token JWT) this deployment signed,
-/// issued to the requesting client, naming a member of an organization in
-/// its `org_id` claim.
+/// issued to the requesting client. It stands for the grant it came from
+/// (its `grant_id` claim), and for no more than that grant.
 async fn id_token_facts(
     auth: &HekatekeyState,
     config: &TokenConfig,
@@ -944,40 +984,25 @@ async fn id_token_facts(
             "the ID token was not issued to this client",
         ));
     }
-    let sub = claims
-        .get("sub")
+    let grant_id = claims
+        .get(GRANT_ID_CLAIM)
         .and_then(Value::as_str)
         .and_then(|s| Uuid::parse_str(s).ok())
-        .ok_or_else(|| invalid_subject("sub is not a user of this server"))?;
-    let org_id = claims
-        .get("org_id")
-        .and_then(Value::as_str)
-        .and_then(|s| Uuid::parse_str(s).ok())
-        .ok_or_else(|| invalid_subject("the ID token names no organization (org_id)"))?;
-    let role = member_in_good_standing(auth, org_id, sub)
+        .ok_or_else(|| invalid_subject("the ID token names no grant (grant_id)"))?;
+    let status = auth
+        .tokens
+        .refresh_store()
+        .family_status(grant_id)
         .await
-        .map_err(|_| OAuthError::server("checking membership", "membership check failed"))?
-        .ok_or_else(|| invalid_subject("the user is not a member in good standing"))?;
-    let scopes = role_scopes(auth, org_id, role)
-        .await
-        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
-    Ok(TokenFacts {
-        kind: TokenSubjectKind::User,
-        sub,
-        org_id,
-        scopes,
-        client_id: client_id.to_string(),
-        aud: Audience::One(config.audience()),
-        act: None,
-        may_act: None,
-        cnf_jkt: None,
-        cnf_x5t: None,
-        family_id: None,
-        jti: None,
-        exp: claims.get("exp").and_then(Value::as_i64).unwrap_or(0),
-        role: Some(role),
-        authorization_details: None,
-    })
+        .map_err(|e| OAuthError::server("reading a grant", e))?
+        .ok_or_else(|| invalid_subject("the grant it came from is gone"))?;
+    if !is_family_live(&status.family, status.session_active, Utc::now())
+        || status.family.client_id != client_id
+    {
+        return Err(invalid_subject("the grant it came from has ended"));
+    }
+    let exp = claims.get("exp").and_then(Value::as_i64).unwrap_or(0);
+    family_facts(auth, config, status.family, exp).await
 }
 
 /// Verify a JWT this deployment signed that is NOT an access token (an ID

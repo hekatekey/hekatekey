@@ -264,6 +264,8 @@ pub(super) struct Identity {
     amr: Vec<String>,
     /// Authenticated in this interaction (vs. an existing session).
     fresh: bool,
+    /// The only organization a federated sign-in holds in.
+    federated_org: Option<Uuid>,
 }
 
 pub(super) fn error(flow: &Flow, error: &'static str, description: &str) -> Rejection {
@@ -361,6 +363,7 @@ pub(crate) async fn advance(
             auth_time: done.auth_time,
             amr: done.amr,
             fresh: true,
+            federated_org: done.federated_org,
         }
     } else if flow
         .interaction
@@ -381,6 +384,8 @@ pub(crate) async fn advance(
                 auth_time: session.auth_time,
                 amr: session.amr.clone(),
                 fresh: false,
+                federated_org: crate::auth::federated::is_federated(&session.amr)
+                    .then_some(session.org_id),
             },
             None if prompt_none => {
                 return Err(error(flow, "login_required", "the user is not signed in"))
@@ -425,6 +430,9 @@ pub(crate) async fn advance(
         .org_id
         .filter(|_| !flow.policy.all_organizations);
     let mut choices = eligible_organizations(state, identity.user_id, only_org).await?;
+    if let Some(org) = identity.federated_org {
+        choices.retain(|choice| choice.id == org);
+    }
     if choices.is_empty() {
         return Err(error(
             flow,
@@ -502,6 +510,9 @@ pub(crate) async fn advance(
     // Keycloak's application-initiated action, before consent
     // (`AuthenticationManager.nextRequiredAction`): its page, until the
     // interaction recorded an outcome.
+    if identity.federated_org.is_some() {
+        crate::ui::required_action::refuse_credential_change(state, flow).await?;
+    }
     if let Some(step) =
         crate::ui::required_action::pending(flow, identity.user_id, org_id, session_id)
     {

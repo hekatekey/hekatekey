@@ -468,10 +468,14 @@ struct Target<'a> {
     container: &'a Container,
 }
 
-async fn direct(state: &HekatekeyState, holder: RoleHolder) -> KcResult<Vec<RoleRow>> {
+async fn direct(
+    state: &HekatekeyState,
+    realm: &Realm,
+    holder: RoleHolder,
+) -> KcResult<Vec<RoleRow>> {
     state
         .keycloak()
-        .held_roles(holder)
+        .held_roles(realm.org_id, holder)
         .await
         .map_err(db("reading role mappings"))
 }
@@ -569,7 +573,7 @@ async fn effective_stored(
     realm: &Realm,
     user_id: Uuid,
 ) -> KcResult<HashSet<Uuid>> {
-    let mut ids: Vec<Uuid> = direct(state, RoleHolder::User(user_id))
+    let mut ids: Vec<Uuid> = direct(state, realm, RoleHolder::User(user_id))
         .await?
         .into_iter()
         .map(|r| r.role_id)
@@ -582,7 +586,7 @@ async fn effective_stored(
     for group in groups {
         for id in group_chain(state, realm, group.group_id).await? {
             ids.extend(
-                direct(state, RoleHolder::Group(id))
+                direct(state, realm, RoleHolder::Group(id))
                     .await?
                     .into_iter()
                     .map(|r| r.role_id),
@@ -628,7 +632,7 @@ async fn holder_mappings(
         ));
     }
     roles.extend(
-        direct(state, holder)
+        direct(state, realm, holder)
             .await?
             .into_iter()
             .filter(|r| r.client_id.as_deref() == container.client_id())
@@ -647,7 +651,7 @@ async fn all_mappings(
     let mut result = json!({ "realmMappings": render(state, realm, &realm_roles).await? });
     let clients = org_clients(state, realm).await?;
     let ids = ClientIds::load(state, realm).await?;
-    let stored = direct(state, holder).await?;
+    let stored = direct(state, realm, holder).await?;
     let mut by_client: BTreeMap<String, Value> = BTreeMap::new();
     for client in clients {
         let rows: Vec<AnyRole> = stored
@@ -681,7 +685,7 @@ pub(super) async fn group_role_view(
     realm: &Realm,
     group_id: Uuid,
 ) -> KcResult<(Value, Value)> {
-    let rows = direct(state, RoleHolder::Group(group_id)).await?;
+    let rows = direct(state, realm, RoleHolder::Group(group_id)).await?;
     let realm_roles: Vec<&str> = rows
         .iter()
         .filter(|r| r.client_id.is_none())

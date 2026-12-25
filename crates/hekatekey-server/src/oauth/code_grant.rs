@@ -579,7 +579,9 @@ async fn issue(
         Some((first, rest)) => (first.clone(), rest.to_vec()),
         None => (config.audience(), Vec::new()),
     };
-    if context.openid && audience != config.audience() {
+    // UserInfo needs the deployment's audience; an agent gets only the
+    // resources it was granted.
+    if context.openid && context.agent_id.is_none() && audience != config.audience() {
         more.push(config.audience());
     }
     let grant = AccessTokenGrant {
@@ -728,9 +730,13 @@ pub(crate) async fn id_token_with(
         );
     }
     // The organization the grant acts in (a Hekatekey claim, as in access
-    // tokens): what token exchange needs to accept this ID token as a
-    // subject token.
+    // tokens), and the grant itself: what token exchange needs to accept
+    // this ID token as a subject token.
     extra.insert("org_id".into(), Value::String(family.org_id.to_string()));
+    extra.insert(
+        crate::auth::token_exchange::GRANT_ID_CLAIM.into(),
+        Value::String(family.family_id.to_string()),
+    );
     extra.extend(more);
     if let Some(realm) = crate::keycloak::current() {
         let scopes: Vec<String> = hekatekey_identity::token::scope_string(&family.scopes)

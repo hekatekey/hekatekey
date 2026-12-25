@@ -54,6 +54,10 @@ pub struct Authenticated {
     pub user_id: Uuid,
     pub auth_time: DateTime<Utc>,
     pub amr: Vec<String>,
+    /// The organization whose identity provider vouched for the user, and
+    /// the only one this sign-in holds in. `None` for a direct sign-in.
+    #[serde(default)]
+    pub federated_org: Option<Uuid>,
 }
 
 /// A password that checked out, waiting for the second factor.

@@ -10,6 +10,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
+use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::session::{Session, SessionStore};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -75,7 +76,7 @@ impl SessionStore for PgSessionStore {
         session_from_row(&row)
     }
 
-    #[tracing::instrument(skip(self), fields(%session_id))]
+    #[tracing::instrument(skip(self, session_id))]
     async fn get_session(&self, session_id: Uuid) -> Result<Session, Error> {
         let row = sqlx::query(
             "SELECT session_id, user_id, org_id, created_at, last_seen_at, expires_at, \
@@ -86,12 +87,12 @@ impl SessionStore for PgSessionStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?
-        .ok_or_else(|| Error::not_found("Session", session_id.to_string()))?;
+        .ok_or_else(|| Error::not_found("Session", session_ref(session_id).to_string()))?;
 
         session_from_row(&row)
     }
 
-    #[tracing::instrument(skip(self), fields(%session_id))]
+    #[tracing::instrument(skip(self, session_id))]
     async fn touch_session(&self, session_id: Uuid) -> Result<(), Error> {
         let result =
             sqlx::query("UPDATE hekatekey_sessions SET last_seen_at = now() WHERE session_id = $1")
@@ -100,12 +101,15 @@ impl SessionStore for PgSessionStore {
                 .await
                 .map_err(db_err)?;
         if result.rows_affected() == 0 {
-            return Err(Error::not_found("Session", session_id.to_string()));
+            return Err(Error::not_found(
+                "Session",
+                session_ref(session_id).to_string(),
+            ));
         }
         Ok(())
     }
 
-    #[tracing::instrument(skip(self), fields(%session_id))]
+    #[tracing::instrument(skip(self, session_id))]
     async fn revoke_session(&self, session_id: Uuid) -> Result<(), Error> {
         // COALESCE keeps revoked_at at its FIRST value if this is called
         // twice — a revoked session's revocation timestamp never moves.
@@ -119,7 +123,10 @@ impl SessionStore for PgSessionStore {
         .await
         .map_err(db_err)?;
         if result.rows_affected() == 0 {
-            return Err(Error::not_found("Session", session_id.to_string()));
+            return Err(Error::not_found(
+                "Session",
+                session_ref(session_id).to_string(),
+            ));
         }
         Ok(())
     }

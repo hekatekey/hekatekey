@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
 use x509_cert::der::Decode as _;
 
-use super::c14n::{canonicalize_exclusive, parse_xml_strict, validate_unique_ids};
+use super::c14n::{canonicalize_exclusive, element_text, parse_xml_strict, validate_unique_ids};
 use super::{
     SamlError, ALG_DIGEST_SHA256, ALG_ECDSA_SHA256, ALG_EXC_C14N, ALG_EXC_C14N_COMMENTS,
     ALG_RSA_SHA256, NS_DS, NS_EC, TRANSFORM_ENVELOPED_SIGNATURE,
@@ -589,7 +589,7 @@ pub fn verify_enveloped_signature(
     }
     let digest_val_node = direct_child(reference, NS_DS, "DigestValue")
         .ok_or_else(|| SamlError::InvalidSignature("missing ds:DigestValue".into()))?;
-    let expected_digest = decode_xml_base64(digest_val_node.text().unwrap_or(""))
+    let expected_digest = decode_xml_base64(&element_text(digest_val_node).unwrap_or_default())
         .map_err(|_| SamlError::InvalidSignature("invalid base64 in ds:DigestValue".into()))?;
 
     let ref_inc_refs: Vec<&str> = ref_inclusive.iter().map(String::as_str).collect();
@@ -612,7 +612,7 @@ pub fn verify_enveloped_signature(
     // 8. Canonicalize <ds:SignedInfo> and verify <ds:SignatureValue> against the trusted key.
     let si_inc_refs: Vec<&str> = si_inclusive.iter().map(String::as_str).collect();
     let canonical_si = canonicalize_exclusive(signed_info, None, &si_inc_refs);
-    let sig_bytes = decode_xml_base64(sig_value_node.text().unwrap_or(""))
+    let sig_bytes = decode_xml_base64(&element_text(sig_value_node).unwrap_or_default())
         .map_err(|_| SamlError::InvalidSignature("invalid base64 in ds:SignatureValue".into()))?;
 
     trusted_key.verify(sig_alg, canonical_si.as_bytes(), &sig_bytes)

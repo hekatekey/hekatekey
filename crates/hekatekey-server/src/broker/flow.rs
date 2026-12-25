@@ -28,6 +28,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{resolve_org_id, BROKER_FETCH_LIMITS};
+use crate::auth::federated::{self, FederatedFlow, AMR_FEDERATED};
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::oauth::authorize;
 use crate::oauth::interaction::{self, Authenticated};
@@ -191,7 +192,16 @@ pub async fn broker_login(
     )
     .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
 
-    Ok(crate::oauth::see_other(&authorize_url))
+    let secure = state.global_settings().await?.auth.secure_cookies;
+    Ok(interaction::with_cookies(
+        crate::oauth::see_other(&authorize_url),
+        vec![federated::binding_cookie(
+            FederatedFlow::Oidc,
+            &generated.state,
+            Duration::seconds(DEFAULT_BROKER_STATE_TTL_SECONDS),
+            secure,
+        )],
+    ))
 }
 
 /// Complete an upstream OIDC brokered sign-in: atomically consumes the
@@ -271,6 +281,15 @@ pub async fn broker_callback(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "missing state parameter"))?;
+
+    let secure = state.global_settings().await?.auth.secure_cookies;
+    if !federated::started_here(&headers, FederatedFlow::Oidc, raw_state, secure) {
+        record_failure(&state, &client_ctx, org_id, &provider, "other_browser").await;
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "this sign-in was not started in this browser; start it again",
+        ));
+    }
 
     // 1. Atomically consume single-use state (rejects unknown, expired, and replays).
     let now = Utc::now();
@@ -424,7 +443,7 @@ pub async fn broker_callback(
                         .orgs
                         .get_membership(org_id, user.user_id)
                         .await
-                        .is_ok();
+                        .is_ok_and(|m| m.status == MemberStatus::Active);
                     Some(ExistingUserMatch {
                         user_id: user.user_id,
                         is_member_of_org,
@@ -469,18 +488,8 @@ pub async fn broker_callback(
 
     let (user_id, resolution_label) = match resolution {
         AccountResolution::ExistingLinked { user_id } => (user_id, "existing_link"),
-        AccountResolution::LinkExistingUser {
-            user_id,
-            add_membership,
-        } => {
+        AccountResolution::LinkExistingUser { user_id } => {
             crate::auth::admin_routes::refuse_disabled_account(&state, user_id).await?;
-            if add_membership {
-                state
-                    .orgs
-                    .add_member(org_id, user_id, Role::Member, MemberStatus::Active)
-                    .await
-                    .map_err(|e| internal_error("adding linked user to organization", e))?;
-            }
             state
                 .storage
                 .broker_identities
@@ -512,22 +521,16 @@ pub async fn broker_callback(
         AccountResolution::ProvisionNewUser {
             email,
             display_name,
-            email_verified,
         } => {
+            // The account's email stays unverified: only this organization's
+            // identity provider vouches for it, and every client would see it.
+
             let new_user_id = Uuid::now_v7();
             state
                 .orgs
                 .upsert_user(new_user_id, &email, display_name.as_deref())
                 .await
                 .map_err(|e| internal_error("JIT-provisioning user", e))?;
-            if email_verified {
-                state
-                    .provider
-                    .oidc
-                    .set_email_verified(new_user_id, true)
-                    .await
-                    .map_err(|e| internal_error("marking provisioned email verified", e))?;
-            }
             state
                 .orgs
                 .add_member(org_id, new_user_id, Role::Member, MemberStatus::Active)
@@ -564,7 +567,14 @@ pub async fn broker_callback(
     };
 
     // 6. Verify account and organization standing before starting a session.
-    if crate::auth::admin_routes::access_blocked(&state, Some(user_id), org_id).await? {
+    let active_member = state
+        .orgs
+        .get_membership(org_id, user_id)
+        .await
+        .is_ok_and(|m| m.status == MemberStatus::Active);
+    if !active_member
+        || crate::auth::admin_routes::access_blocked(&state, Some(user_id), org_id).await?
+    {
         record_failure(&state, &client_ctx, org_id, &provider, "account_blocked").await;
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -572,8 +582,24 @@ pub async fn broker_callback(
         ));
     }
 
+    // The authorization request this sign-in was for must still be this
+    // browser's before a session starts.
+    let interaction = match broker_state.interaction_id {
+        Some(id) => Some(
+            interaction::load(&state, id, &headers)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "the sign-in request has expired: start again from the application",
+                    )
+                })?,
+        ),
+        None => None,
+    };
+
     let auth_time = Utc::now();
-    let amr = vec!["fed".to_string()];
+    let amr = vec![AMR_FEDERATED.to_string()];
     let session = crate::auth::routes::start_oidc_session(
         &state,
         user_id,
@@ -601,28 +627,31 @@ pub async fn broker_callback(
     crate::ssf::events::session_established(&state, user_id, org_id, session.session_id, None)
         .await;
 
-    // 7. Resume pending OAuth interaction if one started this broker login,
-    //    otherwise redirect to `return_to` (or `/`) carrying the session cookie.
-    if let Some(interaction_id) = broker_state.interaction_id {
-        if let Some(mut interaction) = interaction::load(&state, interaction_id, &headers).await? {
-            interaction.state.authenticated = Some(Authenticated {
-                user_id,
-                auth_time,
-                amr,
-            });
-            interaction.state.organization_id = Some(org_id);
-            interaction.state.session_id = Some(session.session_id);
-            interaction.state.pending_second_factor = None;
-            interaction::save(&state, &interaction).await?;
-            let response =
-                authorize::run_interaction(&state, &headers, &client_ctx, interaction).await;
-            return Ok(interaction::with_cookies(response, vec![session.cookie]));
-        }
+    let cookies = vec![
+        session.cookie,
+        federated::clear_binding_cookie(FederatedFlow::Oidc, raw_state, secure),
+    ];
+
+    // 7. Resume the OAuth interaction that started this broker login, or
+    //    redirect to `return_to` (or `/`), carrying the session cookie.
+    if let Some(mut interaction) = interaction {
+        interaction.state.authenticated = Some(Authenticated {
+            user_id,
+            auth_time,
+            amr,
+            federated_org: Some(org_id),
+        });
+        interaction.state.organization_id = Some(org_id);
+        interaction.state.session_id = Some(session.session_id);
+        interaction.state.pending_second_factor = None;
+        interaction::save(&state, &interaction).await?;
+        let response = authorize::run_interaction(&state, &headers, &client_ctx, interaction).await;
+        return Ok(interaction::with_cookies(response, cookies));
     }
 
     let target = broker_state.return_to.as_deref().unwrap_or("/");
     let response = crate::oauth::see_other(target);
-    Ok(interaction::with_cookies(response, vec![session.cookie]))
+    Ok(interaction::with_cookies(response, cookies))
 }
 
 async fn verify_upstream_identity(

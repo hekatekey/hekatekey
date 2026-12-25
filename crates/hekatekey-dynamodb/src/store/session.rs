@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use hekatekey_core::Error;
+use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::session::{is_session_active, Session, SessionStore};
 use uuid::Uuid;
 
@@ -219,7 +220,7 @@ pub(crate) async fn stamp_revoked(table: &Table, scope: Scope) -> Result<u64, Er
 }
 
 fn no_session(session_id: Uuid) -> Error {
-    Error::not_found("Session", session_id.to_string())
+    Error::not_found("Session", session_ref(session_id).to_string())
 }
 
 #[async_trait]

@@ -244,7 +244,11 @@ pub trait KeycloakStore: Send + Sync {
     async fn remove_composite(&self, parent: Uuid, child: Uuid) -> Result<(), Error>;
 
     /// The roles mapped to `holder` directly, by name.
-    async fn held_roles(&self, holder: RoleHolder) -> Result<Vec<KeycloakRole>, Error>;
+    async fn held_roles(
+        &self,
+        org_id: Uuid,
+        holder: RoleHolder,
+    ) -> Result<Vec<KeycloakRole>, Error>;
 
     /// Map (`mapped`) a role to `holder`, or remove the mapping. Repeating
     /// either changes nothing.

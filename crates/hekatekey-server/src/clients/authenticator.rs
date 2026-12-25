@@ -703,7 +703,7 @@ async fn verify_assertion(
     let jti = verified
         .jti
         .ok_or_else(|| invalid("client assertion: the jti claim is required".into()))?;
-    let expires = DateTime::from_timestamp(verified.exp, 0).unwrap_or(now);
+    let expires = rules.time.accepted_until(verified.exp);
     let first_use = state
         .oauth
         .replay

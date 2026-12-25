@@ -914,7 +914,13 @@ pub async fn me(
     State(state): State<HekatekeyState>,
     user: CurrentUser,
 ) -> Result<Json<MeResponse>, ApiError> {
-    Ok(Json(me_response(&state, user.user_id, user.org_id).await?))
+    let mut me = me_response(&state, user.user_id, user.org_id).await?;
+    // The other organizations are not this identity provider's business.
+    if super::federated::is_federated_session(&state, user.session_id).await? {
+        me.organizations
+            .retain(|organization| organization.organization_id == user.org_id);
+    }
+    Ok(Json(me))
 }
 
 /// Act in another of the user's organizations: ends this session and starts
@@ -935,6 +941,7 @@ pub async fn switch_organization(
     user: CurrentUser,
     Json(body): Json<SwitchOrganizationRequest>,
 ) -> Result<Response, ApiError> {
+    super::federated::require_direct_sign_in(&state, &user).await?;
     let auth = &state;
     let member = auth
         .orgs
@@ -1117,6 +1124,7 @@ pub async fn create_organization(
     user: CurrentUser,
     Json(body): Json<CreateOrganizationRequest>,
 ) -> Result<Response, ApiError> {
+    super::federated::require_direct_sign_in(&state, &user).await?;
     let auth = &state;
     let name = validate_name(&body.name, "organization name")?;
     let organization = auth
@@ -1334,6 +1342,7 @@ pub async fn leave_organization(
     client: ClientContext,
     user: CurrentUser,
 ) -> Result<Response, ApiError> {
+    let federated = super::federated::is_federated_session(&state, user.session_id).await?;
     let auth = &state;
     let membership = membership_of(auth, user.org_id, user.user_id).await?;
     let owners = active_owner_count(auth, user.org_id).await?;
@@ -1364,7 +1373,12 @@ pub async fn leave_organization(
         "Left the organization",
     )
     .await;
-    let remaining = active_organizations(auth, user.user_id).await?;
+    // A federated session ends with the membership it was for.
+    let remaining = if federated {
+        Vec::new()
+    } else {
+        active_organizations(auth, user.user_id).await?
+    };
     let Some(next) = remaining.first() else {
         let mut response = StatusCode::NO_CONTENT.into_response();
         response.headers_mut().append(
@@ -1615,6 +1629,9 @@ pub async fn accept_invitation(
 ) -> Result<Response, ApiError> {
     let auth = &state;
     require_same_origin(&headers)?;
+    if let Some(current) = &signed_in {
+        super::federated::require_direct_sign_in(&state, current).await?;
+    }
     let body = body.map(|Json(body)| body).unwrap_or_default();
     let invitation = invitation_for_token(auth, &token).await?;
     if invitation_state(&invitation, Utc::now()) != InvitationState::Pending {

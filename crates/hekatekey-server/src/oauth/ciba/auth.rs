@@ -176,7 +176,7 @@ pub(super) async fn verify_signed_request(
     }
     let jti = string_claim(&claims, "jti").map_err(|e| invalid(e.to_string()))?;
     let until = exp
-        .and_then(|exp| chrono::DateTime::from_timestamp(exp, 0))
+        .and_then(|exp| chrono::DateTime::from_timestamp(exp.saturating_add(leeway) + 1, 0))
         .unwrap_or(now + Duration::hours(1));
     let first_use = state
         .oauth

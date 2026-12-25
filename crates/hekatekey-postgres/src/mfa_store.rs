@@ -205,6 +205,17 @@ impl MfaStore for PgMfaStore {
         let plaintext_codes: Vec<String> = (0..count)
             .map(|_| generate_backup_code_plaintext())
             .collect();
+        // Argon2id is slow on purpose: off the async threads, and before the
+        // transaction opens.
+        let to_hash = plaintext_codes.clone();
+        let hashes = tokio::task::spawn_blocking(move || {
+            to_hash
+                .iter()
+                .map(|code| hash_backup_code(code))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .await
+        .map_err(|e| Error::Internal(e.to_string()))??;
 
         let mut tx = self.pool.begin().await.map_err(db_err)?;
 
@@ -216,15 +227,14 @@ impl MfaStore for PgMfaStore {
             .await
             .map_err(db_err)?;
 
-        for plaintext in &plaintext_codes {
-            let code_hash = hash_backup_code(plaintext)?;
+        for code_hash in &hashes {
             sqlx::query(
                 "INSERT INTO hekatekey_mfa_backup_codes (code_id, user_id, code_hash) \
                  VALUES ($1, $2, $3)",
             )
             .bind(Uuid::now_v7())
             .bind(user_id)
-            .bind(&code_hash)
+            .bind(code_hash)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
@@ -252,7 +262,13 @@ impl MfaStore for PgMfaStore {
         // was last called with), so this stays cheap.
         for row in rows {
             let code_hash: String = row.try_get("code_hash").map_err(db_err)?;
-            if !verify_backup_code_hash(code, &code_hash) {
+            let candidate = code.to_string();
+            let matches = tokio::task::spawn_blocking(move || {
+                verify_backup_code_hash(&candidate, &code_hash)
+            })
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))?;
+            if !matches {
                 continue;
             }
             let code_id: Uuid = row.try_get("code_id").map_err(db_err)?;

@@ -129,12 +129,8 @@ async fn require_client_admin(
     user: &CurrentUser,
     org_id: Uuid,
 ) -> Result<(), ApiError> {
-    let operator = state
-        .storage
-        .admin
-        .is_platform_admin(user.user_id)
-        .await
-        .map_err(|e| internal_error("checking platform operator", e))?;
+    let operator =
+        crate::auth::federated::is_operator(state, user.user_id, user.session_id).await?;
     match authorize_admin_read(effective_admin_role(
         operator,
         user.org_id,

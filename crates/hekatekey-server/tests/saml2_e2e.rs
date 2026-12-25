@@ -194,6 +194,16 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
     )
     .unwrap();
 
+    // Only the browser that started the sign-in can finish it.
+    let elsewhere = browser_no_redirect()
+        .post(app.url("/saml/acme/okta/acs"))
+        .form(&[("SAMLResponse", built_response.base64.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(elsewhere.status().as_u16(), 400);
+    assert!(elsewhere.headers().get(SET_COOKIE).is_none());
+
     let acs_res = sp_browser
         .post(app.url("/saml/acme/okta/acs"))
         .header("Origin", "https://okta.corp.test")
@@ -226,6 +236,23 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
     assert_eq!(me["user"]["email"], "jit-user@acme.test");
     assert_eq!(me["organization"]["organizationId"], org_id);
 
+    // The session holds in this organization only.
+    for (path, body) in [
+        (
+            "/auth/switch-organization",
+            json!({ "organizationId": org_id }),
+        ),
+        ("/organizations", json!({ "name": "Mine" })),
+    ] {
+        let res = sp_browser
+            .post(app.url(path))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), 403, "{path}");
+    }
+
     // 5. Replay of the exact same SAMLResponse MUST be rejected (400)!
     let replay_res = sp_browser
         .post(app.url("/saml/acme/okta/acs"))
@@ -247,6 +274,7 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
         .json(&json!({
             "entityId": "https://legacy-sp.corp.test/metadata",
             "acsUrl": "https://legacy-sp.corp.test/saml/acs",
+            "sloUrl": "https://legacy-sp.corp.test/saml/slo",
             "signResponse": true,
             "signAssertion": true,
         }))
@@ -328,6 +356,16 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
     )
     .expect("IdP signed SAMLResponse verifies against published IdP metadata certificate");
     assert_eq!(validated_idp_assertion.name_id, "owner@acme.test");
+    // The SessionIndex is a reference, never the session cookie's value.
+    let sessions: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT session_id FROM hekatekey_sessions")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let index = validated_idp_assertion.session_index.unwrap();
+    assert!(!sessions.is_empty());
+    assert!(sessions
+        .iter()
+        .all(|session| !index.contains(&session.simple().to_string())));
     assert_eq!(
         validated_idp_assertion.email.as_deref(),
         Some("owner@acme.test")
@@ -395,6 +433,104 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
     assert!(event_types.contains(&"saml_client_created"));
     assert!(event_types.contains(&"saml_assertion_issued"));
 
+    // 11. Single Logout ends the session the request names, and no other.
+    let named = validated_kc.session_index.unwrap();
+    for (names, still_signed_in) in [
+        (String::new(), true),
+        (
+            "<samlp:SessionIndex>_another</samlp:SessionIndex>".to_string(),
+            true,
+        ),
+        (
+            format!("<samlp:SessionIndex>{named}</samlp:SessionIndex>"),
+            false,
+        ),
+    ] {
+        let request = format!(
+            "<samlp:LogoutRequest xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" \
+             xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"{}\" Version=\"2.0\">\
+             <saml:Issuer>https://legacy-sp.corp.test/metadata</saml:Issuer>\
+             <saml:NameID>owner@acme.test</saml:NameID>{names}</samlp:LogoutRequest>",
+            generate_saml_id()
+        );
+        let url = encode_redirect_binding(&app.url("/saml/acme/idp/slo"), &request, None).unwrap();
+        let response = admin.get(&url).send().await.unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let me = admin.get(app.url("/auth/me")).send().await.unwrap();
+        assert_eq!(me.status().is_success(), still_signed_in, "{names:?}");
+    }
+
     pool.close().await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn saml_provisioning_refuses_an_account_of_another_organization() {
+    let Some((pool, db)) = isolated_pool("server_saml2_accounts").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({ "issuer": ISSUER })).await;
+    signup_owner(&app, "outsider@elsewhere.test", "Elsewhere").await;
+    let (admin, org_id) = signup_owner(&app, "owner@acme.test", "Acme").await;
+    let signer = make_external_idp_signer(SigningAlgorithm::Es256, "https://idp.acme.test");
+    let created = admin
+        .post(app.url("/organizations/current/saml/providers"))
+        .json(&json!({
+            "alias": "corp",
+            "displayName": "Corp",
+            "entityId": "https://idp.acme.test",
+            "ssoUrl": "https://idp.acme.test/sso",
+            "x509CertPem": signer.cert_pem(),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status().as_u16(), 201);
+
+    let browser = browser_no_redirect();
+    let login = browser
+        .get(app.url(&format!("/saml/{org_id}/corp/login")))
+        .send()
+        .await
+        .unwrap();
+    let location = url::Url::parse(login.headers()["location"].to_str().unwrap()).unwrap();
+    let request = location
+        .query_pairs()
+        .find(|(k, _)| k == "SAMLRequest")
+        .unwrap()
+        .1
+        .into_owned();
+    let request = parse_authn_request_redirect(&request).unwrap();
+    let response = build_signed_saml_response(
+        &SamlResponseBuildParams {
+            idp_entity_id: "https://idp.acme.test",
+            sp_entity_id: &request.issuer,
+            acs_url: request.acs_url.as_deref().unwrap(),
+            in_response_to: Some(&request.id),
+            name_id: "outsider@elsewhere.test",
+            name_id_format: NAMEID_FORMAT_EMAIL,
+            session_index: "_s",
+            email: Some("outsider@elsewhere.test"),
+            given_name: None,
+            surname: None,
+            display_name: None,
+            groups: &[],
+            sign_response: true,
+            sign_assertion: true,
+            now: Utc::now(),
+            assertion_ttl: Duration::minutes(5),
+        },
+        &signer,
+    )
+    .unwrap();
+    let refused = browser
+        .post(app.url(&format!("/saml/{org_id}/corp/acs")))
+        .form(&[("SAMLResponse", response.base64.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status().as_u16(), 403);
+    assert!(refused.headers().get(SET_COOKIE).is_none());
+
     db.cleanup().await;
 }

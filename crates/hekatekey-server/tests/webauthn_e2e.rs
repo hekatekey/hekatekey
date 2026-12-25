@@ -760,6 +760,51 @@ async fn passkey_login_supports_email_hint_and_lookup_without_challenge_id() {
         .unwrap();
     assert_eq!(login_res.status().as_u16(), 200);
 
+    // With TOTP on, a passkey used without user verification is only the
+    // first factor; one that verified the user signs in by itself.
+    sqlx::query(
+        "INSERT INTO hekatekey_mfa (user_id, org_id, secret_base32, confirmed_at) \
+         SELECT user_id, org_id, 'JBSWY3DPEHPK3PXP', now() FROM hekatekey_memberships",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (flags, status) in [
+        (FLAG_USER_PRESENT, 202),
+        (FLAG_USER_PRESENT | FLAG_USER_VERIFIED, 200),
+    ] {
+        let browser = cookie_client();
+        let start: Value = browser
+            .post(app.url("/auth/passkeys/login/start"))
+            .json(&json!({ "email": "alice@example.com" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (id, cdj, ad, sig) = passkey.build_assertion(
+            &rp_id,
+            &origin,
+            start["options"]["challenge"].as_str().unwrap(),
+            0,
+            flags,
+        );
+        let finished = browser
+            .post(app.url("/auth/passkeys/login/finish"))
+            .json(&json!({
+                "id": id,
+                "clientDataJSON": cdj,
+                "authenticatorData": ad,
+                "signature": sig,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(finished.status().as_u16(), status);
+        assert_eq!(finished.headers().contains_key(SET_COOKIE), status == 200);
+    }
+
     // Keycloak required action alias `webauthn-register` parses cleanly.
     assert_eq!(
         hekatekey_server::ui::required_action::RequiredAction::parse("webauthn-register"),

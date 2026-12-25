@@ -9,6 +9,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Form;
 use chrono::{Duration, Utc};
+use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::role::MemberStatus;
 use hekatekey_identity::saml::idp::{
@@ -238,7 +239,7 @@ pub(crate) async fn serve_realm_idp_metadata(
     realm_issuer: &str,
 ) -> Response {
     let sso_url = format!("{realm_issuer}/protocol/saml");
-    match serve_idp_metadata(state, realm_issuer, &sso_url, Some(&sso_url)).await {
+    match serve_idp_metadata(state, realm_issuer, &sso_url, None).await {
         Ok(resp) => resp,
         Err(err) => err.into_response(),
     }
@@ -423,7 +424,7 @@ async fn serve_idp_sso(
     } else {
         user.email.clone()
     };
-    let session_index = format!("_{}", session_id.simple());
+    let session_index = session_index(session_id);
     let given_name = profile.as_ref().and_then(|p| p.given_name.as_deref());
     let surname = profile.as_ref().and_then(|p| p.family_name.as_deref());
     let display_name = profile
@@ -498,6 +499,12 @@ async fn serve_idp_sso(
     Ok(response)
 }
 
+/// The `SessionIndex` a Service Provider sees: a one-way reference, since the
+/// session id itself is what the session cookie holds.
+fn session_index(session_id: Uuid) -> String {
+    format!("_{}", session_ref(session_id).simple())
+}
+
 async fn serve_idp_slo(
     state: &HekatekeyState,
     org_id: Uuid,
@@ -526,13 +533,23 @@ async fn serve_idp_slo(
         )
     })?;
 
-    // Revoke caller's active session if present and belonging to this organization.
+    // End the browser's session when its SessionIndex is the one named, which
+    // only a Service Provider that signed the user in knows. Any other session
+    // stays.
+    let mut ended = false;
     if let Some(session_id) =
         cookie_value(headers, SESSION_COOKIE).and_then(|raw| Uuid::parse_str(raw).ok())
     {
         if let Ok(session) = state.sessions.get_session(session_id).await {
-            if session.org_id == org_id {
-                let _ = state.sessions.revoke_session(session_id).await;
+            if session.org_id == org_id
+                && logout_req.session_index == Some(session_index(session_id))
+            {
+                state
+                    .sessions
+                    .revoke_session(session_id)
+                    .await
+                    .map_err(|e| internal_error("ending the session", e))?;
+                ended = true;
             }
         }
     }
@@ -549,9 +566,11 @@ async fn serve_idp_slo(
     let csp = post_binding_csp(slo_url, &nonce);
 
     let mut response = (StatusCode::OK, html).into_response();
-    response
-        .headers_mut()
-        .append(header::SET_COOKIE, clear_session_cookie(&settings.auth));
+    if ended {
+        response
+            .headers_mut()
+            .append(header::SET_COOKIE, clear_session_cookie(&settings.auth));
+    }
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),

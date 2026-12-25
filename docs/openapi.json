@@ -4632,7 +4632,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "The signed-in user's active sessions, in every organization, newest\nfirst.",
+        "summary": "The signed-in user's active sessions, newest first: in every\norganization, or only the current one after a federated sign-in.",
         "operationId": "list_my_sessions",
         "responses": {
           "200": {
