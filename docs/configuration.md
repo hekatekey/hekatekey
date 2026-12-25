@@ -414,10 +414,10 @@ The passphrase cannot be recovered. Losing it means issuing no more tokens
 from the existing signing keys; re-initializing is the only way back.
 
 The seal goes through a `KeyProvider` trait (`hekatekey_identity::seal`).
-Both the Argon2id passphrase provider (`PassphraseKeyProvider`) and the
-post-quantum hybrid ML-KEM-768 + Argon2id provider
-(`HybridMlKem768KeyProvider`, FIPS 203) are built in; a cloud KMS provider
-can store a KMS-wrapped root key in the same row.
+The `hekatekey` binary uses the Argon2id passphrase provider
+(`PassphraseKeyProvider`). The post-quantum hybrid ML-KEM-768 + Argon2id
+provider (`HybridMlKem768KeyProvider`, FIPS 203) is available to programs
+that use the library; the binary has no option for it yet.
 
 ## Per-API-key token settings
 
@@ -432,7 +432,7 @@ Owners and admins set, per API key, with
 ## Not configurable yet
 
 - An SMTP (or other) mailer — plug one in through the library.
-- A KMS key provider.
+- A KMS or Vault key provider, or the hybrid ML-KEM-768 one.
 - Rotating the root key or changing the unseal passphrase.
 - Per-organization lockout, password policy or MFA enforcement.
 - Encrypted request objects, ID tokens or UserInfo responses (JWE).

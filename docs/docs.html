@@ -291,7 +291,7 @@ dialog.search-dialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filte
     <section class="doc-section" id="overview">
       <div class="doc-kicker" data-doc-s="overview_k">HekateKey v0.2.0</div>
       <h1><span data-doc-s="overview_h">Overview &amp; Architectural Guarantees</span> <a class="anchor-link" href="#overview">#</a></h1>
-      <p data-doc-html="overview_p">HekateKey replaces heavy JVM identity servers and per-MAU SaaS bills with one Apache-2.0 Rust binary (<code>hekatekey</code>) over PostgreSQL: WebAuthn Passkeys, encrypted TOTP, per-org OIDC brokering, OAuth 2.1, FAPI 2.0 (815/815 OIDF), AI agent delegation, Vault/AWS KMS auto-unseal, Prometheus <code>/metrics</code>, and end-to-end NIST post-quantum crypto.</p>
+      <p data-doc-html="overview_p">HekateKey replaces heavy JVM identity servers and per-MAU SaaS bills with one Apache-2.0 Rust binary (<code>hekatekey</code>) over PostgreSQL: WebAuthn Passkeys, encrypted TOTP, per-org OIDC brokering, OAuth 2.1, FAPI 2.0 (815/815 OIDF), AI agent delegation, Prometheus <code>/metrics</code>, and end-to-end NIST post-quantum crypto.</p>
       <div class="table-wrap">
         <table>
           <thead><tr><th data-doc-s="overview_th1">Guarantee</th><th data-doc-s="overview_th2">Enforcement</th></tr></thead>
@@ -352,7 +352,7 @@ signingAlgorithm = "ML-DSA-65"</code></pre>
     <section class="doc-section" id="sealed-start">
       <div class="doc-kicker" data-doc-s="seal_k">Key Custody</div>
       <h2><span data-doc-s="seal_h">Sealed Start &amp; Unseal</span> <a class="anchor-link" href="#sealed-start">#</a></h2>
-      <p data-doc-html="seal_p">At <code>hekatekey init</code>, a random 256-bit root key is sealed via Argon2id, Hybrid ML-KEM-768 (<code>--hybrid-mlkem768</code>), HashiCorp Vault Transit (<code>[unseal.vault_transit]</code>), or AWS KMS (<code>[unseal.aws_kms]</code>). Signing keys, TOTP seeds, and OIDC broker secrets stay AES-256-GCM encrypted at rest under this root key.</p>
+      <p data-doc-html="seal_p">At <code>hekatekey init</code>, a random 256-bit root key is wrapped with AES-256-GCM under a key derived from the unseal passphrase with Argon2id. Signing keys, TOTP seeds, and OIDC broker secrets stay AES-256-GCM encrypted at rest under this root key.</p>
       <div class="callout" data-doc-html="seal_callout"><strong>Operational behavior while sealed:</strong> sign-in, sessions, API keys, OIDC discovery, <code>/.well-known/jwks.json</code>, introspection, and revocation stay available immediately. Token issuance and key rotation answer <code>503</code> until unsealed via <code>--unseal-passphrase-file</code> or <code>POST /admin/unseal</code>.</div>
     </section>
 
@@ -362,7 +362,7 @@ signingAlgorithm = "ML-DSA-65"</code></pre>
       <ul>
         <li data-doc-html="pqc_li1"><strong>TLS 1.3 Hybrid Key Exchange (<code>X25519MLKEM768</code>, FIPS 203):</strong> Native TLS termination (<code>hekatekey serve --tls-cert</code>), outbound HTTP clients (JWKS, CIMD, CIBA, SSF), SMTP (<code>lettre</code>), and PostgreSQL (<code>sqlx</code>) run exclusively on <code>rustls 0.23.49</code> + <code>aws-lc-rs</code>.</li>
         <li data-doc-html="pqc_li2"><strong>Post-Quantum Token Signing (<code>ML-DSA-65</code> / <code>ML-DSA-87</code>, FIPS 204):</strong> Native <code>SigningAlgorithm::MlDsa65</code> and <code>MlDsa87</code> emit <code>kty: "AKP"</code> JWKs with <code>pub</code> public key bytes and RFC 7638 SHA-256 thumbprints. Any private <code>priv</code> member in a public JWK set is strictly rejected.</li>
-        <li data-doc-html="pqc_li3"><strong>Hybrid Root-Key Sealing (<code>HybridMlKem768KeyProvider</code>):</strong> Domain-separated SHA-256 combiner over Argon2id output and ML-KEM-768 decapsulated shared secret before AES-256-GCM wrapping.</li>
+        <li data-doc-html="pqc_li3"><strong>Hybrid Root-Key Sealing (<code>HybridMlKem768KeyProvider</code>, library only):</strong> Domain-separated SHA-256 combiner over Argon2id output and ML-KEM-768 decapsulated shared secret before AES-256-GCM wrapping.</li>
         <li data-doc-html="pqc_li4"><strong>Zero timing-advisory legacy crypto:</strong> All RSA-2048 (<code>RS256</code>/<code>PS256</code>), P-256 (<code>ES256</code>), Ed25519 (<code>EdDSA</code>), and HMAC operations run in constant-time <code>aws-lc-rs</code>.</li>
       </ul>
     </section>

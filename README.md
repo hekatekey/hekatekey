@@ -8,7 +8,7 @@
 
 <p align="center">
   <strong>Auth, delegation, and a kill switch for AI agents — and a Keycloak-compatible, post-quantum identity server in Rust.</strong><br/>
-  Single Apache-2.0 binary over PostgreSQL: AI Agent Principals (RFC 8693, CIBA/RAR, Kill Switch), Keycloak parity, OAuth 2.1, OIDC, FAPI 2.0, SCIM 2.0, SSF/CAEP, DPoP, mTLS, ML-DSA-65/87 (FIPS 204), ML-KEM-768 hybrid sealing (FIPS 203), and TLS 1.3 PQC via AWS-LC.
+  Single Apache-2.0 binary over PostgreSQL: AI Agent Principals (RFC 8693, CIBA/RAR, Kill Switch), Keycloak parity, OAuth 2.1, OIDC, FAPI 2.0, SCIM 2.0, SSF/CAEP, DPoP, mTLS, ML-DSA-65/87 (FIPS 204), and TLS 1.3 PQC via AWS-LC.
 </p>
 
 <p align="center">
@@ -38,8 +38,9 @@
   is meant to be a configuration change, not a rewrite: see
   [docs/migrating-from-keycloak.md](https://github.com/hekatekey/hekatekey/blob/main/docs/migrating-from-keycloak.md).
 - **Post-quantum by default.** Tokens are signed with ML-DSA-65 (FIPS 204);
-  root keys are sealed with hybrid ML-KEM-768 (FIPS 203); TLS 1.3 offers
-  `X25519MLKEM768`. Classical algorithms remain available per client.
+  TLS 1.3 offers `X25519MLKEM768`; the library has a hybrid ML-KEM-768
+  (FIPS 203) provider for sealing the root key. Classical algorithms remain
+  available per client.
 - **Rust, one binary, PostgreSQL.** **0.34 s** cold start and **26–98 MiB** RAM
   under load vs Keycloak 26.8.4 (**40.4 s**, **650–1,009 MiB**), **67,183 req/s**
   JWKS (`3.9×`) — see full raw benchmarks in [docs/performance.md](https://github.com/hekatekey/hekatekey/blob/main/docs/performance.md).
@@ -60,7 +61,7 @@ Licensed under the [Apache License, Version 2.0](https://github.com/hekatekey/he
 - **Brand & Press Kit:** [https://hekatekey.dev/brand.html](https://hekatekey.dev/brand.html) ([TRADEMARK.md](https://github.com/hekatekey/hekatekey/blob/main/TRADEMARK.md))
 - **Benchmarks vs Keycloak 26.8.4:** [docs/performance.md](https://github.com/hekatekey/hekatekey/blob/main/docs/performance.md)
 - **OIDF Conformance:** 0 failures across **815** OpenID Foundation conformance suite runs (OIDC OP, Logout, FAPI 2.0, FAPI-CIBA, and SSF/CAEP)
-- **Cryptographic Stack:** `aws-lc-rs` for every JWS algorithm (ML-DSA-65/87, RSA, ECDSA, Ed25519, HMAC) and TLS 1.3 hybrid `X25519MLKEM768`; `ML-DSA-65` (FIPS 204, `kty: "AKP"`) is the default token signature; RustCrypto `ml-kem` for hybrid `ML-KEM-768` + Argon2id + AES-256-GCM root-key sealing (FIPS 203).
+- **Cryptographic Stack:** `aws-lc-rs` for every JWS algorithm (ML-DSA-65/87, RSA, ECDSA, Ed25519, HMAC) and TLS 1.3 hybrid `X25519MLKEM768`; `ML-DSA-65` (FIPS 204, `kty: "AKP"`) is the default token signature; RustCrypto `ml-kem` for the library's hybrid `ML-KEM-768` key provider (FIPS 203); the binary seals the root key with Argon2id + AES-256-GCM.
 
 ## Post-Quantum Cryptography
 
@@ -98,7 +99,8 @@ What is post-quantum in Hekatekey, and what is not:
   ML-KEM-768 shared secret and an Argon2id passphrase key combined with
   domain-separated SHA-256 before AES-256-GCM wraps the root key. Argon2
   costs read back from the stored row are bounded (1 GiB, 16 passes, 16 lanes).
-  The default `passphrase` provider is classical (Argon2id + AES-256-GCM).
+  For programs that use the library: the `hekatekey` binary seals with the
+  classical `passphrase` provider (Argon2id + AES-256-GCM).
 - **Not post-quantum:** envelope encryption of private keys at rest
   (AES-256-GCM, which is not threatened the way public-key crypto is), password
   hashing (Argon2id), HMAC secrets, and any classical algorithm a client opts into.
@@ -249,7 +251,7 @@ validated on write.
 
 The key-encryption key that protects signing keys at rest is derived from a
 random 256-bit root key generated at `init`. The database stores only the
-wrapped root key (`PassphraseKeyProvider` or `HybridMlKem768KeyProvider`), never
+wrapped root key (`PassphraseKeyProvider`), never
 plaintext material or passphrases.
 
 `hekatekey serve` starts **sealed**: sign-in, sessions, API keys, discovery,
