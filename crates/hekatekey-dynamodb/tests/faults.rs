@@ -84,6 +84,24 @@ async fn a_failed_condition_is_not_tried_again() {
     assert_eq!(requests.lock().unwrap().len(), 1);
 }
 
+/// Seen on the real service: two transactions change the same two items, and
+/// the loser is told of a conflict on one and a failed condition on the
+/// other. Only an answer without a conflict tells which rule was broken.
+#[tokio::test]
+async fn a_failed_condition_next_to_a_conflict_is_evaluated_again() {
+    let mixed = cancelled(&["TransactionConflict", "ConditionalCheckFailed"]);
+    let clear = cancelled(&["ConditionalCheckFailed", "ConditionalCheckFailed"]);
+    let (table, requests) = scripted(vec![mixed.clone(), clear]).await;
+    let error = table.commit(one_put(&table)).await.unwrap_err();
+    assert!(error.failed_at(0) && error.failed_at(1));
+    assert_eq!(requests.lock().unwrap().len(), 2);
+
+    let (table, requests) = scripted(vec![mixed]).await;
+    let error = table.commit(one_put(&table)).await.unwrap_err();
+    assert!(!error.failed_at(0) && error.failed_at(1));
+    assert_eq!(requests.lock().unwrap().len(), 8);
+}
+
 /// The response was lost, so whether it committed is unknown. The same token
 /// makes DynamoDB answer the first attempt's outcome.
 #[tokio::test]

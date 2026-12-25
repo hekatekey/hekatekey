@@ -1,0 +1,201 @@
+//! What a revocation or a deletion leaves to finish.
+//!
+//! Both take effect in one transaction: an epoch moves, or an item becomes a
+//! tombstone (`deleted_at`), which reads as absent. The same transaction
+//! writes a work item. The rest, which may cover any number of items, is
+//! done right after, in the same call; if that is interrupted,
+//! [`finish_pending`] does it later. Every job can be repeated.
+
+use chrono::Duration;
+use futures_util::{stream, StreamExt, TryStreamExt};
+use hekatekey_core::Error;
+use uuid::Uuid;
+
+use crate::item::Item;
+use crate::key::Key;
+use crate::schema::Index;
+use crate::store::session::{session_pk, stamp_revoked, user_session_key, Scope};
+use crate::store::{group, invitation, mfa, now, org_key, org_pk, time_key, user_org_key};
+use crate::table::Table;
+use crate::tx::Tx;
+
+const QUEUE: &str = "CASCADE";
+
+/// How long the call that created a job has to finish it before
+/// [`finish_pending`] takes it up.
+const GRACE: Duration = Duration::seconds(60);
+
+const CONCURRENCY: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Job {
+    DeleteOrganization(Uuid),
+    /// Organization, group.
+    DeleteGroup(Uuid, Uuid),
+    RevokeSessions(Scope),
+}
+
+impl Job {
+    fn write(self, item: Item) -> Item {
+        let (kind, org_id, other) = match self {
+            Job::DeleteOrganization(org) => ("delete_organization", Some(org), None),
+            Job::DeleteGroup(org, group) => ("delete_group", Some(org), Some(group)),
+            Job::RevokeSessions(Scope::User(user)) => ("revoke_user", None, Some(user)),
+            Job::RevokeSessions(Scope::Org(org)) => ("revoke_org", Some(org), None),
+            Job::RevokeSessions(Scope::Member(org, user)) => {
+                ("revoke_member", Some(org), Some(user))
+            }
+        };
+        item.with("job", kind)
+            .with_opt("org_id", org_id)
+            .with_opt("other_id", other)
+    }
+
+    fn read(item: &Item) -> Result<Self, Error> {
+        let org = || item.uuid("org_id");
+        let other = || item.uuid("other_id");
+        Ok(match item.str("job")? {
+            "delete_organization" => Job::DeleteOrganization(org()?),
+            "delete_group" => Job::DeleteGroup(org()?, other()?),
+            "revoke_user" => Job::RevokeSessions(Scope::User(other()?)),
+            "revoke_org" => Job::RevokeSessions(Scope::Org(org()?)),
+            "revoke_member" => Job::RevokeSessions(Scope::Member(org()?, other()?)),
+            kind => return Err(Error::Internal(format!("unknown job {kind:?}"))),
+        })
+    }
+}
+
+/// A job and its work item.
+#[derive(Clone, Debug)]
+pub(crate) struct Work {
+    key: Key,
+    job: Job,
+}
+
+/// Write `job`'s work item in `tx`.
+pub(crate) fn enqueue(table: &Table, tx: &mut Tx, job: Job) -> Work {
+    let key = Key::meta(format!("WORK#{}", Uuid::now_v7()));
+    let item = Item::new(key.clone(), "work")
+        .with(Index::Work.attributes().0, QUEUE)
+        .with(Index::Work.attributes().1, time_key(now() + GRACE));
+    tx.put(table, job.write(item), None);
+    Work { key, job }
+}
+
+/// Do the job and remove its work item. Returns how many sessions it
+/// revoked, 0 for the other jobs.
+pub(crate) async fn finish(table: &Table, work: &Work) -> Result<u64, Error> {
+    let revoked = match work.job {
+        Job::DeleteOrganization(org_id) => {
+            sweep_organization(table, org_id).await?;
+            0
+        }
+        Job::DeleteGroup(org_id, group_id) => {
+            sweep_group(table, org_id, group_id).await?;
+            0
+        }
+        Job::RevokeSessions(scope) => stamp_revoked(table, scope).await?,
+    };
+    table.delete_many(std::slice::from_ref(&work.key)).await?;
+    Ok(revoked)
+}
+
+/// [`finish`], when the caller's change stands whether or not it succeeds.
+pub(crate) async fn finish_now(table: &Table, work: &Work) {
+    if let Err(error) = finish(table, work).await {
+        tracing::warn!(%error, job = ?work.job, "left for finish_pending");
+    }
+}
+
+/// Do up to `limit` jobs whose own call did not finish them. Returns how
+/// many were done. One that fails does not keep the others from being done;
+/// its error is returned after them. Two callers at the same time are safe.
+pub async fn finish_pending(table: &Table, limit: i32) -> Result<usize, Error> {
+    let due = table
+        .query_index(Index::Work, QUEUE, &time_key(now()), limit)
+        .await?;
+    let mut done = 0;
+    let mut failure = None;
+    for (key, item) in due.iter().zip(table.get_many(&due).await?) {
+        // Gone: finished since the index was read.
+        let Some(item) = item else { continue };
+        let outcome = match Job::read(&item) {
+            Ok(job) => {
+                let key = key.clone();
+                finish(table, &Work { key, job }).await
+            }
+            Err(error) => Err(error),
+        };
+        match outcome {
+            Ok(_) => done += 1,
+            Err(error) => {
+                tracing::warn!(%error, work = %key.pk, "pending work failed");
+                failure = Some(error);
+            }
+        }
+    }
+    failure.map_or(Ok(done), Err)
+}
+
+/// Delete everything under a tombstone, and it last. Nothing is added
+/// meanwhile, since writing a child requires a live organization. The
+/// exception is a sign-in that read the organization just before: its session
+/// is not found by any read and expires, and one activity item stays.
+async fn sweep_organization(table: &Table, org_id: Uuid) -> Result<(), Error> {
+    let own = org_key(org_id);
+    let mut inside = Vec::new();
+    let mut outside = Vec::new();
+    let mut sessions = Vec::new();
+    let mut invitations = Vec::new();
+    let mut enrolled = Vec::new();
+    for item in table.query(&org_pk(org_id), "").await? {
+        let key = item.key()?;
+        if key == own {
+            continue;
+        }
+        match key.sk.split('#').next().unwrap_or_default() {
+            "MEMBER" => outside.push(user_org_key(item.uuid("user_id")?, org_id)),
+            "SESSION" => {
+                let session_id = item.uuid("session_id")?;
+                outside.push(user_session_key(item.uuid("user_id")?, session_id));
+                sessions.push(session_id);
+            }
+            "MFA" => enrolled.push(item.uuid("user_id")?),
+            "INVITE" => invitations.push(item.uuid("invitation_id")?),
+            _ => {}
+        }
+        inside.push(key);
+    }
+    outside.extend(invitation::keys(table, &invitations).await?);
+    let partitions: Vec<Vec<Key>> = stream::iter(sessions.into_iter().map(|id| async move {
+        let items = table.query(&session_pk(id), "").await?;
+        items.iter().map(Item::key).collect::<Result<Vec<_>, _>>()
+    }))
+    .buffer_unordered(CONCURRENCY)
+    .try_collect()
+    .await?;
+    outside.extend(partitions.into_iter().flatten());
+    stream::iter(enrolled.into_iter().map(Ok))
+        .try_for_each_concurrent(CONCURRENCY, |user_id| {
+            mfa::delete_enrolled_in(table, org_id, user_id)
+        })
+        .await?;
+    // The items inside lead to those outside, so they go after them.
+    table.delete_many(&outside).await?;
+    table.delete_many(&inside).await?;
+    table.delete_many(&[own]).await
+}
+
+async fn sweep_group(table: &Table, org_id: Uuid, group_id: Uuid) -> Result<(), Error> {
+    let prefix = group::group_member_prefix(group_id);
+    let mut keys = Vec::new();
+    for member in table.query(&org_pk(org_id), &prefix).await? {
+        let user_id = member.uuid("user_id")?;
+        keys.push(member.key()?);
+        keys.push(group::user_group_key(org_id, user_id, group_id));
+    }
+    table.delete_many(&keys).await?;
+    table
+        .delete_many(&[group::group_key(org_id, group_id)])
+        .await
+}

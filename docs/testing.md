@@ -10,6 +10,11 @@ Database tests create and drop their own scratch databases next to
 `hekatekey_test` and are skipped when the variable is unset. It is read by
 the tests only; the server reads no environment.
 
+Scenarios that every storage backend must pass are in
+`crates/hekatekey-storage-contract`, written against the storage traits. Each
+backend runs them from its own `tests/contract_e2e.rs`. A test that needs SQL,
+or is about how DynamoDB is used, stays with its backend.
+
 The tests of `hekatekey-dynamodb` need DynamoDB Local, and are skipped
 without it:
 
@@ -26,8 +31,11 @@ where that is acceptable (it creates and deletes tables named
 ```sh
 eval "$(aws configure export-credentials --format env)"
 AWS_REGION=us-east-1 HEKATEKEY_TEST_DYNAMODB_ENDPOINT=aws \
-  cargo test -p hekatekey-dynamodb --test table_e2e
+  cargo test -p hekatekey-dynamodb
 ```
+
+It takes about five minutes from another continent. A test that fails leaves
+its table behind.
 
 ## CLI & binary tests
 

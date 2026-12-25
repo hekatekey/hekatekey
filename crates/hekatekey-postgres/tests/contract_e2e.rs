@@ -1,0 +1,56 @@
+//! The scenarios every storage backend must pass, on PostgreSQL. Skipped when
+//! `HEKATEKEY_TEST_DATABASE_URL` is not set.
+
+use std::str::FromStr;
+
+use hekatekey_storage_contract::Stores;
+use sqlx::postgres::PgConnectOptions;
+use sqlx::ConnectOptions;
+use uuid::Uuid;
+
+struct TestDb {
+    admin_opts: PgConnectOptions,
+    db_name: String,
+}
+
+impl TestDb {
+    async fn cleanup(self) {
+        let Ok(mut admin_conn) = self.admin_opts.connect().await else {
+            return;
+        };
+        let _ = sqlx::query(&format!(
+            "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
+            self.db_name
+        ))
+        .execute(&mut admin_conn)
+        .await;
+    }
+}
+
+async fn open() -> Option<(Stores, TestDb)> {
+    let base_url = std::env::var("HEKATEKEY_TEST_DATABASE_URL").ok()?;
+    let opts = PgConnectOptions::from_str(&base_url).expect("valid HEKATEKEY_TEST_DATABASE_URL");
+    let admin_opts = opts.clone().database("postgres");
+    let db_name = format!("hekatekey_test_contract_{}", Uuid::new_v4().simple());
+    let mut admin_conn = admin_opts.clone().connect().await.expect("connect");
+    sqlx::query(&format!("CREATE DATABASE \"{db_name}\""))
+        .execute(&mut admin_conn)
+        .await
+        .expect("create scratch database");
+    let pool = hekatekey_postgres::connect_and_migrate_with_options(
+        hekatekey_postgres::PgPoolOptions::new().max_connections(10),
+        opts.database(&db_name),
+    )
+    .await
+    .expect("connect + migrate scratch database");
+    let stores = hekatekey_postgres::storage(pool).into();
+    Some((
+        stores,
+        TestDb {
+            admin_opts,
+            db_name,
+        },
+    ))
+}
+
+hekatekey_storage_contract::identity_contract!(open);

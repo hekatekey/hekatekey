@@ -1,0 +1,229 @@
+use async_trait::async_trait;
+use chrono::Utc;
+use hekatekey_core::Error;
+use hekatekey_identity::mfa::{
+    check_totp_code, generate_backup_code_plaintext, generate_totp_enrollment, hash_backup_code,
+    verify_backup_code_hash, MfaStore, TotpEnrollment,
+};
+use uuid::Uuid;
+
+use super::{live, now, org_key, org_pk, user_key, user_pk};
+use crate::item::Item;
+use crate::key::Key;
+use crate::table::Table;
+use crate::tx::{Expr, Tx};
+
+store! {
+    /// TOTP enrollments and backup codes.
+    DynamoMfaStore
+}
+
+fn mfa_key(user_id: Uuid) -> Key {
+    Key::new(user_pk(user_id), "MFA")
+}
+/// The unused backup codes, in one item apart from the secret: disabling
+/// TOTP deletes both in one transaction. At most 255 hashes of about 100
+/// bytes.
+fn codes_key(user_id: Uuid) -> Key {
+    Key::new(user_pk(user_id), "MFACODES")
+}
+
+fn no_mfa(user_id: Uuid) -> Error {
+    Error::not_found("Mfa", user_id.to_string())
+}
+
+fn invalid(message: &str) -> Error {
+    Error::Validation {
+        field: "mfa".to_string(),
+        message: message.to_string(),
+    }
+}
+
+/// In the organization the user enrolled in: deleting it deletes the
+/// enrollment, as in PostgreSQL.
+fn org_mfa_key(org_id: Uuid, user_id: Uuid) -> Key {
+    Key::new(org_pk(org_id), format!("MFA#{user_id}"))
+}
+
+/// Delete `user_id`'s second factor if it belongs to `org_id`.
+pub(crate) async fn delete_enrolled_in(
+    table: &Table,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), Error> {
+    let mut tx = Tx::new();
+    let own = Expr::new("org_id = :org").value(":org", org_id);
+    let own = tx.delete(table, mfa_key(user_id), Some(own));
+    tx.delete(table, codes_key(user_id), None);
+    match table.commit(tx).await {
+        Ok(()) => Ok(()),
+        // Disabled, or enrolled again elsewhere.
+        Err(e) if e.failed_at(own) => Ok(()),
+        Err(e) => Err(e.unexpected("delete second factor")),
+    }
+}
+
+impl DynamoMfaStore {
+    /// The user's enrollment, unless its organization is gone.
+    async fn current(&self, user_id: Uuid) -> Result<Option<Item>, Error> {
+        let Some(item) = self.table.get(mfa_key(user_id)).await? else {
+            return Ok(None);
+        };
+        let org = self.table.get(org_key(item.uuid("org_id")?)).await?;
+        Ok(live(org)?.map(|_| item))
+    }
+
+    /// The enrollment, if there is one and it is `confirmed` (or not).
+    async fn enrollment(&self, user_id: Uuid, confirmed: bool) -> Result<Option<Item>, Error> {
+        Ok(match self.current(user_id).await? {
+            Some(item) if item.opt_time("confirmed_at")?.is_some() == confirmed => Some(item),
+            _ => None,
+        })
+    }
+
+    /// The unused backup codes: they exist only with an enrollment.
+    async fn codes(&self, user_id: Uuid) -> Result<Option<Item>, Error> {
+        match self.current(user_id).await? {
+            Some(_) => self.table.get(codes_key(user_id)).await,
+            None => Ok(None),
+        }
+    }
+}
+
+#[async_trait]
+impl MfaStore for DynamoMfaStore {
+    async fn enroll_totp(&self, org_id: Uuid, user_id: Uuid) -> Result<TotpEnrollment, Error> {
+        let enrollment = generate_totp_enrollment(&user_id.to_string())?;
+        let item = Item::new(mfa_key(user_id), "mfa")
+            .with("org_id", org_id)
+            .with("secret_base32", enrollment.secret_base32.as_str());
+        // One left by an organization whose deletion is not finished.
+        if let Some(item) = self.table.get(mfa_key(user_id)).await? {
+            let org = item.uuid("org_id")?;
+            if live(self.table.get(org_key(org)).await?)?.is_none() {
+                delete_enrolled_in(&self.table, org, user_id).await?;
+            }
+        }
+        let mut tx = Tx::new();
+        tx.check(&self.table, user_key(user_id), Expr::exists());
+        tx.check(&self.table, org_key(org_id), Expr::live());
+        let pointer = Item::new(org_mfa_key(org_id, user_id), "org_mfa").with("user_id", user_id);
+        tx.put(&self.table, pointer, None);
+        // Also true when there is no item.
+        let pending = Expr::new("attribute_not_exists(confirmed_at)");
+        let put = tx.put(&self.table, item, Some(pending));
+        match self.table.commit(tx).await {
+            Ok(()) => Ok(enrollment),
+            Err(e) if e.failed_at(put) => Err(invalid(
+                "TOTP is already enabled for this user — disable it before re-enrolling",
+            )),
+            Err(e) => Err(e.unexpected("the user or organization does not exist")),
+        }
+    }
+
+    async fn confirm_totp_enrollment(&self, user_id: Uuid, code: &str) -> Result<(), Error> {
+        let pending = self.enrollment(user_id, false).await?;
+        let pending = pending.ok_or_else(|| no_mfa(user_id))?;
+        let secret = pending.str("secret_base32")?;
+        let counter = check_totp_code(secret, code, Utc::now())?
+            .ok_or_else(|| Error::Forbidden("invalid TOTP code".to_string()))?;
+        let confirm = Expr::new("SET confirmed_at = :now, last_accepted_counter = :counter")
+            .value(":now", now())
+            .value(":counter", counter as i64);
+        // The same secret: enrolling again meanwhile replaced it.
+        let unchanged = Expr::new("attribute_not_exists(confirmed_at) AND secret_base32 = :secret")
+            .value(":secret", secret);
+        self.table
+            .update(mfa_key(user_id), confirm, Some(unchanged))
+            .await?
+            .map(|_| ())
+            .ok_or_else(|| no_mfa(user_id))
+    }
+
+    async fn verify_totp_code(&self, user_id: Uuid, code: &str) -> Result<bool, Error> {
+        let Some(active) = self.enrollment(user_id, true).await? else {
+            return Ok(false);
+        };
+        let secret = active.str("secret_base32")?;
+        let Some(counter) = check_totp_code(secret, code, Utc::now())? else {
+            return Ok(false);
+        };
+        let accept =
+            Expr::new("SET last_accepted_counter = :counter").value(":counter", counter as i64);
+        let newer = Expr::new(
+            "attribute_exists(confirmed_at) AND secret_base32 = :secret AND \
+             (attribute_not_exists(last_accepted_counter) OR last_accepted_counter < :counter)",
+        )
+        .value(":secret", secret);
+        let accepted = self.table.update(mfa_key(user_id), accept, Some(newer));
+        Ok(accepted.await?.is_some())
+    }
+
+    async fn disable_totp(&self, user_id: Uuid) -> Result<(), Error> {
+        let mut tx = Tx::new();
+        tx.delete(&self.table, mfa_key(user_id), None);
+        tx.delete(&self.table, codes_key(user_id), None);
+        self.table
+            .commit(tx)
+            .await
+            .map_err(|e| e.unexpected("disable TOTP"))
+    }
+
+    async fn is_totp_enabled(&self, user_id: Uuid) -> Result<bool, Error> {
+        Ok(self.enrollment(user_id, true).await?.is_some())
+    }
+
+    async fn generate_backup_codes(&self, user_id: Uuid, count: u8) -> Result<Vec<String>, Error> {
+        let inactive = || invalid("backup codes require an active TOTP enrollment");
+        // Asked first only to not hash for nothing; the transaction decides.
+        if !self.is_totp_enabled(user_id).await? {
+            return Err(inactive());
+        }
+        let codes: Vec<String> = (0..count)
+            .map(|_| generate_backup_code_plaintext())
+            .collect();
+        let hashes = codes
+            .iter()
+            .map(|code| hash_backup_code(code))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut tx = Tx::new();
+        let active = Expr::new("attribute_exists(confirmed_at)");
+        let active = tx.check(&self.table, mfa_key(user_id), active);
+        let item = Item::new(codes_key(user_id), "mfa_codes").with("code_hashes", &hashes[..]);
+        tx.put(&self.table, item, None);
+        match self.table.commit(tx).await {
+            Ok(()) => Ok(codes),
+            Err(e) if e.failed_at(active) => Err(inactive()),
+            Err(e) => Err(e.unexpected("generate backup codes")),
+        }
+    }
+
+    async fn consume_backup_code(&self, user_id: Uuid, code: &str) -> Result<bool, Error> {
+        loop {
+            let Some(item) = self.codes(user_id).await? else {
+                return Ok(false);
+            };
+            let hashes = item.strings("code_hashes")?;
+            let matching = hashes.iter().position(|h| verify_backup_code_hash(code, h));
+            let Some(index) = matching else {
+                return Ok(false);
+            };
+            // Another code used meanwhile moves this one: look again. Every
+            // round one code is gone, so this ends.
+            let used = Expr::new(format!("REMOVE code_hashes[{index}]"));
+            let unmoved = Expr::new(format!("code_hashes[{index}] = :hash"))
+                .value(":hash", hashes[index].as_str());
+            let removed = self.table.update(codes_key(user_id), used, Some(unmoved));
+            if removed.await?.is_some() {
+                return Ok(true);
+            }
+        }
+    }
+
+    async fn count_unused_backup_codes(&self, user_id: Uuid) -> Result<u32, Error> {
+        Ok(match self.codes(user_id).await? {
+            Some(item) => item.strings("code_hashes")?.len() as u32,
+            None => 0,
+        })
+    }
+}

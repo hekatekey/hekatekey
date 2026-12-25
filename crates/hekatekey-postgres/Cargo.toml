@@ -25,3 +25,4 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+hekatekey-storage-contract = { workspace = true }

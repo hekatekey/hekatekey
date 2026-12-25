@@ -1593,11 +1593,15 @@ dependencies = [
 name = "hekatekey-dynamodb"
 version = "0.2.1"
 dependencies = [
+ "async-trait",
  "aws-sdk-dynamodb",
  "axum",
  "base64 0.22.1",
  "chrono",
+ "futures-util",
  "hekatekey-core",
+ "hekatekey-identity",
+ "hekatekey-storage-contract",
  "rand_core 0.6.4",
  "serde_json",
  "sha2 0.10.9",
@@ -1649,6 +1653,7 @@ dependencies = [
  "chrono",
  "hekatekey-core",
  "hekatekey-identity",
+ "hekatekey-storage-contract",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1728,6 +1733,17 @@ dependencies = [
  "utoipa-axum",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "hekatekey-storage-contract"
+version = "0.2.1"
+dependencies = [
+ "chrono",
+ "hekatekey-identity",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

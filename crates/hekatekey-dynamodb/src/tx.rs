@@ -67,6 +67,10 @@ impl Expr {
     pub fn exists() -> Self {
         Expr::new("attribute_exists(pk)")
     }
+    /// The item exists and is not a tombstone (see `work`).
+    pub fn live() -> Self {
+        Expr::new("attribute_exists(pk) AND attribute_not_exists(deleted_at)")
+    }
     /// The item is still at the revision it was read at.
     pub fn at_revision(revision: i64) -> Self {
         Expr::new("v = :at_revision").value(":at_revision", revision)
@@ -201,7 +205,11 @@ impl Tx {
 #[derive(Debug, PartialEq)]
 enum Cancelled {
     Condition(Vec<usize>),
-    Retry,
+    /// Nothing was written, and trying again may succeed. If another
+    /// transaction was at work on one item, a condition that failed on
+    /// another may have seen its result, and the conflicting one's own
+    /// condition was not evaluated: which rule was broken is not known yet.
+    Retry(Vec<usize>),
     Fatal,
 }
 
@@ -216,10 +224,10 @@ fn classify(codes: &[&str]) -> Cancelled {
             "TransactionConflict" | "ProvisionedThroughputExceeded" | "ThrottlingError"
         )
     };
-    if !failed.is_empty() {
+    if codes.iter().any(transient) {
+        Cancelled::Retry(failed)
+    } else if !failed.is_empty() {
         Cancelled::Condition(failed)
-    } else if codes.iter().any(transient) {
-        Cancelled::Retry
     } else {
         Cancelled::Fatal
     }
@@ -246,6 +254,7 @@ impl Table {
         // The token makes the SDK's own retry of a lost response return the
         // first attempt's success instead of a failed condition.
         let mut token = Uuid::new_v4().to_string();
+        let mut conditions = Vec::new();
         for attempt in 0..MAX_ATTEMPTS {
             let error = match self
                 .client()
@@ -273,7 +282,10 @@ impl Table {
                             ))))
                         }
                         // Nothing was written: this is a new transaction.
-                        Cancelled::Retry => token = Uuid::new_v4().to_string(),
+                        Cancelled::Retry(failed) => {
+                            token = Uuid::new_v4().to_string();
+                            conditions = failed;
+                        }
                     }
                 }
                 Some(e) if e.code() == Some("TransactionInProgressException") => {}
@@ -281,6 +293,9 @@ impl Table {
             }
             tracing::debug!(attempt, "transaction conflict, trying again");
             backoff(attempt).await;
+        }
+        if !conditions.is_empty() {
+            return Err(TxError::Condition(conditions));
         }
         Err(TxError::Failed(Error::Database(format!(
             "a transaction still conflicted after {MAX_ATTEMPTS} attempts"
@@ -293,13 +308,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_failed_condition_wins_over_a_conflict_and_is_never_retried() {
+    fn only_a_cancellation_without_conflicts_tells_which_condition_failed() {
         assert_eq!(
-            classify(&["None", "ConditionalCheckFailed", "TransactionConflict"]),
+            classify(&["None", "ConditionalCheckFailed"]),
             Cancelled::Condition(vec![1])
         );
-        assert_eq!(classify(&["None", "TransactionConflict"]), Cancelled::Retry);
-        assert_eq!(classify(&["ThrottlingError"]), Cancelled::Retry);
+        assert_eq!(
+            classify(&["TransactionConflict", "ConditionalCheckFailed"]),
+            Cancelled::Retry(vec![1])
+        );
+        assert_eq!(classify(&["ThrottlingError"]), Cancelled::Retry(vec![]));
         assert_eq!(classify(&["ValidationError", "None"]), Cancelled::Fatal);
         assert_eq!(classify(&[]), Cancelled::Fatal);
     }
