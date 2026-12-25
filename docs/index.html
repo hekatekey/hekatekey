@@ -1066,12 +1066,12 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
           <div class="bench-card">
             <div class="bench-num ok">64,170 req/s</div>
             <div class="bench-k" data-i18n="bench.aws.k3">JWKS @ 64 VUs (8.1×)</div>
-            <div class="bench-v" data-i18n="bench.aws.v3">p50 0.91 ms vs 7.76 ms Keycloak</div>
+            <div class="bench-v" data-i18n="bench.aws.v3">vs 7,898 req/s Keycloak · p50 0.91 vs 7.76 ms</div>
           </div>
           <div class="bench-card">
             <div class="bench-num gold">2,322 req/s</div>
             <div class="bench-k" data-i18n="bench.aws.k4">Post-Quantum ML-DSA-65</div>
-            <div class="bench-v" data-i18n="bench.aws.v4">+28% vs Keycloak ES256 (1,817 req/s)</div>
+            <div class="bench-v" data-i18n="bench.aws.v4">+28% vs Keycloak ES256 (1,817 req/s · no ML-DSA)</div>
           </div>
         </div>
 
@@ -1516,17 +1516,17 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
           <div class="bench-card">
             <div class="bench-num">26–98 MiB</div>
             <div class="bench-k" data-i18n="bench.k2">Peak RAM under 64 VUs</div>
-            <div class="bench-v" data-i18n="bench.v2">vs 650–1,009 MiB Keycloak</div>
+            <div class="bench-v" data-i18n="bench.v2">vs 650–1,009 MiB Keycloak (10–27× less)</div>
           </div>
           <div class="bench-card">
             <div class="bench-num ok">67,183 req/s</div>
             <div class="bench-k" data-i18n="bench.k3">JWKS @ 64 VUs (3.9×)</div>
-            <div class="bench-v" data-i18n="bench.v3">p99 3.92 ms vs 72.93 ms</div>
+            <div class="bench-v" data-i18n="bench.v3">vs 17,133 req/s Keycloak · p99 3.92 vs 72.93 ms</div>
           </div>
           <div class="bench-card">
             <div class="bench-num gold">3,156 req/s</div>
             <div class="bench-k" data-i18n="bench.k4">ML-DSA-65 (FIPS 204)</div>
-            <div class="bench-v" data-i18n="bench.v4">2 CPUs · post-quantum signing</div>
+            <div class="bench-v" data-i18n="bench.v4">Keycloak 26.8: not supported · 2 CPUs</div>
           </div>
         </div>
 
