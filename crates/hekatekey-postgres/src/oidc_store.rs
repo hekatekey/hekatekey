@@ -336,7 +336,7 @@ impl PgOidcStore {
 
     // ── interactions ────────────────────────────────────────────────────
 
-    #[tracing::instrument(skip(self, state))]
+    #[tracing::instrument(skip(self, browser_hash, state))]
     pub async fn create_interaction(
         &self,
         interaction_id: Uuid,

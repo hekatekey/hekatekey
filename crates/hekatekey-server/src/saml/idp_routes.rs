@@ -19,7 +19,7 @@ use hekatekey_identity::saml::idp::{
 };
 use hekatekey_identity::saml::metadata::generate_idp_metadata;
 use hekatekey_identity::saml::models::ParsedAuthnRequest;
-use hekatekey_identity::session::{is_session_active, Session};
+use hekatekey_identity::session::is_session_active;
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
@@ -239,7 +239,7 @@ pub(crate) async fn serve_realm_idp_metadata(
     realm_issuer: &str,
 ) -> Response {
     let sso_url = format!("{realm_issuer}/protocol/saml");
-    match serve_idp_metadata(state, realm_issuer, &sso_url, Some(&sso_url)).await {
+    match serve_idp_metadata(state, realm_issuer, &sso_url, None).await {
         Ok(resp) => resp,
         Err(err) => err.into_response(),
     }
@@ -533,14 +533,17 @@ async fn serve_idp_slo(
         )
     })?;
 
-    // End the browser's session when it is the one the request names. Any
-    // other session stays: the one named is already gone.
+    // End the browser's session when its SessionIndex is the one named, which
+    // only a Service Provider that signed the user in knows. Any other session
+    // stays.
     let mut ended = false;
     if let Some(session_id) =
         cookie_value(headers, SESSION_COOKIE).and_then(|raw| Uuid::parse_str(raw).ok())
     {
         if let Ok(session) = state.sessions.get_session(session_id).await {
-            if session.org_id == org_id && names_session(state, logout_req, &session).await? {
+            if session.org_id == org_id
+                && logout_req.session_index == Some(session_index(session_id))
+            {
                 state
                     .sessions
                     .revoke_session(session_id)
@@ -582,25 +585,6 @@ async fn serve_idp_slo(
         .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     no_store(&mut response);
     Ok(response)
-}
-
-/// Whether a `LogoutRequest` is about `session`: by its `SessionIndex`, or,
-/// without one, by its subject.
-async fn names_session(
-    state: &HekatekeyState,
-    request: &hekatekey_identity::saml::models::ParsedLogoutRequest,
-    session: &Session,
-) -> Result<bool, ApiError> {
-    if let Some(index) = &request.session_index {
-        return Ok(*index == session_index(session.session_id));
-    }
-    let user = state
-        .orgs
-        .get_user(session.user_id)
-        .await
-        .map_err(|e| internal_error("loading the user", e))?;
-    Ok(request.name_id == session.user_id.to_string()
-        || request.name_id.eq_ignore_ascii_case(&user.email))
 }
 
 async fn authenticate_org_session(

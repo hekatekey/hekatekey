@@ -82,14 +82,17 @@ pub(crate) enum FederatedFlow {
     Saml,
 }
 
-fn binding_name(flow: FederatedFlow, request: &str) -> String {
+/// `__Host-` keeps a sibling subdomain from planting the cookie; browsers
+/// accept the prefix only with `Secure`.
+fn binding_name(flow: FederatedFlow, request: &str, secure: bool) -> String {
+    let prefix = if secure { "__Host-" } else { "" };
     let digest: String = Sha256::digest(request.as_bytes())[..16]
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
     match flow {
-        FederatedFlow::Oidc => format!("hekatekey_oidc_{digest}"),
-        FederatedFlow::Saml => format!("hekatekey_saml_{digest}"),
+        FederatedFlow::Oidc => format!("{prefix}hekatekey_oidc_{digest}"),
+        FederatedFlow::Saml => format!("{prefix}hekatekey_saml_{digest}"),
     }
 }
 
@@ -105,7 +108,7 @@ fn set_cookie(flow: FederatedFlow, request: &str, max_age: i64, secure: bool) ->
     };
     HeaderValue::from_str(&format!(
         "{}=1; Path=/; HttpOnly; Max-Age={max_age}{attributes}",
-        binding_name(flow, request)
+        binding_name(flow, request, secure)
     ))
     .expect("cookie is ASCII")
 }
@@ -131,8 +134,13 @@ pub(crate) fn clear_binding_cookie(
 }
 
 /// Whether this browser started `request`.
-pub(crate) fn started_here(headers: &HeaderMap, flow: FederatedFlow, request: &str) -> bool {
-    cookie_value(headers, &binding_name(flow, request)) == Some("1")
+pub(crate) fn started_here(
+    headers: &HeaderMap,
+    flow: FederatedFlow,
+    request: &str,
+    secure: bool,
+) -> bool {
+    cookie_value(headers, &binding_name(flow, request, secure)) == Some("1")
 }
 
 #[cfg(test)]
@@ -152,9 +160,9 @@ mod tests {
         for flow in [FederatedFlow::Oidc, FederatedFlow::Saml] {
             let cookie = binding_cookie(flow, "request-1", chrono::Duration::minutes(10), true);
             let headers = sent_back(&cookie);
-            assert!(started_here(&headers, flow, "request-1"));
-            assert!(!started_here(&headers, flow, "request-2"));
-            assert!(!started_here(&HeaderMap::new(), flow, "request-1"));
+            assert!(started_here(&headers, flow, "request-1", true));
+            assert!(!started_here(&headers, flow, "request-2", true));
+            assert!(!started_here(&HeaderMap::new(), flow, "request-1", true));
         }
     }
 
@@ -169,7 +177,8 @@ mod tests {
         assert!(!started_here(
             &sent_back(&cookie),
             FederatedFlow::Saml,
-            "request-1"
+            "request-1",
+            true
         ));
     }
 
@@ -186,6 +195,8 @@ mod tests {
         assert!(!text(FederatedFlow::Saml, false).contains("SameSite"));
         assert!(text(FederatedFlow::Oidc, true).ends_with("SameSite=Lax; Secure"));
         assert!(text(FederatedFlow::Oidc, false).contains("HttpOnly; Max-Age=600"));
+        assert!(text(FederatedFlow::Oidc, true).starts_with("__Host-"));
+        assert!(!text(FederatedFlow::Oidc, false).starts_with("__Host-"));
     }
 
     #[test]

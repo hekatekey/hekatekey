@@ -300,7 +300,8 @@ pub async fn sp_acs(
         .in_response_to
         .as_deref()
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "missing InResponseTo"))?;
-    if !federated::started_here(&headers, FederatedFlow::Saml, in_response_to) {
+    let secure = state.org_settings(org_id).await?.auth.secure_cookies;
+    if !federated::started_here(&headers, FederatedFlow::Saml, in_response_to, secure) {
         audit_saml(
             &state,
             AuditEventType::SamlLoginFailed,
@@ -614,11 +615,7 @@ pub async fn sp_acs(
         .append(header::SET_COOKIE, session.cookie);
     response.headers_mut().append(
         header::SET_COOKIE,
-        federated::clear_binding_cookie(
-            FederatedFlow::Saml,
-            in_response_to,
-            state.org_settings(org_id).await?.auth.secure_cookies,
-        ),
+        federated::clear_binding_cookie(FederatedFlow::Saml, in_response_to, secure),
     );
     if let Ok(loc) = HeaderValue::from_str(redirect_target) {
         response.headers_mut().insert(header::LOCATION, loc);

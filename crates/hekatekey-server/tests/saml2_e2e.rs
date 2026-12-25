@@ -274,6 +274,7 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
         .json(&json!({
             "entityId": "https://legacy-sp.corp.test/metadata",
             "acsUrl": "https://legacy-sp.corp.test/saml/acs",
+            "sloUrl": "https://legacy-sp.corp.test/saml/slo",
             "signResponse": true,
             "signAssertion": true,
         }))
@@ -431,6 +432,33 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
     assert!(event_types.contains(&"saml_login_failed"));
     assert!(event_types.contains(&"saml_client_created"));
     assert!(event_types.contains(&"saml_assertion_issued"));
+
+    // 11. Single Logout ends the session the request names, and no other.
+    let named = validated_kc.session_index.unwrap();
+    for (names, still_signed_in) in [
+        (String::new(), true),
+        (
+            "<samlp:SessionIndex>_another</samlp:SessionIndex>".to_string(),
+            true,
+        ),
+        (
+            format!("<samlp:SessionIndex>{named}</samlp:SessionIndex>"),
+            false,
+        ),
+    ] {
+        let request = format!(
+            "<samlp:LogoutRequest xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" \
+             xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" ID=\"{}\" Version=\"2.0\">\
+             <saml:Issuer>https://legacy-sp.corp.test/metadata</saml:Issuer>\
+             <saml:NameID>owner@acme.test</saml:NameID>{names}</samlp:LogoutRequest>",
+            generate_saml_id()
+        );
+        let url = encode_redirect_binding(&app.url("/saml/acme/idp/slo"), &request, None).unwrap();
+        let response = admin.get(&url).send().await.unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let me = admin.get(app.url("/auth/me")).send().await.unwrap();
+        assert_eq!(me.status().is_success(), still_signed_in, "{names:?}");
+    }
 
     pool.close().await;
     db.cleanup().await;

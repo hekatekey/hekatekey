@@ -301,8 +301,25 @@ fn parse_status(raw: Option<&str>) -> Result<Option<MemberStatus>, ApiError> {
 
 // ── your own sessions ────────────────────────────────────────────────────
 
-/// The signed-in user's active sessions, in every organization, newest
-/// first.
+/// The sessions the signed-in user may see and end: all of theirs, or, in a
+/// federated session, those of its organization.
+async fn own_sessions(
+    state: &HekatekeyState,
+    user: &CurrentUser,
+) -> Result<Vec<Session>, ApiError> {
+    let mut sessions = state
+        .sessions
+        .list_active_sessions_for_user(user.user_id)
+        .await
+        .map_err(|e| internal_error("listing sessions", e))?;
+    if crate::auth::federated::is_federated_session(state, user.session_id).await? {
+        sessions.retain(|session| session.org_id == user.org_id);
+    }
+    Ok(sessions)
+}
+
+/// The signed-in user's active sessions, newest first: in every
+/// organization, or only the current one after a federated sign-in.
 #[utoipa::path(
     get,
     path = "/auth/sessions",
@@ -316,11 +333,7 @@ pub async fn list_my_sessions(
     State(state): State<HekatekeyState>,
     user: CurrentUser,
 ) -> Result<Json<Vec<SessionView>>, ApiError> {
-    let sessions = state
-        .sessions
-        .list_active_sessions_for_user(user.user_id)
-        .await
-        .map_err(|e| internal_error("listing sessions", e))?;
+    let sessions = own_sessions(&state, &user).await?;
     Ok(Json(
         sessions
             .iter()
@@ -347,11 +360,7 @@ pub async fn revoke_my_session(
     Path(wanted): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     let auth = &state;
-    let sessions = auth
-        .sessions
-        .list_active_sessions_for_user(user.user_id)
-        .await
-        .map_err(|e| internal_error("listing sessions", e))?;
+    let sessions = own_sessions(&state, &user).await?;
     let session = find_by_ref(&sessions, wanted).ok_or_else(|| not_found("session"))?;
     auth.sessions
         .revoke_session(session.session_id)
@@ -390,11 +399,7 @@ pub async fn revoke_other_sessions(
     user: CurrentUser,
 ) -> Result<Json<RevokedSessions>, ApiError> {
     let auth = &state;
-    let sessions = auth
-        .sessions
-        .list_active_sessions_for_user(user.user_id)
-        .await
-        .map_err(|e| internal_error("listing sessions", e))?;
+    let sessions = own_sessions(&state, &user).await?;
     let mut revoked = 0;
     for session in sessions
         .iter()

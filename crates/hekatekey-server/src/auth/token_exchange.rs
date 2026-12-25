@@ -914,7 +914,8 @@ async fn family_facts(
     };
     // The audience of the grant's own access tokens.
     let mut audiences = context.map_or_else(Vec::new, |context| context.resources.clone());
-    if (audiences.is_empty() || context.is_some_and(|context| context.openid))
+    if (audiences.is_empty()
+        || context.is_some_and(|context| context.openid && context.agent_id.is_none()))
         && !audiences.contains(&config.audience())
     {
         audiences.push(config.audience());

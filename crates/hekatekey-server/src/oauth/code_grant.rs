@@ -579,7 +579,9 @@ async fn issue(
         Some((first, rest)) => (first.clone(), rest.to_vec()),
         None => (config.audience(), Vec::new()),
     };
-    if context.openid && audience != config.audience() {
+    // UserInfo needs the deployment's audience; an agent gets only the
+    // resources it was granted.
+    if context.openid && context.agent_id.is_none() && audience != config.audience() {
         more.push(config.audience());
     }
     let grant = AccessTokenGrant {

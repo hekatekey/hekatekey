@@ -282,7 +282,8 @@ pub async fn broker_callback(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "missing state parameter"))?;
 
-    if !federated::started_here(&headers, FederatedFlow::Oidc, raw_state) {
+    let secure = state.global_settings().await?.auth.secure_cookies;
+    if !federated::started_here(&headers, FederatedFlow::Oidc, raw_state, secure) {
         record_failure(&state, &client_ctx, org_id, &provider, "other_browser").await;
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -612,11 +613,7 @@ pub async fn broker_callback(
 
     let cookies = vec![
         session.cookie,
-        federated::clear_binding_cookie(
-            FederatedFlow::Oidc,
-            raw_state,
-            state.global_settings().await?.auth.secure_cookies,
-        ),
+        federated::clear_binding_cookie(FederatedFlow::Oidc, raw_state, secure),
     ];
 
     // 7. Resume pending OAuth interaction if one started this broker login,
