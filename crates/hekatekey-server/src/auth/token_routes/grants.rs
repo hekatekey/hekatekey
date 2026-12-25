@@ -21,6 +21,7 @@ use super::*;
         (status = 503, description = "The server is sealed", body = ErrorResponse),
     )
 )]
+#[tracing::instrument(skip_all, name = "oauth.session_token", fields(org_id = %user.org_id))]
 pub async fn session_token(
     State(state): State<HekatekeyState>,
     user: CurrentUser,
@@ -136,6 +137,7 @@ pub async fn session_token(
         issued_token_type: None,
         id_token: None,
     });
+    auth.metrics.record_token_issued("session");
     set_dpop_nonce(&mut response, nonce);
     Ok(response)
 }
@@ -177,6 +179,11 @@ pub async fn session_token(
         (status = 503, description = "The server is sealed", body = ErrorResponse),
     )
 )]
+#[tracing::instrument(
+    skip_all,
+    name = "oauth.token_endpoint",
+    fields(grant_type = tracing::field::Empty)
+)]
 pub async fn token_endpoint(
     State(state): State<HekatekeyState>,
     client: ClientContext,
@@ -189,12 +196,14 @@ pub async fn token_endpoint(
         super::super::login_hardening::enforce_oauth_rate_limit(&state, "oauth-token", &client)
             .await
     {
+        state.metrics.record_auth_failure("rate_limited");
         return Ok(refused);
     }
     // Refresh grants are per organization, but which one is only known
     // after the token is looked up; the seal check needs no organization.
     let config = unsealed(&state, None).await?;
     let nonce = state.dpop.fresh_nonce(&config);
+    let mut observed_grant_type: Option<String> = None;
     let result = async {
         // Credentials in the query string are never read (RFC 6749
         // §2.3.1); a request that tries is refused outright rather than
@@ -211,6 +220,10 @@ pub async fn token_endpoint(
             }
         }
         let mut request = parse_token_form(&headers, &body)?;
+        if let Some(grant_type) = request.grant_type.as_deref() {
+            tracing::Span::current().record("grant_type", grant_type);
+            observed_grant_type = Some(grant_type.to_string());
+        }
         request.client_certificate = certificate.0.clone();
         let proof = state
             .dpop
@@ -227,6 +240,17 @@ pub async fn token_endpoint(
         token_grant(&state, &client, &config, &headers, request, proof.as_ref()).await
     }
     .await;
+    match &result {
+        Ok(resp) if resp.status().is_success() => {
+            if let Some(grant_type) = observed_grant_type.as_deref() {
+                state.metrics.record_token_issued(grant_type);
+            }
+        }
+        Err(err) => {
+            state.metrics.record_auth_failure(err.code());
+        }
+        _ => {}
+    }
     let mut response = result.unwrap_or_else(IntoResponse::into_response);
     set_dpop_nonce(&mut response, nonce);
     Ok(response)
@@ -776,6 +800,7 @@ pub(crate) async fn refresh_grant_with(
 /// operator's first active organization, and the token pair is the one
 /// `POST /auth/token` would issue for that session. An account with MFA
 /// cannot pass: a password grant has no second step.
+#[tracing::instrument(skip_all, name = "oauth.operator_password_grant")]
 pub(crate) async fn operator_password_grant(
     state: &HekatekeyState,
     client: &ClientContext,
@@ -786,6 +811,7 @@ pub(crate) async fn operator_password_grant(
     if let Some(refused) =
         login_hardening::enforce_oauth_rate_limit(auth, "oauth-token", client).await
     {
+        auth.metrics.record_auth_failure("rate_limited");
         return Ok(refused);
     }
     let email = username.trim().to_ascii_lowercase();
@@ -793,6 +819,7 @@ pub(crate) async fn operator_password_grant(
         .await
         .map_err(TokenRouteError::Api)?
     else {
+        auth.metrics.record_auth_failure("login_failed");
         return Err(OAuthError::invalid_grant("Invalid user credentials").into());
     };
     if crate::auth::admin_routes::user_disabled(auth, user.user_id).await? {
@@ -893,6 +920,7 @@ pub(crate) async fn operator_password_grant(
             })),
     )
     .await;
+    auth.metrics.record_token_issued("password");
     Ok(token_response(TokenResponse {
         access_token,
         token_type: token_type_of(&claims),

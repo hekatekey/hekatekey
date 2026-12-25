@@ -1,0 +1,579 @@
+//! Enterprise observability: W3C `traceparent`/`tracestate` context propagation,
+//! `X-Request-Id` correlation, structured HTTP request spans, outbound trace
+//! injection, and Prometheus/OpenMetrics exposition at `GET /metrics`.
+//!
+//! # Security & Cardinality Invariants
+//!
+//! - **Zero secrets / PII**: no tokens, passwords, cookies, `Authorization`
+//!   headers, query strings, or request bodies are ever attached to spans or
+//!   metric labels.
+//! - **Bounded label cardinality**: HTTP metrics always use Axum's normalized
+//!   [`MatchedPath`] (e.g. `/organizations/current/agents/{agent_id}/disable`),
+//!   never raw URI paths containing IDs. Unmatched requests collapse to
+//!   `"unmatched"`. Grant types and auth failure kinds are normalized through
+//!   closed allowlists.
+//! - **Zero environment variables**: nothing here reads `OTEL_*` or any other
+//!   environment variable.
+
+use std::time::Instant;
+
+use axum::extract::{MatchedPath, Request, State};
+use axum::http::header::{HeaderName, HeaderValue, CONTENT_TYPE};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use opentelemetry::propagation::{Extractor, Injector};
+use opentelemetry::trace::TraceContextExt;
+use prometheus_client::encoding::text::encode;
+use prometheus_client::encoding::EncodeLabelSet;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::metrics::histogram::Histogram;
+use prometheus_client::registry::Registry;
+use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
+use uuid::Uuid;
+
+use crate::HekatekeyState;
+
+/// Header name for per-request correlation IDs.
+pub const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
+
+/// OpenMetrics 1.0 text exposition content type.
+pub const OPENMETRICS_CONTENT_TYPE: &str =
+    "application/openmetrics-text; version=1.0.0; charset=utf-8";
+
+/// Maximum length of a client-supplied `X-Request-Id` accepted as-is.
+const MAX_REQUEST_ID_LEN: usize = 128;
+
+/// Standard HTTP latency histogram buckets in seconds.
+const HTTP_DURATION_BUCKETS: [f64; 11] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+
+/// The request correlation ID stored in request extensions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestId(pub String);
+
+/// Return a validated client-supplied `X-Request-Id` or generate a fresh UUIDv7.
+///
+/// Only non-empty visible ASCII (`0x21..=0x7E`, no whitespace or control
+/// characters) up to 128 bytes is preserved, preventing log forging and
+/// response-header injection.
+pub fn parse_or_generate_request_id(headers: &HeaderMap) -> String {
+    if let Some(raw) = headers
+        .get(&REQUEST_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        if !raw.is_empty()
+            && raw.len() <= MAX_REQUEST_ID_LEN
+            && raw.bytes().all(|b| (0x21..=0x7E).contains(&b))
+        {
+            return raw.to_string();
+        }
+    }
+    Uuid::now_v7().to_string()
+}
+
+// ── W3C Trace Context extraction & injection ─────────────────────────────
+
+struct HeaderMapExtractor<'a>(&'a HeaderMap);
+
+impl Extractor for HeaderMapExtractor<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).and_then(|v| v.to_str().ok())
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        self.0.keys().map(HeaderName::as_str).collect()
+    }
+}
+
+struct ReqwestHeaderInjector<'a>(&'a mut reqwest::header::HeaderMap);
+
+impl Injector for ReqwestHeaderInjector<'_> {
+    fn set(&mut self, key: &str, value: String) {
+        if let (Ok(name), Ok(val)) = (
+            reqwest::header::HeaderName::from_bytes(key.as_bytes()),
+            reqwest::header::HeaderValue::from_str(&value),
+        ) {
+            self.0.insert(name, val);
+        }
+    }
+}
+
+/// Extract an OpenTelemetry [`opentelemetry::Context`] from incoming HTTP
+/// request headers using the globally installed W3C propagator
+/// (`traceparent` / `tracestate`).
+pub fn extract_trace_context(headers: &HeaderMap) -> opentelemetry::Context {
+    opentelemetry::global::get_text_map_propagator(|propagator| {
+        propagator.extract(&HeaderMapExtractor(headers))
+    })
+}
+
+/// Inject the current tracing span's OpenTelemetry context into an outbound
+/// `reqwest` [`reqwest::header::HeaderMap`] as W3C `traceparent`/`tracestate`.
+pub fn inject_trace_context(headers: &mut reqwest::header::HeaderMap) {
+    let cx = tracing::Span::current().context();
+    opentelemetry::global::get_text_map_propagator(|propagator| {
+        propagator.inject_context(&cx, &mut ReqwestHeaderInjector(headers));
+    });
+}
+
+/// Attach W3C `traceparent`/`tracestate` headers from the current span to an
+/// outbound [`reqwest::RequestBuilder`].
+pub fn inject_trace_headers(builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    let mut headers = reqwest::header::HeaderMap::new();
+    inject_trace_context(&mut headers);
+    if headers.is_empty() {
+        builder
+    } else {
+        builder.headers(headers)
+    }
+}
+
+// ── Prometheus / OpenMetrics registry ────────────────────────────────────
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct HttpRequestLabels {
+    method: String,
+    route: String,
+    status: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct HttpDurationLabels {
+    method: String,
+    route: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct TokenIssuedLabels {
+    grant_type: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct AuthFailureLabels {
+    kind: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct DbPoolLabels {
+    state: &'static str,
+}
+
+/// Process-instance Prometheus metrics registry attached to [`HekatekeyState`].
+pub struct TelemetryMetrics {
+    registry: Registry,
+    http_requests: Family<HttpRequestLabels, Counter>,
+    http_request_duration_seconds: Family<HttpDurationLabels, Histogram>,
+    oauth_tokens_issued: Family<TokenIssuedLabels, Counter>,
+    auth_failures: Family<AuthFailureLabels, Counter>,
+    agent_kill_switch: Counter,
+    db_pool_connections: Family<DbPoolLabels, Gauge>,
+}
+
+impl Default for TelemetryMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TelemetryMetrics {
+    pub fn new() -> Self {
+        let mut registry = Registry::default();
+
+        let http_requests = Family::<HttpRequestLabels, Counter>::default();
+        registry.register(
+            "hekatekey_http_requests",
+            "Total HTTP requests handled by Hekatekey",
+            http_requests.clone(),
+        );
+
+        let http_request_duration_seconds =
+            Family::<HttpDurationLabels, Histogram>::new_with_constructor(|| {
+                Histogram::new(HTTP_DURATION_BUCKETS)
+            });
+        registry.register(
+            "hekatekey_http_request_duration_seconds",
+            "HTTP request latency distribution in seconds",
+            http_request_duration_seconds.clone(),
+        );
+
+        let oauth_tokens_issued = Family::<TokenIssuedLabels, Counter>::default();
+        registry.register(
+            "hekatekey_oauth_tokens_issued",
+            "Total OAuth 2.0 / session access tokens issued",
+            oauth_tokens_issued.clone(),
+        );
+
+        let auth_failures = Family::<AuthFailureLabels, Counter>::default();
+        registry.register(
+            "hekatekey_auth_failures",
+            "Total authentication, authorization, and token endpoint failures",
+            auth_failures.clone(),
+        );
+
+        let agent_kill_switch = Counter::default();
+        registry.register(
+            "hekatekey_agent_kill_switch",
+            "Total agent kill-switch activations",
+            agent_kill_switch.clone(),
+        );
+
+        let db_pool_connections = Family::<DbPoolLabels, Gauge>::default();
+        registry.register(
+            "hekatekey_db_pool_connections",
+            "Current PostgreSQL connection pool counts by state",
+            db_pool_connections.clone(),
+        );
+
+        Self {
+            registry,
+            http_requests,
+            http_request_duration_seconds,
+            oauth_tokens_issued,
+            auth_failures,
+            agent_kill_switch,
+            db_pool_connections,
+        }
+    }
+
+    /// Record a completed HTTP request with a normalized route template.
+    pub fn record_http_request(&self, method: &str, route: &str, status: u16, duration_secs: f64) {
+        self.http_requests
+            .get_or_create(&HttpRequestLabels {
+                method: method.to_string(),
+                route: route.to_string(),
+                status: status.to_string(),
+            })
+            .inc();
+        self.http_request_duration_seconds
+            .get_or_create(&HttpDurationLabels {
+                method: method.to_string(),
+                route: route.to_string(),
+            })
+            .observe(duration_secs);
+    }
+
+    /// Record an issued access token for a normalized `grant_type`.
+    pub fn record_token_issued(&self, grant_type: &str) {
+        self.oauth_tokens_issued
+            .get_or_create(&TokenIssuedLabels {
+                grant_type: normalize_grant_type(grant_type),
+            })
+            .inc();
+    }
+
+    /// Record an authentication or token-endpoint failure for a normalized `kind`.
+    pub fn record_auth_failure(&self, kind: &str) {
+        self.auth_failures
+            .get_or_create(&AuthFailureLabels {
+                kind: normalize_auth_failure_kind(kind),
+            })
+            .inc();
+    }
+
+    /// Record an agent kill-switch activation (`disable_agent`).
+    pub fn record_agent_kill_switch(&self) {
+        self.agent_kill_switch.inc();
+    }
+
+    /// Refresh PostgreSQL pool active/idle gauges right before scrape.
+    pub fn update_db_pool(&self, pool: &sqlx::PgPool) {
+        let total = pool.size() as usize;
+        let idle = pool.num_idle();
+        let active = total.saturating_sub(idle);
+        self.db_pool_connections
+            .get_or_create(&DbPoolLabels { state: "active" })
+            .set(active as i64);
+        self.db_pool_connections
+            .get_or_create(&DbPoolLabels { state: "idle" })
+            .set(idle as i64);
+    }
+
+    /// Render the registry in OpenMetrics / Prometheus text exposition format.
+    pub fn render(&self) -> String {
+        let mut buf = String::with_capacity(2048);
+        let _ = encode(&mut buf, &self.registry);
+        buf
+    }
+}
+
+fn normalize_grant_type(raw: &str) -> &'static str {
+    match raw {
+        "session" => "session",
+        "client_credentials" => "client_credentials",
+        "authorization_code" => "authorization_code",
+        "refresh_token" => "refresh_token",
+        "token_exchange" | "urn:ietf:params:oauth:grant-type:token-exchange" => {
+            "urn:ietf:params:oauth:grant-type:token-exchange"
+        }
+        "jwt_bearer" | "urn:ietf:params:oauth:grant-type:jwt-bearer" => {
+            "urn:ietf:params:oauth:grant-type:jwt-bearer"
+        }
+        "device_code" | "urn:ietf:params:oauth:grant-type:device_code" => {
+            "urn:ietf:params:oauth:grant-type:device_code"
+        }
+        "ciba" | "urn:openid:params:grant-type:ciba" => "urn:openid:params:grant-type:ciba",
+        "password" => "password",
+        _ => "other",
+    }
+}
+
+fn normalize_auth_failure_kind(raw: &str) -> &'static str {
+    match raw {
+        "login_failed" => "login_failed",
+        "invalid_token" => "invalid_token",
+        "unauthorized" => "unauthorized",
+        "invalid_client" => "invalid_client",
+        "invalid_grant" => "invalid_grant",
+        "invalid_request" => "invalid_request",
+        "invalid_scope" => "invalid_scope",
+        "invalid_target" => "invalid_target",
+        "unauthorized_client" => "unauthorized_client",
+        "unsupported_grant_type" => "unsupported_grant_type",
+        "invalid_dpop_proof" => "invalid_dpop_proof",
+        "use_dpop_nonce" => "use_dpop_nonce",
+        "access_denied" => "access_denied",
+        "mfa_failed" => "mfa_failed",
+        "scim_unauthorized" => "scim_unauthorized",
+        "rate_limited" => "rate_limited",
+        _ => "other",
+    }
+}
+
+// ── Axum middleware & /metrics handler ───────────────────────────────────
+
+/// Axum HTTP observability middleware:
+/// 1. Generates or preserves `X-Request-Id` and echoes it on every response.
+/// 2. Extracts incoming W3C `traceparent` / `tracestate` and parents the HTTP span.
+/// 3. Records structured fields (`request_id`, `otel.trace_id`, `http.method`,
+///    `http.route`, `http.status_code`, `latency_ms`) without any secrets/PII.
+/// 4. Records Prometheus request count and latency histogram using Axum's
+///    normalized [`MatchedPath`].
+pub async fn middleware(
+    State(state): State<HekatekeyState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let start = Instant::now();
+    let request_id = parse_or_generate_request_id(req.headers());
+    req.extensions_mut().insert(RequestId(request_id.clone()));
+
+    let parent_cx = extract_trace_context(req.headers());
+    let method = req.method().as_str().to_string();
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|matched| matched.as_str().to_string())
+        .unwrap_or_else(|| "unmatched".to_string());
+
+    let span = tracing::info_span!(
+        "http.request",
+        request_id = %request_id,
+        otel.trace_id = tracing::field::Empty,
+        http.method = %method,
+        http.route = %route,
+        http.status_code = tracing::field::Empty,
+        latency_ms = tracing::field::Empty,
+    );
+    let _ = span.set_parent(parent_cx.clone());
+
+    let active_trace_id = {
+        let span_cx = span.context();
+        let span_ref = span_cx.span();
+        let sc = span_ref.span_context();
+        if sc.is_valid() {
+            Some(sc.trace_id().to_string())
+        } else {
+            let parent_span_ref = parent_cx.span();
+            let parent_sc = parent_span_ref.span_context();
+            parent_sc
+                .is_valid()
+                .then(|| parent_sc.trace_id().to_string())
+        }
+    };
+    if let Some(trace_id) = active_trace_id {
+        span.record("otel.trace_id", trace_id.as_str());
+    }
+
+    let mut response = next.run(req).instrument(span.clone()).await;
+
+    let elapsed = start.elapsed();
+    let status = response.status();
+    let latency_ms = elapsed.as_secs_f64() * 1000.0;
+    span.record("http.status_code", status.as_u16());
+    span.record("latency_ms", latency_ms);
+
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert(REQUEST_ID_HEADER, value);
+    }
+
+    state
+        .metrics
+        .record_http_request(&method, &route, status.as_u16(), elapsed.as_secs_f64());
+
+    let _entered = span.enter();
+    tracing::info!(
+        status = status.as_u16(),
+        latency_ms = latency_ms,
+        "http request completed"
+    );
+
+    response
+}
+
+/// `GET /metrics`: Prometheus / OpenMetrics exposition endpoint.
+pub async fn metrics_handler(State(state): State<HekatekeyState>) -> Response {
+    if !state.metrics_enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(pool) = state.postgres_pool() {
+        state.metrics.update_db_pool(pool);
+    }
+    let body = state.metrics.render();
+    (
+        StatusCode::OK,
+        [(
+            CONTENT_TYPE,
+            HeaderValue::from_static(OPENMETRICS_CONTENT_TYPE),
+        )],
+        body,
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentelemetry::trace::{
+        SpanContext, SpanId, TraceFlags, TraceId, TraceState, TracerProvider as _,
+    };
+    use opentelemetry_sdk::propagation::TraceContextPropagator;
+    use opentelemetry_sdk::trace::SdkTracerProvider;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    #[test]
+    fn request_id_preserves_valid_and_replaces_invalid() {
+        let mut headers = HeaderMap::new();
+        let generated = parse_or_generate_request_id(&headers);
+        assert!(Uuid::parse_str(&generated).is_ok());
+
+        headers.insert(REQUEST_ID_HEADER, HeaderValue::from_static("req-abc-123"));
+        assert_eq!(parse_or_generate_request_id(&headers), "req-abc-123");
+
+        // Spaces / control chars / oversized values are rejected and replaced.
+        headers.insert(REQUEST_ID_HEADER, HeaderValue::from_static("bad value"));
+        let replaced = parse_or_generate_request_id(&headers);
+        assert_ne!(replaced, "bad value");
+        assert!(Uuid::parse_str(&replaced).is_ok());
+
+        let too_long = "a".repeat(MAX_REQUEST_ID_LEN + 1);
+        headers.insert(REQUEST_ID_HEADER, HeaderValue::from_str(&too_long).unwrap());
+        let replaced = parse_or_generate_request_id(&headers);
+        assert_ne!(replaced, too_long);
+        assert!(Uuid::parse_str(&replaced).is_ok());
+    }
+
+    #[test]
+    fn w3c_traceparent_extract_and_inject_round_trip() {
+        opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+
+        let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let parent_span_id = "00f067aa0ba902b7";
+        let traceparent = format!("00-{trace_id}-{parent_span_id}-01");
+
+        let mut incoming = HeaderMap::new();
+        incoming.insert("traceparent", HeaderValue::from_str(&traceparent).unwrap());
+        incoming.insert("tracestate", HeaderValue::from_static("vendor=hekatekey"));
+
+        let extracted = extract_trace_context(&incoming);
+        let extracted_span = extracted.span();
+        let sc = extracted_span.span_context();
+        assert!(sc.is_valid());
+        assert_eq!(sc.trace_id().to_string(), trace_id);
+        assert_eq!(sc.span_id().to_string(), parent_span_id);
+        assert!(sc.is_sampled());
+
+        // Attach to an OpenTelemetry-backed tracing span and inject into outbound reqwest headers.
+        let provider = SdkTracerProvider::builder().build();
+        let tracer = provider.tracer("hekatekey-test");
+        let subscriber =
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer));
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("outbound.test");
+            let _ = span.set_parent(extracted.clone());
+            let _enter = span.enter();
+
+            let mut outbound = reqwest::header::HeaderMap::new();
+            inject_trace_context(&mut outbound);
+
+            let injected_tp = outbound
+                .get("traceparent")
+                .expect("traceparent injected")
+                .to_str()
+                .unwrap();
+            assert!(
+                injected_tp.starts_with(&format!("00-{trace_id}-")),
+                "unexpected injected traceparent: {injected_tp}"
+            );
+            assert_eq!(
+                outbound.get("tracestate").and_then(|v| v.to_str().ok()),
+                Some("vendor=hekatekey")
+            );
+        });
+        let _ = provider.shutdown();
+    }
+
+    #[test]
+    fn prometheus_metrics_render_valid_openmetrics() {
+        let metrics = TelemetryMetrics::new();
+        metrics.record_http_request("POST", "/oauth/token", 200, 0.042);
+        metrics.record_http_request("POST", "/oauth/token", 200, 0.015);
+        metrics.record_token_issued("client_credentials");
+        metrics.record_auth_failure("invalid_client");
+        metrics.record_agent_kill_switch();
+
+        let rendered = metrics.render();
+        assert!(
+            rendered.contains(
+                "hekatekey_http_requests_total{method=\"POST\",route=\"/oauth/token\",status=\"200\"} 2"
+            ),
+            "missing http counter in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("hekatekey_http_request_duration_seconds_count{method=\"POST\",route=\"/oauth/token\"} 2"),
+            "missing duration histogram in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "hekatekey_oauth_tokens_issued_total{grant_type=\"client_credentials\"} 1"
+            ),
+            "missing token counter in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("hekatekey_auth_failures_total{kind=\"invalid_client\"} 1"),
+            "missing auth failure counter in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("hekatekey_agent_kill_switch_total 1"),
+            "missing kill switch counter in:\n{rendered}"
+        );
+        assert!(rendered.ends_with("# EOF\n"));
+    }
+
+    #[test]
+    fn trace_context_fallback_span_context_sanity() {
+        let sc = SpanContext::new(
+            TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736").unwrap(),
+            SpanId::from_hex("00f067aa0ba902b7").unwrap(),
+            TraceFlags::SAMPLED,
+            true,
+            TraceState::default(),
+        );
+        assert!(sc.is_valid());
+    }
+}

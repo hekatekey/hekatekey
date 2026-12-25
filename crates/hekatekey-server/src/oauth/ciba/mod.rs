@@ -313,13 +313,14 @@ impl ClientNotificationSender for SafeNotificationSender {
                 return Err("the endpoint is a special-use address".into());
             }
         }
-        let exchange = self
-            .client
-            .post(url)
-            .header(header::CONTENT_TYPE, "application/json")
-            .bearer_auth(bearer)
-            .body(body.to_string())
-            .send();
+        let request = crate::telemetry::inject_trace_headers(
+            self.client
+                .post(url)
+                .header(header::CONTENT_TYPE, "application/json")
+                .bearer_auth(bearer)
+                .body(body.to_string()),
+        );
+        let exchange = request.send();
         match tokio::time::timeout(timeout, exchange).await {
             Err(_) => Err("timed out".into()),
             Ok(Err(e)) => Err(if e.is_connect() {

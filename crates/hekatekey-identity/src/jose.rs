@@ -638,6 +638,7 @@ impl CompactJws {
 
     /// Verify with `keys`, accepting only algorithms in `allowed`. Returns
     /// the algorithm that verified.
+    #[tracing::instrument(skip_all, name = "identity.jws.verify", fields(alg = %self.header.alg))]
     pub fn verify(
         &self,
         keys: VerificationKeys<'_>,
@@ -1007,6 +1008,7 @@ impl JwsSigningKey {
 
     /// Sign `claims` as a compact JWS. `header` holds any members besides
     /// `alg` (e.g. `kid`, `typ`); `alg` is inserted from the key's algorithm.
+    #[tracing::instrument(skip_all, name = "identity.jws.sign", fields(alg = %self.algorithm()))]
     pub fn sign(&self, header: &Value, claims: &Value) -> Result<String, hekatekey_core::Error> {
         let mut header = header.as_object().cloned().unwrap_or_default();
         header.insert("alg".into(), self.algorithm().as_str().into());

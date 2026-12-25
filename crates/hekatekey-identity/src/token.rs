@@ -370,6 +370,7 @@ struct Header {
 /// signer's `alg` and `kid` and, when given, `typ`. The one place this
 /// crate produces a JWS: access tokens, ID tokens and signed UserInfo
 /// responses all go through it.
+#[tracing::instrument(skip_all, name = "identity.token.sign_jws", fields(alg = %signer.alg().as_str()))]
 pub async fn sign_jws<T: Serialize>(
     signer: &dyn TokenSigner,
     typ: Option<&str>,
@@ -420,6 +421,7 @@ pub struct VerifiedJws {
 /// strict-JSON header with an allowed `alg`, no `crit`, a `kid` naming a key
 /// of `jwks` published for that same `alg`, and the signature. Claims are
 /// the caller's business — nothing in the payload is interpreted here.
+#[tracing::instrument(skip_all, name = "identity.token.verify_jws")]
 pub fn verify_jws(token: &str, jwks: &Jwks) -> Result<VerifiedJws, TokenError> {
     if token.len() > MAX_TOKEN_BYTES {
         return Err(TokenError::Malformed);
@@ -518,6 +520,7 @@ impl VerifyOptions {
 
 /// Verify an access token against `jwks`. See the module doc comment for
 /// exactly what is and is not checked.
+#[tracing::instrument(skip_all, name = "identity.token.verify_access_token")]
 pub fn verify_access_token(
     token: &str,
     jwks: &Jwks,

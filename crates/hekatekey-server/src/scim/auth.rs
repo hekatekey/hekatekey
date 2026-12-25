@@ -101,12 +101,14 @@ fn other_organization() -> Failure {
 }
 
 /// Authenticate a SCIM request to `org_id`.
+#[tracing::instrument(skip_all, name = "scim.authenticate", fields(org_id = %org_id))]
 pub(crate) async fn authenticate(
     state: &HekatekeyState,
     headers: &HeaderMap,
     org_id: Uuid,
 ) -> Result<Caller, Failure> {
     let Some(token) = bearer(headers) else {
+        state.metrics.record_auth_failure("scim_unauthorized");
         return Err(Failure::unauthenticated());
     };
     let caller = if looks_like_scim_token(token) {
@@ -116,6 +118,7 @@ pub(crate) async fn authenticate(
             .await
             .map_err(|e| internal("looking up a SCIM token", e))?;
         let Some(found) = found.filter(|t| t.is_usable(Utc::now())) else {
+            state.metrics.record_auth_failure("scim_unauthorized");
             return Err(Failure::invalid_token());
         };
         if found.org_id != org_id {

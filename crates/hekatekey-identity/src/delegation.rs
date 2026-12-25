@@ -108,6 +108,7 @@ pub enum NarrowingError {
 /// never more than any `ceilings` (the acting party's own maximum). The
 /// ceilings cap a default silently; an explicit request over a ceiling is
 /// an error, like one over the subject's scope.
+#[tracing::instrument(skip_all, name = "identity.delegation.narrow_scopes")]
 pub fn narrow_scopes(
     requested: Option<&ScopeSet>,
     subject: &ScopeSet,
@@ -141,6 +142,7 @@ pub fn narrow_scopes(
 /// (this deployment as a whole) may be narrowed to any registered resource;
 /// a token for specific resources may only keep a subset of them. With
 /// nothing requested the subject token's audience is kept.
+#[tracing::instrument(skip_all, name = "identity.delegation.narrow_audience")]
 pub fn narrow_audience(
     requested: &[String],
     subject: &Audience,

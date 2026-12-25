@@ -1,4 +1,5 @@
 use super::*;
+use tracing::Instrument;
 
 // ── deciding ─────────────────────────────────────────────────────────────
 
@@ -231,13 +232,20 @@ pub(super) async fn deliver(
         _ => json!({ "auth_req_id": secrets.auth_req_id }),
     };
     let sender = state.provider.notifiers.client_sender(&settings.grants);
-    tokio::spawn(async move {
-        match sender.send(&endpoint, &secrets.token, &body, timeout).await {
-            Ok(status) if (200..300).contains(&status) => {}
-            Ok(status) => tracing::warn!(status, "a CIBA notification was refused"),
-            Err(e) => tracing::warn!(error = %e, "a CIBA notification could not be delivered"),
+    let callback_span = tracing::info_span!(
+        "ciba.deliver_callback",
+        approval_id = %request.approval_id,
+    );
+    tokio::spawn(
+        async move {
+            match sender.send(&endpoint, &secrets.token, &body, timeout).await {
+                Ok(status) if (200..300).contains(&status) => {}
+                Ok(status) => tracing::warn!(status, "a CIBA notification was refused"),
+                Err(e) => tracing::warn!(error = %e, "a CIBA notification could not be delivered"),
+            }
         }
-    });
+        .instrument(callback_span),
+    );
 }
 
 /// §10.3.1: mint the tokens for a push client now.
@@ -283,6 +291,7 @@ pub(super) async fn push_tokens(
     let mut body: Value =
         serde_json::from_slice(&bytes).map_err(|e| OAuthError::server("token response", e))?;
     body["auth_req_id"] = Value::String(auth_req_id.to_string());
+    state.metrics.record_token_issued(GRANT_CIBA);
     Ok(body)
 }
 

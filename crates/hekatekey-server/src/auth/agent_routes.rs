@@ -247,6 +247,7 @@ async fn load(auth: &HekatekeyState, org_id: Uuid, agent_id: Uuid) -> Result<Age
         (status = 403, description = "Not allowed to register this agent", body = ErrorResponse),
     )
 )]
+#[tracing::instrument(skip_all, name = "agent.create", fields(org_id = %user.org_id))]
 pub async fn create_agent(
     State(state): State<HekatekeyState>,
     user: CurrentUser,
@@ -486,6 +487,11 @@ pub async fn rotate_agent_keys(
         (status = 404, description = "No such agent", body = ErrorResponse),
     )
 )]
+#[tracing::instrument(
+    skip_all,
+    name = "agent.disable",
+    fields(org_id = %user.org_id, agent_id = %agent_id)
+)]
 pub async fn disable_agent(
     State(state): State<HekatekeyState>,
     user: CurrentUser,
@@ -514,6 +520,7 @@ pub async fn disable_agent(
         .await
         .map_err(|e| internal_error("disabling an agent", e))?;
     if disabled {
+        auth.metrics.record_agent_kill_switch();
         record(
             auth,
             client

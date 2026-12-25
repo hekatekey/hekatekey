@@ -81,6 +81,7 @@ fn bounded<T>(f: impl FnOnce() -> T) -> T {
 /// Hash `plaintext` with a fresh random salt. Returns the PHC-format string
 /// (algorithm + params + salt + hash, all self-describing) — that whole
 /// string is what a store persists; [`verify`] takes it back as-is.
+#[tracing::instrument(skip_all, name = "identity.argon2.hash")]
 pub(crate) fn hash(plaintext: &str) -> Result<String, Error> {
     let salt = SaltString::generate(&mut OsRng);
     bounded(|| {
@@ -101,6 +102,7 @@ pub(crate) fn hash(plaintext: &str) -> Result<String, Error> {
 /// stored hash, exactly like a wrong plaintext: a caller comparing "verified
 /// vs not" must not be able to distinguish "corrupt data" from "wrong
 /// secret" either.
+#[tracing::instrument(skip_all, name = "identity.argon2.verify")]
 pub(crate) fn verify(plaintext: &str, stored_hash: &str) -> bool {
     match PasswordHash::new(stored_hash) {
         Ok(parsed) => bounded(|| {

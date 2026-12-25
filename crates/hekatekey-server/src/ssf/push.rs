@@ -144,6 +144,7 @@ impl PushClient {
     }
 
     /// POST `set` to `url`. Never errors: every failure is an outcome.
+    #[tracing::instrument(skip_all, name = "ssf.push.deliver")]
     pub async fn deliver(&self, url: &str, authorization: Option<&str>, set: &str) -> PushOutcome {
         let retry = |reason: &str| PushOutcome::Retry {
             reason: reason.to_string(),
@@ -162,12 +163,13 @@ impl PushClient {
         if literal_refused(&parsed, &self.allowed_private) {
             return retry("the endpoint resolves to an address this server does not send to");
         }
-        let mut request = self
-            .client
-            .post(parsed)
-            .header(reqwest::header::CONTENT_TYPE, SET_MEDIA_TYPE)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .body(set.to_string());
+        let mut request = crate::telemetry::inject_trace_headers(
+            self.client
+                .post(parsed)
+                .header(reqwest::header::CONTENT_TYPE, SET_MEDIA_TYPE)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .body(set.to_string()),
+        );
         if let Some(authorization) = authorization {
             request = request.header(reqwest::header::AUTHORIZATION, authorization);
         }

@@ -796,6 +796,7 @@ pub async fn signup(
         (status = 503, description = "The rate limiter is unavailable; nothing was checked", body = ErrorResponse),
     )
 )]
+#[tracing::instrument(skip_all, name = "auth.login")]
 pub async fn login(
     State(state): State<HekatekeyState>,
     client: ClientContext,
@@ -805,11 +806,13 @@ pub async fn login(
     let auth = &state;
     require_same_origin(&headers)?;
     if let Some(refused) = login_hardening::enforce_rate_limit(auth, "login", &client).await {
+        auth.metrics.record_auth_failure("rate_limited");
         return Ok(refused);
     }
     let email = body.email.trim().to_ascii_lowercase();
     let Some(user) = login_hardening::check_password(auth, &email, &body.password, &client).await?
     else {
+        auth.metrics.record_auth_failure("login_failed");
         return Err(login_hardening::wrong_credentials());
     };
     // admin: a platform operator disabled this account. Checked only after
