@@ -186,8 +186,10 @@ CREATE INDEX IF NOT EXISTS hekatekey_clients_org_id_idx
 -- hekatekey_users/hekatekey_credentials, same
 -- separation-of-concern discipline hekatekey_credentials/
 -- hekatekey_clients follow. Unlike those two, secret_base32 is
--- stored RETRIEVABLE, not hashed — see hekatekey-identity's mfa module doc
--- comment for why that's an inherent property of TOTP, not a shortcut.
+-- stored RETRIEVABLE, not hashed, because checking a code needs it: it is
+-- encrypted under a key derived from the root key (hekatekey-identity's
+-- totp_seed module). A seed imported from another server is sealed at the
+-- next unseal.
 -- One row per user (PRIMARY KEY user_id): MFA is user-global, never
 -- org-scoped, the same as a password credential — org_id below is audit
 -- context only (the org active when enrollment was initiated, mirroring

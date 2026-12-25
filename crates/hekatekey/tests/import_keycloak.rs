@@ -305,7 +305,7 @@ issuer = "http://127.0.0.1:{port}"
     );
     let challenge: serde_json::Value = challenge.json().await.unwrap();
     assert_eq!(challenge["mfaRequired"], true, "{challenge}");
-    let secret: String = sqlx::query_scalar(
+    let stored: String = sqlx::query_scalar(
         "SELECT m.secret_base32 FROM hekatekey_mfa m JOIN hekatekey_users u USING (user_id) \
          WHERE u.email = 'dave@acme.example.test'",
     )
@@ -314,7 +314,10 @@ issuer = "http://127.0.0.1:{port}"
     .unwrap();
     // Keycloak's secret string, which is what the user's app was given.
     let app_secret = hekatekey_identity_base32(b"JBSWY3DPEHPK3PXPJBSW");
-    assert_eq!(secret, app_secret);
+    assert!(
+        !stored.contains(&app_secret),
+        "sealed when the server was unsealed"
+    );
     let code =
         hekatekey_identity::mfa::generate_current_totp_code(&app_secret, chrono_now()).unwrap();
     let verified = http

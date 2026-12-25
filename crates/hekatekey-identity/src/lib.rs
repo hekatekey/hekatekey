@@ -191,4 +191,5 @@ pub mod ssrf;
 pub mod storage;
 pub mod subject;
 pub mod token;
+pub mod totp_seed;
 pub mod webauthn;

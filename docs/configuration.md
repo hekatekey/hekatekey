@@ -396,16 +396,16 @@ and OAuth clients can be granted them.
 
 ## Sealing
 
-The key that encrypts every signing key is derived from a 32-byte **root
-key** generated at `hekatekey init`. The root key is stored only wrapped
+The keys that encrypt every signing key and every TOTP seed are derived from
+a 32-byte **root key** generated at `hekatekey init`. The root key is stored only wrapped
 under a key derived from the operator's **unseal passphrase** (Argon2id,
 64 MiB, 3 passes, random salt); the salt, the wrapped key and a verifier
 are in `hekatekey_seal`, the passphrase is nowhere.
 
 A server starts **sealed**: sign-in, sessions, API keys, the metadata
 document, the JWKS, introspection and revocation work, but minting tokens
-(`POST /auth/token`, `POST /oauth/token`) and rotating signing keys answer
-**503** until it is unsealed, with `--unseal-passphrase-file` at start or
+(`POST /auth/token`, `POST /oauth/token`), rotating signing keys, enrolling
+in TOTP and checking a TOTP code answer **503** until it is unsealed, with `--unseal-passphrase-file` at start or
 `POST /admin/unseal` by a platform operator. Every instance is unsealed
 separately. A wrong passphrase is refused (403); unseal attempts share the
 per-address sign-in rate limit.

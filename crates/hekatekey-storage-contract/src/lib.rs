@@ -72,6 +72,7 @@ pub struct Stores {
 
 impl From<Storage> for Stores {
     fn from(s: Storage) -> Self {
+        s.mfa.install_seed_key(&[7; 32]);
         Stores {
             orgs: s.orgs,
             sessions: s.sessions,
