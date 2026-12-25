@@ -109,6 +109,20 @@ fn revoked_by(gate: Option<&Item>, seen: i64) -> Result<Option<Revocation>, Erro
     Ok(Some((time.unwrap_or_else(now), reason)))
 }
 
+/// The revocation of all the user's families, if it includes `family`. The
+/// families of a kept session stay, unless an earlier revocation, which did
+/// not keep it, had already ended them.
+fn revoked_with_user(user: Option<&Item>, family: &Item) -> Result<Option<Revocation>, Error> {
+    let seen = family.int("user_family_epoch")?;
+    if let Some(user) = user {
+        let kept = user.opt_uuid("families_kept_session")? == Some(family.uuid("session_id")?);
+        if kept && seen >= user.opt_int("families_kept_from")?.unwrap_or(0) {
+            return Ok(None);
+        }
+    }
+    revoked_by(user, seen)
+}
+
 /// A family with everything that decides about it.
 struct Loaded {
     item: Item,
@@ -130,6 +144,7 @@ async fn load(table: &Table, family_id: Uuid) -> Result<Option<Loaded>, Error> {
         client_epoch_key(&hashed(&[client_id])),
     ];
     let [session, user, org, activity, client] = get_array(table, keys).await?;
+    let by_user = revoked_with_user(user.as_ref(), &item)?;
     let Some(session_item) = session else {
         return Ok(None);
     };
@@ -142,6 +157,7 @@ async fn load(table: &Table, family_id: Uuid) -> Result<Option<Loaded>, Error> {
             client.as_ref(),
             item.int("client_family_epoch")?,
         )?];
+        gates.push(by_user);
         if !family.offline {
             let seen = item.int("session_family_epoch")?;
             gates.push(revoked_by(Some(&session_item), seen)?);
@@ -399,7 +415,7 @@ impl RefreshTokenStore for DynamoRefreshTokenStore {
             client_epoch_key(&client_hash),
         ];
         let [session, user, org, client] = get_array(&self.table, keys).await?;
-        let (Some(session), Some(_), Some(_)) = (session, user, super::live(org)?) else {
+        let (Some(session), Some(user), Some(_)) = (session, user, super::live(org)?) else {
             return Err(Error::Database(
                 "a refresh family needs an existing session, user and organization".to_string(),
             ));
@@ -421,6 +437,7 @@ impl RefreshTokenStore for DynamoRefreshTokenStore {
             .with("absolute_expires_at", new.absolute_expires_at)
             .with("session_family_epoch", epoch(Some(&session))?)
             .with("client_family_epoch", epoch(client.as_ref())?)
+            .with("user_family_epoch", epoch(Some(&user))?)
             .with_ttl(garbage_at);
         let family = family_from(&item)?;
 
@@ -565,6 +582,46 @@ impl RefreshTokenStorage for DynamoRefreshTokenStore {
     async fn revoke_families_for_client(&self, client_id: &str) -> Result<u64, Error> {
         let scope = Scope::Client(hashed(&[client_id]));
         revoke_all(&self.table, scope, FamilyRevocationReason::Revoked).await
+    }
+
+    /// Moves the user's epoch, which every read of a family compares.
+    async fn revoke_families_for_user(
+        &self,
+        user_id: Uuid,
+        except_session: Option<Uuid>,
+    ) -> Result<(), Error> {
+        let moved = |rest: &str| {
+            Expr::new(format!(
+                "SET family_epoch = if_not_exists(family_epoch, :zero) + :one, \
+                 families_revoked_at = :now, families_revoked_reason = :reason{rest}"
+            ))
+            .value(":zero", 0)
+            .value(":one", 1)
+            .value(":now", now())
+            .value(":reason", FamilyRevocationReason::Revoked.as_str())
+        };
+        let key = || user_key(user_id);
+        let Some(session) = except_session else {
+            let all = moved(" REMOVE families_kept_session, families_kept_from");
+            self.table.update(key(), all, Some(Expr::exists())).await?;
+            return Ok(());
+        };
+        // The session the last revocation kept as well: what stayed stays.
+        let same = Expr::new("families_kept_session = :kept").value(":kept", session);
+        if self
+            .table
+            .update(key(), moved(""), Some(same))
+            .await?
+            .is_none()
+        {
+            let kept = moved(
+                ", families_kept_session = :kept, \
+                 families_kept_from = if_not_exists(family_epoch, :zero)",
+            )
+            .value(":kept", session);
+            self.table.update(key(), kept, Some(Expr::exists())).await?;
+        }
+        Ok(())
     }
 
     async fn client_org(&self, client_id: Uuid) -> Result<Option<Uuid>, Error> {

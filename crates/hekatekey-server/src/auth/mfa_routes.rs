@@ -39,7 +39,8 @@ use super::login_hardening::{
     ClientContext,
 };
 use super::routes::{
-    active_organizations, me_response, require_same_origin, start_session, with_session,
+    active_organizations, me_response, password_authentication, require_same_origin, start_session,
+    with_session,
 };
 use super::{CurrentUser, HekatekeyState};
 use crate::{internal_error, ApiError, ErrorResponse};
@@ -391,7 +392,14 @@ pub async fn verify_mfa(
             .metadata(serde_json::json!({ "method": method })),
     )
     .await;
-    let session = start_session(auth, user_id, org_id, &client).await?;
+    let session = start_session(
+        auth,
+        user_id,
+        org_id,
+        &client,
+        &password_authentication(Some(method)),
+    )
+    .await?;
     record_sign_in(auth, user_id, org_id, &client, method).await;
     crate::ssf::events::session_established(
         auth,

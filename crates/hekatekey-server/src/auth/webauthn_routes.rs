@@ -226,6 +226,36 @@ fn unauthorized(msg: &str) -> ApiError {
 
 // ── authenticated management endpoints ───────────────────────────────────
 
+/// How old a sign-in may be to change the account's passkeys: the age
+/// Keycloak allows for `kc_action`.
+const RECENT_SIGN_IN_SECONDS: i64 = crate::ui::required_action::KC_ACTION_MAX_AGE;
+
+/// A passkey signs in on its own, so a session cookie is not enough to add or
+/// remove one: the user must have signed in directly, a short while ago.
+async fn require_recent_sign_in(
+    state: &HekatekeyState,
+    user: &CurrentUser,
+) -> Result<(), ApiError> {
+    super::federated::require_direct_sign_in(state, user).await?;
+    let recent = state
+        .provider
+        .oidc
+        .session_authentication(user.session_id)
+        .await
+        .map_err(|e| internal_error("reading the session's authentication", e))?
+        .is_some_and(|authentication| {
+            authentication.auth_time + chrono::Duration::seconds(RECENT_SIGN_IN_SECONDS)
+                >= chrono::Utc::now()
+        });
+    if !recent {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "sign in again to change your passkeys",
+        ));
+    }
+    Ok(())
+}
+
 /// Start registering a new passkey for the signed-in account.
 #[utoipa::path(
     post,
@@ -236,6 +266,7 @@ fn unauthorized(msg: &str) -> ApiError {
         (status = 200, description = "Registration challenge and PublicKeyCredentialCreationOptions", body = PasskeyRegisterStartResponse),
         (status = 400, description = "WebAuthn relying party is not configured", body = ErrorResponse),
         (status = 401, description = "Not signed in", body = ErrorResponse),
+        (status = 403, description = "Not a recent, direct sign-in", body = ErrorResponse),
     )
 )]
 pub async fn register_passkey_start(
@@ -243,7 +274,7 @@ pub async fn register_passkey_start(
     user: CurrentUser,
     Json(body): Json<PasskeyRegisterStartRequest>,
 ) -> Result<Json<PasskeyRegisterStartResponse>, ApiError> {
-    super::federated::require_direct_sign_in(&state, &user).await?;
+    require_recent_sign_in(&state, &user).await?;
     let (rp, cfg) = resolve_relying_party(&state).await?;
     let account = state
         .orgs
@@ -432,6 +463,7 @@ pub async fn list_passkeys(
     responses(
         (status = 204, description = "Passkey deleted"),
         (status = 401, description = "Not signed in", body = ErrorResponse),
+        (status = 403, description = "Not a recent, direct sign-in", body = ErrorResponse),
         (status = 404, description = "No such passkey on this account", body = ErrorResponse),
     )
 )]
@@ -441,7 +473,7 @@ pub async fn delete_passkey(
     client: ClientContext,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    super::federated::require_direct_sign_in(&state, &user).await?;
+    require_recent_sign_in(&state, &user).await?;
     let existing = state
         .storage
         .webauthn

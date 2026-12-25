@@ -734,6 +734,17 @@ pub trait RefreshTokenStorage: RefreshTokenStore + AccessTokenDenylist + Send + 
     /// at once. Returns how many families were revoked.
     async fn revoke_families_for_client(&self, client_id: &str) -> Result<u64, Error>;
 
+    /// Revoke every live refresh family of `user_id`, in every organization,
+    /// offline ones included, but not those of `except_session` (the one a
+    /// user changing their password stays in). For when what the user granted
+    /// may have been granted by somebody else: a new password, a disabled
+    /// account.
+    async fn revoke_families_for_user(
+        &self,
+        user_id: Uuid,
+        except_session: Option<Uuid>,
+    ) -> Result<(), Error>;
+
     /// The organization a client (service account) belongs to, or `None`
     /// if no client has this id. What an OAuth token endpoint needs before
     /// it can call the org-scoped

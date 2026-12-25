@@ -263,6 +263,11 @@ pub async fn reset_password(
         .map_err(|e| internal_error("password reset: setting the password", e))?;
     // The password has changed; failing to end the old sessions is a 500,
     // not a silent success, because a stolen session might still be alive.
+    auth.tokens
+        .refresh
+        .revoke_families_for_user(reset.user_id, None)
+        .await
+        .map_err(|e| internal_error("password reset: revoking refresh tokens", e))?;
     let revoked = auth
         .sessions
         .revoke_all_sessions_for_user(reset.user_id)
