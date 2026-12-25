@@ -17,6 +17,8 @@
 //! then revoke what the code produced, so the store also remembers the
 //! refresh family and access-token `jti` issued from each code
 //! ([`AuthorizationCodeStore::record_issued`]), and a replay revokes both.
+//! A replay that arrives while the tokens are still being issued is
+//! remembered, and the redemption revokes them itself.
 //!
 //! # PKCE (RFC 7636)
 //!
@@ -191,15 +193,19 @@ pub trait AuthorizationCodeStore: Send + Sync {
     /// Consume the code with this hash, atomically: of two concurrent
     /// redemptions exactly one is [`CodeRedemption::Redeemed`]. Expiry is
     /// the caller's check (an expired code is still reported, so a replay of
-    /// an expired code is still detectable).
+    /// an expired code is still detectable). A second presentation is
+    /// remembered for [`Self::record_issued`].
     async fn redeem_code(
         &self,
         code_hash: &str,
         now: DateTime<Utc>,
     ) -> Result<CodeRedemption, Error>;
 
-    /// Remember what was issued from a redeemed code.
-    async fn record_issued(&self, code_hash: &str, issued: &IssuedFromCode) -> Result<(), Error>;
+    /// Remember what was issued from a redeemed code. Returns whether the
+    /// code was presented again before this: that replay had nothing to
+    /// revoke yet, so the caller revokes `issued`. Of a replay and a record
+    /// at the same time, at least one sees the other.
+    async fn record_issued(&self, code_hash: &str, issued: &IssuedFromCode) -> Result<bool, Error>;
 
     /// Delete codes that expired before `before`. Returns how many.
     async fn purge_codes(&self, before: DateTime<Utc>) -> Result<u64, Error>;

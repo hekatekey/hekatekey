@@ -672,6 +672,10 @@ CREATE TABLE IF NOT EXISTS hekatekey_authorization_codes (
 CREATE INDEX IF NOT EXISTS hekatekey_authorization_codes_expires_at_idx
     ON hekatekey_authorization_codes (expires_at);
 
+-- When a consumed code was presented again.
+ALTER TABLE hekatekey_authorization_codes
+    ADD COLUMN IF NOT EXISTS replayed_at TIMESTAMPTZ;
+
 -- What a user granted a client within one organization (incremental: the
 -- scopes only ever grow until the grant is revoked).
 CREATE TABLE IF NOT EXISTS hekatekey_consents (
