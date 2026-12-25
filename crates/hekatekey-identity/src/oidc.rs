@@ -105,8 +105,9 @@ pub const ACR_TWO_FACTOR: &str = "urn:hekatekey:acr:2fa";
 pub const ACR_VALUES: [&str; 2] = [ACR_ONE_FACTOR, ACR_TWO_FACTOR];
 
 /// RFC 8176 `amr` for a sign-in: `pwd`, plus `otp` and `mfa` for a TOTP
-/// code, or `mfa` for a backup code (a second factor, but not a one-time
-/// password in RFC 8176's sense).
+/// code, `hwk` and `mfa` for a WebAuthn passkey second factor, or `mfa` for
+/// a backup code (a second factor, but not a one-time password in RFC 8176's
+/// sense).
 pub fn amr_for(second_factor: Option<&str>) -> Vec<String> {
     let mut amr = vec!["pwd".to_string()];
     match second_factor {
@@ -114,10 +115,26 @@ pub fn amr_for(second_factor: Option<&str>) -> Vec<String> {
             amr.push("otp".to_string());
             amr.push("mfa".to_string());
         }
+        Some("passkey") | Some("webauthn") => {
+            amr.push("hwk".to_string());
+            amr.push("mfa".to_string());
+        }
         Some(_) => amr.push("mfa".to_string()),
         None => {}
     }
     amr
+}
+
+/// RFC 8176 `amr` for a passwordless WebAuthn / passkey sign-in: `hwk`
+/// (hardware/cryptographic proof-of-possession key), plus `user` and `mfa`
+/// when user verification (`UV`) succeeded (phishing-resistant multi-factor
+/// authentication, earning [`ACR_TWO_FACTOR`]).
+pub fn amr_for_passkey(user_verified: bool) -> Vec<String> {
+    if user_verified {
+        vec!["hwk".to_string(), "user".to_string(), "mfa".to_string()]
+    } else {
+        vec!["hwk".to_string()]
+    }
 }
 
 /// The `acr` an `amr` earns.

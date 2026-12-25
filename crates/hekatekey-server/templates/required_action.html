@@ -41,6 +41,18 @@
     <label class="ws-label" for="totp">{{ t["action.totp_code"] }}</label>
     <input class="ws-input ws-input-code" id="totp" name="totp" type="text" inputmode="numeric" autocomplete="one-time-code" required autofocus>
   </div>
+  {% elif action.alias == "webauthn-register" %}
+  <p class="ws-subtitle">{{ t["action.webauthn_help"] }}</p>
+  <div id="webauthn-options" data-challenge-id="{{ webauthn.challengeId }}" data-options="{{ webauthn.optionsJson }}"></div>
+  <input type="hidden" id="challenge-id" name="challenge-id" value="{{ webauthn.challengeId }}">
+  <input type="hidden" id="credential-id" name="credential-id" value="">
+  <input type="hidden" id="client-data-json" name="client-data-json" value="">
+  <input type="hidden" id="attestation-object" name="attestation-object" value="">
+  <input type="hidden" id="transports" name="transports" value="">
+  <div class="ws-field">
+    <label class="ws-label" for="label">{{ t["action.webauthn_label"] }}</label>
+    <input class="ws-input" id="label" name="label" type="text" maxlength="120" value="Passkey">
+  </div>
   {% elif action.alias == "TERMS_AND_CONDITIONS" %}
   <p class="ws-subtitle" id="terms-text">{{ t["action.terms_text"] }}</p>
   {% elif action.alias == "delete_account" %}

@@ -140,7 +140,7 @@ impl utoipa::Modify for SecurityAddon {
 fn api_routes() -> OpenApiRouter<HekatekeyState> {
     use auth::{
         admin_routes, agent_routes, audit_routes, dpop, mfa_routes, password_reset_routes,
-        routes as account, settings_routes, token_routes,
+        routes as account, settings_routes, token_routes, webauthn_routes,
     };
     OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(account::auth_options))
@@ -209,6 +209,12 @@ fn api_routes() -> OpenApiRouter<HekatekeyState> {
         .routes(routes!(mfa_routes::confirm_mfa))
         .routes(routes!(mfa_routes::disable_mfa))
         .routes(routes!(mfa_routes::regenerate_backup_codes))
+        .routes(routes!(webauthn_routes::register_passkey_start))
+        .routes(routes!(webauthn_routes::register_passkey_finish))
+        .routes(routes!(webauthn_routes::list_passkeys))
+        .routes(routes!(webauthn_routes::delete_passkey))
+        .routes(routes!(webauthn_routes::login_passkey_start))
+        .routes(routes!(webauthn_routes::login_passkey_finish))
         .routes(routes!(audit_routes::list_audit_events))
         .routes(routes!(
             settings_routes::get_settings,

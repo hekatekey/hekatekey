@@ -164,6 +164,50 @@ impl Default for MfaSettings {
     }
 }
 
+/// WebAuthn / Passkeys (FIDO2) relying party settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct WebAuthnSettings {
+    /// Relying Party ID (domain name, e.g. `auth.example.com`).
+    /// `null`: derived from the configured `issuer` or `publicUrl` host.
+    pub rp_id: Option<String>,
+    /// Human-readable Relying Party display name shown by authenticators
+    /// (1 to 120 characters).
+    pub rp_name: String,
+    /// Additional allowed WebAuthn origins (`scheme://host[:port]`) besides
+    /// the origin(s) derived from `issuer` and `publicUrl`.
+    pub allowed_origins: Vec<String>,
+    /// Lifetime of a WebAuthn registration or login challenge (30 to 600
+    /// seconds).
+    pub challenge_ttl_seconds: i64,
+    /// Require user verification (biometric / PIN) during registration and
+    /// sign-in ceremonies.
+    pub require_user_verification: bool,
+}
+
+impl Default for WebAuthnSettings {
+    fn default() -> Self {
+        WebAuthnSettings {
+            rp_id: None,
+            rp_name: "Hekatekey".to_string(),
+            allowed_origins: Vec::new(),
+            challenge_ttl_seconds:
+                hekatekey_identity::webauthn::DEFAULT_WEBAUTHN_CHALLENGE_TTL_SECS,
+            require_user_verification: false,
+        }
+    }
+}
+
+/// Runtime WebAuthn configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebAuthnConfig {
+    pub rp_id: Option<String>,
+    pub rp_name: String,
+    pub allowed_origins: Vec<String>,
+    pub challenge_ttl: Duration,
+    pub require_user_verification: bool,
+}
+
 /// Access tokens, refresh tokens and signing keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
@@ -357,6 +401,8 @@ pub struct GlobalSettings {
     /// address). Empty: the TCP peer is always the client.
     pub trusted_proxies: Vec<String>,
     pub mfa: MfaSettings,
+    /// WebAuthn / Passkeys (FIDO2) relying party settings.
+    pub webauthn: WebAuthnSettings,
     pub tokens: TokenSettingsDocument,
     pub dpop: DpopSettings,
     pub token_exchange: TokenExchangeSettings,
@@ -418,6 +464,7 @@ impl Default for GlobalSettings {
             rate_limit: RateLimitSettings::default(),
             trusted_proxies: Vec::new(),
             mfa: MfaSettings::default(),
+            webauthn: WebAuthnSettings::default(),
             tokens: TokenSettingsDocument::default(),
             dpop: DpopSettings::default(),
             token_exchange: TokenExchangeSettings::default(),
@@ -901,6 +948,47 @@ impl GlobalSettings {
                 );
             }
         }
+        errors.range(
+            "webauthn.challengeTtlSeconds",
+            self.webauthn.challenge_ttl_seconds,
+            30,
+            600,
+        );
+        let rp_name = self.webauthn.rp_name.trim();
+        if rp_name.is_empty()
+            || rp_name.chars().count() > hekatekey_identity::webauthn::MAX_PASSKEY_LABEL_LEN
+        {
+            errors.push("webauthn.rpName", "must be 1 to 120 characters");
+        }
+        if let Some(rp_id) = self.webauthn.rp_id.as_deref() {
+            let trimmed = rp_id.trim();
+            let valid_rp = !trimmed.is_empty()
+                && !trimmed.chars().any(char::is_whitespace)
+                && !trimmed.contains(['/', ':', '?', '#'])
+                && (trimmed.eq_ignore_ascii_case("localhost")
+                    || trimmed == "127.0.0.1"
+                    || is_valid_host_name(&trimmed.to_ascii_lowercase()));
+            if !valid_rp {
+                errors.push(
+                    "webauthn.rpId",
+                    "must be a valid domain name (or localhost)",
+                );
+            }
+        }
+        for (index, origin) in self.webauthn.allowed_origins.iter().enumerate() {
+            match url::Url::parse(origin) {
+                Ok(parsed)
+                    if (parsed.scheme() == "https" || is_secure_issuer(origin))
+                        && parsed.path() == "/"
+                        && parsed.query().is_none()
+                        && parsed.fragment().is_none()
+                        && !origin.ends_with('/') => {}
+                _ => errors.push(
+                    &format!("webauthn.allowedOrigins[{index}]"),
+                    "must be an https origin (`scheme://host[:port]`, no path or trailing slash; http allowed on loopback)",
+                ),
+            }
+        }
         errors.into_result()
     }
 
@@ -1039,6 +1127,19 @@ impl GlobalSettings {
                 block_common_passwords: self.password_policy.block_common_passwords,
                 hibp_check_enabled: self.password_policy.hibp_check_enabled,
             },
+            webauthn: WebAuthnConfig {
+                rp_id: self
+                    .webauthn
+                    .rp_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase),
+                rp_name: self.webauthn.rp_name.trim().to_string(),
+                allowed_origins: self.webauthn.allowed_origins.clone(),
+                challenge_ttl: Duration::seconds(self.webauthn.challenge_ttl_seconds),
+                require_user_verification: self.webauthn.require_user_verification,
+            },
         }
     }
 }
@@ -1174,12 +1275,49 @@ pub struct EffectiveSettings {
     pub logout: crate::logout::settings::LogoutSettings,
     /// NIST SP 800-63B-4 password length and breached-password policy.
     pub password_policy: PasswordPolicy,
+    /// WebAuthn / Passkeys (FIDO2) relying party settings.
+    pub webauthn: WebAuthnConfig,
 }
 
 impl EffectiveSettings {
     /// What a signed-in member with `role` holds.
     pub fn scopes_for_role(&self, role: Role) -> ScopeSet {
         self.role_scopes.get(&role).cloned().unwrap_or_default()
+    }
+
+    /// Resolve the WebAuthn [`hekatekey_identity::webauthn::RelyingParty`] from
+    /// the configured `issuer` / `publicUrl` and `webauthn` settings.
+    pub fn relying_party(&self) -> Result<hekatekey_identity::webauthn::RelyingParty, Error> {
+        let base_url = self
+            .issuer
+            .as_deref()
+            .or(self.auth.public_url.as_deref())
+            .ok_or_else(|| {
+                Error::invalid(
+                    "issuer",
+                    "WebAuthn requires `issuer` or `publicUrl` to be configured in deployment settings",
+                )
+            })?;
+        let mut extra_origins = self.webauthn.allowed_origins.clone();
+        if let (Some(issuer), Some(public_url)) =
+            (self.issuer.as_deref(), self.auth.public_url.as_deref())
+        {
+            if issuer != public_url {
+                if let Ok(url) = url::Url::parse(public_url) {
+                    if let Ok(origin) = hekatekey_identity::webauthn::normalize_origin(&url) {
+                        if !extra_origins.contains(&origin) {
+                            extra_origins.push(origin);
+                        }
+                    }
+                }
+            }
+        }
+        hekatekey_identity::webauthn::RelyingParty::from_base_url(
+            base_url,
+            self.webauthn.rp_id.as_deref(),
+            &self.webauthn.rp_name,
+            &extra_origins,
+        )
     }
 }
 

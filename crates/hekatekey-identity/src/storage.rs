@@ -46,6 +46,7 @@ use crate::security_event::SecurityEventSink;
 use crate::session::SessionStore;
 use crate::signing_key::SigningKeyStore;
 use crate::ssf::store::SsfStore;
+use crate::webauthn::WebAuthnStore;
 
 /// How a session was authenticated.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -831,6 +832,8 @@ pub struct Storage {
     pub mfa: Arc<dyn MfaStore>,
     /// Sign-ins waiting for a second factor.
     pub mfa_challenges: Arc<dyn MfaChallengeStorage>,
+    /// WebAuthn / Passkeys credentials and single-use ceremony challenges.
+    pub webauthn: Arc<dyn WebAuthnStore>,
     /// Token signing keys.
     pub signing_keys: Arc<dyn SigningKeyStore>,
     /// Refresh families and the access-token denylist.

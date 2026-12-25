@@ -86,6 +86,7 @@ required-features = ["browser-tests"]
 [dev-dependencies]
 # The tests use `hekatekey_server::testing`.
 hekatekey-server = { path = ".", features = ["test-support"] }
+aws-lc-rs = { workspace = true }
 rcgen = { workspace = true }
 tower = { workspace = true }
 opentelemetry_sdk = { workspace = true }

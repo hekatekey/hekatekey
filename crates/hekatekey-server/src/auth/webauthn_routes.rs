@@ -1,0 +1,783 @@
+//! WebAuthn / Passkeys (FIDO2) HTTP API: passkey management for signed-in
+//! accounts and passwordless passkey sign-in.
+//!
+//! **Account management** (requires an authenticated user session or bearer
+//! token):
+//! - `POST /auth/passkeys/register/start` — create a single-use registration
+//!   challenge and W3C `PublicKeyCredentialCreationOptions` JSON.
+//! - `POST /auth/passkeys/register/finish` — consume the challenge, verify the
+//!   attestation & COSE public key, and store the passkey.
+//! - `GET /auth/passkeys` — list the signed-in account's registered passkeys.
+//! - `DELETE /auth/passkeys/{id}` — remove one passkey belonging to the
+//!   signed-in account.
+//!
+//! **Passwordless sign-in** (public, same-origin & rate-limited):
+//! - `POST /auth/passkeys/login/start` — create a single-use authentication
+//!   challenge and W3C `PublicKeyCredentialRequestOptions` JSON (discoverable
+//!   by default, or scoped by optional `email`).
+//! - `POST /auth/passkeys/login/finish` — atomically consume the challenge,
+//!   verify the assertion signature and monotonic `signCount`, enforce account
+//!   lockout & disabled-account checks, record elevated `amr`/`acr` (`hwk`,
+//!   `user`, `mfa` → `urn:hekatekey:acr:2fa` when UV succeeded), log audit &
+//!   CAEP events, and set the standard `HttpOnly; SameSite=Lax` session cookie.
+
+#![forbid(unsafe_code)]
+
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use chrono::{DateTime, Utc};
+use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::oidc::{acr_for, amr_for_passkey};
+use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
+use hekatekey_identity::webauthn::{
+    build_authentication_options, build_registration_options, generate_challenge, normalize_label,
+    parse_client_data_json, verify_authentication, verify_registration, AuthenticationResponse,
+    NewWebAuthnCredential, RegistrationResponse, RelyingParty, WebAuthnChallenge,
+    WebAuthnChallengeKind, WebAuthnCredential, WebAuthnError,
+};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::login_hardening::{
+    enforce_rate_limit, is_account_locked, record, record_credential_failure, record_sign_in,
+    ClientContext,
+};
+use super::routes::{
+    active_organizations, me_response, require_same_origin, start_oidc_session, MeResponse,
+};
+use super::{CurrentUser, HekatekeyState};
+use crate::{internal_error, ApiError, ErrorResponse};
+
+// ── wire types ───────────────────────────────────────────────────────────
+
+#[derive(Deserialize, Default, ToSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PasskeyRegisterStartRequest {
+    /// Request a discoverable (resident) credential from the authenticator.
+    /// Defaults to `false` (`residentKey: "preferred"`).
+    pub require_resident_key: Option<bool>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyRegisterStartResponse {
+    /// Server-side challenge identifier to echo back to `/register/finish`.
+    pub challenge_id: Uuid,
+    pub expires_at: DateTime<Utc>,
+    /// W3C `PublicKeyCredentialCreationOptions` JSON.
+    #[schema(value_type = Object)]
+    pub options: serde_json::Value,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyRegisterFinishRequest {
+    /// Challenge identifier returned by `/auth/passkeys/register/start`.
+    /// Optional: if omitted, matched by the challenge inside `clientDataJSON`.
+    pub challenge_id: Option<Uuid>,
+    /// Human-friendly passkey label (e.g. `"MacBook Touch ID"`).
+    pub label: Option<String>,
+    /// Optional base64url credential ID (if supplied, verified against `authData`).
+    pub id: Option<String>,
+    /// Base64url-encoded `response.clientDataJSON`.
+    #[serde(alias = "clientDataJSON")]
+    pub client_data_json: String,
+    /// Base64url-encoded `response.attestationObject`.
+    pub attestation_object: String,
+    /// Optional authenticator transports (`internal`, `hybrid`, `usb`, `nfc`, `ble`, `smart-card`).
+    #[serde(default)]
+    pub transports: Vec<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyView {
+    pub id: Uuid,
+    /// Base64url-encoded authenticator credential ID.
+    pub credential_id: String,
+    /// COSE algorithm name (`ES256`, `EdDSA`, `RS256`).
+    pub algorithm: String,
+    pub label: String,
+    pub transports: Vec<String>,
+    pub backup_eligible: bool,
+    pub backup_state: bool,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyListResponse {
+    pub passkeys: Vec<PasskeyView>,
+}
+
+#[derive(Deserialize, Default, ToSchema)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PasskeyLoginStartRequest {
+    /// Optional account email for non-discoverable passkeys. Omit for
+    /// discoverable (usernameless) passkey sign-in.
+    pub email: Option<String>,
+    /// Sign in to this organization when the user belongs to it; otherwise
+    /// the first active organization.
+    pub organization_id: Option<Uuid>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyLoginStartResponse {
+    /// Server-side challenge identifier to echo back to `/login/finish`.
+    pub challenge_id: Uuid,
+    pub expires_at: DateTime<Utc>,
+    /// W3C `PublicKeyCredentialRequestOptions` JSON.
+    #[schema(value_type = Object)]
+    pub options: serde_json::Value,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyLoginFinishRequest {
+    /// Challenge identifier returned by `/auth/passkeys/login/start`.
+    /// Optional: if omitted, matched by the challenge inside `clientDataJSON`.
+    pub challenge_id: Option<Uuid>,
+    /// Base64url-encoded credential ID.
+    pub id: String,
+    /// Base64url-encoded `response.clientDataJSON`.
+    #[serde(alias = "clientDataJSON")]
+    pub client_data_json: String,
+    /// Base64url-encoded `response.authenticatorData`.
+    pub authenticator_data: String,
+    /// Base64url-encoded assertion signature.
+    pub signature: String,
+    /// Optional base64url-encoded `response.userHandle`.
+    pub user_handle: Option<String>,
+    /// Optional target organization override.
+    pub organization_id: Option<Uuid>,
+}
+
+// ── helpers ──────────────────────────────────────────────────────────────
+
+fn passkey_view(cred: &WebAuthnCredential) -> PasskeyView {
+    PasskeyView {
+        id: cred.id,
+        credential_id: URL_SAFE_NO_PAD.encode(&cred.credential_id),
+        algorithm: cred.algorithm.as_str().to_string(),
+        label: cred.label.clone(),
+        transports: cred.transports.clone(),
+        backup_eligible: cred.backup_eligible,
+        backup_state: cred.backup_state,
+        created_at: cred.created_at,
+        last_used_at: cred.last_used_at,
+    }
+}
+
+pub(crate) async fn resolve_relying_party(
+    state: &HekatekeyState,
+) -> Result<(RelyingParty, crate::settings::WebAuthnConfig), ApiError> {
+    let settings = state.global_settings().await?;
+    let rp = settings
+        .relying_party()
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok((rp, settings.webauthn.clone()))
+}
+
+async fn consume_ceremony_challenge(
+    state: &HekatekeyState,
+    challenge_id: Option<Uuid>,
+    client_data_json: &str,
+    kind: WebAuthnChallengeKind,
+) -> Result<Option<WebAuthnChallenge>, ApiError> {
+    let now = Utc::now();
+    if let Some(id) = challenge_id {
+        state
+            .storage
+            .webauthn
+            .consume_challenge(id, kind, now)
+            .await
+            .map_err(|e| internal_error("consuming a WebAuthn challenge", e))
+    } else {
+        let Ok((_, client_data)) = parse_client_data_json(client_data_json) else {
+            return Ok(None);
+        };
+        state
+            .storage
+            .webauthn
+            .consume_challenge_by_value(&client_data.challenge, kind, now)
+            .await
+            .map_err(|e| internal_error("consuming a WebAuthn challenge", e))
+    }
+}
+
+fn fido_credential_type(transports: &[String]) -> CredentialType {
+    if transports.iter().any(|t| t == "internal") {
+        CredentialType::Fido2Platform
+    } else {
+        CredentialType::Fido2Roaming
+    }
+}
+
+fn unauthorized(msg: &str) -> ApiError {
+    ApiError::new(StatusCode::UNAUTHORIZED, msg.to_string())
+}
+
+// ── authenticated management endpoints ───────────────────────────────────
+
+/// Start registering a new passkey for the signed-in account.
+#[utoipa::path(
+    post,
+    path = "/auth/passkeys/register/start",
+    tag = "auth",
+    request_body = PasskeyRegisterStartRequest,
+    responses(
+        (status = 200, description = "Registration challenge and PublicKeyCredentialCreationOptions", body = PasskeyRegisterStartResponse),
+        (status = 400, description = "WebAuthn relying party is not configured", body = ErrorResponse),
+        (status = 401, description = "Not signed in", body = ErrorResponse),
+    )
+)]
+pub async fn register_passkey_start(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    Json(body): Json<PasskeyRegisterStartRequest>,
+) -> Result<Json<PasskeyRegisterStartResponse>, ApiError> {
+    let (rp, cfg) = resolve_relying_party(&state).await?;
+    let account = state
+        .orgs
+        .get_user(user.user_id)
+        .await
+        .map_err(|e| internal_error("loading the user", e))?;
+    let existing = state
+        .storage
+        .webauthn
+        .list_credentials_for_account(user.user_id)
+        .await
+        .map_err(|e| internal_error("listing existing passkeys", e))?;
+
+    let challenge_val = generate_challenge();
+    let stored = state
+        .storage
+        .webauthn
+        .create_challenge(
+            &challenge_val,
+            WebAuthnChallengeKind::Registration,
+            Some(user.user_id),
+            Some(user.org_id),
+            cfg.require_user_verification,
+            cfg.challenge_ttl,
+        )
+        .await
+        .map_err(|e| internal_error("creating a WebAuthn registration challenge", e))?;
+
+    let options = build_registration_options(
+        &rp,
+        user.user_id,
+        &account.email,
+        account.display_name.as_deref(),
+        &stored.challenge,
+        &existing,
+        cfg.require_user_verification,
+        body.require_resident_key.unwrap_or(false),
+        cfg.challenge_ttl,
+    );
+    let options_value = serde_json::to_value(&options)
+        .map_err(|e| internal_error("serializing WebAuthn registration options", e))?;
+
+    Ok(Json(PasskeyRegisterStartResponse {
+        challenge_id: stored.id,
+        expires_at: stored.expires_at,
+        options: options_value,
+    }))
+}
+
+/// Complete passkey registration by verifying the authenticator attestation.
+#[utoipa::path(
+    post,
+    path = "/auth/passkeys/register/finish",
+    tag = "auth",
+    request_body = PasskeyRegisterFinishRequest,
+    responses(
+        (status = 201, description = "Passkey registered", body = PasskeyView),
+        (status = 400, description = "Invalid attestation, duplicate credential, or expired challenge", body = ErrorResponse),
+        (status = 401, description = "Not signed in", body = ErrorResponse),
+    )
+)]
+pub async fn register_passkey_finish(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    client: ClientContext,
+    Json(body): Json<PasskeyRegisterFinishRequest>,
+) -> Result<(StatusCode, Json<PasskeyView>), ApiError> {
+    let (rp, _cfg) = resolve_relying_party(&state).await?;
+    let label = normalize_label(body.label.as_deref())
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let Some(challenge) = consume_ceremony_challenge(
+        &state,
+        body.challenge_id,
+        &body.client_data_json,
+        WebAuthnChallengeKind::Registration,
+    )
+    .await?
+    else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "registration challenge is unknown, expired, or already used".to_string(),
+        ));
+    };
+
+    if challenge.account_id != Some(user.user_id) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "registration challenge does not belong to this account".to_string(),
+        ));
+    }
+
+    let verified = verify_registration(
+        &rp,
+        &challenge.challenge,
+        challenge.require_user_verification,
+        &RegistrationResponse {
+            id: body.id,
+            client_data_json: body.client_data_json,
+            attestation_object: body.attestation_object,
+            transports: body.transports,
+        },
+    )
+    .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let stored = state
+        .storage
+        .webauthn
+        .create_credential(NewWebAuthnCredential {
+            account_id: user.user_id,
+            credential_id: verified.credential_id,
+            public_key_cose: verified.public_key_cose,
+            algorithm: verified.algorithm,
+            sign_count: verified.sign_count,
+            transports: verified.transports.clone(),
+            label,
+            backup_eligible: verified.backup_eligible,
+            backup_state: verified.backup_state,
+        })
+        .await
+        .map_err(|e| match e.status_code() {
+            400 => ApiError::new(StatusCode::BAD_REQUEST, e.to_string()),
+            _ => internal_error("storing a WebAuthn passkey", e),
+        })?;
+
+    record(
+        &state,
+        client
+            .event(AuditEventType::PasskeyRegistered)
+            .org(user.org_id)
+            .actor_user(user.user_id)
+            .metadata(serde_json::json!({
+                "credentialId": stored.id,
+                "algorithm": stored.algorithm.as_str(),
+                "backupEligible": stored.backup_eligible,
+                "backupState": stored.backup_state,
+            })),
+    )
+    .await;
+
+    crate::ssf::events::credential_changed(
+        &state,
+        user.user_id,
+        fido_credential_type(&stored.transports),
+        CredentialChangeType::Create,
+        InitiatingEntity::User,
+        "A WebAuthn passkey was registered",
+    )
+    .await;
+
+    Ok((StatusCode::CREATED, Json(passkey_view(&stored))))
+}
+
+/// List all passkeys registered on the signed-in account.
+#[utoipa::path(
+    get,
+    path = "/auth/passkeys",
+    tag = "auth",
+    responses(
+        (status = 200, description = "Registered passkeys", body = PasskeyListResponse),
+        (status = 401, description = "Not signed in", body = ErrorResponse),
+    )
+)]
+pub async fn list_passkeys(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+) -> Result<Json<PasskeyListResponse>, ApiError> {
+    let credentials = state
+        .storage
+        .webauthn
+        .list_credentials_for_account(user.user_id)
+        .await
+        .map_err(|e| internal_error("listing passkeys", e))?;
+    Ok(Json(PasskeyListResponse {
+        passkeys: credentials.iter().map(passkey_view).collect(),
+    }))
+}
+
+/// Delete a passkey belonging to the signed-in account.
+#[utoipa::path(
+    delete,
+    path = "/auth/passkeys/{id}",
+    tag = "auth",
+    params(("id" = Uuid, Path, description = "Passkey identifier")),
+    responses(
+        (status = 204, description = "Passkey deleted"),
+        (status = 401, description = "Not signed in", body = ErrorResponse),
+        (status = 404, description = "No such passkey on this account", body = ErrorResponse),
+    )
+)]
+pub async fn delete_passkey(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    client: ClientContext,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let existing = state
+        .storage
+        .webauthn
+        .get_credential_by_id(id)
+        .await
+        .map_err(|e| internal_error("reading a passkey", e))?;
+    let deleted = state
+        .storage
+        .webauthn
+        .delete_credential(user.user_id, id)
+        .await
+        .map_err(|e| internal_error("deleting a passkey", e))?;
+    if !deleted {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no such passkey".to_string(),
+        ));
+    }
+
+    record(
+        &state,
+        client
+            .event(AuditEventType::PasskeyDeleted)
+            .org(user.org_id)
+            .actor_user(user.user_id)
+            .metadata(serde_json::json!({ "credentialId": id })),
+    )
+    .await;
+
+    let cred_type = existing
+        .as_ref()
+        .map(|c| fido_credential_type(&c.transports))
+        .unwrap_or(CredentialType::Fido2Platform);
+    crate::ssf::events::credential_changed(
+        &state,
+        user.user_id,
+        cred_type,
+        CredentialChangeType::Delete,
+        InitiatingEntity::User,
+        "A WebAuthn passkey was removed",
+    )
+    .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ── passwordless / passkey sign-in ───────────────────────────────────────
+
+/// Start a passwordless passkey sign-in ceremony.
+#[utoipa::path(
+    post,
+    path = "/auth/passkeys/login/start",
+    security(()),
+    tag = "auth",
+    request_body = PasskeyLoginStartRequest,
+    responses(
+        (status = 200, description = "Authentication challenge and PublicKeyCredentialRequestOptions", body = PasskeyLoginStartResponse),
+        (status = 400, description = "WebAuthn relying party is not configured", body = ErrorResponse),
+        (status = 403, description = "Cross-site request refused", body = ErrorResponse),
+        (status = 429, description = "Too many requests from this address", body = ErrorResponse),
+        (status = 503, description = "Rate limiter unavailable", body = ErrorResponse),
+    )
+)]
+pub async fn login_passkey_start(
+    State(state): State<HekatekeyState>,
+    client: ClientContext,
+    headers: HeaderMap,
+    Json(body): Json<PasskeyLoginStartRequest>,
+) -> Result<Response, ApiError> {
+    require_same_origin(&headers)?;
+    if let Some(refused) = enforce_rate_limit(&state, "passkey_login", &client).await {
+        return Ok(refused);
+    }
+    let (rp, cfg) = resolve_relying_party(&state).await?;
+
+    let mut account_id = None;
+    let mut allowed_credentials = Vec::new();
+    if let Some(raw_email) = body
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let email = raw_email.to_ascii_lowercase();
+        if let Ok(user) = state.orgs.get_user_by_email(&email).await {
+            let creds = state
+                .storage
+                .webauthn
+                .list_credentials_for_account(user.user_id)
+                .await
+                .map_err(|e| internal_error("listing passkeys", e))?;
+            if !creds.is_empty() {
+                account_id = Some(user.user_id);
+                allowed_credentials = creds;
+            }
+        }
+    }
+
+    let challenge_val = generate_challenge();
+    let stored = state
+        .storage
+        .webauthn
+        .create_challenge(
+            &challenge_val,
+            WebAuthnChallengeKind::Authentication,
+            account_id,
+            body.organization_id,
+            cfg.require_user_verification,
+            cfg.challenge_ttl,
+        )
+        .await
+        .map_err(|e| internal_error("creating a WebAuthn login challenge", e))?;
+
+    let options = build_authentication_options(
+        &rp,
+        &stored.challenge,
+        &allowed_credentials,
+        cfg.require_user_verification,
+        cfg.challenge_ttl,
+    );
+    let options_value = serde_json::to_value(&options)
+        .map_err(|e| internal_error("serializing WebAuthn login options", e))?;
+
+    Ok(Json(PasskeyLoginStartResponse {
+        challenge_id: stored.id,
+        expires_at: stored.expires_at,
+        options: options_value,
+    })
+    .into_response())
+}
+
+/// Complete a passwordless passkey sign-in and issue a session cookie.
+#[utoipa::path(
+    post,
+    path = "/auth/passkeys/login/finish",
+    security(()),
+    tag = "auth",
+    request_body = PasskeyLoginFinishRequest,
+    responses(
+        (status = 200, description = "Signed in with passkey", body = MeResponse),
+        (status = 401, description = "Invalid assertion, unknown/replayed challenge, locked account, or clone detected", body = ErrorResponse),
+        (status = 403, description = "Cross-site request, disabled account, or account has no active organization", body = ErrorResponse),
+        (status = 429, description = "Too many requests from this address", body = ErrorResponse),
+        (status = 503, description = "Rate limiter unavailable", body = ErrorResponse),
+    )
+)]
+pub async fn login_passkey_finish(
+    State(state): State<HekatekeyState>,
+    client: ClientContext,
+    headers: HeaderMap,
+    Json(body): Json<PasskeyLoginFinishRequest>,
+) -> Result<Response, ApiError> {
+    let auth = &state;
+    require_same_origin(&headers)?;
+    if let Some(refused) = enforce_rate_limit(auth, "passkey_login", &client).await {
+        return Ok(refused);
+    }
+    let (rp, _cfg) = resolve_relying_party(auth).await?;
+
+    let Some(challenge) = consume_ceremony_challenge(
+        auth,
+        body.challenge_id,
+        &body.client_data_json,
+        WebAuthnChallengeKind::Authentication,
+    )
+    .await?
+    else {
+        return Err(unauthorized(
+            "passkey sign-in challenge is invalid or expired",
+        ));
+    };
+
+    let Ok(raw_cred_id) = URL_SAFE_NO_PAD.decode(body.id.trim()) else {
+        return Err(unauthorized("invalid passkey assertion"));
+    };
+    let Some(credential) = auth
+        .storage
+        .webauthn
+        .get_credential_by_credential_id(&raw_cred_id)
+        .await
+        .map_err(|e| internal_error("looking up a passkey", e))?
+    else {
+        return Err(unauthorized("invalid passkey assertion"));
+    };
+
+    if let Some(expected_account) = challenge.account_id {
+        if credential.account_id != expected_account {
+            return Err(unauthorized("invalid passkey assertion"));
+        }
+    }
+    if let Some(handle_b64) = body.user_handle.as_deref().filter(|s| !s.trim().is_empty()) {
+        let Ok(handle_bytes) = URL_SAFE_NO_PAD.decode(handle_b64.trim()) else {
+            return Err(unauthorized("invalid passkey assertion"));
+        };
+        if handle_bytes != credential.account_id.as_bytes() {
+            return Err(unauthorized("invalid passkey assertion"));
+        }
+    }
+
+    let user_id = credential.account_id;
+    if is_account_locked(auth, user_id).await? {
+        record(
+            auth,
+            client
+                .event(AuditEventType::LoginFailed)
+                .target_user(user_id)
+                .metadata(serde_json::json!({
+                    "reason": "locked",
+                    "method": "passkey",
+                })),
+        )
+        .await;
+        return Err(unauthorized("invalid passkey assertion"));
+    }
+
+    let verified = match verify_authentication(
+        &rp,
+        &challenge.challenge,
+        challenge.require_user_verification,
+        &credential,
+        &AuthenticationResponse {
+            id: body.id,
+            client_data_json: body.client_data_json,
+            authenticator_data: body.authenticator_data,
+            signature: body.signature,
+            user_handle: body.user_handle,
+        },
+    ) {
+        Ok(v) => v,
+        Err(WebAuthnError::SignCountRollback { stored, received }) => {
+            record(
+                auth,
+                client
+                    .event(AuditEventType::PasskeyCloneDetected)
+                    .target_user(user_id)
+                    .metadata(serde_json::json!({
+                        "credentialId": credential.id,
+                        "storedSignCount": stored,
+                        "receivedSignCount": received,
+                    })),
+            )
+            .await;
+            record_credential_failure(auth, user_id, None, &client).await;
+            record(
+                auth,
+                client
+                    .event(AuditEventType::LoginFailed)
+                    .target_user(user_id)
+                    .metadata(serde_json::json!({
+                        "reason": "sign_count_rollback",
+                        "method": "passkey",
+                    })),
+            )
+            .await;
+            return Err(unauthorized("invalid passkey assertion"));
+        }
+        Err(_) => {
+            record_credential_failure(auth, user_id, None, &client).await;
+            record(
+                auth,
+                client
+                    .event(AuditEventType::LoginFailed)
+                    .target_user(user_id)
+                    .metadata(serde_json::json!({
+                        "reason": "invalid_passkey",
+                        "method": "passkey",
+                    })),
+            )
+            .await;
+            return Err(unauthorized("invalid passkey assertion"));
+        }
+    };
+
+    let now = Utc::now();
+    let updated = auth
+        .storage
+        .webauthn
+        .update_credential_usage(
+            credential.id,
+            verified.new_sign_count,
+            verified.backup_eligible,
+            verified.backup_state,
+            now,
+        )
+        .await
+        .map_err(|e| internal_error("updating passkey usage", e))?;
+    if !updated {
+        record(
+            auth,
+            client
+                .event(AuditEventType::PasskeyCloneDetected)
+                .target_user(user_id)
+                .metadata(serde_json::json!({
+                    "credentialId": credential.id,
+                    "storedSignCount": credential.sign_count,
+                    "receivedSignCount": verified.new_sign_count,
+                })),
+        )
+        .await;
+        return Err(unauthorized("invalid passkey assertion"));
+    }
+
+    super::admin_routes::refuse_disabled_account(auth, user_id).await?;
+
+    let organizations = active_organizations(auth, user_id).await?;
+    let wanted_org = body.organization_id.or(challenge.org_id);
+    let chosen = wanted_org
+        .and_then(|wanted| {
+            organizations
+                .iter()
+                .find(|organization| organization.organization_id == wanted)
+        })
+        .or_else(|| organizations.first())
+        .map(|organization| organization.organization_id)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "this account does not belong to any organization".to_string(),
+            )
+        })?;
+
+    let amr = amr_for_passkey(verified.user_verified);
+    let acr = acr_for(&amr).to_string();
+    let session = start_oidc_session(auth, user_id, chosen, &client, now, &amr).await?;
+    record_sign_in(auth, user_id, chosen, &client, "passkey").await;
+    crate::ssf::events::session_established_with_amr(
+        auth,
+        user_id,
+        chosen,
+        session.session_id,
+        amr,
+        Some(acr),
+    )
+    .await;
+
+    let me = me_response(auth, user_id, chosen).await?;
+    let mut response = (StatusCode::OK, Json(me)).into_response();
+    response
+        .headers_mut()
+        .append(header::SET_COOKIE, session.cookie);
+    Ok(response)
+}

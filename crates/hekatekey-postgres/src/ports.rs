@@ -40,6 +40,7 @@ pub fn storage(pool: PgPool) -> Storage {
         audit: Arc::new(PgAuditStore::new(pool.clone())),
         mfa: Arc::new(PgMfaStore::new(pool.clone())),
         mfa_challenges: Arc::new(PgMfaChallengeStore::new(pool.clone())),
+        webauthn: Arc::new(PgWebAuthnStore::new(pool.clone())),
         signing_keys: Arc::new(PgSigningKeyStore::new(pool.clone())),
         refresh_tokens: Arc::new(PgRefreshTokenStore::new(pool.clone())),
         token_bindings: Arc::new(PgTokenBindingStore::new(pool.clone())),

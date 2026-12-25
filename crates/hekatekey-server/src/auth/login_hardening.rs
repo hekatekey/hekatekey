@@ -42,6 +42,7 @@ use hekatekey_identity::mfa_challenge::DEFAULT_MFA_CHALLENGE_TTL_SECS;
 use hekatekey_identity::org_store::User;
 use hekatekey_identity::rate_limit::{check_rate_limit, RateLimitPolicy, RateLimitStore};
 use hekatekey_identity::storage::{MfaChallengeStorage, Storage};
+use hekatekey_identity::webauthn::WebAuthnStore;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -97,6 +98,7 @@ pub struct LoginHardening {
     pub(crate) audit: Arc<dyn AuditStore>,
     pub(crate) mfa: Arc<dyn MfaStore>,
     pub(crate) challenges: Arc<dyn MfaChallengeStorage>,
+    pub(crate) webauthn: Arc<dyn WebAuthnStore>,
     hits: AtomicU64,
 }
 
@@ -113,6 +115,7 @@ impl LoginHardening {
             audit: storage.audit.clone(),
             mfa: storage.mfa.clone(),
             challenges: storage.mfa_challenges.clone(),
+            webauthn: storage.webauthn.clone(),
             hits: AtomicU64::new(0),
         }
     }
@@ -319,6 +322,7 @@ fn maybe_purge(hardening: &LoginHardening) {
     }
     let rate_limits = hardening.rate_limits.clone();
     let challenges = hardening.challenges.clone();
+    let webauthn = hardening.webauthn.clone();
     tokio::spawn(async move {
         let now = Utc::now();
         if let Err(e) = rate_limits.purge_expired(now).await {
@@ -326,6 +330,12 @@ fn maybe_purge(hardening: &LoginHardening) {
         }
         if let Err(e) = challenges.purge_expired(now - Duration::hours(1)).await {
             tracing::warn!(error = %e, "purging expired MFA challenges");
+        }
+        if let Err(e) = webauthn
+            .purge_expired_challenges(now - Duration::hours(1))
+            .await
+        {
+            tracing::warn!(error = %e, "purging expired WebAuthn challenges");
         }
     });
 }

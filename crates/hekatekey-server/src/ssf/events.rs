@@ -237,6 +237,34 @@ pub async fn session_established(
         .await;
 }
 
+/// A session started with explicit RFC 8176 `amr` and optional `acr`
+/// (e.g. passwordless passkey sign-in).
+pub async fn session_established_with_amr(
+    state: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Uuid,
+    session_id: Uuid,
+    amr: Vec<String>,
+    acr: Option<String>,
+) {
+    let Some(subject) = account(state, user_id).await else {
+        return;
+    };
+    let subject = subject
+        .with_session_ref(session_ref(session_id))
+        .in_org(org_id);
+    state
+        .emit_security_event(
+            SecurityEvent::new(
+                SecurityEventKind::SessionEstablished { amr, acr },
+                subject,
+                vec![org_id],
+            )
+            .initiated_by(InitiatingEntity::User),
+        )
+        .await;
+}
+
 /// A credential of the account was created, changed or removed.
 pub async fn credential_changed(
     state: &HekatekeyState,

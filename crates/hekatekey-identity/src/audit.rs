@@ -79,6 +79,12 @@ pub enum AuditEventType {
     MfaEnrolled,
     MfaDisabled,
     BackupCodesRegenerated,
+    /// A WebAuthn passkey / FIDO2 credential was registered.
+    PasskeyRegistered,
+    /// A WebAuthn passkey / FIDO2 credential was deleted.
+    PasskeyDeleted,
+    /// A WebAuthn assertion presented a non-advancing signCount (potential cloned authenticator).
+    PasskeyCloneDetected,
     Logout,
     PasswordChanged,
     /// A request was refused by a per-source rate limit.
@@ -162,7 +168,7 @@ pub enum AuditEventType {
 }
 
 impl AuditEventType {
-    pub const ALL: [AuditEventType; 41] = [
+    pub const ALL: [AuditEventType; 44] = [
         AuditEventType::LoginSucceeded,
         AuditEventType::LoginFailed,
         AuditEventType::LockedOut,
@@ -172,6 +178,9 @@ impl AuditEventType {
         AuditEventType::MfaEnrolled,
         AuditEventType::MfaDisabled,
         AuditEventType::BackupCodesRegenerated,
+        AuditEventType::PasskeyRegistered,
+        AuditEventType::PasskeyDeleted,
+        AuditEventType::PasskeyCloneDetected,
         AuditEventType::Logout,
         AuditEventType::PasswordChanged,
         AuditEventType::RateLimited,
@@ -217,6 +226,9 @@ impl AuditEventType {
             AuditEventType::MfaEnrolled => "mfa_enrolled",
             AuditEventType::MfaDisabled => "mfa_disabled",
             AuditEventType::BackupCodesRegenerated => "backup_codes_regenerated",
+            AuditEventType::PasskeyRegistered => "passkey_registered",
+            AuditEventType::PasskeyDeleted => "passkey_deleted",
+            AuditEventType::PasskeyCloneDetected => "passkey_clone_detected",
             AuditEventType::Logout => "logout",
             AuditEventType::PasswordChanged => "password_changed",
             AuditEventType::RateLimited => "rate_limited",
