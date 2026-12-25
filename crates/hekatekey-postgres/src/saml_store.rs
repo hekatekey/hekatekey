@@ -18,7 +18,7 @@ use uuid::Uuid;
 /// SAML 2.0 schema migrations. Run idempotently by `schema::migrate`.
 pub const MIGRATIONS: &str = r#"
 -- Upstream SAML 2.0 Identity Providers configured per organization (SP mode).
-CREATE TABLE IF NOT EXISTS saml_identity_providers (
+CREATE TABLE IF NOT EXISTS hekatekey_saml_identity_providers (
     id                      UUID        PRIMARY KEY,
     org_id                  UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
     alias                   TEXT        NOT NULL,
@@ -35,11 +35,11 @@ CREATE TABLE IF NOT EXISTS saml_identity_providers (
     UNIQUE (org_id, alias)
 );
 
-CREATE INDEX IF NOT EXISTS saml_identity_providers_org_idx
-    ON saml_identity_providers (org_id);
+CREATE INDEX IF NOT EXISTS hekatekey_hekatekey_saml_identity_providers_org_idx
+    ON hekatekey_saml_identity_providers (org_id);
 
 -- Downstream SAML 2.0 Service Providers configured per organization (IdP mode).
-CREATE TABLE IF NOT EXISTS saml_service_providers (
+CREATE TABLE IF NOT EXISTS hekatekey_saml_service_providers (
     id                  UUID        PRIMARY KEY,
     org_id              UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
     entity_id           TEXT        NOT NULL,
@@ -55,23 +55,23 @@ CREATE TABLE IF NOT EXISTS saml_service_providers (
     UNIQUE (org_id, entity_id)
 );
 
-CREATE INDEX IF NOT EXISTS saml_service_providers_org_idx
-    ON saml_service_providers (org_id);
+CREATE INDEX IF NOT EXISTS hekatekey_hekatekey_saml_service_providers_org_idx
+    ON hekatekey_saml_service_providers (org_id);
 
 -- Single-use InResponseTo AuthnRequest state and assertion ID replay cache.
-CREATE TABLE IF NOT EXISTS saml_auth_requests (
+CREATE TABLE IF NOT EXISTS hekatekey_saml_auth_requests (
     request_id      TEXT        PRIMARY KEY,
     kind            TEXT        NOT NULL DEFAULT 'authn_request',
     org_id          UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
-    provider_id     UUID        NOT NULL REFERENCES saml_identity_providers (id) ON DELETE CASCADE,
+    provider_id     UUID        NOT NULL REFERENCES hekatekey_saml_identity_providers (id) ON DELETE CASCADE,
     relay_state     TEXT,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at      TIMESTAMPTZ NOT NULL,
     consumed_at     TIMESTAMPTZ
 );
 
-CREATE INDEX IF NOT EXISTS saml_auth_requests_expires_idx
-    ON saml_auth_requests (expires_at);
+CREATE INDEX IF NOT EXISTS hekatekey_hekatekey_saml_auth_requests_expires_idx
+    ON hekatekey_saml_auth_requests (expires_at);
 "#;
 
 const KIND_AUTHN_REQUEST: &str = "authn_request";
@@ -159,7 +159,7 @@ impl SamlProviderStore for PgSamlStore {
         let id = Uuid::now_v7();
         let now = Utc::now();
         let row = sqlx::query(
-            "INSERT INTO saml_identity_providers \
+            "INSERT INTO hekatekey_saml_identity_providers \
                 (id, org_id, alias, display_name, entity_id, sso_url, x509_cert_pem, \
                  name_id_format, want_assertions_signed, enabled, jit_provisioning, \
                  created_at, updated_at) \
@@ -189,13 +189,14 @@ impl SamlProviderStore for PgSamlStore {
         org_id: Uuid,
         provider_id: Uuid,
     ) -> Result<Option<SamlIdentityProvider>, Error> {
-        let row =
-            sqlx::query("SELECT * FROM saml_identity_providers WHERE org_id = $1 AND id = $2")
-                .bind(org_id)
-                .bind(provider_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(db_err)?;
+        let row = sqlx::query(
+            "SELECT * FROM hekatekey_saml_identity_providers WHERE org_id = $1 AND id = $2",
+        )
+        .bind(org_id)
+        .bind(provider_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
         row.as_ref().map(idp_from_row).transpose()
     }
 
@@ -204,19 +205,20 @@ impl SamlProviderStore for PgSamlStore {
         org_id: Uuid,
         alias: &str,
     ) -> Result<Option<SamlIdentityProvider>, Error> {
-        let row =
-            sqlx::query("SELECT * FROM saml_identity_providers WHERE org_id = $1 AND alias = $2")
-                .bind(org_id)
-                .bind(alias)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(db_err)?;
+        let row = sqlx::query(
+            "SELECT * FROM hekatekey_saml_identity_providers WHERE org_id = $1 AND alias = $2",
+        )
+        .bind(org_id)
+        .bind(alias)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
         row.as_ref().map(idp_from_row).transpose()
     }
 
     async fn list_providers(&self, org_id: Uuid) -> Result<Vec<SamlIdentityProvider>, Error> {
         let rows = sqlx::query(
-            "SELECT * FROM saml_identity_providers WHERE org_id = $1 ORDER BY created_at DESC",
+            "SELECT * FROM hekatekey_saml_identity_providers WHERE org_id = $1 ORDER BY created_at DESC",
         )
         .bind(org_id)
         .fetch_all(&self.pool)
@@ -233,7 +235,7 @@ impl SamlProviderStore for PgSamlStore {
     ) -> Result<Option<SamlIdentityProvider>, Error> {
         let now = Utc::now();
         let row = sqlx::query(
-            "UPDATE saml_identity_providers \
+            "UPDATE hekatekey_saml_identity_providers \
                 SET display_name = $3, entity_id = $4, sso_url = $5, x509_cert_pem = $6, \
                     name_id_format = $7, want_assertions_signed = $8, enabled = $9, \
                     jit_provisioning = $10, updated_at = $11 \
@@ -258,13 +260,14 @@ impl SamlProviderStore for PgSamlStore {
     }
 
     async fn delete_provider(&self, org_id: Uuid, provider_id: Uuid) -> Result<bool, Error> {
-        let result =
-            sqlx::query("DELETE FROM saml_identity_providers WHERE org_id = $1 AND id = $2")
-                .bind(org_id)
-                .bind(provider_id)
-                .execute(&self.pool)
-                .await
-                .map_err(db_err)?;
+        let result = sqlx::query(
+            "DELETE FROM hekatekey_saml_identity_providers WHERE org_id = $1 AND id = $2",
+        )
+        .bind(org_id)
+        .bind(provider_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
         Ok(result.rows_affected() > 0)
     }
 }
@@ -278,7 +281,7 @@ impl SamlServiceProviderStore for PgSamlStore {
         let id = Uuid::now_v7();
         let now = Utc::now();
         let row = sqlx::query(
-            "INSERT INTO saml_service_providers \
+            "INSERT INTO hekatekey_saml_service_providers \
                 (id, org_id, entity_id, acs_url, slo_url, sp_x509_cert_pem, \
                  sign_response, sign_assertion, name_id_format, enabled, \
                  created_at, updated_at) \
@@ -307,12 +310,14 @@ impl SamlServiceProviderStore for PgSamlStore {
         org_id: Uuid,
         client_id: Uuid,
     ) -> Result<Option<SamlServiceProvider>, Error> {
-        let row = sqlx::query("SELECT * FROM saml_service_providers WHERE org_id = $1 AND id = $2")
-            .bind(org_id)
-            .bind(client_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(db_err)?;
+        let row = sqlx::query(
+            "SELECT * FROM hekatekey_saml_service_providers WHERE org_id = $1 AND id = $2",
+        )
+        .bind(org_id)
+        .bind(client_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
         row.as_ref().map(sp_from_row).transpose()
     }
 
@@ -322,7 +327,7 @@ impl SamlServiceProviderStore for PgSamlStore {
         entity_id: &str,
     ) -> Result<Option<SamlServiceProvider>, Error> {
         let row = sqlx::query(
-            "SELECT * FROM saml_service_providers WHERE org_id = $1 AND entity_id = $2",
+            "SELECT * FROM hekatekey_saml_service_providers WHERE org_id = $1 AND entity_id = $2",
         )
         .bind(org_id)
         .bind(entity_id)
@@ -337,7 +342,7 @@ impl SamlServiceProviderStore for PgSamlStore {
         org_id: Uuid,
     ) -> Result<Vec<SamlServiceProvider>, Error> {
         let rows = sqlx::query(
-            "SELECT * FROM saml_service_providers WHERE org_id = $1 ORDER BY created_at DESC",
+            "SELECT * FROM hekatekey_saml_service_providers WHERE org_id = $1 ORDER BY created_at DESC",
         )
         .bind(org_id)
         .fetch_all(&self.pool)
@@ -354,7 +359,7 @@ impl SamlServiceProviderStore for PgSamlStore {
     ) -> Result<Option<SamlServiceProvider>, Error> {
         let now = Utc::now();
         let row = sqlx::query(
-            "UPDATE saml_service_providers \
+            "UPDATE hekatekey_saml_service_providers \
                 SET entity_id = $3, acs_url = $4, slo_url = $5, sp_x509_cert_pem = $6, \
                     sign_response = $7, sign_assertion = $8, name_id_format = $9, \
                     enabled = $10, updated_at = $11 \
@@ -379,13 +384,14 @@ impl SamlServiceProviderStore for PgSamlStore {
     }
 
     async fn delete_service_provider(&self, org_id: Uuid, client_id: Uuid) -> Result<bool, Error> {
-        let result =
-            sqlx::query("DELETE FROM saml_service_providers WHERE org_id = $1 AND id = $2")
-                .bind(org_id)
-                .bind(client_id)
-                .execute(&self.pool)
-                .await
-                .map_err(db_err)?;
+        let result = sqlx::query(
+            "DELETE FROM hekatekey_saml_service_providers WHERE org_id = $1 AND id = $2",
+        )
+        .bind(org_id)
+        .bind(client_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
         Ok(result.rows_affected() > 0)
     }
 }
@@ -394,7 +400,7 @@ impl SamlServiceProviderStore for PgSamlStore {
 impl SamlRequestStore for PgSamlStore {
     async fn store_auth_request(&self, record: &SamlAuthRequestRecord) -> Result<(), Error> {
         sqlx::query(
-            "INSERT INTO saml_auth_requests \
+            "INSERT INTO hekatekey_saml_auth_requests \
                 (request_id, kind, org_id, provider_id, relay_state, created_at, expires_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
@@ -419,7 +425,7 @@ impl SamlRequestStore for PgSamlStore {
         now: DateTime<Utc>,
     ) -> Result<Option<SamlAuthRequestRecord>, Error> {
         let row = sqlx::query(
-            "UPDATE saml_auth_requests \
+            "UPDATE hekatekey_saml_auth_requests \
                 SET consumed_at = $4 \
               WHERE request_id = $1 \
                 AND kind = $5 \
@@ -450,14 +456,14 @@ impl SamlRequestStore for PgSamlStore {
         let now = Utc::now();
         let key = format!("assertion:{}:{assertion_id}", provider_id.simple());
         let result = sqlx::query(
-            "INSERT INTO saml_auth_requests \
+            "INSERT INTO hekatekey_saml_auth_requests \
                 (request_id, kind, org_id, provider_id, created_at, expires_at, consumed_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $5) \
              ON CONFLICT (request_id) DO UPDATE \
                 SET created_at = EXCLUDED.created_at, \
                     expires_at = EXCLUDED.expires_at, \
                     consumed_at = EXCLUDED.consumed_at \
-              WHERE saml_auth_requests.expires_at <= $5",
+              WHERE hekatekey_saml_auth_requests.expires_at <= $5",
         )
         .bind(&key)
         .bind(KIND_ASSERTION_REPLAY)
@@ -472,7 +478,7 @@ impl SamlRequestStore for PgSamlStore {
     }
 
     async fn purge_expired_requests(&self, now: DateTime<Utc>) -> Result<u64, Error> {
-        let result = sqlx::query("DELETE FROM saml_auth_requests WHERE expires_at <= $1")
+        let result = sqlx::query("DELETE FROM hekatekey_saml_auth_requests WHERE expires_at <= $1")
             .bind(now)
             .execute(&self.pool)
             .await
