@@ -36,3 +36,6 @@ uuid = { workspace = true }
 axum = { workspace = true }
 tracing-subscriber = { workspace = true }
 hekatekey-storage-contract = { workspace = true }
+
+[lints]
+workspace = true

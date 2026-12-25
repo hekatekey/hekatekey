@@ -9980,6 +9980,21 @@
               "windowSeconds": 60
             }
           },
+          "passwordPolicy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PasswordPolicySettings",
+                "description": "NIST SP 800-63B-4 password length and breached-password policy."
+              }
+            ],
+            "default": {
+              "blockCommonPasswords": true,
+              "hibpCheckEnabled": false,
+              "maxLength": 128,
+              "minLength": 8,
+              "minLengthWithoutMfa": null
+            }
+          },
           "publicUrl": {
             "type": [
               "string",
@@ -11380,6 +11395,44 @@
             "type": "string"
           }
         }
+      },
+      "PasswordPolicySettings": {
+        "type": "object",
+        "description": "NIST SP 800-63B-4 password policy and breached-password defense.",
+        "properties": {
+          "blockCommonPasswords": {
+            "type": "boolean",
+            "description": "Reject passwords in the built-in commonly breached password blocklist\n(default `true`).",
+            "default": true
+          },
+          "hibpCheckEnabled": {
+            "type": "boolean",
+            "description": "Query the Have I Been Pwned k-anonymity range API (`/range/{prefix5}`\nwith `Add-Padding: true`) so breached passwords are refused without\never sending plaintext or full hashes (default `false`).",
+            "default": false
+          },
+          "maxLength": {
+            "type": "integer",
+            "description": "Maximum password length (64 to 1024 characters; default 128).",
+            "default": 128,
+            "minimum": 0
+          },
+          "minLength": {
+            "type": "integer",
+            "description": "Minimum password length (8 to 128 characters; default 8).",
+            "default": 8,
+            "minimum": 0
+          },
+          "minLengthWithoutMfa": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Optional stricter minimum length when MFA is not enabled on the account\n(e.g. `15` for NIST SP 800-63B-4 standalone single-factor passwords;\n8 to 128, or `null` to apply `minLength` uniformly).",
+            "default": null,
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "PendingApproval": {
         "type": "object",

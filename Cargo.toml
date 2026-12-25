@@ -19,6 +19,14 @@ license = "Apache-2.0"
 repository = "https://github.com/hekatekey/hekatekey"
 homepage = "https://hekatekey.dev"
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
 [profile.dev.package.sha2]
 opt-level = 3
 
@@ -118,3 +126,5 @@ futures-util = { version = "0.3", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12", "logging"] }
 # Built-in SMTP mailer (`hekatekey-server::smtp`, over aws-lc-rs TLS).
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls", "aws-lc-rs", "webpki-roots", "smtp-transport", "builder", "hostname"] }
+# Property-based fuzzing for untrusted-input parsers (dev-dependency only).
+proptest = "1"

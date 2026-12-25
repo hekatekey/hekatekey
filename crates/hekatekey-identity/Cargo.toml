@@ -63,6 +63,10 @@ aws-lc-rs = { workspace = true, features = ["unstable"] }
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 tokio = { workspace = true }
 rcgen = { workspace = true }
+proptest = { workspace = true }
+
+[lints]
+workspace = true
 
 [[bench]]
 name = "jws"

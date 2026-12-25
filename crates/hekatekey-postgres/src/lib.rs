@@ -40,6 +40,8 @@
 //! onto a single native-Postgres round trip where it can (`INSERT ... ON
 //! CONFLICT` upserts, `RETURNING` instead of a read-back).
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod admin_store;
 pub mod agent_store;
 pub mod audit_store;

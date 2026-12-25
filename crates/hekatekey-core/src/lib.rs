@@ -5,6 +5,8 @@
 //! directly; the HTTP layer in `hekatekey-server` maps it onto a response.
 //! Add a variant when a real caller needs one, not preemptively.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 /// What went wrong, shaped by who can do something about it.
 #[derive(thiserror::Error, Debug)]
 pub enum Error {

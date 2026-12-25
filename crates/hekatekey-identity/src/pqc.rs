@@ -24,7 +24,7 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::seal::{bounded_argon2_params, KeyProvider, RootKey, SealError, SealedRootKey};
 
@@ -228,9 +228,11 @@ impl MlKem768Keypair {
     }
 }
 
+impl ZeroizeOnDrop for MlKem768Keypair {}
+
 impl std::fmt::Debug for MlKem768Keypair {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("MlKem768Keypair(..)")
+        f.write_str("MlKem768Keypair([REDACTED])")
     }
 }
 
@@ -306,13 +308,17 @@ impl HybridMlKem768KeyProvider {
     }
 }
 
+impl ZeroizeOnDrop for HybridMlKem768KeyProvider {}
+
 impl std::fmt::Debug for HybridMlKem768KeyProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HybridMlKem768KeyProvider")
+            .field("passphrase", &"[REDACTED]")
+            .field("keypair", &self.keypair)
             .field("m_kib", &self.m_kib)
             .field("t_cost", &self.t_cost)
             .field("p_cost", &self.p_cost)
-            .finish_non_exhaustive()
+            .finish()
     }
 }
 
@@ -407,15 +413,17 @@ impl KeyProvider for HybridMlKem768KeyProvider {
             .try_into()
             .map_err(|_| SealError::Malformed("wrong nonce length".into()))?;
         let nonce = Nonce::from(nonce_arr);
-        let plain = cipher
-            .decrypt(
-                &nonce,
-                Payload {
-                    msg: &sealed.wrapped_key,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| SealError::WrongPassphrase)?;
+        let plain = Zeroizing::new(
+            cipher
+                .decrypt(
+                    &nonce,
+                    Payload {
+                        msg: &sealed.wrapped_key,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| SealError::WrongPassphrase)?,
+        );
 
         RootKey::from_bytes(&plain)
     }
@@ -559,5 +567,23 @@ mod tests {
             block_on(greedy.seal(&root)),
             Err(SealError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn pqc_secret_types_zeroize_and_redact_debug() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<MlKem768Keypair>();
+        assert_zeroize_on_drop::<HybridMlKem768KeyProvider>();
+
+        let kp = MlKem768Keypair::from_seed([0xCD; 64]);
+        let kp_dbg = format!("{kp:?}");
+        assert!(kp_dbg.contains("[REDACTED]"), "{kp_dbg}");
+        assert!(!kp_dbg.contains("205") && !kp_dbg.contains("cd"));
+
+        let passphrase = "super-secret-hybrid-passphrase";
+        let prov = HybridMlKem768KeyProvider::new(passphrase, kp).unwrap();
+        let prov_dbg = format!("{prov:?}");
+        assert!(prov_dbg.contains("[REDACTED]"), "{prov_dbg}");
+        assert!(!prov_dbg.contains(passphrase), "{prov_dbg}");
     }
 }

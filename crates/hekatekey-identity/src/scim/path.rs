@@ -98,11 +98,19 @@ const KNOWN_SCHEMAS: [&str; 3] = [ENTERPRISE_USER_SCHEMA, USER_SCHEMA, GROUP_SCH
 
 /// `(schema URN, remainder)`.
 fn split_schema(raw: &str) -> Result<(Option<String>, &str), String> {
-    if raw.len() < 4 || !raw[..4].eq_ignore_ascii_case("urn:") {
+    if !raw
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"urn:"))
+    {
         return Ok((None, raw));
     }
     for known in KNOWN_SCHEMAS {
-        if raw.len() >= known.len() && raw[..known.len()].eq_ignore_ascii_case(known) {
+        if raw
+            .as_bytes()
+            .get(..known.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(known.as_bytes()))
+        {
             let rest = &raw[known.len()..];
             if rest.is_empty() {
                 return Ok((Some(known.to_string()), ""));

@@ -84,3 +84,6 @@ required-features = ["browser-tests"]
 hekatekey-server = { path = ".", features = ["test-support"] }
 rcgen = { workspace = true }
 tower = { workspace = true }
+
+[lints]
+workspace = true

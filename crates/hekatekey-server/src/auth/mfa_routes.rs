@@ -485,7 +485,7 @@ pub async fn enroll_mfa(
     let otpauth_url = otpauth_url_for(&enrollment.secret_base32, &totp_issuer, &email)
         .map_err(|e| internal_error("building the otpauth URL", e))?;
     Ok(Json(MfaEnrollment {
-        secret: enrollment.secret_base32,
+        secret: enrollment.secret_base32.clone(),
         otpauth_url,
     }))
 }
@@ -510,8 +510,9 @@ pub async fn confirm_mfa(
     Json(body): Json<MfaCodeRequest>,
 ) -> Result<Json<BackupCodes>, ApiError> {
     let auth = &state;
-    let code = match SecondFactorCode::classify(&body.code) {
-        SecondFactorCode::Totp(code) => code,
+    let classified = SecondFactorCode::classify(&body.code);
+    let code = match &classified {
+        SecondFactorCode::Totp(code) => code.as_str(),
         SecondFactorCode::Backup(_) => {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -521,7 +522,7 @@ pub async fn confirm_mfa(
     };
     auth.hardening
         .mfa
-        .confirm_totp_enrollment(user.user_id, &code)
+        .confirm_totp_enrollment(user.user_id, code)
         .await
         .map_err(|e| match e.status_code() {
             404 => ApiError::new(

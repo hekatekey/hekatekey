@@ -488,13 +488,13 @@ impl KeyEncryptionKey {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        let key_arr: [u8; 32] = bytes.try_into().map_err(|_| {
+        let key_arr: Zeroizing<[u8; 32]> = Zeroizing::new(bytes.try_into().map_err(|_| {
             Error::Internal(
                 "the signing-key encryption key must be 32 bytes (256 bits)".to_string(),
             )
-        })?;
+        })?);
         Ok(Self {
-            cipher: Aes256Gcm::new(&Key::<Aes256Gcm>::from(key_arr)),
+            cipher: Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key_arr)),
             id,
         })
     }
@@ -519,12 +519,30 @@ impl KeyEncryptionKey {
     }
 }
 
+impl std::fmt::Debug for KeyEncryptionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyEncryptionKey")
+            .field("id", &self.id)
+            .field("cipher", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// The current key-encryption key plus any previous ones still needed to
 /// OPEN a key sealed before a key-encryption-key rotation. Sealing always
 /// uses [`Self::current`].
 pub struct KeyEncryptionKeyRing {
     pub current: KeyEncryptionKey,
     pub previous: Vec<KeyEncryptionKey>,
+}
+
+impl std::fmt::Debug for KeyEncryptionKeyRing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyEncryptionKeyRing")
+            .field("current", &self.current)
+            .field("previous_count", &self.previous.len())
+            .finish()
+    }
 }
 
 impl KeyEncryptionKeyRing {
@@ -908,7 +926,8 @@ impl std::fmt::Debug for LocalEs256Signer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LocalEs256Signer")
             .field("kid", &self.kid)
-            .finish_non_exhaustive()
+            .field("key", &"[REDACTED]")
+            .finish()
     }
 }
 
@@ -984,7 +1003,9 @@ impl std::fmt::Debug for LocalRs256Signer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LocalRs256Signer")
             .field("kid", &self.kid)
-            .finish_non_exhaustive()
+            .field("alg", &self.alg)
+            .field("key", &"[REDACTED]")
+            .finish()
     }
 }
 
@@ -1069,7 +1090,8 @@ impl std::fmt::Debug for LocalMlDsaSigner {
         f.debug_struct("LocalMlDsaSigner")
             .field("kid", &self.kid)
             .field("alg", &self.alg)
-            .finish_non_exhaustive()
+            .field("pair", &"[REDACTED]")
+            .finish()
     }
 }
 
@@ -1298,9 +1320,22 @@ mod tests {
     // req: rfc7517-9.2-a
     #[test]
     fn the_sealed_form_never_prints_its_bytes() {
-        let new = generate_signing_key(&kek(7)).unwrap();
+        let k = kek(7);
+        let kek_dbg = format!("{k:?}");
+        assert!(kek_dbg.contains("[REDACTED]"), "{kek_dbg}");
+        assert!(kek_dbg.contains(k.id()), "{kek_dbg}");
+
+        let new = generate_signing_key(&k).unwrap();
         let printed = format!("{:?}", new.sealed_private);
         assert!(!printed.contains("ciphertext"));
+
+        let ring = KeyEncryptionKeyRing::new(k);
+        let ring_dbg = format!("{ring:?}");
+        assert!(ring_dbg.contains("[REDACTED]"), "{ring_dbg}");
+
+        let signer = LocalEs256Signer::open(&ring, &new.kid, &new.sealed_private).unwrap();
+        let signer_dbg = format!("{signer:?}");
+        assert!(signer_dbg.contains("[REDACTED]"), "{signer_dbg}");
     }
 
     #[test]

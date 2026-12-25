@@ -27,6 +27,10 @@ use hekatekey_identity::invitation::{
     Invitation, InvitationState, DEFAULT_INVITATION_TTL_DAYS,
 };
 use hekatekey_identity::org_store::Membership;
+use hekatekey_identity::password_policy::{
+    hibp_k_anonymity_prefix_and_suffix, hibp_response_contains_suffix, PasswordPolicy,
+    PasswordPolicyViolation,
+};
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules;
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
@@ -42,9 +46,9 @@ use super::{
 };
 use crate::{internal_error, ApiError, ErrorResponse};
 
-const MIN_PASSWORD_LEN: usize = 8;
-const MAX_PASSWORD_LEN: usize = 256;
 const MAX_NAME_LEN: usize = 120;
+const HIBP_RANGE_BASE_URL: &str = "https://api.pwnedpasswords.com/range";
+const HIBP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 // ── wire types ───────────────────────────────────────────────────────────
 
@@ -314,14 +318,90 @@ pub(crate) fn normalize_email(raw: &str) -> Result<String, ApiError> {
 }
 
 pub(crate) fn validate_password(password: &str) -> Result<(), ApiError> {
-    let length = password.chars().count();
-    if length < MIN_PASSWORD_LEN {
-        return Err(bad_request(format!(
-            "the password must have at least {MIN_PASSWORD_LEN} characters"
-        )));
+    PasswordPolicy::default()
+        .validate(password, false)
+        .map_err(|v| bad_request(v.to_string()))
+}
+
+/// Validate `password` against the deployment's configured [`PasswordPolicy`]
+/// (length bounds including optional NIST SP 800-63B-4 `minLengthWithoutMfa`,
+/// built-in breached-password blocklist, and optional HIBP k-anonymity range
+/// check).
+pub(crate) async fn validate_password_for_policy(
+    state: &HekatekeyState,
+    password: &str,
+    has_mfa: bool,
+) -> Result<(), ApiError> {
+    let policy = state
+        .settings
+        .snapshot()
+        .await
+        .map_err(|e| internal_error("loading password policy", e))?
+        .global()
+        .password_policy
+        .clone();
+    policy
+        .validate(password, has_mfa)
+        .map_err(|v| bad_request(v.to_string()))?;
+    if policy.hibp_check_enabled {
+        check_hibp_pwned_password(HIBP_RANGE_BASE_URL, password).await?;
     }
-    if length > MAX_PASSWORD_LEN {
-        return Err(bad_request("the password is too long"));
+    Ok(())
+}
+
+/// Query an HIBP-compatible `/range/{prefix5}` endpoint using k-anonymity
+/// (only the 5-char SHA-1 prefix is sent; `Add-Padding: true` hides response
+/// size). Fails open with a warning if the external API is unreachable so an
+/// upstream outage cannot lock out account creation or password recovery.
+pub(crate) async fn check_hibp_pwned_password(
+    base_url: &str,
+    password: &str,
+) -> Result<(), ApiError> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let (prefix, suffix) = hibp_k_anonymity_prefix_and_suffix(password);
+    let client = match reqwest::Client::builder()
+        .timeout(HIBP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client,
+        Err(e) => {
+            tracing::warn!(error = %e, "building HTTP client for HIBP check failed");
+            return Ok(());
+        }
+    };
+    let url = format!("{}/{prefix}", base_url.trim_end_matches('/'));
+    let response = match client
+        .get(&url)
+        .header("Add-Padding", "true")
+        .header(header::USER_AGENT, "Hekatekey")
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(e) => {
+            tracing::warn!(error = %e, "HIBP breached-password check failed; continuing with offline policy");
+            return Ok(());
+        }
+    };
+    if !response.status().is_success() {
+        tracing::warn!(
+            status = %response.status(),
+            "HIBP breached-password check returned non-success status; continuing with offline policy"
+        );
+        return Ok(());
+    }
+    let body = match response.text().await {
+        Ok(body) => body,
+        Err(e) => {
+            tracing::warn!(error = %e, "reading HIBP response body failed; continuing with offline policy");
+            return Ok(());
+        }
+    };
+    if let Some(count) = hibp_response_contains_suffix(&body, &suffix) {
+        return Err(bad_request(
+            PasswordPolicyViolation::BreachedInHibp { count }.to_string(),
+        ));
     }
     Ok(())
 }
@@ -663,7 +743,7 @@ pub async fn signup(
         ));
     }
     let email = normalize_email(&body.email)?;
-    validate_password(&body.password)?;
+    validate_password_for_policy(auth, &body.password, false).await?;
     let organization_name = validate_name(&body.organization_name, "organization name")?;
     let display_name = optional_display_name(body.display_name.as_deref())?;
     let password_hash = hash_secret(body.password, false).await?;
@@ -939,7 +1019,13 @@ pub async fn change_password(
     }
     login_hardening::clear_failures(auth, user.user_id).await;
 
-    validate_password(&body.new_password)?;
+    let has_mfa = auth
+        .hardening
+        .mfa
+        .is_totp_enabled(user.user_id)
+        .await
+        .unwrap_or(false);
+    validate_password_for_policy(auth, &body.new_password, has_mfa).await?;
     if body.new_password == body.current_password {
         return Err(bad_request(
             "the new password must be different from the current one",
@@ -1584,7 +1670,7 @@ pub async fn accept_invitation(
             let password = body
                 .password
                 .ok_or_else(|| bad_request("choose a password"))?;
-            validate_password(&password)?;
+            validate_password_for_policy(auth, &password, false).await?;
             let display_name = optional_display_name(body.display_name.as_deref())?;
             let password_hash = hash_secret(password, false).await?;
             let (user, _) = auth
@@ -1771,6 +1857,8 @@ mod tests {
     #[test]
     fn passwords_and_names_have_bounds() {
         assert!(validate_password("short").is_err());
+        assert!(validate_password("password").is_err());
+        assert!(validate_password("12345678").is_err());
         assert!(validate_password("long enough").is_ok());
         assert!(validate_name("   ", "organization name").is_err());
         assert_eq!(
@@ -1779,5 +1867,62 @@ mod tests {
         );
         assert!(validate_name(&"x".repeat(MAX_NAME_LEN + 1), "name").is_err());
         assert_eq!(optional_display_name(Some("  ")).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn hibp_k_anonymity_client_sends_only_5_char_prefix_and_padding_header() {
+        use axum::routing::get;
+        use std::sync::{Arc, Mutex};
+
+        type CapturedHibpRequest = Arc<Mutex<Option<(String, Option<String>)>>>;
+        let captured: CapturedHibpRequest = Arc::new(Mutex::new(None));
+        let captured_clone = captured.clone();
+        let (_, breached_suffix) = hibp_k_anonymity_prefix_and_suffix("cobalt-zebra-breached-99");
+        let suffix_for_handler = breached_suffix.clone();
+
+        let app = axum::Router::new().route(
+            "/range/{prefix}",
+            get(move |Path(prefix): Path<String>, headers: HeaderMap| {
+                let captured_clone = captured_clone.clone();
+                let suffix_for_handler = suffix_for_handler.clone();
+                async move {
+                    let padding = headers
+                        .get("Add-Padding")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    *captured_clone.lock().unwrap() = Some((prefix, padding));
+                    format!(
+                        "00000000000000000000000000000000000:0\r\n\
+                             {suffix_for_handler}:42\r\n"
+                    )
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}/range");
+        let err = check_hibp_pwned_password(&base, "cobalt-zebra-breached-99")
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+
+        let (sent_prefix, sent_padding) = captured.lock().unwrap().clone().unwrap();
+        let (expected_prefix, _) = hibp_k_anonymity_prefix_and_suffix("cobalt-zebra-breached-99");
+        assert_eq!(sent_prefix, expected_prefix);
+        assert_eq!(sent_prefix.len(), 5);
+        assert_eq!(sent_padding.as_deref(), Some("true"));
+
+        // An unbreached password passes even when the range returns padded :0 lines.
+        assert!(
+            check_hibp_pwned_password(&base, "unique-unbreached-passphrase-xyz-77")
+                .await
+                .is_ok()
+        );
+        server.abort();
     }
 }

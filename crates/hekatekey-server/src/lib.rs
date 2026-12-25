@@ -22,6 +22,8 @@
 //! rate limits, audit events and session records take the client address
 //! from the TCP peer (see [`auth::client_ip`]).
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod auth;
 pub mod clients;
 pub mod console;
@@ -38,6 +40,7 @@ pub mod smtp;
 pub mod ssf;
 pub mod state;
 #[cfg(feature = "test-support")]
+#[allow(clippy::unwrap_used)]
 pub mod testing;
 pub mod ui;
 

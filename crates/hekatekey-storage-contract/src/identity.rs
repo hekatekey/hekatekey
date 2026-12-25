@@ -1068,7 +1068,7 @@ pub async fn deleting_an_organization_deletes_the_second_factors_enrolled_in_it(
         let mut secret = String::new();
         for org in [&org, &other, enrolled_in] {
             let enrollment = stores.mfa.enroll_totp(org.org_id, id).await.unwrap();
-            secret = enrollment.secret_base32;
+            secret = enrollment.secret_base32.clone();
         }
         let code = generate_current_totp_code(&secret, Utc::now()).unwrap();
         let confirm = stores.mfa.confirm_totp_enrollment(id, &code);
