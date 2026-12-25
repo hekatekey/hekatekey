@@ -93,6 +93,7 @@ pub fn bearer(token: &str) -> reqwest::Client {
 /// An organization with its owner, and a SCIM client for it.
 pub struct Scim {
     pub app: App,
+    pub pool: sqlx::PgPool,
     pub org: String,
     pub owner: reqwest::Client,
     pub owner_id: String,
@@ -139,6 +140,7 @@ pub async fn setup_with(label: &str, settings: Value) -> Option<(Scim, TestDb)> 
     Some((
         Scim {
             app,
+            pool,
             org,
             owner,
             owner_id,

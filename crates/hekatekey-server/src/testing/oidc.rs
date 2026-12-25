@@ -407,8 +407,9 @@ pub fn web_client(redirect: &str) -> Value {
 
 /// Make `user` a platform operator (the policy routes need one).
 pub async fn make_operator(app: &App, user: &User) {
-    use hekatekey_identity::admin::UserAdminStore as _;
-    hekatekey_postgres::PgAdminStore::new(app.state.pool().clone())
+    app.state
+        .storage()
+        .admin
         .grant_platform_admin(uuid::Uuid::parse_str(&user.user_id).unwrap())
         .await
         .unwrap();

@@ -14,8 +14,9 @@ use hekatekey_identity::seal::{KeyProvider, RootKey, SealError};
 use hekatekey_identity::security_event::{SecurityEvent, SecurityEventSink};
 use hekatekey_identity::session::SessionStore;
 use hekatekey_identity::signing_key::KeyEncryptionKeyRing;
-use hekatekey_identity::storage::{Provisioner, Storage};
-use sqlx::PgPool;
+use hekatekey_identity::storage::{
+    Provisioner, PruneReport, Storage, StorageDiagnostics, StoragePruner,
+};
 use uuid::Uuid;
 
 use crate::auth::dpop::DpopService;
@@ -32,8 +33,6 @@ use crate::{internal_error, ApiError};
 /// clone (every field is shared).
 #[derive(Clone)]
 pub struct HekatekeyState {
-    /// Present when the backend is PostgreSQL.
-    postgres: Option<PgPool>,
     /// The backend's stores; the fields below are the most used of them.
     pub(crate) storage: Arc<Storage>,
     pub(crate) orgs: Arc<dyn OrganizationStore>,
@@ -102,34 +101,16 @@ pub enum UnsealError {
     Storage(hekatekey_core::Error),
 }
 
-fn settings_cache(storage: &Storage, postgres: Option<&PgPool>) -> SettingsCache {
-    match postgres {
-        Some(pool) => SettingsCache::new(pool.clone()),
-        None => SettingsCache::with_storage(storage),
-    }
-}
-
-fn oauth_clients(storage: &Storage, postgres: Option<&PgPool>) -> OAuthClients {
-    match postgres {
-        Some(pool) => OAuthClients::new(pool.clone()),
-        None => OAuthClients::with_storage(storage),
-    }
-}
-
 impl HekatekeyState {
-    /// State over `pool`, sealed, with settings read from the database.
-    pub fn new(pool: PgPool) -> Self {
-        Self::build(hekatekey_postgres::storage(pool.clone()), Some(pool))
+    /// State over a PostgreSQL pool, sealed, with settings read from the
+    /// database.
+    pub fn new(pool: hekatekey_postgres::PgPool) -> Self {
+        Self::with_storage(hekatekey_postgres::storage(pool))
     }
 
     /// State over any backend's stores, sealed, with settings read from
-    /// them. [`Self::postgres_pool`] is `None` on such a state, even when
-    /// the stores are PostgreSQL's; use [`Self::new`] for those.
+    /// them.
     pub fn with_storage(storage: Storage) -> Self {
-        Self::build(storage, None)
-    }
-
-    fn build(storage: Storage, postgres: Option<PgPool>) -> Self {
         HekatekeyState {
             orgs: storage.orgs.clone(),
             sessions: storage.sessions.clone(),
@@ -143,9 +124,9 @@ impl HekatekeyState {
             dpop: Arc::new(DpopService::with_storage(&storage)),
             agents: storage.agents.clone(),
             hardening: Arc::new(LoginHardening::with_storage(&storage)),
-            settings: Arc::new(settings_cache(&storage, postgres.as_ref())),
+            settings: Arc::new(SettingsCache::with_storage(&storage)),
             provider: Arc::new(OAuthService::with_storage(&storage)),
-            oauth: Arc::new(oauth_clients(&storage, postgres.as_ref())),
+            oauth: Arc::new(OAuthClients::with_storage(&storage)),
             ssf: Arc::new(crate::ssf::SsfService::with_storage(&storage)),
             logout: Arc::new(crate::logout::LogoutService::with_storage(&storage)),
             saml: Arc::new(crate::saml::SamlService::with_storage(&storage)),
@@ -155,7 +136,6 @@ impl HekatekeyState {
             metrics: Arc::new(crate::telemetry::TelemetryMetrics::new()),
             metrics_enabled: true,
             storage: Arc::new(storage),
-            postgres,
         }
     }
 
@@ -200,8 +180,7 @@ impl HekatekeyState {
     /// SSRF-safe default (`clients::fetch::SafeFetcher`). For tests, or a
     /// deployment that routes egress through its own proxy.
     pub fn with_fetcher(mut self, fetcher: Arc<dyn Fetcher>) -> Self {
-        self.oauth =
-            Arc::new(oauth_clients(&self.storage, self.postgres.as_ref()).with_fetcher(fetcher));
+        self.oauth = Arc::new(OAuthClients::with_storage(&self.storage).with_fetcher(fetcher));
         self
     }
 
@@ -307,25 +286,35 @@ impl HekatekeyState {
     /// Re-read settings at most this often (default
     /// [`crate::settings::SETTINGS_REFRESH`]).
     pub fn with_settings_refresh(mut self, refresh: std::time::Duration) -> Self {
-        self.settings =
-            Arc::new(settings_cache(&self.storage, self.postgres.as_ref()).with_refresh(refresh));
+        self.settings = Arc::new(SettingsCache::with_storage(&self.storage).with_refresh(refresh));
         self
     }
 
-    /// The PostgreSQL pool.
-    ///
-    /// # Panics
-    ///
-    /// On a state built with [`Self::with_storage`], which has none; see
-    /// [`Self::postgres_pool`].
-    pub fn pool(&self) -> &PgPool {
-        self.postgres_pool()
-            .expect("this HekatekeyState was built with `with_storage`: it has no PostgreSQL pool")
+    /// The storage backend's port bundle.
+    pub fn storage(&self) -> &Arc<Storage> {
+        &self.storage
     }
 
-    /// The PostgreSQL pool, when the state was built from one.
-    pub fn postgres_pool(&self) -> Option<&PgPool> {
-        self.postgres.as_ref()
+    /// Storage health probe and optional connection-pool diagnostics.
+    pub fn diagnostics(&self) -> &Arc<dyn StorageDiagnostics> {
+        &self.storage.diagnostics
+    }
+
+    /// Unified expired-row garbage-collection port.
+    pub fn pruner(&self) -> &Arc<dyn StoragePruner> {
+        &self.storage.pruner
+    }
+
+    /// Run one TTL garbage-collection pass now and record deleted rows in
+    /// Prometheus metrics.
+    pub async fn prune_expired_once(&self) -> Result<PruneReport, hekatekey_core::Error> {
+        let report = self
+            .storage
+            .pruner
+            .prune_expired(chrono::Utc::now())
+            .await?;
+        self.metrics.record_pruned_rows(report.total_deleted);
+        Ok(report)
     }
 
     /// The Keycloak storage (see [`crate::keycloak::stores`]).

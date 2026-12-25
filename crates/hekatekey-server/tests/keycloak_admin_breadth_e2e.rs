@@ -46,8 +46,9 @@ fn bearer(token: &str) -> reqwest::Client {
 /// A platform operator signed in as admin-cli.
 async fn operator(app: &App) -> reqwest::Client {
     let (_, me) = signup(app, "ops@example.com", "Platform").await;
-    use hekatekey_identity::admin::UserAdminStore as _;
-    hekatekey_postgres::PgAdminStore::new(app.state.pool().clone())
+    app.state
+        .storage()
+        .admin
         .grant_platform_admin(me["user"]["userId"].as_str().unwrap().parse().unwrap())
         .await
         .unwrap();

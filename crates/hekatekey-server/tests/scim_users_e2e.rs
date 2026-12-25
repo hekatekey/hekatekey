@@ -359,7 +359,7 @@ async fn a_password_is_write_only_hashed_and_follows_the_policy() {
     let leaked: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM hekatekey_credentials WHERE password_hash LIKE '%passphrase%'",
     )
-    .fetch_one(scim.app.state.pool())
+    .fetch_one(&scim.pool)
     .await
     .unwrap();
     assert_eq!(leaked, 0);
@@ -537,7 +537,7 @@ async fn existing_accounts_are_linked_not_taken_over() {
         "SELECT EXISTS (SELECT 1 FROM hekatekey_users WHERE user_id = $1::uuid)",
     )
     .bind(frank_id)
-    .fetch_one(scim.app.state.pool())
+    .fetch_one(&scim.pool)
     .await
     .unwrap();
     assert!(!exists);

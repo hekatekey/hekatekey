@@ -22,6 +22,7 @@ use axum::http::header::{HeaderName, HeaderValue, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use hekatekey_identity::storage::PoolStats;
 use opentelemetry::propagation::{Extractor, Injector};
 use opentelemetry::trace::TraceContextExt;
 use prometheus_client::encoding::text::encode;
@@ -171,6 +172,7 @@ pub struct TelemetryMetrics {
     oauth_tokens_issued: Family<TokenIssuedLabels, Counter>,
     auth_failures: Family<AuthFailureLabels, Counter>,
     agent_kill_switch: Counter,
+    pruned_rows: Counter,
     db_pool_connections: Family<DbPoolLabels, Gauge>,
 }
 
@@ -222,10 +224,17 @@ impl TelemetryMetrics {
             agent_kill_switch.clone(),
         );
 
+        let pruned_rows = Counter::default();
+        registry.register(
+            "hekatekey_pruned_rows",
+            "Total expired rows deleted by background TTL garbage collection",
+            pruned_rows.clone(),
+        );
+
         let db_pool_connections = Family::<DbPoolLabels, Gauge>::default();
         registry.register(
             "hekatekey_db_pool_connections",
-            "Current PostgreSQL connection pool counts by state",
+            "Current storage connection pool counts by state",
             db_pool_connections.clone(),
         );
 
@@ -236,6 +245,7 @@ impl TelemetryMetrics {
             oauth_tokens_issued,
             auth_failures,
             agent_kill_switch,
+            pruned_rows,
             db_pool_connections,
         }
     }
@@ -280,17 +290,21 @@ impl TelemetryMetrics {
         self.agent_kill_switch.inc();
     }
 
-    /// Refresh PostgreSQL pool active/idle gauges right before scrape.
-    pub fn update_db_pool(&self, pool: &sqlx::PgPool) {
-        let total = pool.size() as usize;
-        let idle = pool.num_idle();
-        let active = total.saturating_sub(idle);
+    /// Record expired rows deleted by background TTL garbage collection.
+    pub fn record_pruned_rows(&self, count: u64) {
+        if count > 0 {
+            self.pruned_rows.inc_by(count);
+        }
+    }
+
+    /// Refresh storage connection pool active/idle gauges right before scrape.
+    pub fn update_db_pool(&self, stats: PoolStats) {
         self.db_pool_connections
             .get_or_create(&DbPoolLabels { state: "active" })
-            .set(active as i64);
+            .set(i64::from(stats.active));
         self.db_pool_connections
             .get_or_create(&DbPoolLabels { state: "idle" })
-            .set(idle as i64);
+            .set(i64::from(stats.idle));
     }
 
     /// Render the registry in OpenMetrics / Prometheus text exposition format.
@@ -430,8 +444,8 @@ pub async fn metrics_handler(State(state): State<HekatekeyState>) -> Response {
     if !state.metrics_enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Some(pool) = state.postgres_pool() {
-        state.metrics.update_db_pool(pool);
+    if let Some(stats) = state.diagnostics().pool_stats() {
+        state.metrics.update_db_pool(stats);
     }
     let body = state.metrics.render();
     (
@@ -536,6 +550,8 @@ mod tests {
         metrics.record_token_issued("client_credentials");
         metrics.record_auth_failure("invalid_client");
         metrics.record_agent_kill_switch();
+        metrics.record_pruned_rows(42);
+        metrics.update_db_pool(PoolStats { active: 2, idle: 3 });
 
         let rendered = metrics.render();
         assert!(
@@ -561,6 +577,18 @@ mod tests {
         assert!(
             rendered.contains("hekatekey_agent_kill_switch_total 1"),
             "missing kill switch counter in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("hekatekey_pruned_rows_total 42"),
+            "missing pruned rows counter in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("hekatekey_db_pool_connections{state=\"active\"} 2"),
+            "missing active pool gauge in:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("hekatekey_db_pool_connections{state=\"idle\"} 3"),
+            "missing idle pool gauge in:\n{rendered}"
         );
         assert!(rendered.ends_with("# EOF\n"));
     }

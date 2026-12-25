@@ -579,9 +579,11 @@ async fn impersonation_is_refused_unless_enabled() {
     // An operator turns it on for this organization.
     let operator = world.app.state.clone();
     let org = org_id(&world.owner_me);
-    hekatekey_postgres::PgSettingsStore::new(operator.pool().clone())
+    operator
+        .storage()
+        .settings
         .put(
-            hekatekey_postgres::SettingsScope::Organization(org.parse().unwrap()),
+            hekatekey_identity::storage::SettingsScope::Organization(org.parse().unwrap()),
             &json!({ "allowImpersonation": true }),
             None,
         )
