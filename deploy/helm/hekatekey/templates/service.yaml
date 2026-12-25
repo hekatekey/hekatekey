@@ -4,6 +4,7 @@ metadata:
   name: {{ include "hekatekey.fullname" . }}
   labels:
     {{- include "hekatekey.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
   {{- with .Values.service.annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
@@ -15,5 +16,6 @@ spec:
       targetPort: http
       protocol: TCP
       name: http
+      appProtocol: {{ include "hekatekey.scheme" . }}
   selector:
     {{- include "hekatekey.selectorLabels" . | nindent 4 }}

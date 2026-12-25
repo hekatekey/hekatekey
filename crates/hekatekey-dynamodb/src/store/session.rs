@@ -227,6 +227,7 @@ fn no_session(session_id: Uuid) -> Error {
 impl SessionStore for DynamoSessionStore {
     async fn create_session(
         &self,
+        session_id: Uuid,
         user_id: Uuid,
         org_id: Uuid,
         ttl: Duration,
@@ -239,7 +240,6 @@ impl SessionStore for DynamoSessionStore {
             activity_key(org_id, user_id),
         ];
         let [user, org, activity] = get_array(&self.table, keys).await?;
-        let session_id = Uuid::now_v7();
         let created_at = now();
         let expires_at = created_at + ttl;
         let garbage_at = expires_at + Duration::days(30);

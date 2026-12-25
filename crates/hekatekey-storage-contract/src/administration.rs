@@ -152,7 +152,14 @@ pub async fn member_directory_searches_filters_pages_and_reports_activity(stores
 
     // Activity comes from this organization's sessions only.
     let s = sessions
-        .create_session(owner.user_id, org.org_id, Duration::hours(1), None, None)
+        .create_session(
+            Uuid::new_v4(),
+            owner.user_id,
+            org.org_id,
+            Duration::hours(1),
+            None,
+            None,
+        )
         .await
         .unwrap();
     orgs.add_member(
@@ -392,6 +399,7 @@ pub async fn session_administration_never_crosses_the_organization_boundary(stor
     let ttl = Duration::hours(1);
     let m1 = sessions
         .create_session(
+            Uuid::new_v4(),
             member.user_id,
             org.org_id,
             ttl,
@@ -401,19 +409,27 @@ pub async fn session_administration_never_crosses_the_organization_boundary(stor
         .await
         .unwrap();
     let m2 = sessions
-        .create_session(member.user_id, org.org_id, ttl, None, None)
+        .create_session(Uuid::new_v4(), member.user_id, org.org_id, ttl, None, None)
         .await
         .unwrap();
     let m_away = sessions
-        .create_session(member.user_id, other.org_id, ttl, None, None)
+        .create_session(
+            Uuid::new_v4(),
+            member.user_id,
+            other.org_id,
+            ttl,
+            None,
+            None,
+        )
         .await
         .unwrap();
     let o1 = sessions
-        .create_session(owner.user_id, org.org_id, ttl, None, None)
+        .create_session(Uuid::new_v4(), owner.user_id, org.org_id, ttl, None, None)
         .await
         .unwrap();
     let expired = sessions
         .create_session(
+            Uuid::new_v4(),
             member.user_id,
             org.org_id,
             Duration::seconds(-1),

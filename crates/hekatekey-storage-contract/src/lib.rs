@@ -72,6 +72,7 @@ pub struct Stores {
 
 impl From<Storage> for Stores {
     fn from(s: Storage) -> Self {
+        s.mfa.install_seed_key(&[7; 32]);
         Stores {
             orgs: s.orgs,
             sessions: s.sessions,
@@ -161,6 +162,7 @@ macro_rules! identity_contract {
             clients::deleting_an_organization_deletes_its_clients,
             grants::a_pushed_request_is_used_once,
             grants::an_authorization_code_is_redeemed_once,
+            grants::a_code_and_its_replay_never_miss_each_other,
             grants::consent_accumulates_scopes_until_it_is_revoked,
             grants::an_organizations_resource_wins_over_a_global_one,
             grants::a_device_is_approved_and_its_grant_used_once,

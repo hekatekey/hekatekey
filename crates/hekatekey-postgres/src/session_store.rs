@@ -45,16 +45,16 @@ fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<Session, Error> {
 
 #[async_trait]
 impl SessionStore for PgSessionStore {
-    #[tracing::instrument(skip(self, ip_address, user_agent), fields(%user_id, %org_id))]
+    #[tracing::instrument(skip(self, session_id, ip_address, user_agent), fields(%user_id, %org_id))]
     async fn create_session(
         &self,
+        session_id: Uuid,
         user_id: Uuid,
         org_id: Uuid,
         ttl: Duration,
         ip_address: Option<&str>,
         user_agent: Option<&str>,
     ) -> Result<Session, Error> {
-        let session_id = Uuid::now_v7();
         let expires_at: DateTime<Utc> = Utc::now() + ttl;
         let row = sqlx::query(
             "INSERT INTO hekatekey_sessions \

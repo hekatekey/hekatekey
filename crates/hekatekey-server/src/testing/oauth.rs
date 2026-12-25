@@ -299,7 +299,7 @@ pub async fn agent_token(
     .await
 }
 
-/// The session id in a response's `Set-Cookie`.
+/// The session token in a response's `Set-Cookie`.
 pub fn session_from(headers: &HeaderMap) -> Option<String> {
     headers
         .get_all(SET_COOKIE)

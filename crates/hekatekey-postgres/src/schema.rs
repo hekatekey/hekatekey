@@ -143,7 +143,7 @@ CREATE TABLE IF NOT EXISTS hekatekey_credentials (
 );
 
 -- Server-side session registry — see hekatekey-identity's session module doc
--- comment (opaque UUIDv7 token = session_id, not a JWT).
+-- comment. session_id is a hash of the client's token, which is not stored.
 CREATE TABLE IF NOT EXISTS hekatekey_sessions (
     session_id    UUID        PRIMARY KEY,
     user_id       UUID        NOT NULL REFERENCES hekatekey_users (user_id) ON DELETE CASCADE,
@@ -186,8 +186,10 @@ CREATE INDEX IF NOT EXISTS hekatekey_clients_org_id_idx
 -- hekatekey_users/hekatekey_credentials, same
 -- separation-of-concern discipline hekatekey_credentials/
 -- hekatekey_clients follow. Unlike those two, secret_base32 is
--- stored RETRIEVABLE, not hashed — see hekatekey-identity's mfa module doc
--- comment for why that's an inherent property of TOTP, not a shortcut.
+-- stored RETRIEVABLE, not hashed, because checking a code needs it: it is
+-- encrypted under a key derived from the root key (hekatekey-identity's
+-- totp_seed module). A seed imported from another server is sealed at the
+-- next unseal.
 -- One row per user (PRIMARY KEY user_id): MFA is user-global, never
 -- org-scoped, the same as a password credential — org_id below is audit
 -- context only (the org active when enrollment was initiated, mirroring
@@ -669,6 +671,10 @@ CREATE TABLE IF NOT EXISTS hekatekey_authorization_codes (
 
 CREATE INDEX IF NOT EXISTS hekatekey_authorization_codes_expires_at_idx
     ON hekatekey_authorization_codes (expires_at);
+
+-- When a consumed code was presented again.
+ALTER TABLE hekatekey_authorization_codes
+    ADD COLUMN IF NOT EXISTS replayed_at TIMESTAMPTZ;
 
 -- What a user granted a client within one organization (incremental: the
 -- scopes only ever grow until the grant is revoked).

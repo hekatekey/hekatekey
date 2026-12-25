@@ -5,6 +5,7 @@ use hekatekey_identity::mfa::{
     check_totp_code, generate_backup_code_plaintext, generate_totp_enrollment, hash_backup_code,
     verify_backup_code_hash, MfaStore, TotpEnrollment,
 };
+use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use uuid::Uuid;
 
 use super::{live, now, org_key, org_pk, user_key, user_pk};
@@ -13,9 +14,11 @@ use crate::key::Key;
 use crate::table::Table;
 use crate::tx::{Expr, Tx};
 
-store! {
-    /// TOTP enrollments and backup codes.
-    DynamoMfaStore
+/// TOTP enrollments and backup codes.
+#[derive(Debug)]
+pub struct DynamoMfaStore {
+    table: Table,
+    seeds: TotpSeedKeeper,
 }
 
 fn mfa_key(user_id: Uuid) -> Key {
@@ -64,6 +67,13 @@ pub(crate) async fn delete_enrolled_in(
 }
 
 impl DynamoMfaStore {
+    pub fn new(table: Table) -> Self {
+        Self {
+            table,
+            seeds: TotpSeedKeeper::default(),
+        }
+    }
+
     /// The user's enrollment, unless its organization is gone.
     async fn current(&self, user_id: Uuid) -> Result<Option<Item>, Error> {
         let Some(item) = self.table.get(mfa_key(user_id)).await? else {
@@ -92,11 +102,23 @@ impl DynamoMfaStore {
 
 #[async_trait]
 impl MfaStore for DynamoMfaStore {
+    fn install_seed_key(&self, key: &[u8; 32]) {
+        self.seeds.install_key(key);
+    }
+
+    /// Nothing to do: this store has only ever written sealed seeds.
+    async fn seal_stored_seeds(&self) -> Result<u64, Error> {
+        Ok(0)
+    }
+
     async fn enroll_totp(&self, org_id: Uuid, user_id: Uuid) -> Result<TotpEnrollment, Error> {
         let enrollment = generate_totp_enrollment(&user_id.to_string())?;
         let item = Item::new(mfa_key(user_id), "mfa")
             .with("org_id", org_id)
-            .with("secret_base32", enrollment.secret_base32.as_str());
+            .with(
+                "secret_base32",
+                self.seeds.seal(user_id, &enrollment.secret_base32)?,
+            );
         // One left by an organization whose deletion is not finished.
         if let Some(item) = self.table.get(mfa_key(user_id)).await? {
             let org = item.uuid("org_id")?;
@@ -125,7 +147,8 @@ impl MfaStore for DynamoMfaStore {
         let pending = self.enrollment(user_id, false).await?;
         let pending = pending.ok_or_else(|| no_mfa(user_id))?;
         let secret = pending.str("secret_base32")?;
-        let counter = check_totp_code(secret, code, Utc::now())?
+        let seed = self.seeds.open(user_id, secret)?;
+        let counter = check_totp_code(&seed, code, Utc::now())?
             .ok_or_else(|| Error::Forbidden("invalid TOTP code".to_string()))?;
         let confirm = Expr::new("SET confirmed_at = :now, last_accepted_counter = :counter")
             .value(":now", now())
@@ -145,7 +168,8 @@ impl MfaStore for DynamoMfaStore {
             return Ok(false);
         };
         let secret = active.str("secret_base32")?;
-        let Some(counter) = check_totp_code(secret, code, Utc::now())? else {
+        let seed = self.seeds.open(user_id, secret)?;
+        let Some(counter) = check_totp_code(&seed, code, Utc::now())? else {
             return Ok(false);
         };
         let accept =

@@ -33,6 +33,20 @@ impl CredentialStore for DynamoCredentialStore {
             .map_err(|e| e.unexpected("the user does not exist"))
     }
 
+    async fn rehash_password(
+        &self,
+        user_id: Uuid,
+        current: &str,
+        rehashed: &str,
+    ) -> Result<(), Error> {
+        let set = Expr::new("SET password_hash = :rehashed").value(":rehashed", rehashed);
+        let unchanged = Expr::new("password_hash = :current").value(":current", current);
+        self.table
+            .update(credential_key(user_id), set, Some(unchanged))
+            .await?;
+        Ok(())
+    }
+
     async fn get_password_hash(&self, user_id: Uuid) -> Result<String, Error> {
         let found = self.table.get(credential_key(user_id)).await?;
         let item = found.ok_or_else(|| Error::not_found("Credential", user_id.to_string()))?;

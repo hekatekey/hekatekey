@@ -15,6 +15,7 @@
 
 use hekatekey_server::testing;
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,6 +24,7 @@ use axum::extract::{Query, RawForm};
 use axum::response::Html;
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::cdp::browser_protocol::emulation::MediaFeature;
+use chromiumoxide::error::CdpError;
 use chromiumoxide::page::ScreenshotParams;
 use chromiumoxide::Page;
 use futures_util::StreamExt;
@@ -140,34 +142,58 @@ impl Chrome {
             .unwrap();
     }
 
-    async fn text(&self, selector: &str) -> String {
-        self.page
-            .find_element(selector)
-            .await
-            .unwrap_or_else(|_| panic!("no {selector} on the page"))
-            .inner_text()
-            .await
-            .unwrap()
-            .unwrap_or_default()
-    }
-
-    /// Click `selector` on the current document. A navigation can replace the
-    /// document between finding the element and reaching it; Chrome then
-    /// answers that the node is gone, before any click, and it is found again.
-    async fn press(&self, selector: &str) -> chromiumoxide::Element {
+    /// Repeat `step` until it succeeds. A navigation can replace the document
+    /// between finding an element and reaching it; Chrome then answers that
+    /// the node is gone, and it has to be found again.
+    async fn settled<T, F: Future<Output = Result<T, CdpError>>>(
+        &self,
+        what: &str,
+        step: impl Fn() -> F,
+    ) -> T {
         let mut attempts = 0;
         loop {
-            let pressed = match self.page.find_element(selector).await {
-                Ok(element) => element.click().await.map(|_| ()).map(|()| element),
-                Err(e) => Err(e),
-            };
-            match pressed {
-                Ok(element) => return element,
-                Err(e) if attempts == 50 => panic!("pressing {selector}: {e}"),
+            match step().await {
+                Ok(done) => return done,
+                Err(e) if attempts == 50 => panic!("{what}: {e}"),
                 Err(_) => attempts += 1,
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    async fn text(&self, selector: &str) -> String {
+        self.settled(selector, || async {
+            self.page.find_element(selector).await?.inner_text().await
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    async fn attribute(&self, selector: &str, name: &str) -> Option<String> {
+        self.settled(selector, || async {
+            self.page
+                .find_element(selector)
+                .await?
+                .attribute(name)
+                .await
+        })
+        .await
+    }
+
+    async fn count(&self, selector: &str) -> usize {
+        self.settled(selector, || self.page.find_elements(selector))
+            .await
+            .len()
+    }
+
+    /// Click `selector` on the current document.
+    async fn press(&self, selector: &str) -> chromiumoxide::Element {
+        self.settled(selector, || async {
+            let element = self.page.find_element(selector).await?;
+            element.click().await?;
+            Ok(element)
+        })
+        .await
     }
 
     async fn fill(&self, selector: &str, value: &str) {
@@ -400,13 +426,8 @@ async fn sign_in_consent_code_tokens_and_userinfo() {
         assert!(chrome.url().await.contains("/login"), "{extra:?}");
         assert_eq!(
             chrome
-                .page
-                .find_element("input[name=email]")
+                .attribute("input[name=email]", "value")
                 .await
-                .unwrap()
-                .attribute("value")
-                .await
-                .unwrap()
                 .as_deref(),
             Some(user.email.as_str()),
             "the account is suggested"
@@ -524,15 +545,7 @@ async fn a_second_factor_and_the_organization_picker() {
     chrome
         .wait_for_url(|u| u.contains("/login/organization"))
         .await;
-    assert_eq!(
-        chrome
-            .page
-            .find_elements("button[name=organization_id]")
-            .await
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(chrome.count("button[name=organization_id]").await, 2);
     chrome.shot("07-organization-picker").await;
     chrome.click("#organization-first").await;
     chrome.wait_for_url(|u| u.contains("/consent")).await;

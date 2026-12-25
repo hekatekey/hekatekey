@@ -11,7 +11,7 @@
 #
 # Every runtime setting lives in the database (`init --seed`); the image reads
 # no environment variables. `/healthz` answers while the process runs,
-# `/readyz` while PostgreSQL does.
+# `/readyz` while PostgreSQL is reachable and the instance is unsealed.
 
 FROM rust:1-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends cmake clang \
@@ -32,6 +32,6 @@ COPY --from=builder /hekatekey /usr/local/bin/hekatekey
 USER hekatekey
 EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s \
-  CMD ["curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+  CMD ["sh", "-c", "curl -fsS --max-time 1 http://127.0.0.1:8080/readyz >/dev/null 2>&1 || curl -fsSk --max-time 2 https://127.0.0.1:8080/readyz >/dev/null 2>&1"]
 ENTRYPOINT ["/usr/local/bin/hekatekey"]
 CMD ["serve", "--bind", "0.0.0.0:8080"]

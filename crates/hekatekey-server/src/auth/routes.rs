@@ -34,6 +34,7 @@ use hekatekey_identity::password_policy::{
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules;
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
+use hekatekey_identity::session::SessionToken;
 use hekatekey_identity::storage::SessionAuthentication;
 use hekatekey_postgres::NewAccount;
 use serde::{Deserialize, Serialize};
@@ -42,8 +43,8 @@ use uuid::Uuid;
 
 use super::login_hardening::{self, ClientContext};
 use super::{
-    clear_session_cookie, cookie_value, format_api_key, is_same_origin, session_cookie,
-    CurrentUser, HekatekeyState, Principal, SignupPolicy, SESSION_COOKIE,
+    clear_session_cookie, cookie_session_id, format_api_key, is_same_origin, session_cookie,
+    CurrentUser, HekatekeyState, Principal, SignupPolicy,
 };
 use crate::{internal_error, ApiError, ErrorResponse};
 
@@ -579,9 +580,11 @@ pub(crate) async fn start_oidc_session(
     // The address comes from `ClientContext`, which only believes a
     // forwarded-for header when the TCP peer is a trusted proxy — see
     // `super::client_ip`.
+    let token = SessionToken::generate();
     let session = auth
         .sessions
         .create_session(
+            token.session_id(),
             user_id,
             org_id,
             settings.auth.session_ttl,
@@ -597,7 +600,7 @@ pub(crate) async fn start_oidc_session(
         .map_err(|e| platform("recording the session's authentication", e))?;
     Ok(OidcSession {
         session_id: session.session_id,
-        cookie: session_cookie(&settings.auth, session.session_id),
+        cookie: session_cookie(&settings.auth, &token),
     })
 }
 
@@ -892,9 +895,7 @@ pub async fn logout(
     headers: HeaderMap,
 ) -> Response {
     let auth = &state;
-    if let Some(session_id) =
-        cookie_value(&headers, SESSION_COOKIE).and_then(|raw| Uuid::parse_str(raw).ok())
-    {
+    if let Some(session_id) = cookie_session_id(&headers) {
         let session = auth.sessions.get_session(session_id).await.ok();
         match auth.sessions.revoke_session(session_id).await {
             Ok(()) => {

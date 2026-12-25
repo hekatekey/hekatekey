@@ -69,8 +69,7 @@ const SESSION_REF_DOMAIN: &[u8] = b"hekatekey-identity/session-ref/v1\0";
 /// domain-separated SHA-256 of it, shaped as a UUID for convenience.
 ///
 /// Deterministic (no storage needed) and one-way: knowing a ref gives no
-/// way back to the session id, which is the bearer token. A session id is a
-/// UUIDv7 with 74 random bits, so there is nothing to brute force either.
+/// way back to the session id, which stays inside the server.
 pub fn session_ref(session_id: Uuid) -> Uuid {
     let digest = Sha256::new()
         .chain_update(SESSION_REF_DOMAIN)

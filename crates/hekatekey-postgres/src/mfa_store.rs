@@ -16,16 +16,38 @@ use hekatekey_identity::mfa::{
     check_totp_code, generate_backup_code_plaintext, generate_totp_enrollment, hash_backup_code,
     verify_backup_code_hash, MfaStore, TotpEnrollment,
 };
+use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 pub struct PgMfaStore {
     pool: PgPool,
+    seeds: TotpSeedKeeper,
 }
 
 impl PgMfaStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            seeds: TotpSeedKeeper::default(),
+        }
+    }
+
+    /// Replace a seed `stored` as it came with a sealed one, unless it has
+    /// changed meanwhile.
+    async fn seal_stored(&self, user_id: Uuid, stored: &str) -> Result<u64, Error> {
+        let sealed = self.seeds.seal(user_id, stored)?;
+        sqlx::query(
+            "UPDATE hekatekey_mfa SET secret_base32 = $3 \
+             WHERE user_id = $1 AND secret_base32 = $2",
+        )
+        .bind(user_id)
+        .bind(stored)
+        .bind(sealed)
+        .execute(&self.pool)
+        .await
+        .map(|done| done.rows_affected())
+        .map_err(db_err)
     }
 }
 
@@ -35,9 +57,29 @@ fn db_err(e: sqlx::Error) -> Error {
 
 #[async_trait]
 impl MfaStore for PgMfaStore {
+    fn install_seed_key(&self, key: &[u8; 32]) {
+        self.seeds.install_key(key);
+    }
+
+    async fn seal_stored_seeds(&self) -> Result<u64, Error> {
+        let rows: Vec<(Uuid, String)> =
+            sqlx::query_as("SELECT user_id, secret_base32 FROM hekatekey_mfa")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
+        let mut sealed = 0;
+        for (user_id, stored) in rows {
+            if !TotpSeedKeeper::is_sealed(&stored) {
+                sealed += self.seal_stored(user_id, &stored).await?;
+            }
+        }
+        Ok(sealed)
+    }
+
     #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
     async fn enroll_totp(&self, org_id: Uuid, user_id: Uuid) -> Result<TotpEnrollment, Error> {
         let enrollment = generate_totp_enrollment(&user_id.to_string())?;
+        let sealed = self.seeds.seal(user_id, &enrollment.secret_base32)?;
 
         // ON CONFLICT DO UPDATE ... WHERE confirmed_at IS NULL: if a
         // CONFIRMED enrollment already exists for this user, the WHERE
@@ -60,7 +102,7 @@ impl MfaStore for PgMfaStore {
         )
         .bind(user_id)
         .bind(org_id)
-        .bind(&enrollment.secret_base32)
+        .bind(sealed)
         .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?;
@@ -88,7 +130,8 @@ impl MfaStore for PgMfaStore {
         .map_err(db_err)?
         .ok_or_else(|| Error::not_found("Mfa", user_id.to_string()))?;
 
-        let secret_base32: String = row.try_get("secret_base32").map_err(db_err)?;
+        let stored: String = row.try_get("secret_base32").map_err(db_err)?;
+        let secret_base32 = self.seeds.open(user_id, &stored)?;
 
         let matched_counter = check_totp_code(&secret_base32, code, Utc::now())?
             .ok_or_else(|| Error::Forbidden("invalid TOTP code".to_string()))?;
@@ -130,7 +173,8 @@ impl MfaStore for PgMfaStore {
             // not an error.
             return Ok(false);
         };
-        let secret_base32: String = row.try_get("secret_base32").map_err(db_err)?;
+        let stored: String = row.try_get("secret_base32").map_err(db_err)?;
+        let secret_base32 = self.seeds.open(user_id, &stored)?;
 
         let Some(matched_counter) = check_totp_code(&secret_base32, code, Utc::now())? else {
             return Ok(false);

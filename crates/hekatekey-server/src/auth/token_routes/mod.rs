@@ -119,8 +119,8 @@ use crate::mtls::PresentedCertificate;
 use super::dpop::{proof_error, ProofSite};
 use super::login_hardening::{self, ClientContext};
 use super::{
-    cookie_value, parse_api_key, unauthorized, verify_api_key, CurrentUser, HekatekeyState,
-    Principal, API_KEY_PREFIX, SESSION_COOKIE,
+    cookie_session_id, parse_api_key, unauthorized, verify_api_key, CurrentUser, HekatekeyState,
+    Principal, API_KEY_PREFIX,
 };
 use crate::{internal_error, ApiError, ErrorResponse};
 

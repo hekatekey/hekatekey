@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::authorize::AuthorizationRequest;
-use crate::auth::{cookie_value, HekatekeyState, SESSION_COOKIE};
+use crate::auth::{cookie_session_id, cookie_value, HekatekeyState};
 use crate::ApiError;
 
 /// The browser-binding cookie.
@@ -248,9 +248,7 @@ pub(crate) async fn browser_session(
     state: &HekatekeyState,
     headers: &HeaderMap,
 ) -> Result<Option<BrowserSession>, ApiError> {
-    let Some(session_id) =
-        cookie_value(headers, SESSION_COOKIE).and_then(|raw| Uuid::parse_str(raw).ok())
-    else {
+    let Some(session_id) = cookie_session_id(headers) else {
         return Ok(None);
     };
     session_by_id(state, session_id).await

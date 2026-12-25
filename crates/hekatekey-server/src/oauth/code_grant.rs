@@ -219,18 +219,31 @@ pub(crate) async fn authorization_code_grant(
         proof,
     )
     .await?;
-    auth.provider
+    let issued = IssuedFromCode {
+        family_id: Some(family_id),
+        access_token_jti: Uuid::parse_str(&issued.claims.jti).ok(),
+        access_token_expires_at: issued.claims.expires_at(),
+    };
+    let replayed = auth
+        .provider
         .authorization
-        .record_issued(
-            &code_record.code_hash,
-            &IssuedFromCode {
-                family_id: Some(family_id),
-                access_token_jti: Uuid::parse_str(&issued.claims.jti).ok(),
-                access_token_expires_at: issued.claims.expires_at(),
-            },
-        )
+        .record_issued(&code_record.code_hash, &issued)
         .await
         .map_err(|e| OAuthError::server("recording the code's tokens", e))?;
+    if replayed {
+        revoke_issued(
+            auth,
+            client_ctx,
+            &code_record.client_id,
+            code_record.org_id,
+            code_record.user_id,
+            &issued,
+        )
+        .await;
+        return Err(OAuthError::invalid_grant(
+            "the authorization code was used more than once; its tokens are revoked",
+        ));
+    }
     Ok(response)
 }
 

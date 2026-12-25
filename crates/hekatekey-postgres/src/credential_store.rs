@@ -49,6 +49,26 @@ impl CredentialStore for PgCredentialStore {
         Ok(())
     }
 
+    #[tracing::instrument(skip(self, current, rehashed), fields(%user_id))]
+    async fn rehash_password(
+        &self,
+        user_id: Uuid,
+        current: &str,
+        rehashed: &str,
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "UPDATE hekatekey_credentials SET password_hash = $3, updated_at = now() \
+             WHERE user_id = $1 AND password_hash = $2",
+        )
+        .bind(user_id)
+        .bind(current)
+        .bind(rehashed)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     #[tracing::instrument(skip(self), fields(%user_id))]
     async fn get_password_hash(&self, user_id: Uuid) -> Result<String, Error> {
         let row = sqlx::query("SELECT password_hash FROM hekatekey_credentials WHERE user_id = $1")

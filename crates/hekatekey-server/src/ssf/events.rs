@@ -24,10 +24,14 @@
 //! | SCIM: role changed | CAEP `token-claims-change` |
 //! | SCIM: the account's email changed | RISC `identifier-changed` |
 //! | Agent kill switch | CAEP `session-revoked` + RISC `account-disabled` (subject: the agent) |
+//! | Agent's sponsor disabled, suspended, deactivated or removed | the same (subject: each of their active agents); RISC `account-enabled` when the sponsor may act again |
+//! | Agent's sponsor deleted with the account (SCIM) | CAEP `session-revoked` + RISC `account-purged` (subject: each of their agents) |
 //! | Agent's client deleted | CAEP `session-revoked` + RISC `account-purged` (subject: the agent) |
 //! | A refresh token revoked (RFC 7009); an access token revoked with tokens exchanged from it | CAEP `session-revoked` (the grant, named by its session reference) |
 
+use chrono::Utc;
 use hekatekey_identity::admin::session_ref;
+use hekatekey_identity::agent::Agent;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::security_event::{
     AccountDisabledReason, CredentialChangeType, CredentialType, EventSubject, InitiatingEntity,
@@ -37,6 +41,7 @@ use hekatekey_identity::session::Session;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::auth::token_routes::member_in_good_standing;
 use crate::state::HekatekeyState;
 
 /// Which organizations' receivers may learn about an account-level event.
@@ -332,13 +337,81 @@ pub async fn role_changed(
     .await;
 }
 
-/// The account may no longer act (everywhere, or in one organization).
+/// The active agents `user_id` sponsors in `org_id`.
+pub async fn sponsored_agents(state: &HekatekeyState, user_id: Uuid, org_id: Uuid) -> Vec<Agent> {
+    let now = Utc::now();
+    match state.agents.list_agents(org_id).await {
+        Ok(agents) => agents
+            .into_iter()
+            .filter(|agent| agent.sponsor_user_id == user_id && agent.is_active(now))
+            .collect(),
+        Err(e) => {
+            tracing::warn!(error = %e, %user_id, "security event: agents not found");
+            Vec::new()
+        }
+    }
+}
+
+/// An agent works only while its sponsor is a member in good standing:
+/// when `user_id` no longer is, their agents stopped too.
+async fn sponsor_stopped(
+    state: &HekatekeyState,
+    user_id: Uuid,
+    orgs: &[Uuid],
+    initiator: InitiatingEntity,
+) {
+    for org_id in orgs {
+        for agent in sponsored_agents(state, user_id, *org_id).await {
+            agent_stopped(
+                state,
+                agent.agent_id,
+                *org_id,
+                false,
+                initiator,
+                "The agent's sponsor is no longer an active member",
+            )
+            .await;
+        }
+    }
+}
+
+/// The agents of `user_id` work again, where the user is a member in good
+/// standing.
+async fn sponsor_restored(state: &HekatekeyState, user_id: Uuid, orgs: &[Uuid]) {
+    for org_id in orgs {
+        match member_in_good_standing(state, *org_id, user_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(error = ?e, %user_id, "security event: standing not found");
+                continue;
+            }
+        }
+        for agent in sponsored_agents(state, user_id, *org_id).await {
+            state
+                .emit_security_event(
+                    SecurityEvent::new(
+                        SecurityEventKind::AccountEnabled,
+                        EventSubject::agent(agent.agent_id).in_org(*org_id),
+                        vec![*org_id],
+                    )
+                    .initiated_by(InitiatingEntity::Admin)
+                    .reason_admin("en", "The agent's sponsor is an active member again"),
+                )
+                .await;
+        }
+    }
+}
+
+/// The account may no longer act (everywhere, or in one organization), nor
+/// may the agents it sponsors there.
 pub async fn account_disabled(
     state: &HekatekeyState,
     user_id: Uuid,
     audience: Audience,
     reason: &str,
 ) {
+    let orgs = organizations(state, user_id, &audience).await;
     about_account(
         state,
         user_id,
@@ -348,15 +421,17 @@ pub async fn account_disabled(
         reason,
     )
     .await;
+    sponsor_stopped(state, user_id, &orgs, InitiatingEntity::Admin).await;
 }
 
-/// The account may act again.
+/// The account may act again, and so may the agents it sponsors.
 pub async fn account_enabled(
     state: &HekatekeyState,
     user_id: Uuid,
     audience: Audience,
     reason: &str,
 ) {
+    let orgs = organizations(state, user_id, &audience).await;
     about_account(
         state,
         user_id,
@@ -366,6 +441,7 @@ pub async fn account_enabled(
         reason,
     )
     .await;
+    sponsor_restored(state, user_id, &orgs).await;
 }
 
 /// The account is gone from `org_id` (removed, or left). Emitted after
@@ -386,14 +462,17 @@ pub async fn account_purged(
         reason,
     )
     .await;
+    sponsor_stopped(state, user_id, &[org_id], initiator).await;
 }
 
 /// [`account_purged`] for an account that no longer exists (deleted with
-/// its last membership): the caller names it, read before the deletion.
+/// its last membership): the caller names it, and the agents deleted with
+/// it ([`sponsored_agents`]), read before the deletion.
 pub async fn deleted_account_purged(
     state: &HekatekeyState,
     user_id: Uuid,
     email: &str,
+    agents: &[Agent],
     org_id: Uuid,
     initiator: InitiatingEntity,
     reason: &str,
@@ -409,6 +488,17 @@ pub async fn deleted_account_purged(
             .reason_admin("en", reason),
         )
         .await;
+    for agent in agents {
+        agent_stopped(
+            state,
+            agent.agent_id,
+            org_id,
+            true,
+            initiator,
+            "The agent's sponsor was deleted",
+        )
+        .await;
+    }
 }
 
 /// The account's email — the identifier receivers may know it by —

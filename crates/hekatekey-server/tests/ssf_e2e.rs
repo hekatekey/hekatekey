@@ -1835,6 +1835,76 @@ async fn agents_stopped_or_deleted_are_announced_and_agents_are_not_receivers() 
     db.cleanup().await;
 }
 
+/// An agent stops with its sponsor: receivers hear it about the agent too.
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_are_announced_when_their_sponsor_stops_and_returns() {
+    use testing::oauth::{create_agent, DpopKey};
+    let Some((scim, db)) = testing::scim::setup_with("ssf_sponsor", settings(json!({}))).await
+    else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = &scim.app;
+    let (rx, _) = receiver(app, &scim.owner).await;
+    let stream = create_stream(app, &rx, json!({"events_requested": EMITTED_EVENT_TYPES})).await
+        ["stream_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let user = scim
+        .create_user(json!({
+            "userName": "sponsor",
+            "emails": [{ "value": "sponsor@example.com", "type": "work", "primary": true }]
+        }))
+        .await;
+    let sponsor = user["id"].as_str().unwrap().to_string();
+    let sponsored = json!({ "sponsorUserId": sponsor });
+    let agent = create_agent(app, &scim.owner, &DpopKey::generate(), sponsored.clone()).await;
+    let stopped = create_agent(app, &scim.owner, &DpopKey::generate(), sponsored).await;
+    create_agent(app, &scim.owner, &DpopKey::generate(), json!({})).await;
+    let stop = format!(
+        "/organizations/current/agents/{}/disable",
+        stopped["agentId"].as_str().unwrap()
+    );
+    let (status, _, _) = call(scim.owner.post(app.url(&stop)).json(&json!({}))).await;
+    assert_eq!(status, 200);
+    drain(app, &rx, &stream).await;
+
+    // Only the sponsor's agent that was still running, in every case.
+    let agent_id = agent["agentId"].as_str().unwrap();
+    let path = format!("/Users/{sponsor}");
+    let active = |value: bool| json!([{ "op": "replace", "path": "active", "value": value }]);
+    let about_agents = |events: Vec<Received>| -> Vec<(String, String)> {
+        events
+            .into_iter()
+            .map(|(kind, _, claims)| (kind, claims["sub_id"]["sub"].as_str().unwrap().to_string()))
+            .filter(|(_, subject)| *subject != sponsor)
+            .collect()
+    };
+    let expected = |kinds: &[&str]| -> Vec<(String, String)> {
+        kinds
+            .iter()
+            .map(|kind| (kind.to_string(), agent_id.to_string()))
+            .collect()
+    };
+    assert_eq!(scim.patch(&path, active(false)).await.status, 200);
+    assert_eq!(
+        about_agents(drain(app, &rx, &stream).await),
+        expected(&[CAEP_SESSION_REVOKED, RISC_ACCOUNT_DISABLED])
+    );
+    assert_eq!(scim.patch(&path, active(true)).await.status, 200);
+    assert_eq!(
+        about_agents(drain(app, &rx, &stream).await),
+        expected(&[RISC_ACCOUNT_ENABLED])
+    );
+    assert_eq!(scim.delete(&path).await.status, 204);
+    assert_eq!(
+        about_agents(drain(app, &rx, &stream).await),
+        expected(&[CAEP_SESSION_REVOKED, RISC_ACCOUNT_PURGED])
+    );
+    db.cleanup().await;
+}
+
 /// Revoking a grant — a refresh token, or an access token together with
 /// the tokens exchanged from it — ends a session as receivers see it.
 #[tokio::test(flavor = "multi_thread")]

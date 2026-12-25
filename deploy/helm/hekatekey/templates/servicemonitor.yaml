@@ -1,4 +1,5 @@
 {{- if .Values.metrics.serviceMonitor.enabled -}}
+{{- $scheme := .Values.metrics.serviceMonitor.scheme | default (include "hekatekey.scheme" .) -}}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -12,11 +13,20 @@ spec:
   selector:
     matchLabels:
       {{- include "hekatekey.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: server
   endpoints:
     - port: http
+      scheme: {{ $scheme }}
       path: {{ .Values.metrics.path }}
       interval: {{ .Values.metrics.serviceMonitor.interval }}
       scrapeTimeout: {{ .Values.metrics.serviceMonitor.scrapeTimeout }}
+      {{- if .Values.metrics.serviceMonitor.tlsConfig }}
+      tlsConfig:
+        {{- toYaml .Values.metrics.serviceMonitor.tlsConfig | nindent 8 }}
+      {{- else if eq $scheme "https" }}
+      tlsConfig:
+        insecureSkipVerify: true
+      {{- end }}
       {{- with .Values.metrics.serviceMonitor.relabelings }}
       relabelings:
         {{- toYaml . | nindent 8 }}
