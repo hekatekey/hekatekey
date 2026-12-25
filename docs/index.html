@@ -412,12 +412,20 @@ dialog.arch-modal::backdrop { background: rgba(0, 0, 0, 0.62); backdrop-filter: 
 .bench-tab[aria-selected="true"] { background: var(--ty-brand); color: var(--ty-on-brand); }
 .bench-panel[hidden] { display: none; }
 .bench-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-top: 20px; }
-.bench-card { border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface-raised); padding: 20px 20px 18px; display: grid; gap: 6px; }
-.bench-num { font-family: var(--ty-font-mono); font-size: clamp(24px, 2.3vw, 32px); font-weight: 700; color: var(--ty-ink); line-height: 1.1; }
+.bench-card { border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface-raised); padding: 18px 18px 16px; display: flex; flex-direction: column; gap: 8px; justify-content: space-between; }
+.bench-k { font-family: var(--ty-font-mono); font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--ty-ink-3); }
+.bench-num { font-family: var(--ty-font-display); font-size: clamp(26px, 2.35vw, 34px); font-weight: 700; color: var(--ty-ink); line-height: 1.05; letter-spacing: -0.025em; }
 .bench-num.gold { color: var(--ty-tessera); }
 .bench-num.ok { color: var(--ty-ok); }
-.bench-k { font-size: 13.5px; font-weight: 700; color: var(--ty-ink); }
-.bench-v { font-family: var(--ty-font-mono); font-size: 11.8px; color: var(--ty-ink-3); }
+.bench-num.brand { color: var(--ty-brand); }
+.bench-cmp { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 2px; }
+.bc-pill { display: inline-flex; align-items: center; gap: 5px; padding: 3.5px 8px; border-radius: 999px; font-family: var(--ty-font-mono); font-size: 11px; font-weight: 600; line-height: 1.25; white-space: nowrap; font-variant-numeric: tabular-nums; border: 1px solid var(--ty-line); background: var(--ty-surface); color: var(--ty-ink-2); }
+.bc-pill svg { width: 11.5px; height: 11.5px; flex: 0 0 auto; }
+.bc-pill.hk { border-color: rgb(21 94 56 / 0.28); background: var(--ty-ok-soft); color: var(--ty-ok); }
+.bc-pill.pqc { border-color: rgb(165 119 34 / 0.34); background: var(--ty-tessera-soft); color: var(--ty-tessera); }
+.bc-pill.web { border-color: rgb(31 63 143 / 0.28); background: var(--ty-brand-soft); color: var(--ty-brand); }
+.bc-pill.kc { background: var(--ty-paper-tint); border-color: var(--ty-line); color: var(--ty-ink-3); font-weight: 500; }
+.bc-vs { font-family: var(--ty-font-mono); font-size: 10px; color: var(--ty-ink-3); opacity: 0.7; }
 .bench-table-wrap { margin-top: 18px; border: 1px solid var(--ty-line); border-radius: var(--ty-radius); background: var(--ty-surface-raised); overflow-x: auto; }
 .bench-table { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 680px; }
 .bench-table th, .bench-table td { padding: 11px 14px; text-align: left; border-bottom: 1px solid var(--ty-line); vertical-align: middle; }
@@ -1054,24 +1062,40 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
       <div class="bench-panel" data-bench-panel="aws-mvm">
         <div class="bench-grid">
           <div class="bench-card">
-            <div class="bench-num ok">0.40 s</div>
-            <div class="bench-k" data-i18n="bench.aws.k1">Cold start on Aurora v2</div>
-            <div class="bench-v" data-i18n="bench.aws.v1">vs 8.06 s Keycloak (20× faster)</div>
+            <div class="bench-k" data-i18n="bench.aws.k1">Cold start · Aurora v2</div>
+            <div class="bench-num ok" data-i18n="bench.aws.g1">20× faster</div>
+            <div class="bench-cmp">
+              <span class="bc-pill hk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>HK 0.40 s</span>
+              <span class="bc-vs">vs</span>
+              <span class="bc-pill kc">KC 8.06 s</span>
+            </div>
           </div>
           <div class="bench-card">
-            <div class="bench-num">39–107 MiB</div>
-            <div class="bench-k" data-i18n="bench.aws.k2">RAM under 64 VUs</div>
-            <div class="bench-v" data-i18n="bench.aws.v2">vs 501–730 MiB Keycloak (12× less)</div>
+            <div class="bench-k" data-i18n="bench.aws.k2">RAM · 64 VUs</div>
+            <div class="bench-num ok" data-i18n="bench.aws.g2">12× less RAM</div>
+            <div class="bench-cmp">
+              <span class="bc-pill hk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/></svg>HK 39–107 MiB</span>
+              <span class="bc-vs">vs</span>
+              <span class="bc-pill kc">KC 501–730 MiB</span>
+            </div>
           </div>
           <div class="bench-card">
-            <div class="bench-num ok">64,170 req/s</div>
-            <div class="bench-k" data-i18n="bench.aws.k3">JWKS @ 64 VUs (8.1×)</div>
-            <div class="bench-v" data-i18n="bench.aws.v3">vs 7,898 req/s Keycloak · p50 0.91 vs 7.76 ms</div>
+            <div class="bench-k" data-i18n="bench.aws.k3">JWKS · 64 VUs</div>
+            <div class="bench-num ok" data-i18n="bench.aws.g3">8.1× faster</div>
+            <div class="bench-cmp">
+              <span class="bc-pill hk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg>HK 64,170 /s</span>
+              <span class="bc-vs">vs</span>
+              <span class="bc-pill kc">KC 7,898 /s</span>
+            </div>
           </div>
           <div class="bench-card">
-            <div class="bench-num gold">2,322 req/s</div>
             <div class="bench-k" data-i18n="bench.aws.k4">Post-Quantum ML-DSA-65</div>
-            <div class="bench-v" data-i18n="bench.aws.v4">+28% vs Keycloak ES256 (1,817 req/s · no ML-DSA)</div>
+            <div class="bench-num gold" data-i18n="bench.aws.g4">+28% PQC</div>
+            <div class="bench-cmp">
+              <span class="bc-pill pqc"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>ML-DSA 2,322 /s</span>
+              <span class="bc-vs">vs</span>
+              <span class="bc-pill kc">KC ES256 1,817 /s</span>
+            </div>
           </div>
         </div>
 
@@ -1388,24 +1412,37 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
       <div class="bench-panel" data-bench-panel="aws-webfn" hidden>
         <div class="bench-grid">
           <div class="bench-card">
-            <div class="bench-num ok">2.12 s</div>
             <div class="bench-k" data-i18n="bench.web.k1">Scale-to-zero cold start</div>
-            <div class="bench-v" data-i18n="bench.web.v1">First public HTTPS 200 OK · BR → us-east-1</div>
+            <div class="bench-num ok">2.12 s</div>
+            <div class="bench-cmp">
+              <span class="bc-pill hk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>1st HTTPS 200</span>
+              <span class="bc-pill kc">BR → us-east-1</span>
+            </div>
           </div>
           <div class="bench-card">
-            <div class="bench-num ok">5,466 req/s</div>
-            <div class="bench-k" data-i18n="bench.web.k2">JWKS @ 16 VUs (public TLS)</div>
-            <div class="bench-v" data-i18n="bench.web.v2">p50 2.83 ms · p95 3.28 ms · 100% OK</div>
+            <div class="bench-k" data-i18n="bench.web.k2">JWKS · 16 VUs (public TLS)</div>
+            <div class="bench-num brand">5,466 /s</div>
+            <div class="bench-cmp">
+              <span class="bc-pill web"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/></svg>p50 2.83 ms</span>
+              <span class="bc-pill hk">100% OK</span>
+            </div>
           </div>
           <div class="bench-card">
-            <div class="bench-num">3,353 req/s</div>
-            <div class="bench-k" data-i18n="bench.web.k3">Discovery @ 16 VUs (VPC)</div>
-            <div class="bench-v" data-i18n="bench.web.v3">p50 4.59 ms · Aurora Serverless v2 · 100% OK</div>
+            <div class="bench-k" data-i18n="bench.web.k3">Discovery · 16 VUs (VPC)</div>
+            <div class="bench-num brand">3,353 /s</div>
+            <div class="bench-cmp">
+              <span class="bc-pill web"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/></svg>p50 4.59 ms</span>
+              <span class="bc-pill kc">Aurora v2</span>
+            </div>
           </div>
           <div class="bench-card">
-            <div class="bench-num gold">8.0× scale</div>
             <div class="bench-k" data-i18n="bench.web.k4">Argon2id horizontal burst</div>
-            <div class="bench-v" data-i18n="bench.web.v4">119 req/s (1 VM) → 948 req/s (10 envs · 100% OK)</div>
+            <div class="bench-num gold" data-i18n="bench.web.g4">8.0× scale</div>
+            <div class="bench-cmp">
+              <span class="bc-pill pqc"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg>WebFn 948 /s</span>
+              <span class="bc-vs">vs</span>
+              <span class="bc-pill kc">1 VM 119 /s</span>
+            </div>
           </div>
         </div>
 
@@ -1509,24 +1546,40 @@ cargo tree -i crypto-bigint # empty (enforced by deny.toml)</pre>
       <div class="bench-panel" data-bench-panel="docker" hidden>
         <div class="bench-grid">
           <div class="bench-card">
-            <div class="bench-num ok">0.34 s</div>
-            <div class="bench-k" data-i18n="bench.k1">Cold start to 200 OK</div>
-            <div class="bench-v" data-i18n="bench.v1">vs 40.4 s Keycloak (119× faster)</div>
+            <div class="bench-k" data-i18n="bench.k1">Cold start · 200 OK</div>
+            <div class="bench-num ok" data-i18n="bench.g1">119× faster</div>
+            <div class="bench-cmp">
+              <span class="bc-pill hk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>HK 0.34 s</span>
+              <span class="bc-vs">vs</span>
+              <span class="bc-pill kc">KC 40.4 s</span>
+            </div>
           </div>
           <div class="bench-card">
-            <div class="bench-num">26–98 MiB</div>
-            <div class="bench-k" data-i18n="bench.k2">Peak RAM under 64 VUs</div>
-            <div class="bench-v" data-i18n="bench.v2">vs 650–1,009 MiB Keycloak (10–27× less)</div>
+            <div class="bench-k" data-i18n="bench.k2">RAM · 64 VUs</div>
+            <div class="bench-num ok" data-i18n="bench.g2">10–27× less</div>
+            <div class="bench-cmp">
+              <span class="bc-pill hk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/></svg>HK 26–98 MiB</span>
+              <span class="bc-vs">vs</span>
+              <span class="bc-pill kc">KC 650–1,009 MiB</span>
+            </div>
           </div>
           <div class="bench-card">
-            <div class="bench-num ok">67,183 req/s</div>
-            <div class="bench-k" data-i18n="bench.k3">JWKS @ 64 VUs (3.9×)</div>
-            <div class="bench-v" data-i18n="bench.v3">vs 17,133 req/s Keycloak · p99 3.92 vs 72.93 ms</div>
+            <div class="bench-k" data-i18n="bench.k3">JWKS · 64 VUs</div>
+            <div class="bench-num ok" data-i18n="bench.g3">3.9× faster</div>
+            <div class="bench-cmp">
+              <span class="bc-pill hk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg>HK 67,183 /s</span>
+              <span class="bc-vs">vs</span>
+              <span class="bc-pill kc">KC 17,133 /s</span>
+            </div>
           </div>
           <div class="bench-card">
-            <div class="bench-num gold">3,156 req/s</div>
             <div class="bench-k" data-i18n="bench.k4">ML-DSA-65 (FIPS 204)</div>
-            <div class="bench-v" data-i18n="bench.v4">Keycloak 26.8: not supported · 2 CPUs</div>
+            <div class="bench-num gold" data-i18n="bench.g4">Native PQC</div>
+            <div class="bench-cmp">
+              <span class="bc-pill pqc"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>HK 3,156 /s</span>
+              <span class="bc-vs">vs</span>
+              <span class="bc-pill kc">KC N/A</span>
+            </div>
           </div>
         </div>
 
