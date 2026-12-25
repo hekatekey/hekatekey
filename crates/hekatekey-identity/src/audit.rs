@@ -179,10 +179,28 @@ pub enum AuditEventType {
     BrokerIdentityLinked,
     /// A new local user was JIT-provisioned from an upstream Identity Provider.
     BrokerUserProvisioned,
+    /// A SAML 2.0 upstream IdP was configured for an organization.
+    SamlProviderCreated,
+    /// A SAML 2.0 upstream IdP configuration was updated.
+    SamlProviderUpdated,
+    /// A SAML 2.0 upstream IdP configuration was deleted.
+    SamlProviderDeleted,
+    /// A SAML 2.0 downstream SP client was registered for an organization.
+    SamlClientCreated,
+    /// A SAML 2.0 downstream SP client configuration was updated.
+    SamlClientUpdated,
+    /// A SAML 2.0 downstream SP client was deleted.
+    SamlClientDeleted,
+    /// A user signed in via a SAML 2.0 upstream Identity Provider.
+    SamlLoginSucceeded,
+    /// A SAML 2.0 ACS assertion callback was rejected.
+    SamlLoginFailed,
+    /// HekateKey (as SAML 2.0 IdP) issued a signed assertion to an SP.
+    SamlAssertionIssued,
 }
 
 impl AuditEventType {
-    pub const ALL: [AuditEventType; 51] = [
+    pub const ALL: [AuditEventType; 60] = [
         AuditEventType::LoginSucceeded,
         AuditEventType::LoginFailed,
         AuditEventType::LockedOut,
@@ -234,6 +252,15 @@ impl AuditEventType {
         AuditEventType::BrokerLoginFailed,
         AuditEventType::BrokerIdentityLinked,
         AuditEventType::BrokerUserProvisioned,
+        AuditEventType::SamlProviderCreated,
+        AuditEventType::SamlProviderUpdated,
+        AuditEventType::SamlProviderDeleted,
+        AuditEventType::SamlClientCreated,
+        AuditEventType::SamlClientUpdated,
+        AuditEventType::SamlClientDeleted,
+        AuditEventType::SamlLoginSucceeded,
+        AuditEventType::SamlLoginFailed,
+        AuditEventType::SamlAssertionIssued,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -289,6 +316,15 @@ impl AuditEventType {
             AuditEventType::BrokerLoginFailed => "broker_login_failed",
             AuditEventType::BrokerIdentityLinked => "broker_identity_linked",
             AuditEventType::BrokerUserProvisioned => "broker_user_provisioned",
+            AuditEventType::SamlProviderCreated => "saml_provider_created",
+            AuditEventType::SamlProviderUpdated => "saml_provider_updated",
+            AuditEventType::SamlProviderDeleted => "saml_provider_deleted",
+            AuditEventType::SamlClientCreated => "saml_client_created",
+            AuditEventType::SamlClientUpdated => "saml_client_updated",
+            AuditEventType::SamlClientDeleted => "saml_client_deleted",
+            AuditEventType::SamlLoginSucceeded => "saml_login_succeeded",
+            AuditEventType::SamlLoginFailed => "saml_login_failed",
+            AuditEventType::SamlAssertionIssued => "saml_assertion_issued",
         }
     }
 

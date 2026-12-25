@@ -8008,6 +8008,508 @@
         }
       }
     },
+    "/organizations/current/saml/clients": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "List downstream SAML 2.0 Service Provider clients registered for the current organization.",
+        "operationId": "list_saml_clients",
+        "responses": {
+          "200": {
+            "description": "Registered SAML SP clients",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SamlClientView"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Register a downstream SAML 2.0 Service Provider client for the current organization.",
+        "operationId": "create_saml_client",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSamlClientRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created SAML SP client",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SamlClientView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/organizations/current/saml/clients/{client_id}": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Get one downstream SAML 2.0 Service Provider client of the current organization.",
+        "operationId": "get_saml_client",
+        "parameters": [
+          {
+            "name": "client_id",
+            "in": "path",
+            "description": "SAML SP client id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SAML SP client",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SamlClientView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Update a downstream SAML 2.0 Service Provider client of the current organization.",
+        "operationId": "update_saml_client",
+        "parameters": [
+          {
+            "name": "client_id",
+            "in": "path",
+            "description": "SAML SP client id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSamlClientRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated SAML SP client",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SamlClientView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Delete a downstream SAML 2.0 Service Provider client of the current organization.",
+        "operationId": "delete_saml_client",
+        "parameters": [
+          {
+            "name": "client_id",
+            "in": "path",
+            "description": "SAML SP client id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/organizations/current/saml/providers": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "List upstream SAML 2.0 Identity Providers configured for the current organization.",
+        "operationId": "list_saml_providers",
+        "responses": {
+          "200": {
+            "description": "Configured SAML IdPs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SamlProviderView"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Register a new upstream SAML 2.0 Identity Provider for the current organization.",
+        "operationId": "create_saml_provider",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSamlProviderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Created SAML IdP",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SamlProviderView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid configuration or metadata XML",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/organizations/current/saml/providers/{provider_id}": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Get one upstream SAML 2.0 Identity Provider of the current organization.",
+        "operationId": "get_saml_provider",
+        "parameters": [
+          {
+            "name": "provider_id",
+            "in": "path",
+            "description": "SAML IdP id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SAML IdP",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SamlProviderView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Update an upstream SAML 2.0 Identity Provider of the current organization.",
+        "operationId": "update_saml_provider",
+        "parameters": [
+          {
+            "name": "provider_id",
+            "in": "path",
+            "description": "SAML IdP id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSamlProviderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated SAML IdP",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SamlProviderView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Delete an upstream SAML 2.0 Identity Provider of the current organization.",
+        "operationId": "delete_saml_provider",
+        "parameters": [
+          {
+            "name": "provider_id",
+            "in": "path",
+            "description": "SAML IdP id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/organizations/current/slug": {
       "put": {
         "tags": [
@@ -8091,6 +8593,478 @@
             }
           }
         }
+      }
+    },
+    "/saml/{org}/idp/metadata": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Publish SAML 2.0 Identity Provider metadata XML for an organization.",
+        "operationId": "idp_metadata",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SAML 2.0 IdP Metadata XML",
+            "content": {
+              "application/samlmetadata+xml": {}
+            }
+          },
+          "404": {
+            "description": "Organization not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Server is sealed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/saml/{org}/idp/slo": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "SAML 2.0 IdP Single Logout endpoint (HTTP-Redirect binding).",
+        "operationId": "idp_slo_get",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "SAMLRequest",
+            "in": "query",
+            "description": "DEFLATE + base64 encoded LogoutRequest",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "RelayState",
+            "in": "query",
+            "description": "Opaque SP RelayState",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Auto-submit HTTP-POST form containing signed LogoutResponse",
+            "content": {
+              "text/html": {}
+            }
+          },
+          "400": {
+            "description": "Invalid LogoutRequest or unregistered SP",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      },
+      "post": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "SAML 2.0 IdP Single Logout endpoint (HTTP-POST binding).",
+        "operationId": "idp_slo_post",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Auto-submit HTTP-POST form containing signed LogoutResponse",
+            "content": {
+              "text/html": {}
+            }
+          },
+          "400": {
+            "description": "Invalid LogoutRequest or unregistered SP",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/saml/{org}/idp/sso": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "SAML 2.0 IdP Single Sign-On endpoint (HTTP-Redirect binding).",
+        "operationId": "idp_sso_get",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "SAMLRequest",
+            "in": "query",
+            "description": "DEFLATE + base64 encoded AuthnRequest",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "RelayState",
+            "in": "query",
+            "description": "Opaque SP RelayState",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Auto-submit HTTP-POST form containing signed SAMLResponse",
+            "content": {
+              "text/html": {}
+            }
+          },
+          "400": {
+            "description": "Invalid AuthnRequest or unregistered SP",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Active user session required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Server is sealed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      },
+      "post": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "SAML 2.0 IdP Single Sign-On endpoint (HTTP-POST binding).",
+        "operationId": "idp_sso_post",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Auto-submit HTTP-POST form containing signed SAMLResponse",
+            "content": {
+              "text/html": {}
+            }
+          },
+          "400": {
+            "description": "Invalid AuthnRequest or unregistered SP",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Active user session required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Server is sealed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/saml/{org}/metadata": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Publish SAML 2.0 Service Provider metadata XML for an organization.",
+        "operationId": "sp_metadata",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "alias",
+            "in": "query",
+            "description": "Optional IdP alias to specialize the ACS URL",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SAML 2.0 SP Metadata XML",
+            "content": {
+              "application/samlmetadata+xml": {}
+            }
+          },
+          "404": {
+            "description": "Organization not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/saml/{org}/{alias}/acs": {
+      "post": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Assertion Consumer Service (ACS): receive and validate an HTTP-POST `SAMLResponse`,\nenforce single-use `InResponseTo` & assertion ID replay protection, link or JIT-provision\nthe user, issue an `HttpOnly SameSite=Lax` session cookie, and record an audit event.",
+        "operationId": "sp_acs",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "alias",
+            "in": "path",
+            "description": "Configured SAML IdP alias",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "303": {
+            "description": "Signed in; session cookie set and redirected"
+          },
+          "400": {
+            "description": "Invalid, tampered, replayed, or expired SAMLResponse",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "User not provisioned or account suspended",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Organization or SAML IdP not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
+    "/saml/{org}/{alias}/login": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Initiate SP-initiated SAML 2.0 SSO against a configured upstream Identity Provider.",
+        "operationId": "sp_login",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "alias",
+            "in": "path",
+            "description": "Configured SAML IdP alias",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "binding",
+            "in": "query",
+            "description": "`redirect` (default) or `post`",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "relay_state",
+            "in": "query",
+            "description": "Optional safe relative RelayState",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Auto-submitting HTTP-POST form (when binding=post)"
+          },
+          "303": {
+            "description": "Redirect to upstream IdP with deflated SAMLRequest"
+          },
+          "404": {
+            "description": "Organization or SAML IdP not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
       }
     },
     "/ssf/jwks.json": {
@@ -10085,6 +11059,105 @@
             "type": "string"
           }
         }
+      },
+      "CreateSamlClientRequest": {
+        "type": "object",
+        "required": [
+          "entityId",
+          "acsUrl"
+        ],
+        "properties": {
+          "acsUrl": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "nameIdFormat": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "signAssertion": {
+            "type": "boolean"
+          },
+          "signResponse": {
+            "type": "boolean"
+          },
+          "sloUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "spX509CertPem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateSamlProviderRequest": {
+        "type": "object",
+        "description": "Request to register an upstream SAML 2.0 Identity Provider.\nSupply either `metadataXml` (auto-populating `entityId`, `ssoUrl`, `x509CertPem`,\n`nameIdFormat`) or explicit manual fields.",
+        "required": [
+          "alias",
+          "displayName"
+        ],
+        "properties": {
+          "alias": {
+            "type": "string"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "entityId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "jitProvisioning": {
+            "type": "boolean"
+          },
+          "metadataXml": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nameIdFormat": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ssoUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wantAssertionsSigned": {
+            "type": "boolean"
+          },
+          "x509CertPem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "CreatedApiKey": {
         "type": "object",
@@ -13173,6 +14246,132 @@
           }
         }
       },
+      "SamlClientView": {
+        "type": "object",
+        "required": [
+          "id",
+          "organizationId",
+          "entityId",
+          "acsUrl",
+          "signResponse",
+          "signAssertion",
+          "nameIdFormat",
+          "enabled",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "acsUrl": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "nameIdFormat": {
+            "type": "string"
+          },
+          "organizationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "signAssertion": {
+            "type": "boolean"
+          },
+          "signResponse": {
+            "type": "boolean"
+          },
+          "sloUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "spX509CertPem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SamlProviderView": {
+        "type": "object",
+        "required": [
+          "id",
+          "organizationId",
+          "alias",
+          "displayName",
+          "entityId",
+          "ssoUrl",
+          "x509CertPem",
+          "nameIdFormat",
+          "wantAssertionsSigned",
+          "enabled",
+          "jitProvisioning",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "alias": {
+            "type": "string"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "jitProvisioning": {
+            "type": "boolean"
+          },
+          "nameIdFormat": {
+            "type": "string"
+          },
+          "organizationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "ssoUrl": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "wantAssertionsSigned": {
+            "type": "boolean"
+          },
+          "x509CertPem": {
+            "type": "string"
+          }
+        }
+      },
       "ScimBulkSettingsDocument": {
         "type": "object",
         "description": "`/Bulk` limits.",
@@ -14399,6 +15598,100 @@
           }
         }
       },
+      "UpdateSamlClientRequest": {
+        "type": "object",
+        "required": [
+          "entityId",
+          "acsUrl"
+        ],
+        "properties": {
+          "acsUrl": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "entityId": {
+            "type": "string"
+          },
+          "nameIdFormat": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "signAssertion": {
+            "type": "boolean"
+          },
+          "signResponse": {
+            "type": "boolean"
+          },
+          "sloUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "spX509CertPem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpdateSamlProviderRequest": {
+        "type": "object",
+        "required": [
+          "displayName"
+        ],
+        "properties": {
+          "displayName": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "entityId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "jitProvisioning": {
+            "type": "boolean"
+          },
+          "metadataXml": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nameIdFormat": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ssoUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wantAssertionsSigned": {
+            "type": "boolean"
+          },
+          "x509CertPem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
       "UserCodeRateLimitDocument": {
         "type": "object",
         "description": "Attempts at entering a user code.",
@@ -14575,6 +15868,10 @@
     {
       "name": "broker",
       "description": "Upstream OIDC Identity Brokering & Social Login: per-organization provider configuration and browser login/callback flows"
+    },
+    {
+      "name": "saml",
+      "description": "SAML 2.0 Web SSO: Service Provider (enterprise SSO broker), Identity Provider (signed assertions & metadata), and organization admin CRUD"
     }
   ]
 }

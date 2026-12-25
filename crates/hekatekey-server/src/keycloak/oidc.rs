@@ -133,6 +133,18 @@ async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) ->
             let rest = tail.trim_start_matches("/account");
             return super::account::handle(&state, &realm, rest, request).await;
         }
+        if tail == "/protocol/saml/descriptor" {
+            return match *request.method() {
+                Method::GET | Method::HEAD => {
+                    crate::saml::idp_routes::serve_realm_idp_metadata(&state, &realm, &issuer).await
+                }
+                _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+            };
+        }
+        if tail == "/protocol/saml" {
+            return crate::saml::idp_routes::serve_realm_idp_sso(&state, &realm, &issuer, request)
+                .await;
+        }
         if let Some(page) = tail.strip_prefix("/protocol/openid-connect/3p-cookies/") {
             if !matches!(*request.method(), Method::GET | Method::HEAD) {
                 return StatusCode::METHOD_NOT_ALLOWED.into_response();

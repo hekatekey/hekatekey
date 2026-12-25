@@ -64,6 +64,8 @@ pub struct HekatekeyState {
     pub(crate) ssf: Arc<crate::ssf::SsfService>,
     /// OpenID Connect logout (see [`crate::logout`]).
     pub(crate) logout: Arc<crate::logout::LogoutService>,
+    /// SAML 2.0 Service Provider & Identity Provider service (see [`crate::saml`]).
+    pub(crate) saml: Arc<crate::saml::SamlService>,
     /// Replaces the security event outbox (see [`Self::with_event_sink`]).
     pub(crate) event_sink: Option<Arc<dyn SecurityEventSink>>,
     /// Certificate authorities `tls_client_auth` certificates may chain to
@@ -146,6 +148,7 @@ impl HekatekeyState {
             oauth: Arc::new(oauth_clients(&storage, postgres.as_ref())),
             ssf: Arc::new(crate::ssf::SsfService::with_storage(&storage)),
             logout: Arc::new(crate::logout::LogoutService::with_storage(&storage)),
+            saml: Arc::new(crate::saml::SamlService::with_storage(&storage)),
             event_sink: None,
             client_cas: Arc::new(hekatekey_identity::mtls::TrustAnchors::default()),
             root_key_consumers: Arc::new(Vec::new()),

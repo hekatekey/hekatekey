@@ -34,6 +34,7 @@ pub mod keycloak;
 pub mod logout;
 pub mod mtls;
 pub mod oauth;
+pub mod saml;
 pub mod scim;
 pub mod settings;
 pub mod setup;
@@ -86,6 +87,7 @@ const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
         (name = "scim", description = "SCIM provisioning tokens. The SCIM 2.0 protocol itself is served at /scim/v2/{org_id} and described by its own discovery endpoints (RFC 7644 §4)"),
         (name = "shared-signals", description = "OpenID Shared Signals Framework 1.0 transmitter: metadata, SET keys, the Stream Management API, poll delivery (RFC 8936), and stream and key administration"),
         (name = "broker", description = "Upstream OIDC Identity Brokering & Social Login: per-organization provider configuration and browser login/callback flows"),
+        (name = "saml", description = "SAML 2.0 Web SSO: Service Provider (enterprise SSO broker), Identity Provider (signed assertions & metadata), and organization admin CRUD"),
     )
 )]
 struct ApiDoc;
@@ -302,6 +304,36 @@ fn api_routes() -> OpenApiRouter<HekatekeyState> {
         .routes(routes!(ssf::routes::admin_set_stream_status))
         .routes(routes!(ssf::routes::list_set_keys))
         .routes(routes!(ssf::routes::rotate_set_key))
+        .routes(routes!(
+            saml::admin::list_saml_providers,
+            saml::admin::create_saml_provider
+        ))
+        .routes(routes!(
+            saml::admin::get_saml_provider,
+            saml::admin::update_saml_provider,
+            saml::admin::delete_saml_provider
+        ))
+        .routes(routes!(
+            saml::admin::list_saml_clients,
+            saml::admin::create_saml_client
+        ))
+        .routes(routes!(
+            saml::admin::get_saml_client,
+            saml::admin::update_saml_client,
+            saml::admin::delete_saml_client
+        ))
+        .routes(routes!(saml::sp_routes::sp_metadata))
+        .routes(routes!(saml::sp_routes::sp_login))
+        .routes(routes!(saml::sp_routes::sp_acs))
+        .routes(routes!(saml::idp_routes::idp_metadata))
+        .routes(routes!(
+            saml::idp_routes::idp_sso_get,
+            saml::idp_routes::idp_sso_post
+        ))
+        .routes(routes!(
+            saml::idp_routes::idp_slo_get,
+            saml::idp_routes::idp_slo_post
+        ))
         .merge(oauth_routes())
 }
 
