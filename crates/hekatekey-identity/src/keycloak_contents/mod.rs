@@ -278,6 +278,10 @@ impl Reader<'_> {
     fn realm(&mut self) {
         let body = self.body;
         not_supported::check(Of::Realm, "realm", body, &mut self.refused);
+        if body.get("id").is_some_and(not_supported::holds) {
+            // The realm gets an id of its own.
+            self.left_out("id");
+        }
         if let Some(attributes) = body.get("attributes").and_then(Value::as_object) {
             let of = Of::RealmAttributes;
             not_supported::check(of, "realm attributes", attributes, &mut self.refused);

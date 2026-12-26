@@ -22,7 +22,12 @@ fn what_every_realm_has_is_left_out() {
     assert!(contents.clients.is_empty() && contents.saml_clients.is_empty());
     assert!(contents.roles.is_empty() && contents.users.is_empty());
     assert!(contents.scopes.iter().any(|scope| scope.name == "profile"));
-    for left_out in ["authenticationFlows", "clients.account", "defaultRole"] {
+    for left_out in [
+        "authenticationFlows",
+        "clients.account",
+        "defaultRole",
+        "id",
+    ] {
         assert!(contents.left_out.contains(left_out), "{left_out}");
     }
 }
