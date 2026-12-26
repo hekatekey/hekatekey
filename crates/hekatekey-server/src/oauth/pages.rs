@@ -80,6 +80,7 @@ pub(crate) async fn login(
         user,
         federated_org,
         must_change,
+        evidence,
     } = match checked {
         Checked::Verified(verified) => *verified,
         Checked::Wrong => {
@@ -97,11 +98,7 @@ pub(crate) async fn login(
     }
     // A new sign-in in this interaction starts over what depended on who
     // was signed in.
-    interaction.state.organization_id = None;
-    interaction.state.session_id = None;
-    interaction.state.consented = false;
-    interaction.state.authenticated = None;
-    interaction.state.pending_second_factor = None;
+    interaction.state.forget_sign_in();
     interaction.state.must_change_password = must_change;
     let mfa = state
         .hardening
@@ -149,6 +146,7 @@ pub(crate) async fn login(
             user_id: user.user_id,
             challenge_hash: hash,
             federated_org,
+            evidence: Some(evidence),
         });
     } else {
         interaction.state.authenticated = Some(Authenticated {
@@ -156,6 +154,7 @@ pub(crate) async fn login(
             auth_time: Utc::now(),
             amr: signed_in_by(amr_for(None), federated_org),
             federated_org,
+            evidence: Some(evidence),
         });
     }
     interaction::save(state, interaction).await?;
@@ -190,11 +189,15 @@ pub(crate) async fn second_factor(
     let expire = |interaction: &mut Interaction| {
         interaction.state.pending_second_factor = None;
     };
-    let Some(challenge) = challenges
+    let holds = match pending.evidence {
+        Some(evidence) => evidence.holds(state, pending.user_id, None).await?,
+        None => false,
+    };
+    let challenge = challenges
         .find_open_challenge(&pending.challenge_hash, Utc::now())
         .await
-        .map_err(|e| crate::internal_error("reading an MFA challenge", e))?
-    else {
+        .map_err(|e| crate::internal_error("reading an MFA challenge", e))?;
+    let Some(challenge) = challenge.filter(|_| holds) else {
         expire(interaction);
         interaction::save(state, interaction).await?;
         return Ok(Outcome::Refused("mfa.error.expired"));
@@ -258,6 +261,7 @@ pub(crate) async fn second_factor(
         auth_time: Utc::now(),
         amr: signed_in_by(amr_for(Some(method)), pending.federated_org),
         federated_org: pending.federated_org,
+        evidence: pending.evidence,
     });
     interaction::save(state, interaction).await?;
     Ok(Outcome::Advanced)

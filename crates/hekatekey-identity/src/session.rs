@@ -318,8 +318,12 @@ pub trait SessionStore: Send + Sync {
     /// operation. Returns the number of sessions actually revoked by this
     /// call (already-revoked sessions are not re-counted). Never errors for
     /// "user has zero active sessions" — that's a valid, unremarkable
-    /// outcome (returns `0`).
+    /// outcome (returns `0`). Also ends their sign-ins in progress.
     async fn revoke_all_sessions_for_user(&self, user_id: Uuid) -> Result<u64, Error>;
+
+    /// End the user's sign-ins in progress in `org_id`, or everywhere
+    /// ([`crate::admin::AccessState::has_ended`]); their sessions stay.
+    async fn end_sign_ins(&self, user_id: Uuid, org_id: Option<Uuid>) -> Result<(), Error>;
 
     /// Every session belonging to `user_id` that is open
     /// ([`SessionLife::is_open`]), newest first, evaluated against the

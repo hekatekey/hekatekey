@@ -271,9 +271,22 @@ pub struct AccessState {
     /// refused (a Keycloak realm's `notBefore`). It blocks nobody: signing
     /// in again is enough.
     pub tokens_not_before: Option<DateTime<Utc>>,
+    /// When sign-ins in progress were last ended for this user, the latest
+    /// of: everywhere (signed out everywhere, disabled, a second factor or a
+    /// passkey removed), in this organization (signed out of it or
+    /// suspended), and for the whole organization.
+    pub sign_ins_since: Option<DateTime<Utc>>,
+    /// The time of this answer by the clock of the other times.
+    pub read_at: DateTime<Utc>,
 }
 
 impl AccessState {
+    /// Whether a sign-in that began at `began_at`, which was a `read_at`, may
+    /// no longer be finished. At the same instant it may not.
+    pub fn has_ended(&self, began_at: DateTime<Utc>) -> bool {
+        self.sign_ins_since.is_some_and(|since| began_at <= since) || self.is_stale(began_at)
+    }
+
     /// Whether any of the three blocks applies.
     pub fn is_blocked(&self) -> bool {
         self.user_disabled_at.is_some()
@@ -432,15 +445,16 @@ pub trait SessionAdminStore: Send + Sync {
         user_id: Option<Uuid>,
     ) -> Result<Vec<Session>, Error>;
 
-    /// Revoke every active session `user_id` has in `org_id`; returns how
-    /// many were revoked.
+    /// Revoke every active session `user_id` has in `org_id` and end their
+    /// sign-ins in progress there; returns how many sessions were revoked.
     async fn revoke_sessions_for_user_in_org(
         &self,
         org_id: Uuid,
         user_id: Uuid,
     ) -> Result<u64, Error>;
 
-    /// Revoke every active session in `org_id`; returns how many.
+    /// Revoke every active session in `org_id` and end the sign-ins in
+    /// progress there; returns how many sessions.
     async fn revoke_all_sessions_for_org(&self, org_id: Uuid) -> Result<u64, Error>;
 }
 

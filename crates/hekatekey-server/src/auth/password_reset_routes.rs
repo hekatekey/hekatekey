@@ -42,8 +42,9 @@ use hekatekey_identity::org_store::User;
 use hekatekey_identity::password_reset::{
     generate_password_reset_token, hash_password_reset_token, is_well_formed_password_reset_token,
     may_request_password_reset, password_reset_path, password_reset_state,
-    password_reset_token_matches, PasswordResetState, DEFAULT_MAX_PASSWORD_RESETS_PER_WINDOW,
-    DEFAULT_PASSWORD_RESET_TTL_MINUTES, PASSWORD_RESET_WINDOW_MINUTES,
+    password_reset_token_matches, PasswordReset, PasswordResetState,
+    DEFAULT_MAX_PASSWORD_RESETS_PER_WINDOW, DEFAULT_PASSWORD_RESET_TTL_MINUTES,
+    PASSWORD_RESET_WINDOW_MINUTES,
 };
 use hekatekey_identity::rate_limit::RateLimitPolicy;
 use hekatekey_identity::scim::precis::user_name_key;
@@ -287,6 +288,27 @@ pub(crate) async fn issue_password_reset(
     Ok(ResetMail::Sent)
 }
 
+/// Whether the account has a newer password than when the link was sent: the
+/// link was for the one before. For a directory's password, which has no date
+/// here, being signed out everywhere counts: changing it does that.
+async fn password_set_since(
+    auth: &HekatekeyState,
+    reset: &PasswordReset,
+) -> Result<bool, ApiError> {
+    let set_at = auth.credentials.password_set_at(reset.user_id).await;
+    let set_at = set_at.map_err(|e| internal_error("password reset: the password's age", e))?;
+    let since = match set_at {
+        Some(set_at) => Some(set_at),
+        None => {
+            let admin = &auth.storage.admin;
+            let access = admin.access_state(Some(reset.user_id), Uuid::nil()).await;
+            let failed = |e| internal_error("password reset: checking account access", e);
+            access.map_err(failed)?.sign_ins_since
+        }
+    };
+    Ok(since.is_some_and(|since| reset.created_at <= since))
+}
+
 /// Set a new password with the token from a reset link. Signs the account
 /// out everywhere.
 #[utoipa::path(
@@ -333,6 +355,7 @@ pub async fn reset_password(
     };
     if !password_reset_token_matches(token, &reset.token_hash)
         || password_reset_state(&reset, Utc::now()) != PasswordResetState::Pending
+        || password_set_since(auth, &reset).await?
     {
         return Err(invalid_link());
     }

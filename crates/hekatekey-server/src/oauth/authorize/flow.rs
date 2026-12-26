@@ -413,6 +413,7 @@ pub(crate) async fn advance(
     }
 
     // 1. Who.
+    forget_ended_sign_in(state, flow, None).await?;
     let from_interaction = flow
         .interaction
         .as_ref()
@@ -553,6 +554,10 @@ pub(crate) async fn advance(
             not_member: false,
         });
     };
+
+    if forget_ended_sign_in(state, flow, Some(org_id)).await? {
+        return Ok(Step::Login);
+    }
 
     // A directory's user with an expired password has a new one first, and
     // no session until then.
@@ -837,6 +842,43 @@ pub(crate) async fn organizations_claim(
             })
             .collect(),
     ))
+}
+
+/// Undo the sign-in of this interaction when it may no longer be finished
+/// ([`crate::auth::evidence`]), in `org_id` once it is known, or when the
+/// session it started was ended. Whether it did.
+async fn forget_ended_sign_in(
+    state: &HekatekeyState,
+    flow: &mut Flow,
+    org_id: Option<Uuid>,
+) -> Result<bool, Rejection> {
+    let Some(interaction) = flow.interaction.as_mut() else {
+        return Ok(false);
+    };
+    let progress = &interaction.state;
+    let authenticated = progress.authenticated.as_ref();
+    let pending = progress.pending_second_factor.as_ref();
+    let Some((user_id, evidence)) = authenticated
+        .map(|done| (done.user_id, done.evidence))
+        .or_else(|| pending.map(|pending| (pending.user_id, pending.evidence)))
+    else {
+        return Ok(false);
+    };
+    let mut holds = match evidence {
+        Some(evidence) => evidence.holds(state, user_id, org_id).await?,
+        None => false,
+    };
+    if let Some(session_id) = progress.session_id.filter(|_| holds) {
+        let session = super::super::interaction::session_by_id(state, session_id);
+        holds = session.await?.is_some();
+    }
+    if holds {
+        return Ok(false);
+    }
+    tracing::info!(%user_id, "a sign-in in progress has ended: the user signs in again");
+    interaction.state.forget_sign_in();
+    super::super::interaction::save(state, interaction).await?;
+    Ok(true)
 }
 
 /// The session for (`identity`, `org_id`): the browser's current one when it

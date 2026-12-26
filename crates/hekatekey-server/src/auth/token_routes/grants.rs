@@ -1,4 +1,5 @@
 use super::*;
+use crate::auth::evidence::Evidence;
 
 // ── first pair from a session ────────────────────────────────────────────
 
@@ -934,6 +935,10 @@ pub(crate) async fn operator_password_grant(
     let known = crate::auth::sign_in_name::resolve(auth, None, username)
         .await
         .map_err(TokenRouteError::Api)?;
+    let before = match &known {
+        Some(user) => Some(Evidence::of(auth, user.user_id).await?),
+        None => None,
+    };
     let Some(user) = login_hardening::check_password(auth, username, known, None, password, client)
         .await
         .map_err(TokenRouteError::Api)?
@@ -979,6 +984,12 @@ pub(crate) async fn operator_password_grant(
         .await
         .map_err(|e| internal_error("reading a membership", e))?;
     let config = unsealed(auth, Some(org_id)).await?;
+    // The password may have been replaced while it was being checked.
+    if let Some(before) = before {
+        if !before.holds(auth, user.user_id, Some(org_id)).await? {
+            return Err(OAuthError::invalid_grant("Invalid user credentials").into());
+        }
+    }
     let session = crate::auth::routes::start_session(
         auth,
         user.user_id,

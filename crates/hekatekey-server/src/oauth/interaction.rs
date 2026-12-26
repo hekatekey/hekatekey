@@ -28,6 +28,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::authorize::AuthorizationRequest;
+use crate::auth::evidence::Evidence;
 use crate::auth::{cookie_session_id, cookie_value, HekatekeyState};
 use crate::ApiError;
 
@@ -57,6 +58,9 @@ pub struct Authenticated {
     /// the only one this sign-in holds in. `None` for a direct sign-in.
     #[serde(default)]
     pub federated_org: Option<Uuid>,
+    /// The account as it was then. Without it the sign-in is not finished.
+    #[serde(default)]
+    pub evidence: Option<Evidence>,
 }
 
 /// A password that checked out, waiting for the second factor.
@@ -69,6 +73,9 @@ pub struct PendingSecondFactor {
     /// See [`Authenticated::federated_org`].
     #[serde(default)]
     pub federated_org: Option<Uuid>,
+    /// See [`Authenticated::evidence`].
+    #[serde(default)]
+    pub evidence: Option<Evidence>,
 }
 
 /// What the interaction has established so far. Stored as JSON.
@@ -113,6 +120,18 @@ pub struct InteractionState {
     /// `error`), returned to the client as `kc_action_status`.
     #[serde(default)]
     pub kc_action_status: Option<String>,
+}
+
+impl InteractionState {
+    /// Nobody is signed in any more: what depended on who it was goes too.
+    pub(crate) fn forget_sign_in(&mut self) {
+        self.authenticated = None;
+        self.pending_second_factor = None;
+        self.organization_id = None;
+        self.session_id = None;
+        self.consented = false;
+        self.must_change_password = false;
+    }
 }
 
 /// A loaded interaction.

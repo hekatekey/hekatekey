@@ -636,6 +636,11 @@ pub async fn action_submit(
             // Resolved on the page, never posted.
             RequiredAction::VerifyEmail => Ok(Done::Again("error.invalid_request")),
         };
+        if matches!(outcome, Ok(Done::Success)) && action == RequiredAction::UpdatePassword {
+            if let Err(e) = keep_signed_in(&state, &mut interaction, field("password-new")).await {
+                return e.into_response();
+            }
+        }
         match outcome {
             Ok(Done::Success) => {
                 finish(
@@ -689,6 +694,36 @@ enum Done {
 /// The session this authorization runs in.
 fn current_session(interaction: &Interaction) -> Option<Uuid> {
     interaction.state.session_id
+}
+
+/// The sign-in that changed the password goes on with the new one, unless
+/// it was replaced again already.
+async fn keep_signed_in(
+    state: &HekatekeyState,
+    interaction: &mut Interaction,
+    password: String,
+) -> Result<(), ApiError> {
+    let Some(done) = interaction.state.authenticated.as_mut() else {
+        return Ok(());
+    };
+    let Some(evidence) = done.evidence.as_mut() else {
+        return Ok(());
+    };
+    let renewed = evidence.renewed(state, done.user_id).await?;
+    let failed = |e| crate::internal_error("reading the new password", e);
+    let ours = match state.credentials.get_password_hash(done.user_id).await {
+        Ok(hash) => crate::auth::argon2_pool::verify_password(password, hash)
+            .await
+            .map_err(failed)?,
+        // A directory's password is not here.
+        Err(e) if e.is_not_found() => true,
+        Err(e) => return Err(failed(e)),
+    };
+    if ours {
+        *evidence = renewed;
+        interaction::save(state, interaction).await?;
+    }
+    Ok(())
 }
 
 /// `UpdatePassword.processAction`: the two fields must match, the password
@@ -750,6 +785,11 @@ async fn update_password(
     .await;
     if logout_sessions {
         let keep = current_session(interaction);
+        state
+            .sessions
+            .end_sign_ins(user_id, None)
+            .await
+            .map_err(|e| crate::internal_error("ending sign-ins in progress", e))?;
         state
             .tokens
             .refresh

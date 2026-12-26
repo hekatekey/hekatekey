@@ -98,6 +98,7 @@ pub(crate) async fn password_grant(
         user,
         federated_org,
         must_change,
+        evidence,
     } = match checked.map_err(failed)? {
         Checked::Verified(verified) => *verified,
         Checked::Wrong => return Err(wrong_credentials()),
@@ -165,6 +166,11 @@ pub(crate) async fn password_grant(
     {
         let error = OAuthError::invalid_grant("Account is not fully set up");
         return Err(refused("password_expired", error).await);
+    }
+    // The password may have been replaced while it was being checked.
+    let holds = evidence.holds(state, user.user_id, Some(org_id)).await;
+    if !holds.map_err(failed)? {
+        return Err(refused("signed_out", wrong_credentials()).await);
     }
 
     let mut authentication = routes::password_authentication(method);

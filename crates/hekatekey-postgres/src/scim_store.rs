@@ -1010,7 +1010,8 @@ async fn apply_membership_changes(
     match write.active {
         Some(false) => {
             outcome.deactivated = sqlx::query(
-                "UPDATE hekatekey_memberships SET suspended_at = now() \
+                "UPDATE hekatekey_memberships \
+                 SET suspended_at = now(), sign_ins_since = clock_timestamp() \
                  WHERE org_id = $1 AND user_id = $2 AND suspended_at IS NULL",
             )
             .bind(org_id)

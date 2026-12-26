@@ -996,6 +996,49 @@ async fn kc_idp_hint_redirects_directly_and_login_page_renders_idp_buttons() {
         "broker callback must resume OAuth interaction: {next_loc}"
     );
 
+    // Without its session, the sign-in is finished while the provider and
+    // its link to the account are as they were.
+    let page = next_loc.to_string();
+    let stopped = "UPDATE hekatekey_interactions SET state = state - 'session_id' \
+                   WHERE state ? 'authenticated'";
+    for (event, back) in [
+        ("SELECT 1", None),
+        (
+            "UPDATE hekatekey_identity_providers SET enabled = false",
+            Some("UPDATE hekatekey_identity_providers SET enabled = true"),
+        ),
+        ("DELETE FROM hekatekey_broker_federated_identities", None),
+    ] {
+        for sql in [
+            "UPDATE hekatekey_sessions SET revoked_at = now()",
+            stopped,
+            event,
+        ] {
+            sqlx::query(sql).execute(&server.pool).await.unwrap();
+        }
+        let kept: Value = sqlx::query_scalar(
+            "SELECT state FROM hekatekey_interactions WHERE state -> 'authenticated' <> 'null'",
+        )
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+        let answer = browser2.get(&page).send().await.unwrap();
+        let to = answer.headers().get("location");
+        let asked = to.is_some_and(|to| to.to_str().unwrap().contains("/login?"));
+        assert_eq!(asked, event != "SELECT 1", "{event}: {to:?}");
+        // As it was, for the next one.
+        sqlx::query(
+            "UPDATE hekatekey_interactions SET state = $1 WHERE state -> 'authenticated' = 'null'",
+        )
+        .bind(&kept)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+        if let Some(back) = back {
+            sqlx::query(back).execute(&server.pool).await.unwrap();
+        }
+    }
+
     // A sign-in whose authorization request has expired starts no session.
     let late = server.client();
     let auth = late

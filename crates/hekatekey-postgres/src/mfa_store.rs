@@ -210,11 +210,16 @@ impl MfaStore for PgMfaStore {
         // Backup codes cascade via the FK in schema.rs (they reference
         // hekatekey_mfa.user_id, not hekatekey_users) — one
         // statement is enough.
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query("DELETE FROM hekatekey_mfa WHERE user_id = $1")
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+        crate::session_store::end_sign_ins(&mut tx, user_id)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         // No-op if no row existed — see the trait doc comment.
         Ok(())
     }

@@ -307,6 +307,13 @@ The epoch of a user in an organization is not on the membership. A session can
 exist without one, and removing and adding a member again would reset it and
 revive revoked sessions.
 
+The sign-ins in progress of a user are ended by a time, `sign_ins_since` on the
+user, the membership, the activity item or the organization, because there is
+nothing of theirs to walk. The database has no clock to give, so here the
+instances' clocks have to agree (NTP): a sign-in begun less than their
+difference before the event may still be finished. A replaced password does not
+depend on it, being compared by its own date.
+
 After the gate, the same call walks the pointers and stamps `revoked_at` on
 each item. This gives the count the trait returns, and queues back-channel
 logouts. The gate's transaction also writes a `work` item, removed when the

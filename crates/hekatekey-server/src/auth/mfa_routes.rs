@@ -44,7 +44,7 @@ use super::routes::{
     active_organizations, me_response, password_authentication, require_same_origin, start_session,
     with_session,
 };
-use super::{CurrentUser, HekatekeyState};
+use super::{evidence, CurrentUser, HekatekeyState};
 use crate::ldap::password::{self, Turn};
 use crate::{internal_error, ApiError, ErrorResponse};
 
@@ -335,6 +335,9 @@ pub async fn verify_mfa(
         return Err(invalid());
     };
     let user_id = challenge.user_id;
+    if evidence::ended_since(auth, user_id, challenge.org_id, challenge.created_at).await? {
+        return Err(invalid());
+    }
 
     let _turn = turn(auth, user_id).await;
     if is_account_locked(auth, user_id, Some(challenge.org_id)).await? {

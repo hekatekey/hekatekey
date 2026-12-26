@@ -28,6 +28,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{resolve_org_id, BROKER_FETCH_LIMITS};
+use crate::auth::evidence::Evidence;
 use crate::auth::federated::{self, FederatedFlow, AMR_FEDERATED};
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::sign_in_name;
@@ -670,11 +671,14 @@ pub async fn broker_callback(
     // 7. Resume the OAuth interaction that started this broker login, or
     //    redirect to `return_to` (or `/`), carrying the session cookie.
     if let Some(mut interaction) = interaction {
+        let evidence = Evidence::of(&state, user_id).await?;
+        let evidence = evidence.by_provider(org_id, provider.id);
         interaction.state.authenticated = Some(Authenticated {
             user_id,
             auth_time,
             amr,
             federated_org: Some(org_id),
+            evidence: Some(evidence),
         });
         interaction.state.organization_id = Some(org_id);
         interaction.state.session_id = Some(session.session_id);

@@ -736,6 +736,14 @@ async fn sign_out_sessions(
     including_current: bool,
 ) -> Result<Response, ApiError> {
     let list = realm_sessions(state, realm, user).await?;
+    if only.is_none() {
+        let ended = state
+            .sessions
+            .end_sign_ins(user.user_id, Some(realm.org_id));
+        ended
+            .await
+            .map_err(|e| crate::internal_error("ending sign-ins in progress", e))?;
+    }
     for session in list {
         let selected = match only {
             Some(id) => session_ref(session.session_id).to_string() == id,
