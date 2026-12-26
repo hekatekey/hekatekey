@@ -12,10 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
-  packages: write
-  id-token: write
-  attestations: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -24,6 +21,8 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -58,21 +57,32 @@ jobs:
       - name: Package release archive (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          TARGET: ${{ matrix.target }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          STAGE="hekatekey-${TAG}-${{ matrix.target }}"
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid release tag: ${TAG}" >&2
+            exit 1
+          fi
+          STAGE="hekatekey-${TAG}-${TARGET}"
           mkdir -p "${STAGE}"
-          cp "target/${{ matrix.target }}/release/hekatekey" "${STAGE}/"
+          cp "target/${TARGET}/release/hekatekey" "${STAGE}/"
           cp LICENSE README.md "${STAGE}/"
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
       - name: Package release archive (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          TARGET: ${{ matrix.target }}
         run: |
-          $tag = "${{ inputs.tag || github.ref_name }}"
-          $stage = "hekatekey-$tag-${{ matrix.target }}"
+          if ($env:TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+            throw "invalid release tag: $($env:TAG)"
+          }
+          $stage = "hekatekey-$($env:TAG)-$($env:TARGET)"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/hekatekey.exe" "$stage/"
+          Copy-Item "target/$($env:TARGET)/release/hekatekey.exe" "$stage/"
           Copy-Item LICENSE, README.md "$stage/"
           Compress-Archive -Path $stage -DestinationPath "$stage.zip"
       - uses: actions/upload-artifact@v7
@@ -86,6 +96,8 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -112,6 +124,9 @@ jobs:
   docker-build:
     name: Docker (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -160,6 +175,11 @@ jobs:
     name: Publish Multi-Arch GHCR Manifest
     needs: docker-build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v8
         with:
