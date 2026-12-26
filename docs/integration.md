@@ -92,6 +92,11 @@ revocation endpoints cross-origin (CORS) from the origin of any of their
 the metadata documents and the JWKS answer every origin. The answer is
 readable only by the calling client's origins (no cookies are involved);
 the authorization endpoint never answers CORS — send the browser there.
+Keycloak's Account API (`/realms/{realm}/account`) and Admin API
+(`/admin/realms`) answer the same origins, by the client the access token was
+issued to. Send the token in `Authorization`: the Admin API allows no
+credentials (`credentials: 'include'`) from another origin.
+
 ## Signing out (OpenID Connect logout)
 
 Hekatekey implements RP-Initiated Logout 1.0, Front-Channel Logout 1.0 and

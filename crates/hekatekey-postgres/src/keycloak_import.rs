@@ -28,7 +28,7 @@ use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
 use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, REALM_MANAGEMENT};
 use hekatekey_identity::keycloak_import::{
     Finding, GeneratedSecret, ImportPlan, ImportRun, ImportSummary, PlannedClient,
-    PlannedSamlClient, PlannedServiceAccount, PlannedUser, Severity,
+    PlannedSamlClient, PlannedServiceAccount, PlannedUser, Severity, TotpSeeds,
 };
 use hekatekey_identity::keycloak_storage::{service_account_username, ServiceAccount};
 use hekatekey_identity::ldap::store::Link;
@@ -41,6 +41,7 @@ use hekatekey_identity::saml::keys::{seal_label, NewSamlSigningKey};
 use hekatekey_identity::saml::NewSamlServiceProvider;
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::signing_key::seal_private_key;
+use hekatekey_identity::totp_seed::{TotpSeedKeeper, SEALED_PREFIX};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::types::Json;
@@ -113,6 +114,16 @@ pub async fn import(
     .map_err(db_err)?;
     let org_id = match existing {
         Some(org_id) => {
+            // Before its row, as whoever deletes it.
+            member_names::lock_org(&mut tx, org_id).await?;
+            sqlx::query(
+                "SELECT 1 FROM hekatekey_organizations WHERE org_id = $1 FOR NO KEY UPDATE",
+            )
+            .bind(org_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| Error::not_found("Organization", org_id.to_string()))?;
             sqlx::query(
                 "UPDATE hekatekey_organizations SET name = $2, updated_at = now() WHERE org_id = $1",
             )
@@ -165,7 +176,6 @@ pub async fn import(
     if let Some(key) = &plan.saml_key {
         write_saml_key(&mut tx, org_id, key, run, &mut summary).await?;
     }
-    member_names::lock_org(&mut tx, org_id).await?;
     let (could_act, could_not) = owners::active_owners(&mut tx, org_id).await?;
     // Every realm's own admin roles, for the mappings that name them.
     let admin_roles =
@@ -204,9 +214,13 @@ pub async fn import(
             &group_ids,
             &roles,
             &clients,
+            &run.totp_seeds,
             &mut summary,
         )
         .await?;
+    }
+    if let TotpSeeds::Sealed(seeds) = &run.totp_seeds {
+        seal_seeds(&mut tx, org_id, seeds).await?;
     }
     for client in &plan.clients {
         if let Some(client_id) = clients.get(client.keycloak_client_id.as_str()) {
@@ -726,6 +740,34 @@ async fn write_saml_key(
     Ok(())
 }
 
+/// Seal the TOTP seeds an earlier import stored as they came.
+async fn seal_seeds(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    seeds: &TotpSeedKeeper,
+) -> Result<(), Error> {
+    let stored: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT user_id, secret_base32 FROM hekatekey_mfa \
+         WHERE org_id = $1 AND NOT starts_with(secret_base32, $2) \
+         ORDER BY user_id FOR NO KEY UPDATE",
+    )
+    .bind(org_id)
+    .bind(SEALED_PREFIX)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    for (user_id, seed) in stored {
+        sqlx::query("UPDATE hekatekey_mfa SET secret_base32 = $2 WHERE user_id = $1")
+            .bind(user_id)
+            .bind(seeds.seal(user_id, &seed)?)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn write_user(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
@@ -733,6 +775,7 @@ async fn write_user(
     group_ids: &BTreeMap<&str, Uuid>,
     roles: &RoleIds,
     clients: &BTreeMap<&str, String>,
+    seeds: &TotpSeeds,
     summary: &mut ImportSummary,
 ) -> Result<(), Error> {
     let subject = format!("user:{}", user.username);
@@ -906,13 +949,17 @@ async fn write_user(
             }
         }
         if let Some(secret) = &user.totp_secret_base32 {
+            let stored = match seeds {
+                TotpSeeds::Sealed(seeds) => seeds.seal(user_id, secret)?,
+                TotpSeeds::AsTheyCame => secret.to_string(),
+            };
             let inserted = sqlx::query(
                 "INSERT INTO hekatekey_mfa (user_id, org_id, secret_base32, confirmed_at) \
                  VALUES ($1, $2, $3, now()) ON CONFLICT (user_id) DO NOTHING",
             )
             .bind(user_id)
             .bind(org_id)
-            .bind(secret)
+            .bind(stored)
             .execute(&mut **tx)
             .await
             .map_err(db_err)?

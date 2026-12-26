@@ -7,7 +7,7 @@
 //! `HEKATEKEY_TEST_DATABASE_URL`.
 
 use hekatekey_identity::keycloak_import::{
-    hekatekey_client_id, parse_realm_export, plan_import, ImportOptions, ImportRun,
+    hekatekey_client_id, parse_realm_export, plan_import, ImportOptions, ImportRun, TotpSeeds,
 };
 use hekatekey_identity::oauth_client::RegistrationPolicy;
 use hekatekey_postgres::keycloak_import::import;
@@ -81,7 +81,7 @@ async fn an_imported_realm_issues_keycloaks_claims() {
         &pool,
         &plan,
         &RegistrationPolicy::default(),
-        &ImportRun::default(),
+        &ImportRun::new(TotpSeeds::AsTheyCame),
     )
     .await
     .expect("import");

@@ -21,7 +21,7 @@ use sqlx::types::Json;
 use sqlx::{PgConnection, PgExecutor, Postgres, Row, Transaction};
 use uuid::Uuid;
 
-use crate::keycloak_store::lock_client_names;
+use crate::keycloak_store::{lock_client_names, own_client};
 
 /// The schema (idempotent; run by [`crate::schema::migrate`]).
 pub const MIGRATIONS: &str = r#"
@@ -130,16 +130,24 @@ pub(crate) async fn of_client<'e>(
     .transpose()
 }
 
-/// `false`: another service account of the realm has the username.
+/// `false`: another service account of the realm has the username. A client
+/// of another organization is not found.
 pub(crate) async fn create<'e>(
     executor: impl PgExecutor<'e>,
     org_id: Uuid,
     account: &ServiceAccount,
 ) -> Result<bool, Error> {
-    let result = sqlx::query(
-        "INSERT INTO hekatekey_keycloak_service_accounts \
-             (user_id, org_id, client_id, username, enabled, first_name, last_name, attributes, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (client_id) DO NOTHING",
+    let result = sqlx::query_scalar(
+        "WITH client AS ( \
+             SELECT org_id, client_id FROM hekatekey_oauth_clients \
+             WHERE org_id = $2 AND client_id = $3 \
+         ), added AS ( \
+             INSERT INTO hekatekey_keycloak_service_accounts \
+                 (user_id, org_id, client_id, username, enabled, first_name, last_name, attributes, created_at) \
+             SELECT $1::uuid, org_id, client_id, $4::text, $5::boolean, $6::text, $7::text, \
+                    $8::jsonb, $9::timestamptz \
+             FROM client ON CONFLICT (client_id) DO NOTHING \
+         ) SELECT EXISTS (SELECT 1 FROM client)",
     )
     .bind(account.user_id)
     .bind(org_id)
@@ -150,10 +158,11 @@ pub(crate) async fn create<'e>(
     .bind(&account.last_name)
     .bind(&account.attributes)
     .bind(account.created_at)
-    .execute(executor)
+    .fetch_one(executor)
     .await;
     match result {
-        Ok(_) => Ok(true),
+        Ok(true) => Ok(true),
+        Ok(false) => Err(Error::not_found("Client", &account.client_id)),
         Err(sqlx::Error::Database(e)) if e.is_unique_violation() => Ok(false),
         Err(e) => Err(db_err(e)),
     }
@@ -213,18 +222,31 @@ pub(crate) async fn set_group<'e>(
     group_id: Uuid,
     member: bool,
 ) -> Result<(), Error> {
-    sqlx::query(if member {
-        "INSERT INTO hekatekey_keycloak_service_account_groups (user_id, group_id) \
-         VALUES ($1, $2) ON CONFLICT DO NOTHING"
+    // Joining takes a group of the account's own organization.
+    let found: bool = sqlx::query_scalar(if member {
+        "WITH pair AS ( \
+             SELECT a.user_id, g.group_id FROM hekatekey_keycloak_service_accounts a \
+             JOIN hekatekey_groups g ON g.org_id = a.org_id \
+             WHERE a.user_id = $1 AND g.group_id = $2 \
+         ), added AS ( \
+             INSERT INTO hekatekey_keycloak_service_account_groups (user_id, group_id) \
+             SELECT user_id, group_id FROM pair ON CONFLICT DO NOTHING \
+         ) SELECT EXISTS (SELECT 1 FROM pair)"
     } else {
-        "DELETE FROM hekatekey_keycloak_service_account_groups WHERE user_id = $1 AND group_id = $2"
+        "WITH removed AS ( \
+             DELETE FROM hekatekey_keycloak_service_account_groups \
+             WHERE user_id = $1 AND group_id = $2 \
+         ) SELECT TRUE"
     })
     .bind(user_id)
     .bind(group_id)
-    .execute(executor)
+    .fetch_one(executor)
     .await
     .map_err(db_err)?;
-    Ok(())
+    match found {
+        true => Ok(()),
+        false => Err(Error::not_found("Group", group_id.to_string())),
+    }
 }
 
 /// A client that only holds roles, unless the realm has it: no grant and no
@@ -252,6 +274,8 @@ async fn insert_roles_client(
     .execute(&mut *connection)
     .await
     .map_err(db_err)?;
+    // The id was there already, as another organization's.
+    own_client(&mut *connection, org_id, client_id).await?;
     sqlx::query(
         "INSERT INTO hekatekey_keycloak_clients (org_id, keycloak_client_id, client_id) \
          VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
