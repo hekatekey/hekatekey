@@ -4427,6 +4427,16 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Not a direct sign-in, or with the code `sign_in_again` its sign-ins were ended",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -12363,7 +12373,7 @@
               "string",
               "null"
             ],
-            "description": "What a client can act on. `sign_in_again` (403): the user is signed in,\nbut this needs a new sign-in, after which the same request is accepted."
+            "description": "What a client can act on. `sign_in_again` (403): the user is signed in,\nbut this needs a new sign-in, after which the same request is accepted.\n`joined_action_required` (403): the user joined the organization, which\nasks something of them before the first sign-in to it."
           },
           "error": {
             "type": "string"

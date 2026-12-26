@@ -1034,6 +1034,7 @@ async fn new_members_do_the_default_actions() {
     let mut page = landing.page();
     let mut landing = None;
     let mut order = Vec::new();
+    let mut seed = String::new();
     while landing.is_none() {
         let action = at(&page).expect(&page.body);
         let next = match action.as_str() {
@@ -1047,6 +1048,7 @@ async fn new_members_do_the_default_actions() {
                     chrono::Utc::now(),
                 );
                 let code = code.unwrap();
+                seed = secret;
                 browser.submit(&page, &[("totp", &code)], None).await
             }
         };
@@ -1063,8 +1065,13 @@ async fn new_members_do_the_default_actions() {
     assert!(landing.unwrap().param("code").is_some());
     // With an authenticator already, the demand is met.
     demand(&world, &bob, &["CONFIGURE_TOTP"]).await;
-    let (landing, _) = world.authorize(&browser, "openid").await;
-    assert!(landing.param("code").is_some());
+    // The new authenticator ended the sign-in before it: one more is asked.
+    let (login, _) = world.authorize(&browser, "openid").await;
+    let mfa = browser.login(&login.page(), BOB, PASSWORD).await.page();
+    let next = chrono::Utc::now() + chrono::Duration::seconds(30);
+    let next = hekatekey_identity::mfa::generate_current_totp_code(&seed, next).unwrap();
+    let landing = browser.submit(&mfa, &[("code", &next)], None).await;
+    assert!(landing.param("code").is_some(), "{landing:?}");
     assert_eq!(demanded(&world, &bob).await, json!([]));
     world.done().await;
 }

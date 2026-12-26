@@ -264,6 +264,7 @@ async fn create_named(
             keep_passwords: 0,
             account_email: AccountEmail::Set(None),
             account_display_name: display_name.clone(),
+            required_actions: Vec::new(),
         };
         let created = state.storage.scim.create_user(voucher.org_id, &write).await;
         match created {
