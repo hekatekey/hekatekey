@@ -84,8 +84,183 @@ pub struct SamlServiceProvider {
     pub sign_assertion: bool,
     pub name_id_format: String,
     pub enabled: bool,
+    pub settings: SamlClientSettings,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl SamlServiceProvider {
+    /// Whether every message of the Service Provider must be signed.
+    pub fn requires_signature(&self) -> bool {
+        let certificate = self.sp_x509_cert_pem.is_some();
+        self.settings.signed_messages.required(certificate)
+    }
+
+    /// Whether `url` is a registered assertion consumer service. Exact: an
+    /// assertion never goes to a URL that only looks like one.
+    pub fn accepts_acs(&self, url: &str) -> bool {
+        let root = self.settings.root_url.as_deref().unwrap_or_default();
+        self.acs_url == url
+            || self.settings.redirect_uris.iter().any(|uri| {
+                if uri.starts_with('/') {
+                    url.strip_prefix(root.trim_end_matches('/')) == Some(uri) && !root.is_empty()
+                } else {
+                    uri == url
+                }
+            })
+    }
+
+    /// Where the browser takes a logout message, and by which binding. The
+    /// redirect binding is used when the client allows it and the message it
+    /// answers came that way, or when it is all there is.
+    pub fn logout_destination(&self, prefer_redirect: bool) -> Option<(&str, SamlBinding)> {
+        let post = self
+            .slo_url
+            .as_deref()
+            .map(|url| (url, SamlBinding::HttpPost));
+        let redirect = self
+            .settings
+            .slo_redirect_url
+            .as_deref()
+            .map(|url| (url, SamlBinding::HttpRedirect));
+        if prefer_redirect && !self.settings.force_post_binding {
+            redirect.or(post)
+        } else {
+            post.or(redirect)
+        }
+    }
+
+    /// Whether single logout reaches the client through the browser.
+    pub fn logs_out_in_browser(&self) -> bool {
+        self.settings.frontchannel_logout && self.logout_destination(true).is_some()
+    }
+
+    /// Where logout requests go without the browser.
+    pub fn backchannel_logout(&self) -> Option<BackchannelLogoutUrl<'_>> {
+        match (&self.settings.slo_soap_url, &self.slo_url) {
+            (Some(url), _) => Some(BackchannelLogoutUrl::Soap(url)),
+            (None, Some(url)) => Some(BackchannelLogoutUrl::Post(url)),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Where a logout request goes from server to server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackchannelLogoutUrl<'a> {
+    /// The SOAP binding: the client's answer comes back at once.
+    Soap(&'a str),
+    /// The form the browser would have posted.
+    Post(&'a str),
+}
+
+/// Which messages of a Service Provider must be signed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SignedMessages {
+    /// All of them once a certificate is registered.
+    #[default]
+    WithCertificate,
+    /// All of them: without a certificate, every one is refused.
+    Always,
+    Never,
+}
+
+impl SignedMessages {
+    /// Whether messages must be signed, given that there is a certificate or
+    /// not.
+    pub fn required(self, certificate: bool) -> bool {
+        match self {
+            SignedMessages::WithCertificate => certificate,
+            SignedMessages::Always => true,
+            SignedMessages::Never => false,
+        }
+    }
+}
+
+/// What an assertion says about the user besides the `NameID`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AssertionAttributes {
+    /// `email`, `givenName`, `surname`, `displayName` and `groups`.
+    #[default]
+    Profile,
+    /// Keycloak's default: one `Role` attribute per role.
+    Roles,
+    None,
+}
+
+/// How a Service Provider is served beyond its URLs and certificate. The
+/// default is a client registered with the native API.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SamlClientSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Keycloak's `adminUrl`: the assertion consumer and logout URL unless
+    /// one is given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admin_url: Option<String>,
+    /// More assertion consumer URLs a request may name; one that starts with
+    /// `/` is under `root_url`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub redirect_uris: Vec<String>,
+    /// `acs_url` is what the client falls back to, not one it was given.
+    pub acs_is_fallback: bool,
+    /// The same of `slo_url`.
+    pub slo_is_fallback: bool,
+    pub signed_messages: SignedMessages,
+    pub attributes: AssertionAttributes,
+    pub force_name_id_format: bool,
+    pub force_post_binding: bool,
+    pub authn_statement: bool,
+    pub one_time_use: bool,
+    /// How long an assertion can be used, in seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assertion_lifespan: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slo_redirect_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slo_soap_url: Option<String>,
+    pub frontchannel_logout: bool,
+    /// The last path segment of the client's IdP-initiated sign-in URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idp_initiated_url_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idp_initiated_relay_state: Option<String>,
+}
+
+impl Default for SamlClientSettings {
+    fn default() -> Self {
+        SamlClientSettings {
+            name: None,
+            description: None,
+            root_url: None,
+            base_url: None,
+            admin_url: None,
+            redirect_uris: Vec::new(),
+            acs_is_fallback: false,
+            slo_is_fallback: false,
+            signed_messages: SignedMessages::default(),
+            attributes: AssertionAttributes::default(),
+            force_name_id_format: false,
+            force_post_binding: true,
+            authn_statement: true,
+            one_time_use: false,
+            assertion_lifespan: None,
+            slo_redirect_url: None,
+            slo_soap_url: None,
+            frontchannel_logout: true,
+            idp_initiated_url_name: None,
+            idp_initiated_relay_state: None,
+        }
+    }
 }
 
 /// Input to create a [`SamlServiceProvider`].
@@ -100,6 +275,7 @@ pub struct NewSamlServiceProvider {
     pub sign_assertion: bool,
     pub name_id_format: String,
     pub enabled: bool,
+    pub settings: SamlClientSettings,
 }
 
 /// Input to update a [`SamlServiceProvider`].
@@ -113,6 +289,7 @@ pub struct UpdateSamlServiceProvider {
     pub sign_assertion: bool,
     pub name_id_format: String,
     pub enabled: bool,
+    pub settings: SamlClientSettings,
 }
 
 /// Stored outgoing SP `AuthnRequest` state for single-use `InResponseTo` verification.
@@ -183,6 +360,7 @@ pub struct ParsedAuthnRequest {
     pub acs_url: Option<String>,
     pub destination: Option<String>,
     pub name_id_policy_format: Option<String>,
+    pub protocol_binding: Option<String>,
     pub force_authn: bool,
     pub is_passive: bool,
     pub issue_instant: Option<DateTime<Utc>>,
@@ -194,8 +372,22 @@ pub struct ParsedLogoutRequest {
     pub id: String,
     pub issuer: String,
     pub name_id: String,
-    pub session_index: Option<String>,
+    /// The sessions to end; empty means every one the requester knows.
+    pub session_indexes: Vec<String>,
     pub destination: Option<String>,
+    pub issue_instant: Option<DateTime<Utc>>,
+    pub not_on_or_after: Option<DateTime<Utc>>,
+}
+
+/// A `<samlp:LogoutResponse>` a Service Provider answered with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedLogoutResponse {
+    pub issuer: String,
+    pub in_response_to: String,
+    pub destination: Option<String>,
+    pub issue_instant: Option<DateTime<Utc>>,
+    /// The Service Provider ended its session.
+    pub success: bool,
 }
 
 /// Validate a SAML provider alias (`1..=64` ASCII lowercase alphanumeric, `-`, `_`, `.`).
@@ -245,6 +437,10 @@ pub fn validate_entity_id(raw: &str) -> Result<String, SamlError> {
         return Err(SamlError::Validation(
             "entity_id must be between 1 and 1024 characters".into(),
         ));
+    }
+    // It stands for every client in a user's persistent identifiers.
+    if trimmed == "*" {
+        return Err(SamlError::Validation("entity_id cannot be *".into()));
     }
     Ok(trimmed.to_string())
 }

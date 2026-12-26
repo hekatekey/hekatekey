@@ -1061,6 +1061,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Accounts without an email, and one table for members' user names",
         sql: member_names::MIGRATIONS,
     },
+    Migration {
+        version: "0019_saml_clients",
+        description: "Keycloak's SAML clients: settings, roles, sessions and a realm's own key",
+        sql: crate::saml_store::CLIENT_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

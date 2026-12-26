@@ -317,6 +317,13 @@ Each change is an audit event of the administrator's organization:
 steps in a row; Service Providers refuse sign-ins until they have the new
 certificate.
 
+A realm imported from Keycloak with `--unseal-passphrase-file` has a key of its
+own, and the steps above do not change what it signs with. Its metadata has the
+certificate of that key first and the deployment's after it. When every Service
+Provider of the organization trusts the deployment's certificate, an owner or
+administrator gives the imported key up with
+`DELETE /organizations/current/saml/signing-key`; `GET` shows its certificate.
+
 In the other direction, a SAML identity provider of an organization
 (`/organizations/current/saml/providers`) has a list of certificates,
 `x509CertsPem`, at most ten, and a response signed by any of them is accepted.

@@ -174,6 +174,7 @@ async fn saml2_provider_and_sp_client_crud_with_org_isolation() {
             sign_assertion: true,
             name_id_format: NAMEID_FORMAT_EMAIL.into(),
             enabled: true,
+            settings: Default::default(),
         })
         .await
         .unwrap();
@@ -195,6 +196,7 @@ async fn saml2_provider_and_sp_client_crud_with_org_isolation() {
                 sign_assertion: true,
                 name_id_format: NAMEID_FORMAT_EMAIL.into(),
                 enabled: true,
+                settings: Default::default(),
             },
         )
         .await
@@ -235,6 +237,7 @@ async fn saml2_sp_initiated_login_acs_session_and_replay_rejection() {
         "https://idp.enterprise.test",
         "https://idp.enterprise.test/sso",
         None,
+        false,
         &[idp_signer.cert_pem()],
     )
     .unwrap();
@@ -313,6 +316,7 @@ async fn saml2_sp_initiated_login_acs_session_and_replay_rejection() {
             authn_instant: now,
             authn_context: hekatekey_identity::saml::AUTHN_CONTEXT_PASSWORD_PROTECTED,
             assertion_ttl: Duration::minutes(5),
+            ..SamlResponseBuildParams::default()
         },
         &idp_signer,
     )
@@ -442,6 +446,7 @@ async fn saml2_idp_metadata_and_signed_response_verification() {
             sign_assertion: true,
             name_id_format: NAMEID_FORMAT_EMAIL.into(),
             enabled: true,
+            settings: Default::default(),
         })
         .await
         .unwrap();
@@ -450,9 +455,14 @@ async fn saml2_idp_metadata_and_signed_response_verification() {
     let idp_entity_id = format!("https://id.hekatekey.test/saml/{}/idp", org.org_id);
     let idp_sso_url = format!("https://id.hekatekey.test/saml/{}/idp/sso", org.org_id);
     let idp_signer = make_signer(SigningAlgorithm::Es256, &idp_entity_id);
-    let idp_meta =
-        generate_idp_metadata(&idp_entity_id, &idp_sso_url, None, &[idp_signer.cert_pem()])
-            .unwrap();
+    let idp_meta = generate_idp_metadata(
+        &idp_entity_id,
+        &idp_sso_url,
+        None,
+        false,
+        &[idp_signer.cert_pem()],
+    )
+    .unwrap();
     let parsed_idp = parse_idp_metadata(&idp_meta).unwrap();
     assert_eq!(parsed_idp.entity_id, idp_entity_id);
 
@@ -485,6 +495,7 @@ async fn saml2_idp_metadata_and_signed_response_verification() {
             authn_instant: now,
             authn_context: hekatekey_identity::saml::AUTHN_CONTEXT_PASSWORD_PROTECTED,
             assertion_ttl: Duration::minutes(5),
+            ..SamlResponseBuildParams::default()
         },
         &idp_signer,
     )
@@ -557,6 +568,102 @@ async fn a_provider_keeps_its_certificate_through_the_migration_to_several() {
             .await
             .unwrap();
     }
+
+    pool.close().await;
+    db.cleanup().await;
+}
+
+/// Roles of OAuth clients that were there before SAML clients could have any
+/// stay theirs, and a role goes with its client of either kind.
+#[tokio::test]
+async fn a_client_role_belongs_to_a_client_of_either_kind() {
+    let Some((pool, db)) = isolated_pool("roles").await else {
+        return;
+    };
+    let org = PgOrganizationStore::new(pool.clone())
+        .create_organization("Acme Corp")
+        .await
+        .unwrap()
+        .org_id;
+    // As before the migration.
+    sqlx::raw_sql(
+        "DELETE FROM hekatekey_schema_migrations WHERE version LIKE '%\\_saml\\_clients'; \
+         ALTER TABLE hekatekey_keycloak_roles DROP COLUMN oauth_client_id, DROP COLUMN saml_client_id; \
+         ALTER TABLE hekatekey_keycloak_roles ADD CONSTRAINT hekatekey_keycloak_roles_client_id_fkey \
+             FOREIGN KEY (client_id) REFERENCES hekatekey_oauth_clients (client_id) ON DELETE CASCADE",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_oauth_clients (client_id, org_id, source, metadata) \
+         VALUES ('web', $1, 'admin', '{}')",
+    )
+    .bind(org)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let role = async |client: Option<&str>, name: &str| {
+        sqlx::query(
+            "INSERT INTO hekatekey_keycloak_roles (role_id, org_id, client_id, name) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(org)
+        .bind(client)
+        .bind(name)
+        .execute(&pool)
+        .await
+    };
+    role(None, "realm").await.unwrap();
+    role(Some("web"), "editor").await.unwrap();
+
+    // The second time as if the bundle had changed: it runs again.
+    for _ in 0..2 {
+        hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+        sqlx::query("UPDATE hekatekey_schema_migrations SET checksum_sha256 = 'stale'")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let sp: Uuid = sqlx::query_scalar(
+        "INSERT INTO hekatekey_saml_service_providers (id, org_id, entity_id, acs_url) \
+         VALUES ($1, $2, 'https://sp.test', 'https://sp.test/acs') RETURNING id",
+    )
+    .bind(Uuid::now_v7())
+    .bind(org)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    role(Some(&format!("saml:{sp}")), "editor").await.unwrap();
+    // Of a client that exists.
+    assert!(role(Some("nobody"), "x").await.is_err());
+    let nobody = format!("saml:{}", Uuid::now_v7());
+    assert!(role(Some(&nobody), "x").await.is_err());
+    assert!(role(Some("saml:not-an-id"), "x").await.is_err());
+
+    let left = async || -> Vec<(Option<String>, String)> {
+        let all = "SELECT client_id, name FROM hekatekey_keycloak_roles ORDER BY client_id";
+        sqlx::query_as(all).fetch_all(&pool).await.unwrap()
+    };
+    assert_eq!(left().await.len(), 3);
+    sqlx::query("DELETE FROM hekatekey_saml_service_providers WHERE id = $1")
+        .bind(sp)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        left().await,
+        [
+            (Some("web".to_string()), "editor".to_string()),
+            (None, "realm".to_string())
+        ]
+    );
+    sqlx::query("DELETE FROM hekatekey_oauth_clients WHERE client_id = 'web'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left().await, [(None, "realm".to_string())]);
 
     pool.close().await;
     db.cleanup().await;

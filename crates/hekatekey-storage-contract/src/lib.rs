@@ -235,13 +235,19 @@ macro_rules! keycloak_contract {
 }
 
 /// The same for SAML, which a backend may not have yet: `$open` returns
-/// `Option<(Arc<dyn SamlStorage>, Guard)>`.
+/// `Option<(SamlStores, Guard)>`.
 #[macro_export]
 macro_rules! saml_contract {
     ($open:path) => {
         $crate::contract_tests! { $open;
             saml::a_saml_key_is_rolled_over_one_step_at_a_time,
             saml::instances_agree_on_one_saml_key,
+            saml::a_service_provider_keeps_its_settings,
+            saml::an_ended_session_leaves_its_service_providers_to_be_told,
+            saml::a_replaced_session_is_no_logout,
+            saml::a_client_name_is_one_clients,
+            saml::a_persistent_name_id_is_given_once,
+            saml::a_realm_may_have_its_own_saml_key,
         }
     };
 }
