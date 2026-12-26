@@ -987,6 +987,84 @@ async fn only_a_hint_for_this_very_session_may_skip_the_question_and_only_by_pol
     db.cleanup().await;
 }
 
+/// Under a Keycloak realm a hint for this very session is the answer, as in
+/// Keycloak; anything else is asked there too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_realm_signs_out_at_once_for_a_hint_of_this_very_session() {
+    let Some((pool, db)) = isolated_pool("logout_realm_hint").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let user = signup(&app, "ada@example.com", "Acme").await;
+    let slug = user.api.put(app.url("/organizations/current/slug"));
+    let slug = slug.json(&json!({ "slug": "acme" })).send().await.unwrap();
+    assert_eq!(slug.status().as_u16(), 200);
+    let (client_id, secret) = register(&app, &user, logout_client(json!({}))).await;
+    let secret = secret.unwrap();
+    let base = app.url("/realms/acme");
+    let sign_in = |browser: Browser| {
+        let (base, user, client_id, secret) = (&base, &user, &client_id, &secret);
+        async move {
+            let request = Authorize::new(client_id, REDIRECT).set("scope", "openid");
+            let url = request
+                .url(base)
+                .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+            let page = browser.open(&url).await.page();
+            let landing = match browser.login(&page, &user.email, PASSWORD).await {
+                Landing::Page(consent) => browser.approve(&consent).await,
+                landing => landing,
+            };
+            let code = landing.param("code").expect("a code");
+            let tokens = reqwest::Client::new()
+                .post(format!("{base}/protocol/openid-connect/token"))
+                .basic_auth(client_id, Some(secret))
+                .form(&[
+                    ("grant_type", "authorization_code"),
+                    ("code", &code),
+                    ("redirect_uri", REDIRECT),
+                    ("code_verifier", request.verifier.as_deref().unwrap()),
+                ]);
+            let tokens: Value = tokens.send().await.unwrap().json().await.unwrap();
+            (browser, tokens["id_token"].as_str().unwrap().to_string())
+        }
+    };
+    let (old, stale) = sign_in(Browser::new(&app)).await;
+    let (browser, hint) = sign_in(Browser::new(&app)).await;
+    let logout = |hint: &str, more: &[(&str, &str)]| {
+        let mut params = vec![
+            ("id_token_hint", hint),
+            ("post_logout_redirect_uri", BYE),
+            ("state", "s1"),
+        ];
+        params.extend_from_slice(more);
+        logout_url(&app, &params).replace(
+            "/oauth/logout?",
+            "/realms/acme/protocol/openid-connect/logout?",
+        )
+    };
+
+    let tampered = format!("{}.AAAA", hint.rsplit_once('.').unwrap().0);
+    let someone_else = [("logout_hint", "bob@example.com")];
+    for url in [
+        logout(&stale, &[]),
+        logout(&tampered, &[]),
+        logout(&hint, &someone_else),
+        app.url("/realms/acme/protocol/openid-connect/logout"),
+        // Outside the realm the deployment's setting decides.
+        logout_url(&app, &[("client_id", &client_id)]),
+    ] {
+        let page = browser.get(&url).await;
+        assert!(page.has("button#logout-confirm"), "asked: {url}");
+    }
+    assert!(still_signed_in(&app, &browser, &client_id).await);
+
+    let (url, _) = browser.open(&logout(&hint, &[])).await.client();
+    assert!(url.starts_with(BYE) && url.contains("state=s1"), "{url}");
+    assert!(!still_signed_in(&app, &browser, &client_id).await);
+    assert!(still_signed_in(&app, &old, &client_id).await);
+    db.cleanup().await;
+}
+
 // ── front-channel ────────────────────────────────────────────────────────
 
 // req: oidc-frontchannel-logout-3-a, oidc-frontchannel-logout-2-f, oidc-frontchannel-logout-2-h
@@ -1295,7 +1373,7 @@ async fn a_realm_client_gets_logout_tokens_with_the_realms_names() {
     let page = browser
         .get(&format!("{oidc}/logout?id_token_hint={id_token}"))
         .await;
-    answer(&browser, &page, "confirm").await.page();
+    assert!(page.has("#logged-out"), "{}", page.body);
     let report = app.state.run_logout_worker_once().await.unwrap();
     assert_eq!((report.queued, report.delivered), (2, 2));
     let received = rp.received();
