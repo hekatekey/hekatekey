@@ -63,9 +63,6 @@ fn unique(e: sqlx::Error, constraint: &str, message: &str) -> ScimStoreError {
     store_err(e)
 }
 
-const OWNER_PROTECTED: &str =
-    "owners cannot be demoted, deactivated or removed through SCIM; transfer ownership first";
-
 fn status_from_str(raw: &str) -> Result<MemberStatus, Error> {
     match raw {
         "pending" => Ok(MemberStatus::Pending),
@@ -286,12 +283,12 @@ fn guard_owner(current: Option<Role>, write: &UserWrite) -> Result<(), ScimStore
             ))
         }
         Some(role) if is_owner && role != Role::Owner => {
-            return Err(ScimStoreError::Forbidden(OWNER_PROTECTED.into()))
+            return Err(ScimStoreError::OwnerProtected)
         }
         _ => {}
     }
     if is_owner && write.active == Some(false) {
-        return Err(ScimStoreError::Forbidden(OWNER_PROTECTED.into()));
+        return Err(ScimStoreError::OwnerProtected);
     }
     Ok(())
 }
@@ -789,7 +786,7 @@ impl ScimStore for PgScimStore {
         .map_err(store_err)?;
         let (role, owns_account) = found.ok_or(ScimStoreError::NotFound)?;
         if normalize_role(&role) == Role::Owner {
-            return Err(ScimStoreError::Forbidden(OWNER_PROTECTED.into()));
+            return Err(ScimStoreError::OwnerProtected);
         }
         crate::session_store::end_former_member_sign_ins(&mut tx, org_id, user_id)
             .await
