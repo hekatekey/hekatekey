@@ -1,10 +1,14 @@
 //! The storage traits of `hekatekey-identity`.
 
 mod audit;
+mod credential;
 mod group;
+mod invitation;
 mod lockout;
 pub(crate) mod org;
 mod owners;
+mod password_reset;
+mod provision;
 mod rate_limit;
 
 use hekatekey_core::Error;
@@ -16,9 +20,13 @@ use crate::tx::{Tx, TxError};
 use crate::value::{uuid, Fields};
 
 pub use audit::MongoAuditStore;
+pub use credential::MongoCredentialStore;
 pub use group::MongoGroupStore;
+pub use invitation::MongoInvitationStore;
 pub use lockout::MongoLockoutStore;
 pub use org::MongoOrganizationStore;
+pub use password_reset::MongoPasswordResetStore;
+pub use provision::MongoProvisioner;
 pub use rate_limit::MongoRateLimitStore;
 
 /// Read what decides who may do what in an organization, with a block like that
@@ -77,3 +85,6 @@ pub(crate) const GROUP_MEMBERS: &str = "group_members";
 pub(crate) const LOCKOUTS: &str = "login_lockouts";
 pub(crate) const RATE_LIMITS: &str = "rate_limits";
 pub(crate) const AUDIT_EVENTS: &str = "audit_events";
+pub(crate) const CREDENTIALS: &str = "credentials";
+pub(crate) const INVITATIONS: &str = "invitations";
+pub(crate) const PASSWORD_RESETS: &str = "password_resets";

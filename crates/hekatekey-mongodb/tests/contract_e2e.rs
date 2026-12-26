@@ -31,6 +31,10 @@ async fn open() -> Option<(Stores, Guard)> {
         lockouts: Arc::new(MongoLockoutStore::new(db())),
         rate_limits: Arc::new(MongoRateLimitStore::new(db())),
         audit: Arc::new(MongoAuditStore::new(db())),
+        credentials: Arc::new(MongoCredentialStore::new(db())),
+        invitations: Arc::new(MongoInvitationStore::new(db())),
+        password_resets: Arc::new(MongoPasswordResetStore::new(db())),
+        provisioner: Arc::new(MongoProvisioner::new(db())),
         ..hekatekey_postgres::storage(nowhere).into()
     };
     Some((stores, Guard(test)))
@@ -47,6 +51,8 @@ hekatekey_storage_contract::contract_tests! { open;
     identity::ownership_goes_from_an_owner_to_an_active_member,
     identity::create_group_hierarchy_and_list_members,
     identity::group_parent_must_belong_to_the_same_org,
+    identity::authenticate_with_correct_wrong_and_unknown_credentials,
+    identity::previous_passwords_are_kept_newest_first,
     identity::groups_end_with_the_membership,
     identity::the_last_owner_keeps_their_groups,
     identity::an_account_without_an_email_belongs_to_one_organization,
@@ -58,4 +64,16 @@ hekatekey_storage_contract::contract_tests! { open;
     login_hardening::concurrent_failures_are_all_counted,
     login_hardening::rate_limit_counts_exactly_under_concurrency,
     login_hardening::audit_events_are_recorded_sanitized_filtered_and_paginated,
+    password_reset::a_reset_is_found_by_hash_and_redeemed_exactly_once,
+    password_reset::a_new_reset_supersedes_the_previous_pending_one,
+    password_reset::an_expired_reset_cannot_be_redeemed,
+    password_reset::a_reset_is_given_back_unless_there_is_a_newer_one,
+    password_reset::requests_are_counted_per_user_within_the_window,
+    password_reset::a_reset_for_an_unknown_user_is_not_found,
+    password_reset::concurrent_requests_leave_exactly_one_pending_reset,
+    provision::signup_is_atomic_and_rejects_a_taken_email_without_leftovers,
+    provision::an_organization_can_take_a_chosen_id_and_be_renamed,
+    provision::an_invitation_is_redeemed_once_by_a_new_user,
+    provision::an_existing_user_joins_and_a_failed_join_keeps_the_invitation_open,
+    provision::an_expired_invitation_cannot_be_redeemed,
 }

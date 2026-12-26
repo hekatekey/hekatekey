@@ -101,7 +101,7 @@ account that has none, simply has no document, so no partial index is needed.
 | Members | user name per organization, one for SCIM and Keycloak |
 | Client names | per organization, one kind for OAuth client ids, Keycloak client ids and SAML entity ids |
 | Provider aliases | per organization, one kind for OpenID Connect and SAML |
-| Credentials found by hash | invitation, password reset, MFA challenge, WebAuthn challenge, SCIM token, initial access token, registration token |
+| Credentials found by hash | MFA challenge, WebAuthn challenge, SCIM token, initial access token, registration token |
 | WebAuthn | credential id |
 | Grants | device user code; CIBA approval id |
 | Agents | one per client |
@@ -122,9 +122,10 @@ before.
 These are composite primary keys instead: a lockout, by account and organization
 or none; a participant of a SAML session, by session and client; the settings
 of an organization. A registration token has its client as primary key, so that
-a rotation replaces it. A password reset has no unique value for "one pending":
-the transaction that creates one increments `rev` on the account and ends the
-others.
+a rotation replaces it. An invitation and a password reset have the hash of
+their token, which never changes, so one read finds them. A password reset has
+no unique value for "one pending": the transaction that creates one increments
+`rev` on the account and ends the others.
 
 Values are normalized as the code compares them today:
 
@@ -253,6 +254,7 @@ by `_id`, with a time limit. If no majority answers in time, the request fails.
 | Read | Read concern |
 |---|---|
 | Session, all of it: also how and when it signed in | `linearizable` |
+| Invitation, password reset | `linearizable` |
 | Refresh family, with its key and certificate; denied access token | `linearizable` |
 | Any account signing in or acting: enabled, password hash, second factor, passkeys, required actions, and when its sign-ins in progress ended | `linearizable` |
 | Lockout | `linearizable` |
@@ -342,6 +344,9 @@ There are no foreign keys. Deleting an organization, account or client:
    that comes late, when the document is gone and the id may be used again,
    deletes nothing.
 
+A `work` document that fails is tried again ten minutes later, behind the
+others, so that failing ones do not hold up the rest.
+
 A read of a child that can grant access therefore also reads its parent.
 
 A child can be created while its parent is being deleted, after the last batch.
@@ -406,7 +411,8 @@ Each is one pull request and leaves the main branch working.
 1. Done: crate, connection, transactions with retries, `unique`, leases,
    `migrate`.
 2. Accounts, organizations, groups, sessions, second factor, lockout, audit.
-   Done so far: accounts, organizations, groups, lockout, rate limits, audit.
+   Done so far: accounts, organizations, groups, lockout, rate limits, audit,
+   passwords and their resets, invitations, sign-up.
 3. OAuth clients, codes, refresh tokens, agents, CIBA, devices, signing keys;
    `initialize`, which writes accounts and clients.
 4. OpenID Connect, logout, settings, hosted pages, SAML, SCIM, shared signals.
