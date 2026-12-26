@@ -103,11 +103,10 @@ account that has none, simply has no document, so no partial index is needed.
 | Organizations | slug; custom domain |
 | Members | user name per organization, one for SCIM and Keycloak |
 | Client names | per organization, one kind for OAuth client ids, Keycloak client ids and SAML entity ids |
-| Provider aliases | per organization, one kind for OpenID Connect and SAML |
+| Identity providers | alias per organization, one kind for OpenID Connect and SAML; one default provider per organization |
 | Credentials found by hash | WebAuthn challenge, SCIM token, registration token |
 | WebAuthn | credential id |
 | Grants | device user code; CIBA approval id |
-| Federated accounts | provider and external subject, for each protocol |
 | SAML clients | name in the URL of an IdP-initiated sign-in, per organization |
 | Signing keys | one active and one next for SAML; one active for security events |
 | Shared signals | event id; delivery `jti`; stream and event |
@@ -134,6 +133,19 @@ a device authorization and a CIBA request have the hash of their token, which
 never changes, so one read finds them. A password reset has no unique value for
 "one pending": the transaction that creates one increments `rev` on the account
 and ends the others.
+
+An account linked to an external subject is named after the subject and what
+vouches for it. For the issuer of an assertion that is the organization and the
+issuer. For an identity provider it is the `epoch` of its subjects, a random id
+on the provider. A change after which a subject may be another person gives the
+provider another `epoch`: every link of the former one ends in that one write,
+however many there are. A job deletes them (section 6). The tokens kept on a
+link have an epoch in the same way, for a change that ends them and not the
+link. Every write tied to a read of the provider (`ProviderVersion`) also
+increments `rev` on the provider document, so it conflicts with any concurrent
+update or deletion of the provider — including changes that keep `epoch` (such
+as disabling it or rotating its certificates) — and retries against the new
+`updated_at`.
 
 The `unique` document of a user code or an approval id has the `ttl` of its
 owner, and no one releases it before. A code that expired is therefore taken a
@@ -203,6 +215,7 @@ again and sees the first one's result.
 | Row lock on a lockout | `rev` of the lockout |
 | Row lock on an account (password reset, joining an organization, a sign-in linked to a directory) | `rev` of the account |
 | Row lock on a membership | `rev` of the membership, also when the transaction leaves it as it was |
+| Row lock on an identity provider (`ProviderVersion`) | `rev` of the provider (leaves `updated_at` unchanged, conflicts with updates and deletions) |
 | Row lock on a password | `rev` of the account |
 | Advisory lock on an organization's client names, provider aliases | none: one kind in `unique` |
 | Advisory lock on an organization's group names; advisory lock per organization (SCIM, user names) | `authz_rev` of the organization, which every write to a membership, a group or a member of a group changes (section 5) |
@@ -440,8 +453,12 @@ Each is one pull request and leaves the main branch working.
    signing keys, authorization codes, consent, resource servers, pushed requests,
    devices, CIBA, `initialize`.
 4. OpenID Connect, logout, settings, hosted pages, SAML, SCIM, shared signals.
-   Done so far: settings, hosted pages, SAML except who is signed in to a service
-   provider, which comes with the sessions.
+   Done so far: settings, hosted pages, external identity providers with the
+   accounts linked and the tokens kept, SAML except who is signed in to a service
+   provider (which comes with the sessions) and the `saml_keycloak_contract!`
+   scenarios shared with Keycloak realms (client names, SAML client roles, and
+   persistent NameIDs in user attributes, which come with `KeycloakStore` in
+   step 5).
 5. Keycloak API and import. `hekatekey init` and `serve` accept the URL from
    step 4 on, without the Keycloak routes until this one.
 6. Benchmark against PostgreSQL, with its method, in `performance.md`.

@@ -1,6 +1,7 @@
 //! See the crate documentation.
 
 use chrono::{Duration, Utc};
+use hekatekey_core::Error;
 use hekatekey_identity::credential::{hash_password, Authenticator, PasswordAuthenticator};
 use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::role::{MemberStatus, Role};
@@ -154,6 +155,27 @@ pub async fn add_member_rejects_super_admin(stores: &Stores) {
         result.is_err(),
         "SuperAdmin must be rejected as a membership role"
     );
+}
+
+/// Nor does a member become one: the membership keeps the role it had.
+pub async fn change_member_role_rejects_super_admin(stores: &Stores) {
+    let orgs = &stores.orgs;
+    let org = orgs.create_organization("Acme Inc").await.unwrap().org_id;
+    let admin = member(
+        stores,
+        org,
+        "op@acme.test",
+        Role::Admin,
+        MemberStatus::Active,
+    )
+    .await;
+    let changed = orgs.change_member_role(org, admin, Role::SuperAdmin).await;
+    assert!(
+        matches!(changed, Err(Error::Validation { .. })),
+        "{changed:?}"
+    );
+    let members = orgs.list_members(org).await.unwrap();
+    assert_eq!(members[0].role, Role::Admin);
 }
 
 /// An organization with an owner per `emails`, active: its id and theirs.

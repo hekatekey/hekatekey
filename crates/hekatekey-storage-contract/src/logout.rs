@@ -25,31 +25,41 @@ pub struct LogoutStores {
 
 const URI: &str = "https://rp.test/logout";
 
-struct Member {
-    org: Uuid,
-    user: Uuid,
+pub(crate) struct Member {
+    pub org: Uuid,
+    pub user: Uuid,
+    pub email: String,
 }
 
-async fn member(stores: &LogoutStores) -> Member {
+pub(crate) async fn member(stores: &LogoutStores) -> Member {
     let org = stores.orgs.create_organization("Acme").await.unwrap();
     let id = Uuid::now_v7();
-    let user = stores.orgs.upsert_user(id, Some("ada@acme.test"), None);
+    let email = format!("{id}@acme.test");
+    let user = stores.orgs.upsert_user(id, Some(&email), None);
     let user = user.await.unwrap().user_id;
     Member {
         org: org.org_id,
         user,
+        email,
     }
 }
 
 async fn sign_in(stores: &LogoutStores, member: &Member, lasting: Duration) -> Uuid {
-    let limits = SessionLimits::lasting(lasting);
-    let id = Uuid::new_v4();
-    let new = crate::started(id, member.user, member.org, limits, None, None);
+    sign_in_with(stores, member, SessionLimits::lasting(lasting)).await
+}
+
+pub(crate) async fn sign_in_with(
+    stores: &LogoutStores,
+    member: &Member,
+    limits: SessionLimits,
+) -> Uuid {
+    let (id, from) = (Uuid::new_v4(), Some("192.0.2.7"));
+    let new = crate::started(id, member.user, member.org, limits, from, None);
     let session = stores.sessions.create_session(new).await.unwrap();
     session.expect("nothing ended it").session_id
 }
 
-async fn grant(stores: &LogoutStores, member: &Member, session: Uuid, client: &str) {
+pub(crate) async fn grant(stores: &LogoutStores, member: &Member, session: Uuid, client: &str) {
     let (user, org) = (member.user, member.org);
     let recorded = stores
         .logout

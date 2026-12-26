@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
-use crate::{member_names, saml_store};
+use crate::{member_names, refresh_token_store, saml_store};
 
 pub const MIGRATIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS hekatekey_organizations (
@@ -1103,6 +1103,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         version: "0027_identity_providers",
         description: "Identity providers: settings, one default, and the tokens they issue",
         sql: crate::broker_store::SETTINGS_MIGRATIONS,
+    },
+    Migration {
+        version: "0028_live_refresh_families",
+        description: "Finding the live refresh families of a user or a client",
+        sql: refresh_token_store::LIVE_FAMILY_MIGRATIONS,
     },
     Migration {
         version: "0029_sign_ins",

@@ -304,23 +304,26 @@ pub trait SamlNameIdStore: Send + Sync {
     ) -> Result<String, Error>;
 }
 
-/// Combined SAML 2.0 storage trait (matching `AuthorizationStorage` and `ScimStorage`).
-pub trait SamlStorage:
+/// [`SamlStorage`] without who is signed in to a service provider.
+pub trait SamlConfigurationStorage:
     SamlProviderStore
     + SamlServiceProviderStore
     + SamlRequestStore
     + SamlSigningKeyStore
-    + SamlSessionStore
     + SamlNameIdStore
 {
 }
 
-impl<T> SamlStorage for T where
+impl<T> SamlConfigurationStorage for T where
     T: SamlProviderStore
         + SamlServiceProviderStore
         + SamlRequestStore
         + SamlSigningKeyStore
-        + SamlSessionStore
         + SamlNameIdStore
 {
 }
+
+/// Combined SAML 2.0 storage trait (matching `AuthorizationStorage` and `ScimStorage`).
+pub trait SamlStorage: SamlConfigurationStorage + SamlSessionStore {}
+
+impl<T> SamlStorage for T where T: SamlConfigurationStorage + SamlSessionStore {}

@@ -8,7 +8,6 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
-use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_representation::{string, user};
 use hekatekey_identity::keycloak_storage::RoleHolder;
@@ -775,46 +774,6 @@ pub(super) async fn send_verify_email(
     Err(KcError::not_implemented(
         "Hekatekey does not send verification emails through the admin API",
     ))
-}
-
-/// `GET /users/{id}/sessions`: the member's active sessions in this
-/// organization. A session's `id` is its reference, never the session id
-/// itself (which is a bearer credential).
-pub(super) async fn sessions(
-    State(state): State<HekatekeyState>,
-    admin: Admin,
-    Path((realm, id)): Path<(String, String)>,
-) -> KcResult<Json<Value>> {
-    let realm = admin.realm(&state, &realm).await?;
-    let current = match account(&state, realm.org_id, &id).await? {
-        Account::Member(record) => record,
-        // Its tokens have no session behind them.
-        Account::Service(_) => return Ok(Json(json!([]))),
-    };
-    let sessions = state
-        .storage
-        .admin
-        .list_active_sessions_for_org(realm.org_id, Some(current.user_id))
-        .await?;
-    let sessions = crate::auth::active_sessions(&state, sessions).await?;
-    let name = current.user_name();
-    Ok(Json(Value::Array(
-        sessions
-            .iter()
-            .map(|s| {
-                json!({
-                    "id": session_ref(s.session_id),
-                    "username": name,
-                    "userId": s.user_id,
-                    "ipAddress": s.ip_address,
-                    "start": millis(s.created_at),
-                    "lastAccess": millis(s.last_seen_at),
-                    "rememberMe": s.remember_me,
-                    "clients": {}
-                })
-            })
-            .collect(),
-    )))
 }
 
 /// `POST /users/{id}/logout`: end the member's sessions and refresh tokens
