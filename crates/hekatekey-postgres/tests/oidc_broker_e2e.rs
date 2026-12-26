@@ -442,7 +442,8 @@ impl BrokerServer {
         )
         .await;
 
-        let state = HekatekeyState::new(pool.clone()).with_outbound(outbound);
+        let state = HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()))
+            .with_outbound(outbound);
         state.install_root_key(&RootKey::generate());
         let app = router(state);
         tokio::spawn(async move {
@@ -1034,7 +1035,7 @@ async fn production_fetcher_blocks_ssrf_authorization_endpoint() {
     )
     .await;
     // Production default SafeFetcher (no private host allowed).
-    let state = HekatekeyState::new(pool.clone());
+    let state = HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()));
     state.install_root_key(&RootKey::generate());
     let app = router(state);
     tokio::spawn(async move {

@@ -15,8 +15,9 @@ use hekatekey_server::setup::{self, NotReady};
 use hekatekey_server::HekatekeyState;
 
 use super::{bind, serve_http, Shutdown};
+use crate::backend;
 use crate::cli::ServeArgs;
-use crate::config::{connect, database_url, read_secret_file, relative_to_config, ConfigFile};
+use crate::config::{database_url, read_secret_file, relative_to_config, ConfigFile};
 
 /// Interval between background TTL garbage-collection passes.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(10 * 60);
@@ -28,8 +29,8 @@ pub async fn serve(
     outbound: Arc<Outbound>,
 ) -> Result<ExitCode, String> {
     let url = database_url(args.database.database_url.as_deref(), &config)?;
-    let pool = connect(&url, args.max_connections, &outbound).await?;
-    match setup::ensure_initialized(&pool).await {
+    let storage = backend::open(&url, args.max_connections, &outbound).await?;
+    match setup::ensure_initialized(&storage).await {
         Ok(()) => {}
         Err(NotReady::NotInitialized) => {
             return Err(NotReady::NotInitialized.to_string());
@@ -62,7 +63,7 @@ pub async fn serve(
         .telemetry
         .as_ref()
         .is_none_or(|t| t.metrics_enabled());
-    let mut state = HekatekeyState::new(pool)
+    let mut state = HekatekeyState::with_storage(storage)
         .with_metrics_enabled(metrics_enabled)
         .with_outbound(outbound.clone());
     if let Some(tls) = &tls {

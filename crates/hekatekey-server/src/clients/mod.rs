@@ -47,7 +47,6 @@ use hekatekey_identity::storage::{
     SubjectSaltStore,
 };
 use hekatekey_identity::subject::SubjectResolver;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::settings::EffectiveSettings;
@@ -96,10 +95,6 @@ pub struct OAuthClients {
 }
 
 impl OAuthClients {
-    pub fn new(pool: PgPool) -> Self {
-        Self::with_storage(&hekatekey_postgres::storage(pool))
-    }
-
     /// The same over any backend.
     pub fn with_storage(storage: &Storage) -> Self {
         OAuthClients {

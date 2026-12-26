@@ -18,7 +18,7 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::seal::{PassphraseKeyProvider, SealError};
-use hekatekey_postgres::SettingsScope;
+use hekatekey_identity::storage::SettingsScope;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;

@@ -67,7 +67,6 @@ use hekatekey_identity::backchannel::BackchannelStore;
 use hekatekey_identity::device::DeviceAuthorizationStore;
 use hekatekey_identity::par::PushedRequestStore;
 use hekatekey_identity::storage::{AuthorizationStorage, OidcStore, Storage, UiStore};
-use hekatekey_postgres::PgPool;
 use std::sync::Arc;
 
 /// The OAuth provider's tunables, from the `oauth` settings.
@@ -125,10 +124,6 @@ pub struct OAuthService {
 }
 
 impl OAuthService {
-    pub fn new(pool: PgPool) -> Self {
-        Self::with_storage(&hekatekey_postgres::storage(pool))
-    }
-
     /// The same over any backend.
     pub fn with_storage(storage: &Storage) -> Self {
         OAuthService {

@@ -115,7 +115,6 @@ use hekatekey_identity::token::{
 };
 use hekatekey_resource::dpop::{VerifiedProof, DPOP_NONCE_HEADER};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 

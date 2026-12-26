@@ -1057,7 +1057,8 @@ async fn pairwise_subjects_survive_a_restart() {
         .unwrap()
         .subject_for(&client, user);
     assert_ne!(first, owner.user_id);
-    let restarted = hekatekey_server::HekatekeyState::new(pool.clone());
+    let restarted =
+        hekatekey_server::HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()));
     let again = restarted
         .oauth_clients()
         .subject_resolver()

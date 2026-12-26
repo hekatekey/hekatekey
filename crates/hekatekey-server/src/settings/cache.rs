@@ -12,9 +12,8 @@ use hekatekey_identity::password_policy::PasswordPolicy;
 use hekatekey_identity::rate_limit::RateLimitPolicy;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::signing_key::SigningAlgorithm;
+use hekatekey_identity::storage::SettingsScope;
 use hekatekey_identity::storage::{SettingsStore, Storage};
-use hekatekey_postgres::SettingsScope;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::stored::{load_stored, IgnoredField, IgnoredFields};
@@ -467,10 +466,6 @@ pub struct SettingsCache {
 }
 
 impl SettingsCache {
-    pub fn new(pool: PgPool) -> Self {
-        Self::with_storage(&hekatekey_postgres::storage(pool))
-    }
-
     /// The same over any backend.
     pub fn with_storage(storage: &Storage) -> Self {
         SettingsCache {
