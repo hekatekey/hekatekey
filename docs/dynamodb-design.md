@@ -99,7 +99,7 @@ as not found.
 | Password reset (+ pointer by token hash, + `USER#` pointer) | `RESET#<id>` | `META` |
 | The newest password reset, the only one that can be pending | `USER#<user>` | `LATESTRESET` |
 | Consent (+ `ORG#` pointer) | `USER#<user>` | `CONSENT#<org>#<h(client)>` |
-| Federated identity | `ORG#<org>` | `FEDERATED#<h(issuer, subject)>` |
+| Federated identity / its reverse | `ORG#<org>` | `FEDERATED#<h(issuer, subject)>` / `UF#<user>#<h(issuer, subject)>` |
 
 Password hashes and TOTP secrets are separate items, so no profile query can
 return them.

@@ -1306,8 +1306,8 @@ pub async fn deleting_an_organization_deletes_its_accounts_without_an_email(stor
     orgs.get_user(reachable).await.unwrap();
 }
 
-pub async fn groups_and_links_end_with_the_membership(stores: &Stores) {
-    let (orgs, groups, links) = (&stores.orgs, &stores.groups, &stores.federated_identities);
+pub async fn groups_end_with_the_membership(stores: &Stores) {
+    let (orgs, groups) = (&stores.orgs, &stores.groups);
     let org = orgs.create_organization("Acme").await.unwrap().org_id;
     let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
     let join = |user| orgs.add_member(org, user, Role::Member, MemberStatus::Active);
@@ -1319,11 +1319,7 @@ pub async fn groups_and_links_end_with_the_membership(stores: &Stores) {
     }
     for (user, email) in [(ada, "ada@acme.test"), (bob, "bob@acme.test")] {
         orgs.upsert_user(user, Some(email), None).await.unwrap();
-        let refused = links.link(org, "https://idp", email, user).await;
-        assert!(refused.unwrap_err().is_not_found(), "not a member yet");
         join(user).await.unwrap();
-        let linked = links.link(org, "https://idp", email, user).await;
-        assert_eq!(linked.unwrap(), user);
         for group in &all {
             groups.add_group_member(org, *group, user).await.unwrap();
         }
@@ -1339,7 +1335,30 @@ pub async fn groups_and_links_end_with_the_membership(stores: &Stores) {
         let members = groups.list_group_members(org, group).await.unwrap();
         assert_eq!(members, [bob]);
     }
-    let holder = |email| links.find(org, "https://idp", email);
+}
+
+pub async fn links_end_with_the_membership(stores: &Stores) {
+    let (orgs, links) = (&stores.orgs, &stores.federated_identities);
+    let org = orgs.create_organization("Acme").await.unwrap().org_id;
+    let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
+    let join = |user| orgs.add_member(org, user, Role::Member, MemberStatus::Active);
+    let link = |subject, user| links.link(org, "https://idp", subject, user);
+    let holder = |subject| links.find(org, "https://idp", subject);
+    for (user, email) in [(ada, "ada@acme.test"), (bob, "bob@acme.test")] {
+        orgs.upsert_user(user, Some(email), None).await.unwrap();
+        let refused = link(email, user).await;
+        assert!(refused.unwrap_err().is_not_found(), "not a member yet");
+        join(user).await.unwrap();
+        assert_eq!(link(email, user).await.unwrap(), user);
+    }
+
+    orgs.remove_member(org, ada).await.unwrap();
+    join(ada).await.unwrap();
+
     assert_eq!(holder("ada@acme.test").await.unwrap(), None);
     assert_eq!(holder("bob@acme.test").await.unwrap(), Some(bob));
+    // The subject is free, and stays with who takes it.
+    assert_eq!(link("ada@acme.test", bob).await.unwrap(), bob);
+    orgs.remove_member(org, ada).await.unwrap();
+    assert_eq!(holder("ada@acme.test").await.unwrap(), Some(bob));
 }
