@@ -163,9 +163,10 @@ pub struct ImportKeycloakArgs {
     /// realm only.
     #[arg(long)]
     pub apply_global_settings: bool,
-    /// The unseal passphrase, to keep the key the realm signs SAML with:
-    /// it is sealed like the server's own keys. Without it the key is
-    /// reported and left out.
+    /// The unseal passphrase, to seal what is imported like the server's own
+    /// secrets: the key the realm signs SAML with, and the TOTP secrets.
+    /// Without it the key is reported and left out, and the TOTP secrets are
+    /// sealed at the next unseal or when the user's next code is accepted.
     #[arg(long)]
     pub unseal_passphrase_file: Option<PathBuf>,
     /// Report format.

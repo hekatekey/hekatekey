@@ -181,7 +181,7 @@ pub trait KeycloakStore: Send + Sync {
 
     /// Record (or move) the Keycloak `clientId` of Hekatekey client `client_id`.
     /// `Ok(false)`: another client of the organization, a SAML one included,
-    /// already has it.
+    /// already has it. A client of another organization is not found.
     async fn set_keycloak_client_id(
         &self,
         org_id: Uuid,
@@ -294,7 +294,8 @@ pub trait KeycloakStore: Send + Sync {
         client_id: &str,
     ) -> Result<Vec<(Uuid, bool)>, Error>;
 
-    /// Give the client the scope as a default or optional one.
+    /// Give the client the scope, one of its organization's, as a default or
+    /// optional one. Any other is not found.
     async fn set_client_scope_link(
         &self,
         client_id: &str,
@@ -326,7 +327,8 @@ pub trait KeycloakStore: Send + Sync {
     /// Every stored role of the realm and its clients.
     async fn all_roles(&self, org_id: Uuid) -> Result<Vec<KeycloakRole>, Error>;
 
-    /// Create a role; `false` when its container has one by that name.
+    /// Create a role; `false` when its container has one by that name. A
+    /// client, OAuth or SAML, that is not the organization's is not found.
     async fn create_role(&self, org_id: Uuid, role: &KeycloakRole) -> Result<bool, Error>;
 
     /// Replace a role's name, description and attributes; `false` when the
@@ -345,7 +347,8 @@ pub trait KeycloakStore: Send + Sync {
     /// Every `(parent, child)` of the realm's composites.
     async fn composite_edges(&self, org_id: Uuid) -> Result<Vec<(Uuid, Uuid)>, Error>;
 
-    /// Put `child` in `parent`. The caller has ruled out cycles.
+    /// Put `child` in `parent`, both of one organization (not found
+    /// otherwise). The caller has ruled out cycles.
     async fn add_composite(&self, parent: Uuid, child: Uuid) -> Result<(), Error>;
 
     /// Take `child` out of `parent`.
@@ -359,7 +362,8 @@ pub trait KeycloakStore: Send + Sync {
     ) -> Result<Vec<KeycloakRole>, Error>;
 
     /// Map (`mapped`) a role to `holder`, or remove the mapping. Repeating
-    /// either changes nothing.
+    /// either changes nothing. Role and holder are of the organization: one
+    /// that is not is not found, and has no mapping to remove.
     async fn set_role_mapping(
         &self,
         org_id: Uuid,
@@ -446,7 +450,7 @@ pub trait KeycloakStore: Send + Sync {
     /// Give a client its service account; one it already has stays as it
     /// is. `false` when another service account has the username. It goes
     /// with the client, and when the client loses the `client_credentials`
-    /// grant.
+    /// grant. A client of another organization is not found.
     async fn create_service_account(
         &self,
         org_id: Uuid,
