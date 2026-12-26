@@ -6,7 +6,7 @@
 
 use hekatekey_server::testing;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -16,12 +16,12 @@ use hekatekey_identity::ssrf::PrivateHosts;
 use hekatekey_server::clients::fetch::{FetchError, FetchLimits, Fetcher, SafeFetcher};
 use hekatekey_server::outbound::{Outbound, OutboundConfig, ProxyMappings};
 use hekatekey_server::settings::GlobalSettings;
-use hekatekey_server::smtp::{SmtpConfig, SmtpMailer, SmtpTls};
+use hekatekey_server::smtp::{parse_sender, SmtpConfig, SmtpMailer, SmtpTls};
 use serde_json::{json, Value};
 use testing::oidc::{make_operator, signup};
-use testing::tls::{acceptor, outbound, Route, TestHttps, TestProxy};
+use testing::smtp::{Relay, SmtpRelay};
+use testing::tls::{outbound, Route, TestHttps, TestProxy};
 use testing::{isolated_pool, spawn, spawn_with_outbound};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 async fn get(outbound: Arc<Outbound>, url: &str) -> Result<u16, FetchError> {
     let limits = FetchLimits {
@@ -369,55 +369,17 @@ async fn stored_settings_of_another_version_do_not_stop_the_server() {
     db.cleanup().await;
 }
 
-/// An SMTPS relay that accepts one message per connection and keeps it.
-async fn smtp_relay() -> (Vec<u8>, u16, Arc<Mutex<Vec<String>>>) {
-    let (ca_der, acceptor) = acceptor(&["localhost"], false);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let messages: Arc<Mutex<Vec<String>>> = Arc::default();
-    let kept = messages.clone();
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let Ok(stream) = acceptor.accept(stream).await else {
-                continue;
-            };
-            let mut stream = BufReader::new(stream);
-            stream.write_all(b"220 relay\r\n").await.unwrap();
-            let (mut line, mut data) = (String::new(), None::<String>);
-            while stream.read_line(&mut line).await.is_ok_and(|n| n > 0) {
-                let answer = match &mut data {
-                    Some(message) if line == ".\r\n" => {
-                        kept.lock().unwrap().push(std::mem::take(message));
-                        data = None;
-                        "250 kept\r\n"
-                    }
-                    Some(message) => {
-                        message.push_str(&line);
-                        ""
-                    }
-                    None if line.starts_with("DATA") => {
-                        data = Some(String::new());
-                        "354 go\r\n"
-                    }
-                    None => "250 ok\r\n",
-                };
-                stream.write_all(answer.as_bytes()).await.unwrap();
-                stream.flush().await.unwrap();
-                line.clear();
-            }
-        }
-    });
-    (ca_der, port, messages)
-}
-
 #[tokio::test]
 async fn email_goes_to_a_relay_with_a_private_ca_once_it_is_trusted() {
-    let (ca_der, port, messages) = smtp_relay().await;
+    let relay = SmtpRelay::start().await;
     let mailer = |trusted_cas| {
         SmtpMailer::new(SmtpConfig {
             host: "localhost".into(),
-            port,
-            from: "no-reply@example.com".into(),
+            addresses: None,
+            port: relay.port,
+            from: parse_sender("no-reply@example.com").unwrap(),
+            reply_to: None,
+            envelope_from: None,
             username: None,
             password: None,
             tls: SmtpTls::Wrapper,
@@ -433,9 +395,52 @@ async fn email_goes_to_a_relay_with_a_private_ca_once_it_is_trusted() {
         html_body: None,
     };
     assert!(mailer(vec![]).send(&message).await.is_err());
-    assert!(messages.lock().unwrap().is_empty());
-    mailer(vec![ca_der.into()]).send(&message).await.unwrap();
-    let kept = messages.lock().unwrap().clone();
+    assert!(relay.messages().is_empty());
+    mailer(vec![relay.ca_der.clone().into()])
+        .send(&message)
+        .await
+        .unwrap();
+    let kept = relay.messages();
     assert_eq!(kept.len(), 1);
     assert!(kept[0].contains("from the relay test"), "{}", kept[0]);
+}
+
+/// A server that accepts the connection and then says nothing does not keep
+/// a send, or its connection, waiting.
+#[tokio::test]
+async fn a_silent_relay_is_given_up_on() {
+    for tls in [SmtpTls::None, SmtpTls::StartTls, SmtpTls::Wrapper] {
+        let relay = SmtpRelay::start_as(Relay::Silent, &["localhost"]).await;
+        let mailer = SmtpMailer::new(SmtpConfig {
+            host: "localhost".into(),
+            addresses: None,
+            port: relay.port,
+            from: parse_sender("no-reply@example.com").unwrap(),
+            reply_to: None,
+            envelope_from: None,
+            username: None,
+            password: None,
+            tls,
+            timeout: Duration::from_millis(300),
+            trusted_cas: vec![relay.ca_der.clone().into()],
+        })
+        .unwrap();
+        let message = EmailMessage {
+            to: "ada@example.com".into(),
+            subject: "Hello".into(),
+            text_body: "hello".into(),
+            html_body: None,
+        };
+        let sent = tokio::time::timeout(Duration::from_secs(60), mailer.send(&message));
+        let refused = sent.await.expect("an end").unwrap_err();
+        assert!(refused.to_string().contains("not done within"), "{refused}");
+        // The connection is closed with it.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while relay.connections() != (1, 1) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("no connection left");
+    }
 }

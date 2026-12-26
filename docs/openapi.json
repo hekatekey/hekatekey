@@ -13867,6 +13867,13 @@
             "description": "Issuers whose JWT authorization grants (RFC 7523) this\norganization's clients may exchange for tokens.",
             "default": null
           },
+          "languages": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The languages of the pages under this organization's realm URLs:\n`enabled` (`false`: English only), `supported` and `default` (see\ndocs/configuration.md)."
+          },
           "loginWithEmailAllowed": {
             "type": [
               "boolean",
@@ -13937,6 +13944,13 @@
             ],
             "description": "`ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the\nalgorithm ID tokens, JARM responses, back-channel logout tokens and\nJWT introspection responses for clients of this organization that\nregistered none are signed with. Absent/`null` follows this\norganization's `signingAlgorithm` when set, otherwise the global\n`tokens.responseSigningAlgorithm`.",
             "default": null
+          },
+          "securityHeaders": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The security headers of this organization's pages, instead of the\ndeployment's: `xFrameOptions`, `contentSecurityPolicy`,\n`contentSecurityPolicyReportOnly`, `xContentTypeOptions`,\n`xRobotsTag`, `strictTransportSecurity` and `referrerPolicy` (see\ndocs/configuration.md). Empty: not sent."
           },
           "sessions": {
             "type": [
@@ -15370,7 +15384,7 @@
               "string",
               "null"
             ],
-            "description": "2 to 63 characters of `a-z`, `0-9` and `-`, not starting or ending\nwith `-`. `null` removes the slug."
+            "description": "1 to 255 characters of `A-Z`, `a-z`, `0-9`, `-`, `_` and `.`, starting\nwith a letter, a digit or `_`; not a UUID, nor `master`. Unique\nwhatever the case. `null` removes the slug."
           }
         },
         "additionalProperties": false

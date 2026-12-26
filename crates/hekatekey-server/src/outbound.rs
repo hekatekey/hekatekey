@@ -14,6 +14,9 @@
 //! - **Chosen by the operator** ([`Outbound::operator_request`]): the
 //!   telemetry collector, the breached-password service. Any address.
 //!
+//! The mail server of an organization ([`Outbound::smtp_addresses`]) is under
+//! the rules of the first kind, without the proxies.
+//!
 //! LDAP directories ([`Outbound::connect`], [`Outbound::connector`]) are
 //! chosen by an organization's administrators: the same address rule, always
 //! directly, since the proxies here are HTTP ones. Unencrypted only where
@@ -396,6 +399,17 @@ impl Outbound {
         &self.connector
     }
 
+    /// The addresses of a host another party chose, resolved once; refused
+    /// when any of them is not permitted.
+    async fn permitted(&self, host: &str) -> Result<Vec<SocketAddr>, OutboundError> {
+        let addrs = lookup(host).await.ok_or(OutboundError::Resolve)?;
+        let allowed = &self.config.private_hosts;
+        match addrs.iter().all(|addr| allowed.permits(host, addr.ip())) {
+            true => Ok(addrs),
+            false => Err(OutboundError::ForbiddenAddress),
+        }
+    }
+
     /// A TCP connection to a host another party chose, by the same address
     /// rule as [`Self::send`]: the name is resolved once, and refused when
     /// any of its addresses is not permitted.
@@ -406,13 +420,7 @@ impl Outbound {
         timeout: Duration,
     ) -> Result<tokio::net::TcpStream, OutboundError> {
         let connect = async {
-            let addrs = lookup(host).await.ok_or(OutboundError::Resolve)?;
-            if !addrs
-                .iter()
-                .all(|addr| self.config.private_hosts.permits(host, addr.ip()))
-            {
-                return Err(OutboundError::ForbiddenAddress);
-            }
+            let addrs = self.permitted(host).await?;
             // An address that does not answer leaves time for the next.
             let each = timeout / u32::try_from(addrs.len()).unwrap_or(u32::MAX);
             let mut error = OutboundError::Connect;
@@ -508,6 +516,19 @@ impl Outbound {
         Ok(())
     }
 
+    /// Where to connect for the mail server `host`, which an organization's
+    /// settings name: its addresses, none unless all are permitted. Mail
+    /// never goes through a proxy.
+    pub async fn smtp_addresses(
+        &self,
+        host: &str,
+        timeout: Duration,
+    ) -> Result<Vec<IpAddr>, OutboundError> {
+        let found = tokio::time::timeout(timeout, self.permitted(host)).await;
+        let found = found.map_err(|_| OutboundError::Timeout)??;
+        Ok(found.iter().map(SocketAddr::ip).collect())
+    }
+
     /// A request to a URL the operator chose: any scheme and address.
     pub fn operator_request(
         &self,
@@ -540,6 +561,39 @@ impl std::fmt::Debug for Outbound {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_mail_server_is_reached_only_where_it_may_be() {
+        let outbound = |private: &[&str]| {
+            Outbound::new(OutboundConfig {
+                private_hosts: PrivateHosts::parse(private).unwrap(),
+                ..OutboundConfig::default()
+            })
+            .unwrap()
+        };
+        let limit = Duration::from_secs(10);
+        for host in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "169.254.169.254",
+            "::1",
+            "localhost",
+        ] {
+            let refused = outbound(&[]).smtp_addresses(host, limit).await;
+            assert!(
+                matches!(refused, Err(OutboundError::ForbiddenAddress)),
+                "{host}: {refused:?}"
+            );
+        }
+        let literal = "192.0.2.1".parse::<IpAddr>().unwrap();
+        for (allowed, host, expected) in [
+            ("127.0.0.1", "127.0.0.1", vec!["127.0.0.1".parse().unwrap()]),
+            ("192.0.2.0/24", "192.0.2.1", vec![literal]),
+        ] {
+            let found = outbound(&[allowed]).smtp_addresses(host, limit).await;
+            assert_eq!(found.unwrap(), expected);
+        }
+    }
 
     #[test]
     fn the_first_matching_mapping_decides() {
