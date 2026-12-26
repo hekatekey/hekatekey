@@ -204,6 +204,21 @@ pub fn validate_saml_response_xml(
                 && n.tag_name().name() == "Assertion"
         })
         .collect();
+    // A refusal carries no assertion: report the status the identity provider
+    // signed.
+    if all_assertions.is_empty() {
+        if let [signature] = direct_signatures(root)[..] {
+            let trusted_key = extract_public_key_from_pem(params.idp_x509_cert_pem)?;
+            verify_enveloped_signature(root, signature, &trusted_key)?;
+            let status = direct_child(root, NS_SAMLP, "Status")
+                .and_then(|status| direct_child(status, NS_SAMLP, "StatusCode"))
+                .and_then(|code| code.attribute("Value"))
+                .filter(|status| *status != STATUS_SUCCESS);
+            if let Some(status) = status {
+                return Err(SamlError::StatusNotSuccess(status.to_string()));
+            }
+        }
+    }
     if all_assertions.len() != 1 {
         return Err(SamlError::SignatureWrapping(format!(
             "SAML Response must contain exactly 1 Assertion, found {}",

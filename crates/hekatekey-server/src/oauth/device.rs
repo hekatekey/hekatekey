@@ -620,6 +620,7 @@ pub async fn device_submit(
             user_code: authorization.user_code.clone(),
         }),
         approval: None,
+        saml: None,
         // A sign-in only: no code comes of it, nothing pushed.
         pushed_request: None,
         kc_action: None,

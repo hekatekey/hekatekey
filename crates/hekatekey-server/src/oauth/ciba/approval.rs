@@ -62,6 +62,7 @@ pub(super) async fn sign_in_for(
         authorization_details: None,
         device: None,
         approval: Some(request.approval_id),
+        saml: None,
         // A sign-in only: no code comes of it, nothing pushed.
         pushed_request: None,
         kc_action: None,

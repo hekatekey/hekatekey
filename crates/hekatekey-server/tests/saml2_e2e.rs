@@ -9,6 +9,8 @@
 //!   SAML 2.0 Response in an auto-submit form with Zero-JS fallback + strict CSP, verified
 //!   cryptographically against the published IdP metadata certificate!
 
+use std::sync::Arc;
+
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use chrono::{Duration, Utc};
@@ -16,14 +18,16 @@ use hekatekey_identity::saml::xmldsig::sign_enveloped_xml;
 use hekatekey_identity::saml::{
     build_authn_request, build_self_signed_cert, build_signed_saml_response, encode_post_binding,
     encode_redirect_binding, generate_idp_metadata, generate_saml_id, parse_authn_request_redirect,
-    parse_idp_metadata, validate_saml_response, AuthnRequestParams, SamlResponseBuildParams,
-    SamlResponseValidationParams, SamlSigningAlgorithm, SamlXmlSigner,
-    DEFAULT_SAML_CLOCK_SKEW_SECONDS, NAMEID_FORMAT_EMAIL,
+    parse_idp_metadata, validate_saml_response, AuthnRequestParams, SamlError,
+    SamlResponseBuildParams, SamlResponseValidationParams, SamlSigningAlgorithm, SamlXmlSigner,
+    ValidatedSamlAssertion, DEFAULT_SAML_CLOCK_SKEW_SECONDS, NAMEID_FORMAT_EMAIL,
+    STATUS_NO_PASSIVE, STATUS_REQUEST_DENIED, STATUS_RESPONDER,
 };
 use hekatekey_identity::signing_key::{
     generate_signing_key_for, open_private_key, KeyEncryptionKey, KeyEncryptionKeyRing,
     SigningAlgorithm,
 };
+use hekatekey_server::testing::oidc::{signup, Browser, Page, User};
 use hekatekey_server::testing::{isolated_pool, spawn, App};
 use reqwest::header::SET_COOKIE;
 use serde_json::{json, Value};
@@ -398,8 +402,16 @@ async fn saml2_http_sp_and_idp_full_end_to_end() {
         .send()
         .await
         .unwrap();
-    assert_eq!(kc_sso_res.status().as_u16(), 200);
-    let kc_html = kc_sso_res.text().await.unwrap();
+    assert_eq!(kc_sso_res.status().as_u16(), 303);
+    let resume = kc_sso_res.headers()["location"].to_str().unwrap();
+    let kc_html = admin
+        .get(app.url(resume))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     let kc_resp_b64 = extract_hidden_input(&kc_html, "SAMLResponse").unwrap();
     let validated_kc = validate_saml_response(
         &kc_resp_b64,
@@ -615,7 +627,7 @@ async fn a_service_provider_with_a_certificate_must_sign_its_requests() {
 
     // HTTP-POST.
     for (body, expected) in [
-        (sign_enveloped_xml(&xml, &id, &signer).unwrap(), 200),
+        (sign_enveloped_xml(&xml, &id, &signer).unwrap(), 303),
         (sign_enveloped_xml(&xml, &id, &another).unwrap(), 400),
         (xml.clone(), 400),
     ] {
@@ -628,24 +640,386 @@ async fn a_service_provider_with_a_certificate_must_sign_its_requests() {
         assert_eq!(response.status().as_u16(), expected);
     }
 
-    // ForceAuthn needs a sign-in no older than the request.
-    let forced = request(&published, Utc::now(), true);
-    assert_eq!(get(signed_redirect(&sso, &forced, &signer)).await, 200);
-    age_sessions(&pool).await;
-    assert_eq!(get(signed_redirect(&sso, &forced, &signer)).await, 401);
-    assert_eq!(get(signed_redirect(&sso, &xml, &signer)).await, 200);
+    pool.close().await;
+    db.cleanup().await;
+}
+
+// ── signing in on the hosted pages ───────────────────────────────────────
+
+const SP: &str = "https://sp.corp.test/metadata";
+const ACS: &str = "https://sp.corp.test/saml/acs";
+
+/// An organization `acme` with one Service Provider, and its owner.
+struct Acme {
+    app: App,
+    owner: User,
+}
+
+impl Acme {
+    async fn new(pool: &sqlx::PgPool) -> Self {
+        let app = spawn(pool, json!({})).await;
+        let owner = signup(&app, "owner@acme.test", "Acme").await;
+        let slug = owner
+            .api
+            .put(app.url("/organizations/current/slug"))
+            .json(&json!({ "slug": "acme" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(slug.status().as_u16(), 200);
+        let created = owner
+            .api
+            .post(app.url("/organizations/current/saml/clients"))
+            .json(&json!({ "entityId": SP, "acsUrl": ACS }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status().as_u16(), 201);
+        Acme { app, owner }
+    }
+
+    /// A request for `endpoint` with `flags` (`ForceAuthn`, `IsPassive`).
+    fn request(&self, endpoint: &str, flags: &[&str]) -> (String, String) {
+        let id = generate_saml_id();
+        let xml = build_authn_request(&AuthnRequestParams {
+            id: &id,
+            issue_instant: Utc::now(),
+            destination: &self.app.url(endpoint),
+            acs_url: ACS,
+            sp_entity_id: SP,
+            name_id_format: NAMEID_FORMAT_EMAIL,
+            force_authn: false,
+        });
+        let flags: String = flags.iter().map(|f| format!(" {f}=\"true\"")).collect();
+        let xml = xml.replacen(" Version=", &format!("{flags} Version="), 1);
+        (id, xml)
+    }
+
+    /// Open the request over HTTP-Redirect; returns its id and where it led.
+    async fn open(&self, browser: &Browser, flags: &[&str]) -> (String, Page) {
+        let (id, xml) = self.request("/saml/acme/idp/sso", flags);
+        let url =
+            encode_redirect_binding(&self.app.url("/saml/acme/idp/sso"), &xml, Some("deep/link"))
+                .unwrap();
+        (id, browser.open(&url).await.page())
+    }
+
+    /// The assertion `page` posts to the Service Provider for request `id`.
+    async fn assertion(&self, page: &Page, id: &str) -> Result<ValidatedSamlAssertion, SamlError> {
+        self.assertion_of("/saml/acme/idp/metadata", page, id).await
+    }
+
+    async fn assertion_of(
+        &self,
+        metadata: &str,
+        page: &Page,
+        id: &str,
+    ) -> Result<ValidatedSamlAssertion, SamlError> {
+        assert_eq!(page.status, 200, "{}", page.body);
+        assert_eq!(page.attr("form", "action").as_deref(), Some(ACS));
+        assert_eq!(
+            page.attr("input[name=RelayState]", "value").as_deref(),
+            Some("deep/link")
+        );
+        let metadata = reqwest::get(self.app.url(metadata))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let idp = parse_idp_metadata(&metadata).unwrap();
+        validate_saml_response(
+            &page.attr("input[name=SAMLResponse]", "value").unwrap(),
+            &SamlResponseValidationParams {
+                idp_entity_id: &idp.entity_id,
+                idp_x509_cert_pem: &idp.x509_cert_pem,
+                sp_entity_id: SP,
+                acs_url: ACS,
+                expected_in_response_to: Some(id),
+                require_in_response_to: true,
+                want_assertions_signed: true,
+                now: Utc::now(),
+                clock_skew_seconds: DEFAULT_SAML_CLOCK_SKEW_SECONDS,
+            },
+        )
+    }
+}
+
+/// The page refuses, in a signed response with second-level status `status`.
+async fn assert_refused(acme: &Acme, page: &Page, id: &str, status: &str) {
+    // The signature is checked before the status is read.
+    match acme.assertion(page, id).await {
+        Err(SamlError::StatusNotSuccess(top)) => assert_eq!(top, STATUS_RESPONDER),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let xml = STANDARD
+        .decode(page.attr("input[name=SAMLResponse]", "value").unwrap())
+        .unwrap();
+    let xml = String::from_utf8(xml).unwrap();
+    assert!(xml.contains(&format!("Value=\"{status}\"")), "{xml}");
+    assert!(xml.contains(&format!("InResponseTo=\"{id}\"")), "{xml}");
+    assert!(!xml.contains("Assertion "), "{xml}");
+}
+
+#[tokio::test]
+async fn a_signed_out_browser_signs_in_and_returns_to_the_service_provider() {
+    let Some((pool, db)) = isolated_pool("saml_sign_in").await else {
+        return;
+    };
+    let acme = Acme::new(&pool).await;
+    let browser = Browser::new(&acme.app);
+
+    let (id, login) = acme.open(&browser, &[]).await;
+    assert!(login.has("input[name=password]"), "{}", login.url);
+    assert!(login.body.contains("sp.corp.test"));
+    let wrong = browser
+        .login(&login, &acme.owner.email, "not the password")
+        .await
+        .page();
+    assert!(wrong.has("#login-error"));
+    let done = browser
+        .login(&wrong, &acme.owner.email, PASSWORD)
+        .await
+        .page();
+    let assertion = acme.assertion(&done, &id).await.unwrap();
+    assert_eq!(assertion.name_id, acme.owner.email);
+
+    // Signed in now: straight back, and a passive request works too.
+    for flags in [&[][..], &["IsPassive"][..]] {
+        let (id, page) = acme.open(&browser, flags).await;
+        acme.assertion(&page, &id).await.unwrap();
+    }
+
+    // ForceAuthn asks again however recent the sign-in is.
+    let (id, login) = acme.open(&browser, &["ForceAuthn"]).await;
+    assert!(login.has("input[name=password]"), "{}", login.url);
+    let done = browser
+        .login(&login, &acme.owner.email, PASSWORD)
+        .await
+        .page();
+    acme.assertion(&done, &id).await.unwrap();
+
+    // One request, one response.
+    let again = browser.login(&login, &acme.owner.email, PASSWORD).await;
+    assert_eq!(again.page().status, 400);
 
     pool.close().await;
     db.cleanup().await;
 }
 
-/// Make every session's sign-in an hour old.
-async fn age_sessions(pool: &sqlx::PgPool) {
-    sqlx::query(
-        "UPDATE hekatekey_sessions SET auth_time = now() - interval '1 hour', \
-         created_at = now() - interval '1 hour'",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
+#[tokio::test]
+async fn a_passive_request_never_shows_a_page() {
+    let Some((pool, db)) = isolated_pool("saml_passive").await else {
+        return;
+    };
+    let acme = Acme::new(&pool).await;
+    let browser = Browser::new(&acme.app);
+    let (id, page) = acme.open(&browser, &["IsPassive"]).await;
+    assert_refused(&acme, &page, &id, STATUS_NO_PASSIVE).await;
+
+    // Nor with a session, when the request also wants a new sign-in.
+    let (_, login) = acme.open(&browser, &[]).await;
+    browser.login(&login, &acme.owner.email, PASSWORD).await;
+    let (id, page) = acme.open(&browser, &["IsPassive", "ForceAuthn"]).await;
+    assert_refused(&acme, &page, &id, STATUS_NO_PASSIVE).await;
+
+    pool.close().await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_posted_request_is_resumed_by_a_navigation() {
+    let Some((pool, db)) = isolated_pool("saml_post").await else {
+        return;
+    };
+    let acme = Acme::new(&pool).await;
+    let jar = Arc::new(reqwest::cookie::Jar::default());
+    let browser = Browser {
+        http: reqwest::Client::builder()
+            .cookie_provider(jar.clone())
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        ..Browser::new(&acme.app)
+    };
+    // The form comes from the Service Provider's site: the browser sends no
+    // `SameSite=Lax` cookie with it, but keeps the ones it is given.
+    let base = url::Url::parse(&acme.app.base).unwrap();
+    let post = |endpoint: &'static str, flags: &'static [&'static str]| {
+        let (acme, jar, browser, base) = (&acme, &jar, &browser, &base);
+        async move {
+            let (id, xml) = acme.request(endpoint, flags);
+            let response = browser_no_redirect()
+                .post(acme.app.url(endpoint))
+                .header("Origin", "https://sp.corp.test")
+                .header("Sec-Fetch-Site", "cross-site")
+                .form(&[
+                    ("SAMLRequest", encode_post_binding(&xml).as_str()),
+                    ("RelayState", "deep/link"),
+                ])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 303);
+            for cookie in response.headers().get_all(SET_COOKIE) {
+                jar.add_cookie_str(cookie.to_str().unwrap(), base);
+            }
+            let next = response.headers()["location"].to_str().unwrap().to_string();
+            (id, browser.open(&next).await.page())
+        }
+    };
+    let sso = "/saml/acme/idp/sso";
+
+    let (id, page) = post(sso, &["IsPassive"]).await;
+    assert_refused(&acme, &page, &id, STATUS_NO_PASSIVE).await;
+
+    let (id, login) = post(sso, &[]).await;
+    assert!(login.has("input[name=password]"), "{}", login.url);
+    let done = browser
+        .login(&login, &acme.owner.email, PASSWORD)
+        .await
+        .page();
+    acme.assertion(&done, &id).await.unwrap();
+
+    // The session the form could not carry is found on resuming.
+    let (id, page) = post(sso, &["IsPassive"]).await;
+    acme.assertion(&page, &id).await.unwrap();
+
+    // The same under a Keycloak-compatible realm, pages included.
+    let realm = "/realms/acme/protocol/saml";
+    let (id, login) = post(realm, &["ForceAuthn"]).await;
+    assert!(login.url.contains("/realms/acme/login"), "{}", login.url);
+    let done = browser
+        .login(&login, &acme.owner.email, PASSWORD)
+        .await
+        .page();
+    acme.assertion_of("/realms/acme/protocol/saml/descriptor", &done, &id)
+        .await
+        .unwrap();
+
+    pool.close().await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn only_members_of_the_organization_get_an_assertion() {
+    let Some((pool, db)) = isolated_pool("saml_outsider").await else {
+        return;
+    };
+    let acme = Acme::new(&pool).await;
+    let outsider = signup(&acme.app, "outsider@elsewhere.test", "Elsewhere").await;
+    let browser = Browser::new(&acme.app);
+
+    let (id, login) = acme.open(&browser, &[]).await;
+    let refused = browser.login(&login, &outsider.email, PASSWORD).await;
+    assert_refused(&acme, &refused.page(), &id, STATUS_REQUEST_DENIED).await;
+
+    // Signed in elsewhere: a passive request is refused, and any other lets
+    // the user sign in as a member.
+    let browser = Browser::new(&acme.app);
+    let signed_in = browser
+        .http
+        .post(acme.app.url("/auth/login"))
+        .json(&json!({ "email": outsider.email, "password": PASSWORD }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signed_in.status().as_u16(), 200);
+    let (id, page) = acme.open(&browser, &["IsPassive"]).await;
+    assert_refused(&acme, &page, &id, STATUS_NO_PASSIVE).await;
+    let (id, login) = acme.open(&browser, &[]).await;
+    assert!(login.has("input[name=password]"), "{}", login.url);
+    let done = browser
+        .login(&login, &acme.owner.email, PASSWORD)
+        .await
+        .page();
+    let assertion = acme.assertion(&done, &id).await.unwrap();
+    assert_eq!(assertion.name_id, acme.owner.email);
+
+    pool.close().await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_second_factor_is_asked_before_the_assertion() {
+    let Some((pool, db)) = isolated_pool("saml_mfa").await else {
+        return;
+    };
+    let acme = Acme::new(&pool).await;
+    let enrollment: Value = acme
+        .owner
+        .api
+        .post(acme.app.url("/auth/mfa/enroll"))
+        .json(&json!({ "password": PASSWORD }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret = enrollment["secret"].as_str().unwrap();
+    let code = |at| hekatekey_identity::mfa::generate_current_totp_code(secret, at).unwrap();
+    let confirmed = acme
+        .owner
+        .api
+        .post(acme.app.url("/auth/mfa/confirm"))
+        .json(&json!({ "code": code(Utc::now()) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(confirmed.status().as_u16(), 200);
+
+    let browser = Browser::new(&acme.app);
+    let (id, login) = acme.open(&browser, &[]).await;
+    let mfa = browser
+        .login(&login, &acme.owner.email, PASSWORD)
+        .await
+        .page();
+    assert!(mfa.has("input[name=code]"), "{}", mfa.url);
+    let next = code(Utc::now() + Duration::seconds(30));
+    let done = browser.submit(&mfa, &[("code", &next)], None).await.page();
+    acme.assertion(&done, &id).await.unwrap();
+
+    pool.close().await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_sign_in_that_can_no_longer_finish_shows_an_error() {
+    let Some((pool, db)) = isolated_pool("saml_expired").await else {
+        return;
+    };
+    let acme = Acme::new(&pool).await;
+    let browser = Browser::new(&acme.app);
+
+    let (_, login) = acme.open(&browser, &[]).await;
+    sqlx::query("UPDATE hekatekey_interactions SET expires_at = now() - interval '1 second'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let expired = browser
+        .login(&login, &acme.owner.email, PASSWORD)
+        .await
+        .page();
+    assert_eq!(expired.status, 400);
+    assert!(!expired.has("input[name=SAMLResponse]"));
+
+    // Another browser cannot take over the sign-in.
+    let (_, login) = acme.open(&browser, &[]).await;
+    assert_eq!(Browser::new(&acme.app).get(&login.url).await.status, 400);
+
+    // The Service Provider was disabled meanwhile.
+    sqlx::query("UPDATE hekatekey_saml_service_providers SET enabled = false")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let gone = browser
+        .login(&login, &acme.owner.email, PASSWORD)
+        .await
+        .page();
+    assert_eq!(gone.status, 400);
+    assert!(!gone.has("input[name=SAMLResponse]"));
+
+    pool.close().await;
+    db.cleanup().await;
 }

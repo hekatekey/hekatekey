@@ -173,6 +173,10 @@ pub struct AuthorizationRequest {
     /// request (CIBA): it ends on that request's approval page.
     #[serde(default)]
     pub approval: Option<Uuid>,
+    /// Set when a SAML Service Provider asked for this sign-in: its outcome
+    /// is a SAML response, and the client is the Service Provider.
+    #[serde(default)]
+    pub saml: Option<crate::saml::sign_in::SamlSignIn>,
     /// The pushed request (RFC 9126) this request came from, by the hash
     /// of its `request_uri`: consumed when the code is issued.
     #[serde(default)]
@@ -250,6 +254,12 @@ pub(crate) enum Rejection {
     Device {
         device_code_hash: String,
         error: &'static str,
+    },
+    /// A SAML sign-in ended without an assertion: the Service Provider is
+    /// told why in a signed response.
+    Saml {
+        sign_in: Box<crate::saml::sign_in::SamlSignIn>,
+        refusal: crate::saml::sign_in::Refusal,
     },
     /// Our fault.
     Server(ApiError),

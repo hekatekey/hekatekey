@@ -199,6 +199,7 @@ pub(crate) async fn parse_request(
             authorization_details,
             device: None,
             approval: None,
+            saml: None,
             pushed_request: resolved.pushed.map(|source| source.request_uri_hash),
             fapi_profile: profile,
             kc_action: oidc.kc_action,
