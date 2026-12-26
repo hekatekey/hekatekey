@@ -442,7 +442,8 @@ Each is one pull request and leaves the main branch working.
    `migrate`.
 2. Accounts, organizations, groups, sessions, second factor, lockout, audit.
    Done so far: accounts, organizations, groups, lockout, rate limits, audit,
-   passwords and their resets, invitations, sign-up, TOTP and its challenges.
+   passwords and their resets, invitations, sign-up, TOTP and its challenges,
+   passkeys and their challenges.
 3. OAuth clients, codes, refresh tokens, agents, CIBA, devices, signing keys;
    `initialize`, which writes accounts and clients. Done so far: API keys,
    OAuth clients with their credentials, initial access tokens, agents, token

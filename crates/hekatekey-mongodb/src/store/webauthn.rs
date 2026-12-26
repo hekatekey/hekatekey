@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::org::no_user;
 use super::{
-    find_live, live, purge, require_org, KEPT, USERS, WEBAUTHN_CHALLENGES, WEBAUTHN_CREDENTIALS,
+    is_live_in, live, purge, require_org, KEPT, USERS, WEBAUTHN_CHALLENGES, WEBAUTHN_CREDENTIALS,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -99,7 +99,7 @@ pub(crate) async fn delete_passkeys(db: &Db, user_id: Uuid, work: &Pending) -> R
         transaction!(db, |tx| {
             work.require(tx).await?;
             for passkey in &found {
-                let own = doc! { "_id": passkey.get("_id") };
+                let own = doc! { "_id": passkey.get("_id"), "user_id": uuid(user_id) };
                 if let Some(passkey) = tx.find(WEBAUTHN_CREDENTIALS, own).await? {
                     delete_passkey(tx, &passkey).await?;
                 }
@@ -122,12 +122,13 @@ impl MongoWebAuthnStore {
         now: DateTime<Utc>,
     ) -> Result<Option<WebAuthnChallenge>, Error> {
         transaction!(&self.db, |tx| {
-            let found = tx.find(WEBAUTHN_CHALLENGES, filter.clone()).await?;
-            let Some(found) = found else { return Ok(None) };
-            let hash = found.text("_id")?;
-            let Some(found) = find_live(tx, WEBAUTHN_CHALLENGES, &hash).await? else {
+            let Some(found) = tx.find(WEBAUTHN_CHALLENGES, filter.clone()).await? else {
                 return Ok(None);
             };
+            if !is_live_in(tx, &found).await? {
+                return Ok(None);
+            }
+            let hash = found.text("_id")?;
             let mut challenge = challenge_from(&found)?;
             let open = challenge.consumed_at.is_none() && challenge.expires_at > now;
             if challenge.kind != kind || !open {
@@ -293,9 +294,13 @@ impl WebAuthnStore for MongoWebAuthnStore {
         for attempt in 1..=ATTEMPTS {
             let (before, found) = transaction!(&self.db, |tx| {
                 let user = tx.find(USERS, doc! { "_id": uuid(account_id) }).await?;
+                let rev = revision(user)?;
+                if rev.is_none() {
+                    return Ok((None, Vec::new()));
+                }
                 let own = doc! { "user_id": uuid(account_id) };
                 let found = tx.list(WEBAUTHN_CREDENTIALS, own).await?;
-                Ok((revision(user)?, found))
+                Ok((rev, found))
             })?;
             let user = self.db.authorizing_read(USERS, uuid(account_id)).await?;
             if revision(user)? == before {
@@ -323,12 +328,18 @@ impl WebAuthnStore for MongoWebAuthnStore {
         backup_state: bool,
         used_at: DateTime<Utc>,
     ) -> Result<bool, Error> {
-        let used = doc! { "$set": {
-            "sign_count": i64::from(new_sign_count),
-            "backup_eligible": backup_eligible,
-            "backup_state": backup_state,
-            "last_used_at": micros(used_at),
-        } };
+        let used = doc! {
+            "$set": {
+                "sign_count": i64::from(new_sign_count),
+                "backup_eligible": backup_eligible,
+                "backup_state": backup_state,
+                "last_used_at": micros(used_at),
+            },
+            // Always modifies the document so a 0 -> 0 update with identical
+            // fields still conflicts with a concurrent counter advance or
+            // deletion.
+            "$inc": { "rev": 1_i64 },
+        };
         transaction!(&self.db, |tx| {
             let own = doc! { "_id": uuid(id) };
             let Some(found) = tx.find(WEBAUTHN_CREDENTIALS, own).await? else {
