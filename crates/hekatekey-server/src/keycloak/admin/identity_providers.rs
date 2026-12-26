@@ -13,6 +13,8 @@
 //! absent is sent back on `PUT`, unless the token endpoint or the client id
 //! changes, matching Keycloak's behavior).
 
+use std::collections::BTreeMap;
+
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -366,17 +368,37 @@ pub(super) async fn list(
     Path(realm): Path<String>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
-    let providers = state
-        .storage
-        .identity_providers
-        .list(realm.org_id)
-        .await
-        .map_err(db("listing identity providers"))?;
-    let mut shown: Vec<Value> = providers.iter().map(representation).collect();
-    let saml = state.saml.store.list_providers(realm.org_id).await;
-    let saml = saml.map_err(db("listing identity providers"))?;
+    Ok(Json(Value::Array(all(&state, realm.org_id).await?)))
+}
+
+/// The providers of both protocols.
+async fn stored(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> KcResult<(Vec<IdentityProvider>, Vec<SamlIdentityProvider>)> {
+    let oidc = state.storage.identity_providers.list(org_id).await;
+    let oidc = oidc.map_err(db("listing identity providers"))?;
+    let saml = state.saml.store.list_providers(org_id).await;
+    Ok((oidc, saml.map_err(db("listing identity providers"))?))
+}
+
+/// Their representations, without secrets.
+pub(super) async fn all(state: &HekatekeyState, org_id: Uuid) -> KcResult<Vec<Value>> {
+    let (oidc, saml) = stored(state, org_id).await?;
+    let mut shown: Vec<Value> = oidc.iter().map(representation).collect();
     shown.extend(saml.iter().map(saml_representation));
-    Ok(Json(Value::Array(shown)))
+    Ok(shown)
+}
+
+/// Their ids, by alias in lower case.
+pub(super) async fn by_alias(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> KcResult<BTreeMap<String, Uuid>> {
+    let (oidc, saml) = stored(state, org_id).await?;
+    let oidc = oidc.iter().map(|p| (p.alias.to_lowercase(), p.id));
+    let saml = saml.iter().map(|p| (p.alias.to_lowercase(), p.id));
+    Ok(oidc.chain(saml).collect())
 }
 
 /// `POST /admin/realms/{realm}/identity-provider/instances`.

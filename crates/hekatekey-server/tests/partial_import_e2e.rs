@@ -1,0 +1,577 @@
+//! `POST /admin/realms/{realm}/partialImport` and `/partial-export`: items
+//! into a realm that is there, all of them or none, and out of it.
+//!
+//! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
+
+use hekatekey_server::testing::oidc::{signup, Browser};
+use hekatekey_server::testing::realm::{world, World, REDIRECT};
+use hekatekey_server::testing::scim::{bearer, send, Resp};
+use reqwest::Method;
+use serde_json::{json, Map, Value};
+
+const PASSWORD: &str = "a long enough password";
+
+struct Admin<'w> {
+    world: &'w World,
+    api: reqwest::Client,
+}
+
+impl<'w> Admin<'w> {
+    /// Whoever `browser` is signed in as.
+    async fn of(world: &'w World, browser: &reqwest::Client) -> Self {
+        let token = send(browser.post(world.app.url("/auth/token"))).await;
+        let api = bearer(token.body["access_token"].as_str().unwrap());
+        Admin { world, api }
+    }
+
+    async fn send(&self, method: Method, path: &str, body: &Value) -> Resp {
+        let url = self.world.app.url(&format!("/admin/realms{path}"));
+        send(self.api.request(method, url).json(body)).await
+    }
+
+    async fn import(&self, body: &Value) -> Resp {
+        self.send(Method::POST, "/acme/partialImport", body).await
+    }
+
+    async fn imported(&self, body: &Value) -> Value {
+        let done = self.import(body).await;
+        assert_eq!(done.status, 200, "{}", done.text);
+        done.body
+    }
+
+    async fn read(&self, path: &str) -> Value {
+        let read = self.send(Method::GET, path, &Value::Null).await;
+        assert_eq!(read.status, 200, "{path}: {}", read.text);
+        read.body
+    }
+
+    /// The one item of `path` whose `field` is `value`.
+    async fn find(&self, path: &str, field: &str, value: &str) -> Value {
+        let items = self.read(path).await;
+        let mut items = items.as_array().unwrap().iter();
+        let found = items.find(|item| item[field] == value);
+        found
+            .unwrap_or_else(|| panic!("no {value} in {path}"))
+            .clone()
+    }
+
+    async fn export(&self, realm: &str) -> Value {
+        let path = format!("/{realm}/partial-export?exportClients=true&exportGroupsAndRoles=true");
+        let export = self.send(Method::POST, &path, &Value::Null).await;
+        assert_eq!(export.status, 200, "{}", export.text);
+        export.body
+    }
+
+    /// The names of the realm roles `user` holds.
+    async fn roles_of(&self, user: &str) -> Vec<String> {
+        let user = self.find("/acme/users", "username", user).await;
+        let id = user["id"].as_str().unwrap();
+        let path = format!("/acme/users/{id}/role-mappings/realm");
+        let roles = self.read(&path).await;
+        let roles = roles.as_array().unwrap().iter();
+        roles
+            .map(|role| role["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+}
+
+/// One of each kind, `about` in what can be told apart.
+fn items(about: &str) -> Value {
+    json!({
+        "clients": [{ "clientId": "shop", "name": about, "serviceAccountsEnabled": true,
+            "redirectUris": ["https://shop.example.test/cb"], "secret": "a-secret-of-the-shop" }],
+        "roles": {
+            "realm": [{ "name": "baker", "description": about }],
+            "client": { "shop": [{ "name": "seller", "description": about }] }
+        },
+        "identityProviders": [{ "alias": "hub", "providerId": "oidc", "enabled": true,
+            "displayName": about, "config": { "clientId": "acme", "clientSecret": "hub-secret",
+                "issuer": "https://hub.test", "authorizationUrl": "https://hub.test/auth",
+                "tokenUrl": "https://hub.test/token", "jwksUrl": "https://hub.test/keys",
+                "useJwksUrl": "true" } }],
+        "groups": [{ "name": "staff", "path": "/staff", "attributes": { "about": [about] },
+            "realmRoles": ["baker"], "subGroups": [{ "name": "night", "path": "/staff/night" }] }],
+        "users": [{ "username": "ada", "email": "ada@example.test", "enabled": true,
+            "firstName": about, "groups": ["/staff/night"], "realmRoles": ["baker"],
+            "clientRoles": { "shop": ["seller"] },
+            "credentials": [{ "type": "password", "value": PASSWORD }] }]
+    })
+}
+
+fn with(policy: &str, mut items: Value) -> Value {
+    items["ifResourceExists"] = json!(policy);
+    items
+}
+
+/// What an answer says of its items, in a few words.
+fn results(answer: &Value) -> Vec<String> {
+    let results = answer["results"].as_array().unwrap().iter();
+    results
+        .map(|item| {
+            assert!(item["id"].is_string(), "{item}");
+            let [action, kind, name] =
+                ["action", "resourceType", "resourceName"].map(|f| item[f].as_str().unwrap());
+            format!("{action} {kind} {name}")
+        })
+        .collect()
+}
+
+/// `path` of everything `items` makes, and the field that tells `about`.
+async fn about(admin: &Admin<'_>) -> Vec<Value> {
+    let shop = admin.find("/acme/clients", "clientId", "shop").await;
+    let seller = format!(
+        "/acme/clients/{}/roles/seller",
+        shop["id"].as_str().unwrap()
+    );
+    vec![
+        shop["name"].clone(),
+        admin.read("/acme/roles/baker").await["description"].clone(),
+        admin.read(&seller).await["description"].clone(),
+        admin.read("/acme/identity-provider/instances/hub").await["displayName"].clone(),
+        admin.read("/acme/group-by-path/staff").await["attributes"]["about"][0].clone(),
+        admin.find("/acme/users", "username", "ada").await["firstName"].clone(),
+    ]
+}
+
+/// Everything there is of a realm, to tell that nothing changed.
+async fn rows(world: &World) -> String {
+    let mut all = String::new();
+    for table in [
+        "users",
+        "memberships",
+        "credentials",
+        "oauth_clients",
+        "oauth_client_policies",
+        "saml_service_providers",
+        "keycloak_roles",
+        "keycloak_user_roles",
+        "keycloak_group_roles",
+        "groups",
+        "group_members",
+        "scim_users",
+        "identity_providers",
+        "consents",
+        "refresh_families",
+    ] {
+        let sql = format!(
+            "SELECT md5(coalesce(string_agg(t::text, ',' ORDER BY t::text), '')) \
+             FROM hekatekey_{table} t"
+        );
+        let sum: String = sqlx::query_scalar(&sql)
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+        all.push_str(&format!("{table} {sum}\n"));
+    }
+    all
+}
+
+async fn signs_in(world: &World, email: &str, password: &str) -> Option<reqwest::Client> {
+    let browser = reqwest::Client::builder().cookie_store(true).build();
+    let browser = browser.unwrap();
+    let who = json!({ "email": email, "password": password });
+    let answer = send(browser.post(world.app.url("/auth/login")).json(&who)).await;
+    (answer.status == 200).then_some(browser)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn items_are_added_skipped_or_replaced() {
+    let Some(world) = world("pi_policies").await else {
+        return;
+    };
+    let admin = Admin::of(&world, &world.owner.api).await;
+    let names = [
+        "CLIENT shop",
+        "REALM_ROLE baker",
+        "CLIENT_ROLE shop-->seller",
+        "IDP hub",
+        "GROUP staff",
+        "USER ada",
+    ];
+    let all = |action: &str| names.map(|name| format!("{action} {name}")).to_vec();
+
+    // FAIL is Keycloak's default.
+    let added = admin.imported(&items("one")).await;
+    assert_eq!(results(&added), all("ADDED"));
+    assert_eq!((&added["added"], &added["skipped"]), (&json!(6), &json!(0)));
+    assert_eq!(about(&admin).await, vec!["one"; 6]);
+    assert!(signs_in(&world, "ada@example.test", PASSWORD)
+        .await
+        .is_some());
+    let ada = admin.find("/acme/users", "username", "ada").await;
+    let id_of = |answer: &Value, kind: &str| {
+        let mut results = answer["results"].as_array().unwrap().iter();
+        results.find(|r| r["resourceType"] == kind).unwrap()["id"].clone()
+    };
+    assert_eq!(id_of(&added, "USER"), ada["id"]);
+
+    let before = rows(&world).await;
+    let refused = admin.import(&with("FAIL", items("two"))).await;
+    assert_eq!(refused.status, 409, "{}", refused.text);
+    for named in [
+        "Client id 'shop' already exists",
+        "Realm role 'baker' already exists.",
+        "Client role 'seller' for client 'shop' already exists.",
+        "Identity Provider 'hub' already exists.",
+        "Group '/staff' already exists",
+        "User with user name ada already exists.",
+    ] {
+        let said = refused.body["errorMessage"].as_str().unwrap();
+        assert!(said.contains(named), "{said}");
+    }
+    assert_eq!(rows(&world).await, before);
+
+    let skipped = admin.imported(&with("SKIP", items("two"))).await;
+    assert_eq!(results(&skipped), all("SKIPPED"));
+    assert_eq!(id_of(&skipped, "USER"), ada["id"]);
+    assert_eq!(rows(&world).await, before);
+
+    // Someone else's hold on what is replaced goes with it, as in Keycloak.
+    let bia = json!({ "users": [{ "username": "bia", "enabled": true, "groups": ["/staff"],
+        "realmRoles": ["baker"] }] });
+    admin.imported(&bia).await;
+    let mut two = items("two");
+    two["users"][0]["id"] = ada["id"].clone();
+    let replaced = admin.imported(&with("OVERWRITE", two)).await;
+    assert_eq!(results(&replaced), all("OVERWRITTEN"));
+    assert_eq!(about(&admin).await, vec!["two"; 6]);
+    assert_eq!(id_of(&replaced, "USER"), ada["id"]);
+    assert!(admin.roles_of("ada").await.contains(&"baker".to_string()));
+    assert!(!admin.roles_of("bia").await.contains(&"baker".to_string()));
+    assert!(signs_in(&world, "ada@example.test", PASSWORD)
+        .await
+        .is_some());
+
+    // The admin events are those of the items.
+    let events = admin.read("/acme/admin-events?max=200").await;
+    let events: Vec<String> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            format!(
+                "{} {} {}",
+                e["operationType"], e["resourceType"], e["resourcePath"]
+            )
+            .replace('"', "")
+        })
+        .collect();
+    let user = format!("users/{}", ada["id"].as_str().unwrap());
+    for event in [
+        format!("CREATE USER {user}"),
+        format!("UPDATE USER {user}"),
+        "UPDATE REALM_ROLE roles/baker".to_string(),
+        "UPDATE IDENTITY_PROVIDER identity-provider/instances/hub".to_string(),
+    ] {
+        assert!(events.contains(&event), "{event}: {events:?}");
+    }
+    world.done().await;
+}
+
+/// What a replaced client had goes with it, though the new one has its id.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_client_starts_anew() {
+    let Some(world) = world("pi_client").await else {
+        return;
+    };
+    let admin = Admin::of(&world, &world.owner.api).await;
+    let browser = Browser::new(&world.app);
+    let tokens = world.sign_in(&browser, "openid offline_access").await;
+    let tokens = world.refresh(&tokens).await;
+    assert_eq!(tokens.status, 200, "{}", tokens.text);
+    let web = json!({ "clients": [{ "clientId": "web", "secret": "web-secret",
+        "redirectUris": [REDIRECT] }] });
+    admin.imported(&with("OVERWRITE", web)).await;
+    let refreshed = world.refresh(&tokens.body).await;
+    assert_eq!(refreshed.status, 400, "{}", refreshed.text);
+    let web = admin.find("/acme/clients", "clientId", "web").await;
+    assert_eq!(web["attributes"]["acme.owner"], Value::Null);
+    world.done().await;
+}
+
+type Refusal = (u16, &'static str, fn(&mut Value));
+
+/// One item refused, by the rules or by the writer, and all stays as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_with_one_item_refused_changes_nothing() {
+    let Some(world) = world("pi_refused").await else {
+        return;
+    };
+    let admin = Admin::of(&world, &world.owner.api).await;
+    admin.imported(&items("one")).await;
+    // An account of another realm, who is a member of this one too.
+    let other = signup(&world.app, "carl@example.test", "Other").await;
+    let join = "INSERT INTO hekatekey_memberships (org_id, user_id, role, status, joined_at) \
+                SELECT o.org_id, u.user_id, 'member', 'active', now() \
+                FROM hekatekey_organizations o, hekatekey_users u \
+                WHERE o.slug = 'acme' AND u.email = 'carl@example.test'";
+    world.sql(join).await;
+    let before = rows(&world).await;
+    let refusals: [Refusal; 15] = [
+        (400, "ifResourceExists", |body| {
+            body["ifResourceExists"] = json!("REPLACE");
+        }),
+        (501, "identityProviderMappers", |body| {
+            body["identityProviderMappers"] = json!([{ "name": "x" }]);
+        }),
+        (501, "roles owner: a membership role", |body| {
+            body["roles"]["realm"] = json!([{ "name": "owner" }]);
+        }),
+        (501, "clients shop: protocolMappers", |body| {
+            body["clients"][0]["protocolMappers"] = json!([{ "name": "x" }]);
+        }),
+        (400, "roles of nowhere", |body| {
+            body["roles"]["client"]["nowhere"] = json!([{ "name": "x" }]);
+        }),
+        (400, "users ada: no group /nowhere", |body| {
+            body["users"][0]["groups"] = json!(["/nowhere"]);
+        }),
+        (400, "users ada", |body| {
+            body["users"][0]["credentials"][0]["value"] = json!("short");
+        }),
+        (
+            501,
+            "users service-account-shop: a service account",
+            |body| {
+                *body = json!({ "users": [{ "username": "service-account-shop",
+                "serviceAccountClientId": "shop" }] });
+            },
+        ),
+        (
+            501,
+            "users service-account-shop: a service account",
+            |body| {
+                body["clients"] = json!([]);
+                body["users"][0]["username"] = json!("service-account-shop");
+            },
+        ),
+        // The rest is found by the writer, with everything before it done.
+        (
+            409,
+            "user:owner@example.com: it cannot be replaced",
+            |body| {
+                body["users"][0]["username"] = json!("owner@example.com");
+            },
+        ),
+        (
+            409,
+            "user:carl@example.test: it cannot be replaced",
+            |body| {
+                body["users"][0]["email"] = json!("carl@example.test");
+                body["users"][0]["username"] = json!("carl");
+            },
+        ),
+        (409, "user:ada: it cannot be replaced: its account", |_| {}),
+        (409, "user:dora", |body| {
+            // Of an account outside this realm.
+            body["users"] = json!([{ "username": "dora", "email": "eva@example.test" }]);
+        }),
+        (409, "client:shop: it belongs to an agent", |_| {}),
+        (409, "user:ada: it cannot be replaced: a platform", |_| {}),
+    ];
+    signup(&world.app, "eva@example.test", "Eva").await;
+    let before_eva = rows(&world).await;
+    assert_ne!(before, before_eva);
+    for (status, named, change) in refusals {
+        let account = "(SELECT user_id FROM hekatekey_scim_users WHERE user_name = 'ada')";
+        let shop = "(SELECT client_id FROM hekatekey_keycloak_clients \
+                     WHERE keycloak_client_id = 'shop')";
+        let (set, unset) = match named {
+            // An operator, whom the platform relies on.
+            "user:ada: it cannot be replaced: its account" => (
+                format!("INSERT INTO hekatekey_platform_admins (user_id) VALUES ({account})"),
+                format!("DELETE FROM hekatekey_platform_admins WHERE user_id = {account}"),
+            ),
+            "client:shop: it belongs to an agent" => (
+                format!(
+                    "INSERT INTO hekatekey_agents \
+                         (agent_id, client_id, org_id, sponsor_user_id, created_by, name) \
+                     SELECT gen_random_uuid(), {shop}, org_id, user_id, user_id, 'helper' \
+                     FROM hekatekey_memberships WHERE role = 'owner' AND org_id = \
+                         (SELECT org_id FROM hekatekey_organizations WHERE slug = 'acme')"
+                ),
+                "DELETE FROM hekatekey_agents".to_string(),
+            ),
+            "user:ada: it cannot be replaced: a platform" => (
+                format!("UPDATE hekatekey_users SET disabled_at = now() WHERE user_id = {account}"),
+                format!("UPDATE hekatekey_users SET disabled_at = NULL WHERE user_id = {account}"),
+            ),
+            _ => ("SELECT 1".to_string(), "SELECT 1".to_string()),
+        };
+        world.sql(&set).await;
+        let before = rows(&world).await;
+        let mut body = with("OVERWRITE", items("two"));
+        change(&mut body);
+        if body.get("ifResourceExists").is_none() {
+            body["ifResourceExists"] = json!("OVERWRITE");
+        }
+        let refused = admin.import(&body).await;
+        assert_eq!(refused.status, status, "{named}: {}", refused.text);
+        let said = refused.body["errorMessage"].as_str().unwrap();
+        assert!(said.contains(named), "{named}: {said}");
+        for value in ["hub-secret", "a-secret-of-the-shop", PASSWORD, "eva@"] {
+            assert!(!said.contains(value), "{said}");
+        }
+        assert_eq!(rows(&world).await, before, "{named}");
+        world.sql(&unset).await;
+    }
+    assert_eq!(about(&admin).await, vec!["one"; 6]);
+    drop(other);
+    world.done().await;
+}
+
+/// Both are for who administers the whole realm, and only there; the ids of
+/// a file are a platform operator's to keep.
+#[tokio::test(flavor = "multi_thread")]
+async fn part_of_the_realm_is_not_enough() {
+    let Some(world) = world("pi_access").await else {
+        return;
+    };
+    let operator = Admin::of(&world, &world.owner.api).await;
+    let person = |name: &str, role: &str| {
+        json!({ "username": name, "email": format!("{name}@example.test"), "enabled": true,
+            "clientRoles": { "realm-management": [role] },
+            "credentials": [{ "type": "password", "value": PASSWORD }] })
+    };
+    let id = uuid::Uuid::new_v4();
+    let mut mia = person("mia", "manage-realm");
+    mia["id"] = json!(id);
+    let made = json!({ "users": [mia, person("zoe", "realm-admin")] });
+    operator.imported(&made).await;
+    let told: Value = sqlx::query_scalar(
+        "SELECT metadata FROM hekatekey_audit_events WHERE metadata ? 'partialImport' \
+         ORDER BY event_id DESC LIMIT 1",
+    )
+    .fetch_one(&world.pool)
+    .await
+    .unwrap();
+    assert_eq!(told["adminGrants"].as_array().unwrap().len(), 2, "{told}");
+    let mia = operator.find("/acme/users", "username", "mia").await;
+    assert_eq!(mia["id"], json!(id));
+
+    let of = |name: &'static str| {
+        let world = &world;
+        async move {
+            let email = format!("{name}@example.test");
+            let browser = signs_in(world, &email, PASSWORD).await.unwrap();
+            Admin::of(world, &browser).await
+        }
+    };
+    let role = |id: Option<uuid::Uuid>| {
+        json!({ "roles": { "realm": [{ "name": "baker" }] },
+            "users": [{ "id": id, "username": "ada" }] })
+    };
+    let mia = of("mia").await;
+    let before = rows(&world).await;
+    assert_eq!(mia.import(&role(None)).await.status, 403);
+    let export = "/acme/partial-export";
+    let refused = mia.send(Method::POST, export, &Value::Null).await;
+    assert_eq!(refused.status, 403);
+    assert_eq!(rows(&world).await, before);
+
+    let zoe = of("zoe").await;
+    let id = uuid::Uuid::new_v4();
+    zoe.imported(&role(Some(id))).await;
+    let ada = zoe.find("/acme/users", "username", "ada").await;
+    assert_ne!(ada["id"], json!(id));
+    // Nor in another realm.
+    let other = signup(&world.app, "carl@example.test", "Other").await;
+    let slug = json!({ "slug": "other" });
+    let slug = other
+        .api
+        .put(world.app.url("/organizations/current/slug"))
+        .json(&slug);
+    assert_eq!(send(slug).await.status, 200);
+    let refused = zoe
+        .send(Method::POST, "/other/partialImport", &role(None))
+        .await;
+    assert!([403, 404].contains(&refused.status), "{}", refused.text);
+    world.done().await;
+}
+
+/// `realm` without what a new realm gets of its own: ids and dates. The
+/// secret of a provider does not come back, so there is none to mask.
+fn comparable(value: &Value) -> Value {
+    match value {
+        Value::Object(members) => {
+            let kept = members.iter().filter(|(name, _)| {
+                !matches!(
+                    name.as_str(),
+                    "id" | "internalId" | "containerId" | "createdTimestamp" | "clientSecret"
+                )
+            });
+            let kept: Map<String, Value> = kept
+                .map(|(name, value)| (name.clone(), comparable(value)))
+                .collect();
+            Value::Object(kept)
+        }
+        Value::Array(items) => {
+            let mut items: Vec<Value> = items.iter().map(comparable).collect();
+            items.sort_by_key(Value::to_string);
+            Value::Array(items)
+        }
+        other => other.clone(),
+    }
+}
+
+/// An export makes a realm whose export is the same, and has no secrets.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_comes_back_the_same() {
+    let Some(world) = world("pi_round_trip").await else {
+        return;
+    };
+    let admin = Admin::of(&world, &world.owner.api).await;
+    let mut all = items("one");
+    all["clients"].as_array_mut().unwrap().push(json!({
+        "clientId": "https://wiki.example.test/saml", "protocol": "saml",
+        "redirectUris": ["https://wiki.example.test/acs"],
+        "attributes": { "saml_assertion_consumer_url_post": "https://wiki.example.test/acs",
+            "saml.client.signature": "false" }
+    }));
+    all["roles"]["realm"].as_array_mut().unwrap().push(json!({
+        "name": "chief", "composites": { "realm": ["baker"], "client": { "shop": ["seller"],
+            "realm-management": ["view-users"] } }
+    }));
+    all["users"].as_array_mut().unwrap().push(json!({
+        "username": "service-account-shop", "serviceAccountClientId": "shop", "enabled": true,
+        "realmRoles": ["baker"], "clientRoles": { "realm-management": ["view-users"] },
+        "groups": ["/staff"]
+    }));
+    admin.imported(&all).await;
+    let export = admin.export("acme").await;
+    let text = export.to_string();
+    for secret in ["a-secret-of-the-shop", "web-secret", "hub-secret", "ada@"] {
+        assert!(!text.contains(secret), "{secret}");
+    }
+    let users = export["users"].as_array().unwrap();
+    assert_eq!(users.len(), 1, "service accounts only");
+    assert_eq!(users[0]["groups"], json!(["/staff"]));
+
+    let mut copy = export.clone();
+    copy["realm"] = json!("copy");
+    let created = admin.send(Method::POST, "", &copy).await;
+    assert_eq!(created.status, 201, "{}", created.text);
+    let mut again = admin.export("copy").await;
+    again["realm"] = json!("acme");
+    let (export, again) = (comparable(&export), comparable(&again));
+    for (field, value) in export.as_object().unwrap() {
+        assert_eq!(&again[field], value, "{field}");
+    }
+    assert_eq!(again, export);
+
+    // Without them, what is asked for only.
+    let path = "/acme/partial-export";
+    let least = admin.send(Method::POST, path, &Value::Null).await.body;
+    for field in ["clients", "roles", "groups", "users"] {
+        assert_eq!(least.get(field), None, "{field}");
+    }
+    assert!(least["clientScopes"].is_array());
+
+    // And into the realm it is of: all of it is there.
+    let skipped = admin.imported(&with("SKIP", export)).await;
+    assert_eq!(
+        (&skipped["added"], &skipped["overwritten"]),
+        (&json!(0), &json!(0))
+    );
+    world.done().await;
+}

@@ -46,6 +46,7 @@ mod events;
 mod groups;
 mod identity_providers;
 mod keys;
+mod partial;
 mod permissions;
 mod profile;
 mod realms;
@@ -106,6 +107,8 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             r,
             get(realms::get).put(realms::update).delete(realms::delete),
         )
+        .only(&format!("{r}/partialImport"), post(partial::import))
+        .only(&format!("{r}/partial-export"), post(partial::export))
         // realm sessions, attack detection, keys, events
         .only(
             &format!("{r}/sessions/{{session}}"),

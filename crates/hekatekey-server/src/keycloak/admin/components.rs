@@ -116,6 +116,44 @@ fn representation(stored: &StoredComponent, org_id: Uuid) -> Value {
     value
 }
 
+/// The realm's components as an export has them: by the type of their
+/// provider, each with its own under it.
+pub(super) async fn export(state: &HekatekeyState, realm: &Realm) -> KcResult<Map<String, Value>> {
+    let mut out = Map::new();
+    let Some(store) = &state.storage.directories else {
+        return Ok(out);
+    };
+    let all = store.components(realm.org_id).await?;
+    add_exported(&mut out, &all, None, realm.org_id);
+    Ok(out)
+}
+
+fn add_exported(
+    out: &mut Map<String, Value>,
+    all: &[StoredComponent],
+    parent: Option<&str>,
+    org_id: Uuid,
+) {
+    let own = |stored: &&StoredComponent| stored.component.parent_id.as_deref() == parent;
+    for stored in all.iter().filter(own) {
+        let mut shown = representation(stored, org_id);
+        if let Some(shown) = shown.as_object_mut() {
+            shown.remove("parentId");
+            shown.remove("providerType");
+            let mut under = Map::new();
+            if parent.is_none() {
+                add_exported(&mut under, all, Some(&stored.component.id), org_id);
+            }
+            shown.insert("subComponents".into(), Value::Object(under));
+        }
+        let kind = stored.component.provider_type.clone();
+        let of_kind = out.entry(kind).or_insert_with(|| json!([]));
+        if let Some(of_kind) = of_kind.as_array_mut() {
+            of_kind.push(shown);
+        }
+    }
+}
+
 /// The directory `component` would be with `mappers`, or why not. A stored
 /// password does not have to be opened for that.
 fn check(

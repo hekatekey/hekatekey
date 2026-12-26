@@ -9,11 +9,12 @@
 //! - A refusal names items and fields, never their values: a representation
 //!   carries secrets and password hashes.
 //!
-//! `hekatekey import` is lenient instead ([`crate::keycloak_import`]): it
+//! `hekatekey import-keycloak` is lenient instead ([`crate::keycloak_import`]): it
 //! writes what it can and reports the rest.
 
 mod limits;
 mod not_supported;
+pub mod partial;
 mod providers;
 mod roles;
 mod stock;
@@ -35,6 +36,7 @@ use crate::keycloak_import::{
 use crate::keycloak_realm;
 use crate::keycloak_representation::client::{self, ClientParts};
 use crate::keycloak_representation::{flag, profile, scope, string, type_fields, Kind, Refusal};
+use crate::keycloak_storage::service_account_username;
 use crate::ldap::component::STORAGE_PROVIDER;
 use crate::oauth_client::{validate_metadata, ClientMetadata, RegistrationPolicy};
 use crate::saml::keycloak as saml_client;
@@ -46,8 +48,8 @@ use stock::Stock;
 const MAX_TOLD: usize = 200;
 const MAX_TOLD_LENGTH: usize = 160;
 
-const USER_PROFILE_PROVIDER: &str = "org.keycloak.userprofile.UserProfileProvider";
-const USER_PROFILE_CONFIG: &str = "kc.user.profile.config";
+pub const USER_PROFILE_PROVIDER: &str = "org.keycloak.userprofile.UserProfileProvider";
+pub const USER_PROFILE_CONFIG: &str = "kc.user.profile.config";
 
 /// A client scope to create.
 #[derive(Clone, Debug, PartialEq)]
@@ -236,34 +238,16 @@ struct Reader<'a> {
     /// The clients with a service account.
     accounts: BTreeSet<String>,
     roles: BTreeMap<roles::RoleKey, usize>,
+    /// Those the realm has already.
+    known_roles: BTreeSet<roles::RoleKey>,
     groups: BTreeSet<String>,
 }
 
 /// Read what `body`, the representation of a new realm, holds. Its own
 /// fields have their types already ([`type_fields`]).
 pub fn read(body: &Map<String, Value>, rules: Rules<'_>) -> Result<Contents, Refused> {
-    let mut refused = Refused::default();
-    limits::check(body, &mut refused);
-    if !refused.is_empty() {
-        return Err(refused);
-    }
-    let mut body = body.clone();
-    type_items(&mut body, &mut refused);
-    if !refused.is_empty() {
-        return Err(refused);
-    }
-    let mut reader = Reader {
-        body: &body,
-        rules,
-        stock: Stock::of(rules.realm),
-        contents: Contents::default(),
-        refused,
-        scopes: BTreeMap::new(),
-        clients: BTreeSet::new(),
-        accounts: BTreeSet::new(),
-        roles: BTreeMap::new(),
-        groups: BTreeSet::new(),
-    };
+    let body = counted_and_typed(body)?;
+    let mut reader = Reader::new(&body, rules, Refused::default());
     reader.realm();
     reader.scopes();
     reader.clients();
@@ -276,6 +260,23 @@ pub fn read(body: &Map<String, Value>, rules: Rules<'_>) -> Result<Contents, Ref
         Ok(reader.contents)
     } else {
         Err(reader.refused)
+    }
+}
+
+/// `body`, when it holds no more than it may, with the switches and numbers
+/// of its items what they are.
+fn counted_and_typed(body: &Map<String, Value>) -> Result<Map<String, Value>, Refused> {
+    let mut refused = Refused::default();
+    limits::check(body, &mut refused);
+    if !refused.is_empty() {
+        return Err(refused);
+    }
+    let mut body = body.clone();
+    type_items(&mut body, &mut refused);
+    if refused.is_empty() {
+        Ok(body)
+    } else {
+        Err(refused)
     }
 }
 
@@ -315,6 +316,24 @@ fn type_items(body: &mut Map<String, Value>, refused: &mut Refused) {
     for (client, items) in clients.into_iter().flatten() {
         let what = format!("roles of {client}");
         typed(Kind::Role, &what, "name", items, refused);
+    }
+}
+
+impl<'a> Reader<'a> {
+    fn new(body: &'a Map<String, Value>, rules: Rules<'a>, refused: Refused) -> Self {
+        Reader {
+            body,
+            rules,
+            stock: Stock::of(rules.realm),
+            contents: Contents::default(),
+            refused,
+            scopes: BTreeMap::new(),
+            clients: BTreeSet::new(),
+            accounts: BTreeSet::new(),
+            roles: BTreeMap::new(),
+            known_roles: BTreeSet::new(),
+            groups: BTreeSet::new(),
+        }
     }
 }
 
@@ -425,7 +444,7 @@ impl Reader<'_> {
             } else if kind == STORAGE_PROVIDER {
                 refused.unsupported(
                     "components",
-                    "user federation (create it at components, or use `hekatekey import`)",
+                    "user federation (create it at components, or use `hekatekey import-keycloak`)",
                 );
             } else {
                 refused.unsupported("components", &format!("providers of {kind}"));
@@ -529,7 +548,13 @@ impl Reader<'_> {
         let whole = Value::Object(body.clone());
         let name = string(body, "name").unwrap_or_default().to_string();
         let subject = format!("clientScopes {name}");
-        match self.stock.scope(&name, &whole) {
+        // As `partial-export` writes the ones a realm starts with here.
+        let own = scope::parse(body.clone()).is_ok_and(|(name, representation)| {
+            let mut own = scope::builtins().into_iter();
+            own.any(|own| own.name == name && own.representation == representation)
+        });
+        let stock = self.stock.scope(&name, &whole).filter(|_| !own);
+        match stock {
             None => {
                 let known = ["name", "description", "protocol", "attributes"];
                 let class = "ClientScopeRepresentation";

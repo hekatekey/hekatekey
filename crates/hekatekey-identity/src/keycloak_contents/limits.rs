@@ -119,7 +119,7 @@ pub(super) fn check(body: &Map<String, Value>, refused: &mut Refused) {
         ),
     ] {
         if count > most {
-            let message = format!("more than {most} {what}: use `hekatekey import`");
+            let message = format!("more than {most} {what}: use `hekatekey import-keycloak`");
             refused.invalid("realm", &message);
         }
     }

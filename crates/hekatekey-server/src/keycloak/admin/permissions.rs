@@ -76,6 +76,8 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         "" => Need::Each(&[&[ManageRealm]]),
         "/keys" => Need::Each(&[READ_REALM]),
         "/push-revocation" => Need::Each(&[&[ManageRealm]]),
+        // The handlers ask for the whole realm (`Admin::check_everything`).
+        "/partialImport" | "/partial-export" => Need::Each(&[&[ManageRealm]]),
         "/sessions/{session}" | "/logout-all" => Need::Each(&[&[ManageUsers]]),
         "/attack-detection/brute-force/users" | "/attack-detection/brute-force/users/{id}" => {
             either(&[READ_USERS], &[&[ManageUsers]])

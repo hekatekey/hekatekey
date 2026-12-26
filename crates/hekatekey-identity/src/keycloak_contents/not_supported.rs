@@ -304,7 +304,7 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
         Of::User,
         "federationLink",
         holds,
-        "users of a directory: `hekatekey import` takes them",
+        "users of a directory: `hekatekey import-keycloak` takes them",
     ),
     (
         Of::User,

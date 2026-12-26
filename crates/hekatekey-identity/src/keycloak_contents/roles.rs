@@ -57,9 +57,9 @@ impl Reader<'_> {
         }
     }
 
-    fn role_index(&self, client: Option<&str>, name: &str) -> Option<usize> {
+    fn has_role(&self, client: Option<&str>, name: &str) -> bool {
         let key = (client.map(str::to_string), name.to_string());
-        self.roles.get(&key).copied()
+        self.roles.contains_key(&key) || self.known_roles.contains(&key)
     }
 
     /// Plan `role`; its place.
@@ -121,7 +121,7 @@ impl Reader<'_> {
         let class = "RoleRepresentation";
         self.fields(Of::Role, class, &subject, body, &known, &["id"]);
         let membership = client.is_none() && role::membership(&name).is_some();
-        if membership || self.role_index(client, &name).is_some() {
+        if membership || self.has_role(client, &name) {
             self.refused
                 .conflict(&subject, "a role with this name already exists");
             return None;
@@ -188,17 +188,17 @@ impl Reader<'_> {
         if client == Some(REALM_MANAGEMENT) && AdminRole::ALL.iter().any(|r| r.name() == name) {
             return true;
         }
-        if self.role_index(client, name).is_some() {
+        if client.is_none() && role::membership(name).is_some() {
+            let message = format!("{shown} is a membership role: give it at role-mappings");
+            self.refused.unsupported(subject, &message);
+            return false;
+        }
+        if self.has_role(client, name) {
             return true;
         }
         if self.stock.has_role(client, name) {
             let collection = subject.split(' ').next().unwrap_or(subject);
             self.left_out(format!("{collection}: {shown}"));
-            return false;
-        }
-        if client.is_none() && role::membership(name).is_some() {
-            let message = format!("{shown} is a membership role: give it at role-mappings");
-            self.refused.unsupported(subject, &message);
             return false;
         }
         if client.is_some_and(|client| !self.clients.contains(client)) {

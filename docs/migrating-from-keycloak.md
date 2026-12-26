@@ -96,7 +96,7 @@ errors, nothing was written), `1` any other failure.
 
 `POST /admin/realms` of the Admin REST API takes the same export, for a
 platform operator and a realm that does not exist yet. It differs from
-`hekatekey import` in this:
+`hekatekey import-keycloak` in this:
 
 - **All or nothing.** Every item is one its own endpoint would create, or the
   request is refused with the first 50 items that are not: `400` for what is
@@ -127,7 +127,38 @@ platform operator and a realm that does not exist yet. It differs from
   (role mappings, composites, groups of users, client scopes of clients) and
   credentials, 200 clients, identity providers and passwords in clear
   together, and 20 seconds to prepare those. Beyond them, use
-  `hekatekey import`.
+  `hekatekey import-keycloak`.
+
+## Parts of a realm over HTTP
+
+`POST /admin/realms/{realm}/partialImport` adds users, groups, clients, roles
+and identity providers to a realm that exists, under the same rules and limits
+and all or nothing. `ifResourceExists` says what to do with one that is there:
+`FAIL` (the default) answers `409`, `SKIP` leaves it as it is, `OVERWRITE`
+deletes it and creates the one of the file. As in Keycloak, what others had of
+the one deleted (its role mappings, its members, its sessions) is gone. The
+answer is Keycloak's: what was added, skipped and overwritten, with ids.
+
+- Both endpoints here are for an administrator of the whole realm
+  (`realm-admin`, an owner or a platform operator). `manage-realm` alone is
+  not enough, unlike in Keycloak.
+- A user is replaced only when the account belongs to this realm alone and is a
+  plain member: not an owner or administrator of the organization, not a member
+  of another one, not a platform operator, not disabled by one, not from a
+  directory and not the sponsor of an agent.
+- A service account is imported with its client, and replaced with it.
+- The ids of the file are kept for a platform operator, or when it is the id of
+  the user replaced. Otherwise the user gets a new one.
+- Other fields of the file are left out, and named in the audit event
+  `organization_updated` and in the log.
+
+`POST /admin/realms/{realm}/partial-export` answers with the realm, its client
+scopes, identity providers, directories and user profile; with
+`exportClients=true` its clients and their service accounts, and with
+`exportGroupsAndRoles=true` its groups and roles. Secrets are masked and there
+are no users in it. `POST /admin/realms` takes it back, unless the realm has a
+directory: add that at `/components`, with its password. A client whose secret
+is masked gets a new one.
 
 ## Client ids
 

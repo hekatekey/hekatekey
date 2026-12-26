@@ -44,6 +44,7 @@ use crate::browser_headers::BrowserHeaders;
 use crate::brute_force::{self, BruteForce};
 use crate::credential::{MAX_HASH_BYTES, MAX_PBKDF2_ITERATIONS};
 use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
+use crate::keycloak_contents::partial::ResourceType;
 use crate::keycloak_contents::{NewScope, ScopeNames};
 use crate::keycloak_realm;
 use crate::keycloak_representation::client::kept_fields;
@@ -111,10 +112,15 @@ pub struct ImportSummary {
     /// Findings only the database could tell (validation, existing data).
     pub findings: Vec<Finding>,
     pub dry_run: bool,
-    /// Who holds a role that administers a new realm, and through what.
+    /// Who holds a role that administers the realm since this import, and
+    /// through what. Only of a new realm or a partial import.
     pub admin_grants: Vec<AdminGrant>,
-    /// Nothing was written: `findings` says what stands in the way of the
-    /// realm [`ImportRun::new_realm`] asks for.
+    /// The ids a partial import gave what it wrote, by name (a group's path,
+    /// `clientId-->role` for the role of a client).
+    #[serde(skip)]
+    pub written: BTreeMap<(ResourceType, String), Uuid>,
+    /// Nothing was written: `findings` says what stands in the way of what
+    /// [`ImportRun::new_realm`] or [`ImportRun::partial`] asks for.
     pub refused: bool,
 }
 
@@ -159,6 +165,35 @@ pub struct ImportRun {
     /// the plan: whatever cannot be written as planned stops the import
     /// ([`ImportSummary::refused`]).
     pub new_realm: Option<NewRealm>,
+    /// The plan adds to a realm that is there: nothing of it is changed but
+    /// what [`PartialRun::replaced`] names, and what cannot be written as
+    /// planned stops the import, as for a new one.
+    pub partial: Option<PartialRun>,
+}
+
+/// An import into a realm that is there already.
+#[derive(Clone, Debug)]
+pub struct PartialRun {
+    pub org_id: Uuid,
+    /// The administrator who asks for it.
+    pub actor: Option<Uuid>,
+    pub replaced: Replaced,
+}
+
+/// What an import deletes before it writes, by id: what it writes takes its
+/// place.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Replaced {
+    /// Hekatekey `client_id`s.
+    pub clients: Vec<String>,
+    pub saml_clients: Vec<Uuid>,
+    /// Roles of clients that stay, and of the realm.
+    pub roles: Vec<Uuid>,
+    /// Each with the groups under it.
+    pub groups: Vec<Uuid>,
+    /// Accounts of the realm's own, never one it shares.
+    pub users: Vec<Uuid>,
+    pub providers: Vec<Uuid>,
 }
 
 /// What a realm the Admin API creates has besides its contents.

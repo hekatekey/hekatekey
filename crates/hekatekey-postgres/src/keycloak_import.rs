@@ -19,6 +19,8 @@
 //!   SCIM or the Admin API gave the same user name): it joins the
 //!   organization, but its password, MFA and profile are left alone.
 
+mod partial;
+
 use std::collections::BTreeMap;
 
 use chrono::Utc;
@@ -100,15 +102,13 @@ pub async fn import(
             message: "the import is blocked by the errors in its report".to_string(),
         });
     }
+    if let Some(into) = &run.partial {
+        return partial::import(pool, plan, policy, run, into).await;
+    }
     // Before the transaction: a hash is slow on purpose.
     let hashes = secret_hashes(plan).await?;
     let mut tx = pool.begin().await.map_err(db_err)?;
-    // One import of a realm at a time.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('hekatekey-keycloak-import:' || $1))")
-        .bind(&plan.slug)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
+    lock_import(&mut tx, &plan.slug).await?;
     let mut summary = ImportSummary {
         dry_run: run.dry_run,
         ..ImportSummary::default()
@@ -245,13 +245,8 @@ pub async fn import(
             );
         }
     }
-    // In one order in every import, as each locks the accounts it finds; and
-    // who has an email before who only goes by it.
     let mut users: Vec<&PlannedUser> = plan.users.iter().collect();
-    users.sort_by_cached_key(|user| {
-        let email = user.email.as_deref().map(str::to_lowercase);
-        (email.is_none(), email, &user.username)
-    });
+    users.sort_by_cached_key(|user| write_order(user));
     for user in users {
         write_user(
             &mut tx,
@@ -322,17 +317,36 @@ pub async fn import(
         summary.admin_grants = admin_grants(&mut tx, org_id).await?;
     }
     // A new realm is as it was asked for, or there is none.
-    summary.refused = run.new_realm.is_some()
-        && summary
-            .findings
-            .iter()
-            .any(|f| f.severity != Severity::Info);
+    summary.refused = run.new_realm.is_some() && stands_in_the_way(&summary);
     if run.dry_run || summary.refused {
         tx.rollback().await.map_err(db_err)?;
     } else {
         tx.commit().await.map_err(db_err)?;
     }
     Ok(summary)
+}
+
+/// One import of a realm at a time.
+async fn lock_import(tx: &mut Transaction<'_, Postgres>, slug: &str) -> Result<(), Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('hekatekey-keycloak-import:' || $1))")
+        .bind(slug)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+/// Users in one order in every import, as each locks the accounts it finds;
+/// and who has an email before who only goes by it.
+fn write_order(user: &PlannedUser) -> (bool, Option<String>, String) {
+    let email = user.email.as_deref().map(str::to_lowercase);
+    (email.is_none(), email, user.username.clone())
+}
+
+/// Whether anything was not written as it was planned.
+fn stands_in_the_way(summary: &ImportSummary) -> bool {
+    let mut findings = summary.findings.iter();
+    findings.any(|finding| finding.severity != Severity::Info)
 }
 
 /// Whoever a role of `realm-management` was mapped to in `org_id`, itself or
@@ -891,6 +905,7 @@ async fn write_saml_key(
     Ok(())
 }
 
+/// Write one user; the account's id, unless they were passed over.
 async fn write_user(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
@@ -899,7 +914,7 @@ async fn write_user(
     roles: &RoleIds,
     clients: &BTreeMap<&str, String>,
     summary: &mut ImportSummary,
-) -> Result<(), Error> {
+) -> Result<Option<Uuid>, Error> {
     let subject = format!("user:{}", user.username);
     let key = user_name_key(&user.username)
         .ok_or_else(|| Error::bad_request(format!("{subject}: blank username")))?;
@@ -935,7 +950,7 @@ async fn write_user(
                  may be two people, so nothing of the member was changed"
                     .into(),
             );
-            return Ok(());
+            return Ok(None);
         }
     }
     // The name and the email must be free, or this user's already.
@@ -950,7 +965,7 @@ async fn write_user(
                 subject,
                 "another member has its user name or its email".to_string(),
             );
-            return Ok(());
+            return Ok(None);
         }
     }
     // What a directory says of an email holds in the organization, not for
@@ -1163,7 +1178,7 @@ async fn write_user(
     // Only an account made for it now: a directory never gets one that was
     // there before.
     let Some(entry) = user.directory.as_ref().filter(|_| created) else {
-        return Ok(());
+        return Ok(Some(user_id));
     };
     let groups = entry.groups.iter();
     let link = Link {
@@ -1193,7 +1208,7 @@ async fn write_user(
             "another user comes from the same directory entry: imported without a password".into(),
         );
     }
-    Ok(())
+    Ok(Some(user_id))
 }
 
 /// The user's SCIM attributes.

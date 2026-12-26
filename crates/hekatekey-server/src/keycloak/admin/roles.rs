@@ -131,6 +131,27 @@ async fn stored_roles(
         .map_err(db("listing roles"))
 }
 
+/// Every role of the realm by name and the `clientId` it is of, the
+/// membership roles among them.
+pub(super) async fn all_named(
+    state: &HekatekeyState,
+    realm: &Realm,
+    ids: &ClientIds,
+) -> KcResult<BTreeMap<(Option<String>, String), Uuid>> {
+    let membership = role::MEMBERSHIP.into_iter();
+    let mut named: BTreeMap<_, _> = membership
+        .map(|role| {
+            let id = built_in_id(realm.org_id, role);
+            ((None, role.as_str().to_string()), id)
+        })
+        .collect();
+    for role in all_stored(state, realm.org_id).await? {
+        let client = role.client_id.as_deref().map(|id| ids.of(id).to_string());
+        named.insert((client, role.name), role.role_id);
+    }
+    Ok(named)
+}
+
 async fn all_stored(state: &HekatekeyState, org_id: Uuid) -> KcResult<Vec<RoleRow>> {
     state
         .keycloak()
