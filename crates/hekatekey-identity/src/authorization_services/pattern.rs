@@ -73,6 +73,7 @@ impl Kept {
             }
         }
         self.bytes += size;
+        self.now += 1;
         self.patterns.insert(pattern.to_string(), (new, self.now));
     }
 }
