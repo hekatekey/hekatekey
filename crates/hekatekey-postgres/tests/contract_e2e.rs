@@ -6,6 +6,9 @@ use std::str::FromStr;
 use hekatekey_identity::storage::Storage;
 use hekatekey_storage_contract::broker::BrokerStores;
 use hekatekey_storage_contract::configuration::ConfigurationStores;
+use hekatekey_storage_contract::installation::{InstallationStores, OperatorStores};
+use hekatekey_storage_contract::logout::LogoutStores;
+use hekatekey_storage_contract::pages::PagesStores;
 use hekatekey_storage_contract::saml::SamlStores;
 use hekatekey_storage_contract::{DirectoryStores, MemberNameStores, Stores};
 use sqlx::postgres::PgConnectOptions;
@@ -108,11 +111,53 @@ async fn open_configuration() -> Option<(ConfigurationStores, TestDb)> {
     Some((stores, db))
 }
 
+async fn open_installation() -> Option<(InstallationStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let stores = InstallationStores {
+        installer: storage.installer,
+        seal: storage.seal,
+        settings: storage.settings,
+        orgs: storage.orgs,
+        credentials: storage.credentials,
+    };
+    Some((stores, db))
+}
+
+async fn open_operator() -> Option<(OperatorStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let stores = OperatorStores {
+        installer: storage.installer,
+        orgs: storage.orgs,
+        admin: storage.admin,
+    };
+    Some((stores, db))
+}
+
+async fn open_logout() -> Option<(LogoutStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let stores = LogoutStores {
+        orgs: storage.orgs,
+        sessions: storage.sessions,
+        refresh_tokens: storage.refresh_tokens,
+        logout: storage.logout,
+    };
+    Some((stores, db))
+}
+
+async fn open_pages() -> Option<(PagesStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    Some((PagesStores { ui: storage.ui }, db))
+}
+
 hekatekey_storage_contract::identity_contract!(open);
 hekatekey_storage_contract::configuration_contract!(open_configuration);
 hekatekey_storage_contract::member_name_contract!(open_member_names);
 hekatekey_storage_contract::directory_contract!(open_directories);
+hekatekey_storage_contract::installation_contract!(open_installation);
 hekatekey_storage_contract::keycloak_contract!(open);
+hekatekey_storage_contract::logout_contract!(open_logout);
+hekatekey_storage_contract::operator_contract!(open_operator);
+hekatekey_storage_contract::pages_contract!(open_pages);
 hekatekey_storage_contract::saml_contract!(open_saml);
 hekatekey_storage_contract::broker_contract!(open_broker);
 
