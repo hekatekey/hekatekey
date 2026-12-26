@@ -1,8 +1,9 @@
 //! The Keycloak Admin REST API, so automation written for Keycloak — the
 //! `@keycloak/keycloak-admin-client` library, python-keycloak's
-//! `KeycloakAdmin`, the `keycloak/keycloak` Terraform provider — manages
-//! Hekatekey unchanged. `interop/keycloak-admin/README.md` has the full mapping and
-//! what is out of scope.
+//! `KeycloakAdmin`, the `keycloak/keycloak` Terraform provider — can manage
+//! Hekatekey. It is a part of Keycloak's API: `docs/keycloak-parity/admin-api.md`
+//! says route by route what works, and `interop/keycloak-admin/README.md` has
+//! the mapping the interop suite exercises.
 //!
 //! **Realms are organizations.** A realm's name is the organization's slug
 //! (or its id, while it has none). `master` is the platform itself: only

@@ -30,13 +30,25 @@ fn credential_id(user_id: Uuid, kind: &str) -> Uuid {
     )
 }
 
-/// The password hash's algorithm, from its PHC string.
-fn algorithm(hash: &str) -> &'static str {
-    match hash.split('$').nth(1) {
-        Some(id) if id.starts_with("argon2") => "argon2",
-        Some(id) if id.starts_with("pbkdf2") => "pbkdf2-sha256",
-        Some("2a" | "2b" | "2y") => "bcrypt",
-        _ => "unknown",
+/// The password hash's algorithm by Keycloak's name and its iterations
+/// (`-1` where the algorithm has none to tell), from its PHC string.
+fn algorithm(hash: &str) -> (&str, i64) {
+    let mut parts = hash.split('$').skip(1);
+    let id = parts.next().unwrap_or_default();
+    let mut cost = |name: &str| {
+        parts
+            .next()
+            .into_iter()
+            .flat_map(|params| params.split(','))
+            .find_map(|param| param.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+            .unwrap_or(-1)
+    };
+    match id {
+        "pbkdf2-sha1" | "pbkdf2" => ("pbkdf2", cost("i")),
+        "pbkdf2-sha256" | "pbkdf2-sha512" => (id, cost("i")),
+        "2a" | "2b" | "2y" => ("bcrypt", -1),
+        _ if id.starts_with("argon2") => ("argon2", -1),
+        _ => ("unknown", -1),
     }
 }
 
@@ -60,13 +72,14 @@ async fn stored(state: &HekatekeyState, user_id: Uuid) -> KcResult<Stored> {
 fn representations(user_id: Uuid, stored: &Stored) -> Vec<Value> {
     let mut out = Vec::new();
     if let Some((hash, at)) = &stored.password {
+        let (algorithm, iterations) = algorithm(hash);
         out.push(json!({
             "id": credential_id(user_id, "password"),
             "type": "password",
             "createdDate": millis(*at),
             "credentialData": json!({
-                "hashIterations": -1,
-                "algorithm": algorithm(hash),
+                "hashIterations": iterations,
+                "algorithm": algorithm,
                 "additionalParameters": {}
             }).to_string(),
             "priority": 10
@@ -143,4 +156,32 @@ pub(super) async fn delete(
     }
     tracing::info!(org_id = %realm.org_id, user_id = %user.user_id, kind, actor = %admin.principal.audit_id(), "keycloak admin: credential removed");
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::algorithm;
+
+    #[test]
+    fn a_hash_is_described_as_it_is_stored() {
+        for (hash, expected) in [
+            (
+                "$pbkdf2-sha512$i=210000,l=64$c2FsdA$aGFzaA",
+                ("pbkdf2-sha512", 210_000),
+            ),
+            (
+                "$pbkdf2-sha256$i=27500$c2FsdA$aGFzaA",
+                ("pbkdf2-sha256", 27_500),
+            ),
+            ("$pbkdf2-sha1$i=20000$c2FsdA$aGFzaA", ("pbkdf2", 20_000)),
+            (
+                "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA",
+                ("argon2", -1),
+            ),
+            ("$2b$12$abcdefghijklmnopqrstuv", ("bcrypt", -1)),
+            ("", ("unknown", -1)),
+        ] {
+            assert_eq!(algorithm(hash), expected, "{hash}");
+        }
+    }
 }

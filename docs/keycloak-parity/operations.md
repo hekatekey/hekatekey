@@ -190,7 +190,7 @@ Part of the [Keycloak parity matrix](../keycloak-parity.md), which has the legen
 | Status | Pri | Effort | Feature | What is missing | Keycloak | Hekatekey |
 |---|---|---|---|---|---|---|
 | missing | P2 | S | Welcome page / with first administrator creation, robots.txt | GET / answers 404 instead of a page or a redirect to /console, and there is no first administrator creation in the browser. | services/src/main/java/org/keycloak/services/resources/WelcomeResource.java:75 | crates/hekatekey-server/src/lib.rs:500 ; searched: route("/" |
-| partial | P2 | S | GET /admin/serverinfo content (providers, themes, features, memory, uptime, password policies, enums) | Only the version is real; uptime is fixed at zero and every list (identity providers, mappers, policies, algorithms) is empty, so tools that discover options find none. | services/src/main/java/org/keycloak/services/resources/admin/info/ServerInfoAdminResource.java:104 | crates/hekatekey-server/src/keycloak/admin/mod.rs:694 |
+| partial | P2 | S | GET /admin/serverinfo content (providers, themes, features, memory, uptime, password policies, enums) | Only the version is filled in, and it is the constant 26.0.0; uptime is fixed at zero and every list (identity providers, mappers, policies, algorithms) is empty, so tools that discover options find none. | services/src/main/java/org/keycloak/services/resources/admin/info/ServerInfoAdminResource.java:104 | crates/hekatekey-server/src/keycloak/admin/mod.rs:694 |
 | different | P2 | S | Theme resources /resources/{version}/... and localization messages /resources/{realm}/{themeType}/{locale} | Assets are under /ui/assets; pages that link Keycloak theme resources must be ported. | services/src/main/java/org/keycloak/services/resources/ThemeResource.java:71 | crates/hekatekey-server/src/ui/assets.rs:1 |
 
 ## CLI: server
@@ -348,7 +348,8 @@ Part of the [Keycloak parity matrix](../keycloak-parity.md), which has the legen
 | partial | P2 | M | SAML adapters for WildFly and EAP (adapters/saml: core, core-public, wildfly, wildfly-elytron; adapters/spi) | The identity provider side works with standard service providers, but no adapter was tested, and the admin URL push (k_logout, k_push_not_before) and installation snippets are missing. | adapters/saml/pom.xml:1 | crates/hekatekey-server/src/saml/idp_routes.rs:1 |
 | different | P2 | S | ui-shared, themes-vendor, create-keycloak-theme (building consoles and themes) | Not applicable: template overrides and the headless API instead of React themes. | js/libs/ui-shared/src/main.ts:1 | docs/ui-customization.md:1 |
 | implemented | — | — | keycloak-js (own repository since 26.2; used by js/apps) | Tested against its own source (browser flows, iframe, third-party cookie check). | js/apps/admin-ui/package.json:104 | crates/hekatekey-server/tests/keycloak_js_e2e.rs:1 |
-| implemented | — | — | Node.js adapter, Spring, Quarkus, python-keycloak, Terraform provider compatibility | python-keycloak and the Terraform provider run in the interop suites; Spring and Quarkus are not in them. | docs/guides/securing-apps/overview.adoc:1 | interop/keycloak/README.md:1 ; interop/keycloak-admin/README.md:13 |
+| implemented | — | — | python-keycloak and Terraform provider compatibility | Both run in the interop suites. | docs/guides/securing-apps/overview.adoc:1 | interop/keycloak/README.md:1 ; interop/keycloak-admin/README.md:13 |
+| partial | P1 | M | Node.js adapter, Spring and Quarkus compatibility | Not in the interop suites, so not verified; the Node test there uses openid-client and the logic of keycloak-js. | docs/guides/securing-apps/overview.adoc:1 | interop/keycloak/README.md:1 ; interop/keycloak-admin/README.md:13 |
 
 ## Documentation
 

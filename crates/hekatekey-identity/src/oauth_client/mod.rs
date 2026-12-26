@@ -370,7 +370,8 @@ pub struct ClientMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_pushed_authorization_requests: Option<bool>,
     /// JARM §3: the JWS algorithm of this client's JWT-secured
-    /// authorization responses (default RS256; ES256 under a FAPI profile).
+    /// authorization responses (default: the deployment's response signing
+    /// algorithm; PS256 under a FAPI profile).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization_signed_response_alg: Option<String>,
     /// JARM §3: encryption of authorization responses (not supported:
@@ -388,7 +389,7 @@ pub struct ClientMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_mtls_endpoint_aliases: Option<bool>,
     /// RFC 9701 §6: the JWS algorithm of this client's JWT introspection
-    /// responses (default RS256).
+    /// responses (default: the deployment's response signing algorithm).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub introspection_signed_response_alg: Option<String>,
     /// RFC 9701 §6: encryption of introspection responses (not supported:

@@ -1,4 +1,4 @@
-# HekateKey (`hekatekey.dev` · currently `hekatekey` v0.2.0 on crates.io)
+# HekateKey (`hekatekey.dev` · currently `hekatekey` v0.2.1 on crates.io)
 
 > Open-source identity, delegation, and kill-switch server for AI agents, MCP clients, and regulated APIs — one Apache-2.0 Rust binary over PostgreSQL, post-quantum by default.
 
@@ -10,7 +10,7 @@
 - OpenAPI 3.1: https://hekatekey.dev/openapi.json
 - Repository: https://github.com/hekatekey/hekatekey
 - Crates.io: https://crates.io/crates/hekatekey
-- Container Image (multi-arch): `ghcr.io/hekatekey/hekatekey:0.2.0`
+- Container Image (multi-arch): `ghcr.io/hekatekey/hekatekey:0.2.1`
 
 ## AI Agent Authentication & Governance (First-Class Principals)
 - **Human sponsor accountability (`sponsor_user_id`):** Every agent belongs to an active organization member. Disabling or offboarding the sponsor (including via SCIM 2.0) immediately causes agent token requests to fail with `401 invalid_client`.
@@ -23,5 +23,5 @@
 - **OIDF conformance suite, 882 runs on 2026-12-25 (296 passed, 550 warnings, 532 of them only because the suite does not know ML-DSA keys yet, 26 for manual review, 10 skipped, 0 failed; not a certification):** OIDC Core, Logout, FAPI 2.0 Security Profile & Message Signing, CIBA, and Shared Signals (SSF 1.0 / CAEP / RISC).
 - **Modern human auth included:** WebAuthn Passkeys (on `aws-lc-rs`), encrypted TOTP at rest, per-org OIDC identity brokering (Google, Entra ID, Okta), SCIM 2.0, Zero-JS hosted UI, embedded `/console`, Prometheus `/metrics`, Helm chart.
 - **Post-quantum by default (NIST FIPS 203 & 204):** TLS 1.3 `X25519MLKEM768`, native `ML-DSA-65`/`ML-DSA-87` (`kty: "AKP"`) JWTs, and a hybrid `ML-KEM-768` key provider for library users — unified on constant-time `aws-lc-rs` with CI-enforced zero `ring`, `rsa 0.9`, or `p256`.
-- **Offline Resource SDKs:** `hekatekey-resource` (Rust / Axum: offline `ES256`, `ML-DSA-65`, `ML-DSA-87`, DPoP, mTLS, `act` chains, RFC 9728 metadata, and optional RFC 7662 introspection) and `@hekatekey/resource` (zero-dependency TypeScript / WebCrypto: `ES256`/`ES384`/`RS256`/`PS256`/`EdDSA`, DPoP, mTLS, `act` chains, and RFC 7638 AKP thumbprints).
+- **Offline Resource SDK:** `hekatekey-resource` (Rust / Axum: offline `ES256`, `ML-DSA-65`, `ML-DSA-87`, DPoP, mTLS, `act` chains, RFC 9728 metadata, and optional RFC 7662 introspection).
 - **Enterprise & Design Partners:** Private direct founder contact at `admin@hekatekey.dev`.
