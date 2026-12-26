@@ -61,6 +61,19 @@ pub struct NewSamlSigningKey {
     pub created_at: DateTime<Utc>,
 }
 
+/// The key one organization signs with instead of the deployment's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RealmSamlKey {
+    pub kid: String,
+    pub certificate_pem: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// What a SAML signing key's private half is sealed as.
+pub fn seal_label(kid: &str) -> String {
+    format!("saml-signing-key:{kid}")
+}
+
 /// Generate a 2048-bit RSA key and its self-signed certificate.
 pub fn generate_saml_signing_key(now: DateTime<Utc>) -> Result<GeneratedSamlKey, Error> {
     let alg = SigningAlgorithm::Rs256;

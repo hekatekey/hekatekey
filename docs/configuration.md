@@ -220,6 +220,9 @@ holds at once for sessions and refresh tokens that are already running, and a
 session that was to be remembered ends when its organization stops allowing it.
 A longer one is for the next sign-in.
 
+A session that runs out tells no client: that is no logout. Signing out of it, or
+signing in again in its place, still reaches the clients it signed the user in to.
+
 A session that enters another organization counts that organization's lifetime
 from when the person signed in: once it is over, they sign in again.
 
@@ -396,6 +399,13 @@ Each change is an audit event of the administrator's organization:
 `saml_signing_key_retired`. For a key that must stop signing now, take the three
 steps in a row; Service Providers refuse sign-ins until they have the new
 certificate.
+
+A realm imported from Keycloak with `--unseal-passphrase-file` has a key of its
+own, and the steps above do not change what it signs with. Its metadata has the
+certificate of that key first and the deployment's after it. When every Service
+Provider of the organization trusts the deployment's certificate, an owner or
+administrator gives the imported key up with
+`DELETE /organizations/current/saml/signing-key`; `GET` shows its certificate.
 
 In the other direction, a SAML identity provider of an organization
 (`/organizations/current/saml/providers`) has a list of certificates,

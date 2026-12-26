@@ -1,5 +1,6 @@
 //! `/admin/realms/{realm}/clients`: the organization's OAuth clients as
-//! Keycloak ClientRepresentations.
+//! Keycloak ClientRepresentations, with its SAML clients
+//! ([`super::saml_clients`]) among them.
 //!
 //! Every client has a Hekatekey id (`wsc_…`, derived from the realm and the
 //! `clientId` as the importer derives it) and its Keycloak `clientId`,
@@ -38,6 +39,7 @@ use hekatekey_identity::keycloak_realm::{self, client_lifetimes};
 use hekatekey_identity::oauth_client::{
     generate_client_secret, ClientSource, NewOAuthClient, OAuthClient, TokenEndpointAuthMethod,
 };
+use hekatekey_identity::saml::keycloak::is_saml;
 use hekatekey_identity::session_lifetimes::{ClientLifetimes, SessionLifetimes};
 use hekatekey_identity::storage::StoredClientPolicy;
 use serde::Deserialize;
@@ -46,12 +48,13 @@ use uuid::Uuid;
 
 use super::permissions::check_not_built_in;
 use super::{
-    created, db, log_without_effect, object, page, service_accounts, without_effect, Admin,
-    KcError, KcResult, Realm,
+    created, db, log_without_effect, object, page, saml_clients, service_accounts, without_effect,
+    Admin, KcError, KcResult, Realm,
 };
 use crate::auth::login_hardening::ClientContext;
 use crate::auth::token_routes::TokenSettings;
 use crate::clients::registration::{audit, current_secret, issue_given_secret, prepare_metadata};
+use crate::saml::sign_in::client_id as saml_client_id;
 use crate::{HekatekeyState, Principal};
 
 /// The namespace of client representation ids.
@@ -98,14 +101,17 @@ pub(super) async fn org_clients(
     Ok(state.oauth.store.list(realm.org_id).await?)
 }
 
-/// Hekatekey client id to Keycloak `clientId`, for the realm's clients.
+/// Hekatekey client id to Keycloak `clientId`, for the realm's clients of
+/// either protocol.
 pub(super) struct ClientIds(HashMap<String, String>);
 
 impl ClientIds {
     pub(super) async fn load(state: &HekatekeyState, realm: &Realm) -> KcResult<Self> {
-        Ok(Self(
-            state.keycloak().keycloak_client_ids(realm.org_id).await?,
-        ))
+        let mut ids = state.keycloak().keycloak_client_ids(realm.org_id).await?;
+        for sp in saml_clients::all(state, realm).await? {
+            ids.insert(saml_client_id(sp.id), sp.entity_id);
+        }
+        Ok(Self(ids))
     }
 
     /// The `clientId` of `client` (its Hekatekey id when it has none).
@@ -117,7 +123,20 @@ impl ClientIds {
     }
 }
 
-/// The client whose representation id is `raw`.
+/// The client of either protocol whose representation id is `raw`: what may
+/// have roles.
+pub(super) async fn any_client_by_uuid(
+    state: &HekatekeyState,
+    realm: &Realm,
+    raw: &str,
+) -> KcResult<OAuthClient> {
+    match saml_clients::find(state, realm, raw).await? {
+        Some(sp) => Ok(saml_clients::as_client(&sp)),
+        None => client_by_uuid(state, realm, raw).await,
+    }
+}
+
+/// The OAuth client whose representation id is `raw`.
 pub(super) async fn client_by_uuid(
     state: &HekatekeyState,
     realm: &Realm,
@@ -483,7 +502,8 @@ fn apply(body: &Map<String, Value>, base: Parts) -> KcResult<Parts> {
     if let Some(protocol) = body.get("protocol").and_then(Value::as_str) {
         if protocol != "openid-connect" {
             return Err(KcError::not_implemented(format!(
-                "protocol {protocol:?} is not supported: Hekatekey is an OpenID Provider"
+                "protocol {protocol:?} is not supported here: a client is openid-connect or \
+                 saml, and stays what it was created as"
             )));
         }
     }
@@ -680,19 +700,26 @@ pub(super) async fn list(
     if !admin.sees_clients() {
         return Ok(Json(json!([])));
     }
-    let mut clients = org_clients(&state, &realm).await?;
+    let clients = org_clients(&state, &realm).await?;
     let ids = ClientIds::load(&state, &realm).await?;
-    if let Some(wanted) = q.client_id.as_deref() {
-        if q.search.unwrap_or(false) {
-            let wanted = wanted.to_lowercase();
-            clients.retain(|c| ids.of(&c.client_id).to_lowercase().contains(&wanted));
-        } else {
-            clients.retain(|c| ids.of(&c.client_id) == wanted);
+    let asked_for = |client_id: &str| match q.client_id.as_deref() {
+        None => true,
+        Some(wanted) if q.search.unwrap_or(false) => {
+            client_id.to_lowercase().contains(&wanted.to_lowercase())
         }
-    }
+        Some(wanted) => client_id == wanted,
+    };
     let mut out = Vec::new();
     for client in &clients {
-        out.push(full(&state, &admin, &realm, client, ids.of(&client.client_id)).await?);
+        let keycloak_id = ids.of(&client.client_id);
+        if asked_for(keycloak_id) {
+            out.push(full(&state, &admin, &realm, client, keycloak_id).await?);
+        }
+    }
+    for sp in saml_clients::all(&state, &realm).await? {
+        if asked_for(&sp.entity_id) {
+            out.push(saml_clients::representation(&sp));
+        }
     }
     Ok(Json(Value::Array(page(out, q.first, q.max))))
 }
@@ -703,6 +730,9 @@ pub(super) async fn get(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
+    if let Some(sp) = saml_clients::find(&state, &realm, &id).await? {
+        return Ok(Json(saml_clients::representation(&sp)).into_response());
+    }
     let client = client_by_uuid(&state, &realm, &id).await?;
     let ids = ClientIds::load(&state, &realm).await?;
     let shown = full(&state, &admin, &realm, &client, ids.of(&client.client_id)).await?;
@@ -711,7 +741,7 @@ pub(super) async fn get(
     Ok(without_effect(response, &inert.unwrap_or_default()))
 }
 
-fn actor(admin: &Admin) -> Option<Uuid> {
+pub(super) fn actor(admin: &Admin) -> Option<Uuid> {
     match &admin.principal {
         Principal::User { user_id, .. } => Some(*user_id),
         _ => None,
@@ -728,6 +758,11 @@ pub(super) async fn create(
     let realm = admin.realm(&state, &realm).await?;
     let body = object(body)?;
     check_fields(&body)?;
+    if is_saml(&body) {
+        let id = saml_clients::create(&state, &admin, &context, &realm, &body).await?;
+        let path = format!("/admin/realms/{}/clients/{id}", realm.name);
+        return Ok(created(&state, &path).await);
+    }
     let keycloak_id = body
         .get("clientId")
         .and_then(Value::as_str)
@@ -748,6 +783,12 @@ pub(super) async fn create(
         .await?
         .is_some()
         || state.oauth.store.get(&client_id).await?.is_some()
+        || state
+            .saml
+            .store
+            .get_service_provider_by_entity_id(realm.org_id, &keycloak_id)
+            .await?
+            .is_some()
     {
         return Err(exists());
     }
@@ -876,9 +917,13 @@ pub(super) async fn update(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
-    let client = client_to_change(&state, &admin, &realm, &id).await?;
     let body = object(body)?;
     check_fields(&body)?;
+    if let Some(sp) = saml_clients::find(&state, &realm, &id).await? {
+        saml_clients::update(&state, &admin, &context, &realm, &sp, &body).await?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let client = client_to_change(&state, &admin, &realm, &id).await?;
     let ids = ClientIds::load(&state, &realm).await?;
     if let Some(wanted) = body.get("clientId").and_then(Value::as_str) {
         if wanted != ids.of(&client.client_id) {
@@ -1043,6 +1088,10 @@ pub(super) async fn delete(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
+    if let Some(sp) = saml_clients::find(&state, &realm, &id).await? {
+        saml_clients::delete(&state, &admin, &context, &realm, &sp).await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let client = client_to_change(&state, &admin, &realm, &id).await?;
     {
         if state
@@ -1071,6 +1120,21 @@ pub(super) async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The client whose secret is asked for. A SAML client has none.
+async fn with_secret(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    raw: &str,
+) -> KcResult<OAuthClient> {
+    if saml_clients::find(state, realm, raw).await?.is_some() {
+        return Err(KcError::bad_request(
+            "a SAML client signs with its key and has no secret",
+        ));
+    }
+    client_to_change(state, admin, realm, raw).await
+}
+
 /// `GET /clients/{id}/client-secret`: the current secret, when the client
 /// has one Hekatekey can show (it keeps it sealed).
 pub(super) async fn get_secret(
@@ -1079,7 +1143,7 @@ pub(super) async fn get_secret(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
-    let client = client_to_change(&state, &admin, &realm, &id).await?;
+    let client = with_secret(&state, &admin, &realm, &id).await?;
     if !client.auth_method().uses_secret() {
         return Err(KcError::bad_request(
             "this client does not authenticate with a secret",
@@ -1103,7 +1167,7 @@ pub(super) async fn regenerate_secret(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
-    let client = client_to_change(&state, &admin, &realm, &id).await?;
+    let client = with_secret(&state, &admin, &realm, &id).await?;
     if !client.auth_method().uses_secret() {
         return Err(KcError::bad_request(
             "this client does not authenticate with a secret",

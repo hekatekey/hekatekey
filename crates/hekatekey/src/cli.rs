@@ -152,6 +152,11 @@ pub struct ImportKeycloakArgs {
     /// signup, secure cookies). They apply to every organization.
     #[arg(long)]
     pub apply_global_settings: bool,
+    /// The unseal passphrase, to keep the key the realm signs SAML with:
+    /// it is sealed like the server's own keys. Without it the key is
+    /// reported and left out.
+    #[arg(long)]
+    pub unseal_passphrase_file: Option<PathBuf>,
     /// Report format.
     #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
     pub format: ReportFormat,

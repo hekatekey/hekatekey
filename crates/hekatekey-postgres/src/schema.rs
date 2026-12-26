@@ -1062,12 +1062,17 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: member_names::MIGRATIONS,
     },
     Migration {
-        version: "0021_session_lifetimes",
+        version: "0019_saml_clients",
+        description: "Keycloak's SAML clients: settings, roles, sessions and a realm's own key",
+        sql: crate::saml_store::CLIENT_MIGRATIONS,
+    },
+    Migration {
+        version: "0020_session_lifetimes",
         description: "Idle limit and remember-me of sessions, and per-client lifetimes",
         sql: crate::session_store::LIFETIME_MIGRATIONS,
     },
     Migration {
-        version: "0022_realm_policies",
+        version: "0021_realm_policies",
         description: "Previous passwords, and permanent account locks",
         sql: crate::credential_store::REALM_POLICY_MIGRATIONS,
     },

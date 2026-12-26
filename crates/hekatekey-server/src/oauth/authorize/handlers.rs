@@ -68,8 +68,8 @@ pub(super) async fn start(
                 return rejection_response(state, headers, client_ctx, rejection, locale).await
             }
         };
-    let browser = match interaction::browser_session(state, headers).await {
-        Ok(browser) => browser,
+    let (browser, left) = match browser_sessions(state, headers).await {
+        Ok(sessions) => sessions,
         Err(e) => return e.into_response(),
     };
     let mut flow = Flow {
@@ -79,6 +79,7 @@ pub(super) async fn start(
         config,
         interaction: None,
         browser,
+        left,
         cookies: Vec::new(),
         in_browser: true,
     };
@@ -330,6 +331,20 @@ pub(crate) async fn client_of(
         })
 }
 
+/// The browser's session, or else the one it had that is past its limits.
+async fn browser_sessions(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+) -> Result<(Option<BrowserSession>, Option<BrowserSession>), crate::ApiError> {
+    match interaction::browser_session(state, headers).await? {
+        Some(session) => Ok((Some(session), None)),
+        None => {
+            let left = interaction::browser_session_to_end(state, headers).await?;
+            Ok((None, left))
+        }
+    }
+}
+
 /// A flow over a loaded interaction.
 pub(crate) async fn flow_for(
     state: &HekatekeyState,
@@ -351,10 +366,10 @@ pub(crate) async fn flow_for(
         .await
         .map_err(|_| page("invalid_request", "error.invalid_client"))?;
     let policy = super::super::resources::client_policy(state, &client).await?;
-    let browser = if in_browser {
-        interaction::browser_session(state, headers).await?
+    let (browser, left) = if in_browser {
+        browser_sessions(state, headers).await?
     } else {
-        None
+        (None, None)
     };
     Ok(Flow {
         request: interaction.state.request.clone(),
@@ -363,6 +378,7 @@ pub(crate) async fn flow_for(
         config,
         interaction: Some(interaction),
         browser,
+        left,
         cookies: Vec::new(),
         in_browser,
     })

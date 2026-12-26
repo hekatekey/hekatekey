@@ -474,7 +474,7 @@ async fn dry_run_reports_real_counts_and_writes_nothing() {
         &administrator_policy(),
         &ImportRun {
             dry_run: true,
-            apply_global_settings: false,
+            ..ImportRun::default()
         },
     )
     .await
@@ -581,6 +581,175 @@ async fn a_partial_export_with_masked_secrets_gets_a_fresh_secret_once() {
         again.generated_secrets.is_empty(),
         "the secret is not rotated by a re-run"
     );
+    db.cleanup().await;
+}
+
+const PORTAL: &str = "https://portal.example.test/saml";
+
+/// The fixture with SAML clients, their role, a persistent id and a key.
+fn saml_plan(
+    options: ImportOptions,
+) -> (ImportPlan, hekatekey_identity::saml::keys::GeneratedSamlKey) {
+    use base64::Engine as _;
+    let key = hekatekey_identity::saml::keys::generate_saml_signing_key(chrono::Utc::now())
+        .expect("a key");
+    let mut realm: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
+    let base64 = &base64::engine::general_purpose::STANDARD;
+    realm["components"]["org.keycloak.keys.KeyProvider"] = serde_json::json!([{
+        "id": "rsa", "providerId": "rsa-generated",
+        "config": {
+            "priority": ["100"],
+            "privateKey": [base64.encode(key.private_pkcs8.as_slice())],
+            "certificate": [key.certificate_pem.lines().filter(|l| !l.starts_with("---")).collect::<String>()],
+        },
+    }]);
+    let clients = realm["clients"].as_array_mut().unwrap();
+    clients.push(serde_json::json!({
+        "clientId": PORTAL, "protocol": "saml", "name": "Portal", "enabled": true,
+        "adminUrl": "https://portal.example.test/admin",
+        "frontchannelLogout": true,
+        "redirectUris": ["https://portal.example.test/*"],
+        "defaultClientScopes": ["role_list"],
+        "attributes": {
+            "saml.client.signature": "false",
+            "saml.server.signature": "true",
+            "saml.assertion.signature": "true",
+            "saml.encrypt": "true",
+            "saml.allow.ecp.flow": "false",
+            "saml_name_id_format": "persistent",
+            "saml_idp_initiated_sso_url_name": "portal",
+            "saml_assertion_consumer_url_post": "https://portal.example.test/acs",
+        },
+        "protocolMappers": [{ "name": "department" }],
+    }));
+    clients.push(serde_json::json!({
+        "clientId": "second", "protocol": "saml",
+        "adminUrl": "https://second.example.test/saml",
+        "attributes": {
+            "saml.client.signature": "false",
+            "saml_idp_initiated_sso_url_name": "portal",
+            "saml_assertion_consumer_url_post": "ftp://second.example.test/acs",
+        },
+    }));
+    clients.push(serde_json::json!({
+        "clientId": "third", "protocol": "saml",
+        "adminUrl": "https://third.example.test/saml",
+        "attributes": {
+            "saml.client.signature": "false",
+            "saml_idp_initiated_sso_url_name": "portal",
+        },
+    }));
+    realm["roles"]["client"][PORTAL] = serde_json::json!([{ "name": "editor" }]);
+    let users = realm["users"].as_array_mut().unwrap();
+    let alice = users.iter_mut().find(|u| u["username"] == "alice").unwrap();
+    alice["clientRoles"] = serde_json::json!({ PORTAL: ["editor"] });
+    let persistent = format!("saml.persistent.name.id.for.{PORTAL}");
+    alice["attributes"][&persistent] = serde_json::json!(["G-alice"]);
+    let export = parse_realm_export(realm.to_string().as_bytes()).unwrap();
+    let plan = plan_import(&export, &options, &mut || "generated-secret".to_string());
+    (plan, key)
+}
+
+fn told(findings: &[hekatekey_identity::keycloak_import::Finding], subject: &str) -> String {
+    let of_subject = findings.iter().filter(|f| f.subject == subject);
+    of_subject
+        .map(|f| format!("{:?} {}\n", f.severity, f.message))
+        .collect()
+}
+
+#[tokio::test]
+async fn saml_clients_come_with_their_roles_ids_and_signing_key() {
+    use hekatekey_identity::saml::keys::seal_label;
+    use hekatekey_identity::saml::{
+        SamlNameIdStore, SamlServiceProviderStore, SamlSigningKeyStore, NAMEID_FORMAT_PERSISTENT,
+    };
+    use hekatekey_identity::signing_key::{
+        open_private_key, KeyEncryptionKey, KeyEncryptionKeyRing,
+    };
+
+    let refused = saml_plan(ImportOptions {
+        drop_wildcard_redirects: false,
+        ..options()
+    });
+    let subject = format!("client:{PORTAL}");
+    assert!(refused.0.is_blocked());
+    assert!(told(&refused.0.findings, &subject).contains("https://portal.example.test/*"));
+
+    let Some((pool, db)) = isolated_pool("saml").await else {
+        return;
+    };
+    let (plan, key) = saml_plan(options());
+    let portal = told(&plan.findings, &subject);
+    for reported in ["wildcard", "saml.encrypt", "\"department\""] {
+        assert!(portal.contains(reported), "{reported}: {portal}");
+    }
+    assert!(!portal.contains("ecp"), "off is what this server does");
+    let second = told(&plan.findings, "client:second");
+    assert!(second.contains("Skipped"), "{second}");
+
+    let policy = RegistrationPolicy::default();
+    let kek = Arc::new(KeyEncryptionKey::from_bytes(&[7; 32]).unwrap());
+    let without = import(&pool, &plan, &policy, &ImportRun::default())
+        .await
+        .unwrap();
+    assert_eq!(without.clients_created, 4);
+    assert!(told(&without.findings, "realm.keys").contains("--unseal-passphrase-file"));
+    assert!(told(&without.findings, "client:third").contains("\"portal\""));
+    let org = without.org_id;
+    let store = hekatekey_postgres::PgSamlStore::new(pool.clone());
+    assert!(store.realm_saml_key(org).await.unwrap().is_none());
+
+    let run = ImportRun {
+        kek: Some(kek),
+        ..ImportRun::default()
+    };
+    let again = import(&pool, &plan, &policy, &run).await.unwrap();
+    assert_eq!((again.clients_created, again.clients_updated), (0, 4));
+
+    let sp = store
+        .get_service_provider_by_entity_id(org, PORTAL)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sp.acs_url, "https://portal.example.test/acs");
+    assert_eq!(sp.name_id_format, NAMEID_FORMAT_PERSISTENT);
+    assert!(sp.sign_assertion && sp.sign_response);
+    assert_eq!(
+        sp.settings.idp_initiated_url_name.as_deref(),
+        Some("portal")
+    );
+    let third = store
+        .get_service_provider_by_entity_id(org, "third")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(third.acs_url, "https://third.example.test/saml");
+    assert_eq!(third.settings.idp_initiated_url_name, None);
+
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let alice = orgs.get_user_by_email("alice@acme.example.test").await;
+    let alice = alice.unwrap().user_id;
+    let claims = role_claims(&pool, org, alice).await.unwrap();
+    assert_eq!(claims.clients[PORTAL], ["editor"]);
+    assert_eq!(
+        store
+            .persistent_name_id(org, alice, PORTAL, "G-new")
+            .await
+            .unwrap(),
+        "G-alice"
+    );
+
+    let (kept, sealed) = store.realm_saml_key(org).await.unwrap().unwrap();
+    assert_eq!(
+        hekatekey_identity::saml::cert_pem_to_base64_body(&kept.certificate_pem).unwrap(),
+        hekatekey_identity::saml::cert_pem_to_base64_body(&key.certificate_pem).unwrap()
+    );
+    let ring = KeyEncryptionKeyRing {
+        current: KeyEncryptionKey::from_bytes(&[7; 32]).unwrap(),
+        previous: Vec::new(),
+    };
+    let opened = open_private_key(&ring, &seal_label(&kept.kid), &sealed).unwrap();
+    assert_eq!(opened.as_slice(), key.private_pkcs8.as_slice());
     db.cleanup().await;
 }
 

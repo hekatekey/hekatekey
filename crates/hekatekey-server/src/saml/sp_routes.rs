@@ -191,7 +191,7 @@ pub async fn sp_login(
             safe_relay.as_deref(),
             &nonce,
         );
-        let csp = post_binding_csp(&provider.sso_url, &nonce);
+        let csp = post_binding_csp(&[&provider.sso_url], &nonce);
         let mut resp = (StatusCode::OK, html).into_response();
         resp.headers_mut().insert(
             header::CONTENT_TYPE,

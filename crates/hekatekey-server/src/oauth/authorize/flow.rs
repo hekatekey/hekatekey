@@ -241,6 +241,9 @@ pub(crate) struct Flow {
     pub config: TokenConfig,
     pub interaction: Option<Interaction>,
     pub browser: Option<BrowserSession>,
+    /// The browser's session when it is past its limits: a new sign-in takes
+    /// its place.
+    pub left: Option<BrowserSession>,
     /// `Set-Cookie` values for the response.
     pub cookies: Vec<HeaderValue>,
     /// Whether this request can set cookies in the user's browser (a
@@ -827,8 +830,15 @@ pub(super) async fn establish_session(
         remember_me,
     )
     .await?;
-    if let Some(previous) = &flow.browser {
+    if let Some(previous) = flow.browser.as_ref().or(flow.left.as_ref()) {
         if previous.session_id != new.session_id {
+            let next = crate::saml::logout::Replacement {
+                user_id: identity.user_id,
+                org_id,
+                session_id: Some(new.session_id),
+            };
+            let ended = (previous.session_id, previous.user_id, previous.org_id);
+            crate::saml::logout::replaced(state, ended, next).await;
             if let Err(e) = state.sessions.revoke_session(previous.session_id).await {
                 tracing::warn!(error = %e, "could not end the previous session");
             } else {

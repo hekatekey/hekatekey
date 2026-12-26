@@ -8,20 +8,25 @@
 //! assertion, and it never asks for consent (an administrator of the
 //! organization registered it).
 
+use std::collections::BTreeSet;
+
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
-use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::oauth_client::{ClientMetadata, ClientSource, OAuthClient};
+use hekatekey_identity::org_store::User;
 use hekatekey_identity::saml::idp::{
     build_signed_saml_response, build_signed_status_response, post_binding_csp,
-    render_post_binding_html, SamlResponseBuildParams,
+    render_post_binding_html, SamlAttribute, SamlResponseBuildParams,
 };
-use hekatekey_identity::saml::models::SamlServiceProvider;
+use hekatekey_identity::saml::logout::REPLAY_WINDOW;
+use hekatekey_identity::saml::models::{AssertionAttributes, SamlServiceProvider};
+use hekatekey_identity::saml::store::NewSamlParticipant;
 use hekatekey_identity::saml::{
-    AUTHN_CONTEXT_PASSWORD_PROTECTED, AUTHN_CONTEXT_UNSPECIFIED, STATUS_INVALID_NAME_ID_POLICY,
-    STATUS_NO_PASSIVE, STATUS_REQUEST_DENIED,
+    name_id, ATTRNAME_FORMAT_BASIC, AUTHN_CONTEXT_PASSWORD_PROTECTED, AUTHN_CONTEXT_UNSPECIFIED,
+    NAMEID_FORMAT_EMAIL, NAMEID_FORMAT_PERSISTENT, NAMEID_FORMAT_TRANSIENT,
+    STATUS_INVALID_NAME_ID_POLICY, STATUS_NO_PASSIVE, STATUS_REQUEST_DENIED,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -34,13 +39,15 @@ use crate::auth::sign_in_name;
 use crate::oauth::authorize::{
     self, AuthorizationRequest, Flow, Prompt, Rejection, RequestedOrganization, ResponseMode,
 };
+use crate::oauth::interaction::sha256_hex;
 use crate::oauth::{interaction, no_store, see_other};
 use crate::state::HekatekeyState;
 use crate::{internal_error, ApiError};
 
 const ASSERTION_TTL_MINUTES: i64 = 5;
 
-/// What the response needs from a validated `AuthnRequest`.
+/// What the response needs from a validated `AuthnRequest`, or from an
+/// IdP-initiated sign-in URL.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SamlSignIn {
     pub org_id: Uuid,
@@ -48,12 +55,13 @@ pub struct SamlSignIn {
     pub idp_entity_id: String,
     pub sp_id: Uuid,
     pub sp_entity_id: String,
-    /// The assertion consumer service registered when the request arrived.
+    /// The registered assertion consumer service the response goes to.
     pub acs_url: String,
     /// The certificate registered then, which the request was checked against.
     pub sp_x509_cert_pem: Option<String>,
-    pub request_id: String,
-    pub name_id_format: Option<String>,
+    /// `None` for a sign-in the Service Provider did not ask for.
+    pub request_id: Option<String>,
+    pub name_id_format: String,
     pub relay_state: Option<String>,
     /// `ForceAuthn`: an earlier sign-in does not count.
     pub force_authn: bool,
@@ -120,7 +128,7 @@ pub(super) async fn begin(
 
 /// Service Providers are clients of their own kind: this names no OAuth
 /// client, so no OAuth client's policy ever applies to one.
-fn client_id(sp_id: Uuid) -> String {
+pub(crate) fn client_id(sp_id: Uuid) -> String {
     format!("saml:{sp_id}")
 }
 
@@ -183,7 +191,7 @@ async fn service_provider(
         .filter(|sp| {
             sp.id == sign_in.sp_id
                 && sp.enabled
-                && sp.acs_url == sign_in.acs_url
+                && sp.accepts_acs(&sign_in.acs_url)
                 && sp.sp_x509_cert_pem == sign_in.sp_x509_cert_pem
         })
         .ok_or_else(|| {
@@ -200,10 +208,10 @@ pub(crate) async fn client(
     sign_in: &SamlSignIn,
 ) -> Result<OAuthClient, ApiError> {
     let sp = service_provider(state, sign_in).await?;
-    let name = url::Url::parse(&sp.entity_id)
+    let host = url::Url::parse(&sp.entity_id)
         .ok()
-        .and_then(|url| url.host_str().map(str::to_string))
-        .unwrap_or(sp.entity_id);
+        .and_then(|url| url.host_str().map(str::to_string));
+    let name = sp.settings.name.or(host).unwrap_or(sp.entity_id);
     Ok(OAuthClient {
         client_id: client_id(sp.id),
         org_id: Some(sp.org_id),
@@ -244,11 +252,104 @@ pub(crate) async fn deliver(
             });
         }
     }
+    check_first_answer(state, &sp, sign_in).await?;
     let response = assertion(state, ctx, &sp, sign_in, subject).await?;
     Ok(interaction::with_cookies(
         response,
         std::mem::take(&mut flow.cookies),
     ))
+}
+
+/// A request gets one assertion. Arriving again it may start another sign-in
+/// (a reloaded page), but an assertion for it would be one somebody replayed.
+async fn check_first_answer(
+    state: &HekatekeyState,
+    sp: &SamlServiceProvider,
+    sign_in: &SamlSignIn,
+) -> Result<(), ApiError> {
+    let Some(request_id) = &sign_in.request_id else {
+        return Ok(());
+    };
+    // Past this, a copy is too old to start a sign-in, and the last one it
+    // started has expired.
+    let settings = state.global_settings().await?;
+    let until = Utc::now() + REPLAY_WINDOW + settings.oauth.interaction_ttl;
+    let first = state
+        .storage
+        .jwt_replay
+        .record(
+            &format!("saml-request:{}", sp.id),
+            &sha256_hex(request_id),
+            until,
+        )
+        .await
+        .map_err(|e| internal_error("recording the SAML request", e))?;
+    if first {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "this SAML request was already answered",
+        ))
+    }
+}
+
+/// The user's `NameID` in the format of the answer; `None` when there is no
+/// value of that format.
+async fn name_id(
+    state: &HekatekeyState,
+    sp: &SamlServiceProvider,
+    format: &str,
+    user: &User,
+) -> Result<Option<String>, ApiError> {
+    match format {
+        NAMEID_FORMAT_EMAIL => Ok(user.email.clone()),
+        NAMEID_FORMAT_TRANSIENT => Ok(Some(name_id::generated())),
+        NAMEID_FORMAT_PERSISTENT => state
+            .saml
+            .store
+            .persistent_name_id(
+                sp.org_id,
+                user.user_id,
+                &sp.entity_id,
+                &name_id::generated(),
+            )
+            .await
+            .map(Some)
+            .map_err(|e| internal_error("loading the user's persistent NameID", e)),
+        _ => Ok(sign_in_name::user_name(state, sp.org_id, user.user_id)
+            .await?
+            .or_else(|| user.email.clone())),
+    }
+}
+
+/// Keycloak's default mapper: one `Role` attribute per role the user has,
+/// the membership role among them, as in a realm's access tokens.
+async fn roles(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Vec<SamlAttribute>, ApiError> {
+    let failed = |e| internal_error("loading the user's roles", e);
+    let membership = state.orgs.get_membership(org_id, user_id).await;
+    let mut names = BTreeSet::from([membership.map_err(failed)?.role.as_str().to_string()]);
+    if let Some(keycloak) = &state.storage.keycloak {
+        let held = keycloak
+            .role_claims(org_id, user_id)
+            .await
+            .map_err(failed)?;
+        names.extend(held.realm);
+        names.extend(held.clients.into_values().flatten());
+    }
+    Ok(names
+        .into_iter()
+        .map(|name| SamlAttribute {
+            name: "Role".into(),
+            name_format: Some(ATTRNAME_FORMAT_BASIC.into()),
+            friendly_name: None,
+            values: vec![name],
+        })
+        .collect())
 }
 
 async fn assertion(
@@ -270,68 +371,88 @@ async fn assertion(
         .get_user(user_id)
         .await
         .map_err(|e| internal_error("loading user for SAML assertion", e))?;
-    let profile = state
-        .provider
-        .oidc
-        .user_profile(user_id)
-        .await
-        .map_err(|e| internal_error("loading the user's profile", e))?;
-    let groups: Vec<String> = state
-        .storage
-        .groups
-        .list_groups_for_user(org_id, user_id)
-        .await
-        .map_err(|e| internal_error("listing the user's groups", e))?
-        .into_iter()
-        .map(|group| group.name)
-        .collect();
-
-    let signer = state.saml.signer(state).await?;
-    let name_id_format = sign_in
-        .name_id_format
-        .as_deref()
-        .unwrap_or(&sp.name_id_format);
-    let name_id = if name_id_format.contains("persistent") {
-        user_id.to_string()
-    } else if let Some(email) = &user.email {
-        email.clone()
-    } else if name_id_format.ends_with("emailAddress") {
-        return refuse(state, ctx, sign_in, Refusal::NoEmail).await;
-    } else {
-        sign_in_name::label(state, org_id, &user).await?
+    let Some(name_id) = name_id(state, sp, &sign_in.name_id_format, &user).await? else {
+        return refuse(state, ctx, sign_in, Refusal::NoNameId).await;
     };
-    let built = build_signed_saml_response(
-        &SamlResponseBuildParams {
-            idp_entity_id: &sign_in.idp_entity_id,
-            sp_entity_id: &sp.entity_id,
-            acs_url: &sp.acs_url,
-            in_response_to: Some(&sign_in.request_id),
-            name_id: &name_id,
-            name_id_format,
-            session_index: &session_index(session_id),
-            email: user.email.as_deref(),
-            given_name: profile.as_ref().and_then(|p| p.given_name.as_deref()),
-            surname: profile.as_ref().and_then(|p| p.family_name.as_deref()),
-            display_name: profile
-                .as_ref()
-                .and_then(|p| p.name.as_deref())
-                .or(user.display_name.as_deref()),
-            groups: &groups,
-            sign_response: sp.sign_response,
-            sign_assertion: sp.sign_assertion,
-            now: Utc::now(),
-            authn_instant: auth_time,
-            authn_context: if amr.iter().any(|method| method == "pwd") {
-                AUTHN_CONTEXT_PASSWORD_PROTECTED
-            } else {
-                AUTHN_CONTEXT_UNSPECIFIED
-            },
-            assertion_ttl: Duration::minutes(ASSERTION_TTL_MINUTES),
+    let session_index = session_index(session_id, sp.id);
+    let signer = state.saml.signer(state, org_id).await?;
+    let settings = &sp.settings;
+    let mut params = SamlResponseBuildParams {
+        idp_entity_id: &sign_in.idp_entity_id,
+        sp_entity_id: &sp.entity_id,
+        acs_url: &sign_in.acs_url,
+        in_response_to: sign_in.request_id.as_deref(),
+        name_id: &name_id,
+        name_id_format: &sign_in.name_id_format,
+        session_index: &session_index,
+        sign_response: sp.sign_response,
+        sign_assertion: sp.sign_assertion,
+        now: Utc::now(),
+        authn_instant: auth_time,
+        authn_context: if amr.iter().any(|method| method == "pwd") {
+            AUTHN_CONTEXT_PASSWORD_PROTECTED
+        } else {
+            AUTHN_CONTEXT_UNSPECIFIED
         },
-        &signer,
-    )
-    .map_err(|e| internal_error("signing SAML Response", e))?;
+        assertion_ttl: settings
+            .assertion_lifespan
+            .map(|seconds| Duration::seconds(seconds.into()))
+            .unwrap_or(Duration::minutes(ASSERTION_TTL_MINUTES)),
+        omit_authn_statement: !settings.authn_statement,
+        one_time_use: settings.one_time_use,
+        ..SamlResponseBuildParams::default()
+    };
+    let (profile, groups, roles);
+    match settings.attributes {
+        AssertionAttributes::None => {}
+        AssertionAttributes::Roles => {
+            roles = self::roles(state, org_id, user_id).await?;
+            params.attributes = &roles;
+        }
+        AssertionAttributes::Profile => {
+            profile = state
+                .provider
+                .oidc
+                .user_profile(user_id)
+                .await
+                .map_err(|e| internal_error("loading the user's profile", e))?
+                .unwrap_or_default();
+            groups = state
+                .storage
+                .groups
+                .list_groups_for_user(org_id, user_id)
+                .await
+                .map_err(|e| internal_error("listing the user's groups", e))?
+                .into_iter()
+                .map(|group| group.name)
+                .collect::<Vec<String>>();
+            params.email = user.email.as_deref();
+            params.given_name = profile.given_name.as_deref();
+            params.surname = profile.family_name.as_deref();
+            params.display_name = profile.name.as_deref().or(user.display_name.as_deref());
+            params.groups = &groups;
+        }
+    }
+    let built = build_signed_saml_response(&params, &signer)
+        .map_err(|e| internal_error("signing SAML Response", e))?;
 
+    // Before the assertion leaves: a session nobody can end is worse than a
+    // sign-in to repeat.
+    state
+        .saml
+        .store
+        .record_participant(&NewSamlParticipant {
+            session_id,
+            org_id,
+            user_id,
+            sp_id: sp.id,
+            idp_entity_id: sign_in.idp_entity_id.clone(),
+            session_index: session_index.clone(),
+            name_id: name_id.clone(),
+            name_id_format: sign_in.name_id_format.clone(),
+        })
+        .await
+        .map_err(|e| internal_error("recording the session's Service Provider", e))?;
     audit_saml(
         state,
         AuditEventType::SamlAssertionIssued,
@@ -340,15 +461,15 @@ async fn assertion(
         Some(user_id),
         ctx,
         json!({
-            "clientId": sp.id,
+            "clientId": client_id(sp.id),
             "spEntityId": sp.entity_id,
             "assertionId": built.assertion_id,
             "inResponseTo": sign_in.request_id,
         }),
     )
     .await;
-    Ok(post_to(
-        &sp.acs_url,
+    Ok(post_response(
+        &sign_in.acs_url,
         &built.base64,
         sign_in.relay_state.as_deref(),
     ))
@@ -361,8 +482,8 @@ pub(crate) enum Refusal {
     NoPassive,
     /// The user may not use this Service Provider.
     Denied,
-    /// It names users by email, and this one has none.
-    NoEmail,
+    /// The user has no identifier of the format asked for.
+    NoNameId,
 }
 
 impl Refusal {
@@ -378,7 +499,7 @@ impl Refusal {
         match self {
             Refusal::NoPassive => STATUS_NO_PASSIVE,
             Refusal::Denied => STATUS_REQUEST_DENIED,
-            Refusal::NoEmail => STATUS_INVALID_NAME_ID_POLICY,
+            Refusal::NoNameId => STATUS_INVALID_NAME_ID_POLICY,
         }
     }
 }
@@ -391,11 +512,11 @@ pub(crate) async fn refuse(
     refusal: Refusal,
 ) -> Result<Response, ApiError> {
     let sp = service_provider(state, sign_in).await?;
-    let signer = state.saml.signer(state).await?;
+    let signer = state.saml.signer(state, sp.org_id).await?;
     let built = build_signed_status_response(
         &sign_in.idp_entity_id,
-        &sp.acs_url,
-        &sign_in.request_id,
+        &sign_in.acs_url,
+        sign_in.request_id.as_deref(),
         refusal.status(),
         Utc::now(),
         &signer,
@@ -409,37 +530,53 @@ pub(crate) async fn refuse(
         None,
         ctx,
         json!({
-            "clientId": sp.id,
+            "clientId": client_id(sp.id),
             "spEntityId": sp.entity_id,
             "status": refusal.status(),
             "inResponseTo": sign_in.request_id,
         }),
     )
     .await;
-    Ok(post_to(
-        &sp.acs_url,
+    Ok(post_response(
+        &sign_in.acs_url,
         &built.base64,
         sign_in.relay_state.as_deref(),
     ))
 }
 
-/// The `SessionIndex` a Service Provider sees: a one-way reference, since the
-/// session id itself is what the session cookie holds.
-pub(super) fn session_index(session_id: Uuid) -> String {
-    format!("_{}", session_ref(session_id).simple())
+/// The `SessionIndex` Service Provider `sp_id` gets: a one-way reference,
+/// since the session id itself is what the session cookie holds, and nobody
+/// else's, since knowing it is what ends the session.
+fn session_index(session_id: Uuid, sp_id: Uuid) -> String {
+    let digest = sha256_hex(&format!("saml-session-index:{session_id}:{sp_id}"));
+    format!("_{}", &digest[..32])
 }
 
-/// The page that posts `saml_response` to `url` (the HTTP-POST binding).
-pub(super) fn post_to(url: &str, saml_response: &str, relay_state: Option<&str>) -> Response {
+fn post_response(url: &str, saml_response: &str, relay_state: Option<&str>) -> Response {
+    post_to(url, "SAMLResponse", saml_response, relay_state, &[])
+}
+
+/// The page that posts `value` as `field` to `url` (the HTTP-POST binding).
+/// `next`: where else the browser may be redirected in answer.
+pub(super) fn post_to(
+    url: &str,
+    field: &str,
+    value: &str,
+    relay_state: Option<&str>,
+    next: &[String],
+) -> Response {
     let nonce = random_nonce();
-    let html = render_post_binding_html(url, "SAMLResponse", saml_response, relay_state, &nonce);
+    let html = render_post_binding_html(url, field, value, relay_state, &nonce);
+    let targets: Vec<&str> = std::iter::once(url)
+        .chain(next.iter().map(String::as_str))
+        .collect();
     let mut response = (StatusCode::OK, html).into_response();
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    if let Ok(csp) = HeaderValue::from_str(&post_binding_csp(url, &nonce)) {
+    if let Ok(csp) = HeaderValue::from_str(&post_binding_csp(&targets, &nonce)) {
         headers.insert(header::CONTENT_SECURITY_POLICY, csp);
     }
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));

@@ -34,6 +34,7 @@ slug is the realm name, so Keycloak's `/realms/acme/...` URLs map to it; pass
 | `--drop-wildcard-redirects` | Drops redirect URIs containing `*` (reported) instead of refusing the import. |
 | `--map-role <keycloak>=<owner\|admin\|member\|viewer>` | Repeatable. Without it every user is a `member`. |
 | `--apply-global-settings` | Also writes the realm settings that are deployment-wide in Hekatekey (signup, secure cookies). They then apply to **every** organization. |
+| `--unseal-passphrase-file <path>` | Keeps the key and certificate the realm signs SAML with, sealed like the server's own keys. Without it they are reported and left out, and every service provider needs a new certificate. |
 | `--slug <slug>` | The organization slug when the realm name is not a valid one. |
 | `--format json` | Machine-readable report. |
 | `--database-url`, `--config` | As for `hekatekey serve`. |
@@ -63,6 +64,9 @@ errors, nothing was written), `1` any other failure.
 | `serviceAccountsEnabled` | `client_credentials`, and a service account: a user of the realm that is no account of a person (it cannot sign in and is in no member list). |
 | Service-account user (`serviceAccountClientId`) | The client's service account, with the same id (its tokens' `sub`), its attributes, groups, realm and client roles, and `enabled`. |
 | `realm-management` roles of users, groups, roles and service accounts | The same roles in Hekatekey's `realm-management` client. The ones Hekatekey does not have (`create-client`, `impersonation`, `*-authorization`, `*-organizations`) are reported and left out. Manage-identity-providers edits and deletes a provider, but adding one, changing its endpoints, keys or client id, or linking by email takes realm-admin. |
+| SAML client (`protocol: saml`) | A service provider of the organization, with the client's attributes: signatures, certificate, NameID format, assertion consumer and logout URLs, IdP-initiated sign-in. Its `clientId` is the entity id it sends. An attribute without effect is in the report. |
+| User attributes `saml.persistent.name.id.for.*` | The persistent NameID the user already has at a service provider. |
+| Active RS256 key of a realm with SAML clients | The key that realm signs SAML with, with its certificate, given `--unseal-passphrase-file`. Every other realm keeps the deployment's key. |
 | `redirectUris` | Exact `redirect_uris`; relative ones are resolved against an absolute `rootUrl`. |
 | `webOrigins` | The client's CORS `web_origins` policy (`+` is implicit: Hekatekey always allows the redirect URIs' origins). |
 | `pkce.code.challenge.method: S256` | PKCE required (`require_pkce`); public clients always require it. |
@@ -116,8 +120,8 @@ import rows of the
 
 **Refused (blocks the import, nothing written)**
 
-- Redirect URIs with wildcards (`https://app/*`, `/*`). OAuth 2.1 requires
-  exact redirect URI matching (RFC 9700 §2.1); a wildcard is never turned into
+- Redirect URIs with wildcards (`https://app/*`, `/*`). URIs match
+  exactly (RFC 9700 §2.1); a wildcard is never turned into
   a prefix match. Replace them with exact URIs in Keycloak, or pass
   `--drop-wildcard-redirects`.
 - `--map-role` naming a role the realm does not have, or mapping to
@@ -129,7 +133,7 @@ import rows of the
 - Keycloak's built-in clients (`account`, `account-console`, `admin-cli`,
   `broker`, `realm-management`, `security-admin-console`). Every realm has its
   own `realm-management`, so roles mapped from it are kept.
-- Bearer-only clients (register the API as a resource server), SAML clients,
+- Bearer-only clients (register the API as a resource server),
   `client-secret-jwt` and `client-x509` clients (register them
   in Hekatekey: `client_secret_jwt` needs a secret sealed under the root key, and
   Keycloak's X.509 subject is a regular expression), clients left with no OAuth
@@ -163,7 +167,8 @@ import never takes an email away.
 - `duplicateEmailsAllowed: true`. Accounts are shared by email across the
   deployment, so an email names one account; the Admin API answers it with 400.
 - Keycloak-specific client scopes (`roles`, `web-origins`, `acr`, `basic`,
-  `microprofile-jwt`, `organization`, `service_account`) and protocol mappers
+  `microprofile-jwt`, `organization`, `service_account`) and protocol mappers,
+  those of SAML clients included
   (there is no way to add custom claims to tokens yet).
 - Identity providers, user federation, custom authentication flows, SMTP
   settings (SMTP lives in `hekatekey.toml`), user required actions and linked
@@ -183,6 +188,10 @@ import never takes an email away.
   users: one password and one second factor, and a user name in each.
 - An account that already exists in Hekatekey with the same email: it joins the
   organization, its password, MFA and profile are left untouched.
+- An attribute of a SAML client that this server does not apply, such as
+  assertion encryption or SHA-512 signatures; the client is imported without it.
+- The SAML signing key, when `--unseal-passphrase-file` is not given or the
+  export does not have it.
 - A client secret is registered for `client_secret_basic`; Keycloak also
   accepted `client_secret_post`.
 

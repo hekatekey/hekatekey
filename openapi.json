@@ -8810,6 +8810,79 @@
         }
       }
     },
+    "/organizations/current/saml/signing-key": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "The signing key the organization brought from Keycloak, which its Service\nProviders already trust. Never private material.",
+        "operationId": "get_own_saml_signing_key",
+        "responses": {
+          "200": {
+            "description": "The organization's own key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnSamlSigningKeyView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The deployment's key signs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Give up the organization's own key and destroy it: the deployment's signs\nfrom now on. Its certificates are in the metadata beforehand, for Service\nProviders to learn.",
+        "operationId": "delete_own_saml_signing_key",
+        "responses": {
+          "204": {
+            "description": "The deployment's key signs"
+          },
+          "403": {
+            "description": "Not an owner or admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The deployment's key signs already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/organizations/current/slug": {
       "put": {
         "tags": [
@@ -8895,6 +8968,51 @@
         }
       }
     },
+    "/saml/logout/continue": {
+      "get": {
+        "tags": [
+          "saml"
+        ],
+        "summary": "Where a browser goes on with a SAML single logout after a page of this\nserver's.",
+        "operationId": "continue_logout",
+        "parameters": [
+          {
+            "name": "step",
+            "in": "query",
+            "description": "The step, usable once",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Auto-submit form to the next Service Provider, or the signed-out page",
+            "content": {
+              "text/html": {}
+            }
+          },
+          "303": {
+            "description": "To the next Service Provider, or back to the application"
+          },
+          "400": {
+            "description": "Expired or already used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      }
+    },
     "/saml/{org}/idp/metadata": {
       "get": {
         "tags": [
@@ -8967,7 +9085,16 @@
             "name": "SAMLRequest",
             "in": "query",
             "description": "DEFLATE + base64 encoded LogoutRequest",
-            "required": true,
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "SAMLResponse",
+            "in": "query",
+            "description": "DEFLATE + base64 encoded LogoutResponse, answering this server's LogoutRequest",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -8984,13 +9111,16 @@
         ],
         "responses": {
           "200": {
-            "description": "Auto-submit HTTP-POST form containing signed LogoutResponse",
+            "description": "Auto-submit HTTP-POST form: a LogoutRequest to the session's next Service Provider, or the LogoutResponse",
             "content": {
               "text/html": {}
             }
           },
+          "303": {
+            "description": "The same by the HTTP-Redirect binding"
+          },
           "400": {
-            "description": "Invalid LogoutRequest or unregistered SP",
+            "description": "Invalid message, unregistered SP, or one without a logout URL",
             "content": {
               "application/json": {
                 "schema": {
@@ -9023,13 +9153,16 @@
         ],
         "responses": {
           "200": {
-            "description": "Auto-submit HTTP-POST form containing signed LogoutResponse",
+            "description": "Auto-submit HTTP-POST form: a LogoutRequest to the session's next Service Provider, or the LogoutResponse",
             "content": {
               "text/html": {}
             }
           },
+          "303": {
+            "description": "The same by the HTTP-Redirect binding"
+          },
           "400": {
-            "description": "Invalid LogoutRequest or unregistered SP",
+            "description": "Invalid message, unregistered SP, or one without a logout URL",
             "content": {
               "application/json": {
                 "schema": {
@@ -13838,6 +13971,28 @@
             "description": "The signed-in user's role in this organization."
           },
           "timezone": {
+            "type": "string"
+          }
+        }
+      },
+      "OwnSamlSigningKeyView": {
+        "type": "object",
+        "description": "The key an organization signs SAML with instead of the deployment's.",
+        "required": [
+          "kid",
+          "certificatePem",
+          "createdAt"
+        ],
+        "properties": {
+          "certificatePem": {
+            "type": "string",
+            "description": "The certificate Service Providers trust."
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "kid": {
             "type": "string"
           }
         }

@@ -11,10 +11,11 @@ use hekatekey_identity::role::Role;
 use hekatekey_identity::saml::metadata::parse_idp_metadata;
 use hekatekey_identity::saml::models::{
     validate_alias, validate_entity_id, validate_http_url, validate_signing_certs,
-    validate_x509_cert_pem, NewSamlIdentityProvider, NewSamlServiceProvider, SamlIdentityProvider,
-    SamlServiceProvider, UpdateSamlIdentityProvider, UpdateSamlServiceProvider,
+    validate_x509_cert_pem, NewSamlIdentityProvider, NewSamlServiceProvider, SamlClientSettings,
+    SamlIdentityProvider, SamlServiceProvider, UpdateSamlIdentityProvider,
+    UpdateSamlServiceProvider,
 };
-use hekatekey_identity::saml::NAMEID_FORMAT_EMAIL;
+use hekatekey_identity::saml::{name_id, NAMEID_FORMAT_EMAIL};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
@@ -530,6 +531,12 @@ fn validate_sp_fields(
         .filter(|s| !s.is_empty())
         .unwrap_or(NAMEID_FORMAT_EMAIL)
         .to_string();
+    if !name_id::FORMATS.contains(&name_id_format.as_str()) {
+        return Err(bad_request(format!(
+            "nameIdFormat must be one of {}",
+            name_id::FORMATS.join(", ")
+        )));
+    }
     Ok(ValidatedSpFields {
         entity_id,
         acs_url,
@@ -605,6 +612,7 @@ pub async fn create_saml_client(
             sign_assertion: body.sign_assertion,
             name_id_format: validated.name_id_format,
             enabled: body.enabled,
+            settings: SamlClientSettings::default(),
         })
         .await
         .map_err(|e| {
@@ -623,7 +631,7 @@ pub async fn create_saml_client(
         None,
         &ctx,
         json!({
-            "clientId": created.id,
+            "clientId": super::sign_in::client_id(created.id),
             "entityId": created.entity_id,
             "acsUrl": created.acs_url,
         }),
@@ -693,6 +701,19 @@ pub async fn update_saml_client(
         body.sign_assertion,
     )?;
 
+    let current = state
+        .saml
+        .store
+        .get_service_provider(user.org_id, client_id)
+        .await
+        .map_err(|e| internal_error("loading SAML client", e))?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "SAML client not found"))?;
+    // The URLs are now what was given, not Keycloak's fallbacks.
+    let settings = SamlClientSettings {
+        acs_is_fallback: false,
+        slo_is_fallback: false,
+        ..current.settings
+    };
     let updated = state
         .saml
         .store
@@ -708,6 +729,7 @@ pub async fn update_saml_client(
                 sign_assertion: body.sign_assertion,
                 name_id_format: validated.name_id_format,
                 enabled: body.enabled,
+                settings,
             },
         )
         .await
@@ -728,7 +750,7 @@ pub async fn update_saml_client(
         None,
         &ctx,
         json!({
-            "clientId": updated.id,
+            "clientId": super::sign_in::client_id(updated.id),
             "entityId": updated.entity_id,
         }),
     )
@@ -776,9 +798,106 @@ pub async fn delete_saml_client(
         Some(user.user_id),
         None,
         &ctx,
-        json!({ "clientId": client_id }),
+        json!({ "clientId": super::sign_in::client_id(client_id) }),
     )
     .await;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ── Routes: the organization's own signing key ───────────────────────────
+
+/// The key an organization signs SAML with instead of the deployment's.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnSamlSigningKeyView {
+    pub kid: String,
+    /// The certificate Service Providers trust.
+    pub certificate_pem: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// The signing key the organization brought from Keycloak, which its Service
+/// Providers already trust. Never private material.
+#[utoipa::path(
+    get,
+    path = "/organizations/current/saml/signing-key",
+    tag = "saml",
+    responses(
+        (status = 200, description = "The organization's own key", body = OwnSamlSigningKeyView),
+        (status = 403, description = "Not an owner or admin", body = ErrorResponse),
+        (status = 404, description = "The deployment's key signs", body = ErrorResponse),
+    )
+)]
+pub async fn get_own_saml_signing_key(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+) -> Result<Json<OwnSamlSigningKeyView>, ApiError> {
+    require_saml_manager(&user)?;
+    let (key, _) = state
+        .saml
+        .store
+        .realm_saml_key(user.org_id)
+        .await
+        .map_err(|e| internal_error("loading the realm's SAML signing key", e))?
+        .ok_or_else(no_own_key)?;
+    Ok(Json(OwnSamlSigningKeyView {
+        kid: key.kid,
+        certificate_pem: key.certificate_pem,
+        created_at: key.created_at,
+    }))
+}
+
+/// Give up the organization's own key and destroy it: the deployment's signs
+/// from now on. Its certificates are in the metadata beforehand, for Service
+/// Providers to learn.
+#[utoipa::path(
+    delete,
+    path = "/organizations/current/saml/signing-key",
+    tag = "saml",
+    responses(
+        (status = 204, description = "The deployment's key signs"),
+        (status = 403, description = "Not an owner or admin", body = ErrorResponse),
+        (status = 404, description = "The deployment's key signs already", body = ErrorResponse),
+    )
+)]
+pub async fn delete_own_saml_signing_key(
+    State(state): State<HekatekeyState>,
+    user: CurrentUser,
+    ctx: ClientContext,
+) -> Result<StatusCode, ApiError> {
+    require_saml_manager(&user)?;
+    let (key, _) = state
+        .saml
+        .store
+        .realm_saml_key(user.org_id)
+        .await
+        .map_err(|e| internal_error("loading the realm's SAML signing key", e))?
+        .ok_or_else(no_own_key)?;
+    state
+        .saml
+        .store
+        .delete_realm_saml_key(user.org_id)
+        .await
+        .map_err(|e| internal_error("deleting the realm's SAML signing key", e))?;
+    let event = AuditEventType::SamlSigningKeyRetired;
+    let metadata = json!({ "kid": key.kid });
+    audit_saml(
+        &state,
+        event,
+        user.org_id,
+        Some(user.user_id),
+        None,
+        &ctx,
+        metadata,
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn no_own_key() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "the organization has no SAML signing key of its own",
+    )
 }

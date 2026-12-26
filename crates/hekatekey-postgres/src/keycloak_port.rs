@@ -10,6 +10,7 @@ use hekatekey_identity::keycloak_storage::{
     BuiltinScope, ClientScopeRow, CredentialDates, KeycloakRealm, KeycloakRole, KeycloakStore,
     RoleClaims, RoleHolder, ServiceAccount,
 };
+use hekatekey_identity::saml::name_id::persistent_attribute;
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -98,8 +99,12 @@ impl KeycloakStore for PgKeycloakStore {
         keycloak_client_id: &str,
         client_id: &str,
     ) -> Result<bool, Error> {
-        keycloak_store::set_keycloak_client_id(&self.pool, org_id, keycloak_client_id, client_id)
-            .await
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let set =
+            keycloak_store::set_keycloak_client_id(&mut tx, org_id, keycloak_client_id, client_id)
+                .await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(set)
     }
 
     async fn role_claims(&self, org_id: Uuid, user_id: Uuid) -> Result<RoleClaims, Error> {
@@ -538,13 +543,17 @@ impl KeycloakStore for PgKeycloakStore {
         attributes: &Value,
     ) -> Result<(), Error> {
         sqlx::query(
-            "INSERT INTO hekatekey_keycloak_user_attributes (org_id, user_id, attributes) \
+            "INSERT INTO hekatekey_keycloak_user_attributes AS a (org_id, user_id, attributes) \
              VALUES ($1, $2, $3) \
-             ON CONFLICT (org_id, user_id) DO UPDATE SET attributes = EXCLUDED.attributes",
+             ON CONFLICT (org_id, user_id) DO UPDATE SET attributes = EXCLUDED.attributes || ( \
+                SELECT coalesce(jsonb_object_agg(key, value), '{}'::jsonb) \
+                FROM jsonb_each(a.attributes) \
+                WHERE starts_with(key, $4) AND NOT EXCLUDED.attributes ? key)",
         )
         .bind(org_id)
         .bind(user_id)
         .bind(attributes)
+        .bind(persistent_attribute(""))
         .execute(&self.pool)
         .await
         .map_err(db_err)?;

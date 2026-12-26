@@ -264,11 +264,39 @@ pub(crate) async fn browser_session(
     session_by_id(state, session_id).await
 }
 
+/// [`session_to_end`] for the browser's session.
+pub(crate) async fn browser_session_to_end(
+    state: &HekatekeyState,
+    headers: &HeaderMap,
+) -> Result<Option<BrowserSession>, ApiError> {
+    let Some(session_id) = cookie_session_id(headers) else {
+        return Ok(None);
+    };
+    session_to_end(state, session_id).await
+}
+
 /// [`browser_session`] for a known session id. Reading it uses it: its idle
 /// limit starts over.
 pub(crate) async fn session_by_id(
     state: &HekatekeyState,
     session_id: Uuid,
+) -> Result<Option<BrowserSession>, ApiError> {
+    find_session(state, session_id, false).await
+}
+
+/// [`session_by_id`], also of a session past its limits: whoever signed the
+/// user in through it was not told, and is when the user signs out.
+pub(crate) async fn session_to_end(
+    state: &HekatekeyState,
+    session_id: Uuid,
+) -> Result<Option<BrowserSession>, ApiError> {
+    find_session(state, session_id, true).await
+}
+
+async fn find_session(
+    state: &HekatekeyState,
+    session_id: Uuid,
+    past_its_limits: bool,
 ) -> Result<Option<BrowserSession>, ApiError> {
     let Ok(session) = state.sessions.get_session(session_id).await else {
         return Ok(None);
@@ -277,7 +305,8 @@ pub(crate) async fn session_by_id(
     let settings = state.org_settings(session.org_id).await?;
     let rule = settings.tokens.sessions.rule();
     let life = session.life();
-    if !life.is_active(&rule, now) {
+    let active = life.is_active(&rule, now);
+    if !active && (!past_its_limits || life.revoked_at.is_some()) {
         return Ok(None);
     }
     let active_member = state
@@ -288,7 +317,9 @@ pub(crate) async fn session_by_id(
     if !active_member || crate::auth::admin_routes::session_blocked(state, &session).await? {
         return Ok(None);
     }
-    crate::auth::session_used(state, session_id, &life, &rule, now).await;
+    if active {
+        crate::auth::session_used(state, session_id, &life, &rule, now).await;
+    }
     let authentication = state
         .provider
         .oidc
