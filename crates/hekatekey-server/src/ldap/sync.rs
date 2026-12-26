@@ -17,7 +17,7 @@
 //! time limit, and one organization has no more than a few: a directory that
 //! is slow, or never ends, is only its own organization's problem.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration as StdDuration;
 
@@ -716,23 +716,26 @@ impl Run<'_> {
             after = Some(last.clone());
             let read_at = Utc::now();
             let entries = self.identified(&links).await?;
-            let mut seen = Vec::with_capacity(links.len());
+            let mut there = Vec::with_capacity(links.len());
             for link in links {
                 let found = entries
                     .get(&link.external_id)
                     .map_or(&[][..], Vec::as_slice);
-                let done = match found {
+                let stopped = match found {
                     [] if link.gone_since.is_none() => {
                         *looked_at += 1;
                         missing.push((link, read_at));
                         continue;
                     }
-                    [] => self.stop(&link, true).await,
+                    [] => self.stop(&link, true, read_at).await,
                     [entry] => {
                         *looked_at += 1;
                         match self.directory.user(entry) {
-                            Ok(user) if user.enabled => self.let_in(&link).await,
-                            Ok(_) => self.stop(&link, false).await,
+                            Ok(user) if user.enabled => {
+                                there.push(link.external_id);
+                                continue;
+                            }
+                            Ok(_) => self.stop(&link, false, read_at).await,
                             // It is there; what is wrong with it may be the
                             // directory's settings.
                             Err(error) => {
@@ -747,18 +750,27 @@ impl Run<'_> {
                         continue;
                     }
                 };
-                match done {
-                    Ok(()) => seen.push(link.external_id),
-                    // The others are looked up all the same.
+                // The others are looked up all the same.
+                if let Err(error) = stopped {
+                    self.counts.failed += 1;
+                    failure.get_or_insert(error);
+                }
+            }
+            store
+                .mark_seen(org_id, &id, Seen::Checked, &there, read_at)
+                .await?;
+            // Read after that: nothing older suspends them any more.
+            let suspended = store.links(org_id, &id, &there).await?;
+            for link in suspended.iter().filter(|link| link.suspended) {
+                match member::restore(state, link, read_at).await {
+                    Ok(true) => self.counts.updated += 1,
+                    Ok(false) => {}
                     Err(error) => {
                         self.counts.failed += 1;
                         failure.get_or_insert(error);
                     }
                 }
             }
-            store
-                .mark_seen(org_id, &id, Seen::Checked, &seen, read_at)
-                .await?;
         }
     }
 
@@ -784,24 +796,11 @@ impl Run<'_> {
         );
     }
 
-    /// The directory has the member disabled, or not at all.
-    async fn stop(&mut self, link: &Link, gone: bool) -> Result<(), Error> {
-        let state = self.lease.state;
-        let is_done = link.suspended && !link.sign_out_due && link.gone_since.is_some() == gone;
-        // Unless an administrator let them in again meanwhile.
-        if is_done && !member::stands(state, link).await? {
-            return Ok(());
-        }
-        if member::suspend(state, link, gone).await? {
+    /// The directory had the member disabled at `read_at`, or not at all.
+    /// Again for whom an administrator let in meanwhile.
+    async fn stop(&mut self, link: &Link, gone: bool, read_at: DateTime<Utc>) -> Result<(), Error> {
+        if member::suspend(self.lease.state, link, gone, read_at).await? {
             self.counts.removed += 1;
-        }
-        Ok(())
-    }
-
-    async fn let_in(&mut self, link: &Link) -> Result<(), Error> {
-        if link.suspended {
-            member::restore(self.lease.state, link).await?;
-            self.counts.updated += 1;
         }
         Ok(())
     }
@@ -812,30 +811,8 @@ impl Run<'_> {
             MemberError::TimeLimit => Ok(()),
             error => Err(error),
         })?;
-        let store = member::store(self.lease.state)?;
-        let (org_id, id) = (self.directory.org_id, self.directory.id.clone());
-        let ids: Vec<String> = missing.iter().map(|(l, _)| l.external_id.clone()).collect();
-        let now = store.links(org_id, &id, &ids).await?;
-        // Seen since: by a sign-in, or a run that reads the users.
-        let seen: HashSet<&str> = now
-            .iter()
-            .filter(|now| {
-                let asked = missing
-                    .iter()
-                    .find(|(l, _)| l.external_id == now.external_id);
-                asked.is_some_and(|(_, read_at)| now.checked_at > *read_at)
-            })
-            .map(|link| link.external_id.as_str())
-            .collect();
         for (link, read_at) in missing {
-            if seen.contains(link.external_id.as_str()) {
-                continue;
-            }
-            self.stop(link, true).await?;
-            let ids = [link.external_id.clone()];
-            store
-                .mark_seen(org_id, &id, Seen::Checked, &ids, *read_at)
-                .await?;
+            self.stop(link, true, *read_at).await?;
         }
         Ok(())
     }

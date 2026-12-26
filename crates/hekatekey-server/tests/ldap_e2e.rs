@@ -2007,9 +2007,12 @@ async fn a_check_does_not_keep_a_refresh_from_what_it_read() {
     assert_eq!(world.worker().await, 2);
     let user = world.user("ana").await.unwrap();
     assert_eq!(user["lastName"], "Souza");
-    let suspended = "SELECT suspended FROM hekatekey_directory_users";
-    let suspended = sqlx::query_scalar::<_, bool>(suspended);
-    assert!(suspended.fetch_one(&world.pool).await.unwrap());
+    let link = "SELECT suspended AND checked_at > now() + interval '30 minutes' \
+                FROM hekatekey_directory_users";
+    let link = sqlx::query_scalar::<_, bool>(link);
+    assert!(link.fetch_one(&world.pool).await.unwrap());
+    // Nor by signing in, until the directory is asked again.
+    world.is_refused("ana", SECRET).await;
     world.done().await;
 }
 

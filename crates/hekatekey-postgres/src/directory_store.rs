@@ -563,13 +563,14 @@ impl DirectoryStore for PgDirectoryStore {
         Ok(count.unsigned_abs())
     }
 
-    async fn update_link(&self, link: &Link) -> Result<(), Error> {
-        sqlx::query(
+    async fn update_link(&self, link: &Link) -> Result<Option<Link>, Error> {
+        let now = sqlx::query(&format!(
             "UPDATE hekatekey_directory_users \
              SET dn = $4, groups = $5, roles = $6, checked_at = GREATEST(checked_at, $7), \
                  refreshed_at = GREATEST(refreshed_at, $8) \
-             WHERE org_id = $1 AND component_id = $2 AND external_id = $3",
-        )
+             WHERE org_id = $1 AND component_id = $2 AND external_id = $3 \
+             RETURNING {LINK_COLUMNS}"
+        ))
         .bind(link.org_id)
         .bind(&link.component_id)
         .bind(&link.external_id)
@@ -578,10 +579,10 @@ impl DirectoryStore for PgDirectoryStore {
         .bind(&link.roles)
         .bind(link.checked_at)
         .bind(link.refreshed_at)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(())
+        now.as_ref().map(link_from_row).transpose().map_err(db_err)
     }
 
     async fn mark_seen(
@@ -607,17 +608,22 @@ impl DirectoryStore for PgDirectoryStore {
         Ok(())
     }
 
-    async fn suspend_linked(&self, link: &Link, gone: bool) -> Result<bool, Error> {
+    async fn suspend_linked(
+        &self,
+        link: &Link,
+        gone: bool,
+        read_at: DateTime<Utc>,
+    ) -> Result<Option<bool>, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        let Some((standing, known)) = lock_link(&mut tx, link).await? else {
-            return Ok(false);
+        let Some((standing, known)) = lock_link(&mut tx, link, read_at).await? else {
+            return Ok(None);
         };
         // Suspended before the directory said so: by someone here.
         sqlx::query(
             "UPDATE hekatekey_directory_users \
              SET suspended = TRUE, suspended_here = suspended_here OR $3, \
                  gone_since = CASE WHEN $4 THEN COALESCE(gone_since, now()) END, \
-                 sign_out_due = sign_out_due OR $5 \
+                 sign_out_due = sign_out_due OR $5, checked_at = $6 \
              WHERE org_id = $1 AND user_id = $2",
         )
         .bind(link.org_id)
@@ -625,6 +631,7 @@ impl DirectoryStore for PgDirectoryStore {
         .bind(!standing && !known.suspended)
         .bind(gone)
         .bind(standing)
+        .bind(read_at)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
@@ -632,7 +639,7 @@ impl DirectoryStore for PgDirectoryStore {
             suspend_membership(&mut tx, link, true).await?;
         }
         tx.commit().await.map_err(db_err)?;
-        Ok(standing)
+        Ok(Some(standing))
     }
 
     async fn signed_out(&self, link: &Link) -> Result<(), Error> {
@@ -648,9 +655,9 @@ impl DirectoryStore for PgDirectoryStore {
         Ok(())
     }
 
-    async fn restore_linked(&self, link: &Link) -> Result<bool, Error> {
+    async fn restore_linked(&self, link: &Link, read_at: DateTime<Utc>) -> Result<bool, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        let Some((standing, known)) = lock_link(&mut tx, link).await? else {
+        let Some((standing, known)) = lock_link(&mut tx, link, read_at).await? else {
             return Ok(false);
         };
         if !known.suspended {
@@ -658,11 +665,12 @@ impl DirectoryStore for PgDirectoryStore {
         }
         let kept: bool = sqlx::query_scalar(
             "UPDATE hekatekey_directory_users SET suspended = FALSE, gone_since = NULL, \
-                 sign_out_due = FALSE \
+                 sign_out_due = FALSE, checked_at = $3 \
              WHERE org_id = $1 AND user_id = $2 RETURNING suspended_here",
         )
         .bind(link.org_id)
         .bind(link.user_id)
+        .bind(read_at)
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
@@ -954,10 +962,12 @@ fn group_from_row(row: &PgRow) -> Result<Group, Error> {
 }
 
 /// Lock a member and their link: whether they are let in, and the link as
-/// it is now. `None` when either is gone.
+/// it is now. `None` when either is gone, or the directory was asked about
+/// them after `read_at`.
 async fn lock_link(
     tx: &mut Transaction<'_, Postgres>,
     link: &Link,
+    read_at: DateTime<Utc>,
 ) -> Result<Option<(bool, Link)>, Error> {
     // In the order an administrator's suspension takes them.
     let standing: Option<bool> = sqlx::query_scalar(
@@ -979,7 +989,8 @@ async fn lock_link(
     .await
     .map_err(db_err)?;
     let known = known.as_ref().map(link_from_row).transpose();
-    Ok(standing.zip(known.map_err(db_err)?))
+    let known = known.map_err(db_err)?;
+    Ok(standing.zip(known.filter(|known| known.checked_at <= read_at)))
 }
 
 async fn suspend_membership(
