@@ -424,7 +424,7 @@ async fn required_actions_come_with_the_realm_and_its_new_users() {
     let plan = plan_import(&export, &options(), &mut || "generated-secret".to_string());
     let told = told(&plan.findings, "user:alice");
     assert!(told.contains("of-a-plugin") && told.contains("VERIFY_EMAIL"));
-    let run = ImportRun::default();
+    let run = ImportRun::new(TotpSeeds::AsTheyCame);
     import(&pool, &plan, &administrator_policy(), &run)
         .await
         .unwrap();
