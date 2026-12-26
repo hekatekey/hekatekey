@@ -142,7 +142,11 @@ async fn hinted_provider(
         .and_then(|o| o.org_id)
         .or(flow.client.org_id)?;
     let offered = crate::broker::offered(state, org_id).await.ok()?;
-    let provider = offered.iter().find(|p| p.alias == hint)?;
+    let mut named = offered.iter().filter(|p| p.alias == hint);
+    // Two from before an alias was one provider's: the page says so.
+    let (Some(provider), None) = (named.next(), named.next()) else {
+        return None;
+    };
     let url = crate::broker::sign_in_url(&flow.config.issuer, org_id, &provider.alias, interaction);
     Some(match flow.request.login_hint.as_deref() {
         Some(login) => super::super::append_query(&url, &[("login_hint", login)]),

@@ -23,17 +23,20 @@ async fn exists(state: &HekatekeyState, org_id: Uuid, group_id: Uuid) -> Result<
     }
 }
 
-/// Refuse mappings to groups of elsewhere or that administer the realm.
+/// Refuse mappings to groups of elsewhere or that administer the realm. Those
+/// in `existing` were checked: a group deleted or promoted since then does not
+/// stop another change, and [`apply`] leaves it alone.
 pub(super) async fn check_mappings(
     state: &HekatekeyState,
     org_id: Uuid,
     mappings: &[GroupMapping],
+    existing: &[GroupMapping],
 ) -> Result<(), ApiError> {
     let refused = |message: String| Err(ApiError::new(StatusCode::BAD_REQUEST, message));
     if mappings.len() > MAX_GROUP_MAPPINGS {
         return refused(format!("at most {MAX_GROUP_MAPPINGS} groupMappings"));
     }
-    for mapping in mappings {
+    for mapping in mappings.iter().filter(|m| !existing.contains(m)) {
         if mapping.value.is_empty() || mapping.value.len() > MAX_VALUE_LEN {
             return refused(format!(
                 "a groupMappings value must be 1 to {MAX_VALUE_LEN} bytes"

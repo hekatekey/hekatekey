@@ -18,7 +18,7 @@ use hekatekey_identity::broker::{
     ProviderPreset, UpdateIdentityProvider,
 };
 use hekatekey_identity::signing_key::SealedPrivateKey;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::keycloak_store::lock_names;
@@ -210,6 +210,22 @@ pub(crate) async fn check_alias(
         )));
     }
     Ok(())
+}
+
+/// Aliases that a provider of either protocol has in the same organization,
+/// from before they were kept apart. Nobody can tell which one is meant: the
+/// sign-in page refuses both until one is disabled or deleted.
+pub async fn duplicated_aliases(
+    conn: &mut PgConnection,
+) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT o.org_id, o.alias FROM hekatekey_identity_providers o \
+         JOIN hekatekey_saml_identity_providers s \
+           ON s.org_id = o.org_id AND lower(s.alias) = lower(o.alias) \
+         ORDER BY o.org_id, o.alias",
+    )
+    .fetch_all(conn)
+    .await
 }
 
 impl PgIdentityProviderStore {
@@ -486,11 +502,24 @@ impl BrokerStateStore for PgBrokerStateStore {
 #[derive(Clone)]
 pub struct PgBrokerFederatedIdentityStore {
     pool: PgPool,
+    table: &'static str,
 }
 
 impl PgBrokerFederatedIdentityStore {
+    /// Links to OpenID Connect providers.
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            table: "hekatekey_broker_federated_identities",
+        }
+    }
+
+    /// Links to SAML providers.
+    pub fn saml(pool: PgPool) -> Self {
+        Self {
+            pool,
+            table: "hekatekey_saml_federated_identities",
+        }
     }
 }
 
@@ -516,8 +545,9 @@ impl FederatedIdentityStore for PgBrokerFederatedIdentityStore {
         provider_id: Uuid,
         external_subject: &str,
     ) -> Result<Option<FederatedIdentityLink>, Error> {
+        let table = self.table;
         let sql = format!(
-            "SELECT {LINK_COLUMNS} FROM hekatekey_broker_federated_identities \
+            "SELECT {LINK_COLUMNS} FROM {table} \
              WHERE provider_id = $1 AND external_subject = $2"
         );
         let row = sqlx::query(&sql)
@@ -534,8 +564,9 @@ impl FederatedIdentityStore for PgBrokerFederatedIdentityStore {
         org_id: Uuid,
         account_id: Uuid,
     ) -> Result<Vec<FederatedIdentityLink>, Error> {
+        let table = self.table;
         let sql = format!(
-            "SELECT {LINK_COLUMNS} FROM hekatekey_broker_federated_identities \
+            "SELECT {LINK_COLUMNS} FROM {table} \
              WHERE org_id = $1 AND account_id = $2 ORDER BY linked_at ASC"
         );
         let rows = sqlx::query(&sql)
@@ -556,12 +587,13 @@ impl FederatedIdentityStore for PgBrokerFederatedIdentityStore {
         external_email: Option<&str>,
     ) -> Result<FederatedIdentityLink, Error> {
         let id = Uuid::now_v7();
+        let table = self.table;
         let sql = format!(
-            "INSERT INTO hekatekey_broker_federated_identities \
+            "INSERT INTO {table} AS links \
                  (id, account_id, org_id, provider_id, external_subject, external_email) \
              VALUES ($1, $2, $3, $4, $5, $6) \
              ON CONFLICT (provider_id, external_subject) \
-             DO UPDATE SET external_email = COALESCE(EXCLUDED.external_email, hekatekey_broker_federated_identities.external_email) \
+             DO UPDATE SET external_email = COALESCE(EXCLUDED.external_email, links.external_email) \
              RETURNING {LINK_COLUMNS}"
         );
         let row = sqlx::query(&sql)
@@ -583,16 +615,17 @@ impl FederatedIdentityStore for PgBrokerFederatedIdentityStore {
         account_id: Uuid,
         provider_id: Uuid,
     ) -> Result<bool, Error> {
-        let res = sqlx::query(
-            "DELETE FROM hekatekey_broker_federated_identities \
-             WHERE org_id = $1 AND account_id = $2 AND provider_id = $3",
-        )
-        .bind(org_id)
-        .bind(account_id)
-        .bind(provider_id)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
+        let table = self.table;
+        let sql = format!(
+            "DELETE FROM {table} WHERE org_id = $1 AND account_id = $2 AND provider_id = $3"
+        );
+        let res = sqlx::query(&sql)
+            .bind(org_id)
+            .bind(account_id)
+            .bind(provider_id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
         Ok(res.rows_affected() > 0)
     }
 }

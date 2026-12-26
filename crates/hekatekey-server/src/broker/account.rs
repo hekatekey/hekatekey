@@ -1,12 +1,14 @@
 //! Which account an upstream identity signs in to, and what follows the
 //! sign-in: the same rules for OpenID Connect and SAML providers.
 
+use std::sync::Arc;
+
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{
     resolve_broker_identity, AccountResolution, AccountResolutionPolicy, BrokerError,
-    ExistingUserMatch, VerifiedUpstreamIdentity,
+    ExistingUserMatch, FederatedIdentityStore, VerifiedUpstreamIdentity,
 };
 use hekatekey_identity::role::{MemberStatus, Role};
 use serde_json::json;
@@ -15,6 +17,7 @@ use uuid::Uuid;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::sign_in_name;
 use crate::oauth::interaction::{self, Authenticated, Interaction};
+use crate::ui::required_action::RequiredAction;
 use crate::{internal_error, ApiError, HekatekeyState};
 
 /// The provider that vouches for an identity.
@@ -69,27 +72,23 @@ fn refuse(reason: &'static str, status: StatusCode, message: impl Into<String>) 
 }
 
 impl Voucher<'_> {
+    fn links<'s>(&self, state: &'s HekatekeyState) -> &'s Arc<dyn FederatedIdentityStore> {
+        match self.protocol {
+            Protocol::Oidc => &state.storage.broker_identities,
+            Protocol::Saml => &state.storage.saml_identities,
+        }
+    }
+
     async fn linked(
         &self,
         state: &HekatekeyState,
         subject: &str,
     ) -> Result<Option<Uuid>, ApiError> {
-        match self.protocol {
-            Protocol::Oidc => state
-                .storage
-                .broker_identities
-                .find_by_subject(self.provider_id, subject)
-                .await
-                .map(|link| link.map(|l| l.account_id)),
-            Protocol::Saml => {
-                state
-                    .storage
-                    .federated_identities
-                    .find(self.org_id, self.issuer, subject)
-                    .await
-            }
-        }
-        .map_err(|e| internal_error("looking up a federated identity", e))
+        self.links(state)
+            .find_by_subject(self.provider_id, subject)
+            .await
+            .map(|link| link.map(|l| l.account_id))
+            .map_err(|e| internal_error("looking up a federated identity", e))
     }
 
     async fn link(
@@ -99,22 +98,11 @@ impl Voucher<'_> {
         subject: &str,
         email: Option<&str>,
     ) -> Result<Uuid, ApiError> {
-        match self.protocol {
-            Protocol::Oidc => state
-                .storage
-                .broker_identities
-                .link(user_id, self.org_id, self.provider_id, subject, email)
-                .await
-                .map(|link| link.account_id),
-            Protocol::Saml => {
-                state
-                    .storage
-                    .federated_identities
-                    .link(self.org_id, self.issuer, subject, user_id)
-                    .await
-            }
-        }
-        .map_err(|e| internal_error("linking a federated identity", e))
+        self.links(state)
+            .link(user_id, self.org_id, self.provider_id, subject, email)
+            .await
+            .map(|link| link.account_id)
+            .map_err(|e| internal_error("linking a federated identity", e))
     }
 
     async fn record(
@@ -259,6 +247,14 @@ pub(crate) async fn resolve(
             "this account or organization is suspended or disabled",
         ));
     }
+    // `IdentityBrokerService.validateUser`: a lockout holds here too.
+    if login_hardening::is_locked_at(state, resolved.user_id, org_id, ctx).await? {
+        return Err(refuse(
+            "locked",
+            StatusCode::FORBIDDEN,
+            "this account cannot sign in to this organization now",
+        ));
+    }
     Ok(resolved)
 }
 
@@ -268,6 +264,21 @@ pub(crate) async fn resolve(
 pub(crate) fn can_continue(interaction: &Interaction, org_id: Uuid) -> bool {
     let request = &interaction.state.request;
     !request.prompt.none && request.saml.as_ref().is_none_or(|s| s.org_id == org_id)
+}
+
+/// Since when the user must have been authenticated for `interaction`, if its
+/// request does not take any earlier sign-in: `prompt=login`, `max_age`, a
+/// service provider's `ForceAuthn`, or an action that wants a recent one.
+pub(crate) fn authenticated_since(
+    interaction: &Interaction,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let request = &interaction.state.request;
+    if request.prompt.login || RequiredAction::requested(request).is_some() {
+        return Some(now);
+    }
+    // An age before all time asks for nothing.
+    Duration::try_seconds(request.max_age?).and_then(|age| now.checked_sub_signed(age))
 }
 
 /// Record in `interaction` that session `session_id` signed `user_id` in.

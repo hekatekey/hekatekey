@@ -22,6 +22,7 @@ use hekatekey_identity::broker::{
     BrokerError, GeneratedBrokerAuth, IdentityProvider, NewBrokerAuthState, ProviderPreset,
     VerifiedUpstreamIdentity, DEFAULT_BROKER_STATE_TTL_SECONDS,
 };
+use hekatekey_identity::saml::models::SamlIdentityProvider;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -135,19 +136,17 @@ pub async fn broker_login(
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such organization"))?;
     // If linked to an OAuth interaction, ensure it is open and bound to this browser.
-    let interaction_id = match query.interaction {
-        Some(id) => {
-            if interaction_for(&state, id, &headers, org_id)
+    let interaction = match query.interaction {
+        Some(id) => Some(
+            interaction_for(&state, id, &headers, org_id)
                 .await?
-                .is_none()
-            {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    "the authorization interaction is invalid or expired",
-                ));
-            }
-            Some(id)
-        }
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "the authorization interaction is invalid or expired",
+                    )
+                })?,
+        ),
         None => None,
     };
 
@@ -160,16 +159,26 @@ pub async fn broker_login(
         .await
         .map_err(|e| internal_error("loading identity provider", e))?
         .filter(|p| p.enabled);
-    let Some(provider) = provider else {
-        return sign_in_with_saml(
-            &state,
-            &client_ctx,
-            org_id,
-            &alias,
-            interaction_id,
-            return_to,
-        )
-        .await;
+    let saml = super::saml_provider(&state, org_id, &alias).await?;
+    let provider = match (provider, saml) {
+        (Some(provider), None) => provider,
+        (None, Some(provider)) => {
+            return sign_in_with_saml(&state, &client_ctx, provider, interaction, return_to).await
+        }
+        (None, None) => {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "no enabled identity provider with that alias",
+            ))
+        }
+        // From before an alias was one provider's.
+        (Some(_), Some(_)) => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "two identity providers have that alias: an administrator must disable or \
+                 delete one",
+            ))
+        }
     };
 
     // SSRF-check the upstream authorization endpoint before redirecting.
@@ -201,7 +210,7 @@ pub async fn broker_login(
             nonce: generated.nonce.clone(),
             code_verifier: generated.code_verifier.clone(),
             redirect_uri: redirect_uri.clone(),
-            interaction_id,
+            interaction_id: interaction.map(|i| i.id),
             return_to,
             expires_at: generated.expires_at,
         })
@@ -228,53 +237,33 @@ pub async fn broker_login(
     ))
 }
 
-/// Start the sign-in with a SAML provider: both protocols share this URL, and
-/// an alias names one provider of the organization.
+/// Start the sign-in with a SAML provider: both protocols share this URL.
 async fn sign_in_with_saml(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
-    org_id: Uuid,
-    alias: &str,
-    interaction_id: Option<Uuid>,
+    provider: SamlIdentityProvider,
+    interaction: Option<interaction::Interaction>,
     return_to: Option<String>,
 ) -> Result<Response, ApiError> {
-    let provider = super::saml_provider(state, org_id, alias)
-        .await?
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::NOT_FOUND,
-                "no enabled identity provider with that alias",
-            )
-        })?;
-    // The provider knows this server by one name, whichever way in was used.
-    let org_ref = state
-        .provider
-        .oidc
-        .organization_slug(org_id)
-        .await
-        .map_err(|e| internal_error("loading the organization's slug", e))?
-        .unwrap_or_else(|| org_id.to_string());
-    let target = match interaction_id {
+    let target = match &interaction {
         // Back under the realm the sign-in started in.
-        Some(id) => Some(format!(
-            "{}/oauth/authorize/resume?interaction={id}",
-            crate::ui::render::base_path(state).await
+        Some(interaction) => Some(format!(
+            "{}/oauth/authorize/resume?interaction={}",
+            crate::ui::render::base_path(state).await,
+            interaction.id
         )),
         None => return_to,
     };
-    sp_routes::start(
-        state,
-        client_ctx,
-        provider,
-        sp_routes::Start {
-            org_ref: &org_ref,
-            target,
-            interaction_id,
-            relay_state: None,
-            post: false,
-        },
-    )
-    .await
+    let start = sp_routes::Start {
+        target,
+        interaction_id: interaction.as_ref().map(|i| i.id),
+        authenticated_since: interaction
+            .as_ref()
+            .and_then(|i| account::authenticated_since(i, Utc::now())),
+        relay_state: None,
+        post: false,
+    };
+    sp_routes::start(state, client_ctx, provider, start).await
 }
 
 /// Complete an upstream OIDC brokered sign-in: atomically consumes the

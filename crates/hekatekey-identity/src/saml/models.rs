@@ -40,6 +40,9 @@ pub struct SamlIdentityProvider {
     /// Until when what its metadata said holds. `None`: it set no end, or
     /// there is no metadata URL.
     pub metadata_valid_until: Option<DateTime<Utc>>,
+    /// The metadata was signed by a certificate known to be the provider's:
+    /// from then on an unsigned document changes nothing.
+    pub metadata_signed: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -98,6 +101,8 @@ pub struct MetadataUpdate {
     pub valid_until: Option<DateTime<Utc>>,
     /// When to read it again.
     pub refresh_at: DateTime<Utc>,
+    /// See [`SamlIdentityProvider::metadata_signed`].
+    pub signed: bool,
 }
 
 /// Input to create a [`SamlIdentityProvider`].
@@ -118,6 +123,7 @@ pub struct NewSamlIdentityProvider {
     pub metadata_valid_until: Option<DateTime<Utc>>,
     /// When to read the metadata URL again, if there is one.
     pub metadata_refresh_at: Option<DateTime<Utc>>,
+    pub metadata_signed: bool,
 }
 
 /// Input to update a [`SamlIdentityProvider`].
@@ -136,6 +142,7 @@ pub struct UpdateSamlIdentityProvider {
     pub metadata_valid_until: Option<DateTime<Utc>>,
     /// When to read the metadata URL again, if there is one.
     pub metadata_refresh_at: Option<DateTime<Utc>>,
+    pub metadata_signed: bool,
 }
 
 /// A downstream SAML 2.0 Service Provider client configured for an organization
@@ -370,6 +377,9 @@ pub struct SamlAuthRequestRecord {
     pub relay_state: Option<String>,
     /// The application's request the sign-in is for.
     pub interaction_id: Option<Uuid>,
+    /// The provider must have authenticated the user since then: it was asked
+    /// to (`ForceAuthn`).
+    pub authenticated_since: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub consumed_at: Option<DateTime<Utc>>,
@@ -424,7 +434,12 @@ pub struct ValidatedSamlAssertion {
     pub display_name: Option<String>,
     pub groups: Vec<String>,
     pub attributes: BTreeMap<String, Vec<String>>,
+    /// When the provider authenticated the user, if it says so.
+    pub authn_instant: Option<DateTime<Utc>>,
     pub not_on_or_after: DateTime<Utc>,
+    /// Until when this very assertion passes validation, clock skew included:
+    /// how long its id must be remembered.
+    pub accepted_until: DateTime<Utc>,
 }
 
 /// Parsed SAML 2.0 `<samlp:AuthnRequest>` received by HekateKey when acting as IdP.

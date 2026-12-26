@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, SubsecRound, Utc};
-use hekatekey_identity::broker::{IdentityProviderStore, NewIdentityProvider, ProviderPreset};
+use hekatekey_identity::broker::{
+    FederatedIdentityStore, IdentityProviderStore, NewIdentityProvider, ProviderPreset,
+};
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::saml::keys::{generate_saml_signing_key, NewSamlSigningKey};
 use hekatekey_identity::saml::models::{
@@ -48,6 +50,8 @@ async fn states(saml: &Arc<dyn SamlStorage>) -> Vec<(String, SigningKeyState)> {
 pub struct SamlStores {
     pub saml: Arc<dyn SamlStorage>,
     pub identity_providers: Arc<dyn IdentityProviderStore>,
+    /// Accounts linked to SAML providers.
+    pub links: Arc<dyn FederatedIdentityStore>,
     pub stores: Stores,
 }
 
@@ -56,6 +60,7 @@ impl From<Storage> for SamlStores {
         SamlStores {
             saml: storage.saml.clone(),
             identity_providers: storage.identity_providers.clone(),
+            links: storage.saml_identities.clone(),
             stores: storage.into(),
         }
     }
@@ -608,6 +613,7 @@ fn provider(org_id: Uuid, alias: &str) -> NewSamlIdentityProvider {
         settings: SamlProviderSettings::default(),
         metadata_valid_until: None,
         metadata_refresh_at: None,
+        metadata_signed: false,
     }
 }
 
@@ -642,16 +648,22 @@ pub async fn an_identity_provider_keeps_its_settings(SamlStores { saml, stores, 
         settings: settings.clone(),
         metadata_valid_until: Some(now),
         metadata_refresh_at: Some(now),
+        metadata_signed: true,
     };
-    saml.update_provider(org, plain.id, &update)
+    let updated = saml.update_provider(&plain, &update).await.unwrap();
+    assert!(updated.unwrap().updated_at > plain.updated_at);
+    // `plain` is no longer what is stored.
+    assert!(saml
+        .update_provider(&plain, &update)
         .await
         .unwrap()
-        .unwrap();
+        .is_none());
     // Found whatever the case of the alias.
     let found = saml.get_provider_by_alias(org, "PLAIN").await.unwrap();
     let found = found.unwrap();
     assert_eq!(found.settings, settings);
     assert_eq!(found.metadata_valid_until, Some(now));
+    assert!(found.metadata_signed && !plain.metadata_signed);
     assert_eq!(found.x509_certs_pem, ["one", "two"]);
 }
 
@@ -685,12 +697,14 @@ pub async fn provider_metadata_is_refreshed_once_and_not_over_a_change(
         x509_certs_pem: vec!["three".into()],
         valid_until: Some(at(60)),
         refresh_at: at(30),
+        signed: true,
     };
     let stored = saml.update_metadata(&read, &update).await.unwrap().unwrap();
     assert_eq!(stored.sso_url, update.sso_url);
     assert_eq!(stored.x509_certs_pem, update.x509_certs_pem);
     assert_eq!(stored.metadata_valid_until, update.valid_until);
     assert_eq!(stored.settings, read.settings);
+    assert!(stored.metadata_signed);
     assert!(!claim(read.id, at(29), at(40)).await.unwrap());
     assert!(claim(read.id, at(30), at(40)).await.unwrap());
 
@@ -707,11 +721,81 @@ pub async fn provider_metadata_is_refreshed_once_and_not_over_a_change(
         .is_some());
 }
 
+pub async fn a_link_goes_with_its_provider(
+    SamlStores {
+        saml,
+        links,
+        stores,
+        ..
+    }: &SamlStores,
+) {
+    let org = org(stores, "Acme").await;
+    let mut users = Vec::new();
+    for email in ["ada@acme.test", "eve@acme.test"] {
+        let user = stores
+            .orgs
+            .upsert_user(Uuid::now_v7(), Some(email), None)
+            .await;
+        users.push(user.unwrap().user_id);
+    }
+    let [ada, eve] = users[..] else { panic!() };
+    // The same entity id: only the provider tells their subjects apart.
+    let one = saml.create_provider(&provider(org, "one")).await.unwrap();
+    let two = saml.create_provider(&provider(org, "two")).await.unwrap();
+    let link = |user, provider| links.link(user, org, provider, "subject", None);
+    let holder = |provider| async move {
+        let found = links.find_by_subject(provider, "subject").await.unwrap();
+        found.map(|link| link.account_id)
+    };
+    link(ada, one.id).await.unwrap();
+    assert_eq!(holder(one.id).await, Some(ada));
+    assert_eq!(holder(two.id).await, None);
+    link(eve, two.id).await.unwrap();
+    // Who has it keeps it.
+    assert_eq!(link(eve, one.id).await.unwrap().account_id, ada);
+    let of_ada = links.list_for_account(org, ada).await.unwrap();
+    assert_eq!(of_ada.len(), 1);
+    assert_eq!(of_ada[0].provider_id, one.id);
+
+    assert!(links.unlink(org, ada, one.id).await.unwrap());
+    assert!(!links.unlink(org, ada, one.id).await.unwrap());
+    assert_eq!(holder(one.id).await, None);
+
+    // Another entity id is another provider's subjects.
+    link(ada, one.id).await.unwrap();
+    let mut update = UpdateSamlIdentityProvider {
+        display_name: "Renamed".into(),
+        entity_id: one.entity_id.clone(),
+        sso_url: one.sso_url.clone(),
+        x509_certs_pem: one.x509_certs_pem.clone(),
+        name_id_format: one.name_id_format.clone(),
+        want_assertions_signed: true,
+        enabled: true,
+        jit_provisioning: false,
+        settings: SamlProviderSettings::default(),
+        metadata_valid_until: None,
+        metadata_refresh_at: None,
+        metadata_signed: false,
+    };
+    let one = saml.update_provider(&one, &update).await.unwrap().unwrap();
+    assert_eq!(holder(one.id).await, Some(ada));
+    update.entity_id = "https://other.test".into();
+    let one = saml.update_provider(&one, &update).await.unwrap().unwrap();
+    assert_eq!(holder(one.id).await, None);
+
+    link(ada, one.id).await.unwrap();
+    assert!(saml.delete_provider(org, one.id).await.unwrap());
+    assert_eq!(holder(one.id).await, None);
+    assert!(links.list_for_account(org, ada).await.unwrap().is_empty());
+    assert_eq!(holder(two.id).await, Some(eve));
+}
+
 pub async fn an_alias_is_one_providers(stores: &SamlStores) {
     let SamlStores {
         saml,
         identity_providers,
         stores,
+        ..
     } = stores;
     let (acme, globex) = (org(stores, "Acme").await, org(stores, "Globex").await);
     let oidc = |org_id, alias: &str| NewIdentityProvider {
@@ -781,6 +865,7 @@ pub async fn a_saml_request_is_answered_once_for_its_interaction(
         provider_id: corp.id,
         relay_state: Some("/next".into()),
         interaction_id: Some(Uuid::now_v7()),
+        authenticated_since: Some(now - Duration::hours(1)),
         created_at: now,
         expires_at: now + Duration::minutes(10),
         consumed_at: None,
@@ -791,5 +876,6 @@ pub async fn a_saml_request_is_answered_once_for_its_interaction(
     let taken = consume(corp.id).await.unwrap().unwrap();
     assert_eq!(taken.interaction_id, record.interaction_id);
     assert_eq!(taken.relay_state, record.relay_state);
+    assert_eq!(taken.authenticated_since, record.authenticated_since);
     assert!(consume(corp.id).await.unwrap().is_none());
 }

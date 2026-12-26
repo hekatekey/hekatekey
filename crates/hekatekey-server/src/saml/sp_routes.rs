@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Form;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{
     validate_return_to, AccountResolutionPolicy, VerifiedUpstreamIdentity,
@@ -42,6 +42,10 @@ use crate::{internal_error, ApiError, ErrorResponse};
 
 const AUTHN_REQUEST_TTL_MINUTES: i64 = 10;
 
+/// How much longer than it is accepted an assertion's id is remembered: for
+/// the time a request takes, and between the clocks of two instances.
+const REPLAY_MARGIN: Duration = Duration::minutes(5);
+
 #[derive(Deserialize)]
 pub struct SpMetadataQuery {
     pub alias: Option<String>,
@@ -60,6 +64,18 @@ pub struct AcsForm {
     pub saml_response: String,
     #[serde(rename = "RelayState")]
     pub relay_state: Option<String>,
+}
+
+/// The entity id and the ACS URL a provider knows the organization by: always
+/// with the organization's id, whichever name the request had. A slug may be
+/// given, changed or taken away after the provider was told.
+fn names(base: &str, org_id: Uuid, alias: Option<&str>) -> (String, String) {
+    let base = format!("{base}/saml/{org_id}");
+    let acs = match alias {
+        Some(alias) => format!("{base}/{alias}/acs"),
+        None => format!("{base}/acs"),
+    };
+    (format!("{base}/metadata"), acs)
 }
 
 /// Publish SAML 2.0 Service Provider metadata XML for an organization.
@@ -82,18 +98,13 @@ pub async fn sp_metadata(
     Path(org): Path<String>,
     Query(query): Query<SpMetadataQuery>,
 ) -> Result<Response, ApiError> {
-    let (org_id, org_ref) = resolve_org(&state, &org).await?;
+    let (org_id, _) = resolve_org(&state, &org).await?;
     let base = effective_base_url(&state, org_id).await?;
-    let entity_id = format!("{base}/saml/{org_ref}/metadata");
-    let acs_url = match query
+    let alias = query
         .alias
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(alias) => format!("{base}/saml/{org_ref}/{alias}/acs"),
-        None => format!("{base}/saml/{org_ref}/acs"),
-    };
+        .map(|alias| alias.trim().to_ascii_lowercase())
+        .filter(|alias| !alias.is_empty());
+    let (entity_id, acs_url) = names(&base, org_id, alias.as_deref());
     let xml = generate_sp_metadata(&entity_id, &acs_url, NAMEID_FORMAT_EMAIL, None);
     let mut response = (StatusCode::OK, xml).into_response();
     response.headers_mut().insert(
@@ -128,13 +139,13 @@ pub async fn sp_login(
     Path((org, alias)): Path<(String, String)>,
     Query(query): Query<SpLoginQuery>,
 ) -> Result<Response, ApiError> {
-    let (org_id, org_ref) = resolve_org(&state, &org).await?;
+    let (org_id, _) = resolve_org(&state, &org).await?;
     let provider = provider(&state, org_id, &alias).await?;
     let relay_state = query.relay_state.as_deref().and_then(validate_return_to);
     let start_with = Start {
-        org_ref: &org_ref,
         target: relay_state.clone(),
         interaction_id: None,
+        authenticated_since: None,
         relay_state,
         post: query
             .binding
@@ -155,15 +166,15 @@ async fn provider(
 }
 
 /// The sign-in to start with a provider.
-pub(crate) struct Start<'a> {
-    /// What the provider knows the organization by: part of this server's
-    /// entity id and ACS URL.
-    pub org_ref: &'a str,
+pub(crate) struct Start {
     /// Where the browser goes once signed in: a path of this server.
     pub target: Option<String>,
     /// The application's request the sign-in is for. The caller checked that
     /// it is this browser's and can be continued.
     pub interaction_id: Option<Uuid>,
+    /// The user must have been authenticated since then: the provider is
+    /// asked to do it again, whatever session it has.
+    pub authenticated_since: Option<DateTime<Utc>>,
     /// Sent to the provider. Its answer's is not read.
     pub relay_state: Option<String>,
     /// By the HTTP-POST binding.
@@ -175,13 +186,12 @@ pub(crate) async fn start(
     state: &HekatekeyState,
     ctx: &ClientContext,
     provider: SamlIdentityProvider,
-    start: Start<'_>,
+    start: Start,
 ) -> Result<Response, ApiError> {
     let org_id = provider.org_id;
     let provider = provider_metadata::up_to_date(state, ctx, provider).await?;
     let base = effective_base_url(state, org_id).await?;
-    let sp_entity_id = format!("{base}/saml/{}/metadata", start.org_ref);
-    let acs_url = format!("{base}/saml/{}/{}/acs", start.org_ref, provider.alias);
+    let (sp_entity_id, acs_url) = names(&base, org_id, Some(&provider.alias));
 
     let now = Utc::now();
     let request_id = generate_saml_id();
@@ -194,6 +204,7 @@ pub(crate) async fn start(
             provider_id: provider.id,
             relay_state: start.target,
             interaction_id: start.interaction_id,
+            authenticated_since: start.authenticated_since,
             created_at: now,
             expires_at: now + Duration::minutes(AUTHN_REQUEST_TTL_MINUTES),
             consumed_at: None,
@@ -215,7 +226,7 @@ pub(crate) async fn start(
         acs_url: &acs_url,
         sp_entity_id: &sp_entity_id,
         name_id_format: &provider.name_id_format,
-        force_authn: false,
+        force_authn: start.authenticated_since.is_some(),
     });
 
     if start.post {
@@ -284,10 +295,10 @@ pub async fn sp_acs(
     headers: HeaderMap,
     Form(form): Form<AcsForm>,
 ) -> Result<Response, ApiError> {
-    let (org_id, org_ref) = resolve_org(&state, &org).await?;
+    let (org_id, _) = resolve_org(&state, &org).await?;
     let provider = provider(&state, org_id, &alias).await?;
     let provider = provider_metadata::up_to_date(&state, &ctx, provider).await?;
-    match accept(&state, &ctx, &headers, &org_ref, &alias, &provider, &form).await {
+    match accept(&state, &ctx, &headers, &provider, &form).await {
         Ok(response) => Ok(response),
         Err(refusal) => {
             let details = json!({
@@ -307,13 +318,12 @@ async fn accept(
     state: &HekatekeyState,
     ctx: &ClientContext,
     headers: &HeaderMap,
-    org_ref: &str,
-    alias: &str,
     provider: &SamlIdentityProvider,
     form: &AcsForm,
 ) -> Result<Response, Refusal> {
     let org_id = provider.org_id;
     let base = effective_base_url(state, org_id).await?;
+    let (sp_entity_id, acs_url) = names(&base, org_id, Some(&provider.alias));
     let now = Utc::now();
     let bad_request =
         |reason: &'static str| Refusal::new(reason, ApiError::new(StatusCode::BAD_REQUEST, reason));
@@ -324,8 +334,8 @@ async fn accept(
         &SamlResponseValidationParams {
             idp_entity_id: &provider.entity_id,
             idp_x509_certs_pem: &provider.x509_certs_pem,
-            sp_entity_id: &format!("{base}/saml/{org_ref}/metadata"),
-            acs_url: &format!("{base}/saml/{org_ref}/{alias}/acs"),
+            sp_entity_id: &sp_entity_id,
+            acs_url: &acs_url,
             expected_in_response_to: None,
             require_in_response_to: !provider.settings.allow_idp_initiated,
             want_assertions_signed: provider.want_assertions_signed,
@@ -363,8 +373,23 @@ async fn accept(
         None => None,
     };
 
-    // 3. An assertion is taken once, whatever it answers.
-    let replay_until = assertion.not_on_or_after.max(now + Duration::minutes(10));
+    // The Web SSO profile requires it (section 4.1.4.2), and without it nobody
+    // knows how old the sign-in is.
+    let authn_instant = assertion.authn_instant.ok_or_else(|| {
+        bad_request("the SAML assertion does not say when the user was authenticated")
+    })?;
+    let since = request.as_ref().and_then(|r| r.authenticated_since);
+    let skew = Duration::seconds(DEFAULT_SAML_CLOCK_SKEW_SECONDS);
+    if since.is_some_and(|since| authn_instant + skew < since) {
+        return Err(bad_request(
+            "the application asked for a new sign-in and the identity provider answered with an \
+             earlier one",
+        ));
+    }
+
+    // 3. An assertion is taken once, whatever it answers: its id is kept for
+    //    longer than it is valid.
+    let replay_until = assertion.accepted_until + REPLAY_MARGIN;
     let first_use = state
         .saml
         .store
@@ -444,6 +469,15 @@ async fn accept(
         interaction.as_ref().is_some_and(|i| i.state.remember_me),
     )
     .await?;
+    // The session lasts from now on, but the user may have signed in to the
+    // provider long before.
+    let auth_time = authn_instant.min(now);
+    state
+        .provider
+        .oidc
+        .set_session_authentication(session.session_id, auth_time, &amr)
+        .await
+        .map_err(|e| internal_error("recording the session's authentication", e))?;
     if let Some(interaction) = &mut interaction {
         account::authenticate(
             state,
@@ -451,7 +485,7 @@ async fn accept(
             org_id,
             user_id,
             session.session_id,
-            now,
+            auth_time,
             amr,
         )
         .await?;
@@ -494,18 +528,18 @@ async fn accept(
     Ok(response)
 }
 
-/// The user the assertion names. SAML has no word for a verified email:
-/// whether the provider's is taken is the administrator's decision
-/// (`linkByEmail`).
+/// The user the assertion names. Its email is an attribute, or the NameID
+/// when its format says it is one; what merely looks like one is not. SAML
+/// has no word for a verified email: whether the provider's is taken is the
+/// administrator's decision (`linkByEmail`).
 fn upstream_identity(assertion: &ValidatedSamlAssertion) -> VerifiedUpstreamIdentity {
     let email = assertion
         .email
         .as_deref()
         .or_else(|| {
-            assertion
-                .name_id
-                .contains('@')
-                .then_some(assertion.name_id.as_str())
+            let named = assertion.name_id_format.as_deref() == Some(NAMEID_FORMAT_EMAIL)
+                && assertion.name_id.contains('@');
+            named.then_some(assertion.name_id.as_str())
         })
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());

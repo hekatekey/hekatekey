@@ -949,7 +949,7 @@ pub struct Storage {
     pub initial_access_tokens: Arc<dyn InitialAccessTokenStore>,
     /// `jti`s of client assertions already accepted.
     pub jwt_replay: Arc<dyn JwtReplayStore>,
-    /// Accounts linked to an external issuer.
+    /// Accounts linked to a trusted issuer of JWT authorization grants.
     pub federated_identities: Arc<dyn FederatedIdentityStore>,
     /// Upstream OIDC identity providers configured per organization.
     pub identity_providers: Arc<dyn IdentityProviderStore>,
@@ -957,6 +957,8 @@ pub struct Storage {
     pub broker_states: Arc<dyn BrokerStateStore>,
     /// Accounts linked to upstream brokered identity providers.
     pub broker_identities: Arc<dyn BrokerFederatedIdentityStore>,
+    /// The same for SAML identity providers.
+    pub saml_identities: Arc<dyn BrokerFederatedIdentityStore>,
     /// The pairwise subject salt.
     pub subject_salt: Arc<dyn SubjectSaltStore>,
     /// SCIM resources and tokens.

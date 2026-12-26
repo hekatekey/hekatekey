@@ -15,7 +15,7 @@ use hekatekey_identity::saml::models::{
     NewSamlServiceProvider, SamlClientSettings, SamlIdentityProvider, SamlProviderSettings,
     SamlServiceProvider, UpdateSamlIdentityProvider, UpdateSamlServiceProvider,
 };
-use hekatekey_identity::saml::{name_id, SamlError, NAMEID_FORMAT_EMAIL};
+use hekatekey_identity::saml::{certificate_fingerprint, name_id, SamlError, NAMEID_FORMAT_EMAIL};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
@@ -338,7 +338,7 @@ async fn prepare(
         None => None,
     };
 
-    let (entity_id, sso_url, x509_certs_pem, valid_until, refresh_at);
+    let (entity_id, sso_url, x509_certs_pem, valid_until, refresh_at, signed);
     if let Some(source) = &source {
         if metadata_xml.is_some() || input.sso_url.is_some() || input.x509_certs_pem.is_some() {
             return Err(bad_request(
@@ -352,6 +352,7 @@ async fn prepare(
             x509_certs_pem = provider.x509_certs_pem.clone();
             valid_until = provider.metadata_valid_until;
             refresh_at = Some(Utc::now());
+            signed = provider.metadata_signed;
             name_id_format.get_or_insert_with(|| provider.name_id_format.clone());
         } else {
             let document = provider_metadata::read(state, source, Utc::now())
@@ -364,6 +365,7 @@ async fn prepare(
             x509_certs_pem = document.update.x509_certs_pem;
             valid_until = document.update.valid_until;
             refresh_at = Some(document.update.refresh_at);
+            signed = document.update.signed;
         }
         if input
             .entity_id
@@ -407,6 +409,7 @@ async fn prepare(
         }
         valid_until = None;
         refresh_at = None;
+        signed = false;
     }
 
     let group_mappings: Vec<GroupMapping> = input
@@ -417,7 +420,8 @@ async fn prepare(
             group_id: m.group_id,
         })
         .collect();
-    group_sync::check_mappings(state, org_id, &group_mappings).await?;
+    let checked = existing.map_or(&[][..], |p| &p.settings.group_mappings);
+    group_sync::check_mappings(state, org_id, &group_mappings, checked).await?;
     Ok(UpdateSamlIdentityProvider {
         display_name,
         entity_id,
@@ -435,19 +439,42 @@ async fn prepare(
         },
         metadata_valid_until: valid_until,
         metadata_refresh_at: refresh_at,
+        metadata_signed: signed,
     })
 }
 
 /// What the audit log keeps of a provider: what decides who signs in.
-fn audited(provider: &SamlIdentityProvider) -> serde_json::Value {
+pub(super) fn audited(provider: &SamlIdentityProvider) -> serde_json::Value {
+    let settings = &provider.settings;
+    let certificates: Vec<String> = provider
+        .x509_certs_pem
+        .iter()
+        .filter_map(|pem| certificate_fingerprint(pem).ok())
+        .collect();
     json!({
         "providerId": provider.id,
         "alias": provider.alias,
+        "enabled": provider.enabled,
         "entityId": provider.entity_id,
-        "metadataUrl": provider.settings.metadata.as_ref().map(|m| &m.url),
-        "linkByEmail": provider.settings.link_by_email,
-        "allowIdpInitiated": provider.settings.allow_idp_initiated,
+        "ssoUrl": provider.sso_url,
+        "certificateSha256": certificates,
+        "wantAssertionsSigned": provider.want_assertions_signed,
+        "metadataUrl": settings.metadata.as_ref().map(|m| &m.url),
+        "jitProvisioning": provider.jit_provisioning,
+        "linkByEmail": settings.link_by_email,
+        "allowIdpInitiated": settings.allow_idp_initiated,
+        "groupMappings": settings.group_mappings.iter().map(|m| {
+            json!({ "value": m.value, "groupId": m.group_id })
+        }).collect::<Vec<_>>(),
     })
+}
+
+/// Somebody else saved the provider between our reading and writing it.
+fn changed_meanwhile() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "the provider was changed meanwhile; read it and try again",
+    )
 }
 
 // ── Routes: SAML Identity Providers ──────────────────────────────────────
@@ -530,6 +557,7 @@ pub async fn create_saml_provider(
             settings: fields.settings,
             metadata_valid_until: fields.metadata_valid_until,
             metadata_refresh_at: fields.metadata_refresh_at,
+            metadata_signed: fields.metadata_signed,
         })
         .await
         .map_err(|e| {
@@ -623,12 +651,11 @@ pub async fn refresh_saml_provider_metadata(
     let (updated, _) = provider_metadata::refresh(&state, &provider, source, true)
         .await?
         .map_err(metadata_unusable)?
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::CONFLICT,
-                "the provider was changed meanwhile; try again",
-            )
-        })?;
+        .ok_or_else(changed_meanwhile)?;
+    let mut details = audited(&updated);
+    // Whoever asked vouched for the keys in it.
+    details["source"] = json!("metadata");
+    details["vouched"] = json!(true);
     audit_saml(
         &state,
         AuditEventType::SamlProviderUpdated,
@@ -636,7 +663,7 @@ pub async fn refresh_saml_provider_metadata(
         Some(user.user_id),
         None,
         &ctx,
-        audited(&updated),
+        details,
     )
     .await;
     Ok(Json(updated.into()))
@@ -654,6 +681,7 @@ pub async fn refresh_saml_provider_metadata(
         (status = 400, description = "Invalid configuration", body = ErrorResponse),
         (status = 403, description = "Not an owner or admin", body = ErrorResponse),
         (status = 404, description = "Not found", body = ErrorResponse),
+        (status = 409, description = "The provider was changed meanwhile", body = ErrorResponse),
     )
 )]
 pub async fn update_saml_provider(
@@ -685,10 +713,10 @@ pub async fn update_saml_provider(
     let updated = state
         .saml
         .store
-        .update_provider(user.org_id, provider_id, &fields)
+        .update_provider(&existing, &fields)
         .await
         .map_err(|e| internal_error("updating SAML provider", e))?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "SAML provider not found"))?;
+        .ok_or_else(changed_meanwhile)?;
 
     audit_saml(
         &state,

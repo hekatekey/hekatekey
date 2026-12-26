@@ -39,13 +39,17 @@ pub trait SamlProviderStore: Send + Sync {
 
     async fn list_providers(&self, org_id: Uuid) -> Result<Vec<SamlIdentityProvider>, Error>;
 
+    /// Replace the settings of `provider`, unless somebody changed it since
+    /// it was read: `None` then. A new entity id is another identity
+    /// provider: the accounts linked to the subjects of the old one are not
+    /// linked any more.
     async fn update_provider(
         &self,
-        org_id: Uuid,
-        provider_id: Uuid,
+        provider: &SamlIdentityProvider,
         input: &UpdateSamlIdentityProvider,
     ) -> Result<Option<SamlIdentityProvider>, Error>;
 
+    /// Its links to accounts go with it.
     async fn delete_provider(&self, org_id: Uuid, provider_id: Uuid) -> Result<bool, Error>;
 
     /// Whether the caller is to read the provider's metadata URL, which is

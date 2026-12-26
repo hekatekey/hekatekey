@@ -394,7 +394,12 @@ pub async fn run_once(state: &HekatekeyState) -> Result<PassReport, Error> {
         let before = Utc::now() - KEEP_FOR;
         let pruned = state.logout.store.prune(before).await?
             + state.saml.store.prune_participants(before).await?;
-        tracing::debug!(pruned, "logout housekeeping");
+        // Of sign-ins through identity providers: nothing reads these rows
+        // once they expired.
+        let now = Utc::now();
+        let expired = state.saml.store.purge_expired_requests(now).await?
+            + state.storage.broker_states.purge_expired(now).await?;
+        tracing::debug!(pruned, expired, "session housekeeping");
     }
     Ok(report)
 }

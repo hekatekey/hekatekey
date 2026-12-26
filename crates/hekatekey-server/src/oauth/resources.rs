@@ -641,6 +641,7 @@ pub async fn put_organization_slug(
             "only owners set the organization's slug",
         ));
     }
+    crate::auth::federated::require_direct_sign_in(&state, &user).await?;
     let slug = document.slug.map(|slug| slug.trim().to_ascii_lowercase());
     if slug.as_deref().is_some_and(|slug| !is_valid_slug(slug)) {
         return Err(ApiError::new(

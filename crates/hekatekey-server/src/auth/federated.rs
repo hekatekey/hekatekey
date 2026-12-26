@@ -42,7 +42,9 @@ pub(crate) async fn is_federated_session(
 }
 
 /// `403` for a federated session: the operation reaches beyond the
-/// organization whose identity provider vouched for the user.
+/// organization whose identity provider vouched for the user, or is an
+/// owner's alone, and an administrator who sets up a provider could sign in
+/// through it as the owner.
 pub(crate) async fn require_direct_sign_in(
     state: &HekatekeyState,
     user: &CurrentUser,

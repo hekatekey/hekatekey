@@ -258,6 +258,7 @@ macro_rules! saml_contract {
             saml::a_realm_may_have_its_own_saml_key,
             saml::an_identity_provider_keeps_its_settings,
             saml::provider_metadata_is_refreshed_once_and_not_over_a_change,
+            saml::a_link_goes_with_its_provider,
             saml::an_alias_is_one_providers,
             saml::a_saml_request_is_answered_once_for_its_interaction,
         }

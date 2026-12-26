@@ -500,8 +500,16 @@ pub fn validate_saml_response_xml(
         });
     }
 
-    // 10. Extract SessionIndex from <saml:AuthnStatement>.
-    let session_index = direct_child(assertion, NS_SAML, "AuthnStatement")
+    // 10. When the user was authenticated, and the session's index.
+    let statement = direct_child(assertion, NS_SAML, "AuthnStatement");
+    let authn_instant = statement
+        .and_then(|n| n.attribute("AuthnInstant"))
+        .map(parse_saml_instant)
+        .transpose()?;
+    if authn_instant.is_some_and(|instant| params.now + skew < instant) {
+        return Err(SamlError::AssertionNotYetValid);
+    }
+    let session_index = statement
         .and_then(|n| n.attribute("SessionIndex"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -613,7 +621,9 @@ pub fn validate_saml_response_xml(
         display_name,
         groups,
         attributes,
+        authn_instant,
         not_on_or_after: effective_not_on_or_after,
+        accepted_until: effective_not_on_or_after + skew,
     })
 }
 

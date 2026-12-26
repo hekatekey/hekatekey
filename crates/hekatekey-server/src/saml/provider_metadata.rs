@@ -5,7 +5,9 @@
 //! vouches for what it says then. Nobody does when a sign-in finds it due: a
 //! new certificate or address is then taken only from a document signed by
 //! the certificate pinned for it or by one the provider already signs with.
-//! Anything else is recorded and changes nothing.
+//! Anything else is recorded and changes nothing. Once a document was signed
+//! that way, an unsigned one is not taken at all, or it could keep a retired
+//! certificate in use by moving `validUntil`.
 
 use std::collections::BTreeSet;
 use std::time::Duration as StdDuration;
@@ -19,6 +21,7 @@ use hekatekey_identity::saml::models::{
 use hekatekey_identity::saml::{metadata_is_signed_by, parse_idp_metadata};
 use serde_json::json;
 
+use super::admin::audited;
 use super::audit_saml;
 use crate::auth::login_hardening::ClientContext;
 use crate::clients::fetch::FetchLimits;
@@ -35,6 +38,25 @@ const LIMITS: FetchLimits = FetchLimits {
 const CACHE: Duration = Duration::hours(1);
 const MIN_CACHE: Duration = Duration::minutes(5);
 const MAX_CACHE: Duration = Duration::hours(24);
+
+/// When to read a document again: when its cache time is over, and in time
+/// before it expires. One that expires sooner than that, when it does.
+fn refresh_at(
+    now: DateTime<Utc>,
+    cache: Option<Duration>,
+    valid_until: Option<DateTime<Utc>>,
+) -> DateTime<Utc> {
+    let cached = now + cache.unwrap_or(CACHE).clamp(MIN_CACHE, MAX_CACHE);
+    let Some(until) = valid_until else {
+        return cached;
+    };
+    let in_time = if until - now > MIN_CACHE {
+        until - MIN_CACHE
+    } else {
+        until
+    };
+    cached.min(in_time)
+}
 
 pub(super) struct Document {
     xml: String,
@@ -62,23 +84,26 @@ pub(super) async fn read(
     }
     let xml = String::from_utf8(response.body).map_err(|_| "it is not UTF-8".to_string())?;
     let parsed = parse_idp_metadata(&xml).map_err(|e| e.to_string())?;
-    if let Some(certificate) = &source.certificate_pem {
-        if !metadata_is_signed_by(&xml, std::slice::from_ref(certificate)) {
+    // Whoever saves the URL vouches for the certificates in it too.
+    let signed = match &source.certificate_pem {
+        Some(pinned) if !metadata_is_signed_by(&xml, std::slice::from_ref(pinned)) => {
             return Err("it is not signed by the metadata certificate".into());
         }
-    }
+        Some(_) => true,
+        None => metadata_is_signed_by(&xml, &parsed.x509_certs_pem),
+    };
     if parsed.valid_until.is_some_and(|until| until <= now) {
         return Err("it has expired".into());
     }
     let sso_url = parsed
         .preferred_sso_url()
         .ok_or("it names no single sign-on URL")?;
-    let cache = parsed.cache_duration.unwrap_or(CACHE);
     let update = MetadataUpdate {
         sso_url: validate_http_url("ssoUrl", sso_url).map_err(|e| e.to_string())?,
         x509_certs_pem: parsed.x509_certs_pem.clone(),
         valid_until: parsed.valid_until,
-        refresh_at: now + cache.clamp(MIN_CACHE, MAX_CACHE),
+        refresh_at: refresh_at(now, parsed.cache_duration, parsed.valid_until),
+        signed,
     };
     Ok(Document {
         xml,
@@ -103,7 +128,7 @@ pub(super) async fn refresh(
     source: &MetadataSource,
     vouched: bool,
 ) -> Result<Result<Option<(SamlIdentityProvider, bool)>, String>, ApiError> {
-    let document = match read(state, source, Utc::now()).await {
+    let mut document = match read(state, source, Utc::now()).await {
         Ok(document) => document,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -111,16 +136,22 @@ pub(super) async fn refresh(
         return Ok(Err("it describes another entityID".into()));
     }
     let changes = changes_trust(provider, &document.update);
-    // With a pinned certificate, `read` checked the signature.
-    if changes
-        && !vouched
-        && source.certificate_pem.is_none()
-        && !metadata_is_signed_by(&document.xml, &provider.x509_certs_pem)
-    {
-        return Ok(Err(
-            "it changes the certificates or the sign-on URL and no known certificate signed it"
-                .into(),
-        ));
+    if !vouched {
+        // With a pinned certificate, `read` checked the signature.
+        let known = source.certificate_pem.is_some()
+            || metadata_is_signed_by(&document.xml, &provider.x509_certs_pem);
+        if !known && provider.metadata_signed {
+            return Ok(Err(
+                "no known certificate signed it, as one did an earlier document".into(),
+            ));
+        }
+        if !known && changes {
+            return Ok(Err(
+                "it changes the certificates or the sign-on URL and no known certificate signed it"
+                    .into(),
+            ));
+        }
+        document.update.signed = known;
     }
     let stored = state
         .saml
@@ -149,31 +180,21 @@ pub(super) async fn up_to_date(
         .await
         .map_err(|e| internal_error("claiming a metadata refresh", e))?;
     if due {
-        let details = |more: serde_json::Value| {
-            let mut details = json!({
-                "providerId": provider.id,
-                "alias": provider.alias,
-                "metadataUrl": source.url,
-            });
-            details
-                .as_object_mut()
-                .expect("an object")
-                .extend(more.as_object().cloned().unwrap_or_default());
-            details
-        };
         let recorded = match refresh(state, &provider, &source, false).await? {
             Ok(Some((_, false))) | Ok(None) => None,
-            Ok(Some((new, true))) => Some((
-                AuditEventType::SamlProviderUpdated,
-                details(json!({
-                    "source": "metadata",
-                    "ssoUrl": new.sso_url,
-                    "certificates": new.x509_certs_pem.len(),
-                })),
-            )),
+            Ok(Some((new, true))) => {
+                let mut details = audited(&new);
+                details["source"] = json!("metadata");
+                Some((AuditEventType::SamlProviderUpdated, details))
+            }
             Err(reason) => Some((
                 AuditEventType::SamlMetadataRefused,
-                details(json!({ "reason": reason })),
+                json!({
+                    "providerId": provider.id,
+                    "alias": provider.alias,
+                    "metadataUrl": source.url,
+                    "reason": reason,
+                }),
             )),
         };
         if let Some((event, details)) = recorded {
@@ -200,4 +221,29 @@ pub(super) async fn up_to_date(
         ));
     }
     Ok(provider)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_document_is_read_again_before_it_expires() {
+        let now = Utc::now();
+        let after = |minutes| now + Duration::minutes(minutes);
+        let day = Some(Duration::hours(24));
+        assert_eq!(refresh_at(now, None, None), after(60));
+        assert_eq!(
+            refresh_at(now, Some(Duration::days(30)), None),
+            after(24 * 60)
+        );
+        assert_eq!(refresh_at(now, Some(Duration::zero()), None), after(5));
+        assert_eq!(
+            refresh_at(now, day, Some(after(23 * 60))),
+            after(23 * 60 - 5)
+        );
+        assert_eq!(refresh_at(now, None, Some(after(120))), after(60));
+        // Too short to read it early.
+        assert_eq!(refresh_at(now, day, Some(after(3))), after(3));
+    }
 }

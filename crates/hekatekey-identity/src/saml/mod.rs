@@ -57,9 +57,10 @@ pub use store::{
     SamlSessionStore, SamlSigningKeyStore, SamlStorage,
 };
 pub use xmldsig::{
-    build_self_signed_cert, cert_pem_to_base64_body, der_to_pem, extract_public_key_from_der,
-    extract_public_key_from_pem, parse_x509_cert_der, sign_enveloped_xml,
-    verify_enveloped_signature, SamlSigningAlgorithm, SamlXmlSigner, X509PublicKey,
+    build_self_signed_cert, cert_pem_to_base64_body, certificate_fingerprint, der_to_pem,
+    extract_public_key_from_der, extract_public_key_from_pem, parse_x509_cert_der,
+    sign_enveloped_xml, verify_enveloped_signature, SamlSigningAlgorithm, SamlXmlSigner,
+    X509PublicKey,
 };
 
 // ── SAML 2.0 & XMLDSig standard URIs ─────────────────────────────────────
@@ -587,6 +588,72 @@ mod tests {
             validate_saml_response_xml(&built.xml, &wrong_cert).unwrap_err(),
             SamlError::InvalidSignature(_)
         ));
+    }
+
+    #[test]
+    fn an_assertion_says_until_when_it_is_accepted_and_how_old_the_sign_in_is() {
+        let now = Utc::now();
+        let signer = test_signer(SigningAlgorithm::Es256, "https://idp.test");
+        let respond = |authn_instant, omit_authn_statement| {
+            let params = SamlResponseBuildParams {
+                idp_entity_id: "https://idp.test",
+                sp_entity_id: "https://sp.test",
+                acs_url: "https://sp.test/acs",
+                name_id: "ada",
+                name_id_format: NAMEID_FORMAT_PERSISTENT,
+                session_index: "_s",
+                sign_assertion: true,
+                now,
+                authn_instant,
+                authn_context: AUTHN_CONTEXT_PASSWORD_PROTECTED,
+                assertion_ttl: Duration::minutes(5),
+                omit_authn_statement,
+                ..SamlResponseBuildParams::default()
+            };
+            build_signed_saml_response(&params, &signer).unwrap().xml
+        };
+        let certs = [signer.cert_pem().to_string()];
+        let validate = |xml: &str, now| {
+            let params = SamlResponseValidationParams {
+                idp_entity_id: "https://idp.test",
+                idp_x509_certs_pem: &certs,
+                sp_entity_id: "https://sp.test",
+                acs_url: "https://sp.test/acs",
+                expected_in_response_to: None,
+                require_in_response_to: false,
+                want_assertions_signed: true,
+                now,
+                clock_skew_seconds: 60,
+            };
+            validate_saml_response_xml(xml, &params)
+        };
+        let second = Duration::seconds(1);
+
+        let long_ago = now - Duration::days(30);
+        let xml = respond(long_ago, false);
+        let valid = validate(&xml, now).unwrap();
+        assert_eq!(
+            valid.authn_instant.unwrap().timestamp(),
+            long_ago.timestamp()
+        );
+        // Its last moment is after `not_on_or_after`, by the skew.
+        assert_eq!(
+            valid.accepted_until,
+            valid.not_on_or_after + Duration::seconds(60)
+        );
+        assert!(validate(&xml, valid.accepted_until - second).is_ok());
+        assert_eq!(
+            validate(&xml, valid.accepted_until).unwrap_err(),
+            SamlError::AssertionExpired
+        );
+
+        assert!(validate(&respond(now + second * 50, false), now).is_ok());
+        assert_eq!(
+            validate(&respond(now + second * 70, false), now).unwrap_err(),
+            SamlError::AssertionNotYetValid
+        );
+        let silent = validate(&respond(now, true), now).unwrap();
+        assert_eq!(silent.authn_instant, None);
     }
 
     #[test]
