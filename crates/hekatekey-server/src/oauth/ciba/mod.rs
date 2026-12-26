@@ -118,6 +118,7 @@ use crate::clients::authenticator::{
     self, AuthEndpoint, AuthenticatedClient, PresentedCredentials,
 };
 use crate::mtls::PresentedCertificate;
+use crate::outbound::{Outbound, OutboundError};
 use crate::ui::i18n::{self, Locale};
 use crate::ui::render::{self, render_page};
 use crate::ui::templates::Page;
@@ -186,140 +187,17 @@ pub trait ClientNotificationSender: Send + Sync {
     ) -> Result<u16, NotificationSendError>;
 }
 
-/// The production sender: `https` only, the certificate checked (against
-/// the Web PKI and the `ciba.notification.trustedCertificates`), no
-/// redirects (§10.2), no proxy, no special-use destination except the
-/// hosts in `ciba.notification.allowedPrivateHosts` (the same guards as
-/// the fetcher of client-supplied URLs and the Shared Signals push),
-/// bounded in time.
+/// The production sender: through [`Outbound`] (`https` only, the
+/// certificate checked, no redirects (§10.2), no special-use destination
+/// the operator did not allow), bounded in time.
 pub struct SafeNotificationSender {
-    client: reqwest::Client,
-    allowed_private: Arc<std::collections::HashSet<String>>,
-    allow_loopback: bool,
-}
-
-/// Resolves notification endpoint hosts, refusing special-use addresses
-/// except for the allowed hosts.
-#[derive(Clone)]
-struct NotificationResolver {
-    allowed_private: Arc<std::collections::HashSet<String>>,
-    allow_loopback: bool,
-}
-
-#[derive(Debug)]
-struct ForbiddenDestination;
-
-impl std::fmt::Display for ForbiddenDestination {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("forbidden destination")
-    }
-}
-
-impl std::error::Error for ForbiddenDestination {}
-
-fn forbidden(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
-    !(allow_loopback && ip.to_canonical().is_loopback())
-        && hekatekey_identity::ssrf::is_special_use(ip)
-}
-
-impl reqwest::dns::Resolve for NotificationResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_ascii_lowercase();
-        let allowed = self.allowed_private.contains(&host);
-        let allow_loopback = self.allow_loopback;
-        Box::pin(async move {
-            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                .collect();
-            if addrs.is_empty() {
-                return Err("no addresses".into());
-            }
-            if !allowed && addrs.iter().any(|a| forbidden(a.ip(), allow_loopback)) {
-                return Err(
-                    Box::new(ForbiddenDestination) as Box<dyn std::error::Error + Send + Sync>
-                );
-            }
-            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
+    outbound: Arc<Outbound>,
 }
 
 impl SafeNotificationSender {
-    pub fn new() -> Self {
-        Self::build(&[], &[], None, false).expect("a default HTTP client always builds")
+    pub fn new(outbound: Arc<Outbound>) -> Self {
+        SafeNotificationSender { outbound }
     }
-
-    /// A sender allowing `allowed_private_hosts` to resolve to special-use
-    /// addresses and trusting `trusted_certificates` (PEM) too.
-    pub fn configured(
-        allowed_private_hosts: &[String],
-        trusted_certificates: &[String],
-    ) -> Result<Self, String> {
-        Self::build(allowed_private_hosts, trusted_certificates, None, false)
-            .map_err(|e| e.to_string())
-    }
-
-    /// For tests only: trust `root_certificate_der` and allow loopback.
-    #[doc(hidden)]
-    pub fn for_tests(root_certificate_der: &[u8]) -> Self {
-        Self::build(&[], &[], Some(root_certificate_der), true).expect("test client builds")
-    }
-
-    fn build(
-        allowed_private_hosts: &[String],
-        trusted_certificates: &[String],
-        root: Option<&[u8]>,
-        allow_loopback: bool,
-    ) -> Result<Self, reqwest::Error> {
-        let allowed_private: Arc<std::collections::HashSet<String>> = Arc::new(
-            allowed_private_hosts
-                .iter()
-                .map(|host| host.to_ascii_lowercase())
-                .collect(),
-        );
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let mut builder = reqwest::Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .dns_resolver(Arc::new(NotificationResolver {
-                allowed_private: allowed_private.clone(),
-                allow_loopback,
-            }))
-            .connect_timeout(StdDuration::from_secs(5))
-            .user_agent(concat!("hekatekey/", env!("CARGO_PKG_VERSION")));
-        for pem in trusted_certificates {
-            builder = builder.add_root_certificate(reqwest::Certificate::from_pem(pem.as_bytes())?);
-        }
-        if let Some(der) = root {
-            builder = builder
-                .tls_built_in_root_certs(false)
-                .add_root_certificate(reqwest::Certificate::from_der(der)?);
-        }
-        Ok(SafeNotificationSender {
-            client: builder.build()?,
-            allowed_private,
-            allow_loopback,
-        })
-    }
-}
-
-impl Default for SafeNotificationSender {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-fn is_forbidden_destination(err: &dyn std::error::Error) -> bool {
-    let mut current: Option<&(dyn std::error::Error + 'static)> = err.source();
-    while let Some(source) = current {
-        if source.is::<ForbiddenDestination>() {
-            return true;
-        }
-        current = source.source();
-    }
-    false
 }
 
 #[async_trait]
@@ -331,53 +209,25 @@ impl ClientNotificationSender for SafeNotificationSender {
         body: &Value,
         timeout: StdDuration,
     ) -> Result<u16, NotificationSendError> {
-        let url = url::Url::parse(endpoint)
-            .map_err(|_| NotificationSendError::Permanent("the endpoint does not parse".into()))?;
-        if url.scheme() != "https" {
-            return Err(NotificationSendError::Permanent(
-                "the endpoint is not https".into(),
-            ));
-        }
-        let literal = match url.host() {
-            Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
-            Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
-            _ => None,
-        };
-        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-        if let Some(ip) = literal {
-            if forbidden(ip, self.allow_loopback) && !self.allowed_private.contains(&host) {
-                return Err(NotificationSendError::Permanent(
-                    "the endpoint is a special-use address".into(),
-                ));
-            }
-        }
-        let request = crate::telemetry::inject_trace_headers(
-            self.client
-                .post(url)
-                .header(header::CONTENT_TYPE, "application/json")
-                .bearer_auth(bearer)
-                .body(body.to_string()),
-        );
-        let exchange = request.send();
+        let exchange = self
+            .outbound
+            .send(reqwest::Method::POST, endpoint, |request| {
+                request
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .bearer_auth(bearer)
+                    .body(body.to_string())
+            });
         match tokio::time::timeout(timeout, exchange).await {
             Err(_) => Err(NotificationSendError::Transient("timed out".into())),
-            Ok(Err(e)) if is_forbidden_destination(&e) => Err(NotificationSendError::Permanent(
-                "the endpoint resolves to a forbidden destination".into(),
-            )),
-            Ok(Err(e)) => Err(NotificationSendError::Transient(if e.is_connect() {
-                "could not connect".to_string()
-            } else {
-                "the request failed".to_string()
-            })),
+            Ok(Err(e @ (OutboundError::NotHttps | OutboundError::ForbiddenAddress))) => {
+                Err(NotificationSendError::Permanent(e.to_string()))
+            }
+            Ok(Err(e)) => Err(NotificationSendError::Transient(e.to_string())),
             // §10.2: 200 and 204 alike; the body is ignored.
             Ok(Ok(response)) => Ok(response.status().as_u16()),
         }
     }
 }
-
-/// The default sender and the (allowed hosts, trusted certificates) it
-/// was built for.
-type ConfiguredSender = (Vec<String>, Vec<String>, Arc<SafeNotificationSender>);
 
 /// How users are told about requests, and how clients are called back.
 /// Hosts replace the defaults through `HekatekeyState`.
@@ -385,8 +235,6 @@ type ConfiguredSender = (Vec<String>, Vec<String>, Arc<SafeNotificationSender>);
 pub struct Notifiers {
     approval: RwLock<Vec<Arc<dyn ApprovalNotifier>>>,
     client: RwLock<Option<Arc<dyn ClientNotificationSender>>>,
-    /// The default sender, rebuilt when its settings change.
-    configured: std::sync::Mutex<Option<ConfiguredSender>>,
     /// Wakes the background ping/push delivery worker immediately after a
     /// decision is stored.
     pub(super) wake: tokio::sync::Notify,
@@ -405,30 +253,12 @@ impl Notifiers {
         self.approval.read().expect("notifier lock").clone()
     }
 
-    fn client_sender(
-        &self,
-        grants: &super::grant_settings::GrantSettings,
-    ) -> Arc<dyn ClientNotificationSender> {
-        if let Some(sender) = self.client.read().expect("notifier lock").clone() {
-            return sender;
+    /// The host's sender, else the default one over `outbound`.
+    fn client_sender(&self, outbound: &Arc<Outbound>) -> Arc<dyn ClientNotificationSender> {
+        match self.client.read().expect("notifier lock").clone() {
+            Some(sender) => sender,
+            None => Arc::new(SafeNotificationSender::new(outbound.clone())),
         }
-        let hosts = &grants.ciba_notification_private_hosts;
-        let certificates = &grants.ciba_notification_trusted_certificates;
-        let mut cached = self.configured.lock().expect("notifier lock");
-        if let Some((h, c, sender)) = cached.as_ref() {
-            if h == hosts && c == certificates {
-                return sender.clone();
-            }
-        }
-        let sender = match SafeNotificationSender::configured(hosts, certificates) {
-            Ok(sender) => Arc::new(sender),
-            Err(e) => {
-                tracing::error!(error = %e, "the CIBA notification settings do not build a client; using the defaults");
-                Arc::new(SafeNotificationSender::new())
-            }
-        };
-        *cached = Some((hosts.clone(), certificates.clone(), sender.clone()));
-        sender
     }
 }
 

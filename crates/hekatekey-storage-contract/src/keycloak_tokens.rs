@@ -210,7 +210,7 @@ pub async fn a_tokens_subject_is_the_member_as_stored(stores: &Stores) {
     let web = client(stores, acme, "web").await;
     let ada = stores
         .orgs
-        .upsert_user(Uuid::now_v7(), "ada@acme.test", None);
+        .upsert_user(Uuid::now_v7(), Some("ada@acme.test"), None);
     let ada = ada.await.unwrap().user_id;
     let joined = stores
         .orgs

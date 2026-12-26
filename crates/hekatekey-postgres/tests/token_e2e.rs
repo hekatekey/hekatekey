@@ -87,7 +87,7 @@ async fn seed(pool: &sqlx::PgPool) -> Seeded {
     let user = orgs
         .upsert_user(
             Uuid::now_v7(),
-            &format!("{}@acme.test", Uuid::new_v4()),
+            Some(&format!("{}@acme.test", Uuid::new_v4())),
             None,
         )
         .await

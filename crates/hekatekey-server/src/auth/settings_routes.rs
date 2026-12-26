@@ -18,14 +18,16 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::seal::{PassphraseKeyProvider, SealError};
-use hekatekey_postgres::SettingsScope;
+use hekatekey_identity::storage::SettingsScope;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::login_hardening::{enforce_rate_limit, record_action, ClientContext};
 use super::{CurrentUser, HekatekeyState};
-use crate::settings::{parse_global, parse_organization, GlobalSettings, OrganizationSettings};
+use crate::settings::{
+    load_stored, parse_global, parse_organization, GlobalSettings, OrganizationSettings,
+};
 use crate::state::UnsealError;
 use crate::{internal_error, ApiError, ErrorResponse};
 
@@ -119,8 +121,9 @@ async fn global_view(auth: &HekatekeyState) -> Result<GlobalSettingsView, ApiErr
             updated_by: None,
         },
         Some(row) => GlobalSettingsView {
-            settings: serde_json::from_value(row.document)
-                .map_err(|e| internal_error("the stored settings do not parse", e))?,
+            settings: load_stored(&row.document)
+                .map_err(|e| internal_error("the stored settings do not parse", e))?
+                .0,
             version: row.version,
             updated_at: Some(row.updated_at),
             updated_by: row.updated_by,
@@ -152,8 +155,9 @@ async fn organization_view(
         },
         Some(row) => OrganizationSettingsView {
             organization_id: org_id,
-            overrides: serde_json::from_value(row.document)
-                .map_err(|e| internal_error("the stored settings do not parse", e))?,
+            overrides: load_stored(&row.document)
+                .map_err(|e| internal_error("the stored settings do not parse", e))?
+                .0,
             version: row.version,
             updated_at: Some(row.updated_at),
             updated_by: row.updated_by,
@@ -257,7 +261,7 @@ pub async fn get_organization_settings(
     request_body = OrganizationSettings,
     responses(
         (status = 200, description = "Saved", body = OrganizationSettingsView),
-        (status = 400, description = "Invalid overrides", body = ErrorResponse),
+        (status = 400, description = "Invalid overrides, or the custom domain of another organization", body = ErrorResponse),
         (status = 403, description = "Not a platform operator", body = ErrorResponse),
         (status = 404, description = "No such organization", body = ErrorResponse),
     )
@@ -276,16 +280,6 @@ pub async fn put_organization_settings(
         .get_organization(org_id)
         .await
         .map_err(|e| platform("loading the organization", e))?;
-    // One organization per custom domain.
-    if let Some(domain) = &parsed.custom_domain {
-        let owner = state.settings().await?.org_for_host(domain);
-        if owner.is_some_and(|owner| owner != org_id) {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "customDomain: another organization already uses this domain",
-            ));
-        }
-    }
     let document =
         serde_json::to_value(&parsed).map_err(|e| internal_error("serializing settings", e))?;
     state

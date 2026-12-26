@@ -24,7 +24,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::Utc;
 use hekatekey_identity::audit::{AuditEventType, AuditQuery, AuditStore};
-use hekatekey_identity::lockout::{LockoutPolicy, LockoutStore};
+use hekatekey_identity::lockout::{FailedFactor, LockoutPolicy, LockoutStore};
 use hekatekey_identity::oidc::{acr_for, ACR_TWO_FACTOR};
 use hekatekey_identity::webauthn::{
     cbor, encode_cose_public_key, CoseAlgorithm, CosePublicKey, FLAG_ATTESTED_CREDENTIAL_DATA,
@@ -630,7 +630,12 @@ async fn passkey_login_rejects_rollback_wrong_origin_replay_and_locked_accounts(
     let policy = LockoutPolicy::default();
     for _ in 0..policy.max_failed_attempts {
         lockouts
-            .record_failed_attempt(alice_id, &policy, Utc::now())
+            .record_failed_attempt(
+                hekatekey_identity::lockout::LockoutKey::deployment(alice_id),
+                &policy,
+                FailedFactor::Password,
+                Utc::now(),
+            )
             .await
             .unwrap();
     }

@@ -22,14 +22,18 @@ use hekatekey_identity::mfa::SecondFactorCode;
 use hekatekey_identity::mfa_challenge::{generate_challenge_token, hash_challenge_token};
 use hekatekey_identity::oauth_client::OAuthClient;
 use hekatekey_identity::oidc::amr_for;
+use hekatekey_identity::org_store::User;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::authorize::{self, InteractionQuery, OrganizationChoice, Step};
 use super::interaction::{self, Authenticated, Interaction, PendingSecondFactor};
 use super::params::Params;
+use crate::auth::federated::vouched_by_directory;
 use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::sign_in_name;
 use crate::auth::HekatekeyState;
+use crate::ldap::sign_in::{self, Checked, Verified};
 use crate::ui::i18n::{self, Locale};
 use crate::ui::render::{self, render_page};
 use crate::ui::templates::Page;
@@ -49,13 +53,15 @@ pub(crate) enum Outcome {
 
 /// Password step. Rate-limited per address; lockout and disabled accounts
 /// answer like a wrong password (the lockout's rule, see
-/// `auth::login_hardening`).
+/// `auth::login_hardening`), and so does a user name where only an email
+/// signs in (see `auth::sign_in_name`).
 pub(crate) async fn login(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
     interaction: &mut Interaction,
-    email: &str,
+    name: &str,
     password: &str,
+    remember_me: bool,
 ) -> Result<Outcome, ApiError> {
     if login_hardening::enforce_rate_limit(state, "login", client_ctx)
         .await
@@ -63,12 +69,27 @@ pub(crate) async fn login(
     {
         return Ok(Outcome::RateLimited);
     }
-    let email = email.trim().to_ascii_lowercase();
-    interaction.state.login_email = Some(email.clone()).filter(|e| e.len() <= 320);
-    let Some(user) = login_hardening::check_password(state, &email, password, client_ctx).await?
-    else {
-        interaction::save(state, interaction).await?;
-        return Ok(Outcome::Refused("login.error.credentials"));
+    let name = name.trim().to_lowercase();
+    interaction.state.login_name = Some(name.clone()).filter(|name| name.len() <= 320);
+    interaction.state.remember_me = remember_me;
+    let client = authorize::client_of(state, &interaction.state.request).await?;
+    let org = sign_in_name::organization_of(state, &client).await?;
+    let known = sign_in_name::resolve(state, org, &name).await?;
+    let checked = sign_in::check(state, org, &name, known, password, client_ctx).await?;
+    let Verified {
+        user,
+        federated_org,
+        must_change,
+    } = match checked {
+        Checked::Verified(verified) => *verified,
+        Checked::Wrong => {
+            interaction::save(state, interaction).await?;
+            return Ok(Outcome::Refused("login.error.credentials"));
+        }
+        Checked::Unavailable => {
+            interaction::save(state, interaction).await?;
+            return Ok(Outcome::Refused("login.error.unavailable"));
+        }
     };
     if crate::auth::admin_routes::user_disabled(state, user.user_id).await? {
         interaction::save(state, interaction).await?;
@@ -81,6 +102,7 @@ pub(crate) async fn login(
     interaction.state.consented = false;
     interaction.state.authenticated = None;
     interaction.state.pending_second_factor = None;
+    interaction.state.must_change_password = must_change;
     let mfa = state
         .hardening
         .mfa
@@ -88,10 +110,12 @@ pub(crate) async fn login(
         .await
         .map_err(|e| crate::internal_error("reading MFA status", e))?;
     if mfa {
-        let client = authorize::client_of(state, &interaction.state.request).await?;
         let policy = super::resources::client_policy(state, &client).await?;
         let client_org = client.org_id.filter(|_| !policy.all_organizations);
-        let orgs = authorize::eligible_organizations(state, user.user_id, client_org).await?;
+        let mut orgs = authorize::eligible_organizations(state, user.user_id, client_org).await?;
+        if let Some(only) = federated_org {
+            orgs.retain(|org| org.id == only);
+        }
         let Some(first) = orgs.first() else {
             interaction::save(state, interaction).await?;
             return Ok(Outcome::Refused("login.error.account"));
@@ -124,17 +148,25 @@ pub(crate) async fn login(
         interaction.state.pending_second_factor = Some(PendingSecondFactor {
             user_id: user.user_id,
             challenge_hash: hash,
+            federated_org,
         });
     } else {
         interaction.state.authenticated = Some(Authenticated {
             user_id: user.user_id,
             auth_time: Utc::now(),
-            amr: amr_for(None),
-            federated_org: None,
+            amr: signed_in_by(amr_for(None), federated_org),
+            federated_org,
         });
     }
     interaction::save(state, interaction).await?;
     Ok(Outcome::Advanced)
+}
+
+fn signed_in_by(amr: Vec<String>, directory: Option<Uuid>) -> Vec<String> {
+    match directory {
+        Some(_) => vouched_by_directory(amr),
+        None => amr,
+    }
 }
 
 /// Second-factor step: a TOTP code (replay-protected) or a backup code,
@@ -167,7 +199,9 @@ pub(crate) async fn second_factor(
         interaction::save(state, interaction).await?;
         return Ok(Outcome::Refused("mfa.error.expired"));
     };
-    if login_hardening::is_account_locked(state, pending.user_id).await? {
+    let _turn = login_hardening::turn(state, pending.user_id).await;
+    let at = Some(challenge.org_id);
+    if login_hardening::is_account_locked(state, pending.user_id, at).await? {
         let _ = challenges
             .consume_challenge(challenge.challenge_id, Utc::now())
             .await;
@@ -185,6 +219,7 @@ pub(crate) async fn second_factor(
             state,
             pending.user_id,
             Some(challenge.org_id),
+            hekatekey_identity::lockout::FailedFactor::Second,
             client_ctx,
         )
         .await;
@@ -221,8 +256,8 @@ pub(crate) async fn second_factor(
     interaction.state.authenticated = Some(Authenticated {
         user_id: pending.user_id,
         auth_time: Utc::now(),
-        amr: amr_for(Some(method)),
-        federated_org: None,
+        amr: signed_in_by(amr_for(Some(method)), pending.federated_org),
+        federated_org: pending.federated_org,
     });
     interaction::save(state, interaction).await?;
     Ok(Outcome::Advanced)
@@ -381,17 +416,9 @@ async fn page_context(
 ) -> Value {
     let base = render::base_path(state).await;
     let id = interaction.id;
-    let languages: Vec<Value> = Locale::ALL
-        .into_iter()
-        .map(|option| {
-            json!({
-                "tag": option.tag(),
-                "label": match option { Locale::En => "English", Locale::PtBr => "Português (Brasil)" },
-                "href": format!("{base}{path}?interaction={id}&lang={}", option.tag()),
-                "current": option == locale,
-            })
-        })
-        .collect();
+    let languages = render::language_links(locale, |option| {
+        format!("{base}{path}?interaction={id}&lang={}", option.tag())
+    });
     json!({
         "interaction": id.to_string(),
         "csrf": interaction.state.csrf,
@@ -513,51 +540,64 @@ pub async fn login_page(
         Ok(interaction) => interaction,
         Err(response) => return response,
     };
-    let hint_email = hinted_email(&state, &interaction).await;
-    // Re-authentication (prompt=login, max_age): suggest the account the
-    // browser is signed in to.
-    let session_email = match interaction::browser_session(&state, &headers).await {
-        Ok(Some(session)) => state
-            .orgs
-            .get_user(session.user_id)
-            .await
-            .ok()
-            .map(|u| u.email),
-        _ => None,
-    };
     let client = authorize::client_of(&state, &interaction.state.request)
         .await
         .ok();
+    let sign_in_org = match &client {
+        Some(client) => match sign_in_name::organization_of(&state, client).await {
+            Ok(org) => org,
+            Err(e) => return e.into_response(),
+        },
+        None => None,
+    };
+    let asked_for = match sign_in_name::asked_for(&state, sign_in_org).await {
+        Ok(asked_for) => asked_for,
+        Err(e) => return e.into_response(),
+    };
+    // The user an `id_token_hint` names, to pre-fill the form.
+    let hinted = match &interaction.state.request.id_token_hint_sub {
+        Some(sub) => sign_in_name_of(&state, sign_in_org, Uuid::parse_str(sub).ok()).await,
+        None => None,
+    };
+    // A user name does not sign in where only an email does.
+    let login_hint = interaction
+        .state
+        .request
+        .login_hint
+        .clone()
+        .filter(|hint| asked_for != "email" || hint.contains('@'));
+    // Re-authentication (prompt=login, max_age): suggest the account the
+    // browser is signed in to.
+    let signed_in = match interaction::browser_session(&state, &headers).await {
+        Ok(Some(session)) => sign_in_name_of(&state, sign_in_org, Some(session.user_id)).await,
+        _ => None,
+    };
+    // Offered where the session is known to be one organization's.
+    let remember_me = match sign_in_org {
+        Some(org) => match state.org_settings(org).await {
+            Ok(settings) => settings.tokens.sessions.remember_me == Some(true),
+            Err(e) => return e.into_response(),
+        },
+        None => false,
+    };
     let org = theme_org(&state, &interaction, client.as_ref()).await;
     let base = render::base_path(&state).await;
     let identity_providers: Vec<Value> = match org {
-        Some(org_id) => state
-            .storage
-            .identity_providers
-            .list_enabled(org_id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| {
-                let href = if crate::keycloak::current().is_some() {
-                    format!(
-                        "{base}/broker/{}/login?interaction={}",
-                        p.alias, interaction.id
-                    )
-                } else {
-                    format!(
-                        "{base}/auth/broker/{org_id}/{}/login?interaction={}",
-                        p.alias, interaction.id
-                    )
-                };
-                json!({
-                    "alias": p.alias,
-                    "display_name": p.display_name,
-                    "preset": p.provider_preset.as_str(),
-                    "href": href,
+        Some(org_id) => match crate::broker::offered(&state, org_id).await {
+            Ok(offered) => offered
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "alias": p.alias,
+                        "display_name": p.display_name,
+                        "preset": p.preset,
+                        "href": crate::broker::sign_in_url(&base, org_id, &p.alias, interaction.id),
+                    })
                 })
-            })
-            .collect(),
+                .collect(),
+            // The form still signs in.
+            Err(_) => Vec::new(),
+        },
         None => Vec::new(),
     };
     render_step_page(
@@ -569,11 +609,14 @@ pub async fn login_page(
         |interaction| {
             json!({
                 "form": {
-                    "email": interaction.state.login_email.clone()
-                        .or(hint_email)
-                        .or(interaction.state.request.login_hint.clone())
-                        .or(session_email),
+                    "email": interaction.state.login_name.clone()
+                        .or(hinted)
+                        .or(login_hint)
+                        .or(signed_in),
                 },
+                "sign_in_with": asked_for,
+                "remember_me": remember_me,
+                "remembered": interaction.state.remember_me,
                 "identity_providers": identity_providers,
             })
         },
@@ -582,11 +625,28 @@ pub async fn login_page(
     .await
 }
 
-/// The email of the user an `id_token_hint` names, to pre-fill the form.
-async fn hinted_email(state: &HekatekeyState, interaction: &Interaction) -> Option<String> {
-    let sub = interaction.state.request.id_token_hint_sub.as_deref()?;
-    let user = Uuid::parse_str(sub).ok()?;
-    state.orgs.get_user(user).await.ok().map(|user| user.email)
+/// What `user_id` types in the sign-in form.
+async fn sign_in_name_of(
+    state: &HekatekeyState,
+    org: Option<Uuid>,
+    user_id: Option<Uuid>,
+) -> Option<String> {
+    let user = state.orgs.get_user(user_id?).await.ok()?;
+    sign_in_name::of_user(state, org, &user).await.ok()?
+}
+
+/// A signed-in user as the pages of `org` show them. `account` is their
+/// email, or the user name of an account without one.
+pub(crate) async fn user_context(
+    state: &HekatekeyState,
+    org: Uuid,
+    user: &User,
+) -> Result<Value, ApiError> {
+    Ok(json!({
+        "email": user.email,
+        "account": sign_in_name::label(state, org, user).await?,
+        "name": user.display_name,
+    }))
 }
 
 pub(crate) fn form(body: &Bytes) -> Params {
@@ -663,7 +723,7 @@ pub(crate) async fn back_to(
 /// Submit the sign-in form.
 #[utoipa::path(post, path = "/login", security(()), tag = "oauth",
     request_body(content = String, content_type = "application/x-www-form-urlencoded",
-                 description = "interaction, csrf, email, password"),
+                 description = "interaction, csrf, email (or the user name, in an organization's sign-in), password"),
     responses((status = 303, description = "To the next step, or back to the form with an error")))]
 pub async fn login_submit(
     State(state): State<HekatekeyState>,
@@ -688,7 +748,16 @@ pub async fn login_submit(
         .flatten()
         .unwrap_or_default()
         .to_string();
-    match login(&state, &client_ctx, &mut interaction, &email, &password).await {
+    let remember_me = params.get("rememberMe").ok().flatten().is_some();
+    let signed_in = login(
+        &state,
+        &client_ctx,
+        &mut interaction,
+        &email,
+        &password,
+        remember_me,
+    );
+    match signed_in.await {
         Ok(Outcome::Advanced) => {
             authorize::run_interaction(&state, &headers, &client_ctx, interaction).await
         }
@@ -946,7 +1015,10 @@ pub async fn consent_page(
     };
     let cookies = std::mem::take(&mut flow.cookies);
     let interaction = flow.interaction.take().expect("an interaction flow");
-    let user = state.orgs.get_user(user_id).await.ok();
+    let user = match state.orgs.get_user(user_id).await {
+        Ok(user) => user_context(&state, org_id, &user).await.ok(),
+        Err(_) => None,
+    };
     let organization = state.orgs.get_organization(org_id).await.ok();
     let locale = locale_of(&headers, &interaction);
     let global = render::theme_for(&state, None).await;
@@ -979,7 +1051,7 @@ pub async fn consent_page(
         "/consent",
         |_| {
             json!({
-                "user": { "email": user.as_ref().map(|u| u.email.clone()), "name": user.as_ref().and_then(|u| u.display_name.clone()) },
+                "user": user,
                 "organization": { "name": organization.as_ref().map(|o| o.name.clone()) },
                 "scopes": descriptions,
                 "authorization_details": details,

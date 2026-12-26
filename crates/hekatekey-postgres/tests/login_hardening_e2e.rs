@@ -157,7 +157,7 @@ async fn expired_mfa_challenges_are_purged() {
     let orgs = PgOrganizationStore::new(pool.clone());
     let org = orgs.create_organization("Acme").await.unwrap();
     let user = orgs
-        .upsert_user(Uuid::now_v7(), "ada@acme.test", None)
+        .upsert_user(Uuid::now_v7(), Some("ada@acme.test"), None)
         .await
         .unwrap();
     let store = PgMfaChallengeStore::new(pool.clone());

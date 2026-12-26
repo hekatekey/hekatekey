@@ -51,11 +51,12 @@ async fn end(state: &HekatekeyState, session: &Session) -> KcResult<()> {
 }
 
 async fn active(state: &HekatekeyState, realm: &Realm) -> KcResult<Vec<Session>> {
-    Ok(state
+    let sessions = state
         .storage
         .admin
         .list_active_sessions_for_org(realm.org_id, None)
-        .await?)
+        .await?;
+    Ok(crate::auth::active_sessions(state, sessions).await?)
 }
 
 #[derive(Deserialize, Default)]

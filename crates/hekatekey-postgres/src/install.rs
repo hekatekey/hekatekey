@@ -20,12 +20,8 @@ use sqlx::{PgPool, Row};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-use hekatekey_identity::authorization::ResourceServer;
-use hekatekey_identity::oauth_client::NewOAuthClient;
-use hekatekey_identity::role::Role;
-use hekatekey_identity::seal::SealedRootKey;
+use hekatekey_identity::install::{InitOutcome, Installation, Provisioning};
 
-use crate::oidc_store::StoredClientPolicy;
 use crate::provision::{
     create_account_with_organization_in, insert_active_membership, insert_user, NewAccount,
 };
@@ -34,49 +30,6 @@ use crate::settings_store::{put_in, SettingsScope};
 
 /// Serializes concurrent `init` runs (`WSINIT` in ASCII).
 const INIT_LOCK_KEY: i64 = 0x5753_494E_4954;
-
-/// Everything initialization writes.
-pub struct Installation<'a> {
-    /// The first operator's account (password already hashed).
-    pub operator: NewAccount<'a>,
-    pub organization_name: &'a str,
-    /// A fixed id for the first organization; a fresh one otherwise.
-    pub organization_id: Option<Uuid>,
-    /// The global settings document, already validated by the caller.
-    pub settings: serde_json::Value,
-    /// The root key, already wrapped by a key provider.
-    pub seal: SealedRootKey,
-    /// Everything else the seed provisions, already validated.
-    pub provisioning: Provisioning<'a>,
-}
-
-/// What a seed file provisions besides the operator and the first
-/// organization. Validated by the caller; written here in the same
-/// transaction.
-#[derive(Default)]
-pub struct Provisioning<'a> {
-    /// More organizations, created empty (members come from `memberships`).
-    pub organizations: Vec<(Uuid, &'a str)>,
-    /// More accounts (passwords already hashed).
-    pub accounts: Vec<NewAccount<'a>>,
-    /// `(organization, email, role)`: the email is the operator's or one of
-    /// `accounts`, already normalized. The operator already owns the first
-    /// organization.
-    pub memberships: Vec<(Uuid, &'a str, Role)>,
-    pub resources: Vec<ResourceServer>,
-    pub clients: Vec<(NewOAuthClient, StoredClientPolicy)>,
-}
-
-/// What [`initialize`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InitOutcome {
-    Initialized {
-        operator_id: Uuid,
-        org_id: Uuid,
-    },
-    /// The database was initialized before; nothing was written.
-    AlreadyInitialized,
-}
 
 fn db_err(e: sqlx::Error) -> Error {
     Error::Database(e.to_string())

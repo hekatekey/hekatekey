@@ -686,7 +686,7 @@ async fn native_administration_is_audited() {
     w.ok(
         "settings",
         ops.put(admin("/settings"))
-            .json(&json!({ "sessionTtlHours": 5 })),
+            .json(&json!({ "accessTokenTtlSeconds": 120 })),
     )
     .await;
     assert_eq!(

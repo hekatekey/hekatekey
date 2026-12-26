@@ -391,6 +391,8 @@ pub enum BrokerError {
         "an account with this email already exists outside this organization; it joins by invitation"
     )]
     NotAMember,
+    #[error("this account is not linked by email; sign in directly")]
+    OperatorAccount,
     #[error("just-in-time user provisioning is disabled for this identity provider")]
     JitProvisioningDisabled,
     #[error("upstream identity provider did not supply an email address")]
@@ -411,6 +413,7 @@ impl From<BrokerError> for Error {
             BrokerError::UnverifiedEmailLinkRefused
             | BrokerError::AutoLinkDisabled
             | BrokerError::NotAMember
+            | BrokerError::OperatorAccount
             | BrokerError::JitProvisioningDisabled => Error::forbidden(e.to_string()),
         }
     }
@@ -809,6 +812,8 @@ pub struct ExistingUserMatch {
     pub user_id: Uuid,
     /// An active member, not merely invited.
     pub is_member_of_org: bool,
+    /// Operates the whole deployment.
+    pub is_platform_operator: bool,
 }
 
 /// Provider policy governing account linking and just-in-time provisioning.
@@ -847,6 +852,7 @@ pub enum AccountResolution {
 ///      ([`BrokerError::NotAMember`]). The organization chooses its identity
 ///      provider, so that provider's word cannot bring in an account other
 ///      organizations rely on: its owner joins by accepting an invitation.
+///    - Refuse a platform operator's ([`BrokerError::OperatorAccount`]).
 ///    - Otherwise link to the existing member.
 /// 3. Else (no existing link and no local user with that email):
 ///    - Refuse if `!policy.jit_provisioning`
@@ -872,6 +878,9 @@ pub fn resolve_broker_identity(
         if !existing.is_member_of_org {
             return Err(BrokerError::NotAMember);
         }
+        if existing.is_platform_operator {
+            return Err(BrokerError::OperatorAccount);
+        }
         return Ok(AccountResolution::LinkExistingUser {
             user_id: existing.user_id,
         });
@@ -895,6 +904,8 @@ pub fn resolve_broker_identity(
 /// Storage for per-organization upstream Identity Providers.
 #[async_trait]
 pub trait IdentityProviderStore: Send + Sync {
+    /// Fails with a 400 when the organization has a provider with the alias,
+    /// of any protocol.
     async fn create(&self, provider: NewIdentityProvider) -> Result<IdentityProvider, Error>;
 
     async fn get_by_id(&self, id: Uuid) -> Result<Option<IdentityProvider>, Error>;
@@ -1231,7 +1242,8 @@ mod tests {
                 None,
                 Some(ExistingUserMatch {
                     user_id: existing_uid,
-                    is_member_of_org: true
+                    is_member_of_org: true,
+                    is_platform_operator: false
                 }),
                 &unverified_id,
                 all_on
@@ -1245,7 +1257,8 @@ mod tests {
                 None,
                 Some(ExistingUserMatch {
                     user_id: existing_uid,
-                    is_member_of_org: true
+                    is_member_of_org: true,
+                    is_platform_operator: false
                 }),
                 &verified_id,
                 AccountResolutionPolicy {
@@ -1271,7 +1284,8 @@ mod tests {
                     None,
                     Some(ExistingUserMatch {
                         user_id: existing_uid,
-                        is_member_of_org
+                        is_member_of_org,
+                        is_platform_operator: false
                     }),
                     &verified_id,
                     all_on
@@ -1279,6 +1293,20 @@ mod tests {
                 expected
             );
         }
+
+        assert_eq!(
+            resolve_broker_identity(
+                None,
+                Some(ExistingUserMatch {
+                    user_id: existing_uid,
+                    is_member_of_org: true,
+                    is_platform_operator: true
+                }),
+                &verified_id,
+                all_on
+            ),
+            Err(BrokerError::OperatorAccount)
+        );
 
         // 5. New user refused when JIT is disabled.
         assert_eq!(

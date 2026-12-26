@@ -17,7 +17,7 @@
 #   - two more for the logout plans: one with the suite's
 #     frontchannel_logout URI, one with a backchannel_logout URI reached
 #     through docker-compose's ssf-push-relay (the suite's own certificate
-#     names no host), whose CA the logout settings trust;
+#     names no host), whose CA the configuration file trusts;
 #   - hekatekey serving in the background (pid in .cache/oidc/hekatekey.pid)
 #     and the suite configurations with the generated client ids and secrets
 #     at .cache/oidc/oidcc-static.json (config, basic, form_post and
@@ -74,12 +74,6 @@ seed = {
         "rateLimit": {"maxRequests": 10000, "windowSeconds": 300},
         "oauthRateLimit": {"maxRequests": 100000, "windowSeconds": 60},
         "lockout": {"maxFailures": 100, "windowSeconds": 60, "lockSeconds": 60},
-        "logout": {
-            "backchannel": {
-                "trustedCertificates": [(work / "relay-root.pem").read_text()],
-                "allowedPrivateHosts": ["localhost"],
-            },
-        },
     },
 }
 (work / "seed.json").write_text(json.dumps(seed, indent=2))
@@ -88,8 +82,15 @@ EOF
 dropdb --if-exists "$db"
 createdb "$db"
 url="${POSTGRES_URL:-postgres://localhost}/$db"
-"$bin" init --database-url "$url" --seed "$work/seed.json"
-"$bin" serve --database-url "$url" --bind "127.0.0.1:$port" \
+cat >"$work/hekatekey.toml" <<EOF
+database_url = "$url"
+
+[outbound]
+trusted_ca_paths = ["relay-root.pem"]
+allowed_private_hosts = ["localhost"]
+EOF
+"$bin" init --config "$work/hekatekey.toml" --seed "$work/seed.json"
+"$bin" serve --config "$work/hekatekey.toml" --bind "127.0.0.1:$port" \
   --unseal-passphrase-file "$work/passphrase.txt" >"$work/hekatekey.log" 2>&1 &
 echo $! >"$work/hekatekey.pid"
 for _ in $(seq 1 50); do

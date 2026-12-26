@@ -434,7 +434,7 @@ async fn accounts_without_a_password_are_never_sent_a_link() {
     };
     use hekatekey_identity::org_store::OrganizationStore;
     hekatekey_postgres::PgOrganizationStore::new(pool.clone())
-        .upsert_user(Uuid::now_v7(), "sso@example.com", None)
+        .upsert_user(Uuid::now_v7(), Some("sso@example.com"), None)
         .await
         .expect("seed a password-less user");
     let app = spawn(&pool, Some(PUBLIC_URL)).await;
@@ -443,5 +443,70 @@ async fn accounts_without_a_password_are_never_sent_a_link() {
     settle().await;
     assert!(app.mailer.to("sso@example.com").is_empty());
 
+    db.cleanup().await;
+}
+
+/// With the organization, a member's user name asks for the same link: it
+/// goes to the account's own email, and nothing is sent without one.
+#[tokio::test]
+async fn a_user_name_asks_for_the_link_where_the_organization_is_known() {
+    let Some((pool, db)) = isolated_pool("by_name").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, Some(PUBLIC_URL)).await;
+    let owner = signup(&app, "owner@example.com").await;
+    let (_, _, me) = call(owner.get(app.url("/auth/me"))).await;
+    let org = &me["organization"]["organizationId"];
+    let minted = owner
+        .post(app.url(&format!(
+            "/admin/organizations/{}/scim-tokens",
+            org.as_str().unwrap()
+        )))
+        .json(&json!({ "name": "idp" }));
+    let (_, _, minted) = call(minted).await;
+    for user in [
+        json!({ "userName": "ada", "emails": [{ "value": "ada@example.com" }] }),
+        json!({ "userName": "bob" }),
+    ] {
+        let mut user = user;
+        user["schemas"] = json!(["urn:ietf:params:scim:schemas:core:2.0:User"]);
+        user["password"] = json!(PASSWORD);
+        let created = reqwest::Client::new()
+            .post(app.url(&format!("/scim/v2/{}/Users", org.as_str().unwrap())))
+            .bearer_auth(minted["token"].as_str().unwrap())
+            .json(&user);
+        let (status, _, body) = call(created).await;
+        assert_eq!(status, 201, "{body}");
+    }
+    let ask = |body: serde_json::Value| {
+        call(
+            reqwest::Client::new()
+                .post(app.url("/auth/password/forgot"))
+                .json(&body),
+        )
+    };
+    let (status, _, known) = ask(json!({ "email": "ADA", "organizationId": org })).await;
+    assert_eq!(status, 202, "{known}");
+    for name in ["bob", "nobody", "nobody@example.com"] {
+        let (status, _, body) = ask(json!({ "email": name, "organizationId": org })).await;
+        assert_eq!((status, &body), (202, &known), "{name}");
+    }
+    let elsewhere = json!({ "email": "ada", "organizationId": Uuid::now_v7() });
+    assert_eq!(ask(elsewhere).await.2, known);
+    // Without the organization a name is no email, and blank is no name.
+    assert_eq!(ask(json!({ "email": "ada" })).await.0, 400);
+    let blank = json!({ "email": " ", "organizationId": org });
+    assert_eq!(ask(blank).await.0, 400);
+
+    let sent = app.mailer.wait_for("ada@example.com", 1).await;
+    let token = token_from(&sent[0]);
+    assert_eq!(reset(&app, &token, NEW_PASSWORD).await.0, 204);
+    settle().await;
+    assert_eq!(app.mailer.sent.lock().unwrap().len(), 1, "only ada's link");
+    assert_eq!(
+        login_status(&app, "ada@example.com", NEW_PASSWORD).await,
+        200
+    );
     db.cleanup().await;
 }

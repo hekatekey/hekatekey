@@ -13,6 +13,7 @@ use hekatekey_dynamodb::{work, Item, Key, Table};
 use hekatekey_identity::audit::{AuditEventType, AuditQuery, NewAuditEvent};
 use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::session::SessionLimits;
 use hekatekey_storage_contract::Stores;
 use support::{drop_table, stores, test_table};
 use uuid::Uuid;
@@ -33,7 +34,11 @@ async fn many<T, F: std::future::Future<Output = T>>(call: impl Fn(usize) -> F) 
 
 async fn user(stores: &Stores, email: &str) -> Uuid {
     let id = Uuid::now_v7();
-    stores.orgs.upsert_user(id, email, None).await.unwrap();
+    stores
+        .orgs
+        .upsert_user(id, Some(email), None)
+        .await
+        .unwrap();
     id
 }
 
@@ -59,9 +64,14 @@ async fn join(stores: &Stores, org: Uuid, user: Uuid) {
 }
 
 async fn sign_in(stores: &Stores, user: Uuid, org: Uuid) -> Uuid {
-    let session = stores
-        .sessions
-        .create_session(Uuid::new_v4(), user, org, HOUR, None, None);
+    let session = stores.sessions.create_session(
+        Uuid::new_v4(),
+        user,
+        org,
+        SessionLimits::lasting(HOUR),
+        None,
+        None,
+    );
     session.await.unwrap().session_id
 }
 
@@ -396,7 +406,9 @@ async fn an_email_has_one_account_however_requests_race() {
         let orgs = stores.orgs.clone();
         tasks.push(tokio::spawn(async move {
             let id = Uuid::now_v7();
-            orgs.upsert_user(id, "Ada@Example.com", None).await.is_ok()
+            orgs.upsert_user(id, Some("Ada@Example.com"), None)
+                .await
+                .is_ok()
         }));
     }
     let mut created = 0;
@@ -410,7 +422,7 @@ async fn an_email_has_one_account_however_requests_race() {
     let ada = stores.orgs.get_user_by_email("ada@example.COM").await;
     let ada = ada.unwrap().user_id;
     let bob = user(&stores, "bob@example.com").await;
-    let rename = |id, email| stores.orgs.upsert_user(id, email, Some("A"));
+    let rename = |id, email| stores.orgs.upsert_user(id, Some(email), Some("A"));
     assert!(rename(ada, "BOB@example.com").await.is_err());
     rename(ada, "ada@new.example").await.unwrap();
     rename(bob, "ada@example.com").await.unwrap();
@@ -425,7 +437,7 @@ async fn an_email_has_one_account_however_requests_race() {
         let orgs = stores.orgs.clone();
         tasks.push(tokio::spawn(async move {
             let email = format!("ada{n}@example.com");
-            orgs.upsert_user(ada, &email, None).await.unwrap();
+            orgs.upsert_user(ada, Some(&email), None).await.unwrap();
         }));
     }
     for task in tasks {
@@ -553,7 +565,14 @@ async fn many_people_sign_in_to_one_organization_at_once() {
     for user in users {
         let sessions = stores.sessions.clone();
         tasks.push(tokio::spawn(async move {
-            let session = sessions.create_session(Uuid::new_v4(), user, acme, HOUR, None, None);
+            let session = sessions.create_session(
+                Uuid::new_v4(),
+                user,
+                acme,
+                SessionLimits::lasting(HOUR),
+                None,
+                None,
+            );
             session.await.unwrap();
         }));
     }

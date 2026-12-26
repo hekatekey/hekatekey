@@ -110,13 +110,10 @@ pub async fn run_once(state: &HekatekeyState) -> Result<PassReport, Error> {
     }
     report.signed = sign_pending(state).await?;
 
-    let client = match service.push.for_settings(&settings.ssf) {
-        Ok(client) => client,
-        Err(e) => {
-            tracing::error!(error = %e, "ssf push client could not be built");
-            return Ok(report);
-        }
-    };
+    let client = Arc::new(super::push::PushClient::new(
+        state.outbound.clone(),
+        settings.ssf.push_timeout,
+    ));
     let lease = Duration::from_std(settings.ssf.push_timeout).unwrap_or(Duration::seconds(10))
         + Duration::seconds(30);
     let claimed = service

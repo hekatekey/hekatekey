@@ -55,11 +55,15 @@ fn attributes(config: &AuthConfig) -> &'static str {
 }
 
 /// `Set-Cookie` for the session `session_id` signed in.
-pub fn session_cookie(config: &AuthConfig, session_id: Uuid) -> Option<HeaderValue> {
+pub fn session_cookie(
+    config: &AuthConfig,
+    session_id: Uuid,
+    lasting: Option<chrono::Duration>,
+) -> Option<HeaderValue> {
     HeaderValue::from_str(&format!(
-        "{KEYCLOAK_SESSION_COOKIE}={}; Path=/; Max-Age={}{}",
+        "{KEYCLOAK_SESSION_COOKIE}={}; Path=/{}{}",
         session_cookie_value(&sid(session_id)),
-        config.session_ttl.num_seconds().max(0),
+        crate::auth::max_age(lasting),
         attributes(config)
     ))
     .ok()

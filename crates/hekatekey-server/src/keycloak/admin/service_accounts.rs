@@ -21,7 +21,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::clients::ClientIds;
-use super::users::{all_records, normalized_attributes, record, username};
+use super::users::{all_records, normalized_attributes, record};
 use super::{db, millis, Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
 
@@ -232,7 +232,7 @@ pub(super) async fn check(
     let taken = all_records(state, realm.org_id)
         .await?
         .iter()
-        .any(|r| username(r).eq_ignore_ascii_case(&wanted));
+        .any(|r| r.user_name().eq_ignore_ascii_case(&wanted));
     // `clientId`s are case-sensitive and usernames are not.
     let ids = ClientIds::load(state, realm).await?;
     let another = all(state, realm)

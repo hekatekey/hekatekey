@@ -25,8 +25,9 @@ use hekatekey_identity::invitation::{
     generate_invitation_token, hash_invitation_token, invitation_state, validate_invitation_role,
     Invitation, InvitationState, DEFAULT_INVITATION_TTL_DAYS,
 };
+use hekatekey_identity::lockout::{Cleared, FailedFactor};
 use hekatekey_identity::oidc::amr_for;
-use hekatekey_identity::org_store::Membership;
+use hekatekey_identity::org_store::{usable_email, Membership};
 use hekatekey_identity::password_policy::{
     hibp_k_anonymity_prefix_and_suffix, hibp_response_contains_suffix, PasswordPolicy,
     PasswordPolicyViolation,
@@ -36,17 +37,20 @@ use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules;
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
 use hekatekey_identity::session::SessionToken;
+use hekatekey_identity::session_lifetimes::SessionLifetimes;
+use hekatekey_identity::storage::NewAccount;
 use hekatekey_identity::storage::SessionAuthentication;
-use hekatekey_postgres::NewAccount;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::login_hardening::{self, record_action, ClientContext};
+use super::new_password::{self, Holder};
 use super::{
     clear_session_cookie, cookie_session_id, format_api_key, is_same_origin, session_cookie,
     CurrentUser, HekatekeyState, Principal, SignupPolicy,
 };
+use crate::outbound::Outbound;
 use crate::{internal_error, ApiError, ErrorResponse};
 
 const MAX_NAME_LEN: usize = 120;
@@ -59,7 +63,11 @@ const HIBP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 #[serde(rename_all = "camelCase")]
 pub struct UserView {
     pub user_id: Uuid,
-    pub email: String,
+    /// `null` for an account without one.
+    pub email: Option<String>,
+    /// The user's name in the current organization, when it is not the
+    /// email.
+    pub user_name: Option<String>,
     pub display_name: Option<String>,
 }
 
@@ -145,7 +153,11 @@ pub struct UpdateOrganizationRequest {
 #[serde(rename_all = "camelCase")]
 pub struct MemberView {
     pub user_id: Uuid,
-    pub email: String,
+    /// `null` for an account without one.
+    pub email: Option<String>,
+    /// The member's user name in this organization, when it is not the
+    /// email.
+    pub user_name: Option<String>,
     pub display_name: Option<String>,
     pub role: String,
     pub status: String,
@@ -271,7 +283,7 @@ fn parse_requested_scopes(
         .map_err(|e| bad_request(e.to_string()))
 }
 
-fn bad_request(message: impl Into<String>) -> ApiError {
+pub(crate) fn bad_request(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, message.into())
 }
 
@@ -307,17 +319,7 @@ pub(crate) fn parse_role(raw: &str) -> Result<Role, ApiError> {
 }
 
 pub(crate) fn normalize_email(raw: &str) -> Result<String, ApiError> {
-    let email = raw.trim().to_ascii_lowercase();
-    let valid = email.len() <= 254
-        && !email.chars().any(char::is_whitespace)
-        && email
-            .split_once('@')
-            .is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.'));
-    if valid {
-        Ok(email)
-    } else {
-        Err(bad_request("enter a valid email address"))
-    }
+    usable_email(raw).ok_or_else(|| bad_request("enter a valid email address"))
 }
 
 pub(crate) fn validate_password(password: &str) -> Result<(), ApiError> {
@@ -347,7 +349,7 @@ pub(crate) async fn validate_password_for_policy(
         .validate(password, has_mfa)
         .map_err(|v| bad_request(v.to_string()))?;
     if policy.hibp_check_enabled {
-        check_hibp_pwned_password(HIBP_RANGE_BASE_URL, password).await?;
+        check_hibp_pwned_password(&state.outbound, HIBP_RANGE_BASE_URL, password).await?;
     }
     Ok(())
 }
@@ -357,25 +359,19 @@ pub(crate) async fn validate_password_for_policy(
 /// size). Fails open with a warning if the external API is unreachable so an
 /// upstream outage cannot lock out account creation or password recovery.
 pub(crate) async fn check_hibp_pwned_password(
+    outbound: &Outbound,
     base_url: &str,
     password: &str,
 ) -> Result<(), ApiError> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (prefix, suffix) = hibp_k_anonymity_prefix_and_suffix(password);
-    let client = match reqwest::Client::builder()
-        .timeout(HIBP_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
-        Ok(client) => client,
-        Err(e) => {
-            tracing::warn!(error = %e, "building HTTP client for HIBP check failed");
-            return Ok(());
-        }
-    };
     let url = format!("{}/{prefix}", base_url.trim_end_matches('/'));
-    let response = match client
-        .get(&url)
+    let Ok(url) = url::Url::parse(&url) else {
+        tracing::warn!("the HIBP range URL does not parse; continuing with offline policy");
+        return Ok(());
+    };
+    let response = match outbound
+        .operator_request(reqwest::Method::GET, url)
+        .timeout(HIBP_TIMEOUT)
         .header("Add-Padding", "true")
         .header(header::USER_AGENT, "Hekatekey")
         .send()
@@ -477,6 +473,7 @@ pub(crate) async fn start_session(
     org_id: Uuid,
     client: &ClientContext,
     authentication: &SessionAuthentication,
+    remember_me: bool,
 ) -> Result<NewSession, ApiError> {
     let session = start_oidc_session(
         auth,
@@ -485,6 +482,7 @@ pub(crate) async fn start_session(
         client,
         authentication.auth_time,
         &authentication.amr,
+        remember_me,
     )
     .await?;
     Ok(NewSession {
@@ -500,6 +498,14 @@ pub(crate) fn password_authentication(second_factor: Option<&str>) -> SessionAut
         auth_time: Utc::now(),
         amr: amr_for(second_factor),
     }
+}
+
+/// Whether the user of this session asked to be remembered.
+async fn remembered(auth: &HekatekeyState, session_id: Uuid) -> Result<bool, ApiError> {
+    let session = auth.sessions.get_session(session_id).await;
+    session
+        .map(|session| session.remember_me)
+        .map_err(|e| platform("reading the session", e))
 }
 
 /// When and how the user of this session signed in.
@@ -553,6 +559,7 @@ pub(super) async fn me_response(
         user: UserView {
             user_id: user.user_id,
             email: user.email,
+            user_name: super::sign_in_name::user_name(auth, org_id, user_id).await?,
             display_name: user.display_name,
         },
         organization: current,
@@ -568,7 +575,10 @@ pub(crate) struct OidcSession {
 
 /// Start a session for `user_id` in `org_id` that authenticated at
 /// `auth_time` with `amr` (an organization switch keeps the original
-/// authentication's time and methods).
+/// authentication's time and methods). `remember_me`: the user asked for it;
+/// it counts only where the organization offers it. The session ends as if
+/// it had started at `auth_time`; a sign-in too old for the organization is
+/// refused.
 pub(crate) async fn start_oidc_session(
     auth: &HekatekeyState,
     user_id: Uuid,
@@ -576,8 +586,14 @@ pub(crate) async fn start_oidc_session(
     client: &ClientContext,
     auth_time: DateTime<Utc>,
     amr: &[String],
+    remember_me: bool,
 ) -> Result<OidcSession, ApiError> {
     let settings = auth.org_settings(org_id).await?;
+    let lifetimes = &settings.tokens.sessions;
+    let remember_me = lifetimes.remembers(remember_me);
+    let limits = lifetimes
+        .session_since(remember_me, auth_time, Utc::now())
+        .ok_or_else(sign_in_again)?;
     // The address comes from `ClientContext`, which only believes a
     // forwarded-for header when the TCP peer is a trusted proxy — see
     // `super::client_ip`.
@@ -588,7 +604,7 @@ pub(crate) async fn start_oidc_session(
             token.session_id(),
             user_id,
             org_id,
-            settings.auth.session_ttl,
+            limits,
             client.ip_string().as_deref(),
             client.user_agent.as_deref(),
         )
@@ -601,8 +617,30 @@ pub(crate) async fn start_oidc_session(
         .map_err(|e| platform("recording the session's authentication", e))?;
     Ok(OidcSession {
         session_id: session.session_id,
-        cookie: session_cookie(&settings.auth, &token),
+        cookie: session_cookie(
+            &settings.auth,
+            &token,
+            lifetimes.cookie(remember_me).map(|_| limits.max),
+        ),
     })
+}
+
+fn sign_in_again() -> ApiError {
+    forbidden("you signed in too long ago for that organization: sign in again")
+}
+
+/// 403 unless a sign-in as old as `authentication` can still start a session
+/// under `lifetimes`.
+fn require_recent_sign_in(
+    lifetimes: &SessionLifetimes,
+    authentication: &SessionAuthentication,
+    remember_me: bool,
+) -> Result<(), ApiError> {
+    let remember_me = lifetimes.remembers(remember_me);
+    lifetimes
+        .session_since(remember_me, authentication.auth_time, Utc::now())
+        .map(|_| ())
+        .ok_or_else(sign_in_again)
 }
 
 /// 404 unless organization `org_id` exists.
@@ -801,6 +839,7 @@ pub async fn signup(
         organization.org_id,
         &client,
         &password_authentication(None),
+        false,
     )
     .await?;
     crate::ssf::events::session_established(
@@ -816,6 +855,9 @@ pub async fn signup(
 }
 
 /// Sign in with email and password.
+///
+/// Only an email signs in here: a user name names a member of one
+/// organization, and this endpoint is of none.
 ///
 /// For an account with MFA the answer is 202 with a challenge instead of a
 /// session; `POST /auth/mfa/verify` completes the sign-in. After
@@ -850,9 +892,11 @@ pub async fn login(
         auth.metrics.record_auth_failure("rate_limited");
         return Ok(refused);
     }
-    let email = body.email.trim().to_ascii_lowercase();
-    let Some(user) = login_hardening::check_password(auth, &email, &body.password, &client).await?
-    else {
+    let known = super::sign_in_name::resolve(auth, None, &body.email).await?;
+    let (name, wanted) = (&body.email, body.organization_id);
+    let checked =
+        login_hardening::check_password(auth, name, known, wanted, &body.password, &client);
+    let Some(user) = checked.await? else {
         auth.metrics.record_auth_failure("login_failed");
         return Err(login_hardening::wrong_credentials());
     };
@@ -871,6 +915,10 @@ pub async fn login(
         .or_else(|| organizations.first())
         .map(|organization| organization.organization_id)
         .ok_or_else(|| forbidden("this account does not belong to any organization"))?;
+    if login_hardening::is_locked_at(auth, user.user_id, chosen, &client).await? {
+        auth.metrics.record_auth_failure("login_failed");
+        return Err(login_hardening::wrong_credentials());
+    }
     if let Some(challenge) =
         super::mfa_routes::begin_mfa_challenge(auth, user.user_id, chosen, &client).await?
     {
@@ -882,6 +930,7 @@ pub async fn login(
         chosen,
         &client,
         &password_authentication(None),
+        false,
     )
     .await?;
     login_hardening::record_sign_in(auth, user.user_id, chosen, &client, "password").await;
@@ -994,6 +1043,7 @@ pub async fn switch_organization(
     super::federated::require_direct_sign_in(&state, &user).await?;
     let auth = &state;
     let authentication = session_authentication(auth, user.session_id).await?;
+    let remembered = remembered(auth, user.session_id).await?;
     let member = auth
         .orgs
         .get_membership(body.organization_id, user.user_id)
@@ -1008,8 +1058,16 @@ pub async fn switch_organization(
         body.organization_id,
         &client,
         &authentication,
+        remembered,
     )
     .await?;
+    let next = crate::saml::logout::Replacement {
+        user_id: user.user_id,
+        org_id: body.organization_id,
+        session_id: Some(session.session_id),
+    };
+    let ended = (user.session_id, user.user_id, user.org_id);
+    crate::saml::logout::replaced(auth, ended, next).await;
     if let Err(e) = auth.sessions.revoke_session(user.session_id).await {
         tracing::warn!(error = %e, "could not revoke the previous session");
     } else {
@@ -1041,7 +1099,9 @@ pub async fn switch_organization(
         (status = 400, description = "The new password is invalid or the same as the current one", body = ErrorResponse),
         (status = 401, description = "Not signed in, or wrong current password", body = ErrorResponse),
         (status = 403, description = "Called with an API key, or cross-site", body = ErrorResponse),
-        (status = 429, description = "Too many failed attempts; try again later", body = ErrorResponse),
+        (status = 429, description = "Too many failed attempts, or requests from this address; try again later", body = ErrorResponse),
+        (status = 502, description = "The user's directory did not confirm the password: it may hold, and every session is signed out", body = ErrorResponse),
+        (status = 503, description = "The rate limiter or the user's directory cannot be reached; nothing was changed", body = ErrorResponse),
     )
 )]
 pub async fn change_password(
@@ -1049,60 +1109,52 @@ pub async fn change_password(
     user: CurrentUser,
     client: ClientContext,
     Json(body): Json<ChangePasswordRequest>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     // Same-origin is already enforced: `CurrentUser` only exists for a
     // cookie session, and `authenticate` refuses cross-site writes carrying
     // one before this handler runs.
     let auth = &state;
-    let email = auth
+    let account = auth
         .orgs
         .get_user(user.user_id)
         .await
-        .map_err(|e| platform("loading the user", e))?
-        .email;
+        .map_err(|e| platform("loading the user", e))?;
+    if let Some(refused) = login_hardening::enforce_rate_limit(auth, "password", &client).await {
+        return Ok(refused);
+    }
     // The account lockout, not a separate counter: a wrong current password
     // here is a password guess like any other.
-    if login_hardening::is_account_locked(auth, user.user_id).await? {
+    let _turn = crate::ldap::password::turn(auth, user.user_id).await?;
+    if login_hardening::is_account_locked(auth, user.user_id, Some(user.org_id)).await? {
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "too many failed sign-in attempts; try again in a few minutes".to_string(),
         ));
     }
-    if super::argon2_pool::authenticate_password(
-        &auth.orgs,
-        &auth.credentials,
-        &email,
-        &body.current_password,
-    )
-    .await
-    .is_err()
-    {
-        login_hardening::record_credential_failure(auth, user.user_id, Some(user.org_id), &client)
-            .await;
+    if !crate::ldap::password::verify(auth, account, &body.current_password).await? {
+        login_hardening::record_credential_failure(
+            auth,
+            user.user_id,
+            Some(user.org_id),
+            FailedFactor::Password,
+            &client,
+        )
+        .await;
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "wrong current password".to_string(),
         ));
     }
-    login_hardening::clear_failures(auth, user.user_id).await;
+    login_hardening::clear_failures(auth, user.user_id, Some(user.org_id), Cleared::Password).await;
 
-    let has_mfa = auth
-        .hardening
-        .mfa
-        .is_totp_enabled(user.user_id)
-        .await
-        .unwrap_or(false);
-    validate_password_for_policy(auth, &body.new_password, has_mfa).await?;
+    let account = Holder::Account(user.user_id);
+    new_password::check(auth, account, &body.new_password).await?;
     if body.new_password == body.current_password {
         return Err(bad_request(
             "the new password must be different from the current one",
         ));
     }
-    let password_hash = hash_secret(body.new_password, false).await?;
-    auth.credentials
-        .set_password_hash(user.user_id, &password_hash)
-        .await
-        .map_err(|e| platform("changing the password", e))?;
+    crate::ldap::password::set(auth, user.user_id, body.new_password).await?;
 
     // The password has changed; a failure from here on is a 500 rather than
     // a silent success, because other sessions might still be alive.
@@ -1165,7 +1217,7 @@ pub async fn change_password(
         "The password was changed",
     )
     .await;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 // ── organizations ────────────────────────────────────────────────────────
@@ -1190,7 +1242,10 @@ pub async fn create_organization(
     super::federated::require_direct_sign_in(&state, &user).await?;
     let auth = &state;
     let authentication = session_authentication(auth, user.session_id).await?;
+    let remembered = remembered(auth, user.session_id).await?;
     let name = validate_name(&body.name, "organization name")?;
+    let lifetimes = &auth.global_settings().await?.tokens.sessions;
+    require_recent_sign_in(lifetimes, &authentication, remembered)?;
     let organization = auth
         .orgs
         .create_organization(&name)
@@ -1216,8 +1271,16 @@ pub async fn create_organization(
         organization.org_id,
         &client,
         &authentication,
+        remembered,
     )
     .await?;
+    let next = crate::saml::logout::Replacement {
+        user_id: user.user_id,
+        org_id: organization.org_id,
+        session_id: Some(session.session_id),
+    };
+    let ended = (user.session_id, user.user_id, user.org_id);
+    crate::saml::logout::replaced(auth, ended, next).await;
     if let Err(e) = auth.sessions.revoke_session(user.session_id).await {
         tracing::warn!(error = %e, "could not revoke the previous session");
     } else {
@@ -1326,6 +1389,8 @@ pub async fn list_members(
         members.push(MemberView {
             user_id: membership.user_id,
             email: profile.email,
+            user_name: super::sign_in_name::user_name(auth, user.org_id, membership.user_id)
+                .await?,
             display_name: profile.display_name,
             role: role_name(membership.role),
             status: membership.status.as_str().to_string(),
@@ -1361,6 +1426,9 @@ pub async fn change_member_role(
     let target = membership_of(auth, user.org_id, user_id).await?;
     if (target.role == Role::Owner || new_role == Role::Owner) && user.role != Role::Owner {
         return Err(forbidden("only an owner can grant or change ownership"));
+    }
+    if target.role == Role::Owner || new_role == Role::Owner {
+        super::federated::require_direct_sign_in(auth, &user).await?;
     }
     let owners = active_owner_count(auth, user.org_id).await?;
     rules::validate_role_change(target.role, target.status, new_role, owners)
@@ -1419,9 +1487,13 @@ pub async fn remove_member(
     if target.role == Role::Owner && user.role != Role::Owner {
         return Err(forbidden("only an owner can remove an owner"));
     }
+    if target.role == Role::Owner {
+        super::federated::require_direct_sign_in(auth, &user).await?;
+    }
     let owners = active_owner_count(auth, user.org_id).await?;
     rules::validate_member_removal(target.role, target.status, owners)
         .map_err(|violation| bad_request(violation.to_string()))?;
+    let leaving = crate::ssf::events::LeavingMember::read(auth, user_id, user.org_id).await;
     auth.orgs
         .remove_member(user.org_id, user_id)
         .await
@@ -1444,22 +1516,13 @@ pub async fn remove_member(
         serde_json::json!({}),
     )
     .await;
-    crate::ssf::events::sessions_revoked(
-        auth,
-        user_id,
-        crate::ssf::events::Audience::Organization(user.org_id),
-        InitiatingEntity::Admin,
-        "Removed from the organization",
-    )
-    .await;
-    crate::ssf::events::account_purged(
-        auth,
-        user_id,
-        user.org_id,
-        InitiatingEntity::Admin,
-        "Removed from the organization",
-    )
-    .await;
+    leaving
+        .removed(
+            auth,
+            InitiatingEntity::Admin,
+            "Removed from the organization",
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1484,10 +1547,12 @@ pub async fn leave_organization(
     let federated = super::federated::is_federated_session(&state, user.session_id).await?;
     let auth = &state;
     let authentication = session_authentication(auth, user.session_id).await?;
+    let remembered = remembered(auth, user.session_id).await?;
     let membership = membership_of(auth, user.org_id, user.user_id).await?;
     let owners = active_owner_count(auth, user.org_id).await?;
     rules::validate_leave(membership.role, membership.status, owners)
         .map_err(|violation| bad_request(violation.to_string()))?;
+    let leaving = crate::ssf::events::LeavingMember::read(auth, user.user_id, user.org_id).await;
     auth.orgs
         .remove_member(user.org_id, user.user_id)
         .await
@@ -1510,29 +1575,28 @@ pub async fn leave_organization(
         serde_json::json!({}),
     )
     .await;
-    crate::ssf::events::sessions_revoked(
-        auth,
-        user.user_id,
-        crate::ssf::events::Audience::Organization(user.org_id),
-        InitiatingEntity::User,
-        "Left the organization",
-    )
-    .await;
-    crate::ssf::events::account_purged(
-        auth,
-        user.user_id,
-        user.org_id,
-        InitiatingEntity::User,
-        "Left the organization",
-    )
-    .await;
+    leaving
+        .removed(auth, InitiatingEntity::User, "Left the organization")
+        .await;
     // A federated session ends with the membership it was for.
     let remaining = if federated {
         Vec::new()
     } else {
         active_organizations(auth, user.user_id).await?
     };
-    let Some(next) = remaining.first() else {
+    // Signed out when nothing is left, or what is left wants a new sign-in.
+    let mut next = None;
+    if let Some(first) = remaining.first() {
+        let lifetimes = &auth
+            .org_settings(first.organization_id)
+            .await?
+            .tokens
+            .sessions;
+        if require_recent_sign_in(lifetimes, &authentication, remembered).is_ok() {
+            next = Some(first);
+        }
+    }
+    let Some(next) = next else {
         let mut response = StatusCode::NO_CONTENT.into_response();
         response.headers_mut().append(
             header::SET_COOKIE,
@@ -1541,7 +1605,15 @@ pub async fn leave_organization(
         return Ok(response);
     };
     let org_id = next.organization_id;
-    let session = start_session(auth, user.user_id, org_id, &client, &authentication).await?;
+    let session = start_session(
+        auth,
+        user.user_id,
+        org_id,
+        &client,
+        &authentication,
+        remembered,
+    )
+    .await?;
     let me = me_response(auth, user.user_id, org_id).await?;
     Ok(with_session(session, StatusCode::OK, me))
 }
@@ -1577,6 +1649,7 @@ pub async fn transfer_ownership(
             _ => bad_request(violation.to_string()),
         }
     })?;
+    super::federated::require_direct_sign_in(auth, &user).await?;
     auth.orgs
         .change_member_role(user.org_id, body.user_id, Role::Owner)
         .await
@@ -1870,6 +1943,12 @@ pub async fn accept_invitation(
         Some(current) => session_authentication(auth, current.session_id).await?,
         None => password_authentication(None),
     };
+    let remember_me = match &signed_in {
+        Some(current) => remembered(auth, current.session_id).await?,
+        None => false,
+    };
+    let lifetimes = &auth.org_settings(invitation.org_id).await?.tokens.sessions;
+    require_recent_sign_in(lifetimes, &authentication, remember_me)?;
     let user_id = match (signed_in, existing) {
         (Some(current), _) => {
             let profile = auth
@@ -1877,7 +1956,8 @@ pub async fn accept_invitation(
                 .get_user(current.user_id)
                 .await
                 .map_err(|e| platform("loading the user", e))?;
-            if !profile.email.eq_ignore_ascii_case(&invitation.email) {
+            let invited = |email: &String| email.eq_ignore_ascii_case(&invitation.email);
+            if !profile.email.as_ref().is_some_and(invited) {
                 return Err(forbidden(format!(
                     "this invitation is for {}; sign in with that account",
                     invitation.email
@@ -1901,40 +1981,43 @@ pub async fn accept_invitation(
             {
                 return Ok(refused);
             }
-            if login_hardening::check_password(auth, &invitation.email, password, &client)
-                .await?
-                .is_none()
-            {
+            let (name, org_id) = (&invitation.email, Some(invitation.org_id));
+            let known = Some(account);
+            let checked =
+                login_hardening::check_password(auth, name, known, org_id, password, &client);
+            let Some(verified) = checked.await? else {
                 return Err(ApiError::new(
                     StatusCode::UNAUTHORIZED,
                     "wrong password".to_string(),
                 ));
-            }
-            super::admin_routes::refuse_disabled_account(auth, account.user_id).await?;
+            };
+            let account_id = verified.user_id;
+            super::admin_routes::refuse_disabled_account(auth, account_id).await?;
             auth.provisioner
-                .join_organization_from_invitation(account.user_id, &invitation)
+                .join_organization_from_invitation(account_id, &invitation)
                 .await
                 .map_err(|e| platform("accepting the invitation", e))?;
-            joined(auth, &client, &invitation, account.user_id).await;
-            if let Some(challenge) = super::mfa_routes::begin_mfa_challenge(
-                auth,
-                account.user_id,
-                invitation.org_id,
-                &client,
-            )
-            .await?
+            joined(auth, &client, &invitation, account_id).await;
+            if let Some(challenge) =
+                super::mfa_routes::begin_mfa_challenge(auth, account_id, invitation.org_id, &client)
+                    .await?
             {
-                email_proved(auth, account.user_id).await;
+                email_proved(auth, account_id).await;
                 return Ok(challenge);
             }
-            login_hardening::clear_failures(auth, account.user_id).await;
-            account.user_id
+            login_hardening::clear_failures(auth, account_id, org_id, Cleared::Password).await;
+            account_id
         }
         (None, None) => {
             let password = body
                 .password
                 .ok_or_else(|| bad_request("choose a password"))?;
-            validate_password_for_policy(auth, &password, false).await?;
+            let member = Holder::Member {
+                org_id: invitation.org_id,
+                user_name: None,
+                email: Some(&invitation.email),
+            };
+            new_password::check(auth, member, &password).await?;
             let display_name = optional_display_name(body.display_name.as_deref())?;
             let password_hash = hash_secret(password, false).await?;
             let (user, _) = auth
@@ -1955,6 +2038,13 @@ pub async fn accept_invitation(
     };
 
     if let Some(current) = signed_in {
+        let next = crate::saml::logout::Replacement {
+            user_id,
+            org_id: invitation.org_id,
+            session_id: None,
+        };
+        let ended = (current.session_id, current.user_id, current.org_id);
+        crate::saml::logout::replaced(auth, ended, next).await;
         if let Err(e) = auth.sessions.revoke_session(current.session_id).await {
             tracing::warn!(error = %e, "could not revoke the previous session");
         } else {
@@ -1970,7 +2060,15 @@ pub async fn accept_invitation(
         }
     }
     email_proved(auth, user_id).await;
-    let session = start_session(auth, user_id, invitation.org_id, &client, &authentication).await?;
+    let session = start_session(
+        auth,
+        user_id,
+        invitation.org_id,
+        &client,
+        &authentication,
+        remember_me,
+    )
+    .await?;
     crate::ssf::events::session_established(
         auth,
         user_id,
@@ -2129,6 +2227,8 @@ mod tests {
             "ada@localhost",
             "a da@example.com",
             "@example.com",
+            "ada@.example",
+            "ada@example.",
         ] {
             assert!(normalize_email(bad).is_err(), "{bad}");
         }
@@ -2194,9 +2294,10 @@ mod tests {
         });
 
         let base = format!("http://{addr}/range");
-        let err = check_hibp_pwned_password(&base, "cobalt-zebra-breached-99")
-            .await
-            .unwrap_err();
+        let err =
+            check_hibp_pwned_password(&Outbound::default(), &base, "cobalt-zebra-breached-99")
+                .await
+                .unwrap_err();
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);
 
         let (sent_prefix, sent_padding) = captured.lock().unwrap().clone().unwrap();
@@ -2206,11 +2307,13 @@ mod tests {
         assert_eq!(sent_padding.as_deref(), Some("true"));
 
         // An unbreached password passes even when the range returns padded :0 lines.
-        assert!(
-            check_hibp_pwned_password(&base, "unique-unbreached-passphrase-xyz-77")
-                .await
-                .is_ok()
-        );
+        assert!(check_hibp_pwned_password(
+            &Outbound::default(),
+            &base,
+            "unique-unbreached-passphrase-xyz-77"
+        )
+        .await
+        .is_ok());
         server.abort();
     }
 }

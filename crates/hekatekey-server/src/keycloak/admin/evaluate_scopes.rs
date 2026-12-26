@@ -17,13 +17,13 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::clients::{client_by_uuid, client_uuid, org_clients, ClientIds};
+use super::clients::{any_client_by_uuid, client_by_uuid, client_uuid, org_clients, ClientIds};
 use super::roles::{brief, container_roles, membership_role, render, AnyRole, Container};
 use super::service_accounts::{account, Account};
 use super::{Admin, KcError, KcResult, Realm};
 use crate::auth::token_routes::TokenConfig;
 use crate::keycloak::claims::{
-    self, enrich_access_token, enrich_id_token, userinfo_claims, RealmContext, Scopes, Source,
+    self, enrich_access_token, enrich_id_token, extend_userinfo, RealmContext, Scopes, Source,
 };
 use crate::keycloak::client_ids;
 use crate::HekatekeyState;
@@ -136,7 +136,7 @@ async fn scope_mappings(
     let (container, container_name) = if container == realm.name {
         (Container::Realm, None)
     } else {
-        let owner = client_by_uuid(&state, &realm, &container)
+        let owner = any_client_by_uuid(&state, &realm, &container)
             .await
             .map_err(|_| KcError::not_found("Role Container not found"))?;
         let ids = ClientIds::load(&state, &realm).await?;
@@ -224,6 +224,7 @@ impl Example {
                 ScopeSet::default(),
                 role,
                 Uuid::new_v4(),
+                Utc::now() + config.access_token_ttl(),
             ),
             None => config.client_grant(user_id, realm.org_id, ScopeSet::default()),
         };
@@ -370,7 +371,9 @@ pub(super) async fn userinfo(
     Query(query): Query<Evaluated>,
 ) -> KcResult<Json<Value>> {
     let example = Example::new(&state, &admin, path, &query).await?;
-    let mut body = userinfo_claims(&example.realm, &example.claims, example.sign_in()).await?;
+    let mut body = Map::new();
+    let sign_in = example.sign_in();
+    extend_userinfo(&example.realm, &example.claims, sign_in, &mut body).await?;
     body.insert("sub".into(), json!(example.claims.sub));
     Ok(Json(Value::Object(body)))
 }

@@ -1,0 +1,94 @@
+//! Uniqueness: a value is taken while a document named after it exists. That
+//! document is written in the same transaction as its owner.
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use hekatekey_core::Error;
+use mongodb::bson::{doc, Document};
+use sha2::{Digest, Sha256};
+
+use crate::db::Db;
+use crate::tx::{Tx, TxError};
+
+pub(crate) const UNIQUE: &str = "unique";
+
+/// SHA-256 of `parts`, each preceded by its length, so that no two lists of
+/// parts have the same hash.
+pub fn hashed(parts: &[&str]) -> String {
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    URL_SAFE_NO_PAD.encode(hash.finalize())
+}
+
+/// A value that at most one owner may have. `value` is compared as given: the
+/// caller normalizes it (lowercases an email, for example).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unique<'a> {
+    /// What kind of value, for example `email`.
+    pub kind: &'a str,
+    /// The value, with its scope first when unique only within one.
+    pub value: &'a [&'a str],
+}
+
+impl Unique<'_> {
+    fn id(&self) -> String {
+        format!("{}:{}", self.kind, hashed(self.value))
+    }
+
+    /// Take the value for `owner`; the answer is `taken` when it has one.
+    pub async fn claim(
+        &self,
+        tx: &mut Tx,
+        owner: &str,
+        taken: impl FnOnce() -> Error,
+    ) -> Result<(), TxError> {
+        let document = doc! { "_id": self.id(), "owner": owner };
+        tx.insert_new(UNIQUE, document, taken).await
+    }
+
+    /// Give up the value that `owner` has.
+    pub async fn release(&self, tx: &mut Tx, owner: &str) -> Result<(), TxError> {
+        let deleted = tx
+            .db
+            .collection::<Document>(UNIQUE)
+            .delete_one(doc! { "_id": self.id(), "owner": owner })
+            .session(&mut tx.session)
+            .await?;
+        if deleted.deleted_count == 1 {
+            Ok(())
+        } else {
+            Err(TxError::Answer(Error::Internal(format!(
+                "releasing a unique {} its owner does not have",
+                self.kind
+            ))))
+        }
+    }
+
+    /// Who has the value.
+    pub async fn owner(&self, db: &Db) -> Result<Option<String>, Error> {
+        let found: Option<Document> = db.authorizing_read(UNIQUE, self.id()).await?;
+        found
+            .map(|document| {
+                document
+                    .get_str("owner")
+                    .map(str::to_string)
+                    .map_err(|e| Error::Database(format!("a unique value: {e}")))
+            })
+            .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_do_not_run_into_each_other() {
+        assert_ne!(hashed(&["ab", "c"]), hashed(&["a", "bc"]));
+        assert_ne!(hashed(&["ab"]), hashed(&["ab", ""]));
+        assert_eq!(hashed(&["ab", "c"]), hashed(&["ab", "c"]));
+    }
+}

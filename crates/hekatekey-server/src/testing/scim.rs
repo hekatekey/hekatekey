@@ -124,6 +124,29 @@ pub async fn mint(app: &App, admin: &reqwest::Client, org: &str, request: Value)
     resp.body
 }
 
+/// Create a member of `admin`'s organization with a user name, [`PASSWORD`]
+/// and, unless `None`, an email; their id. An email-shaped `user_name` is the
+/// email when there is no other.
+pub async fn provision(
+    app: &App,
+    admin: &super::oidc::User,
+    user_name: &str,
+    email: Option<&str>,
+) -> String {
+    let minted = mint(app, &admin.api, &admin.org, json!({ "name": "idp" })).await;
+    let created = bearer(minted["token"].as_str().unwrap())
+        .post(app.url(&format!("/scim/v2/{}/Users", admin.org)))
+        .json(&json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+            "userName": user_name,
+            "password": PASSWORD,
+            "emails": email.iter().map(|e| json!({ "value": e })).collect::<Vec<_>>(),
+        }));
+    let created = send(created).await;
+    assert_eq!(created.status, 201, "{}", created.text);
+    created.body["id"].as_str().unwrap().to_string()
+}
+
 /// A server with `settings` patched in, an owner and a SCIM token.
 pub async fn setup_with(label: &str, settings: Value) -> Option<(Scim, TestDb)> {
     let (pool, db) = isolated_pool(label).await?;

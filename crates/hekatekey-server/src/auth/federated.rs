@@ -1,5 +1,5 @@
 //! Limits of a session an organization's own identity provider vouched for
-//! (SAML 2.0 or a brokered OpenID Provider).
+//! (SAML 2.0, a brokered OpenID Provider or an LDAP directory).
 //!
 //! **One organization.** An organization's owners and admins choose its
 //! identity provider, so what that provider says about a user holds in that
@@ -22,6 +22,18 @@ use crate::ApiError;
 /// The `amr` value of every federated session.
 pub(crate) const AMR_FEDERATED: &str = "fed";
 
+/// Mark a sign-in with a password a directory verified.
+pub(crate) fn vouched_by_directory(mut amr: Vec<String>) -> Vec<String> {
+    amr.push(AMR_FEDERATED.to_string());
+    amr
+}
+
+/// Whether these are [`vouched_by_directory`]'s: no other identity
+/// provider's sign-in has a password.
+pub(crate) fn is_by_directory(amr: &[String]) -> bool {
+    is_federated(amr) && amr.iter().any(|method| method == "pwd")
+}
+
 /// Whether these authentication methods are an identity provider's word.
 pub(crate) fn is_federated(amr: &[String]) -> bool {
     amr.iter().any(|method| method == AMR_FEDERATED)
@@ -42,7 +54,9 @@ pub(crate) async fn is_federated_session(
 }
 
 /// `403` for a federated session: the operation reaches beyond the
-/// organization whose identity provider vouched for the user.
+/// organization whose identity provider vouched for the user, or is an
+/// owner's alone, and an administrator who sets up a provider could sign in
+/// through it as the owner.
 pub(crate) async fn require_direct_sign_in(
     state: &HekatekeyState,
     user: &CurrentUser,

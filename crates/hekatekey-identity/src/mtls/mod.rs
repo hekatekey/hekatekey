@@ -28,7 +28,7 @@
 //! TLS handshake's CertificateVerify proves (RFC 8705 §2), whether this
 //! process or a proxy terminates it.
 
-mod dn;
+pub(crate) mod dn;
 mod forwarded;
 mod pki;
 

@@ -11,6 +11,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_storage::{MapperContainer, MapperWrite};
 use hekatekey_identity::protocol_mapper::{check_count, ProtocolMapper};
 use serde_json::{json, Map, Value};
@@ -19,6 +20,9 @@ use uuid::Uuid;
 use super::clients::{client_by_uuid, client_to_change, client_uuid};
 use super::{created, scopes, Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
+
+/// What an audit event says of a client or scope whose mappers changed.
+const MAPPERS: &str = "protocolMappers";
 
 /// The ProtocolMapperRepresentation of `mapper`.
 pub(super) fn representation(mapper: &ProtocolMapper) -> Value {
@@ -143,6 +147,23 @@ impl Target {
             .await?;
         added.then_some(()).ok_or_else(taken)
     }
+
+    /// Record that `changed`, a part of the client or scope, was written.
+    pub(super) async fn audit(&self, state: &HekatekeyState, admin: &Admin, changed: &str) {
+        let (event, metadata) = match &self.container {
+            MapperContainer::Client(client_id) => (
+                AuditEventType::ClientUpdated,
+                json!({ "clientId": client_id, "changed": changed }),
+            ),
+            MapperContainer::Scope(scope_id) => (
+                AuditEventType::ClientScopeUpdated,
+                json!({ "scopeId": scope_id, "changed": changed }),
+            ),
+        };
+        admin
+            .audit(state, self.realm.org_id, event, None, metadata)
+            .await;
+    }
 }
 
 fn model_not_found() -> KcError {
@@ -185,6 +206,7 @@ async fn create(
     let target = target(&state, &admin, on, true, &realm, &id).await?;
     let mapper = ProtocolMapper::parse(&body).map_err(KcError::bad_request)?;
     target.add(&state, std::slice::from_ref(&mapper)).await?;
+    target.audit(&state, &admin, MAPPERS).await;
     Ok(created(
         &state,
         &format!(
@@ -204,6 +226,7 @@ async fn create_all(
 ) -> KcResult<StatusCode> {
     let target = target(&state, &admin, on, true, &realm, &id).await?;
     target.add(&state, &parse_all(&body)?).await?;
+    target.audit(&state, &admin, MAPPERS).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -242,7 +265,10 @@ async fn update(
         .update_protocol_mapper(target.realm.org_id, &target.container, &wanted)
         .await?
     {
-        MapperWrite::Written => Ok(StatusCode::NO_CONTENT),
+        MapperWrite::Written => {
+            target.audit(&state, &admin, MAPPERS).await;
+            Ok(StatusCode::NO_CONTENT)
+        }
         MapperWrite::NameTaken => Err(taken()),
         MapperWrite::Missing => Err(model_not_found()),
     }
@@ -260,6 +286,7 @@ async fn delete(
         .keycloak()
         .delete_protocol_mapper(target.realm.org_id, &target.container, mapper.id)
         .await?;
+    target.audit(&state, &admin, MAPPERS).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

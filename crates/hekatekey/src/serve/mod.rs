@@ -5,8 +5,10 @@ mod identity;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use axum::Router;
+use hekatekey_server::outbound::Outbound;
 use tokio::sync::watch;
 
 use crate::cli::ServeArgs;
@@ -16,8 +18,9 @@ pub async fn serve_loaded(
     args: ServeArgs,
     config_path: Option<PathBuf>,
     config: ConfigFile,
+    outbound: Arc<Outbound>,
 ) -> Result<ExitCode, String> {
-    identity::serve(args, config_path, config).await
+    identity::serve(args, config_path, config, outbound).await
 }
 
 async fn bind(address: SocketAddr) -> Result<tokio::net::TcpListener, String> {

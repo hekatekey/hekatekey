@@ -17,12 +17,14 @@ use hekatekey_identity::device::DeviceAuthorizationStore;
 use hekatekey_identity::group::GroupStore;
 use hekatekey_identity::invitation::InvitationStore;
 use hekatekey_identity::keycloak_storage::KeycloakStore;
+use hekatekey_identity::ldap::store::DirectoryStore;
 use hekatekey_identity::lockout::LockoutStore;
 use hekatekey_identity::mfa::MfaStore;
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::par::PushedRequestStore;
 use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::rate_limit::RateLimitStore;
+use hekatekey_identity::scim::store::ScimStore;
 use hekatekey_identity::session::SessionStore;
 use hekatekey_identity::signing_key::SigningKeyStore;
 use hekatekey_identity::storage::{
@@ -33,11 +35,14 @@ use hekatekey_identity::storage::{
 
 pub mod administration;
 pub mod clients;
+pub mod configuration;
+pub mod directories;
 pub mod grants;
 pub mod identity;
 pub mod keycloak;
 pub mod keycloak_tokens;
 pub mod login_hardening;
+pub mod member_names;
 pub mod password_reset;
 pub mod provision;
 pub mod saml;
@@ -129,7 +134,9 @@ macro_rules! identity_contract {
             identity::create_group_hierarchy_and_list_members,
             identity::group_parent_must_belong_to_the_same_org,
             identity::authenticate_with_correct_wrong_and_unknown_credentials,
+            identity::previous_passwords_are_kept_newest_first,
             identity::session_created_then_revoked_is_no_longer_active,
+            identity::an_idle_session_ends_and_never_comes_back,
             identity::revoke_all_sessions_for_user_signs_out_everywhere,
             identity::totp_confirm_with_correct_code_activates,
             identity::totp_confirm_with_wrong_code_is_rejected_and_does_not_activate,
@@ -138,12 +145,17 @@ macro_rules! identity_contract {
             identity::totp_backup_code_is_single_use,
             identity::totp_disable_deactivates_mfa_and_backup_codes,
             identity::deleting_an_organization_deletes_the_second_factors_enrolled_in_it,
+            identity::an_account_without_an_email_belongs_to_one_organization,
+            identity::an_empty_email_is_refused,
+            identity::deleting_an_organization_deletes_its_accounts_without_an_email,
             administration::member_directory_searches_filters_pages_and_reports_activity,
             administration::suspension_disable_and_org_suspension_drive_access_state_and_owner_count,
             administration::tokens_are_refused_by_age,
             administration::platform_admin_registry_grants_and_revokes_idempotently,
             administration::session_administration_never_crosses_the_organization_boundary,
             login_hardening::lockout_counts_locks_and_clears,
+            login_hardening::a_permanent_lock_ends_only_when_cleared,
+            login_hardening::an_organizations_count_is_apart_from_the_deployments,
             login_hardening::concurrent_failures_are_all_counted,
             login_hardening::rate_limit_counts_exactly_under_concurrency,
             login_hardening::mfa_challenges_are_single_use_expire_and_burn_after_too_many_wrong_codes,
@@ -152,6 +164,7 @@ macro_rules! identity_contract {
             password_reset::a_reset_is_found_by_hash_and_redeemed_exactly_once,
             password_reset::a_new_reset_supersedes_the_previous_pending_one,
             password_reset::an_expired_reset_cannot_be_redeemed,
+            password_reset::a_reset_is_given_back_unless_there_is_a_newer_one,
             password_reset::requests_are_counted_per_user_within_the_window,
             password_reset::a_reset_for_an_unknown_user_is_not_found,
             password_reset::concurrent_requests_leave_exactly_one_pending_reset,
@@ -181,6 +194,7 @@ macro_rules! identity_contract {
             tokens::replaying_an_old_refresh_token_revokes_the_whole_family,
             tokens::concurrent_exchanges_rotate_once_and_burn_the_family,
             tokens::renewing_keeps_the_refresh_token,
+            tokens::a_limit_shortened_since_ends_what_was_issued_before,
             tokens::rotation_is_audited_with_the_rotation,
             tokens::ending_a_session_ends_its_families,
             tokens::a_clients_families_are_revoked_together,
@@ -191,6 +205,60 @@ macro_rules! identity_contract {
             tokens::revoking_a_token_revokes_all_exchanged_from_it,
             tokens::signing_keys_rotate_and_retire,
             tokens::a_signing_key_is_published_before_it_signs,
+        }
+    };
+}
+
+/// What the [`member_names`] scenarios use. Apart from [`Stores`], which a
+/// backend without SCIM storage fills too.
+#[derive(Clone)]
+pub struct MemberNameStores {
+    pub orgs: Arc<dyn OrganizationStore>,
+    pub scim: Arc<dyn ScimStore>,
+    pub credentials: Arc<dyn CredentialStore>,
+}
+
+/// [`identity_contract!`] for the user names of members; `$open` returns
+/// [`MemberNameStores`].
+#[macro_export]
+macro_rules! member_name_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            member_names::a_member_is_found_by_user_name_or_email_in_the_organization_only,
+            member_names::a_member_without_a_user_name_goes_by_the_email,
+            member_names::a_name_and_an_email_never_name_two_members,
+            member_names::a_user_without_an_email_goes_with_the_membership,
+            member_names::an_account_shared_with_another_organization_keeps_its_email,
+            member_names::a_password_only_its_organization_may_set_is_replaced_with_its_history,
+        }
+    };
+}
+
+/// What the [`directories`] scenarios use.
+#[derive(Clone)]
+pub struct DirectoryStores {
+    pub orgs: Arc<dyn OrganizationStore>,
+    pub directories: Arc<dyn DirectoryStore>,
+    pub admin: Arc<dyn AdminStorage>,
+    pub groups: Arc<dyn GroupStore>,
+    pub scim: Arc<dyn ScimStore>,
+}
+
+/// [`identity_contract!`] for a backend that has a `DirectoryStore`; `$open`
+/// returns [`DirectoryStores`].
+#[macro_export]
+macro_rules! directory_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            directories::components_are_one_organizations_and_go_together,
+            directories::an_entry_is_imported_once_and_never_into_an_account,
+            directories::concurrent_imports_of_an_entry_make_one_member,
+            directories::links_are_kept_per_organization,
+            directories::a_member_goes_by_the_email_of_the_document,
+            directories::a_suspension_has_its_reasons,
+            directories::the_later_answer_about_a_member_stands,
+            directories::a_mappers_group_is_created_once,
+            directories::one_instance_synchronizes_a_directory,
         }
     };
 }
@@ -208,18 +276,44 @@ macro_rules! keycloak_contract {
             keycloak_tokens::a_clients_tokens_are_made_from_its_scopes,
             keycloak_tokens::a_tokens_subject_is_the_member_as_stored,
             keycloak_tokens::role_scope_mappings_bound_a_clients_roles,
+            keycloak::a_realm_keeps_its_mail_server_and_password_together,
         }
     };
 }
 
 /// The same for SAML, which a backend may not have yet: `$open` returns
-/// `Option<(Arc<dyn SamlStorage>, Guard)>`.
+/// `Option<(SamlStores, Guard)>`.
 #[macro_export]
 macro_rules! saml_contract {
     ($open:path) => {
         $crate::contract_tests! { $open;
             saml::a_saml_key_is_rolled_over_one_step_at_a_time,
             saml::instances_agree_on_one_saml_key,
+            saml::a_service_provider_keeps_its_settings,
+            saml::an_ended_session_leaves_its_service_providers_to_be_told,
+            saml::a_replaced_session_is_no_logout,
+            saml::a_client_name_is_one_clients,
+            saml::a_persistent_name_id_is_given_once,
+            saml::a_realm_may_have_its_own_saml_key,
+            saml::an_identity_provider_keeps_its_settings,
+            saml::provider_metadata_is_refreshed_once_and_not_over_a_change,
+            saml::a_link_goes_with_its_provider,
+            saml::an_alias_is_one_providers,
+            saml::a_saml_request_is_answered_once_for_its_interaction,
+        }
+    };
+}
+
+/// [`identity_contract!`] for settings and client policies; `$open` returns
+/// [`ConfigurationStores`](configuration::ConfigurationStores).
+#[macro_export]
+macro_rules! configuration_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            configuration::a_client_policy_keeps_the_clients_lifetimes,
+            configuration::settings_are_replaced_only_at_the_version_that_was_read,
+            configuration::a_custom_domain_is_of_one_organization,
+            configuration::of_writes_at_once_one_has_the_custom_domain,
         }
     };
 }

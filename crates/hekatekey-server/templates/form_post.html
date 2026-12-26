@@ -14,7 +14,8 @@
     <form class="ws-card ws-form" method="post" action="{{ form_post.action }}" id="ws-form-post">
       {% for field in form_post.fields %}<input type="hidden" name="{{ field.name }}" value="{{ field.value }}">
       {% endfor %}
-      <noscript><p class="ws-subtitle">{{ t["form_post.noscript"] }}</p><button class="ws-button" type="submit">{{ t["form_post.continue"] }}</button></noscript>
+      <p class="ws-subtitle">{{ t["form_post.help"] }}</p>
+      <button class="ws-button" type="submit">{{ t["form_post.continue"] }}</button>
     </form>
   </main>
   <script nonce="{{ form_post.nonce }}">document.getElementById("ws-form-post").submit();</script>

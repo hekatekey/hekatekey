@@ -2,7 +2,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::org_store::{
-    validate_timezone, Membership, Organization, OrganizationStore, User,
+    check_email, one_organization_only, validate_timezone, Membership, Organization,
+    OrganizationStore, User,
 };
 use hekatekey_identity::role::{normalize_role, MemberStatus, Role};
 use uuid::Uuid;
@@ -36,7 +37,7 @@ pub(crate) fn organization_from(item: &Item) -> Result<Organization, Error> {
 pub(crate) fn user_from(item: &Item) -> Result<User, Error> {
     Ok(User {
         user_id: item.uuid("user_id")?,
-        email: item.str("email")?.to_string(),
+        email: item.opt_str("email")?.map(str::to_string),
         display_name: item.opt_str("display_name")?.map(str::to_string),
         created_at: item.time("created_at")?,
     })
@@ -89,7 +90,15 @@ pub(crate) async fn user_by_email(table: &Table, email: &str) -> Result<Option<I
 pub(crate) struct NewUser {
     pub user: User,
     pub put: usize,
-    pub claim: usize,
+    /// `None` without an email.
+    pub claim: Option<usize>,
+}
+
+impl NewUser {
+    /// Whether the commit failed because the email is taken.
+    pub fn email_taken(&self, error: &TxError) -> bool {
+        self.claim.is_some_and(|claim| error.failed_at(claim))
+    }
 }
 
 /// There is, or was, an account. Written with the first one; read by
@@ -102,22 +111,23 @@ pub(crate) async fn create_user(
     table: &Table,
     tx: &mut Tx,
     user_id: Uuid,
-    email: &str,
+    email: Option<&str>,
     display_name: Option<&str>,
 ) -> Result<NewUser, Error> {
     let user = User {
         user_id,
-        email: email.to_string(),
+        email: email.map(str::to_string),
         display_name: display_name.map(str::to_string),
         created_at: now(),
     };
     let item = Item::new(user_key(user_id), "user")
         .with("user_id", user_id)
-        .with("email", email)
+        .with_opt("email", email)
         .with_opt("display_name", display_name)
         .with("created_at", user.created_at);
     let put = tx.put(table, item, Some(Expr::absent()));
-    let claim = email_sentinel(&[&normalized(email)]).claim(table, tx, &user_id.to_string());
+    let claim = email
+        .map(|email| email_sentinel(&[&normalized(email)]).claim(table, tx, &user_id.to_string()));
     if table.get(accounts_key()).await?.is_none() {
         tx.put(table, Item::new(accounts_key(), "accounts"), None);
     }
@@ -176,6 +186,63 @@ pub(crate) fn create_member(
     let pointer = Item::new(user_org_key(user_id, org_id), "user_org").with("org_id", org_id);
     tx.put(table, pointer, None);
     Ok((membership, put))
+}
+
+/// Require that the account may join `org_id`: it exists and, without an
+/// email, belongs to no other organization. It counts as a change of the
+/// account, so an email cannot be removed while a membership is added.
+pub(crate) async fn check_join(
+    table: &Table,
+    tx: &mut Tx,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), Error> {
+    let key = user_key(user_id);
+    let bump = Expr::new("SET v = v + :one").value(":one", 1);
+    let user = table.get(key.clone()).await?;
+    let Some(user) = user.filter(|user| matches!(user.opt_str("email"), Ok(None))) else {
+        // Still with an email when this commits.
+        tx.update(table, key, bump, Some(Expr::new("attribute_exists(email)")));
+        return Ok(());
+    };
+    let mut others = organizations_of(table, user_id).await?;
+    others.retain(|other| *other != org_id);
+    if !others.is_empty() {
+        return Err(one_organization_only());
+    }
+    tx.update(table, key, bump, Some(Expr::at_revision(user.revision()?)));
+    Ok(())
+}
+
+async fn organizations_of(table: &Table, user_id: Uuid) -> Result<Vec<Uuid>, Error> {
+    let pointers = table.query(&user_pk(user_id), "ORG#").await?;
+    pointers.iter().map(|item| item.uuid("org_id")).collect()
+}
+
+/// Delete everything of an account without an email that is left without an
+/// organization: nobody could sign in to it.
+pub(crate) async fn delete_unreachable(table: &Table, user_id: Uuid) -> Result<(), Error> {
+    let Some(user) = table.get(user_key(user_id)).await? else {
+        return Ok(());
+    };
+    if user.opt_str("email")?.is_some() || !organizations_of(table, user_id).await?.is_empty() {
+        return Ok(());
+    }
+    // The account first, if it is still the one read: a membership added
+    // meanwhile changed it, and one added later requires it.
+    let mut tx = Tx::new();
+    let unchanged = Expr::at_revision(user.revision()?);
+    let account = tx.delete(table, user_key(user_id), Some(unchanged));
+    match table.commit(tx).await {
+        Ok(()) => {}
+        Err(e) if e.failed_at(account) => return Ok(()),
+        Err(e) => return Err(e.unexpected("delete account")),
+    }
+    let mut keys = Vec::new();
+    for item in table.query(&user_pk(user_id), "").await? {
+        keys.push(item.key()?);
+    }
+    table.delete_many(&keys).await
 }
 
 fn no_org(org_id: Uuid) -> Error {
@@ -262,9 +329,10 @@ impl OrganizationStore for DynamoOrganizationStore {
     async fn upsert_user(
         &self,
         user_id: Uuid,
-        email: &str,
+        email: Option<&str>,
         display_name: Option<&str>,
     ) -> Result<User, Error> {
+        let email = check_email(email)?;
         let taken = || Error::Database("the email belongs to another account".to_string());
         for attempt in 0..MAX_RACES {
             let mut tx = Tx::new();
@@ -274,34 +342,47 @@ impl OrganizationStore for DynamoOrganizationStore {
                     Ok(()) => return Ok(new.user),
                     // Created meanwhile: update it instead.
                     Err(e) if e.failed_at(new.put) => {}
-                    Err(e) if e.failed_at(new.claim) => return Err(taken()),
+                    Err(e) if new.email_taken(&e) => return Err(taken()),
                     Err(e) => return Err(e.unexpected("create user")),
                 }
                 backoff(attempt).await;
                 continue;
             };
             let mut user = user_from(&current)?;
-            let (old, new) = (normalized(&user.email), normalized(email));
-            let update = Expr::new(match display_name {
-                Some(_) => "SET email = :email, display_name = :name, v = v + :one",
-                None => "SET email = :email, v = v + :one REMOVE display_name",
+            if email.is_none() && organizations_of(&self.table, user_id).await?.len() > 1 {
+                return Err(one_organization_only());
+            }
+            let (old, new) = (user.email.as_deref().map(normalized), email.map(normalized));
+            let update = Expr::new(match (email, display_name) {
+                (Some(_), Some(_)) => "SET email = :email, display_name = :name, v = v + :one",
+                (Some(_), None) => "SET email = :email, v = v + :one REMOVE display_name",
+                (None, Some(_)) => "SET display_name = :name, v = v + :one REMOVE email",
+                (None, None) => "SET v = v + :one REMOVE email, display_name",
             })
-            .value(":email", email)
             .value(":one", 1);
+            let update = match email {
+                Some(email) => update.value(":email", email),
+                None => update,
+            };
             let update = match display_name {
                 Some(name) => update.value(":name", name),
                 None => update,
             };
             let unchanged = Expr::at_revision(current.revision()?);
             let put = tx.update(&self.table, user_key(user_id), update, Some(unchanged));
-            let claim = (old != new).then(|| {
+            let mut claim = None;
+            if old != new {
                 let owner = user_id.to_string();
-                email_sentinel(&[&old]).release(&self.table, &mut tx, &owner);
-                email_sentinel(&[&new]).claim(&self.table, &mut tx, &owner)
-            });
+                if let Some(old) = &old {
+                    email_sentinel(&[old]).release(&self.table, &mut tx, &owner);
+                }
+                claim = new
+                    .as_ref()
+                    .map(|new| email_sentinel(&[new]).claim(&self.table, &mut tx, &owner));
+            }
             match self.table.commit(tx).await {
                 Ok(()) => {
-                    user.email = email.to_string();
+                    user.email = email.map(str::to_string);
                     user.display_name = display_name.map(str::to_string);
                     return Ok(user);
                 }
@@ -335,7 +416,7 @@ impl OrganizationStore for DynamoOrganizationStore {
         let mut tx = Tx::new();
         let (membership, _) = create_member(&self.table, &mut tx, org_id, user_id, role, status)?;
         tx.check(&self.table, org_key(org_id), Expr::live());
-        tx.check(&self.table, user_key(user_id), Expr::exists());
+        check_join(&self.table, &mut tx, org_id, user_id).await?;
         self.table.commit(tx).await.map_err(|e| {
             e.unexpected("the organization or user does not exist, or is a member already")
         })?;
@@ -353,7 +434,8 @@ impl OrganizationStore for DynamoOrganizationStore {
             } else {
                 e.unexpected("remove member")
             }
-        })
+        })?;
+        delete_unreachable(&self.table, user_id).await
     }
 
     async fn change_member_role(

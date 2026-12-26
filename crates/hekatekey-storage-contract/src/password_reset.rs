@@ -14,7 +14,7 @@ async fn seed_user(stores: &Stores, email: &str) -> Uuid {
     stores
         .orgs
         .clone()
-        .upsert_user(user_id, email, None)
+        .upsert_user(user_id, Some(email), None)
         .await
         .expect("seed user");
     user_id
@@ -249,4 +249,31 @@ pub async fn concurrent_requests_leave_exactly_one_pending_reset(stores: &Stores
         pending += usize::from(reset.used_at.is_none() && reset.superseded_at.is_none());
     }
     assert_eq!(pending, 1);
+}
+
+/// What it was used for did not happen, so it can be used again.
+pub async fn a_reset_is_given_back_unless_there_is_a_newer_one(stores: &Stores) {
+    let store = stores.password_resets.clone();
+    let user_id = seed_user(stores, "ada@example.com").await;
+    let create = |token: &'static str| {
+        let hash = hash_password_reset_token(token);
+        let store = store.clone();
+        async move {
+            let ttl = Duration::minutes(60);
+            let reset = store.create_password_reset(user_id, &hash, ttl).await;
+            reset.unwrap().reset_id
+        }
+    };
+    let first = create("first").await;
+    assert!(!store.unmark_password_reset_used(first).await.unwrap());
+    assert!(store.mark_password_reset_used(first).await.unwrap());
+    assert!(store.unmark_password_reset_used(first).await.unwrap());
+    assert!(store.mark_password_reset_used(first).await.unwrap());
+    assert!(!store.mark_password_reset_used(first).await.unwrap());
+    let second = create("second").await;
+    assert!(!store.unmark_password_reset_used(first).await.unwrap());
+    assert!(!store.mark_password_reset_used(first).await.unwrap());
+    assert!(store.mark_password_reset_used(second).await.unwrap());
+    let unknown = store.unmark_password_reset_used(Uuid::now_v7()).await;
+    assert!(!unknown.unwrap());
 }

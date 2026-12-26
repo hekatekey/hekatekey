@@ -19,13 +19,6 @@ pub struct SsfPushSettingsDocument {
     pub timeout_ms: i64,
     /// Attempts per SET before it is given up on (1 to 100).
     pub max_attempts: i64,
-    /// Extra certificate authorities (PEM) receivers' endpoints may chain
-    /// to, besides the public Web PKI — for receivers behind a private CA.
-    pub trusted_certificates: Vec<String>,
-    /// Host names (exact, lower case) whose endpoints may resolve to
-    /// private, loopback or other special-use addresses. Empty: none may —
-    /// a receiver cannot point this server at its own network.
-    pub allowed_private_hosts: Vec<String>,
 }
 
 impl Default for SsfPushSettingsDocument {
@@ -33,8 +26,6 @@ impl Default for SsfPushSettingsDocument {
         SsfPushSettingsDocument {
             timeout_ms: 10_000,
             max_attempts: 10,
-            trusted_certificates: Vec::new(),
-            allowed_private_hosts: Vec::new(),
         }
     }
 }
@@ -96,15 +87,6 @@ impl Default for SsfSettingsDocument {
     }
 }
 
-/// A host name as `allowedPrivateHosts` takes it.
-fn valid_host(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.len() <= 253
-        && raw
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
-}
-
 impl SsfSettingsDocument {
     /// Every rule; `issuer` is the effective issuer (`issuer` or
     /// `publicUrl`).
@@ -138,24 +120,6 @@ impl SsfSettingsDocument {
         );
         errors.range("ssf.push.timeoutMs", self.push.timeout_ms, 100, 60_000);
         errors.range("ssf.push.maxAttempts", self.push.max_attempts, 1, 100);
-        for (index, pem) in self.push.trusted_certificates.iter().enumerate() {
-            if reqwest::Certificate::from_pem(pem.as_bytes()).is_err()
-                || !pem.contains("-----BEGIN CERTIFICATE-----")
-            {
-                errors.push(
-                    &format!("ssf.push.trustedCertificates[{index}]"),
-                    "is not a PEM certificate",
-                );
-            }
-        }
-        for (index, host) in self.push.allowed_private_hosts.iter().enumerate() {
-            if !valid_host(host) {
-                errors.push(
-                    &format!("ssf.push.allowedPrivateHosts[{index}]"),
-                    "must be a lower-case host name",
-                );
-            }
-        }
         errors.range("ssf.poll.maxEvents", self.poll.max_events, 1, 1000);
         errors.range("ssf.poll.maxWaitSeconds", self.poll.max_wait_seconds, 0, 60);
     }
@@ -174,8 +138,6 @@ impl SsfSettingsDocument {
             max_streams_per_receiver: self.max_streams_per_receiver.clamp(1, 100) as u32,
             push_timeout: StdDuration::from_millis(self.push.timeout_ms.clamp(100, 60_000) as u64),
             push_max_attempts: self.push.max_attempts.clamp(1, 100) as u32,
-            push_trusted_certificates: self.push.trusted_certificates.clone(),
-            push_allowed_private_hosts: self.push.allowed_private_hosts.clone(),
             poll_max_events: self.poll.max_events.clamp(1, 1000) as u32,
             poll_max_wait: StdDuration::from_secs(self.poll.max_wait_seconds.clamp(0, 60) as u64),
         }
@@ -192,8 +154,6 @@ pub struct SsfSettings {
     pub max_streams_per_receiver: u32,
     pub push_timeout: StdDuration,
     pub push_max_attempts: u32,
-    pub push_trusted_certificates: Vec<String>,
-    pub push_allowed_private_hosts: Vec<String>,
     pub poll_max_events: u32,
     pub poll_max_wait: StdDuration,
 }
@@ -241,15 +201,13 @@ mod tests {
             push: SsfPushSettingsDocument {
                 timeout_ms: 5,
                 max_attempts: 0,
-                trusted_certificates: vec!["nope".into()],
-                allowed_private_hosts: vec!["Bad Host".into()],
             },
             poll: SsfPollSettingsDocument {
                 max_events: 0,
                 max_wait_seconds: 61,
             },
         };
-        assert_eq!(errors_of(&bad, None).len(), 10);
+        assert_eq!(errors_of(&bad, None).len(), 8);
         let effective = SsfSettingsDocument::default().to_effective();
         assert_eq!(effective.default_subjects, DefaultSubjects::All);
         assert_eq!(effective.subject_format, SubjectFormat::IssSub);

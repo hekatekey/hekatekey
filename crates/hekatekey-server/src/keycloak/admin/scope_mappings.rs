@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::clients::client_by_uuid;
+use super::clients::any_client_by_uuid;
 use super::mappers::{target, On, Target};
 use super::roles::{
     brief, by_id, by_name, client_mappings, closure, container_roles, render, split, AnyRole,
@@ -44,7 +44,9 @@ async fn mapped(
     let target = target(state, admin, on, change, realm, id).await?;
     let container = match client {
         None => Container::Realm,
-        Some(raw) => Container::Client(Box::new(client_by_uuid(state, &target.realm, raw).await?)),
+        Some(raw) => Container::Client(Box::new(
+            any_client_by_uuid(state, &target.realm, raw).await?,
+        )),
     };
     let direct = directly_mapped(state, target.realm.org_id, &target.container).await?;
     Ok(Mapped {
@@ -254,7 +256,8 @@ async fn change(
             roles
         }
     };
-    // An admin role in a client's scope lets its tokens administer.
+    // An admin role in the scope of a client lets its service account
+    // administer with it.
     let ids: Vec<Uuid> = roles.iter().map(|role| role.id(realm.org_id)).collect();
     admin.check_grants(realm, &closure(&state, realm.org_id, &ids).await?)?;
     let (membership, stored) = split(roles);
@@ -266,6 +269,7 @@ async fn change(
         .keycloak()
         .change_scope_mappings(realm.org_id, &mapped.target.container, &mappings, add)
         .await?;
+    mapped.target.audit(&state, &admin, "scopeMappings").await;
     Ok(StatusCode::NO_CONTENT)
 }
 

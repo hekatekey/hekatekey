@@ -6,107 +6,65 @@
 //! exactly the same work and rolls back, so its counts are the real ones.
 //!
 //! Re-running an import is idempotent: everything is found again through
-//! the organization's slug and the `hekatekey_keycloak_*` tables of
-//! [`crate::keycloak_store`] (Keycloak clientId → Hekatekey client id,
-//! username → account), and updated in place. Roles, composites, role
+//! the organization's slug, the `hekatekey_keycloak_*` tables of
+//! [`crate::keycloak_store`] (Keycloak clientId → Hekatekey client id) and
+//! the members' user names ([`crate::member_names`]), and updated in place. Roles, composites, role
 //! mappings and attributes land in the same tables the Keycloak Admin REST
 //! API manages, so imported roles show there and in tokens. Two things a re-run never undoes:
 //!
 //! - a password changed (or rehashed at sign-in) since the last import —
 //!   the hash written last time is remembered by fingerprint, and only a
 //!   credential still equal to it is replaced;
-//! - an account that existed before the import (same email): it joins the
+//! - an account the import did not create (one with the same email, or one
+//!   SCIM or the Admin API gave the same user name): it joins the
 //!   organization, but its password, MFA and profile are left alone.
 
 use std::collections::{BTreeMap, HashMap};
 
+use chrono::Utc;
 use hekatekey_core::Error;
 use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
 use hekatekey_identity::client_scope;
 use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, REALM_MANAGEMENT};
 use hekatekey_identity::keycloak_import::{
-    Finding, ImportPlan, PlannedClient, PlannedServiceAccount, PlannedUser, ScopeNames, ScopeOwner,
-    Severity,
+    Finding, GeneratedSecret, ImportPlan, ImportRun, ImportSummary, PlannedClient,
+    PlannedSamlClient, PlannedServiceAccount, PlannedUser, ScopeNames, ScopeOwner, Severity,
 };
 use hekatekey_identity::keycloak_storage::{
     service_account_username, MapperContainer, ScopeMappings, ServiceAccount,
 };
+use hekatekey_identity::ldap::store::Link;
 use hekatekey_identity::oauth_client::{
     client_subject_uuid, validate_metadata, ClientSource, NewOAuthClient, RegistrationPolicy,
     GRANT_CLIENT_CREDENTIALS,
 };
 use hekatekey_identity::oidc::OPENID_SCOPES;
-use serde::Serialize;
-use serde_json::Value;
+use hekatekey_identity::saml::keycloak_key::ExportedKey;
+use hekatekey_identity::saml::keys::{seal_label, NewSamlSigningKey};
+use hekatekey_identity::saml::NewSamlServiceProvider;
+use hekatekey_identity::scim::precis::user_name_key;
+use hekatekey_identity::signing_key::seal_private_key;
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::types::Json;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::directory_store;
 use crate::keycloak_admin_store;
 use crate::keycloak_mapper_store;
 use crate::keycloak_scope_mapping_store;
 use crate::keycloak_service_account_store;
 use crate::keycloak_store;
+use crate::member_names;
 use crate::oidc_store::{put_client_policy, StoredClientPolicy};
+use crate::saml_store::{insert_service_provider, replace_service_provider, set_realm_key};
 
 /// Hekatekey's membership roles, realm roles of every realm already.
 const MEMBERSHIP_ROLES: [&str; 4] = ["owner", "admin", "member", "viewer"];
 
 fn db_err(e: sqlx::Error) -> Error {
     Error::Internal(format!("keycloak import: {e}"))
-}
-
-/// What [`import`] did (or, in a dry run, would do).
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct ImportSummary {
-    pub org_id: Uuid,
-    pub organization_created: bool,
-    pub clients_created: usize,
-    pub clients_updated: usize,
-    pub users_created: usize,
-    pub users_updated: usize,
-    /// Accounts that existed (same email) and only joined.
-    pub users_linked: usize,
-    pub passwords_imported: usize,
-    /// Passwords left alone because they changed since the last import.
-    pub passwords_kept: usize,
-    pub totp_imported: usize,
-    pub service_accounts: usize,
-    pub client_scopes: usize,
-    pub groups: usize,
-    pub roles: usize,
-    /// Secrets generated for clients the export masked. Shown once.
-    #[serde(skip)]
-    pub generated_secrets: Vec<GeneratedSecret>,
-    /// Findings only the database could tell (validation, existing data).
-    pub findings: Vec<Finding>,
-    pub dry_run: bool,
-}
-
-#[derive(Clone)]
-pub struct GeneratedSecret {
-    pub keycloak_client_id: String,
-    pub client_id: String,
-    pub secret: String,
-}
-
-impl std::fmt::Debug for GeneratedSecret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GeneratedSecret")
-            .field("client_id", &self.client_id)
-            .finish_non_exhaustive()
-    }
-}
-
-/// How [`import`] runs.
-#[derive(Clone, Debug, Default)]
-pub struct ImportRun {
-    /// Roll back at the end.
-    pub dry_run: bool,
-    /// Also write the deployment-wide settings (lockout, signup, secure
-    /// cookies), which affect every organization.
-    pub apply_global_settings: bool,
 }
 
 fn fingerprint(hash: &str) -> String {
@@ -204,6 +162,15 @@ pub async fn import(
             clients.insert(client.keycloak_client_id.as_str(), id);
         }
     }
+    for client in &plan.saml_clients {
+        if let Some(id) = write_saml_client(&mut tx, org_id, client, &mut summary).await? {
+            clients.insert(client.keycloak_client_id.as_str(), id);
+        }
+    }
+    if let Some(key) = &plan.saml_key {
+        write_saml_key(&mut tx, org_id, key, run, &mut summary).await?;
+    }
+    member_names::lock_org(&mut tx, org_id).await?;
     // Every realm's own admin roles, for the mappings that name them.
     let admin_roles =
         keycloak_service_account_store::seed_realm_management(&mut tx, org_id).await?;
@@ -228,6 +195,21 @@ pub async fn import(
     )
     .await?;
     let group_ids = write_groups(&mut tx, org_id, plan, &roles, &clients, &mut summary).await?;
+    for directory in &plan.directories {
+        if directory_store::import_directory(&mut tx, org_id, directory)
+            .await
+            .map_err(db_err)?
+        {
+            summary.directories_created += 1;
+        } else {
+            finding(
+                &mut summary,
+                Severity::Info,
+                format!("userFederation:{}", directory.component.name),
+                "the organization has this directory already: it was left as it is".to_string(),
+            );
+        }
+    }
     for user in &plan.users {
         write_user(
             &mut tx,
@@ -599,6 +581,18 @@ async fn write_client(
             .await?
             .unwrap_or_else(|| client.client_id.clone());
     let subject = format!("client:{}", client.keycloak_client_id);
+    if saml_client_id(tx, org_id, &client.keycloak_client_id)
+        .await?
+        .is_some()
+    {
+        finding(
+            summary,
+            Severity::Skipped,
+            subject,
+            "the organization has a SAML client with this clientId".to_string(),
+        );
+        return Ok(None);
+    }
     let metadata = match validate_metadata(client.metadata.clone(), policy) {
         Ok(metadata) => metadata,
         Err(e) => {
@@ -736,6 +730,7 @@ async fn write_client(
             first_party: client.first_party,
             require_pkce: client.require_pkce,
             web_origins: client.web_origins.clone(),
+            lifetimes: client.lifetimes.clone(),
             ..StoredClientPolicy::default()
         },
         None,
@@ -747,13 +742,8 @@ async fn write_client(
         .execute(&mut **tx)
         .await
         .map_err(db_err)?;
-    if !keycloak_store::set_keycloak_client_id(
-        &mut **tx,
-        org_id,
-        &client.keycloak_client_id,
-        &client_id,
-    )
-    .await?
+    if !keycloak_store::set_keycloak_client_id(tx, org_id, &client.keycloak_client_id, &client_id)
+        .await?
     {
         return Err(Error::Validation {
             field: String::new(),
@@ -766,6 +756,146 @@ async fn write_client(
     Ok(Some(client_id))
 }
 
+/// A SAML client, found again by its entity id, which is Keycloak's
+/// `clientId`. Returns the id its roles are kept under.
+async fn write_saml_client(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    client: &PlannedSamlClient,
+    summary: &mut ImportSummary,
+) -> Result<Option<String>, Error> {
+    let subject = format!("client:{}", client.keycloak_client_id);
+    if keycloak_store::hekatekey_client_id(&mut **tx, org_id, &client.keycloak_client_id)
+        .await?
+        .is_some()
+    {
+        finding(
+            summary,
+            Severity::Skipped,
+            subject,
+            "the organization has an OpenID Connect client with this clientId".to_string(),
+        );
+        return Ok(None);
+    }
+    let known = saml_client_id(tx, org_id, &client.keycloak_client_id).await?;
+    let mut wanted = client.client.clone();
+    if let Some(name) = &wanted.settings.idp_initiated_url_name {
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM hekatekey_saml_service_providers \
+             WHERE org_id = $1 AND settings ->> 'idpInitiatedUrlName' = $2 AND entity_id <> $3)",
+        )
+        .bind(org_id)
+        .bind(name)
+        .bind(&client.keycloak_client_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        if taken {
+            finding(
+                summary,
+                Severity::Changed,
+                subject,
+                format!("another client has the IdP-initiated URL name {name:?}: left out"),
+            );
+            wanted.settings.idp_initiated_url_name = None;
+        }
+    }
+    let id = match known {
+        Some(id) => {
+            replace_service_provider(tx, org_id, id, &wanted).await?;
+            summary.clients_updated += 1;
+            id
+        }
+        None => {
+            summary.clients_created += 1;
+            insert_service_provider(
+                tx,
+                &NewSamlServiceProvider {
+                    org_id,
+                    entity_id: wanted.entity_id,
+                    acs_url: wanted.acs_url,
+                    slo_url: wanted.slo_url,
+                    sp_x509_cert_pem: wanted.sp_x509_cert_pem,
+                    sign_response: wanted.sign_response,
+                    sign_assertion: wanted.sign_assertion,
+                    name_id_format: wanted.name_id_format,
+                    enabled: wanted.enabled,
+                    settings: wanted.settings,
+                },
+            )
+            .await?
+            .id
+        }
+    };
+    Ok(Some(format!("saml:{id}")))
+}
+
+async fn saml_client_id(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    entity_id: &str,
+) -> Result<Option<Uuid>, Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM hekatekey_saml_service_providers WHERE org_id = $1 AND entity_id = $2",
+    )
+    .bind(org_id)
+    .bind(entity_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_err)
+}
+
+async fn write_saml_key(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    key: &ExportedKey,
+    run: &ImportRun,
+    summary: &mut ImportSummary,
+) -> Result<(), Error> {
+    let subject = "realm.keys".to_string();
+    let Some(kek) = &run.kek else {
+        let kept: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM hekatekey_saml_realm_keys WHERE org_id = $1 AND kid = $2)",
+        )
+        .bind(org_id)
+        .bind(&key.kid)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        if kept {
+            return Ok(());
+        }
+        finding(
+            summary,
+            Severity::Changed,
+            subject,
+            "the key the realm signs SAML with is not kept: pass --unseal-passphrase-file to \
+             seal it. Without it every service provider needs the certificate of this server's \
+             metadata"
+                .to_string(),
+        );
+        return Ok(());
+    };
+    set_realm_key(
+        &mut **tx,
+        org_id,
+        &NewSamlSigningKey {
+            kid: key.kid.clone(),
+            certificate_pem: key.certificate_pem.clone(),
+            sealed_private: seal_private_key(kek, &seal_label(&key.kid), &key.private_pkcs8)?,
+            created_at: chrono::Utc::now(),
+        },
+    )
+    .await?;
+    finding(
+        summary,
+        Severity::Info,
+        subject,
+        "the realm keeps the key and certificate it signs SAML with".to_string(),
+    );
+    Ok(())
+}
+
 async fn write_user(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
@@ -776,87 +906,136 @@ async fn write_user(
     summary: &mut ImportSummary,
 ) -> Result<(), Error> {
     let subject = format!("user:{}", user.username);
-    let known = sqlx::query(
-        "SELECT user_id, owned, imported_hash_sha256 FROM hekatekey_keycloak_users \
-         WHERE org_id = $1 AND username = $2",
+    let key = user_name_key(&user.username)
+        .ok_or_else(|| Error::bad_request(format!("{subject}: blank username")))?;
+    // Who has the name: the account, whether this organization created it,
+    // whether an earlier import wrote the member, and with what password.
+    let known: Option<(Uuid, bool, bool, Option<String>)> = sqlx::query_as(
+        "SELECT user_id, owns_account, imported_at IS NOT NULL, imported_hash_sha256 \
+         FROM hekatekey_scim_users WHERE org_id = $1 AND user_name_key = $2",
     )
     .bind(org_id)
-    .bind(&user.username)
+    .bind(&key)
     .fetch_optional(&mut **tx)
     .await
     .map_err(db_err)?;
-    let (user_id, owned, last_hash): (Uuid, bool, Option<String>) = match known {
-        Some(row) => {
-            summary.users_updated += 1;
-            (
-                row.try_get("user_id").map_err(db_err)?,
-                row.try_get("owned").map_err(db_err)?,
-                row.try_get("imported_hash_sha256").map_err(db_err)?,
-            )
+    let by_email: Option<Uuid> = sqlx::query_scalar(
+        "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1) FOR UPDATE",
+    )
+    .bind(&user.email)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    let kept_email = match &known {
+        Some((id, ..)) => member_names::lock_account(tx, *id).await?.flatten(),
+        None => None,
+    };
+    if let Some((id, _, false, _)) = &known {
+        if by_email != Some(*id) {
+            finding(
+                summary,
+                Severity::Skipped,
+                subject,
+                "a member the import did not create has this user name and not this email: they \
+                 may be two people, so nothing of the member was changed"
+                    .into(),
+            );
+            return Ok(());
         }
-        None => {
-            let by_email: Option<Uuid> = sqlx::query_scalar(
-                "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1)",
-            )
-            .bind(&user.email)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(db_err)?;
-            match by_email {
-                Some(existing) => {
-                    summary.users_linked += 1;
-                    finding(
-                        summary,
-                        Severity::Changed,
-                        subject.clone(),
-                        format!(
-                            "an account with {} already exists: it joins the organization, its \
-                             password, MFA and profile are left as they are",
-                            user.email
-                        ),
-                    );
-                    (existing, false, None)
-                }
-                None => {
-                    // Keycloak's user id, unless an account already has it.
-                    let kept = match user.account_id() {
-                        Some(id) => sqlx::query_scalar::<_, bool>(
-                            "SELECT NOT EXISTS (SELECT 1 FROM hekatekey_users WHERE user_id = $1)",
-                        )
-                        .bind(id)
-                        .fetch_one(&mut **tx)
-                        .await
-                        .map_err(db_err)?
-                        .then_some(id),
-                        None => None,
-                    };
-                    let id = kept.unwrap_or_else(Uuid::now_v7);
-                    sqlx::query(
-                        "INSERT INTO hekatekey_users (user_id, email, display_name) VALUES ($1, $2, $3)",
+    }
+    // The name and the email must be free, or this user's already.
+    let known_member = known.as_ref().map(|(id, ..)| *id);
+    let account = known_member.or(by_email);
+    let email_key = user.email.as_deref().and_then(user_name_key);
+    for value in [Some(&key), email_key.as_ref()].into_iter().flatten() {
+        if member_names::taken(tx, org_id, value, account).await? {
+            finding(
+                summary,
+                Severity::Skipped,
+                subject,
+                format!("{value} is the user name or the email of another member"),
+            );
+            return Ok(());
+        }
+    }
+    // What a directory says of an email holds in the organization, not for
+    // the account.
+    let account_email = user.email.as_ref().filter(|_| user.directory.is_none());
+    let (user_id, owned, last_hash): (Uuid, bool, Option<String>) = match known {
+        Some((user_id, owns_account, imported, last_hash)) => {
+            summary.users_updated += 1;
+            // As with SCIM: an account other organizations share is not this
+            // realm's to change.
+            let owned = owns_account
+                && imported
+                && !member_names::relied_on_elsewhere(tx, org_id, user_id).await?;
+            if owned && user.email.is_none() && kept_email.is_some() {
+                finding(
+                    summary,
+                    Severity::Changed,
+                    subject.clone(),
+                    "the export has no email for this user: the account keeps the one it has"
+                        .into(),
+                );
+            }
+            (user_id, owned, last_hash)
+        }
+        None => match by_email {
+            Some(existing) => {
+                summary.users_linked += 1;
+                finding(
+                    summary,
+                    Severity::Changed,
+                    subject.clone(),
+                    format!(
+                        "an account with {} already exists: it joins the organization, its \
+                         password, MFA and profile are left as they are",
+                        user.email.as_deref().unwrap_or_default()
+                    ),
+                );
+                (existing, false, None)
+            }
+            None => {
+                // Keycloak's user id, unless an account already has it.
+                let kept = match user.account_id() {
+                    Some(id) => sqlx::query_scalar::<_, bool>(
+                        "SELECT NOT EXISTS (SELECT 1 FROM hekatekey_users WHERE user_id = $1)",
                     )
                     .bind(id)
-                    .bind(&user.email)
-                    .bind(&user.display_name)
-                    .execute(&mut **tx)
+                    .fetch_one(&mut **tx)
                     .await
-                    .map_err(db_err)?;
-                    summary.users_created += 1;
-                    (id, true, None)
-                }
+                    .map_err(db_err)?
+                    .then_some(id),
+                    None => None,
+                };
+                let id = kept.unwrap_or_else(Uuid::now_v7);
+                sqlx::query(
+                    "INSERT INTO hekatekey_users (user_id, email, display_name) VALUES ($1, $2, $3)",
+                )
+                .bind(id)
+                .bind(account_email)
+                .bind(&user.display_name)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+                summary.users_created += 1;
+                (id, true, None)
             }
-        }
+        },
     };
 
+    let created = owned && known_member.is_none();
     let mut new_fingerprint = last_hash.clone();
     if owned {
         sqlx::query(
-            "UPDATE hekatekey_users SET email = $2, display_name = $3, email_verified = $5, \
+            "UPDATE hekatekey_users SET email = coalesce($2, email), display_name = $3, \
+                 email_verified = CASE WHEN $2 IS NULL THEN email_verified ELSE $5 END, \
                  updated_at = now(), \
                  disabled_at = CASE WHEN $4 THEN NULL ELSE coalesce(disabled_at, now()) END \
              WHERE user_id = $1",
         )
         .bind(user_id)
-        .bind(&user.email)
+        .bind(account_email)
         .bind(&user.display_name)
         .bind(user.enabled)
         .bind(user.email_verified)
@@ -878,10 +1057,12 @@ async fn write_user(
                 Some(current) => last_hash.as_deref() == Some(fingerprint(current).as_str()),
             };
             if replace {
+                // The same one again is not a password set today.
                 sqlx::query(
                     "INSERT INTO hekatekey_credentials (user_id, password_hash) VALUES ($1, $2) \
                      ON CONFLICT (user_id) DO UPDATE SET password_hash = EXCLUDED.password_hash, \
-                         updated_at = now()",
+                         updated_at = now() \
+                     WHERE hekatekey_credentials.password_hash <> EXCLUDED.password_hash",
                 )
                 .bind(user_id)
                 .bind(hash)
@@ -937,21 +1118,25 @@ async fn write_user(
         }
     }
 
+    // `imported_at` marks what a later import may update: never an account
+    // SCIM or the Admin API created.
     sqlx::query(
-        "INSERT INTO hekatekey_keycloak_users (org_id, user_id, keycloak_id, username, \
-             first_name, last_name, owned, imported_hash_sha256) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-         ON CONFLICT (org_id, user_id) DO UPDATE SET keycloak_id = EXCLUDED.keycloak_id, \
-             username = EXCLUDED.username, first_name = EXCLUDED.first_name, \
-             last_name = EXCLUDED.last_name, \
-             imported_hash_sha256 = EXCLUDED.imported_hash_sha256, imported_at = now()",
+        "INSERT INTO hekatekey_scim_users AS s (org_id, user_id, user_name, user_name_key, \
+             document, owns_account, imported_hash_sha256, imported_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now()) \
+         ON CONFLICT (org_id, user_id) DO UPDATE SET user_name = EXCLUDED.user_name, \
+             user_name_key = EXCLUDED.user_name_key, \
+             document = (s.document - 'emails') || EXCLUDED.document, \
+             imported_hash_sha256 = EXCLUDED.imported_hash_sha256, \
+             imported_at = CASE WHEN s.owns_account AND s.imported_at IS NULL THEN NULL \
+                 ELSE now() END, \
+             updated_at = now(), revision = s.revision + 1",
     )
     .bind(org_id)
     .bind(user_id)
-    .bind(&user.keycloak_id)
     .bind(&user.username)
-    .bind(&user.first_name)
-    .bind(&user.last_name)
+    .bind(&key)
+    .bind(Json(document(user)))
     .bind(owned)
     .bind(new_fingerprint)
     .execute(&mut **tx)
@@ -979,7 +1164,67 @@ async fn write_user(
     .execute(&mut **tx)
     .await
     .map_err(db_err)?;
+    // Only an account made for it now: a directory never gets one that was
+    // there before.
+    let Some(entry) = user.directory.as_ref().filter(|_| created) else {
+        return Ok(());
+    };
+    let groups = entry.groups.iter();
+    let link = Link {
+        org_id,
+        component_id: entry.component_id.clone(),
+        external_id: entry.external_id.clone(),
+        user_id,
+        dn: entry.dn.clone(),
+        suspended: false,
+        gone_since: None,
+        groups: groups
+            .filter_map(|path| group_ids.get(path.as_str()).copied())
+            .collect(),
+        roles: roles.mapped(&entry.realm_roles, &entry.client_roles, clients),
+        checked_at: Utc::now(),
+        refreshed_at: Utc::now(),
+        sign_out_due: false,
+    };
+    if !directory_store::insert_link(&mut **tx, &link)
+        .await
+        .map_err(db_err)?
+    {
+        finding(
+            summary,
+            Severity::Changed,
+            format!("user:{}", user.username),
+            "another user comes from the same directory entry: imported without a password".into(),
+        );
+    }
     Ok(())
+}
+
+/// The user's SCIM attributes.
+fn document(user: &PlannedUser) -> Map<String, Value> {
+    let mut document = Map::new();
+    let mut name = Map::new();
+    for (key, value) in [
+        ("givenName", &user.first_name),
+        ("familyName", &user.last_name),
+    ] {
+        if let Some(value) = value {
+            name.insert(key.into(), json!(value));
+        }
+    }
+    if !name.is_empty() {
+        document.insert("name".into(), Value::Object(name));
+    }
+    if let Some(display_name) = &user.display_name {
+        document.insert("displayName".into(), json!(display_name));
+    }
+    if let Some(email) = &user.email {
+        document.insert(
+            "emails".into(),
+            json!([{ "value": email, "type": "work", "primary": true }]),
+        );
+    }
+    document
 }
 
 fn uses_client_credentials(client: &PlannedClient) -> bool {
@@ -1299,9 +1544,4 @@ async fn write_groups<'p>(
     }
     summary.groups = plan.groups.len();
     Ok(group_ids)
-}
-
-/// A random secret for clients whose export masked theirs.
-pub fn generate_secret() -> String {
-    hekatekey_identity::oauth_client::generate_client_secret()
 }

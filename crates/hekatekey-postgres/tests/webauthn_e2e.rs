@@ -85,7 +85,7 @@ async fn isolated_pool(label: &str) -> Option<(sqlx::PgPool, TestDb)> {
 async fn create_test_user(pool: &sqlx::PgPool, email: &str) -> Uuid {
     let orgs = PgOrganizationStore::new(pool.clone());
     let user_id = Uuid::now_v7();
-    orgs.upsert_user(user_id, email, Some("Test User"))
+    orgs.upsert_user(user_id, Some(email), Some("Test User"))
         .await
         .expect("upsert user");
     user_id

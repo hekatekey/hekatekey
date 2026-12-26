@@ -17,13 +17,15 @@ use std::sync::Arc;
 use hekatekey_identity::credential::{
     hash_password, password_needs_rehash, Authenticator, CredentialStore, PasswordAuthenticator,
 };
+use hekatekey_identity::keycloak_import::ImportRun;
 use hekatekey_identity::keycloak_import::{
     parse_realm_export, plan_import, ImportOptions, ImportPlan, Severity,
 };
-use hekatekey_identity::oauth_client::RegistrationPolicy;
+use hekatekey_identity::oauth_client::{RegistrationPolicy, GRANT_PASSWORD};
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::Role;
-use hekatekey_postgres::keycloak_import::{import, ImportRun};
+use hekatekey_identity::scim::store::{AccountEmail, UserWrite};
+use hekatekey_postgres::keycloak_import::import;
 use hekatekey_postgres::keycloak_store::{hekatekey_client_id, role_claims};
 use hekatekey_postgres::{PgCredentialStore, PgOrganizationStore};
 use sqlx::postgres::PgConnectOptions;
@@ -38,6 +40,13 @@ const PASSWORDS: [(&str, &str); 4] = [
     ("carol@acme.example.test", "Carol-Pbkdf2-512-Passw0rd!"),
     ("dave@acme.example.test", "Dave-Totp-Passw0rd!"),
 ];
+
+/// What an administrator may register, which the import runs under.
+fn administrator_policy() -> RegistrationPolicy {
+    let mut policy = RegistrationPolicy::default();
+    policy.grant_types.push(GRANT_PASSWORD.to_string());
+    policy
+}
 
 struct TestDb {
     admin: PgConnectOptions,
@@ -116,13 +125,7 @@ async fn the_fixture_with_a_wildcard_redirect_is_refused_by_default() {
     let Some((pool, db)) = isolated_pool("blocked").await else {
         return;
     };
-    let err = import(
-        &pool,
-        &plan,
-        &RegistrationPolicy::default(),
-        &ImportRun::default(),
-    )
-    .await;
+    let err = import(&pool, &plan, &administrator_policy(), &ImportRun::default()).await;
     assert!(err.is_err());
     assert_eq!(
         count(&pool, "SELECT count(*) FROM hekatekey_organizations").await,
@@ -139,17 +142,15 @@ async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed()
     };
     let plan = plan(options());
     assert!(!plan.is_blocked(), "{:#?}", plan.findings);
-    let summary = import(
-        &pool,
-        &plan,
-        &RegistrationPolicy::default(),
-        &ImportRun::default(),
-    )
-    .await
-    .expect("import");
+    let summary = import(&pool, &plan, &administrator_policy(), &ImportRun::default())
+        .await
+        .expect("import");
     assert!(summary.organization_created);
     assert_eq!(summary.clients_created, 2);
-    assert_eq!(summary.users_created, 5, "alice, bob, carol, dave, erin");
+    assert_eq!(
+        summary.users_created, 6,
+        "alice, bob, carol, dave, erin, and frank without an email"
+    );
     assert_eq!(summary.passwords_imported, 4);
     assert_eq!(summary.totp_imported, 1);
     assert_eq!(summary.service_accounts, 1, "webapp");
@@ -198,7 +199,7 @@ async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed()
             .authenticate(email, password)
             .await
             .unwrap_or_else(|_| panic!("{email} signs in with the password Keycloak hashed"));
-        assert_eq!(user.email, email);
+        assert_eq!(user.email.as_deref(), Some(email));
         let rehashed = stored_hash(&pool, email).await;
         assert!(rehashed.starts_with("$argon2id$"), "{email}: {rehashed}");
         assert!(!password_needs_rehash(&rehashed), "{email}");
@@ -362,8 +363,23 @@ async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed()
             .await
             .unwrap();
     assert_eq!(settings["accessTokenTtlSeconds"], 600);
-    assert_eq!(settings["sessionTtlHours"], 10);
+    assert_eq!(settings["sessions"]["maxSeconds"], 36_000);
     assert_eq!(settings["signingAlgorithm"], "RS256");
+    assert_eq!(settings["loginWithEmailAllowed"], true);
+    assert_eq!(settings["registrationEmailAsUsername"], false);
+
+    // Every user by the name Keycloak had for them, in the one place SCIM,
+    // tokens and sign-in read it from.
+    let scim = hekatekey_postgres::storage(pool.clone()).scim;
+    let named = scim.member_named(org_id, "alice", true).await.unwrap();
+    assert_eq!(named, Some(alice.user_id));
+    assert_eq!(
+        scim.user_name(org_id, alice.user_id).await.unwrap(),
+        Some("alice".to_string())
+    );
+    let frank = scim.member_named(org_id, "frank", true).await.unwrap();
+    let frank = orgs.get_user(frank.expect("frank")).await.unwrap();
+    assert_eq!(frank.email, None, "frank has no email in Keycloak either");
 
     db.cleanup().await;
 }
@@ -374,7 +390,7 @@ async fn re_import_is_idempotent_and_keeps_changed_passwords() {
         return;
     };
     let plan = plan(options());
-    let policy = RegistrationPolicy::default();
+    let policy = administrator_policy();
     let first = import(&pool, &plan, &policy, &ImportRun::default())
         .await
         .unwrap();
@@ -394,6 +410,7 @@ async fn re_import_is_idempotent_and_keeps_changed_passwords() {
         .set_password_hash(
             carol.user_id,
             &hash_password("carol's new password").unwrap(),
+            0,
         )
         .await
         .unwrap();
@@ -425,7 +442,7 @@ async fn re_import_is_idempotent_and_keeps_changed_passwords() {
     assert_eq!(second.org_id, first.org_id);
     assert!(!second.organization_created);
     assert_eq!((second.clients_created, second.clients_updated), (0, 2));
-    assert_eq!((second.users_created, second.users_updated), (0, 5));
+    assert_eq!((second.users_created, second.users_updated), (0, 6));
     // alice and dave unchanged -> refreshed; bob (rehashed) and carol (changed) kept.
     assert_eq!((second.passwords_imported, second.passwords_kept), (2, 2));
     assert!(auth
@@ -454,16 +471,16 @@ async fn dry_run_reports_real_counts_and_writes_nothing() {
     let summary = import(
         &pool,
         &plan,
-        &RegistrationPolicy::default(),
+        &administrator_policy(),
         &ImportRun {
             dry_run: true,
-            apply_global_settings: false,
+            ..ImportRun::default()
         },
     )
     .await
     .unwrap();
     assert!(summary.dry_run);
-    assert_eq!((summary.users_created, summary.clients_created), (5, 2));
+    assert_eq!((summary.users_created, summary.clients_created), (6, 2));
     for t in [
         "hekatekey_organizations",
         "hekatekey_users",
@@ -490,7 +507,7 @@ async fn an_existing_account_joins_without_its_password_being_replaced() {
     let existing = orgs
         .upsert_user(
             Uuid::now_v7(),
-            "alice@acme.example.test",
+            Some("alice@acme.example.test"),
             Some("Alice (Hekatekey)"),
         )
         .await
@@ -499,13 +516,14 @@ async fn an_existing_account_joins_without_its_password_being_replaced() {
         .set_password_hash(
             existing.user_id,
             &hash_password("hekatekey password").unwrap(),
+            0,
         )
         .await
         .unwrap();
     let summary = import(
         &pool,
         &plan(options()),
-        &RegistrationPolicy::default(),
+        &administrator_policy(),
         &ImportRun::default(),
     )
     .await
@@ -550,28 +568,396 @@ async fn a_partial_export_with_masked_secrets_gets_a_fresh_secret_once() {
     let plan = plan_import(&export, &options(), &mut || {
         "fresh-secret-value".to_string()
     });
-    let summary = import(
-        &pool,
-        &plan,
-        &RegistrationPolicy::default(),
-        &ImportRun::default(),
-    )
-    .await
-    .unwrap();
+    let summary = import(&pool, &plan, &administrator_policy(), &ImportRun::default())
+        .await
+        .unwrap();
     assert_eq!(summary.users_created, 0);
     assert_eq!(summary.generated_secrets.len(), 1);
     assert_eq!(summary.generated_secrets[0].keycloak_client_id, "webapp");
-    let again = import(
-        &pool,
-        &plan,
-        &RegistrationPolicy::default(),
-        &ImportRun::default(),
-    )
-    .await
-    .unwrap();
+    let again = import(&pool, &plan, &administrator_policy(), &ImportRun::default())
+        .await
+        .unwrap();
     assert!(
         again.generated_secrets.is_empty(),
         "the secret is not rotated by a re-run"
     );
+    db.cleanup().await;
+}
+
+const PORTAL: &str = "https://portal.example.test/saml";
+
+/// The fixture with SAML clients, their role, a persistent id and a key.
+fn saml_plan(
+    options: ImportOptions,
+) -> (ImportPlan, hekatekey_identity::saml::keys::GeneratedSamlKey) {
+    use base64::Engine as _;
+    let key = hekatekey_identity::saml::keys::generate_saml_signing_key(chrono::Utc::now())
+        .expect("a key");
+    let mut realm: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
+    let base64 = &base64::engine::general_purpose::STANDARD;
+    realm["components"]["org.keycloak.keys.KeyProvider"] = serde_json::json!([{
+        "id": "rsa", "providerId": "rsa-generated",
+        "config": {
+            "priority": ["100"],
+            "privateKey": [base64.encode(key.private_pkcs8.as_slice())],
+            "certificate": [key.certificate_pem.lines().filter(|l| !l.starts_with("---")).collect::<String>()],
+        },
+    }]);
+    let clients = realm["clients"].as_array_mut().unwrap();
+    clients.push(serde_json::json!({
+        "clientId": PORTAL, "protocol": "saml", "name": "Portal", "enabled": true,
+        "adminUrl": "https://portal.example.test/admin",
+        "frontchannelLogout": true,
+        "redirectUris": ["https://portal.example.test/*"],
+        "defaultClientScopes": ["role_list"],
+        "attributes": {
+            "saml.client.signature": "false",
+            "saml.server.signature": "true",
+            "saml.assertion.signature": "true",
+            "saml.encrypt": "true",
+            "saml.allow.ecp.flow": "false",
+            "saml_name_id_format": "persistent",
+            "saml_idp_initiated_sso_url_name": "portal",
+            "saml_assertion_consumer_url_post": "https://portal.example.test/acs",
+        },
+        "protocolMappers": [{ "name": "department" }],
+    }));
+    clients.push(serde_json::json!({
+        "clientId": "second", "protocol": "saml",
+        "adminUrl": "https://second.example.test/saml",
+        "attributes": {
+            "saml.client.signature": "false",
+            "saml_idp_initiated_sso_url_name": "portal",
+            "saml_assertion_consumer_url_post": "ftp://second.example.test/acs",
+        },
+    }));
+    clients.push(serde_json::json!({
+        "clientId": "third", "protocol": "saml",
+        "adminUrl": "https://third.example.test/saml",
+        "attributes": {
+            "saml.client.signature": "false",
+            "saml_idp_initiated_sso_url_name": "portal",
+        },
+    }));
+    realm["roles"]["client"][PORTAL] = serde_json::json!([{ "name": "editor" }]);
+    let users = realm["users"].as_array_mut().unwrap();
+    let alice = users.iter_mut().find(|u| u["username"] == "alice").unwrap();
+    alice["clientRoles"] = serde_json::json!({ PORTAL: ["editor"] });
+    let persistent = format!("saml.persistent.name.id.for.{PORTAL}");
+    alice["attributes"][&persistent] = serde_json::json!(["G-alice"]);
+    let export = parse_realm_export(realm.to_string().as_bytes()).unwrap();
+    let plan = plan_import(&export, &options, &mut || "generated-secret".to_string());
+    (plan, key)
+}
+
+fn told(findings: &[hekatekey_identity::keycloak_import::Finding], subject: &str) -> String {
+    let of_subject = findings.iter().filter(|f| f.subject == subject);
+    of_subject
+        .map(|f| format!("{:?} {}\n", f.severity, f.message))
+        .collect()
+}
+
+#[tokio::test]
+async fn saml_clients_come_with_their_roles_ids_and_signing_key() {
+    use hekatekey_identity::saml::keys::seal_label;
+    use hekatekey_identity::saml::{
+        SamlNameIdStore, SamlServiceProviderStore, SamlSigningKeyStore, NAMEID_FORMAT_PERSISTENT,
+    };
+    use hekatekey_identity::signing_key::{
+        open_private_key, KeyEncryptionKey, KeyEncryptionKeyRing,
+    };
+
+    let refused = saml_plan(ImportOptions {
+        drop_wildcard_redirects: false,
+        ..options()
+    });
+    let subject = format!("client:{PORTAL}");
+    assert!(refused.0.is_blocked());
+    assert!(told(&refused.0.findings, &subject).contains("https://portal.example.test/*"));
+
+    let Some((pool, db)) = isolated_pool("saml").await else {
+        return;
+    };
+    let (plan, key) = saml_plan(options());
+    let portal = told(&plan.findings, &subject);
+    for reported in ["wildcard", "saml.encrypt", "\"department\""] {
+        assert!(portal.contains(reported), "{reported}: {portal}");
+    }
+    assert!(!portal.contains("ecp"), "off is what this server does");
+    let second = told(&plan.findings, "client:second");
+    assert!(second.contains("Skipped"), "{second}");
+
+    let policy = administrator_policy();
+    let kek = Arc::new(KeyEncryptionKey::from_bytes(&[7; 32]).unwrap());
+    let without = import(&pool, &plan, &policy, &ImportRun::default())
+        .await
+        .unwrap();
+    assert_eq!(without.clients_created, 4);
+    assert!(told(&without.findings, "realm.keys").contains("--unseal-passphrase-file"));
+    assert!(told(&without.findings, "client:third").contains("\"portal\""));
+    let org = without.org_id;
+    let store = hekatekey_postgres::PgSamlStore::new(pool.clone());
+    assert!(store.realm_saml_key(org).await.unwrap().is_none());
+
+    let run = ImportRun {
+        kek: Some(kek),
+        ..ImportRun::default()
+    };
+    let again = import(&pool, &plan, &policy, &run).await.unwrap();
+    assert_eq!((again.clients_created, again.clients_updated), (0, 4));
+
+    let sp = store
+        .get_service_provider_by_entity_id(org, PORTAL)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sp.acs_url, "https://portal.example.test/acs");
+    assert_eq!(sp.name_id_format, NAMEID_FORMAT_PERSISTENT);
+    assert!(sp.sign_assertion && sp.sign_response);
+    assert_eq!(
+        sp.settings.idp_initiated_url_name.as_deref(),
+        Some("portal")
+    );
+    let third = store
+        .get_service_provider_by_entity_id(org, "third")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(third.acs_url, "https://third.example.test/saml");
+    assert_eq!(third.settings.idp_initiated_url_name, None);
+
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let alice = orgs.get_user_by_email("alice@acme.example.test").await;
+    let alice = alice.unwrap().user_id;
+    let claims = role_claims(&pool, org, alice).await.unwrap();
+    assert_eq!(claims.clients[PORTAL], ["editor"]);
+    assert_eq!(
+        store
+            .persistent_name_id(org, alice, PORTAL, "G-new")
+            .await
+            .unwrap(),
+        "G-alice"
+    );
+
+    let (kept, sealed) = store.realm_saml_key(org).await.unwrap().unwrap();
+    assert_eq!(
+        hekatekey_identity::saml::cert_pem_to_base64_body(&kept.certificate_pem).unwrap(),
+        hekatekey_identity::saml::cert_pem_to_base64_body(&key.certificate_pem).unwrap()
+    );
+    let ring = KeyEncryptionKeyRing {
+        current: KeyEncryptionKey::from_bytes(&[7; 32]).unwrap(),
+        previous: Vec::new(),
+    };
+    let opened = open_private_key(&ring, &seal_label(&kept.kid), &sealed).unwrap();
+    assert_eq!(opened.as_slice(), key.private_pkcs8.as_slice());
+    db.cleanup().await;
+}
+
+/// Names an import cannot give are reported, not taken from who has them.
+#[tokio::test]
+async fn an_import_never_takes_a_name_or_an_account_it_does_not_own() {
+    let Some((pool, db)) = isolated_pool("names").await else {
+        return;
+    };
+    let policy = administrator_policy();
+    let mut export: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
+    let users = export["users"].as_array_mut().unwrap();
+    for user in users.iter_mut() {
+        if user["username"] == "frank" {
+            // Another imported user's email.
+            user["username"] = serde_json::json!("Bob@acme.example.test");
+        }
+    }
+    let parsed = parse_realm_export(export.to_string().as_bytes()).unwrap();
+    let plan = plan_import(&parsed, &options(), &mut || "s".to_string());
+    let summary = import(&pool, &plan, &policy, &ImportRun::default())
+        .await
+        .unwrap();
+    assert_eq!(summary.users_created, 5);
+    assert!(summary
+        .findings
+        .iter()
+        .any(|f| f.subject == "user:bob@acme.example.test" && f.severity == Severity::Skipped));
+    let scim = hekatekey_postgres::storage(pool.clone()).scim;
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let bob = orgs
+        .get_user_by_email("bob@acme.example.test")
+        .await
+        .unwrap();
+    for by_email in [true, false] {
+        let named = scim.member_named(summary.org_id, "bob@acme.example.test", by_email);
+        let wanted = by_email.then_some(bob.user_id);
+        assert_eq!(named.await.unwrap(), wanted, "by_email: {by_email}");
+    }
+    db.cleanup().await;
+}
+
+/// Someone who only shares a user name with an imported user is not that
+/// user: nothing the export says is about them.
+#[tokio::test]
+async fn an_import_leaves_a_member_who_only_has_the_same_name() {
+    let Some((pool, db)) = isolated_pool("same_name").await else {
+        return;
+    };
+    let (policy, run) = (administrator_policy(), ImportRun::default());
+    let plan = plan(options());
+    let mut empty = plan.clone();
+    empty.users.clear();
+    let first = import(&pool, &empty, &policy, &run);
+    let org = first.await.unwrap().org_id;
+    let scim = hekatekey_postgres::storage(pool.clone()).scim;
+    let member = |name: &str, email: &str| UserWrite {
+        user_name: name.into(),
+        user_name_key: name.into(),
+        document: serde_json::Map::new(),
+        domain: "default".into(),
+        external_id: None,
+        role: None,
+        active: None,
+        password_hash: None,
+        keep_passwords: 0,
+        account_email: AccountEmail::Set(Some(email.into())),
+        account_display_name: None,
+    };
+    let alice = member("alice", "someone@else.test");
+    let alice = scim.create_user(org, &alice).await.unwrap().user_id;
+    let before = scim.get_user(org, "default", alice).await.unwrap();
+
+    let summary = import(&pool, &plan, &policy, &run);
+    let summary = summary.await.unwrap();
+    assert!(summary
+        .findings
+        .iter()
+        .any(|f| f.subject == "user:alice" && f.severity == Severity::Skipped));
+    let after = scim.get_user(org, "default", alice).await.unwrap();
+    assert_eq!(after, before);
+    for table in [
+        "hekatekey_group_members",
+        "hekatekey_keycloak_user_roles",
+        "hekatekey_keycloak_user_attributes",
+    ] {
+        let sql = format!("SELECT count(*) FROM {table} WHERE user_id = '{alice}'");
+        assert_eq!(count(&pool, &sql).await, 0, "{table}");
+    }
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let missing = orgs.get_user_by_email("alice@acme.example.test").await;
+    assert!(missing.is_err(), "nor was another account made");
+    // The rest of the realm is imported.
+    assert_eq!(summary.users_created, 5);
+
+    // With the same email it is the same person, now and in later imports.
+    let sql = "UPDATE hekatekey_users SET email = 'alice@acme.example.test' WHERE user_id = $1";
+    sqlx::query(sql).bind(alice).execute(&pool).await.unwrap();
+    let again = import(&pool, &plan, &policy, &run);
+    assert_eq!(again.await.unwrap().users_updated, 6);
+    db.cleanup().await;
+}
+
+/// An address the export leaves out, or spells in a way no mail reaches, is
+/// not a reason to take the account's away.
+#[tokio::test]
+async fn a_re_import_never_removes_an_email() {
+    let Some((pool, db)) = isolated_pool("keeps_email").await else {
+        return;
+    };
+    let (policy, run) = (administrator_policy(), ImportRun::default());
+    import(&pool, &plan(options()), &policy, &run)
+        .await
+        .unwrap();
+    let mut export: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
+    for user in export["users"].as_array_mut().unwrap() {
+        if user["username"] == "alice" {
+            user["email"] = serde_json::json!("alice@localhost");
+        }
+    }
+    let parsed = parse_realm_export(export.to_string().as_bytes()).unwrap();
+    let plan = plan_import(&parsed, &options(), &mut || "s".to_string());
+    let summary = import(&pool, &plan, &policy, &run);
+    let findings = summary.await.unwrap().findings;
+    assert!(findings
+        .iter()
+        .any(|f| f.subject == "user:alice" && f.message.contains("keeps the one it has")));
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let kept = orgs.get_user_by_email("alice@acme.example.test").await;
+    assert!(kept.is_ok());
+    db.cleanup().await;
+}
+
+/// 0018 moves the names an earlier import kept in a table of their own.
+#[tokio::test]
+async fn the_user_names_of_an_earlier_import_move_to_the_members() {
+    let Some((pool, db)) = isolated_pool("migrate").await else {
+        return;
+    };
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let org = orgs.create_organization("Acme").await.unwrap().org_id;
+    let mut ids = Vec::new();
+    for email in ["ada@acme.test", "bob@acme.test"] {
+        let id = Uuid::now_v7();
+        orgs.upsert_user(id, Some(email), None).await.unwrap();
+        orgs.add_member(
+            org,
+            id,
+            Role::Member,
+            hekatekey_identity::role::MemberStatus::Active,
+        )
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    // As before 0018: the table of its own, and an account whose email is
+    // the empty string.
+    let old = hekatekey_postgres::schema::ALL_MIGRATIONS;
+    let old = old.iter().find(|m| m.version == "0008_keycloak").unwrap();
+    sqlx::raw_sql(old.sql).execute(&pool).await.unwrap();
+    sqlx::raw_sql(
+        "ALTER TABLE hekatekey_users DROP CONSTRAINT hekatekey_users_email_not_blank; \
+         UPDATE hekatekey_users SET email = ' ' WHERE email = 'bob@acme.test'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (id, name) in ids.iter().zip(["ada", "bob"]) {
+        sqlx::query(
+            "INSERT INTO hekatekey_keycloak_users \
+             (org_id, user_id, username, first_name, owned, imported_hash_sha256) \
+             VALUES ($1, $2, $3, 'First', true, 'digest')",
+        )
+        .bind(org)
+        .bind(id)
+        .bind(name)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for _ in 0..2 {
+        let applied = "DELETE FROM hekatekey_schema_migrations WHERE version = '0018_user_names'";
+        sqlx::raw_sql(applied).execute(&pool).await.unwrap();
+        hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+    }
+
+    let scim = hekatekey_postgres::storage(pool.clone()).scim;
+    for (id, name) in ids.iter().zip(["ada", "bob"]) {
+        let named = scim.member_named(org, name, false).await.unwrap();
+        assert_eq!(named, Some(*id), "{name}");
+    }
+    assert_eq!(orgs.get_user(ids[1]).await.unwrap().email, None);
+    let ada = scim
+        .get_user(org, "default", ids[0])
+        .await
+        .unwrap()
+        .unwrap();
+    let document = &ada.provisioned.unwrap().document;
+    assert_eq!(document["name"]["givenName"], "First");
+    assert_eq!(document["emails"][0]["value"], "ada@acme.test");
+    let kept = count(
+        &pool,
+        "SELECT count(*) FROM hekatekey_scim_users \
+         WHERE owns_account AND imported_hash_sha256 = 'digest' AND imported_at IS NOT NULL",
+    );
+    assert_eq!(kept.await, 2);
+    let old_table = "SELECT count(*) FROM information_schema.tables \
+                     WHERE table_name = 'hekatekey_keycloak_users'";
+    assert_eq!(count(&pool, old_table).await, 0);
     db.cleanup().await;
 }

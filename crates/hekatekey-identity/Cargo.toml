@@ -18,6 +18,8 @@ serde = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 thiserror = { workspace = true }
+# `password_rules`: a realm's `regexPattern`.
+regex = { workspace = true, features = ["unicode-gencat"] }
 argon2 = { workspace = true }
 rand_core = { workspace = true }
 totp-rs = { workspace = true }

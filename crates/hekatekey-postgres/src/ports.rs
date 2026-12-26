@@ -10,11 +10,13 @@ use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::AccessState;
 use hekatekey_identity::audit::NewAuditEvent;
+use hekatekey_identity::install::{InitOutcome, Installation, Installer};
 use hekatekey_identity::invitation::Invitation;
-use hekatekey_identity::oauth_client::OAuthClient;
+use hekatekey_identity::keycloak_import::{ImportPlan, ImportRun, ImportSummary, KeycloakImporter};
+use hekatekey_identity::oauth_client::{OAuthClient, RegistrationPolicy};
 use hekatekey_identity::oidc::UserProfile;
 use hekatekey_identity::org_store::{Membership, Organization, User};
-use hekatekey_identity::refresh::{FamilyRevocationReason, RefreshExchange};
+use hekatekey_identity::refresh::{FamilyRevocationReason, RefreshExchange, RefreshRule};
 use hekatekey_identity::seal::SealedRootKey;
 use hekatekey_identity::storage::*;
 use serde_json::Value;
@@ -57,6 +59,7 @@ pub fn storage(pool: PgPool) -> Storage {
         identity_providers: Arc::new(PgIdentityProviderStore::new(pool.clone())),
         broker_states: Arc::new(PgBrokerStateStore::new(pool.clone())),
         broker_identities: Arc::new(PgBrokerFederatedIdentityStore::new(pool.clone())),
+        saml_identities: Arc::new(PgBrokerFederatedIdentityStore::saml(pool.clone())),
         subject_salt: Arc::new(PgSubjectSaltStore::new(pool.clone())),
         scim: Arc::new(PgScimStore::new(pool.clone())),
         ssf: Arc::new(PgSsfStore::new(pool.clone())),
@@ -66,8 +69,64 @@ pub fn storage(pool: PgPool) -> Storage {
         seal: Arc::new(PgSealStore::new(pool.clone())),
         saml: Arc::new(PgSamlStore::new(pool.clone())),
         keycloak: Some(Arc::new(PgKeycloakStore::new(pool.clone()))),
+        keycloak_importer: Some(Arc::new(PgKeycloakImporter::new(pool.clone()))),
+        installer: Arc::new(PgInstaller::new(pool.clone())),
+        directories: Some(Arc::new(PgDirectoryStore::new(pool.clone()))),
         diagnostics: Arc::new(PgDiagnostics::new(pool.clone())),
         pruner: Arc::new(PgPruner::new(pool)),
+    }
+}
+
+/// Migrations and first-time initialization ([`crate::install`]).
+#[derive(Clone, Debug)]
+pub struct PgInstaller {
+    pool: PgPool,
+}
+
+impl PgInstaller {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl Installer for PgInstaller {
+    async fn migrate(&self) -> Result<(), Error> {
+        schema::migrate(&self.pool)
+            .await
+            .map_err(|e| Error::Database(e.to_string()))
+    }
+
+    async fn is_initialized(&self) -> Result<bool, Error> {
+        install::is_initialized(&self.pool).await
+    }
+
+    async fn initialize(&self, install: Installation<'_>) -> Result<InitOutcome, Error> {
+        install::initialize(&self.pool, install).await
+    }
+}
+
+/// Imports Keycloak realms ([`crate::keycloak_import`]).
+#[derive(Clone, Debug)]
+pub struct PgKeycloakImporter {
+    pool: PgPool,
+}
+
+impl PgKeycloakImporter {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl KeycloakImporter for PgKeycloakImporter {
+    async fn import(
+        &self,
+        plan: &ImportPlan,
+        policy: &RegistrationPolicy,
+        run: &ImportRun,
+    ) -> Result<ImportSummary, Error> {
+        keycloak_import::import(&self.pool, plan, policy, run).await
     }
 }
 
@@ -131,7 +190,7 @@ impl OidcStore for PgOidcStore {
         PgOidcStore::set_email_verified(self, user_id, verified).await
     }
 
-    async fn organization_by_slug(&self, slug: &str) -> Result<Option<Uuid>, Error> {
+    async fn organization_by_slug(&self, slug: &str) -> Result<Option<(Uuid, String)>, Error> {
         PgOidcStore::organization_by_slug(self, slug).await
     }
 
@@ -472,6 +531,16 @@ impl SettingsStore for PgSettingsStore {
         PgSettingsStore::put(self, scope, document, updated_by).await
     }
 
+    async fn replace(
+        &self,
+        scope: SettingsScope,
+        document: &serde_json::Value,
+        version: Option<i64>,
+        updated_by: Option<Uuid>,
+    ) -> Result<Option<SettingsRow>, Error> {
+        PgSettingsStore::replace(self, scope, document, version, updated_by).await
+    }
+
     async fn delete_organization(&self, org_id: Uuid) -> Result<bool, Error> {
         PgSettingsStore::delete_organization(self, org_id).await
     }
@@ -643,26 +712,19 @@ impl RefreshTokenStorage for PgRefreshTokenStore {
         &self,
         presented_hash: &str,
         next_hash: &str,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
         audit: Option<NewAuditEvent>,
     ) -> Result<RefreshExchange, Error> {
-        PgRefreshTokenStore::exchange_recording(
-            self,
-            presented_hash,
-            next_hash,
-            idle_timeout,
-            audit,
-        )
-        .await
+        PgRefreshTokenStore::exchange_recording(self, presented_hash, next_hash, rule, audit).await
     }
 
     async fn renew_recording(
         &self,
         presented_hash: &str,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
         audit: Option<NewAuditEvent>,
     ) -> Result<RefreshExchange, Error> {
-        PgRefreshTokenStore::renew_recording(self, presented_hash, idle_timeout, audit).await
+        PgRefreshTokenStore::renew_recording(self, presented_hash, rule, audit).await
     }
 }
 

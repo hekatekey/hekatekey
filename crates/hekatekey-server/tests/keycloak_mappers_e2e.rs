@@ -5,9 +5,11 @@
 //!
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
-use hekatekey_identity::keycloak_import::{parse_realm_export, plan_import, ImportOptions};
+use hekatekey_identity::keycloak_import::{
+    parse_realm_export, plan_import, ImportOptions, ImportRun,
+};
 use hekatekey_identity::oauth_client::RegistrationPolicy;
-use hekatekey_postgres::keycloak_import::{import, ImportRun};
+use hekatekey_postgres::keycloak_import::import;
 use hekatekey_server::testing::oidc::{verify_with_jwks, Authorize, Browser, Landing};
 use hekatekey_server::testing::scim::{bearer, send, signup, Resp, PASSWORD};
 use hekatekey_server::testing::{isolated_pool, spawn, App};
@@ -2023,5 +2025,61 @@ async fn an_export_brings_its_scope_mappings() {
     );
     let seen = sign_in(&app, "api", "openid").await;
     assert!(strings(&seen.access["realm_access"]["roles"]).contains(&"secret"));
+    db.cleanup().await;
+}
+
+/// Every change to what tokens say is in the audit log, as an update of the
+/// client or client scope.
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_to_mappers_and_scope_mappings_are_audited() {
+    let (app, db, pool) = setup!("kc_mappers_audit");
+    let api = acme(&app).await;
+    let client = api.web("web", json!({})).await;
+    let scope = api.create("/client-scopes", json!({ "name": "s" })).await;
+    api.create("/roles", json!({ "name": "reader" })).await;
+    let reader = api.get("/roles/reader").await;
+    for (path, event, key) in [
+        (format!("/clients/{client}"), "client_updated", "clientId"),
+        (
+            format!("/client-scopes/{scope}"),
+            "client_scope_updated",
+            "scopeId",
+        ),
+    ] {
+        let models = format!("{path}/protocol-mappers/models");
+        let made = api
+            .create(&models, attribute("a", "a", "a", "String"))
+            .await;
+        let one = format!("{models}/{made}");
+        let mut changed = attribute("a", "b", "a", "String");
+        changed["id"] = json!(made);
+        assert_eq!(api.put(&one, changed).await.status, 204);
+        assert_eq!(api.delete(&one).await.status, 204);
+        let several = json!([attribute("c", "c", "c", "String")]);
+        let add = format!("{path}/protocol-mappers/add-models");
+        assert_eq!(api.post(&add, several).await.status, 204);
+        let roles = format!("{path}/scope-mappings/realm");
+        assert_eq!(api.post(&roles, json!([reader])).await.status, 204);
+        assert_eq!(api.delete(&roles).await.status, 204);
+
+        let audited: Vec<Value> = sqlx::query_scalar(
+            "SELECT metadata FROM hekatekey_audit_events \
+             WHERE event_type = $1 AND metadata ? 'changed' ORDER BY created_at, event_id",
+        )
+        .bind(event)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let changed: Vec<&str> = audited
+            .iter()
+            .map(|event| {
+                assert!(event[key].is_string(), "{event}");
+                event["changed"].as_str().unwrap()
+            })
+            .collect();
+        let mut expected = vec!["protocolMappers"; 4];
+        expected.extend(["scopeMappings"; 2]);
+        assert_eq!(changed, expected, "{event}");
+    }
     db.cleanup().await;
 }

@@ -33,7 +33,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use hekatekey_identity::storage::{LogoutStore, Storage};
-use hekatekey_postgres::PgPool;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -45,50 +44,17 @@ pub struct LogoutService {
     pub(crate) store: Arc<dyn LogoutStore>,
     /// Woken whenever this process ends a session.
     pub(crate) wake: Notify,
-    client: Mutex<
-        Option<(
-            settings::LogoutSettings,
-            Arc<backchannel::BackchannelClient>,
-        )>,
-    >,
     pub(crate) last_prune: Mutex<Option<Instant>>,
 }
 
 impl LogoutService {
-    pub fn new(pool: PgPool) -> Self {
-        Self::with_storage(&hekatekey_postgres::storage(pool))
-    }
-
     /// The same over any backend.
     pub fn with_storage(storage: &Storage) -> Self {
         LogoutService {
             store: storage.logout.clone(),
             wake: Notify::new(),
-            client: Mutex::new(None),
             last_prune: Mutex::new(None),
         }
-    }
-
-    /// The back-channel HTTP client for `settings`, rebuilt when they
-    /// change.
-    pub(crate) fn client_for(
-        &self,
-        settings: &settings::LogoutSettings,
-    ) -> Result<Arc<backchannel::BackchannelClient>, String> {
-        let mut current = self.client.lock().expect("logout client lock");
-        if let Some((built_for, client)) = &*current {
-            if built_for.backchannel_timeout == settings.backchannel_timeout
-                && built_for.backchannel_trusted_certificates
-                    == settings.backchannel_trusted_certificates
-                && built_for.backchannel_allowed_private_hosts
-                    == settings.backchannel_allowed_private_hosts
-            {
-                return Ok(client.clone());
-            }
-        }
-        let client = Arc::new(backchannel::BackchannelClient::build(settings)?);
-        *current = Some((settings.clone(), client.clone()));
-        Ok(client)
     }
 }
 

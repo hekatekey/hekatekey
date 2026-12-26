@@ -86,9 +86,11 @@ fn db_err(e: sqlx::Error) -> Error {
 const MEMBER_RECORD_SELECT: &str = "\
     SELECT m.org_id, m.user_id, m.role, m.status, m.invited_at, m.joined_at, m.suspended_at, \
            u.email, u.display_name, u.created_at AS user_created_at, u.disabled_at, \
+           coalesce(n.user_name, u.email) AS user_name, \
            s.last_sign_in_at, s.last_seen_at \
     FROM hekatekey_memberships m \
     JOIN hekatekey_users u ON u.user_id = m.user_id \
+    LEFT JOIN hekatekey_scim_users n ON n.org_id = m.org_id AND n.user_id = m.user_id \
     LEFT JOIN LATERAL ( \
         SELECT max(created_at) AS last_sign_in_at, max(last_seen_at) AS last_seen_at \
         FROM hekatekey_sessions \
@@ -102,6 +104,7 @@ const MEMBER_FILTER: &str = "\
     WHERE m.org_id = $1 \
       AND ($2::text IS NULL \
            OR strpos(lower(u.email), lower($2)) > 0 \
+           OR strpos(lower(n.user_name), lower($2)) > 0 \
            OR strpos(lower(coalesce(u.display_name, '')), lower($2)) > 0) \
       AND ($3::text IS NULL OR m.status = $3) \
       AND ($4::bool IS NULL OR (m.suspended_at IS NOT NULL) = $4)";
@@ -114,6 +117,7 @@ fn member_record_from_row(row: &sqlx::postgres::PgRow) -> Result<MemberRecord, E
             display_name: row.try_get("display_name").map_err(db_err)?,
             created_at: row.try_get("user_created_at").map_err(db_err)?,
         },
+        user_name: row.try_get("user_name").map_err(db_err)?,
         membership: membership_from_row(row)?,
         suspended_at: row.try_get("suspended_at").map_err(db_err)?,
         disabled_at: row.try_get("disabled_at").map_err(db_err)?,
@@ -123,7 +127,8 @@ fn member_record_from_row(row: &sqlx::postgres::PgRow) -> Result<MemberRecord, E
 }
 
 const SESSION_COLUMNS: &str = "session_id, user_id, org_id, created_at, last_seen_at, \
-                               expires_at, revoked_at, ip_address, user_agent";
+                               expires_at, revoked_at, ip_address, user_agent, \
+                               idle_expires_at, remember_me";
 
 fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<Session, Error> {
     Ok(Session {
@@ -136,6 +141,8 @@ fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<Session, Error> {
         revoked_at: row.try_get("revoked_at").map_err(db_err)?,
         ip_address: row.try_get("ip_address").map_err(db_err)?,
         user_agent: row.try_get("user_agent").map_err(db_err)?,
+        idle_expires_at: row.try_get("idle_expires_at").map_err(db_err)?,
+        remember_me: row.try_get("remember_me").map_err(db_err)?,
     })
 }
 
@@ -159,7 +166,9 @@ impl UserAdminStore for PgAdminStore {
         let total: i64 = sqlx::query(&format!(
             "SELECT COUNT(*) AS total \
              FROM hekatekey_memberships m \
-             JOIN hekatekey_users u ON u.user_id = m.user_id {MEMBER_FILTER}"
+             JOIN hekatekey_users u ON u.user_id = m.user_id \
+             LEFT JOIN hekatekey_scim_users n ON n.org_id = m.org_id AND n.user_id = m.user_id \
+             {MEMBER_FILTER}"
         ))
         .bind(org_id)
         .bind(search)
@@ -213,6 +222,7 @@ impl UserAdminStore for PgAdminStore {
         user_id: Uuid,
         suspended: bool,
     ) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let result = sqlx::query(
             "UPDATE hekatekey_memberships \
              SET suspended_at = CASE WHEN $3 THEN COALESCE(suspended_at, now()) ELSE NULL END \
@@ -221,12 +231,16 @@ impl UserAdminStore for PgAdminStore {
         .bind(org_id)
         .bind(user_id)
         .bind(suspended)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
         if result.rows_affected() == 0 {
             return Err(Error::not_found("Membership", user_id.to_string()));
         }
+        crate::directory_store::suspended_here(&mut tx, org_id, user_id, suspended)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 
@@ -389,6 +403,7 @@ impl SessionAdminStore for PgAdminStore {
             "SELECT {SESSION_COLUMNS} FROM hekatekey_sessions \
              WHERE org_id = $1 AND ($2::uuid IS NULL OR user_id = $2) \
                AND revoked_at IS NULL AND expires_at > now() \
+               AND (idle_expires_at IS NULL OR idle_expires_at > now()) \
              ORDER BY created_at DESC"
         ))
         .bind(org_id)
@@ -407,7 +422,8 @@ impl SessionAdminStore for PgAdminStore {
     ) -> Result<u64, Error> {
         let result = sqlx::query(
             "UPDATE hekatekey_sessions SET revoked_at = now() \
-             WHERE org_id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > now()",
+             WHERE org_id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > now() \
+               AND (idle_expires_at IS NULL OR idle_expires_at > now())",
         )
         .bind(org_id)
         .bind(user_id)
@@ -421,7 +437,8 @@ impl SessionAdminStore for PgAdminStore {
     async fn revoke_all_sessions_for_org(&self, org_id: Uuid) -> Result<u64, Error> {
         let result = sqlx::query(
             "UPDATE hekatekey_sessions SET revoked_at = now() \
-             WHERE org_id = $1 AND revoked_at IS NULL AND expires_at > now()",
+             WHERE org_id = $1 AND revoked_at IS NULL AND expires_at > now() \
+               AND (idle_expires_at IS NULL OR idle_expires_at > now())",
         )
         .bind(org_id)
         .execute(&self.pool)

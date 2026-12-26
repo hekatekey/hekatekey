@@ -196,8 +196,8 @@ async fn the_old_resources_setting_moves_into_the_registry() {
     .execute(&pool)
     .await
     .unwrap();
-    hekatekey_server::migrate(&pool).await.unwrap();
-    hekatekey_server::migrate(&pool).await.unwrap();
+    hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+    hekatekey_postgres::schema::migrate(&pool).await.unwrap();
     let rows: Vec<(String, Option<uuid::Uuid>)> =
         sqlx::query_as("SELECT resource, org_id FROM hekatekey_resources ORDER BY resource")
             .fetch_all(&pool)

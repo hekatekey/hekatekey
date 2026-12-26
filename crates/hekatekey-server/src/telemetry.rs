@@ -11,7 +11,8 @@
 //!   [`MatchedPath`] (e.g. `/organizations/current/agents/{agent_id}/disable`),
 //!   never raw URI paths containing IDs. Unmatched requests collapse to
 //!   `"unmatched"`. Grant types and auth failure kinds are normalized through
-//!   closed allowlists.
+//!   closed allowlists. Directories are labelled by their ids, no more than
+//!   [`MAX_DIRECTORIES`] of them.
 //! - **Zero environment variables**: nothing here reads `OTEL_*` or any other
 //!   environment variable.
 
@@ -174,6 +175,16 @@ pub struct TelemetryMetrics {
     agent_kill_switch: Counter,
     pruned_rows: Counter,
     db_pool_connections: Family<DbPoolLabels, Gauge>,
+    directory_last_check: Family<DirectoryLabels, Gauge>,
+}
+
+/// Directories in the metrics: those checked the longest ago.
+const MAX_DIRECTORIES: usize = 500;
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct DirectoryLabels {
+    organization: String,
+    directory: String,
 }
 
 impl Default for TelemetryMetrics {
@@ -238,6 +249,13 @@ impl TelemetryMetrics {
             db_pool_connections.clone(),
         );
 
+        let directory_last_check = Family::<DirectoryLabels, Gauge>::default();
+        registry.register(
+            "hekatekey_directory_last_check_timestamp_seconds",
+            "When the members of an LDAP directory were last looked up with success",
+            directory_last_check.clone(),
+        );
+
         Self {
             registry,
             http_requests,
@@ -247,6 +265,7 @@ impl TelemetryMetrics {
             agent_kill_switch,
             pruned_rows,
             db_pool_connections,
+            directory_last_check,
         }
     }
 
@@ -294,6 +313,23 @@ impl TelemetryMetrics {
     pub fn record_pruned_rows(&self, count: u64) {
         if count > 0 {
             self.pruned_rows.inc_by(count);
+        }
+    }
+
+    /// When the members of each directory were last looked up with success.
+    pub(crate) fn set_directory_checks(
+        &self,
+        mut checks: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>)>,
+    ) {
+        checks.sort_by_key(|(.., at)| *at);
+        self.directory_last_check.clear();
+        for (org_id, directory, at) in checks.into_iter().take(MAX_DIRECTORIES) {
+            let labels = DirectoryLabels {
+                organization: org_id.to_string(),
+                directory,
+            };
+            let gauge = self.directory_last_check.get_or_create(&labels);
+            gauge.set(at.timestamp());
         }
     }
 
@@ -552,6 +588,19 @@ mod tests {
         metrics.record_agent_kill_switch();
         metrics.record_pruned_rows(42);
         metrics.update_db_pool(PoolStats { active: 2, idle: 3 });
+        let checked = |id: &str, at| {
+            let at = chrono::DateTime::from_timestamp(at, 0).unwrap();
+            (Uuid::nil(), id.to_string(), at)
+        };
+        metrics.set_directory_checks(vec![checked("former", 5)]);
+        let many = (0..MAX_DIRECTORIES as i64).map(|n| checked(&format!("d{n}"), 100 + n));
+        metrics.set_directory_checks(std::iter::once(checked("late", 50)).chain(many).collect());
+        let checks = metrics.render();
+        assert!(!checks.contains("former"));
+        let line = "directory=\"late\"} 50\n";
+        assert!(checks.contains(line), "{checks}");
+        let name = "hekatekey_directory_last_check_timestamp_seconds{";
+        assert_eq!(checks.matches(name).count(), MAX_DIRECTORIES);
 
         let rendered = metrics.render();
         assert!(

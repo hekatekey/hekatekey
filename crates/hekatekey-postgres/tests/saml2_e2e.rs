@@ -9,6 +9,7 @@
 use std::str::FromStr;
 
 use chrono::{Duration, Utc};
+use hekatekey_identity::broker::FederatedIdentityStore as _;
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::saml::{
@@ -20,14 +21,18 @@ use hekatekey_identity::saml::{
     SamlServiceProviderStore, SamlSigningAlgorithm, SamlXmlSigner, UpdateSamlIdentityProvider,
     UpdateSamlServiceProvider, DEFAULT_SAML_CLOCK_SKEW_SECONDS, NAMEID_FORMAT_EMAIL,
 };
-use hekatekey_identity::session::SessionStore;
+use hekatekey_identity::session::{SessionLimits, SessionStore};
 use hekatekey_identity::signing_key::{
     generate_signing_key_for, open_private_key, KeyEncryptionKey, KeyEncryptionKeyRing,
     SigningAlgorithm,
 };
+use hekatekey_postgres::broker_store::duplicated_aliases;
+use hekatekey_postgres::saml_store::ambiguous_links;
 use hekatekey_postgres::{
-    PgFederatedIdentityStore, PgOrganizationStore, PgSamlStore, PgSessionStore,
+    PgBrokerFederatedIdentityStore, PgFederatedIdentityStore, PgOrganizationStore, PgSamlStore,
+    PgSessionStore, PgSettingsStore, SettingsScope,
 };
+use serde_json::json;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use uuid::Uuid;
@@ -122,6 +127,10 @@ async fn saml2_provider_and_sp_client_crud_with_org_isolation() {
             want_assertions_signed: true,
             enabled: true,
             jit_provisioning: true,
+            settings: Default::default(),
+            metadata_valid_until: None,
+            metadata_refresh_at: None,
+            metadata_signed: false,
         })
         .await
         .unwrap();
@@ -142,8 +151,7 @@ async fn saml2_provider_and_sp_client_crud_with_org_isolation() {
     // Org A can update and list its provider.
     let updated = saml
         .update_provider(
-            org_a.org_id,
-            idp.id,
+            &idp,
             &UpdateSamlIdentityProvider {
                 display_name: "Okta Updated".into(),
                 entity_id: idp.entity_id.clone(),
@@ -153,6 +161,10 @@ async fn saml2_provider_and_sp_client_crud_with_org_isolation() {
                 want_assertions_signed: true,
                 enabled: true,
                 jit_provisioning: false,
+                settings: Default::default(),
+                metadata_valid_until: None,
+                metadata_refresh_at: None,
+                metadata_signed: false,
             },
         )
         .await
@@ -174,6 +186,7 @@ async fn saml2_provider_and_sp_client_crud_with_org_isolation() {
             sign_assertion: true,
             name_id_format: NAMEID_FORMAT_EMAIL.into(),
             enabled: true,
+            settings: Default::default(),
         })
         .await
         .unwrap();
@@ -195,6 +208,7 @@ async fn saml2_provider_and_sp_client_crud_with_org_isolation() {
                 sign_assertion: true,
                 name_id_format: NAMEID_FORMAT_EMAIL.into(),
                 enabled: true,
+                settings: Default::default(),
             },
         )
         .await
@@ -235,6 +249,7 @@ async fn saml2_sp_initiated_login_acs_session_and_replay_rejection() {
         "https://idp.enterprise.test",
         "https://idp.enterprise.test/sso",
         None,
+        false,
         &[idp_signer.cert_pem()],
     )
     .unwrap();
@@ -252,6 +267,10 @@ async fn saml2_sp_initiated_login_acs_session_and_replay_rejection() {
             want_assertions_signed: true,
             enabled: true,
             jit_provisioning: true,
+            settings: Default::default(),
+            metadata_valid_until: None,
+            metadata_refresh_at: None,
+            metadata_signed: false,
         })
         .await
         .unwrap();
@@ -264,6 +283,8 @@ async fn saml2_sp_initiated_login_acs_session_and_replay_rejection() {
         org_id: org.org_id,
         provider_id: provider.id,
         relay_state: Some("/app/home".into()),
+        interaction_id: None,
+        authenticated_since: None,
         created_at: now,
         expires_at: now + Duration::minutes(10),
         consumed_at: None,
@@ -313,6 +334,7 @@ async fn saml2_sp_initiated_login_acs_session_and_replay_rejection() {
             authn_instant: now,
             authn_context: hekatekey_identity::saml::AUTHN_CONTEXT_PASSWORD_PROTECTED,
             assertion_ttl: Duration::minutes(5),
+            ..SamlResponseBuildParams::default()
         },
         &idp_signer,
     )
@@ -384,7 +406,7 @@ async fn saml2_sp_initiated_login_acs_session_and_replay_rejection() {
     let user = orgs
         .upsert_user(
             Uuid::now_v7(),
-            validated.email.as_deref().unwrap(),
+            Some(validated.email.as_deref().unwrap()),
             validated.display_name.as_deref(),
         )
         .await
@@ -408,7 +430,7 @@ async fn saml2_sp_initiated_login_acs_session_and_replay_rejection() {
             Uuid::new_v4(),
             user.user_id,
             org.org_id,
-            Duration::hours(1),
+            SessionLimits::lasting(Duration::hours(1)),
             None,
             None,
         )
@@ -442,6 +464,7 @@ async fn saml2_idp_metadata_and_signed_response_verification() {
             sign_assertion: true,
             name_id_format: NAMEID_FORMAT_EMAIL.into(),
             enabled: true,
+            settings: Default::default(),
         })
         .await
         .unwrap();
@@ -450,9 +473,14 @@ async fn saml2_idp_metadata_and_signed_response_verification() {
     let idp_entity_id = format!("https://id.hekatekey.test/saml/{}/idp", org.org_id);
     let idp_sso_url = format!("https://id.hekatekey.test/saml/{}/idp/sso", org.org_id);
     let idp_signer = make_signer(SigningAlgorithm::Es256, &idp_entity_id);
-    let idp_meta =
-        generate_idp_metadata(&idp_entity_id, &idp_sso_url, None, &[idp_signer.cert_pem()])
-            .unwrap();
+    let idp_meta = generate_idp_metadata(
+        &idp_entity_id,
+        &idp_sso_url,
+        None,
+        false,
+        &[idp_signer.cert_pem()],
+    )
+    .unwrap();
     let parsed_idp = parse_idp_metadata(&idp_meta).unwrap();
     assert_eq!(parsed_idp.entity_id, idp_entity_id);
 
@@ -485,6 +513,7 @@ async fn saml2_idp_metadata_and_signed_response_verification() {
             authn_instant: now,
             authn_context: hekatekey_identity::saml::AUTHN_CONTEXT_PASSWORD_PROTECTED,
             assertion_ttl: Duration::minutes(5),
+            ..SamlResponseBuildParams::default()
         },
         &idp_signer,
     )
@@ -557,6 +586,233 @@ async fn a_provider_keeps_its_certificate_through_the_migration_to_several() {
             .await
             .unwrap();
     }
+
+    pool.close().await;
+    db.cleanup().await;
+}
+
+/// A provider from before it had settings keeps working, with all of them off.
+#[tokio::test]
+async fn a_provider_without_settings_trusts_nothing_more() {
+    let Some((pool, db)) = isolated_pool("settings").await else {
+        return;
+    };
+    let org = PgOrganizationStore::new(pool.clone())
+        .create_organization("Acme Corp")
+        .await
+        .unwrap()
+        .org_id;
+    sqlx::raw_sql(
+        "DELETE FROM hekatekey_schema_migrations WHERE version LIKE '%\\_saml\\_providers'; \
+         ALTER TABLE hekatekey_saml_identity_providers DROP COLUMN settings, \
+             DROP COLUMN metadata_valid_until, DROP COLUMN metadata_refresh_at, \
+             DROP COLUMN metadata_signed; \
+         DROP TABLE hekatekey_saml_federated_identities; \
+         ALTER TABLE hekatekey_saml_auth_requests DROP COLUMN interaction_id, \
+             DROP COLUMN authenticated_since",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_saml_identity_providers \
+            (id, org_id, alias, display_name, entity_id, sso_url, x509_certs_pem) \
+         VALUES ($1, $2, 'corp', 'Corp', 'https://idp.test', 'https://idp.test/sso', '{one}')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(org)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Its links were among those of the JWT grant issuers, and nothing kept
+    // its alias from an OpenID Connect provider.
+    let (ada, root) = (Uuid::now_v7(), Uuid::now_v7());
+    for (user, email) in [(ada, "ada@acme.test"), (root, "root@acme.test")] {
+        PgOrganizationStore::new(pool.clone())
+            .upsert_user(user, Some(email), None)
+            .await
+            .unwrap();
+        for issuer in ["https://idp.test", "https://jwt.test"] {
+            sqlx::query(
+                "INSERT INTO hekatekey_federated_identities (org_id, issuer, subject, user_id) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(org)
+            .bind(issuer)
+            .bind(email)
+            .bind(user)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    }
+    sqlx::query("INSERT INTO hekatekey_platform_admins (user_id) VALUES ($1)")
+        .bind(root)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_identity_providers \
+            (id, org_id, alias, display_name, provider_preset, issuer_url, \
+             authorization_endpoint, token_endpoint, client_id) \
+         VALUES ($1, $2, 'corp', 'Corp', 'generic_oidc', 'https://op.test', \
+             'https://op.test/authorize', 'https://op.test/token', 'hekatekey')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(org)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Only a trusted issuer of the provider's name makes them ambiguous.
+    let mut conn = pool.acquire().await.unwrap();
+    let settings = PgSettingsStore::new(pool.clone());
+    let scope = SettingsScope::Organization(org);
+    let mut trusted = vec![json!({"issuer": "https://jwt.test"})];
+    for expected in [vec![], vec![(org, "https://idp.test".to_string())]] {
+        let document = json!({ "jwtBearerIssuers": trusted });
+        settings.put(scope, &document, None).await.unwrap();
+        assert_eq!(ambiguous_links(&mut conn).await.unwrap(), expected);
+        trusted.push(json!({"issuer": "https://idp.test", "linkByEmail": false}));
+    }
+
+    let saml = PgSamlStore::new(pool.clone());
+    let links = PgBrokerFederatedIdentityStore::saml(pool.clone());
+    // The second time as if the bundle had changed: it runs again.
+    for kept in [0, 1] {
+        hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+        let provider = saml.get_provider_by_alias(org, "corp").await.unwrap();
+        let provider = provider.unwrap();
+        assert_eq!(provider.settings, Default::default());
+        assert!(!provider.settings.link_by_email && !provider.settings.allow_idp_initiated);
+        assert_eq!(provider.metadata_valid_until, None);
+        let of = |subject| links.find_by_subject(provider.id, subject);
+        let linked = of("ada@acme.test").await.unwrap().unwrap();
+        assert_eq!((linked.account_id, linked.org_id), (ada, org));
+        // A platform operator's is not kept.
+        assert!(of("root@acme.test").await.unwrap().is_none());
+        // Moved once: a later one is a JWT grant issuer's.
+        let of_grants: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT issuer, count(*) FROM hekatekey_federated_identities \
+             GROUP BY issuer ORDER BY issuer DESC",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(of_grants[0], ("https://jwt.test".to_string(), 2));
+        assert_eq!(of_grants.get(1).map_or(0, |(_, count)| *count), kept);
+        sqlx::query(
+            "INSERT INTO hekatekey_federated_identities (org_id, issuer, subject, user_id) \
+             VALUES ($1, 'https://idp.test', 'later', $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(org)
+        .bind(ada)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let twice = duplicated_aliases(&mut conn).await.unwrap();
+        assert_eq!(twice, [(org, "corp".to_string())]);
+        sqlx::query("UPDATE hekatekey_schema_migrations SET checksum_sha256 = 'stale'")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    pool.close().await;
+    db.cleanup().await;
+}
+
+/// Roles of OAuth clients that were there before SAML clients could have any
+/// stay theirs, and a role goes with its client of either kind.
+#[tokio::test]
+async fn a_client_role_belongs_to_a_client_of_either_kind() {
+    let Some((pool, db)) = isolated_pool("roles").await else {
+        return;
+    };
+    let org = PgOrganizationStore::new(pool.clone())
+        .create_organization("Acme Corp")
+        .await
+        .unwrap()
+        .org_id;
+    // As before the migration.
+    sqlx::raw_sql(
+        "DELETE FROM hekatekey_schema_migrations WHERE version LIKE '%\\_saml\\_clients'; \
+         ALTER TABLE hekatekey_keycloak_roles DROP COLUMN oauth_client_id, DROP COLUMN saml_client_id; \
+         ALTER TABLE hekatekey_keycloak_roles ADD CONSTRAINT hekatekey_keycloak_roles_client_id_fkey \
+             FOREIGN KEY (client_id) REFERENCES hekatekey_oauth_clients (client_id) ON DELETE CASCADE",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_oauth_clients (client_id, org_id, source, metadata) \
+         VALUES ('web', $1, 'admin', '{}')",
+    )
+    .bind(org)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let role = async |client: Option<&str>, name: &str| {
+        sqlx::query(
+            "INSERT INTO hekatekey_keycloak_roles (role_id, org_id, client_id, name) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(org)
+        .bind(client)
+        .bind(name)
+        .execute(&pool)
+        .await
+    };
+    role(None, "realm").await.unwrap();
+    role(Some("web"), "editor").await.unwrap();
+
+    // The second time as if the bundle had changed: it runs again.
+    for _ in 0..2 {
+        hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+        sqlx::query("UPDATE hekatekey_schema_migrations SET checksum_sha256 = 'stale'")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let sp: Uuid = sqlx::query_scalar(
+        "INSERT INTO hekatekey_saml_service_providers (id, org_id, entity_id, acs_url) \
+         VALUES ($1, $2, 'https://sp.test', 'https://sp.test/acs') RETURNING id",
+    )
+    .bind(Uuid::now_v7())
+    .bind(org)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    role(Some(&format!("saml:{sp}")), "editor").await.unwrap();
+    // Of a client that exists.
+    assert!(role(Some("nobody"), "x").await.is_err());
+    let nobody = format!("saml:{}", Uuid::now_v7());
+    assert!(role(Some(&nobody), "x").await.is_err());
+    assert!(role(Some("saml:not-an-id"), "x").await.is_err());
+
+    let left = async || -> Vec<(Option<String>, String)> {
+        let all = "SELECT client_id, name FROM hekatekey_keycloak_roles ORDER BY client_id";
+        sqlx::query_as(all).fetch_all(&pool).await.unwrap()
+    };
+    assert_eq!(left().await.len(), 3);
+    sqlx::query("DELETE FROM hekatekey_saml_service_providers WHERE id = $1")
+        .bind(sp)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        left().await,
+        [
+            (Some("web".to_string()), "editor".to_string()),
+            (None, "realm".to_string())
+        ]
+    );
+    sqlx::query("DELETE FROM hekatekey_oauth_clients WHERE client_id = 'web'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left().await, [(None, "realm".to_string())]);
 
     pool.close().await;
     db.cleanup().await;

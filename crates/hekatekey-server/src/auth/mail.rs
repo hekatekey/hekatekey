@@ -84,7 +84,7 @@ pub(crate) fn send_invitation_email(
         return;
     };
     let auth = auth.clone();
-    let mailer = auth.mailer(settings);
+    let settings = settings.clone();
     let to = to.to_string();
     let link = public_link(&base, &format!("/invite/{token}"));
     tokio::spawn(async move {
@@ -96,7 +96,11 @@ pub(crate) fn send_invitation_email(
             }
         };
         let message = invitation_email(&to, &organization_name, &link, DEFAULT_INVITATION_TTL_DAYS);
-        if let Err(e) = mailer.send(&message).await {
+        let sent = match crate::keycloak::mail::mailer_of(&auth, org_id, &settings).await {
+            Ok(mailer) => mailer.send(&message).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = sent {
             tracing::warn!(error = %e, to = %redact_email(&to), "invitation email not sent");
         }
     });

@@ -20,10 +20,11 @@ use hekatekey_identity::client::{
 };
 use hekatekey_identity::credential::{
     hash_password as sync_hash_password, password_needs_rehash,
-    verify_password as sync_verify_password, verify_password_equalized, AuthError, CredentialStore,
+    verify_password as sync_verify_password, verify_password_equalized, CredentialStore,
 };
-use hekatekey_identity::org_store::{OrganizationStore, User};
+use hekatekey_identity::org_store::User;
 use tokio::sync::Semaphore;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 /// Maximum concurrent Argon2id evaluations allowed in this process.
@@ -121,25 +122,18 @@ async fn verify_password_equalized_async(
     Ok(check.matched)
 }
 
-/// Authenticate `(email, password)` with constant-time account-existence
+/// Check `password` for `user` (`None`: the name typed is nobody's, and the
+/// same work is done to say so), with constant-time account-existence
 /// padding, equalized imported-hash verification timing, and automatic rehash
 /// of imported/outdated hashes, running all Argon2id/PBKDF2 work through the
 /// bounded async pool so Tokio worker threads are never blocked.
-pub async fn authenticate_password<O, C>(
-    orgs: &Arc<O>,
-    credentials: &Arc<C>,
-    email: &str,
+pub async fn authenticate_password(
+    credentials: &Arc<dyn CredentialStore>,
+    user: Option<User>,
     password: &str,
-) -> Result<User, AuthError>
-where
-    O: OrganizationStore + ?Sized,
-    C: CredentialStore + ?Sized,
-{
-    let user = orgs.get_user_by_email(email).await;
-    let hash = match &user {
-        Ok(user) => credentials.get_password_hash(user.user_id).await.ok(),
-        Err(_) => None,
-    };
+) -> Option<User> {
+    let id = user.as_ref().map_or(Uuid::nil(), |user| user.user_id);
+    let hash = credentials.get_password_hash(id).await.ok();
 
     let verified =
         verify_password_equalized_async(Zeroizing::new(password.to_string()), hash.clone())
@@ -147,7 +141,7 @@ where
             .unwrap_or(false);
 
     match (user, verified) {
-        (Ok(user), true) => {
+        (Some(user), true) => {
             if let Some(current) = hash.filter(|hash| password_needs_rehash(hash)) {
                 match hash_password(password.to_string()).await {
                     Ok(fresh) => {
@@ -171,9 +165,9 @@ where
                     }
                 }
             }
-            Ok(user)
+            Some(user)
         }
-        _ => Err(AuthError::InvalidCredentials),
+        _ => None,
     }
 }
 

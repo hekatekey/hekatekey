@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::protocol_mapper::{ProtocolMapper, Subject};
 use crate::role::Role;
+use crate::signing_key::SealedPrivateKey;
 
 /// The custom Keycloak roles a member holds, directly, through a group or
 /// one of its parent groups, and through composites, expanded.
@@ -344,6 +345,15 @@ pub struct CredentialDates {
     pub totp_confirmed_at: Option<DateTime<Utc>>,
 }
 
+/// The mail server of a realm.
+#[derive(Clone, Debug)]
+pub struct RealmMailServer {
+    /// `smtpServer` as [`crate::smtp_server::kept`] has it, the password
+    /// masked.
+    pub fields: serde_json::Map<String, Value>,
+    pub password: Option<SealedPrivateKey>,
+}
+
 /// The storage behind the Keycloak-compatible routes.
 #[async_trait]
 pub trait KeycloakStore: Send + Sync {
@@ -360,7 +370,8 @@ pub trait KeycloakStore: Send + Sync {
     async fn keycloak_client_ids(&self, org_id: Uuid) -> Result<HashMap<String, String>, Error>;
 
     /// Record (or move) the Keycloak `clientId` of Hekatekey client `client_id`.
-    /// `Ok(false)`: another client of the organization already has it.
+    /// `Ok(false)`: another client of the organization, a SAML one included,
+    /// already has it.
     async fn set_keycloak_client_id(
         &self,
         org_id: Uuid,
@@ -384,9 +395,6 @@ pub trait KeycloakStore: Send + Sync {
         client_id: &str,
     ) -> Result<Option<String>, Error>;
 
-    /// The Keycloak username an import gave `user_id` in organization `org_id`.
-    async fn username(&self, org_id: Uuid, user_id: Uuid) -> Result<Option<String>, Error>;
-
     /// The full paths (`/parent/child`, as Keycloak's group membership mapper
     /// writes them with `full.path`) of the groups `user_id` is a direct member
     /// of in organization `org_id`, sorted.
@@ -404,6 +412,18 @@ pub trait KeycloakStore: Send + Sync {
 
     /// Replace the stored fields of a realm's representation.
     async fn set_realm_document(&self, org_id: Uuid, document: &Value) -> Result<(), Error>;
+
+    /// The realm's mail server.
+    async fn realm_mail_server(&self, org_id: Uuid) -> Result<Option<RealmMailServer>, Error>;
+
+    /// Replace, or with `None` forget, the realm's mail server: where it is
+    /// and its password in one write, so that no password is ever read with
+    /// another server than its own.
+    async fn set_realm_mail_server(
+        &self,
+        org_id: Uuid,
+        server: Option<&RealmMailServer>,
+    ) -> Result<(), Error>;
 
     /// Give the realm its built-in client scopes and their mappers, the first
     /// time only. A realm that got its scopes before they had mappers gets
@@ -656,7 +676,9 @@ pub trait KeycloakStore: Send + Sync {
         user_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, Value>, Error>;
 
-    /// Replace a user's free-form attributes.
+    /// Replace a user's free-form attributes. The persistent `NameID`s
+    /// (`saml.persistent.name.id.for.*`) that `attributes` does not name stay:
+    /// Service Providers know the user by them.
     async fn set_user_attributes(
         &self,
         org_id: Uuid,

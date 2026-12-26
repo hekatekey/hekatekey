@@ -8,6 +8,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::ldap::config::EditMode;
 use hekatekey_identity::oidc::{is_e164, Address, UserProfile};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -26,6 +27,8 @@ pub struct ProfileDocument {
     pub family_name: Option<String>,
     pub middle_name: Option<String>,
     pub nickname: Option<String>,
+    /// Clients of an organization where the user has a user name of their own
+    /// read that one instead.
     pub preferred_username: Option<String>,
     /// https URL of a profile page.
     pub profile: Option<String>,
@@ -72,6 +75,31 @@ fn document(profile: UserProfile) -> ProfileDocument {
         email: profile.email,
         email_verified: profile.email_verified,
     }
+}
+
+/// The profile the organization's clients read: a member's own user name
+/// there is their `preferred_username`, whatever the profile offers.
+pub(super) async fn member_profile(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<UserProfile>, ApiError> {
+    let profile = state.provider.oidc.user_profile(user_id).await;
+    let Some(mut profile) = profile.map_err(|e| internal_error("loading the profile", e))? else {
+        return Ok(None);
+    };
+    crate::auth::sign_in_name::fill_email(&state.storage, org_id, user_id, &mut profile)
+        .await
+        .map_err(|e| internal_error("reading a directory's email", e))?;
+    if let Some(realm) = crate::keycloak::current() {
+        // As in the realm's access tokens, also for a member without a name
+        // of their own.
+        let name = crate::keycloak::claims::username(&realm, user_id).await;
+        profile.preferred_username = name.map_err(|e| internal_error("reading a user name", e))?;
+    } else if let Some(name) = crate::auth::sign_in_name::user_name(state, org_id, user_id).await? {
+        profile.preferred_username = Some(name);
+    }
+    Ok(Some(profile))
 }
 
 fn valid_birthdate(raw: &str) -> bool {
@@ -204,6 +232,18 @@ async fn store(
     if !operator {
         // Keep the verification flag an operator set, unless the number changed.
         let current = load(state, user_id).await?;
+        let names =
+            |of: &ProfileDocument| [&of.name, &of.given_name, &of.family_name].map(Clone::clone);
+        if names(&input) != names(&current) {
+            let mode = crate::ldap::password::edit_mode(state, user_id).await;
+            let mode = mode.map_err(|e| internal_error("reading a member's directory", e))?;
+            if matches!(mode, Some(EditMode::ReadOnly | EditMode::Writable)) {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "your name is kept in the organization's directory: change it there",
+                ));
+            }
+        }
         profile.phone_number_verified = current
             .phone_number_verified
             .filter(|_| current.phone_number == profile.phone_number);
@@ -231,7 +271,8 @@ pub async fn get_profile(
 /// Replace the signed-in user's standard claims (not the email address).
 #[utoipa::path(put, path = "/auth/profile", tag = "auth", request_body = ProfileDocument,
     responses((status = 200, description = "Saved", body = ProfileDocument),
-              (status = 400, description = "Invalid", body = ErrorResponse)))]
+              (status = 400, description = "Invalid", body = ErrorResponse),
+              (status = 403, description = "The name is kept in the organization's directory", body = ErrorResponse)))]
 pub async fn put_profile(
     State(state): State<HekatekeyState>,
     user: CurrentUser,

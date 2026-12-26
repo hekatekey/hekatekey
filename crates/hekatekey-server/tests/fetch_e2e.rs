@@ -6,6 +6,7 @@
 
 use hekatekey_server::testing;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use hekatekey_server::clients::fetch::{get_json, FetchError, FetchLimits, Fetcher, SafeFetcher};
@@ -31,7 +32,7 @@ async fn the_production_fetcher_never_reaches_special_use_addresses() {
         .await
         .is_ok());
     // ...the production one never does, by name or by address literal.
-    let production = SafeFetcher::new();
+    let production = SafeFetcher::new(Arc::default());
     for url in [
         server.url("/doc"),
         format!("https://127.0.0.1:{}/doc", server.port),
@@ -53,7 +54,7 @@ async fn the_production_fetcher_never_reaches_special_use_addresses() {
 // req: cimd-8.6-e
 #[tokio::test]
 async fn only_https_urls_are_fetched() {
-    let fetcher = SafeFetcher::new();
+    let fetcher = SafeFetcher::new(Arc::default());
     for url in [
         "http://example.com/x",
         "javascript:alert(1)",
@@ -167,7 +168,7 @@ async fn the_certificate_must_name_the_host_in_its_subject_alt_name() {
     // A certificate from a CA the fetcher does not trust.
     let good = TestHttps::start().await;
     good.set("/doc", Route::json(&json!({})));
-    let stranger = SafeFetcher::for_tests(&other.ca_der, true);
+    let stranger = SafeFetcher::new(testing::tls::outbound(&other.ca_der, &["localhost"]));
     assert!(stranger.get(&good.url("/doc"), limits()).await.is_err());
     assert!(good
         .fetcher()

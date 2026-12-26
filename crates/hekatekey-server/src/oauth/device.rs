@@ -65,6 +65,7 @@ use uuid::Uuid;
 use super::authorize::{self, AuthorizationRequest, Flow, Prompt, Rejection, ResponseMode};
 use super::interaction::{self, sha256_hex};
 use super::params::Params;
+use super::resources::settings_of;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::token_routes::{parse_token_form, token_config, OAuthError, TokenRequest};
 use crate::auth::{cookie_value, HekatekeyState};
@@ -91,6 +92,8 @@ pub(crate) struct Approver {
     pub auth_time: DateTime<Utc>,
     pub amr: Vec<String>,
     pub acr: String,
+    /// The session it was approved from is remembered.
+    pub remember_me: bool,
 }
 
 /// `POST /oauth/device_authorization` success (RFC 8628 §3.2).
@@ -298,9 +301,14 @@ async fn authorize_device(
             Some(Value::Array(entries))
         }
     };
+    // How long, and how often it may ask: its organization's.
+    let grants = &settings_of(state, client.org_id)
+        .await
+        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?
+        .grants;
     let device_code = generate_device_code();
-    let expires_at = Utc::now() + settings.grants.device_code_ttl;
-    let interval = settings.grants.device_interval;
+    let expires_at = Utc::now() + grants.device_code_ttl;
+    let interval = grants.device_interval;
     let mut user_code = String::new();
     let mut stored = false;
     for _ in 0..5 {
@@ -403,30 +411,16 @@ async fn render_device(state: &HekatekeyState, page: DevicePage<'_>) -> Response
             "form": { "error": error },
             "urls": {
                 "action": format!("{base}/device"),
-                "languages": language_links(&match page.typed {
-                    Some(code) => super::append_query(&format!("{base}/device"), &[("user_code", code)]),
-                    None => format!("{base}/device"),
-                }, page.locale),
+                "languages": render::language_links(page.locale, |option| {
+                    let mut query = vec![("lang", option.tag())];
+                    query.extend(page.typed.map(|code| ("user_code", code)));
+                    super::append_query(&format!("{base}/device"), &query)
+                }),
             },
         }),
         page.status,
     )
     .await
-}
-
-/// Links to `href` in each language (`lang=`), for the page footer.
-pub(crate) fn language_links(href: &str, current: Locale) -> Vec<Value> {
-    Locale::ALL
-        .into_iter()
-        .map(|option| {
-            json!({
-                "tag": option.tag(),
-                "label": match option { Locale::En => "English", Locale::PtBr => "Português (Brasil)" },
-                "href": super::append_query(href, &[("lang", option.tag())]),
-                "current": option == current,
-            })
-        })
-        .collect()
 }
 
 /// The verification page (RFC 8628 §3.3): enter the code the device shows.
@@ -637,11 +631,17 @@ pub async fn device_submit(
         idp_hint: None,
         fapi_profile: crate::fapi::FapiProfile::None,
     };
-    let created =
-        match interaction::create(&state, &secret, request, settings.oauth.interaction_ttl).await {
-            Ok(created) => created,
-            Err(e) => return e.into_response(),
-        };
+    let client =
+        crate::clients::lookup_client_even_disabled(&state, &authorization.client_id).await;
+    let org_id = client.ok().and_then(|client| client.org_id);
+    let ttl = match settings_of(&state, org_id).await {
+        Ok(settings) => settings.oauth.interaction_ttl,
+        Err(e) => return e.into_response(),
+    };
+    let created = match interaction::create(&state, &secret, request, ttl).await {
+        Ok(created) => created,
+        Err(e) => return e.into_response(),
+    };
     authorize::run_interaction(&state, &headers, &client_ctx, created).await
 }
 
@@ -717,6 +717,7 @@ pub(crate) async fn approve(
         client_ctx,
         approver.auth_time,
         &approver.amr,
+        approver.remember_me,
     )
     .await?;
     let grant = ApprovedGrant {

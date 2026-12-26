@@ -41,7 +41,7 @@ mod lockout;
 pub(crate) mod mfa;
 mod mfa_challenge;
 pub(crate) mod oauth_client;
-mod org;
+pub(crate) mod org;
 mod par;
 mod password_reset;
 mod provision;

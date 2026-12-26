@@ -176,6 +176,9 @@ fn user_event_type(event: &AuditEvent) -> Option<(&'static str, Option<&'static 
             Some("refresh_token") => ("REFRESH_TOKEN", None),
             Some("client_credentials") => ("CLIENT_LOGIN", None),
             Some("password") => ("LOGIN", None),
+            Some("urn:ietf:params:oauth:grant-type:jwt-bearer") => {
+                ("JWT_AUTHORIZATION_GRANT", None)
+            }
             Some("urn:openid:params:grant-type:ciba") => ("AUTHREQID_TO_TOKEN", None),
             Some("urn:ietf:params:oauth:grant-type:device_code") => {
                 ("OAUTH2_DEVICE_CODE_TO_TOKEN", None)
@@ -218,6 +221,7 @@ fn admin_event_type(event: &AuditEvent) -> Option<(&'static str, &'static str, S
     };
     let has_client = event.metadata.get("clientId").is_some();
     let named = |key: &str| text(&event.metadata, key).unwrap_or_default();
+    let component = || format!("components/{}", named("componentId"));
     let role = |path: &str| {
         let kind = if has_client {
             "CLIENT_ROLE"
@@ -332,13 +336,22 @@ fn admin_event_type(event: &AuditEvent) -> Option<(&'static str, &'static str, S
         T::InitialAccessTokenCreated => ("CREATE", "CLIENT_INITIAL_ACCESS_MODEL", initial_access()),
         T::InitialAccessTokenRevoked => ("DELETE", "CLIENT_INITIAL_ACCESS_MODEL", initial_access()),
         T::ClientPolicyUpdated => ("UPDATE", "CLIENT", client()),
-        T::ClientCreated => ("CREATE", "CLIENT", client()),
-        T::ClientUpdated => ("UPDATE", "CLIENT", client()),
-        T::ClientDeleted => ("DELETE", "CLIENT", client()),
+        T::ClientCreated | T::SamlClientCreated => ("CREATE", "CLIENT", client()),
+        T::ClientUpdated | T::SamlClientUpdated => ("UPDATE", "CLIENT", client()),
+        T::ClientDeleted | T::SamlClientDeleted => ("DELETE", "CLIENT", client()),
         T::ClientSecretRotated => ("ACTION", "CLIENT", format!("{}/client-secret", client())),
         T::IdentityProviderCreated => ("CREATE", "IDENTITY_PROVIDER", idp()),
         T::IdentityProviderUpdated => ("UPDATE", "IDENTITY_PROVIDER", idp()),
         T::IdentityProviderDeleted => ("DELETE", "IDENTITY_PROVIDER", idp()),
+        T::ComponentCreated => ("CREATE", "COMPONENT", component()),
+        T::ComponentUpdated => ("UPDATE", "COMPONENT", component()),
+        T::ComponentDeleted => ("DELETE", "COMPONENT", component()),
+        T::DirectoryNameReleased => ("UPDATE", "USER", user()),
+        T::DirectorySynchronized => (
+            "ACTION",
+            "USER_STORAGE_PROVIDER",
+            format!("user-storage/{}/sync", named("componentId")),
+        ),
         T::ScimUserCreated => ("CREATE", "USER", user()),
         T::ScimUserUpdated => ("UPDATE", "USER", user()),
         T::ScimUserDeleted => ("DELETE", "USER", user()),

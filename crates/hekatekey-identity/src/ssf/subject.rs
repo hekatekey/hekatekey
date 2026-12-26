@@ -417,7 +417,11 @@ pub fn render_sub_id(subject: &EventSubject, format: SubjectFormat, issuer: &str
     let iss_sub = SubjectIdentifier::iss_sub(issuer, &user.user_id.to_string());
     match format {
         SubjectFormat::IssSub => iss_sub.as_value(),
-        SubjectFormat::Email => SubjectIdentifier::email(&user.email).as_value(),
+        // An account without an email is named as an agent is.
+        SubjectFormat::Email => match &user.email {
+            Some(email) => SubjectIdentifier::email(email).as_value(),
+            None => iss_sub.as_value(),
+        },
         SubjectFormat::Complex => {
             let mut members = vec![("user", iss_sub)];
             if let Some(session) = session {
@@ -450,9 +454,10 @@ impl EventAliases {
             let id = user.user_id.to_string();
             aliases.user = vec![
                 SubjectIdentifier::iss_sub(issuer, &id),
-                SubjectIdentifier::email(&user.email),
                 SubjectIdentifier::opaque(&id),
             ];
+            let email = user.email.as_deref().map(SubjectIdentifier::email);
+            aliases.user.extend(email);
         }
         if let Some(agent) = subject.agent {
             let id = agent.to_string();
@@ -650,7 +655,7 @@ mod tests {
     // req: ssf-3.3-a
     #[test]
     fn complex_subjects_carry_each_member_once() {
-        let user = EventSubject::user(Uuid::nil(), "Ada@Example.com")
+        let user = EventSubject::user(Uuid::nil(), Some("Ada@Example.com"))
             .with_session_ref(Uuid::from_u128(7))
             .in_org(Uuid::from_u128(9));
         let rendered = render_sub_id(&user, SubjectFormat::Complex, ISS);
@@ -666,7 +671,7 @@ mod tests {
     // req: ssf-3.1-a, ssf-10.1-c
     #[test]
     fn every_event_names_its_subject_the_same_way_for_a_receiver() {
-        let subject = EventSubject::user(Uuid::from_u128(1), "ada@example.com");
+        let subject = EventSubject::user(Uuid::from_u128(1), Some("ada@example.com"));
         let first = render_sub_id(&subject, SubjectFormat::IssSub, ISS);
         let again = render_sub_id(
             &subject.clone().with_session_ref(Uuid::from_u128(2)),
@@ -715,12 +720,25 @@ mod tests {
         assert!(!aliases.matches(&SubjectIdentifier::email("ada@example.com")));
     }
 
+    #[test]
+    fn an_account_without_an_email_is_named_by_its_id_in_the_email_format() {
+        let user = Uuid::from_u128(1);
+        let subject = EventSubject::user(user, None);
+        assert_eq!(
+            render_sub_id(&subject, SubjectFormat::Email, ISS),
+            json!({"format": "iss_sub", "iss": ISS, "sub": user.to_string()})
+        );
+        let aliases = EventAliases::of(&subject, ISS);
+        assert!(aliases.matches(&SubjectIdentifier::opaque(&user.to_string())));
+        assert!(!aliases.matches(&SubjectIdentifier::email("")));
+    }
+
     // req: ssf-8.1.3.1-a, ssf-8.1.3.1-b
     #[test]
     fn added_and_removed_subjects_select_events() {
         let user = Uuid::from_u128(1);
         let event = EventAliases::of(
-            &EventSubject::user(user, "ada@example.com").in_org(Uuid::from_u128(5)),
+            &EventSubject::user(user, Some("ada@example.com")).in_org(Uuid::from_u128(5)),
             ISS,
         );
         // Simple subjects match any alias, emails case-insensitively.

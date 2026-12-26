@@ -12,6 +12,7 @@
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::oidc::{Address, UserProfile};
+use hekatekey_identity::session_lifetimes::ClientLifetimes;
 pub use hekatekey_identity::storage::{InteractionRow, SessionAuthentication, StoredClientPolicy};
 use sqlx::types::Json;
 use sqlx::{PgPool, Row};
@@ -66,14 +67,15 @@ impl StoredProfile {
     pub(crate) fn into_profile(
         self,
         name: Option<String>,
-        email: String,
+        email: Option<String>,
         email_verified: bool,
         updated_at: DateTime<Utc>,
     ) -> UserProfile {
         UserProfile {
             name,
-            email: Some(email),
-            email_verified: Some(email_verified),
+            // An account without an email has none to verify.
+            email_verified: email.is_some().then_some(email_verified),
+            email,
             updated_at: Some(updated_at),
             given_name: self.given_name,
             family_name: self.family_name,
@@ -160,11 +162,13 @@ impl PgOidcStore {
         else {
             return Ok(None);
         };
+        let email: Option<String> = row.try_get("email").map_err(db_err)?;
+        let verified: bool = row.try_get("email_verified").map_err(db_err)?;
         let Json(stored): Json<StoredProfile> = row.try_get("profile").map_err(db_err)?;
         Ok(Some(stored.into_profile(
             row.try_get("display_name").map_err(db_err)?,
-            row.try_get("email").map_err(db_err)?,
-            row.try_get("email_verified").map_err(db_err)?,
+            email,
+            verified,
             row.try_get("updated_at").map_err(db_err)?,
         )))
     }
@@ -210,10 +214,11 @@ impl PgOidcStore {
         Ok(())
     }
 
-    /// Mark `user_id`'s email address verified (or not).
+    /// Mark `user_id`'s email address verified (or not). Without an email
+    /// there is nothing to verify and nothing changes.
     #[tracing::instrument(skip(self))]
     pub async fn set_email_verified(&self, user_id: Uuid, verified: bool) -> Result<(), Error> {
-        sqlx::query("UPDATE hekatekey_users SET email_verified = $2 WHERE user_id = $1")
+        sqlx::query("UPDATE hekatekey_users SET email_verified = $2 AND email IS NOT NULL WHERE user_id = $1")
             .bind(user_id)
             .bind(verified)
             .execute(&self.pool)
@@ -226,15 +231,14 @@ impl PgOidcStore {
 
     /// The organization whose slug is `slug` (case-insensitive).
     #[tracing::instrument(skip(self))]
-    pub async fn organization_by_slug(&self, slug: &str) -> Result<Option<Uuid>, Error> {
-        let row =
-            sqlx::query("SELECT org_id FROM hekatekey_organizations WHERE lower(slug) = lower($1)")
-                .bind(slug)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(db_err)?;
-        row.map(|row| row.try_get("org_id").map_err(db_err))
-            .transpose()
+    pub async fn organization_by_slug(&self, slug: &str) -> Result<Option<(Uuid, String)>, Error> {
+        sqlx::query_as(
+            "SELECT org_id, slug FROM hekatekey_organizations WHERE lower(slug) = lower($1)",
+        )
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)
     }
 
     /// Set (or clear) `org_id`'s slug. A slug taken by another organization
@@ -284,7 +288,7 @@ impl PgOidcStore {
     pub async fn client_policy(&self, client_id: &str) -> Result<StoredClientPolicy, Error> {
         let Some(row) = sqlx::query(
             "SELECT first_party, require_pkce, all_organizations, headless_login_uri, \
-                    headless_origins, fapi_profile, web_origins \
+                    headless_origins, fapi_profile, web_origins, lifetimes \
              FROM hekatekey_oauth_client_policies WHERE client_id = $1",
         )
         .bind(client_id)
@@ -302,6 +306,11 @@ impl PgOidcStore {
             headless_origins: row.try_get("headless_origins").map_err(db_err)?,
             fapi_profile: row.try_get("fapi_profile").map_err(db_err)?,
             web_origins: row.try_get("web_origins").map_err(db_err)?,
+            lifetimes: row
+                .try_get::<Option<Json<ClientLifetimes>>, _>("lifetimes")
+                .map_err(db_err)?
+                .map(|Json(lifetimes)| lifetimes)
+                .unwrap_or_default(),
         })
     }
 
@@ -483,11 +492,12 @@ where
     sqlx::query(
         "INSERT INTO hekatekey_oauth_client_policies \
                 (client_id, first_party, require_pkce, all_organizations, headless_login_uri, \
-                 headless_origins, updated_by, fapi_profile, web_origins) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                 headless_origins, updated_by, fapi_profile, web_origins, lifetimes) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
              ON CONFLICT (client_id) DO UPDATE SET first_party = $2, require_pkce = $3, \
                  all_organizations = $4, headless_login_uri = $5, headless_origins = $6, \
-                 updated_by = $7, fapi_profile = $8, web_origins = $9, updated_at = now()",
+                 updated_by = $7, fapi_profile = $8, web_origins = $9, lifetimes = $10, \
+                 updated_at = now()",
     )
     .bind(client_id)
     .bind(policy.first_party)
@@ -498,6 +508,7 @@ where
     .bind(updated_by)
     .bind(&policy.fapi_profile)
     .bind(&policy.web_origins)
+    .bind(Json(&policy.lifetimes))
     .execute(executor)
     .await
     .map_err(db_err)?;

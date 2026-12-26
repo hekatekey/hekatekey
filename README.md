@@ -270,6 +270,7 @@ or `POST /admin/unseal`.
 | [`hekatekey-identity`](https://crates.io/crates/hekatekey-identity) | Pure identity domain: types, rules, OAuth/OIDC/FAPI/SCIM/SSF logic, `aws-lc-rs` (JWS incl. `ML-DSA-65/87`) + RustCrypto `ml-kem` (`ML-KEM-768`) cryptography, storage traits (zero I/O). |
 | [`hekatekey-postgres`](https://crates.io/crates/hekatekey-postgres) | PostgreSQL storage implementations, schema migrations, settings, seal, and initialization. |
 | [`hekatekey-dynamodb`](https://github.com/hekatekey/hekatekey/tree/main/crates/hekatekey-dynamodb) | DynamoDB storage of the token path (optional). |
+| [`hekatekey-mongodb`](https://github.com/hekatekey/hekatekey/tree/main/crates/hekatekey-mongodb) | MongoDB storage: only its foundation so far, not usable yet. |
 | [`hekatekey-storage-contract`](https://github.com/hekatekey/hekatekey/tree/main/crates/hekatekey-storage-contract) | The tests every storage implementation passes. |
 | [`hekatekey-resource`](https://crates.io/crates/hekatekey-resource) | Resource-server SDK (axum layer, JWT/introspection verification, DPoP, mTLS binding, RFC 9728 metadata). |
 | [`hekatekey-server`](https://crates.io/crates/hekatekey-server) | Embeddable HTTP server (`router`, `HekatekeyState`, Hekatekey hosted UI, Admin Console at `/console`, SMTP mailer). |

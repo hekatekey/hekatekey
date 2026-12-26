@@ -16,8 +16,8 @@ use crate::key::Key;
 use crate::schema::Index;
 use crate::store::session::{session_pk, stamp_revoked, user_session_key, Scope};
 use crate::store::{
-    authorization, client, group, invitation, mfa, now, oauth_client, org_key, org_pk, refresh,
-    registration, time_key, user_org_key,
+    authorization, client, group, invitation, mfa, now, oauth_client, org, org_key, org_pk,
+    refresh, registration, time_key, user_key, user_org_key,
 };
 use crate::table::Table;
 use crate::tx::Tx;
@@ -167,13 +167,18 @@ async fn sweep_organization(table: &Table, org_id: Uuid) -> Result<(), Error> {
     let mut invitations = Vec::new();
     let mut enrolled = Vec::new();
     let mut clients = Vec::new();
+    let mut members = Vec::new();
     for item in table.query(&org_pk(org_id), "").await? {
         let key = item.key()?;
         if key == own {
             continue;
         }
         match key.sk.split('#').next().unwrap_or_default() {
-            "MEMBER" => outside.push(user_org_key(item.uuid("user_id")?, org_id)),
+            "MEMBER" => {
+                let user_id = item.uuid("user_id")?;
+                outside.push(user_org_key(user_id, org_id));
+                members.push(user_key(user_id));
+            }
             "SESSION" => {
                 let session_id = item.uuid("session_id")?;
                 outside.push(user_session_key(item.uuid("user_id")?, session_id));
@@ -223,6 +228,11 @@ async fn sweep_organization(table: &Table, org_id: Uuid) -> Result<(), Error> {
         .await?;
     // The items inside lead to those outside, so they go after them.
     table.delete_many(&outside).await?;
+    for account in table.get_many(&members).await?.into_iter().flatten() {
+        if account.opt_str("email")?.is_none() {
+            org::delete_unreachable(table, account.uuid("user_id")?).await?;
+        }
+    }
     table.delete_many(&inside).await?;
     table.delete_many(&[own]).await
 }

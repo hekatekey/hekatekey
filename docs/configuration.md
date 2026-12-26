@@ -7,8 +7,9 @@ database are:
 
 | Input | How | Notes |
 |---|---|---|
-| Database connection | `--database-url <url>` or `database_url` in `hekatekey.toml` | `--config <path>` points at another file. The flag wins over the file. |
+| Database connection | `--database-url <url>` or `database_url` in `hekatekey.toml` | `--config <path>` points at another file. The flag wins over the file. The scheme of the URL chooses the storage backend; PostgreSQL (`postgres://`) is the only one so far. |
 | SMTP mailer | `[smtp]` in `hekatekey.toml` | Optional built-in SMTP mailer (STARTTLS, implicit TLS via `aws-lc-rs`, or plain local relay). |
+| Connections to other servers | `[outbound]` in `hekatekey.toml` | Optional: private certificate authorities, private hosts and proxies. See [Outbound connections](#outbound-connections). |
 | Listen address | `hekatekey serve --bind <addr:port>` | Default `127.0.0.1:8080`. |
 | TLS | `hekatekey serve --tls-cert <pem> --tls-key <pem> [--tls-client-ca <pem>]` | Terminate TLS 1.3 (AWS-LC with post-quantum hybrid `X25519MLKEM768` key exchange) in hekatekey itself, requesting (never requiring) client certificates for mutual TLS; `--tls-client-ca` adds CAs for `tls_client_auth`. Without these flags hekatekey speaks HTTP to a TLS-terminating proxy. See [mtls.md](mtls.md). |
 | Unseal passphrase | `--unseal-passphrase-file <path>`, or `POST /admin/unseal` | See [Sealing](#sealing). |
@@ -19,7 +20,8 @@ database are:
 
 `hekatekey.toml` (in the working directory, or `--config <path>`) holds only
 what cannot live in the database: how to reach PostgreSQL, the optional
-SMTP relay and the optional telemetry export. Any other key is refused, and so is an unknown key inside a
+SMTP relay, how connections to other servers are made, and optional
+telemetry. Any other key is refused, and so is an unknown key inside a
 section.
 
 ```toml
@@ -32,15 +34,105 @@ from = "Hekatekey <auth@example.com>"
 tls = "starttls"                       # "starttls" | "tls" | "none"
 username = "smtp-user"
 password_file = "smtp-password"        # relative to this file
+timeout_seconds = 30                   # default; for a whole send, not only for connecting
 
 [telemetry]                            # optional
 otlp_endpoint = "https://otel.example.com/v1/traces"  # OTLP/HTTP; without it, no trace is exported
 service_name = "hekatekey"             # default
 sample_ratio = 1.0                     # default; 0.0 to 1.0
 metrics_enabled = true                 # default; serves GET /metrics
+
+[outbound]                             # optional; see "Outbound connections"
+trusted_ca_paths = ["corporate-ca.pem", "ca.d"]           # relative to this file
+allowed_private_hosts = ["idp.corp.example", "10.20.0.0/16"]
+proxy_mappings = ['.*\.corp\.example;NO_PROXY', '.*;http://proxy.corp.example:3128']
+allow_plaintext_ldap = false           # default
 ```
 
 The binary also clears libpq's `PG*` variables (`PGHOST`, `PGPASSWORD`, …) at start, so the driver cannot fill in what the URL leaves out: put host, user, password, database and `sslmode` in the URL.
+
+## Outbound connections
+
+Hekatekey connects to other servers for client metadata documents,
+`jwks_uri`, `request_uri`, `sector_identifier_uri`, trusted issuers'
+`jwksUri`, identity providers, LDAP directories, Shared Signals push, CIBA notifications and
+back-channel logout, and also for email, the breached-password check, the
+telemetry collector and PostgreSQL. The `[outbound]` section says how. It is
+read when the process starts, on every instance; it is not a setting, so no
+API can show or change it, and no administrator of a realm or an
+organization can widen it.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `trusted_ca_paths` | `[]` | PEM files, or directories searched with their subdirectories for `.pem`, `.crt` and `.cer` files, holding certificate authorities trusted **besides** the public Web PKI roots. A relative path is relative to `hekatekey.toml`. A path without a certificate stops the start. PKCS#12 and JKS files are not read. |
+| `allowed_private_hosts` | `[]` | Host names (exact, no wildcard), IP addresses and networks in CIDR notation that URLs chosen by other parties may reach although they are not public. |
+| `proxy_mappings` | `[]` | `<host pattern>;<proxy URL>` or `<host pattern>;NO_PROXY`, as Keycloak's `spi-connections-http-client-default-proxy-mappings`. The pattern is a regular expression matched against the whole host name, ignoring case; the first match wins, and a host no pattern matches is reached directly. The proxy URL is `http://` or `https://`, with `user:password@` (percent-encoded) when the proxy asks for it. |
+| `allow_plaintext_ldap` | `false` | Whether an organization's [LDAP directory](ldap.md) may be reached by `ldap://` without StartTLS. The passwords of the people who sign in, and the bind password, then cross the network in the clear. |
+
+The certificate and the host name are always checked; no key turns that
+off. The proxy variables of the environment (`HTTP_PROXY`, `HTTPS_PROXY`,
+`ALL_PROXY`, `NO_PROXY`) are ignored.
+
+What applies to which connection:
+
+| Connection | `trusted_ca_paths` | `proxy_mappings` | Private addresses |
+|---|---|---|---|
+| URLs chosen by other parties (those listed first above, but for LDAP) | yes | yes | refused unless in `allowed_private_hosts`; `https` only, no redirects |
+| LDAP directories | yes | no | refused unless in `allowed_private_hosts`; `ldaps` or StartTLS only, unless `allow_plaintext_ldap`; no referrals |
+| Breached-password check, telemetry collector | yes | yes | allowed: the operator chose the URL |
+| SMTP relay of `[smtp]` | yes | no | allowed |
+| Mail server of an organization | yes | no | refused unless in `allowed_private_hosts` |
+| PostgreSQL | yes, added to the URL's own `sslrootcert`; the URL's `sslmode` decides whether the certificate is checked (`verify-ca`, `verify-full`) | no | allowed |
+
+### Upgrading: the fields that moved here
+
+Six settings were replaced by this section. Their stored values are **not**
+carried over: they are ignored, with a warning in the log that names the
+key to use, and can still be read in the `hekatekey_settings` table until
+the settings are next saved.
+
+| Stored setting, no longer used | Key in `[outbound]` |
+|---|---|
+| `ssf.push.trustedCertificates`, `logout.backchannel.trustedCertificates`, `ciba.notification.trustedCertificates` | `trusted_ca_paths`: write the PEM certificates to files |
+| `ssf.push.allowedPrivateHosts`, `logout.backchannel.allowedPrivateHosts`, `ciba.notification.allowedPrivateHosts` | `allowed_private_hosts` |
+
+**The new keys reach further than the old settings.** A host that was
+allowed for one feature, say back-channel logout, is now open to every URL
+an organization or a client chooses: identity providers, `jwks_uri`,
+`request_uri`, push receivers and the rest. Before you copy a host over,
+check that it is safe to be reached by all of them, and prefer one exact
+host name to a network. The same goes for a certificate authority: it is
+trusted on every connection.
+
+### Private addresses
+
+A direct connection to a URL another party chose resolves the name once,
+checks **every** address it gives, and connects to one of the addresses
+checked. Loopback, private, link-local and every other special-use address,
+IPv4 and IPv6, is refused unless `allowed_private_hosts` has the host name,
+the address, or a network that contains it.
+
+Link-local addresses, the metadata addresses of the cloud providers, and
+unspecified, multicast and reserved addresses are stricter: only an entry
+that is that very address opens them. A host name that resolves to one, or a
+network that contains one (`0.0.0.0/0`, `169.254.0.0/16`), does not.
+
+### Through a proxy
+
+With a proxy, it is the proxy that resolves the name and connects, so
+Hekatekey cannot check the address that is reached. It refuses what it can
+before asking the proxy:
+
+- an IP address in the URL is checked as above;
+- a name that resolves on this machine is checked as above;
+- a name that does not resolve here goes to the proxy, unless it can only be
+  private (a single label, or under `.localhost`, `.local`, `.internal` or
+  `.home.arpa`) and `allowed_private_hosts` does not name it.
+
+The rest is up to the proxy: **a proxy that serves Hekatekey should itself
+refuse private and metadata destinations.** The proxy's own address needs no
+entry in `allowed_private_hosts`, and having one mapped does not let a URL
+reach it.
 
 ## How settings are stored
 
@@ -57,9 +149,12 @@ The binary also clears libpq's `PG*` variables (`PGHOST`, `PGPASSWORD`, …) at 
 - Every server keeps the parsed settings in memory and re-reads them at most
   every **10 seconds**, and immediately after a write it handled itself. A
   change made through one instance reaches the others within that interval.
-- A stored document that no longer parses is an error, never a silent
-  fallback to defaults: requests needing settings answer 500 and
-  `hekatekey serve` refuses to start.
+- A **stored** document may come from another version of Hekatekey. A field
+  this version does not know is ignored, and the log warns once with its
+  path (never its value) until the server restarts; the next time that
+  document is saved, the field is gone. A field it does know with an
+  invalid value is an error, never a silent fallback to defaults: requests
+  needing settings answer 500 and `hekatekey serve` refuses to start.
 
 ## API
 
@@ -89,7 +184,62 @@ normalized: trimmed, without a trailing slash.
 | `signup` | string | `"invite-only"` | global | `open` (anyone may create an account and organization), `first-account-only` (only while no account exists — after `hekatekey init` this means invitation only), `invite-only` (accounts are created only by accepting an invitation). An identity provider on the internet should not let strangers create organizations; opt into `open` deliberately. |
 | `mailer` | string | `"log"` | global | `log` writes each email to the log (recipient redacted at `info`, full body only at `debug`); `none` drops them. Neither delivers. With an `[smtp]` section in `hekatekey.toml`, email goes through that relay and this setting is not used; without one, the server warns at start. A host can also plug in a provider through the library (`HekatekeyState::with_mailer`). |
 | `secureCookies` | bool | `false` | global | Add `Secure` to the session cookie. Turn on whenever the server is reached over HTTPS. |
-| `sessionTtlHours` | integer 1–8760 | `168` | global, **organization** | Lifetime of a sign-in session in that organization. |
+| `sessionTtlHours` | integer 1–8760 | `168` | global | Lifetime of a sign-in session. An organization has `sessions.maxSeconds` instead. |
+| `sessionIdleTimeoutSeconds` | integer 60–31536000 or `null` | `null` | global | A session unused this long ends. `null`: only its lifetime ends it. An organization has `sessions.idleSeconds`. |
+| `userLinkTtlSeconds` | integer 60–86400 | `3600` | **organization** only | How long the link of a password reset asked for on the organization's own pages is good. On the deployment's pages, the shortest among the account's organizations. |
+| `adminLinkTtlSeconds` | integer 60–86400 | `3600` | **organization** only | The same for one an administrator sent (`execute-actions-email`, whose `lifespan` wins). |
+| `loginWithEmailAllowed` | bool | `true` | **organization** only | Whether members may sign in to this organization with their email besides their user name. `false`: the user name only (a member who was never given one keeps signing in with the email, which is then the user name). Only where the organization is known: its realm endpoints and its own clients. Also changed by the realm's Admin API. |
+| `registrationEmailAsUsername` | bool | `false` | **organization** only | The realm Admin and Account APIs take the email as the user name: a `username` sent is not used, and a user without an email is refused. The name changes only together with the email of the account itself, so not for an account the organization did not create or shares with another one. |
+
+#### Session lifetimes of an organization
+
+`sessions` in an organization's settings; the realm's Admin API changes the
+same values under Keycloak's names. All are seconds, from 1 to 315360000 (ten
+years), and what is absent follows the deployment.
+
+| Field | Keycloak | Meaning |
+|---|---|---|
+| `idleSeconds` | `ssoSessionIdleTimeout` | A session unused this long ends. |
+| `maxSeconds` | `ssoSessionMaxLifespan` | A session ends this long after the sign-in. |
+| `rememberMe` | `rememberMe` | `true`: the sign-in page asks, and a session not to be remembered ends with the browser window. `false`: all do. Absent: nobody is asked and the cookie stays as long as the session. |
+| `rememberMeIdleSeconds`, `rememberMeMaxSeconds` | `ssoSessionIdleTimeoutRememberMe`, `ssoSessionMaxLifespanRememberMe` | Those of a remembered session, when longer. |
+| `clientIdleSeconds`, `clientMaxSeconds` | `clientSessionIdleTimeout`, `clientSessionMaxLifespan` | Refresh tokens in a session. `0`: as the session's, which is also what they are when only the session's is set. |
+| `offlineIdleSeconds` | `offlineSessionIdleTimeout` | An `offline_access` token unused this long ends. |
+| `offlineMaxEnabled`, `offlineMaxSeconds` | `offlineSessionMaxLifespanEnabled`, `offlineSessionMaxLifespan` | Its lifetime. `false`: none, which here is ten years. |
+| `clientOfflineIdleSeconds`, `clientOfflineMaxSeconds` | `clientOfflineSessionIdleTimeout`, `clientOfflineSessionMaxLifespan` | Those of one client's offline access, within the above. |
+
+The deployment's refresh tokens have `tokens.refreshIdleTimeoutSeconds` and
+`tokens.refreshAbsoluteLifetimeSeconds`, offline or not. A client can have
+lifetimes of its own: `lifetimes` in its policy (`accessTokenSeconds`,
+`sessionIdleSeconds`, `sessionMaxSeconds`, `offlineSessionIdleSeconds`,
+`offlineSessionMaxSeconds`), or Keycloak's `access.token.lifespan` and
+`client.session.*` attributes, where `-1` or `0` sets none and an
+`access.token.lifespan` of `-1` is the longest the deployment gives. Its session
+limits cannot be set above its realm's; its access tokens may last longer than
+its realm's, never longer than the deployment's. No access token nor online
+refresh token outlives its session.
+
+Using a session is stored at most every 5 minutes or tenth of its idle limit,
+whichever is shorter, so one can end that much before the limit. A shorter limit
+holds at once for sessions and refresh tokens that are already running, and a
+session that was to be remembered ends when its organization stops allowing it.
+A longer one is for the next sign-in.
+
+A session that runs out tells no client: that is no logout. Signing out of it, or
+signing in again in its place, still reaches the clients it signed the user in to.
+
+A session that enters another organization counts that organization's lifetime
+from when the person signed in: once it is over, they sign in again.
+
+Over the Admin API a value equal to the deployment's is not stored as the
+organization's own (a representation read and written back would otherwise fix
+all of them), so it follows the deployment when that changes. Set it here to fix
+it.
+
+A sign-in that names no organization (`POST /auth/login`, passkeys, a client
+of every organization outside a realm) takes the email only: user names belong
+to one organization. An account without an email signs in only where its
+organization is known.
 
 ### Brute-force protection
 
@@ -98,13 +248,35 @@ normalized: trimmed, without a trailing slash.
 | `lockout.maxFailures` | integer 1–100 | `5` | global | Failed sign-ins (password or second factor) within the window that lock the account. A locked account answers exactly like a wrong password. |
 | `lockout.windowSeconds` | integer 60–86400 | `1800` | global | How far back failures are counted. |
 | `lockout.lockSeconds` | integer 60–86400 | `900` | global | How long a lock lasts. |
-| `rateLimit.maxRequests` | integer 1–100000 | `30` | global | Requests per client address per window on each sign-in endpoint (sign-up, login, MFA verification, unseal). Over the limit: 429 with `Retry-After`. If the limiter's storage fails, requests are refused (503), never let through. |
-| `rateLimit.windowSeconds` | integer 1–86400 | `300` | global | The window. The same limit applies to `POST /auth/password/forgot`. |
+| `rateLimit.maxRequests` | integer 1–100000 | `30` | global | Requests per client address per window on each sign-in endpoint (sign-up, login, MFA verification, password change and reset, unseal), and, for the password grant, per user name of each confidential client or per address of a public one. Over the limit: 429 with `Retry-After`. If the limiter's storage fails, requests are refused (503), never let through. |
+| `rateLimit.windowSeconds` | integer 1–86400 | `300` | global | The window. The same limit applies to `POST /auth/password/forgot`. One reset link is good for 10 tries. |
+| `passwordGrantRateLimit.maxRequests` / `.windowSeconds` | integers 1–1000000 / 1–86400 | `600` / `60` | global | Password grants of one confidential client per window, whoever they are for. Over it, or over `rateLimit` for one user name: 429 `temporarily_unavailable` with `Retry-After`. |
 | `trustedProxies` | list of CIDR / addresses | `[]` | global | This deployment's own reverse proxies. Empty: the TCP peer address is always the client. When the peer is in this list, `X-Forwarded-For` is read from the right, skipping trusted hops; the first untrusted entry is the client. Never list networks untrusted parties can connect from. |
 
-Lockout and rate limiting are deliberately global: an account can belong to
-several organizations, and the weakest organization's policy must not
-decide for all of them.
+An organization can have its own rule: `bruteForce` in its settings, set with
+the realm's Admin API or by a platform operator. Failures at
+the organization are then counted apart, under its rule, and lock the account
+there only. The organization's administrators see and clear that count. An
+account of several organizations is also under `lockout`, counted over all of
+them, and a sign-in needs both to allow it; one of a single organization is
+under that organization's rule only. A sign-in that names no organization is
+checked at the one it lands in. Rate limiting is global.
+
+Requests for the same account are checked one after the other within a server
+process, so `failureFactor` is exact there; with several, each of the others
+may check one more password at the same time.
+
+| `bruteForce` field | Keycloak | Default | Meaning |
+|---|---|---|---|
+| `protected` | `bruteForceProtected` | `true` | `false`: failures are not counted. |
+| `failureFactor` | same | `30` | Failures that start a lock. |
+| `strategy` | `bruteForceStrategy` | `MULTIPLE` | `MULTIPLE`: the wait grows each time the failures reach a multiple of `failureFactor`. `LINEAR`: at each failure from there on. |
+| `waitIncrementSeconds` | same | `60` | How much it grows by. |
+| `maxFailureWaitSeconds` | same | `900` | The longest wait. |
+| `maxDeltaTimeSeconds` | same | `43200` | Without failures for this long, they are forgotten. |
+| `quickLoginCheckMilliseconds`, `minimumQuickLoginWaitSeconds` | `quickLoginCheckMilliSeconds`, `minimumQuickLoginWaitSeconds` | `1000`, `60` | Two failures closer than the first lock the account for the second. `0`: not checked. |
+| `permanentLockout`, `maxTemporaryLockouts` | same | `false`, `0` | Lock for good, after so many temporary locks. An administrator ends it (`attack-detection`); a new password does not. |
+| `maxSecondaryAuthFailures` | same | `0` | Wrong second factors that lock for good. `0`: they count as any failure. |
 
 ### Password policy
 
@@ -118,6 +290,128 @@ APIs. Imported hashes are kept as they are.
 | `passwordPolicy.maxLength` | integer 64–1024 | `128` | global | Maximum length, in characters. |
 | `passwordPolicy.blockCommonPasswords` | boolean | `true` | global | Refuse passwords of the built-in list of common breached ones. |
 | `passwordPolicy.hibpCheckEnabled` | boolean | `false` | global | Also ask the Have I Been Pwned range API, which sees only the first five characters of the password's SHA-1. |
+
+An organization adds rules with `passwordPolicy` in its settings, Keycloak's
+policy string (`length(12) and digits(1) and notUsername`), set with the
+realm's Admin API or by a platform operator. The deployment's policy always
+applies, then the rules of every organization the account belongs to. Someone
+signing up with a new organization has the deployment's only.
+
+| Rule | Meaning |
+|---|---|
+| `length(n)`, `maxLength(n)` | Number of characters. |
+| `digits(n)`, `lowerCase(n)`, `upperCase(n)`, `specialChars(n)` | At least so many of each. |
+| `notUsername`, `notContainsUsername`, `notEmail` | Compared without regard to case. |
+| `regexPattern(p)` | The whole password matches. No look-around or back-references. |
+| `passwordHistory(n)` | Not the current password nor the ones before it, `n` in all, up to 24. |
+| `passwordAge(days)` | Not a password set in the last days, up to 24 of them. |
+| `forceExpiredPasswordChange(days)` | An older password is changed at the next authorization request, by someone who used it less than `maxAuthAge` ago; otherwise they sign in again first. A session started through an identity provider or with a passkey is not affected. |
+| `maxAuthAge(seconds)` | How recent the sign-in must be to change the password on the hosted page. `300` if not said. |
+| `passwordBlacklist(file)` | The built-in list of common passwords. The file is not read. |
+| `hashAlgorithm`, `hashIterations`, `recoveryCodesWarningThreshold` | Accepted, without effect. |
+
+Earlier passwords are kept, hashed, only while a rule looks back at them.
+
+Rules no password can meet together with the deployment's policy or with
+another organization that has members in common are stored, and reported in the
+`Hekatekey-Without-Effect` header and the log.
+
+### Pages of an organization
+
+`securityHeaders` in the organization settings replaces headers of the
+organization's hosted pages. It is Keycloak's `browserSecurityHeaders`, which
+the Admin API reads and writes; there, a header left out stays as it is. In
+the settings, a header left out is the deployment's. An empty one is not sent.
+
+| Field | Header | Deployment's |
+|---|---|---|
+| `xFrameOptions` | `X-Frame-Options`: `DENY` or `SAMEORIGIN` | `DENY` |
+| `contentSecurityPolicy` | `Content-Security-Policy` | `frame-ancestors 'none'` |
+| `contentSecurityPolicyReportOnly` | `Content-Security-Policy-Report-Only` | not sent |
+| `xContentTypeOptions` | `X-Content-Type-Options` | `nosniff` |
+| `xRobotsTag` | `X-Robots-Tag` | not sent |
+| `strictTransportSecurity` | `Strict-Transport-Security` | not sent |
+| `referrerPolicy` | `Referrer-Policy` | `no-referrer` |
+
+`contentSecurityPolicy` decides with `frame-ancestors` who may put a page in a
+frame. Its other directives are sent as a second policy next to the page's own
+(`default-src 'self'; script-src 'none'; …`), so they can forbid more, never
+allow more. They do not stop a page's own script or frames: the pages that
+answer an application with a form or sign out of applications in frames get
+these added to the policy. To let another origin frame the sign-in page, name
+it in `frame-ancestors` and empty `xFrameOptions`. `xFrameOptions` alone lets
+nobody in, because browsers follow `frame-ancestors`; the
+`Hekatekey-Without-Effect` header then names it.
+
+`xContentTypeOptions`, `xRobotsTag`, `strictTransportSecurity` and
+`referrerPolicy` are also on every other answer under the organization's
+`/realms/{slug}`. The console and the SAML pages that post by themselves keep
+their own headers.
+
+`languages` in the organization settings (Keycloak's
+`internationalizationEnabled`, `supportedLocales`, `defaultLocale`) says which
+languages the pages under `/realms/{slug}` come in:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | `false`: English only. |
+| `supported` | `["en", "pt-BR"]` | Language tags. The pages are written in English and Portuguese; other tags are kept without effect. |
+| `default` | none | For a browser that asks for none of them; without it, English. |
+
+Outside the realm's URLs a page follows the browser. Emails are in English.
+
+### Mail of an organization
+
+An organization can send as itself, through its own mail server: its realm's
+`smtpServer`, written by a platform operator at `PUT /admin/realms/{slug}`.
+Invitations, password reset links and approval requests then go through it;
+without one, through the deployment's (`[smtp]` or `mailer`).
+
+| Member | Meaning |
+|---|---|
+| `host`, `port` | The server. Without `port`: 465 with `ssl`, else 25. |
+| `ssl`, `starttls` | TLS from the first byte, or required before anything is sent. Neither: in clear. |
+| `auth`, `user`, `password` | Sign in with a user name and a password. Without `auth: true` the other two are not kept. |
+| `from`, `fromDisplayName` | The sender (`from` is required). |
+| `replyTo`, `replyToDisplayName` | Where answers go. |
+| `envelopeFrom` | The return path, when it is not `from`; `<>` for none. |
+| `timeout` | Milliseconds, 1 to 60000 (default 30000), for the whole send: finding the server, connecting, and its answer to the message. |
+
+- The password is sealed (see [Sealing](#sealing)) and reads as `**********`.
+  Written back, that keeps it, unless `host`, `port`, `user`, `ssl` or
+  `starttls` changes: then the password has to be written again.
+- Other members (`authType: token`, `connectionTimeout`, …) are refused or
+  named in the `Hekatekey-Without-Effect` header.
+- The server is reached like any URL other parties choose: a private address
+  has to be in `allowed_private_hosts`. A server that cannot be used is an
+  error in the log; the mail is not sent through the deployment's instead.
+- A password reset link opens the account in every organization it belongs to.
+  For an account of several organizations, or of a platform operator, it goes
+  through the deployment's server, never through one of theirs.
+- An account gets up to three password reset emails an hour. One the mail server
+  did not take counts too, unless the server could not even be looked for: a
+  forbidden address, a name that does not resolve.
+- A new password is written to the audit log as the change
+  `smtpServer.password`, without its value.
+
+### Upgrading: the mail server, headers and languages of a realm
+
+Before migration `0023_realm_mail` a realm kept its `smtpServer`,
+`browserSecurityHeaders`, `internationalizationEnabled`, `supportedLocales`
+and `defaultLocale` without acting on them. The migration settles what is
+there, with a warning in the log for each realm:
+
+- **`smtpServer` is forgotten**, because until then every administrator of the
+  realm could write it. A platform operator writes it again. If it had a
+  password, change that password at the mail server too: it was stored in clear,
+  and backups of the database still have it.
+- **`browserSecurityHeaders` is forgotten** for the same reason. The warning
+  has the values, for a platform operator to write again those that are wanted.
+- **Languages take effect**: they become `languages` in the organization's
+  settings, unless it has these already. The warning has the values. What a
+  write would refuse is left out, and named with the reason.
+- `internationalizationEnabled: false` alone is not carried over: a realm that
+  was read and written back had it without anyone asking for it.
 
 ### Passkeys (WebAuthn)
 
@@ -149,8 +443,8 @@ APIs. Imported hashes are kept as they are.
 | `issuer` | URL or `null` | `null` (→ `publicUrl`) | global | `iss` of every token and the base of every URL in the metadata document: the absolute URL this server's API is reached at, including any path prefix. It must be `https` (plain `http` only on a loopback host, for development) and have no query or fragment: every endpoint URL the metadata publishes is built from it (RFC 8414 §2, RFC 7009 §2). The same applies to `publicUrl` when it stands in for a missing `issuer`. With neither `issuer` nor `publicUrl` the token routes answer 404. When it has a path (`https://id.example.com/tenant`), the RFC 8414 metadata is also served at `/.well-known/oauth-authorization-server/tenant`. |
 | `tokens.audience` | string or `null` | `null` (→ issuer) | global | `aud` of every access token. |
 | `tokens.accessTokenTtlSeconds` | integer 60–3600 | `600` | global, **organization** (`accessTokenTtlSeconds`) | Access-token lifetime. An organization may shorten it, never lengthen it: a longer override is capped at the global value, because signing keys are retired on the global lifetime's schedule. |
-| `tokens.refreshIdleTimeoutSeconds` | integer 300–31536000 | `1209600` (14 days) | global | A refresh token unused this long expires. |
-| `tokens.refreshAbsoluteLifetimeSeconds` | integer ≥ idle timeout, ≤ 31536000 | `2592000` (30 days) | global | Hard limit of a refresh-token family; never past the session it came from. |
+| `tokens.refreshIdleTimeoutSeconds` | integer 300–31536000 | `1209600` (14 days) | global, **organization** (`sessions`) | A refresh token unused this long expires. |
+| `tokens.refreshAbsoluteLifetimeSeconds` | integer ≥ idle timeout, ≤ 31536000 | `2592000` (30 days) | global, **organization** (`sessions`) | Hard limit of a refresh-token family; never past the session it came from. |
 | `tokens.signingAlgorithm` | string | `"ML-DSA-65"` | global, **organization** (`signingAlgorithm`) | `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the algorithm access tokens are signed with. A key for each always exists and is published in the JWKS (the organization's active key is listed first). On an organization, setting `signingAlgorithm` also sets its default for signed responses unless `responseSigningAlgorithm` is set; through the Keycloak Admin API it is exposed as the realm's `defaultSignatureAlgorithm`. |
 | `tokens.responseSigningAlgorithm` | string | `"ML-DSA-65"` | global, **organization** (`responseSigningAlgorithm`) | Same values: the algorithm of ID tokens, JARM responses, back-channel logout tokens and JWT introspection responses for a client that registered none, and what a newly registered client gets as `id_token_signed_response_alg`. On an organization, omitting it follows the organization's `signingAlgorithm` when set, otherwise the global value. A client whose library cannot verify ML-DSA registers `ES256`, `PS256` or `RS256` (OpenID Connect Registration and RFC 9701 name RS256 as the default; Hekatekey deliberately does not). FAPI 2.0 clients always get PS256 or ES256. |
 | `tokens.keyRetireGraceSeconds` | integer 0–86400 | `90` | global | How much longer than the access-token lifetime a rotated-out key stays in the JWKS. A safe floor (lifetime + key cache + clock leeway) always applies. A rotation publishes the new key before it signs: see [Rotating signing keys](#rotating-signing-keys). |
@@ -220,12 +514,60 @@ Each change is an audit event of the administrator's organization:
 steps in a row; Service Providers refuse sign-ins until they have the new
 certificate.
 
+A realm imported from Keycloak with `--unseal-passphrase-file` has a key of its
+own, and the steps above do not change what it signs with. Its metadata has the
+certificate of that key first and the deployment's after it. When every Service
+Provider of the organization trusts the deployment's certificate, an owner or
+administrator gives the imported key up with
+`DELETE /organizations/current/saml/signing-key`; `GET` shows its certificate.
+
 In the other direction, a SAML identity provider of an organization
 (`/organizations/current/saml/providers`) has a list of certificates,
 `x509CertsPem`, at most ten, and a response signed by any of them is accepted.
 Importing `metadataXml` keeps every certificate marked for signing or not marked
-at all. The metadata is not read again by itself: import it again when the
-identity provider publishes a new certificate.
+at all, and is read once.
+
+With `metadataUrl` in its place, the server reads the metadata itself, over
+HTTPS and under the rules of [outbound connections](#private-addresses), and
+again when the document's `cacheDuration` says so (between five minutes and a
+day; an hour without it), and in any case five minutes before its
+`validUntil`. Being served by that address does not make a new
+certificate or a new sign-on URL trusted: either is taken only from a document
+signed by a certificate the provider already uses, or by
+`metadataCertificatePem` when there is one. Any other change is left out and
+recorded as `saml_metadata_refused`. Once a document was signed that way, an
+unsigned one is not taken at all, not even its `validUntil`. After checking it, an administrator takes
+it with `POST /organizations/current/saml/providers/{id}/metadata`. Once the
+document's `validUntil` has passed and no newer one could be read, nobody signs
+in through the provider.
+
+Register this server at the provider with the document at
+`/saml/{organization}/metadata?alias={alias}`. The organization can be named by
+its id or its slug in any of these URLs, but the entity id and the assertion
+consumer URL in the metadata and in requests always have the id,
+`/saml/{id}/metadata` and `/saml/{id}/{alias}/acs`, so that they stay the same
+when the slug changes. A provider that knew the organization by its slug must be
+given the new names.
+
+When the application asks for a new sign-in (`prompt=login`, `max_age`, a
+service provider's `ForceAuthn`), the request to the provider has `ForceAuthn`,
+and an answer with an older `AuthnInstant` is refused. `auth_time` is that
+`AuthnInstant`; an assertion without one is refused. The session here lasts from
+now on, however old the sign-in at the provider is. The provider's `NameID` is
+taken as an email only when its format is `emailAddress`. An account that is
+locked here does not come in through the provider.
+
+An alias is one provider's, OpenID Connect or SAML. Where an earlier version
+allowed the same alias for both, the upgrade warns in the log, and the sign-in
+page answers `409` for it until one is disabled or deleted.
+
+What the provider may do beyond that is off until turned on:
+
+| Field | Meaning |
+|---|---|
+| `linkByEmail` | Sign in to the member who has the email the provider asserts. SAML does not say whether an email was verified. A platform operator's account is never linked by email. |
+| `allowIdpInitiated` | Accept a response to no request of this server, as from an application portal. Without it, a response is accepted only in the browser that started the sign-in. |
+| `groupMappings` | Pairs of `value`, a group the provider names, and `groupId`, a group here. Each sign-in puts the user in the mapped groups that are asserted and takes them out of the others. No other group is touched or made, and a group with a role that administers the realm cannot be mapped. |
 
 ### DPoP (sender-constrained tokens)
 
@@ -287,8 +629,8 @@ agent asking a person to approve a payment with the three together.
 | Field | Type | Default | Scope | Meaning |
 |---|---|---|---|---|
 | `deviceAuthorization.enabled` | bool | `true` | global | Offer the device grant: `POST /oauth/device_authorization`, the `/device` page, and the grant type in metadata (`device_authorization_endpoint`) and registration. Only clients registered for `urn:ietf:params:oauth:grant-type:device_code` use it. |
-| `deviceAuthorization.codeTtlSeconds` | integer 60–3600 | `600` | global | Lifetime of a device code and its user code. |
-| `deviceAuthorization.intervalSeconds` | integer 1–60 | `5` | global | Seconds a device waits between polls; polling faster answers `slow_down` and adds 5 seconds for good. |
+| `deviceAuthorization.codeTtlSeconds` | integer 60–3600 | `600` | global, **organization** (`deviceCodeTtlSeconds`) | Lifetime of a device code and its user code. |
+| `deviceAuthorization.intervalSeconds` | integer 1–60 | `5` | global, **organization** (`deviceIntervalSeconds`) | Seconds a device waits between polls; polling faster answers `slow_down` and adds 5 seconds for good. |
 | `deviceAuthorization.userCodeRateLimit.maxRequests` / `.windowSeconds` | integers 1–1000 / 1–86400 | `10` / `300` | global | Codes one client address may submit on `/device` per window (found or not); over it, 429. User codes are 8 characters of `BCDFGHJKLMNPQRSTVWXZ` (34.5 bits); with this limit, guessing a live one is infeasible (RFC 8628 §5.1). |
 | `ciba.enabled` | bool | `false` | global | Offer CIBA: `POST /oauth/bc-authorize`, the `/approve/{id}` page, the inbox (`GET /auth/approvals`, `POST /auth/approvals/{id}`), and the grant type and `backchannel_*` metadata. Off by default: it lets clients make this server contact users. |
 | `ciba.defaultExpirySeconds` | integer 30–3600 | `300` | global | Lifetime of a request without `requested_expiry`. |
@@ -296,8 +638,6 @@ agent asking a person to approve a payment with the three together.
 | `ciba.intervalSeconds` | integer 1–60 | `5` | global | `interval` for poll and ping clients. |
 | `ciba.notifyByEmail` | bool | `true` | global | Email the user a link to the approval page (through the mailer, like password resets). A host plugs in other notifiers — a push to its own app — with `HekatekeyState::with_approval_notifier`; the inbox API works either way. |
 | `ciba.notification.timeoutMs` | integer 100–30000 | `5000` | global | Timeout of a ping or push callback to a client. Callbacks go only to the `https` endpoint the client registered, with its certificate verified, never follow redirects and never reach a private or special-use address unless its host is allowed below. |
-| `ciba.notification.allowedPrivateHosts` | list of host names | `[]` | global | Notification endpoint hosts (exact, lower case) allowed to resolve to private, loopback or other special-use addresses — clients inside the deployment's own network. Empty: none. |
-| `ciba.notification.trustedCertificates` | list of PEM certificates | `[]` | global | Certificate authorities notification endpoints may chain to besides the public Web PKI. |
 | `authorizationDetails.types` | list | `[]` | global | The `authorization_details` types every organization accepts (see below). Advertised as `authorization_details_types_supported`. |
 
 Organizations add their own types with `authorizationDetailsTypes` in their
@@ -329,14 +669,14 @@ the client did not register (when it registered
 
 | Field | Type | Default | Scope | Meaning |
 |---|---|---|---|---|
-| `oauth.authorizationCodeTtlSeconds` | integer 10–600 | `60` | global | Lifetime of an authorization code. Codes are single-use; a second presentation revokes everything the first one produced. |
-| `oauth.interactionTtlSeconds` | integer 60–3600 | `900` | global | How long a sign-in started at `/oauth/authorize` may take (login, second factor, organization choice, consent). |
+| `oauth.authorizationCodeTtlSeconds` | integer 10–600 | `60` | global, **organization** (`authorizationCodeTtlSeconds`) | Lifetime of an authorization code. Codes are single-use; a second presentation revokes everything the first one produced. |
+| `oauth.interactionTtlSeconds` | integer 60–3600 | `900` | global, **organization** (`interactionTtlSeconds`) | How long a sign-in started at `/oauth/authorize` may take (login, second factor, organization choice, consent). |
 | `oauth.idTokenTtlSeconds` | integer 60–86400 | `3600` | global | Lifetime of an ID token. |
 | `oauth.pushedRequestTtlSeconds` | integer 10–599 | `60` | global | Lifetime of a pushed authorization request's `request_uri` (`expires_in` of `POST /oauth/par`, RFC 9126). It only has to cover the redirect to `/oauth/authorize`: once the browser arrives, the sign-in has `oauth.interactionTtlSeconds`. A `request_uri` authorizes once. |
 | `oauth.requirePushedAuthorizationRequests` | boolean | `false` | global | Refuse every authorization request that does not come through `POST /oauth/par` (published as `require_pushed_authorization_requests`). A client can require it for itself with the `require_pushed_authorization_requests` metadata. |
 | `oauth.allowLoopbackHttpRedirects` | boolean | `false` | global | **Development only.** Web clients may receive authorization responses at the `http` redirect URIs on a loopback host (`localhost`, `127.0.0.1`, `[::1]`) that registration accepts — an application running on the developer's machine. Off, plain `http` is used only for a native app's loopback redirect (RFC 9700 §2.6, RFC 8252 §7.3). Never enable it on a server other machines reach. |
 | `theme` | object | `{}` | global, **organization** | The hosted pages' look: name, logos, colors, font, layout, footer links, text overrides. An organization's theme is laid over the global one field by field. See [ui-customization.md](ui-customization.md). |
-| `customDomain` | host name or `null` | `null` | **organization** only | Requests whose `Host` is this name are this organization's: its theme, and its organization preselected at sign-in (as if the request named `organization`). TLS and routing for the name are the reverse proxy's job, and the proxy must pass the original `Host`. The issuer does not change. |
+| `customDomain` | host name or `null` | `null` | **organization** only | Requests whose `Host` is this name are this organization's: its theme, and its organization preselected at sign-in (as if the request named `organization`). TLS and routing for the name are the reverse proxy's job, and the proxy must pass the original `Host`. The issuer does not change. A name is one organization's; see [below](#a-custom-domain-several-organizations-have) for a database that had it twice. |
 
 What only the provider decides about a client — never the client itself,
 so dynamic registration cannot set it — is the **client policy**, managed
@@ -356,6 +696,23 @@ Resources (RFC 8707 resource indicators, which become the access token's
 `aud`) are registered globally by operators (`/admin/resources`) or per
 organization by its owners and admins (`/organizations/current/resources`).
 
+### A custom domain several organizations have
+
+A write that gives an organization the `customDomain` of another is answered
+with 400, also when both are written at the same time. Names are compared as
+the `Host` header is: without the port and the final dot, in any case.
+
+Before migration `0024_custom_domains` two writes at the same time could leave
+one name in two organizations. The migration does not choose between them and
+changes no settings: it logs a warning with the name and the organizations.
+Until an operator removes it from all but one,
+
+- a request on that name is no organization's, as on a name nobody has;
+- these organizations' other settings can be changed as before, and nobody
+  else can take the name.
+
+The one that is left then has it, without a restart.
+
 ### Logout
 
 OpenID Connect RP-Initiated, Front-Channel and Back-Channel Logout (see
@@ -370,11 +727,10 @@ Global only.
 | `logout.backchannel.timeoutMs` | integer 100–60000 | `5000` | Timeout of one back-channel logout request, response included. |
 | `logout.backchannel.maxAttempts` | integer 1–50 | `5` | Attempts per logout (exponential backoff from 2 s) when the RP does not answer, or answers 5xx or 429. A 400, or any other status, is final. |
 | `logout.backchannel.tokenTtlSeconds` | integer 30–600 | `120` | Lifetime of a Logout Token (signed anew at each attempt). |
-| `logout.backchannel.trustedCertificates` | list of PEM certificates | `[]` | Certificate authorities RPs' logout endpoints may chain to, besides the public Web PKI. The certificate is always verified. |
-| `logout.backchannel.allowedPrivateHosts` | list of host names | `[]` | Logout endpoint hosts (exact, lower case) allowed to resolve to private, loopback, link-local or other special-use addresses. Empty: none is. |
 
-Back-channel logout requests are sent over `https` only, never through a
-proxy, never following redirects. Every instance runs the delivery worker;
+Back-channel logout requests are sent over `https` only, never following
+redirects, to the hosts [Outbound connections](#outbound-connections)
+allows. Every instance runs the delivery worker;
 a session ended through any instance is noticed within two seconds.
 
 ### Scopes
@@ -434,7 +790,7 @@ Organization document fields for clients:
 | `registrationPolicy` | string | Overrides `clients.registration.policy` for registrations into this organization. |
 | `metadataDocumentAllowedDomains`, `metadataDocumentDeniedDomains` | lists | Replace the global lists when this organization is involved. |
 | `authorizationDetailsTypes` | list | RFC 9396 types this organization accepts besides the global ones (same shape as `authorizationDetails.types`). |
-| `jwtBearerIssuers` | list | Issuers whose JWT authorization grants (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, RFC 7523) this organization's clients may exchange for a member's access token. Each entry: `issuer` (the exact `iss`), exactly one of `jwks` (a JWK Set) and `jwksUri` (https), `algorithms` (default: every asymmetric one), `linkByEmail` (default `true`: an unknown `sub` is linked to the active member with the assertion's `email` when `email_verified` is `true`), `allowedClients` (default: any client of the organization registered for the grant), `idJag` (default `true`: accept Identity Assertion JWT Authorization Grants, `typ: oauth-id-jag+jwt`, which must name the presenting client). |
+| `jwtBearerIssuers` | list | Issuers whose JWT authorization grants (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, RFC 7523) this organization's clients may exchange for a member's access token. Each entry: `issuer` (the exact `iss`), exactly one of `jwks` (a JWK Set) and `jwksUri` (https), `algorithms` (default: every asymmetric one), `linkByEmail` (default `true`: an unknown `sub` is linked to the active member with the assertion's `email` when `email_verified` is `true`; a platform operator is never linked nor signed in, and a locked account gets no token), `allowedClients` (default: any client of the organization registered for the grant), `idJag` (default `true`: accept Identity Assertion JWT Authorization Grants, `typ: oauth-id-jag+jwt`, which must name the presenting client). |
 
 Clients also register, for the grants above: `grant_types` with
 `urn:ietf:params:oauth:grant-type:device_code` (a device client needs no
@@ -452,11 +808,9 @@ ask for. A pairwise poll or ping CIBA client without redirect URIs needs a
 
 Every URL a client supplies (metadata documents, `jwks_uri`, `request_uri`,
 `sector_identifier_uri`, trusted issuers' `jwksUri`) is fetched over `https`
-only, never through a proxy, never following redirects, and never to a
-special-use address (loopback, private, link-local and cloud-metadata
-addresses, IPv4 and IPv6): the name is resolved once, every address checked,
-and the connection made to a checked address. There is no setting that
-relaxes this.
+only, never following redirects, and never to a loopback, private,
+link-local or cloud-metadata address unless the operator allows it in
+`hekatekey.toml`: see [Outbound connections](#outbound-connections).
 
 ### SCIM provisioning
 
@@ -489,8 +843,6 @@ overrides.
 | `ssf.maxStreamsPerReceiver` | integer 1–100 | `5` | Streams one receiver credential may hold; one more answers 409. |
 | `ssf.push.timeoutMs` | integer 100–60000 | `10000` | Timeout of one push attempt, response included. |
 | `ssf.push.maxAttempts` | integer 1–100 | `10` | Attempts per SET (exponential backoff from 2 s, up to 10 min between attempts) before it is given up. |
-| `ssf.push.trustedCertificates` | list of PEM certificates | `[]` | Certificate authorities push receivers' certificates may chain to, besides the public Web PKI. The certificate is always verified; this only adds trust anchors. |
-| `ssf.push.allowedPrivateHosts` | list of host names | `[]` | Push endpoint hosts (exact, lower case) allowed to resolve to private, loopback, link-local or other special-use addresses. Empty: none is — a receiver cannot point the transmitter at this deployment's own network. |
 | `ssf.poll.maxEvents` | integer 1–1000 | `100` | Most SETs one poll returns, whatever `maxEvents` asks. |
 | `ssf.poll.maxWaitSeconds` | integer 0–60 | `20` | How long a poll with `"returnImmediately": false` waits for a SET before answering empty. |
 
@@ -538,7 +890,7 @@ Owners and admins set, per API key, with
 
 - A KMS or Vault key provider, or the hybrid ML-KEM-768 one.
 - Rotating the root key or changing the unseal passphrase.
-- Per-organization lockout, password policy or MFA enforcement.
+- Per-organization MFA enforcement.
 - Encrypted request objects, ID tokens or UserInfo responses (JWE).
 
 ## Resources (RFC 8707)

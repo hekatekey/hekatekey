@@ -9,13 +9,13 @@ a row updates it and the counts here.
 
 | Area | Rows | Implemented | Different | Partial | Missing | Open P0 | Open P1 | Open P2 |
 |---|---|---|---|---|---|---|---|---|
-| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 56 | 30 | 63 | 73 | 4 | 46 | 86 |
-| [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 27 | 6 | 101 | 88 | 33 | 86 | 70 |
-| [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 5 | 17 | 49 | 106 | 40 | 79 | 36 |
-| [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 9 | 17 | 43 | 115 | 45 | 52 | 61 |
-| [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 8 | 12 | 22 | 81 | 25 | 46 | 32 |
-| [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 191 | 11 | 38 | 68 | 74 | 5 | 84 | 53 |
-| **Total** | 1119 | 116 | 120 | 346 | 537 | 152 | 393 | 338 |
+| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 61 | 28 | 63 | 70 | 3 | 44 | 86 |
+| [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 30 | 7 | 101 | 84 | 31 | 83 | 71 |
+| [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 17 | 16 | 51 | 93 | 36 | 75 | 33 |
+| [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 20 | 18 | 57 | 89 | 28 | 48 | 70 |
+| [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 12 | 12 | 20 | 79 | 25 | 43 | 31 |
+| [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 191 | 13 | 38 | 71 | 69 | 3 | 82 | 55 |
+| **Total** | 1119 | 153 | 119 | 363 | 484 | 126 | 375 | 346 |
 
 A row is a feature or a tight group of them, so the counts measure work and not
 a percentage of Keycloak. A feature that two areas touch (service accounts,
@@ -64,15 +64,15 @@ P2 rows have no issue of their own; [#26](https://github.com/hekatekey/hekatekey
   `signingAlgorithm` / `responseSigningAlgorithm` (or the Keycloak realm's
   `defaultSignatureAlgorithm`) switches one realm while other realms keep
   ML-DSA-65.
-- OAuth 2.1: no implicit, no password grant, no `plain` PKCE, no wildcard
-  redirect URIs.
+- OAuth 2.1: no implicit, no `plain` PKCE, no wildcard redirect URIs, and the
+  password grant only for a realm client an administrator enables it for.
 
 ## RFCs and specifications
 
 | Spec | Requirement | Hekatekey status | Evidence | Gap level | Pri | Effort |
 |---|---|---|---|---|---|---|
-| RFC 6749 OAuth 2.0 | code, client credentials, refresh, errors | `implemented`; password and implicit removed (OAuth 2.1) | `oidc_e2e`, `token_e2e` | MAY (6749 grants are optional) | P0 via Keycloak apps | S |
-| OAuth 2.1 (draft-ietf-oauth-v2-1) | PKCE, exact redirect, no implicit/password, refresh rotation or binding | `implemented` | `parse.rs:339` | — | — | — |
+| RFC 6749 OAuth 2.0 | code, client credentials, refresh, errors | `implemented`; implicit removed (OAuth 2.1), password only for realm clients that enable it | `oidc_e2e`, `token_e2e` | MAY (6749 grants are optional) | P0 via Keycloak apps | S |
+| OAuth 2.1 (draft-ietf-oauth-v2-1) | PKCE, exact redirect, no implicit/password, refresh rotation or binding | `implemented`; a realm client can opt in to the password grant | `parse.rs:339` | — | — | — |
 | RFC 6750 Bearer | header, body; `WWW-Authenticate` | `implemented` | `crates/hekatekey-resource/src/challenge.rs` | — | — | — |
 | RFC 7636 PKCE | S256 MUST be supported; plain MAY | `implemented` (S256) | `parse.rs:339` | — | — | — |
 | RFC 9700 Security BCP | exact redirect, PKCE, sender-constrained, no implicit | `implemented` | — | — | — | — |
@@ -110,5 +110,5 @@ P2 rows have no issue of their own; [#26](https://github.com/hekatekey/hekatekey
 | SCIM 2.0 RFC 7643/7644 | Users, Groups, Bulk, filter, PATCH, discovery | `implemented`; `/Me` answers 501 | `scim_*_e2e` (6 suites) | — | — | — |
 | SSF 1.0 / CAEP / RISC | transmitter, streams, verification, push/poll | `implemented` | `ssf_e2e` | — | — | — |
 | UMA 2.0 Grant / Federated Authorization | | `missing` | — | — | P1 (Keycloak Authorization Services users) | XL |
-| SAML 2.0 Web SSO | | `partial` (service provider and identity provider) | `saml2_e2e`, `saml_signing_key_e2e` | — | P1 | L |
+| SAML 2.0 Web SSO | | `partial` (service provider and identity provider) | `saml2_e2e`, `saml_clients_e2e`, `saml_logout_e2e`, `saml_providers_e2e`, `saml_signing_key_e2e` | — | P1 | L |
 | OpenID4VCI | | `missing` | — | — | P2 | XL |

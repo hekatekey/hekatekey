@@ -58,6 +58,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::Realm;
+use crate::auth::sign_in_name::fill_email;
 
 /// What every Keycloak user holds on the built-in `account` client.
 const ACCOUNT_ROLES: [&str; 3] = ["manage-account", "manage-account-links", "view-profile"];
@@ -98,11 +99,10 @@ fn client_roles(
     roles
 }
 
-/// The Keycloak username of `user_id`: the one an import brought, else their
-/// email.
+/// The user name of `user_id` in the realm, else their email.
 pub(crate) async fn username(realm: &Realm, user_id: Uuid) -> Result<Option<String>, Error> {
-    if let Some(username) = realm.keycloak().username(realm.org_id, user_id).await? {
-        return Ok(Some(username));
+    if let Some(name) = realm.storage.scim.user_name(realm.org_id, user_id).await? {
+        return Ok(Some(name));
     }
     let profile = realm.storage.oidc.user_profile(user_id).await?;
     Ok(profile.and_then(|profile| profile.email))
@@ -202,23 +202,26 @@ impl Source {
     pub(crate) async fn load(
         realm: &Realm,
         client_id: &str,
-        subject: Option<Uuid>,
+        subject_id: Option<Uuid>,
     ) -> Result<Self, Error> {
         let store = realm.keycloak();
         let (configuration, found) = tokio::try_join!(configuration(realm, client_id), async {
-            match subject {
+            match subject_id {
                 Some(id) => store.token_subject(realm.org_id, id).await,
                 None => Ok(None),
             }
         })?;
         // The subject of an agent's or an API key's token is no user.
-        let (subject, held) = found.unwrap_or_else(|| {
+        let (mut subject, held) = found.unwrap_or_else(|| {
             let subject = Subject {
                 username: Some(service_account_username(&configuration.client_id)),
                 ..Subject::default()
             };
             (subject, RoleClaims::default())
         });
+        if let Some(id) = subject_id {
+            fill_email(&realm.storage, realm.org_id, id, &mut subject.profile).await?;
+        }
         Ok(Self {
             configuration,
             subject,
@@ -242,6 +245,19 @@ impl Source {
         RoleClaims {
             realm: realm_roles(&realm.name, role.map(|r| r.as_str()), &self.held.realm),
             clients: client_roles(&self.held.clients, allows_account),
+        }
+    }
+
+    /// Set the `preferred_username` among `claims`, if there is one, to what
+    /// the mappers say or to the name the user signs in with here, never the
+    /// one their profile offers: applications tell users apart by it.
+    fn name_member(&self, claims: &mut Map<String, Value>, mapped: &Map<String, Value>) {
+        const NAME: &str = "preferred_username";
+        if claims.remove(NAME).is_some() {
+            let own = || self.subject.username.clone().map(Value::String);
+            if let Some(name) = mapped.get(NAME).cloned().or_else(own) {
+                claims.insert(NAME.into(), name);
+            }
         }
     }
 
@@ -612,35 +628,42 @@ pub(crate) fn enrich_id_token(
         .extra
         .entry("jti")
         .or_insert_with(|| json!(Uuid::new_v4().to_string()));
+    source.name_member(&mut claims.extra, &mapped.claims);
     for (name, value) in mapped.claims {
         // The rest of these have fields of their own.
-        if !matches!(name.as_str(), "auth_time" | "acr" | "amr" | "nonce") {
-            claims.extra.entry(name).or_insert(value);
+        if matches!(name.as_str(), "auth_time" | "acr" | "amr" | "nonce") {
+            continue;
         }
+        claims.extra.entry(name).or_insert(value);
     }
     Ok(())
 }
 
-/// The claims a realm's UserInfo answers with for the token `claims`, of
-/// the scopes it was issued with.
-pub(crate) async fn userinfo_claims(
+/// Add to `body` the claims a realm's UserInfo answers with for the token
+/// `claims`, of the scopes it was issued with. What `body` has already stays,
+/// but for the user's name.
+pub(crate) async fn extend_userinfo(
     realm: &Realm,
     claims: &AccessTokenClaims,
     sign_in: SignIn,
-) -> Result<Map<String, Value>, Error> {
+    body: &mut Map<String, Value>,
+) -> Result<(), Error> {
     let source = Source::load(realm, &claims.client_id, claims.subject_uuid()).await?;
     let issued = applied_scopes(claims);
     let scopes = Scopes::issued(&issued);
-    Ok(source
-        .mapped(
-            realm,
-            (Target::UserInfo, usize::MAX),
-            scopes,
-            &sign_in,
-            claims.role,
-            false,
-        )
-        .claims)
+    let mapped = source.mapped(
+        realm,
+        (Target::UserInfo, usize::MAX),
+        scopes,
+        &sign_in,
+        claims.role,
+        false,
+    );
+    source.name_member(body, &mapped.claims);
+    for (name, value) in mapped.claims {
+        body.entry(name).or_insert(value);
+    }
+    Ok(())
 }
 
 /// The claims a realm's introspection adds for the live access token

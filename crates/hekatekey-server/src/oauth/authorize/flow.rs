@@ -241,6 +241,9 @@ pub(crate) struct Flow {
     pub config: TokenConfig,
     pub interaction: Option<Interaction>,
     pub browser: Option<BrowserSession>,
+    /// The browser's session when it is past its limits: a new sign-in takes
+    /// its place.
+    pub left: Option<BrowserSession>,
     /// `Set-Cookie` values for the response.
     pub cookies: Vec<HeaderValue>,
     /// Whether this request can set cookies in the user's browser (a
@@ -338,10 +341,13 @@ pub(super) async fn needs_fresh_login(
     }
     // Keycloak's `maxAuthAge` of an application-initiated action
     // (`RequiredActionProvider.getMaxAuthAge`, 300 s by default).
-    if crate::ui::required_action::RequiredAction::requested(request)
-        .is_some_and(|action| action.needs_recent_login(session.auth_time, Utc::now()))
-    {
-        return Ok(true);
+    if let Some(action) = crate::ui::required_action::RequiredAction::requested(request) {
+        if action
+            .needs_login(state, session.org_id, session.auth_time)
+            .await?
+        {
+            return Ok(true);
+        }
     }
     // A Service Provider serves one organization: whoever is signed in
     // without belonging to it can still sign in as someone who does.
@@ -548,10 +554,105 @@ pub(crate) async fn advance(
         });
     };
 
+    // A directory's user with an expired password has a new one first, and
+    // no session until then.
+    if flow
+        .interaction
+        .as_ref()
+        .is_some_and(|i| i.state.must_change_password)
+    {
+        if !flow.in_browser {
+            return Err(error(
+                flow,
+                "interaction_required",
+                "the user must change their password",
+            ));
+        }
+        return Ok(Step::RequiredAction {
+            action: crate::ui::required_action::RequiredAction::UpdatePassword,
+            user_id: identity.user_id,
+            org_id,
+        });
+    }
+    // Another organization's session enters this one only while the sign-in
+    // behind it is recent enough for a session here.
+    if !identity.fresh {
+        let elsewhere = flow.browser.as_ref().filter(|b| b.org_id != org_id);
+        if let Some(session) = elsewhere {
+            let lifetimes = &state.org_settings(org_id).await?.tokens.sessions;
+            let remember_me = lifetimes.remembers(session.remember_me);
+            let limits = lifetimes.session_since(remember_me, session.auth_time, Utc::now());
+            if limits.is_none() {
+                if prompt_none {
+                    return Err(error(
+                        flow,
+                        "login_required",
+                        "the user signed in too long ago for this organization",
+                    ));
+                }
+                return Ok(Step::Login);
+            }
+        }
+    }
+
+    // An expired password is changed before anything is granted, by someone
+    // who has just used it (`UpdatePassword.evaluateTriggers`): a sign-in
+    // that is too old happens again. Whoever signed in without a password, by
+    // an identity provider or a passkey, did not use it.
+    let used_password = identity.amr.iter().any(|amr| amr == "pwd");
+    let expired = used_password
+        && crate::auth::new_password::expired(state, org_id, identity.user_id).await?;
+    if expired && !identity.fresh {
+        let change = crate::ui::required_action::RequiredAction::UpdatePassword;
+        if change
+            .needs_login(state, org_id, identity.auth_time)
+            .await?
+        {
+            if prompt_none {
+                return Err(error(
+                    flow,
+                    "login_required",
+                    "the user must sign in again to change their password",
+                ));
+            }
+            return Ok(Step::Login);
+        }
+    }
+    if identity.fresh
+        && identity.federated_org.is_none()
+        && flow
+            .interaction
+            .as_ref()
+            .is_some_and(|i| i.state.session_id.is_none())
+        && login_hardening::is_locked_at(state, identity.user_id, org_id, client_ctx).await?
+    {
+        return Err(error(
+            flow,
+            "access_denied",
+            "the user cannot sign in to this organization now",
+        ));
+    }
+
     // 3. The session this authorization belongs to (`None` on the headless
     // API, which cannot set the cookie: the browser establishes it when it
     // resumes, after consent).
     let session_id = establish_session(state, client_ctx, flow, &identity, org_id).await?;
+
+    if expired {
+        if prompt_none {
+            return Err(error(
+                flow,
+                "interaction_required",
+                "the user must change their password",
+            ));
+        }
+        return Ok(crate::ui::required_action::password_expired(
+            flow,
+            identity.user_id,
+            org_id,
+            session_id,
+        ));
+    }
 
     // A sign-in for a backchannel approval ends here: the approval page
     // (which asks the question itself) takes over, now signed in.
@@ -587,7 +688,9 @@ pub(crate) async fn advance(
     // (`AuthenticationManager.nextRequiredAction`): its page, until the
     // interaction recorded an outcome.
     if identity.federated_org.is_some() {
-        crate::ui::required_action::refuse_credential_change(state, flow).await?;
+        let by_directory = crate::auth::federated::is_by_directory(&identity.amr);
+        let user = by_directory.then_some(identity.user_id);
+        crate::ui::required_action::refuse_credential_change(state, flow, user).await?;
     }
     if let Some(step) =
         crate::ui::required_action::pending(flow, identity.user_id, org_id, session_id)
@@ -669,6 +772,7 @@ pub(crate) async fn advance(
                 auth_time: identity.auth_time,
                 amr: identity.amr.clone(),
                 acr: achieved,
+                remember_me: flow.browser.as_ref().is_some_and(|b| b.remember_me),
             },
             org_id,
         )
@@ -763,6 +867,13 @@ pub(super) async fn establish_session(
     if !flow.in_browser {
         return Ok(None);
     }
+    // A session that only changes organization stays remembered.
+    let remember_me = if identity.fresh {
+        let interaction = flow.interaction.as_ref();
+        interaction.is_some_and(|i| i.state.remember_me)
+    } else {
+        flow.browser.as_ref().is_some_and(|b| b.remember_me)
+    };
     let new = crate::auth::routes::start_oidc_session(
         state,
         identity.user_id,
@@ -770,10 +881,18 @@ pub(super) async fn establish_session(
         client_ctx,
         identity.auth_time,
         &identity.amr,
+        remember_me,
     )
     .await?;
-    if let Some(previous) = &flow.browser {
+    if let Some(previous) = flow.browser.as_ref().or(flow.left.as_ref()) {
         if previous.session_id != new.session_id {
+            let next = crate::saml::logout::Replacement {
+                user_id: identity.user_id,
+                org_id,
+                session_id: Some(new.session_id),
+            };
+            let ended = (previous.session_id, previous.user_id, previous.org_id);
+            crate::saml::logout::replaced(state, ended, next).await;
             if let Err(e) = state.sessions.revoke_session(previous.session_id).await {
                 tracing::warn!(error = %e, "could not end the previous session");
             } else {
@@ -971,15 +1090,19 @@ pub(super) async fn issue_code(
         if let Some(session_state) = session_state {
             params.push(("session_state", session_state));
         }
+        let remembered = flow.browser.as_ref().is_some_and(|b| b.remember_me);
+        let lasting = settings.tokens.sessions.cookie(remembered);
         flow.cookies
             .extend(crate::logout::session::browser_state_cookie(
                 &settings.auth,
                 session_id,
+                lasting,
             ));
         flow.cookies
             .extend(crate::keycloak::login_status::session_cookie(
                 &settings.auth,
                 session_id,
+                lasting,
             ));
     }
     params.extend(crate::ui::required_action::response_params(flow));

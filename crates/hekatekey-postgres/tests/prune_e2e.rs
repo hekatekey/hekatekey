@@ -108,7 +108,11 @@ async fn pruner_deletes_expired_rows_and_preserves_active_rows() {
     let orgs = PgOrganizationStore::new(pool.clone());
     let org = orgs.create_organization("Prune Org").await.unwrap();
     let user = orgs
-        .upsert_user(Uuid::now_v7(), "prune@example.com", Some("Prune User"))
+        .upsert_user(
+            Uuid::now_v7(),
+            Some("prune@example.com"),
+            Some("Prune User"),
+        )
         .await
         .unwrap();
 
@@ -354,7 +358,7 @@ async fn pruner_cleans_sessions_refresh_families_resets_and_invitations_safely()
     let user = orgs
         .upsert_user(
             Uuid::now_v7(),
-            "lifecycle@example.com",
+            Some("lifecycle@example.com"),
             Some("Lifecycle User"),
         )
         .await
@@ -617,7 +621,7 @@ async fn pruner_works_on_single_connection_pool_and_does_not_rollback_prior_tabl
     let orgs = PgOrganizationStore::new(pool.clone());
     let org = orgs.create_organization("Isolation Org").await.unwrap();
     let user = orgs
-        .upsert_user(Uuid::now_v7(), "isolation@example.com", None)
+        .upsert_user(Uuid::now_v7(), Some("isolation@example.com"), None)
         .await
         .unwrap();
 

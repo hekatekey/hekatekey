@@ -10,6 +10,7 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+hekatekey-core = { workspace = true }
 hekatekey-identity = { workspace = true }
 chrono = { workspace = true }
 serde_json = { workspace = true }

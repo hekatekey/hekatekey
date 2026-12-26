@@ -198,6 +198,11 @@ pub trait PasswordResetStore: Send + Sync {
     /// two concurrent redemptions cannot both succeed. Returns whether it
     /// was marked.
     async fn mark_password_reset_used(&self, reset_id: Uuid) -> Result<bool, Error>;
+
+    /// Make a reset marked used pending again: what it was used for did not
+    /// happen. Not when a newer one was created meanwhile, so that there is
+    /// never more than one usable. Returns whether it is pending again.
+    async fn unmark_password_reset_used(&self, reset_id: Uuid) -> Result<bool, Error>;
 }
 
 #[cfg(test)]

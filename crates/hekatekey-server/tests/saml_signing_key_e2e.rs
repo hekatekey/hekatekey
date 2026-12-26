@@ -3,12 +3,14 @@
 //! while Service Providers trust only the certificates they have.
 
 use chrono::Utc;
+use hekatekey_identity::saml::keys::{generate_saml_signing_key, seal_label, NewSamlSigningKey};
 use hekatekey_identity::saml::{
     build_authn_request, der_to_pem, encode_redirect_binding, generate_saml_id, parse_idp_metadata,
     parse_x509_cert_der, validate_saml_response, AuthnRequestParams, SamlError,
     SamlResponseValidationParams, DEFAULT_SAML_CLOCK_SKEW_SECONDS, NAMEID_FORMAT_EMAIL,
 };
 use hekatekey_identity::seal::RootKey;
+use hekatekey_identity::signing_key::seal_private_key;
 use hekatekey_server::testing::oauth::call;
 use hekatekey_server::testing::oidc::{make_operator, signup, Browser, User};
 use hekatekey_server::testing::{isolated_pool, spawn_with, App};
@@ -465,6 +467,63 @@ async fn a_sealed_server_neither_signs_nor_prepares() {
     sealed.app.state.install_root_key(&root);
     assert_eq!(published(&sealed.app).await, current);
     assert!(sealed.accepted_by(&current).await);
+
+    pool.close().await;
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_organization_signs_with_the_key_it_brought_until_it_gives_it_up() {
+    let Some((pool, db)) = isolated_pool("saml_key_own").await else {
+        return;
+    };
+    let root = RootKey::generate();
+    let acme = Acme::new(&pool, &root).await;
+    let shared = published(&acme.app).await;
+    let own = acme.app.url("/organizations/current/saml/signing-key");
+    assert_eq!(call(acme.operator.api.get(&own)).await.0, 404);
+    assert!(acme.accepted_by(&shared).await);
+
+    let brought = generate_saml_signing_key(Utc::now()).unwrap();
+    let label = seal_label(&brought.kid);
+    let kek = root.key_encryption_key();
+    let key = NewSamlSigningKey {
+        sealed_private: seal_private_key(&kek, &label, &brought.private_pkcs8).unwrap(),
+        kid: brought.kid,
+        certificate_pem: brought.certificate_pem,
+        created_at: brought.created_at,
+    };
+    let saml = acme.app.state.storage().saml.clone();
+    let org = acme.operator.org.parse().unwrap();
+    saml.set_realm_saml_key(org, &key).await.unwrap();
+
+    // It signs, and the deployment's is there to be learnt.
+    let mine = [der_to_pem(
+        &parse_x509_cert_der(&key.certificate_pem).unwrap(),
+    )];
+    let both = [mine[0].clone(), shared[0].clone()];
+    assert_eq!(published(&acme.app).await, both);
+    assert!(acme.accepted_by(&mine).await);
+    assert!(!acme.accepted_by(&shared).await);
+    let (status, _, shown) = call(acme.operator.api.get(&own)).await;
+    assert_eq!(status, 200);
+    assert_eq!(certificate(&shown), mine[0]);
+    assert!(!shown.to_string().to_lowercase().contains("private"));
+
+    // Of no other organization, and no other can take it away.
+    let other = signup(&acme.app, "owner@other.test", "Other").await;
+    assert_eq!(call(other.api.get(&own)).await.0, 404);
+    assert_eq!(call(other.api.delete(&own)).await.0, 404);
+    assert!(acme.accepted_by(&mine).await);
+
+    assert_eq!(call(acme.operator.api.delete(&own)).await.0, 204);
+    assert_eq!(published(&acme.app).await, shared);
+    assert!(acme.accepted_by(&shared).await);
+    assert!(!acme.accepted_by(&mine).await);
+    assert!(acme.audited().await.contains(&(
+        "saml_signing_key_retired".to_string(),
+        key.kid.as_str().into()
+    )));
 
     pool.close().await;
     db.cleanup().await;

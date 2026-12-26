@@ -5,7 +5,7 @@ use hekatekey_identity::credential::{hash_password, Authenticator, PasswordAuthe
 use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules;
-use hekatekey_identity::session::is_session_active;
+use hekatekey_identity::session::{is_session_active, SessionLimits, SessionRule};
 use uuid::Uuid;
 
 use crate::Stores;
@@ -20,15 +20,23 @@ pub async fn create_org_and_add_members_with_different_roles(stores: &Stores) {
     assert_eq!(org.name, "Acme Inc");
 
     let owner = store
-        .upsert_user(Uuid::now_v7(), "owner@acme.test", Some("Owner Person"))
+        .upsert_user(
+            Uuid::now_v7(),
+            Some("owner@acme.test"),
+            Some("Owner Person"),
+        )
         .await
         .unwrap();
     let admin = store
-        .upsert_user(Uuid::now_v7(), "admin@acme.test", Some("Admin Person"))
+        .upsert_user(
+            Uuid::now_v7(),
+            Some("admin@acme.test"),
+            Some("Admin Person"),
+        )
         .await
         .unwrap();
     let viewer = store
-        .upsert_user(Uuid::now_v7(), "viewer@acme.test", None)
+        .upsert_user(Uuid::now_v7(), Some("viewer@acme.test"), None)
         .await
         .unwrap();
 
@@ -130,7 +138,7 @@ pub async fn add_member_rejects_super_admin(stores: &Stores) {
     let store = stores.orgs.clone();
     let org = store.create_organization("Acme Inc").await.unwrap();
     let user = store
-        .upsert_user(Uuid::now_v7(), "op@acme.test", None)
+        .upsert_user(Uuid::now_v7(), Some("op@acme.test"), None)
         .await
         .unwrap();
 
@@ -157,11 +165,11 @@ pub async fn last_active_owner_guard_blocks_removal_and_demotion(stores: &Stores
     let store = stores.orgs.clone();
     let org = store.create_organization("Solo Owner Co").await.unwrap();
     let owner = store
-        .upsert_user(Uuid::now_v7(), "solo@co.test", None)
+        .upsert_user(Uuid::now_v7(), Some("solo@co.test"), None)
         .await
         .unwrap();
     let admin = store
-        .upsert_user(Uuid::now_v7(), "admin@co.test", None)
+        .upsert_user(Uuid::now_v7(), Some("admin@co.test"), None)
         .await
         .unwrap();
 
@@ -260,11 +268,11 @@ pub async fn pending_owner_invite_does_not_count_as_an_active_owner(stores: &Sto
         .await
         .unwrap();
     let owner = store
-        .upsert_user(Uuid::now_v7(), "owner@pending.test", None)
+        .upsert_user(Uuid::now_v7(), Some("owner@pending.test"), None)
         .await
         .unwrap();
     let invitee = store
-        .upsert_user(Uuid::now_v7(), "invitee@pending.test", None)
+        .upsert_user(Uuid::now_v7(), Some("invitee@pending.test"), None)
         .await
         .unwrap();
 
@@ -317,7 +325,7 @@ pub async fn invite_lifecycle_guards(stores: &Stores) {
     let store = stores.orgs.clone();
     let org = store.create_organization("Invite Co").await.unwrap();
     let invitee = store
-        .upsert_user(Uuid::now_v7(), "invitee@invite.test", None)
+        .upsert_user(Uuid::now_v7(), Some("invitee@invite.test"), None)
         .await
         .unwrap();
 
@@ -356,15 +364,15 @@ pub async fn transfer_ownership_guard(stores: &Stores) {
     let store = stores.orgs.clone();
     let org = store.create_organization("Transfer Co").await.unwrap();
     let owner = store
-        .upsert_user(Uuid::now_v7(), "owner@transfer.test", None)
+        .upsert_user(Uuid::now_v7(), Some("owner@transfer.test"), None)
         .await
         .unwrap();
     let pending_admin = store
-        .upsert_user(Uuid::now_v7(), "pending@transfer.test", None)
+        .upsert_user(Uuid::now_v7(), Some("pending@transfer.test"), None)
         .await
         .unwrap();
     let active_admin = store
-        .upsert_user(Uuid::now_v7(), "active@transfer.test", None)
+        .upsert_user(Uuid::now_v7(), Some("active@transfer.test"), None)
         .await
         .unwrap();
 
@@ -429,7 +437,7 @@ pub async fn create_group_hierarchy_and_list_members(stores: &Stores) {
 
     let org = org_store.create_organization("Acme Inc").await.unwrap();
     let user = org_store
-        .upsert_user(Uuid::now_v7(), "eng@acme.test", Some("Eng Person"))
+        .upsert_user(Uuid::now_v7(), Some("eng@acme.test"), Some("Eng Person"))
         .await
         .unwrap();
     org_store
@@ -529,7 +537,7 @@ pub async fn authenticate_with_correct_wrong_and_unknown_credentials(stores: &St
 
     let org = org_store.create_organization("Acme Inc").await.unwrap();
     let user = org_store
-        .upsert_user(Uuid::now_v7(), "person@acme.test", Some("Person"))
+        .upsert_user(Uuid::now_v7(), Some("person@acme.test"), Some("Person"))
         .await
         .unwrap();
     org_store
@@ -539,7 +547,7 @@ pub async fn authenticate_with_correct_wrong_and_unknown_credentials(stores: &St
 
     let hash = hash_password("correct horse battery staple").unwrap();
     credential_store
-        .set_password_hash(user.user_id, &hash)
+        .set_password_hash(user.user_id, &hash, 0)
         .await
         .unwrap();
 
@@ -592,10 +600,56 @@ pub async fn authenticate_with_correct_wrong_and_unknown_credentials(stores: &St
             store.get_password_hash(user.user_id).await.unwrap()
         }
     };
-    let set = credential_store.set_password_hash(user.user_id, "first");
+    let set = credential_store.set_password_hash(user.user_id, "first", 0);
     set.await.unwrap();
     assert_eq!(rehash("first", "second").await, "second");
     assert_eq!(rehash("first", "third").await, "second");
+}
+
+pub async fn previous_passwords_are_kept_newest_first(stores: &Stores) {
+    let store = stores.credentials.clone();
+    let user = stores
+        .orgs
+        .upsert_user(Uuid::now_v7(), Some("previous@acme.test"), None)
+        .await
+        .unwrap();
+    let id = user.user_id;
+    let kept = || async {
+        let kept = store.previous_passwords(id).await.unwrap();
+        let hashes: Vec<String> = kept.into_iter().map(|p| p.password_hash).collect();
+        hashes
+    };
+
+    // Nothing to keep yet.
+    assert_eq!(store.password_set_at(id).await.unwrap(), None);
+    store.set_password_hash(id, "one", 3).await.unwrap();
+    assert!(kept().await.is_empty());
+
+    for hash in ["two", "three", "four"] {
+        store.set_password_hash(id, hash, 2).await.unwrap();
+    }
+    assert_eq!(kept().await, ["three", "two"]);
+
+    // Hashing it again is not setting it.
+    let set_at = store.password_set_at(id).await.unwrap();
+    assert!(set_at.is_some());
+    store.rehash_password(id, "four", "4").await.unwrap();
+    assert_eq!(store.password_set_at(id).await.unwrap(), set_at);
+
+    // Of changes at once, each keeps the one it replaced.
+    let set = |hash| {
+        let store = store.clone();
+        async move { store.set_password_hash(id, hash, 10).await.unwrap() }
+    };
+    tokio::join!(set("five"), set("six"), set("seven"));
+    let mut all = kept().await;
+    assert_eq!(all.len(), 5);
+    all.push(store.get_password_hash(id).await.unwrap());
+    all.sort();
+    assert_eq!(all, ["4", "five", "seven", "six", "three", "two"]);
+
+    store.set_password_hash(id, "eight", 0).await.unwrap();
+    assert!(kept().await.is_empty());
 }
 
 /// A session, once created, is active; once revoked, `get_session` still
@@ -605,10 +659,11 @@ pub async fn authenticate_with_correct_wrong_and_unknown_credentials(stores: &St
 pub async fn session_created_then_revoked_is_no_longer_active(stores: &Stores) {
     let org_store = stores.orgs.clone();
     let session_store = stores.sessions.clone();
+    let hour = SessionRule::every(SessionLimits::lasting(Duration::hours(1)));
 
     let org = org_store.create_organization("Acme Inc").await.unwrap();
     let user = org_store
-        .upsert_user(Uuid::now_v7(), "session@acme.test", None)
+        .upsert_user(Uuid::now_v7(), Some("session@acme.test"), None)
         .await
         .unwrap();
     org_store
@@ -621,13 +676,13 @@ pub async fn session_created_then_revoked_is_no_longer_active(stores: &Stores) {
             Uuid::new_v4(),
             user.user_id,
             org.org_id,
-            Duration::hours(1),
+            SessionLimits::lasting(Duration::hours(1)),
             Some("203.0.113.7"),
             Some("hekatekey-e2e-test/1.0"),
         )
         .await
         .unwrap();
-    assert!(is_session_active(&session, Utc::now()));
+    assert!(is_session_active(&session, &hour, Utc::now()));
 
     let active_sessions = session_store
         .list_active_sessions_for_user(user.user_id)
@@ -637,7 +692,7 @@ pub async fn session_created_then_revoked_is_no_longer_active(stores: &Stores) {
     assert_eq!(active_sessions[0].session_id, session.session_id);
 
     session_store
-        .touch_session(session.session_id)
+        .touch_session(session.session_id, None)
         .await
         .unwrap();
 
@@ -649,7 +704,7 @@ pub async fn session_created_then_revoked_is_no_longer_active(stores: &Stores) {
     let fetched = session_store.get_session(session.session_id).await.unwrap();
     assert!(fetched.revoked_at.is_some());
     assert!(
-        !is_session_active(&fetched, Utc::now()),
+        !is_session_active(&fetched, &hour, Utc::now()),
         "a revoked session must never be reported active"
     );
 
@@ -675,6 +730,72 @@ pub async fn session_created_then_revoked_is_no_longer_active(stores: &Stores) {
     assert_eq!(revoked_count, 0);
 }
 
+/// A session past its idle limit is over: using it moves the limit, not
+/// using it ends it, and nothing brings it back.
+pub async fn an_idle_session_ends_and_never_comes_back(stores: &Stores) {
+    let sessions = &stores.sessions;
+    let org = stores.orgs.create_organization("Idle").await.unwrap();
+    let user = Uuid::now_v7();
+    let account = stores.orgs.upsert_user(user, Some("idle@acme.test"), None);
+    account.await.unwrap();
+    let member = stores
+        .orgs
+        .add_member(org.org_id, user, Role::Member, MemberStatus::Active);
+    member.await.unwrap();
+    let start = |idle| {
+        let limits = SessionLimits {
+            max: Duration::hours(10),
+            idle,
+            remember_me: true,
+        };
+        sessions.create_session(Uuid::new_v4(), user, org.org_id, limits, None, None)
+    };
+    let listed = || async {
+        let own = sessions.list_active_sessions_for_user(user).await.unwrap();
+        let list = stores
+            .admin
+            .list_active_sessions_for_org(org.org_id, Some(user));
+        assert_eq!(list.await.unwrap().len(), own.len());
+        own.len()
+    };
+
+    let long = SessionRule::every(SessionLimits::lasting(Duration::hours(10)));
+
+    let live = start(Some(Duration::minutes(30))).await.unwrap();
+    assert!(live.remember_me);
+    let first = live.idle_expires_at.unwrap();
+    let read = |id| async move { sessions.get_session(id).await.unwrap() };
+    let id = live.session_id;
+    sessions
+        .touch_session(id, Some(Duration::hours(1)))
+        .await
+        .unwrap();
+    let used = read(id).await;
+    assert!(used.remember_me);
+    assert!(used.idle_expires_at.unwrap() > first);
+    assert_eq!(used.expires_at, live.expires_at);
+    // The organization no longer has a limit.
+    sessions.touch_session(id, None).await.unwrap();
+    assert_eq!(read(id).await.idle_expires_at, None);
+    assert_eq!(listed().await, 1);
+
+    let ended = start(Some(Duration::seconds(-1))).await.unwrap();
+    assert!(!is_session_active(&ended, &long, Utc::now()));
+    assert_eq!(listed().await, 1);
+    for idle in [Some(Duration::hours(1)), None] {
+        sessions
+            .touch_session(ended.session_id, idle)
+            .await
+            .unwrap();
+        assert!(!is_session_active(
+            &read(ended.session_id).await,
+            &long,
+            Utc::now()
+        ));
+    }
+    assert_eq!(listed().await, 1);
+}
+
 /// `revoke_all_sessions_for_user` ("sign out everywhere") revokes every
 /// active session for that user in one call and reports how many it
 /// revoked.
@@ -684,7 +805,7 @@ pub async fn revoke_all_sessions_for_user_signs_out_everywhere(stores: &Stores) 
 
     let org = org_store.create_organization("Acme Inc").await.unwrap();
     let user = org_store
-        .upsert_user(Uuid::now_v7(), "multi-device@acme.test", None)
+        .upsert_user(Uuid::now_v7(), Some("multi-device@acme.test"), None)
         .await
         .unwrap();
     org_store
@@ -698,7 +819,7 @@ pub async fn revoke_all_sessions_for_user_signs_out_everywhere(stores: &Stores) 
                 Uuid::new_v4(),
                 user.user_id,
                 org.org_id,
-                Duration::hours(1),
+                SessionLimits::lasting(Duration::hours(1)),
                 None,
                 None,
             )
@@ -736,7 +857,7 @@ pub async fn totp_confirm_with_correct_code_activates(stores: &Stores) {
 
     let org = org_store.create_organization("Acme Inc").await.unwrap();
     let user = org_store
-        .upsert_user(Uuid::now_v7(), "mfa-confirm@acme.test", None)
+        .upsert_user(Uuid::now_v7(), Some("mfa-confirm@acme.test"), None)
         .await
         .unwrap();
     org_store
@@ -776,7 +897,7 @@ pub async fn totp_confirm_with_wrong_code_is_rejected_and_does_not_activate(stor
 
     let org = org_store.create_organization("Acme Inc").await.unwrap();
     let user = org_store
-        .upsert_user(Uuid::now_v7(), "mfa-confirm-wrong@acme.test", None)
+        .upsert_user(Uuid::now_v7(), Some("mfa-confirm-wrong@acme.test"), None)
         .await
         .unwrap();
     org_store
@@ -810,7 +931,7 @@ pub async fn totp_verify_accepts_current_code_and_rejects_replay(stores: &Stores
 
     let org = org_store.create_organization("Acme Inc").await.unwrap();
     let user = org_store
-        .upsert_user(Uuid::now_v7(), "mfa-verify@acme.test", None)
+        .upsert_user(Uuid::now_v7(), Some("mfa-verify@acme.test"), None)
         .await
         .unwrap();
     org_store
@@ -882,7 +1003,7 @@ pub async fn totp_verify_refuses_codes_not_newer_than_the_last_accepted(stores: 
     let mfa_store = stores.mfa.clone();
     let org = org_store.create_organization("Acme Inc").await.unwrap();
     let user = org_store
-        .upsert_user(Uuid::now_v7(), "mfa-monotonic@acme.test", None)
+        .upsert_user(Uuid::now_v7(), Some("mfa-monotonic@acme.test"), None)
         .await
         .unwrap();
     org_store
@@ -938,7 +1059,7 @@ pub async fn totp_backup_code_is_single_use(stores: &Stores) {
 
     let org = org_store.create_organization("Acme Inc").await.unwrap();
     let user = org_store
-        .upsert_user(Uuid::now_v7(), "mfa-backup@acme.test", None)
+        .upsert_user(Uuid::now_v7(), Some("mfa-backup@acme.test"), None)
         .await
         .unwrap();
     org_store
@@ -1024,7 +1145,7 @@ pub async fn totp_disable_deactivates_mfa_and_backup_codes(stores: &Stores) {
 
     let org = org_store.create_organization("Acme Inc").await.unwrap();
     let user = org_store
-        .upsert_user(Uuid::now_v7(), "mfa-disable@acme.test", None)
+        .upsert_user(Uuid::now_v7(), Some("mfa-disable@acme.test"), None)
         .await
         .unwrap();
     org_store
@@ -1079,7 +1200,10 @@ pub async fn deleting_an_organization_deletes_the_second_factors_enrolled_in_it(
     let other = stores.orgs.create_organization("Other").await.unwrap();
     let mut users = Vec::new();
     for (email, enrolled_in) in [("ada@acme.test", &org), ("bob@acme.test", &other)] {
-        let user = stores.orgs.upsert_user(Uuid::now_v7(), email, None).await;
+        let user = stores
+            .orgs
+            .upsert_user(Uuid::now_v7(), Some(email), None)
+            .await;
         let id = user.unwrap().user_id;
         for org in [&org, &other] {
             stores
@@ -1112,4 +1236,72 @@ pub async fn deleting_an_organization_deletes_the_second_factors_enrolled_in_it(
     let (bob, code) = &users[1];
     assert!(stores.mfa.is_totp_enabled(*bob).await.unwrap());
     assert!(stores.mfa.consume_backup_code(*bob, code).await.unwrap());
+}
+
+/// An account can have no email: it is then in exactly one organization, and
+/// goes with its membership.
+pub async fn an_account_without_an_email_belongs_to_one_organization(stores: &Stores) {
+    let orgs = &stores.orgs;
+    let first = orgs.create_organization("First").await.unwrap().org_id;
+    let second = orgs.create_organization("Second").await.unwrap().org_id;
+    let id = Uuid::now_v7();
+    let user = orgs.upsert_user(id, None, Some("Ada")).await.unwrap();
+    assert_eq!(user.email, None);
+    let other = orgs.upsert_user(Uuid::now_v7(), None, None).await.unwrap();
+    assert_eq!(other.email, None, "accounts without an email never clash");
+    let read = orgs.get_user(id).await.unwrap();
+    assert_eq!(
+        (read.email, read.display_name.as_deref()),
+        (None, Some("Ada"))
+    );
+
+    let join = |org| orgs.add_member(org, id, Role::Member, MemberStatus::Active);
+    join(first).await.unwrap();
+    assert_eq!(join(second).await.unwrap_err().status_code(), 400);
+    assert!(orgs.get_membership(second, id).await.is_err());
+
+    // With an email it may join, and then cannot lose it.
+    orgs.upsert_user(id, Some("ada@acme.test"), None)
+        .await
+        .unwrap();
+    join(second).await.unwrap();
+    let removed = orgs.upsert_user(id, None, None).await;
+    assert_eq!(removed.unwrap_err().status_code(), 400);
+    orgs.remove_member(second, id).await.unwrap();
+    orgs.upsert_user(id, None, None).await.unwrap();
+    let found = orgs.get_user_by_email("ada@acme.test").await;
+    assert_eq!(found.unwrap_err().status_code(), 404);
+    // The address is free again.
+    let next = orgs.upsert_user(Uuid::now_v7(), Some("ada@acme.test"), None);
+    next.await.unwrap();
+
+    orgs.remove_member(first, id).await.unwrap();
+    assert_eq!(orgs.get_user(id).await.unwrap_err().status_code(), 404);
+}
+
+/// An empty string is not an email: two accounts "without" one would share it.
+pub async fn an_empty_email_is_refused(stores: &Stores) {
+    for email in ["", "   "] {
+        let user = stores.orgs.upsert_user(Uuid::now_v7(), Some(email), None);
+        assert_eq!(user.await.unwrap_err().status_code(), 400, "{email:?}");
+    }
+    let found = stores.orgs.get_user_by_email("").await;
+    assert_eq!(found.unwrap_err().status_code(), 404);
+}
+
+pub async fn deleting_an_organization_deletes_its_accounts_without_an_email(stores: &Stores) {
+    let orgs = &stores.orgs;
+    let org = orgs.create_organization("Acme").await.unwrap().org_id;
+    let (named, reachable) = (Uuid::now_v7(), Uuid::now_v7());
+    orgs.upsert_user(named, None, None).await.unwrap();
+    let email = Some("ada@acme.test");
+    orgs.upsert_user(reachable, email, None).await.unwrap();
+    for id in [named, reachable] {
+        orgs.add_member(org, id, Role::Member, MemberStatus::Active)
+            .await
+            .unwrap();
+    }
+    orgs.delete_organization(org).await.unwrap();
+    assert_eq!(orgs.get_user(named).await.unwrap_err().status_code(), 404);
+    orgs.get_user(reachable).await.unwrap();
 }

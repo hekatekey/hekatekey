@@ -216,15 +216,10 @@ pub(super) async fn resolve_user(
             if let Ok(id) = Uuid::parse_str(hint.trim()) {
                 id
             } else {
-                match state
-                    .orgs
-                    .get_user_by_email(&hint.trim().to_ascii_lowercase())
+                crate::auth::sign_in_name::member_id(state, org_id, hint)
                     .await
-                {
-                    Ok(user) => user.user_id,
-                    Err(e) if e.is_not_found() => return Err(unknown()),
-                    Err(e) => return Err(OAuthError::server("looking up the user", e)),
-                }
+                    .map_err(|e| OAuthError::server("looking up the user", e.message()))?
+                    .ok_or_else(unknown)?
             }
         }
         UserHint::IdTokenHint(token) => {
@@ -661,6 +656,12 @@ pub(super) async fn notify_user(state: &HekatekeyState, input: UserNoticeInput<'
     let Ok(user) = state.orgs.get_user(user_id).await else {
         return;
     };
+    let email = match user.email {
+        Some(email) => Some(email),
+        None => crate::auth::sign_in_name::directory_email(&state.storage, Some(org_id), user_id)
+            .await
+            .unwrap_or_default(),
+    };
     let summary = parameters
         .authorization_details
         .as_ref()
@@ -670,7 +671,7 @@ pub(super) async fn notify_user(state: &HekatekeyState, input: UserNoticeInput<'
     let notice = ApprovalNotice {
         approval_id,
         user_id,
-        email: user.email,
+        email,
         org_id,
         client_name: client.display_name(None),
         agent_name: agent.map(|a| a.name.clone()),
@@ -681,7 +682,8 @@ pub(super) async fn notify_user(state: &HekatekeyState, input: UserNoticeInput<'
     };
     let mut notifiers = state.provider.notifiers.approval_notifiers();
     if settings.grants.ciba_notify_by_email {
-        notifiers.insert(0, Arc::new(EmailNotifier(state.mailer(&settings))));
+        let notifier = EmailNotifier(state.clone(), settings);
+        notifiers.insert(0, Arc::new(notifier));
     }
     tokio::spawn(async move {
         for notifier in notifiers {
@@ -693,11 +695,15 @@ pub(super) async fn notify_user(state: &HekatekeyState, input: UserNoticeInput<'
 }
 
 /// The default notifier: an email with the approval link.
-pub(super) struct EmailNotifier(Arc<dyn hekatekey_identity::mailer::Mailer>);
+pub(super) struct EmailNotifier(HekatekeyState, Arc<crate::settings::EffectiveSettings>);
 
 #[async_trait]
 impl ApprovalNotifier for EmailNotifier {
     async fn notify(&self, notice: &ApprovalNotice) -> Result<(), hekatekey_core::Error> {
-        self.0.send(&approval_email(notice)).await
+        let Some(message) = approval_email(notice) else {
+            return Ok(());
+        };
+        let mailer = crate::keycloak::mail::mailer_of(&self.0, notice.org_id, &self.1).await?;
+        mailer.send(&message).await
     }
 }

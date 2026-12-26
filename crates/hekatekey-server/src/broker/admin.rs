@@ -241,14 +241,7 @@ pub async fn create_identity_provider(
     )
     .await?;
 
-    if state
-        .storage
-        .identity_providers
-        .get_by_alias(user.org_id, &prepared.alias)
-        .await
-        .map_err(|e| internal_error("checking identity provider alias", e))?
-        .is_some()
-    {
+    if super::alias_taken(&state, user.org_id, &prepared.alias).await? {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "an identity provider with that alias already exists",

@@ -31,9 +31,11 @@ pub mod console;
 pub mod cors;
 pub mod fapi;
 pub mod keycloak;
+mod ldap;
 pub mod logout;
 pub mod mtls;
 pub mod oauth;
+pub mod outbound;
 pub mod saml;
 pub mod scim;
 pub mod settings;
@@ -323,6 +325,7 @@ fn api_routes() -> OpenApiRouter<HekatekeyState> {
             saml::admin::update_saml_provider,
             saml::admin::delete_saml_provider
         ))
+        .routes(routes!(saml::admin::refresh_saml_provider_metadata))
         .routes(routes!(
             saml::admin::list_saml_clients,
             saml::admin::create_saml_client
@@ -331,6 +334,10 @@ fn api_routes() -> OpenApiRouter<HekatekeyState> {
             saml::admin::get_saml_client,
             saml::admin::update_saml_client,
             saml::admin::delete_saml_client
+        ))
+        .routes(routes!(
+            saml::admin::get_own_saml_signing_key,
+            saml::admin::delete_own_saml_signing_key
         ))
         .routes(routes!(saml::sp_routes::sp_metadata))
         .routes(routes!(saml::sp_routes::sp_login))
@@ -344,6 +351,7 @@ fn api_routes() -> OpenApiRouter<HekatekeyState> {
             saml::idp_routes::idp_slo_get,
             saml::idp_routes::idp_slo_post
         ))
+        .routes(routes!(saml::logout::continue_logout))
         .merge(oauth_routes())
 }
 
@@ -529,11 +537,6 @@ pub fn router_with(state: HekatekeyState, extra: OpenApiRouter<HekatekeyState>) 
     }
 }
 
-/// Run the schema migrations (idempotent).
-pub async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
-    hekatekey_postgres::schema::migrate(pool).await
-}
-
 // ── error envelope ───────────────────────────────────────────────────────
 
 /// The JSON body of every error response (OAuth endpoints use RFC 6749's
@@ -684,10 +687,4 @@ pub(crate) fn internal_error(context: &str, e: impl std::fmt::Display) -> ApiErr
         StatusCode::INTERNAL_SERVER_ERROR,
         format!("internal error: {context}"),
     )
-}
-
-impl From<sqlx::Error> for ApiError {
-    fn from(e: sqlx::Error) -> Self {
-        internal_error("database error", e)
-    }
 }

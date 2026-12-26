@@ -54,9 +54,9 @@ URI, the front-channel plan one that also registers the suite's
   reach it. The back-channel client registers
   `https://localhost:9443/test/a/<alias>/backchannel_logout` instead:
   docker-compose's `ssf-push-relay` (Caddy, internal CA) forwards it to the
-  suite. The seed trusts that CA in `logout.backchannel.trustedCertificates`
-  and allows the `localhost` host in `logout.backchannel.allowedPrivateHosts`
-  — the operator settings a deployment uses for RPs on its own network.
+  suite. The configuration file trusts that CA and allows the `localhost`
+  host in its `[outbound]` section, which a deployment uses for RPs on its
+  own network.
   The suite saw the Logout Token over TLS 1.3 and validated its signature,
   `iss`, `aud`, `iat`, `jti`, `events`, `sub` and `sid` (matching the ID
   token's) and the absence of `nonce`.

@@ -319,7 +319,7 @@ docker pull ghcr.io/hekatekey/hekatekey:0.2.1</code></pre>
     <section class="doc-section" id="configuration">
       <div class="doc-kicker" data-doc-s="config_k">Configuration</div>
       <h2><span data-doc-s="config_h">Zero-Env Configuration &amp; Seed Provisioning</span> <a class="anchor-link" href="#configuration">#</a></h2>
-      <p data-doc-html="config_p1"><code>hekatekey.toml</code> accepts only <code>database_url</code> and the optional <code>[smtp]</code> and <code>[telemetry]</code> sections. Any unknown key is rejected on startup.</p>
+      <p data-doc-html="config_p1"><code>hekatekey.toml</code> accepts only <code>database_url</code> and optional <code>[smtp]</code>, <code>[outbound]</code> and <code>[telemetry]</code> sections. Any unknown key is rejected on startup.</p>
       <pre data-code-lang="toml"><code>database_url = "postgres://hekatekey@db.internal/hekatekey?sslmode=verify-full"
 
 [smtp] # optional; without it, mail logs to stdout

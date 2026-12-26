@@ -321,9 +321,11 @@ pub async fn token_configuration(
              JOIN reached ON reached.role_id = c.parent_id \
          ), lets AS ( \
              SELECT reached.scope_id, jsonb_build_object( \
-                 'name', r.name, 'client', coalesce(k.keycloak_client_id, r.client_id)) AS role \
+                 'name', r.name, \
+                 'client', coalesce(k.keycloak_client_id, sp.entity_id, r.client_id)) AS role \
              FROM reached JOIN hekatekey_keycloak_roles r USING (role_id) \
              LEFT JOIN hekatekey_keycloak_clients k ON k.client_id = r.client_id \
+             LEFT JOIN hekatekey_saml_service_providers sp ON sp.id = r.saml_client_id \
              UNION ALL \
              SELECT scope_id, jsonb_build_object('name', membership_role) \
              FROM mapped WHERE membership_role IS NOT NULL \
@@ -430,27 +432,28 @@ pub async fn token_subject(
          ) \
          SELECT u.email, u.display_name, u.email_verified, u.profile, u.updated_at, \
                 coalesce(u.created_at, sa.created_at) AS created_at, \
-                coalesce(sa.username, s.user_name, k.username, u.email) AS username, \
+                coalesce(sa.username, s.user_name, u.email) AS username, \
                 coalesce(s.document #>> '{name,givenName}', u.profile ->> 'given_name', \
-                         k.first_name, sa.first_name) AS first_name, \
+                         sa.first_name) AS first_name, \
                 coalesce(s.document #>> '{name,familyName}', u.profile ->> 'family_name', \
-                         k.last_name, sa.last_name) AS last_name, \
+                         sa.last_name) AS last_name, \
                 coalesce(a.attributes, sa.attributes, '{}'::jsonb) AS attributes, \
                 coalesce(o.slug, o.org_id::text) AS organization, \
                 (SELECT coalesce(jsonb_agg(jsonb_build_object( \
                      'name', name, 'path', path, 'attributes', attributes) ORDER BY path), \
                      '[]'::jsonb) FROM member_groups) AS groups, \
                 (SELECT coalesce(jsonb_agg(DISTINCT jsonb_build_object( \
-                     'name', r.name, 'client', coalesce(kc.keycloak_client_id, r.client_id))), \
+                     'name', r.name, \
+                     'client', coalesce(kc.keycloak_client_id, sp.entity_id, r.client_id))), \
                      '[]'::jsonb) \
                  FROM held JOIN hekatekey_keycloak_roles r USING (role_id) \
                  LEFT JOIN hekatekey_keycloak_clients kc ON kc.client_id = r.client_id \
+                 LEFT JOIN hekatekey_saml_service_providers sp ON sp.id = r.saml_client_id \
                  WHERE r.org_id = $1) AS roles \
          FROM hekatekey_organizations o \
          LEFT JOIN hekatekey_keycloak_service_accounts sa ON sa.org_id = $1 AND sa.user_id = $2 \
          LEFT JOIN hekatekey_users u ON u.user_id = $2 AND sa.user_id IS NULL \
          LEFT JOIN hekatekey_scim_users s ON s.org_id = $1 AND s.user_id = u.user_id \
-         LEFT JOIN hekatekey_keycloak_users k ON k.org_id = $1 AND k.user_id = u.user_id \
          LEFT JOIN hekatekey_keycloak_user_attributes a ON a.org_id = $1 AND a.user_id = u.user_id \
          WHERE o.org_id = $1 AND (u.user_id IS NOT NULL OR sa.user_id IS NOT NULL)",
     )

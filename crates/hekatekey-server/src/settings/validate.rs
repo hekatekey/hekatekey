@@ -5,6 +5,7 @@ use hekatekey_identity::client::{is_valid_scope_name, ScopeSet};
 use hekatekey_identity::password_policy::{
     MAX_ALLOWED_MAX_LENGTH, MAX_ALLOWED_MIN_LENGTH, MIN_ALLOWED_MAX_LENGTH, MIN_ALLOWED_MIN_LENGTH,
 };
+use hekatekey_identity::password_rules::PasswordRules;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use serde::Serialize;
@@ -180,6 +181,9 @@ impl GlobalSettings {
             errors.push("mailer", "must be `log` or `none`");
         }
         errors.range("sessionTtlHours", self.session_ttl_hours, 1, 8760);
+        if let Some(seconds) = self.session_idle_timeout_seconds {
+            errors.range("sessionIdleTimeoutSeconds", seconds, 60, 365 * 86_400);
+        }
     }
 
     fn validate_login_hardening(&self, errors: &mut SettingsErrors) {
@@ -361,6 +365,18 @@ impl GlobalSettings {
             1,
             86_400,
         );
+        errors.range(
+            "passwordGrantRateLimit.maxRequests",
+            i64::from(self.password_grant_rate_limit.max_requests),
+            1,
+            1_000_000,
+        );
+        errors.range(
+            "passwordGrantRateLimit.windowSeconds",
+            self.password_grant_rate_limit.window_seconds,
+            1,
+            86_400,
+        );
     }
 
     fn validate_scopes(&self, errors: &mut SettingsErrors) {
@@ -510,8 +526,48 @@ impl GlobalSettings {
 impl OrganizationSettings {
     pub fn validate(&self) -> Result<(), SettingsErrors> {
         let mut errors = SettingsErrors::default();
-        if let Some(hours) = self.session_ttl_hours {
-            errors.range("sessionTtlHours", hours, 1, 8760);
+        for (field, message) in self.sessions.iter().flat_map(|own| own.problems()) {
+            errors.push(&format!("sessions.{field}"), message);
+        }
+        for (field, message) in self.brute_force.iter().flat_map(|own| own.problems()) {
+            errors.push(&format!("bruteForce.{field}"), message);
+        }
+        for (field, message) in self.security_headers.iter().flat_map(|own| own.problems()) {
+            errors.push(&format!("securityHeaders.{field}"), message);
+        }
+        for (field, message) in self.languages.iter().flat_map(|own| own.problems()) {
+            errors.push(&format!("languages.{field}"), message);
+        }
+        if let Some(Err(problem)) = self.password_policy.as_deref().map(PasswordRules::parse) {
+            errors.push("passwordPolicy", problem);
+        }
+        let code = self.authorization_code_ttl_seconds;
+        for (field, value, min, max) in [
+            ("authorizationCodeTtlSeconds", code, 10, 600),
+            (
+                "interactionTtlSeconds",
+                self.interaction_ttl_seconds,
+                60,
+                3600,
+            ),
+            (
+                "deviceCodeTtlSeconds",
+                self.device_code_ttl_seconds,
+                60,
+                3600,
+            ),
+            ("deviceIntervalSeconds", self.device_interval_seconds, 1, 60),
+            ("userLinkTtlSeconds", self.user_link_ttl_seconds, 60, 86_400),
+            (
+                "adminLinkTtlSeconds",
+                self.admin_link_ttl_seconds,
+                60,
+                86_400,
+            ),
+        ] {
+            if let Some(value) = value {
+                errors.range(field, value, min, max);
+            }
         }
         if let Some(seconds) = self.mfa_challenge_ttl_seconds {
             errors.range("mfaChallengeTtlSeconds", seconds, 30, 1800);

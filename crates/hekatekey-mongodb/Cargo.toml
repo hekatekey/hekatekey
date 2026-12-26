@@ -1,0 +1,32 @@
+[package]
+name = "hekatekey-mongodb"
+description = "MongoDB storage for Hekatekey: the hekatekey-identity storage traits over a replica set or a sharded cluster."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["oauth2", "oidc", "mongodb", "identity", "authentication"]
+categories = ["authentication", "database"]
+# Not published until every storage trait is implemented (#137).
+publish = false
+
+[dependencies]
+hekatekey-core = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+mongodb = { workspace = true }
+rand_core = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+futures-util = { workspace = true }
+
+[lints]
+workspace = true

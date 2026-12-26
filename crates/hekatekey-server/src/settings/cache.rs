@@ -6,17 +6,25 @@ use std::time::{Duration as StdDuration, Instant};
 
 use chrono::Duration;
 use hekatekey_core::Error;
+use hekatekey_identity::browser_headers::BrowserHeaders;
+use hekatekey_identity::brute_force::BruteForce;
 use hekatekey_identity::client::{ScopeCatalog, ScopeSet};
+use hekatekey_identity::custom_domain::{host_name, CUSTOM_DOMAIN};
+use hekatekey_identity::languages::Languages;
 use hekatekey_identity::lockout::LockoutPolicy;
 use hekatekey_identity::password_policy::PasswordPolicy;
+use hekatekey_identity::password_reset::DEFAULT_PASSWORD_RESET_TTL_MINUTES;
+use hekatekey_identity::password_rules::PasswordRules;
 use hekatekey_identity::rate_limit::RateLimitPolicy;
+use hekatekey_identity::refresh::RefreshPolicy;
 use hekatekey_identity::role::Role;
+use hekatekey_identity::session_lifetimes::SessionLifetimes;
 use hekatekey_identity::signing_key::SigningAlgorithm;
+use hekatekey_identity::storage::SettingsScope;
 use hekatekey_identity::storage::{SettingsStore, Storage};
-use hekatekey_postgres::SettingsScope;
-use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::stored::{load_stored, IgnoredField, IgnoredFields};
 use super::types::{GlobalSettings, OrganizationSettings, WebAuthnConfig};
 use super::validate::{parse_role_name, valid_audience};
 use crate::auth::client_ip::{Cidr, TrustedProxies};
@@ -41,6 +49,10 @@ impl GlobalSettings {
             max_requests: self.oauth_rate_limit.max_requests,
             window: Duration::seconds(self.oauth_rate_limit.window_seconds),
         };
+        let password_grant_rate_limit = RateLimitPolicy {
+            max_requests: self.password_grant_rate_limit.max_requests,
+            window: Duration::seconds(self.password_grant_rate_limit.window_seconds),
+        };
         let (scope_catalog, role_scopes) = self.to_scope_catalog_and_roles();
         let issuer = self
             .issuer
@@ -52,6 +64,7 @@ impl GlobalSettings {
             hardening,
             tokens,
             oauth_rate_limit,
+            password_grant_rate_limit,
             issuer,
             scope_catalog,
             role_scopes,
@@ -77,6 +90,14 @@ impl GlobalSettings {
                 &self.authorization_details,
             ),
             fapi_profile: self.fapi_profile,
+            user_link_ttl: Duration::minutes(DEFAULT_PASSWORD_RESET_TTL_MINUTES),
+            admin_link_ttl: Duration::minutes(DEFAULT_PASSWORD_RESET_TTL_MINUTES),
+            login_with_email_allowed: true,
+            password_rules: PasswordRules::default(),
+            security_headers: BrowserHeaders::default(),
+            languages: Languages::default(),
+            brute_force: None,
+            registration_email_as_username: false,
             logout: self.logout.to_effective(),
             password_policy: PasswordPolicy {
                 min_length: self.password_policy.min_length,
@@ -104,7 +125,6 @@ impl GlobalSettings {
     fn to_auth_config(&self) -> AuthConfig {
         let defaults = AuthConfig::default();
         AuthConfig {
-            session_ttl: Duration::hours(self.session_ttl_hours),
             secure_cookies: self.secure_cookies,
             signup: SignupPolicy::parse(&self.signup).unwrap_or(defaults.signup),
             public_url: self.public_url.as_deref().and_then(parse_public_url),
@@ -114,11 +134,12 @@ impl GlobalSettings {
 
     fn to_hardening_config(&self) -> LoginHardeningConfig {
         LoginHardeningConfig {
-            lockout: LockoutPolicy {
+            lockout: Some(LockoutPolicy {
                 max_failed_attempts: self.lockout.max_failures,
                 lockout_duration: Duration::seconds(self.lockout.lock_seconds),
                 reset_window: Duration::seconds(self.lockout.window_seconds),
-            },
+                growth: None,
+            }),
             rate_limit: RateLimitPolicy {
                 max_requests: self.rate_limit.max_requests,
                 window: Duration::seconds(self.rate_limit.window_seconds),
@@ -142,9 +163,16 @@ impl GlobalSettings {
                 .clone()
                 .filter(|audience| valid_audience(audience)),
             access_token_ttl: Duration::seconds(self.tokens.access_token_ttl_seconds),
-            refresh_idle_timeout: Duration::seconds(self.tokens.refresh_idle_timeout_seconds),
-            refresh_absolute_lifetime: Duration::seconds(
-                self.tokens.refresh_absolute_lifetime_seconds,
+            longest_access_token_ttl: Duration::seconds(self.tokens.access_token_ttl_seconds),
+            sessions: SessionLifetimes::new(
+                Duration::hours(self.session_ttl_hours),
+                self.session_idle_timeout_seconds.map(Duration::seconds),
+                RefreshPolicy {
+                    idle_timeout: Duration::seconds(self.tokens.refresh_idle_timeout_seconds),
+                    absolute_lifetime: Duration::seconds(
+                        self.tokens.refresh_absolute_lifetime_seconds,
+                    ),
+                },
             ),
             signing_algorithm: SigningAlgorithm::parse(&self.tokens.signing_algorithm)
                 .unwrap_or(SigningAlgorithm::MlDsa65),
@@ -204,8 +232,42 @@ impl OrganizationSettings {
     /// `global` with these overrides applied.
     pub fn apply(&self, global: &EffectiveSettings) -> EffectiveSettings {
         let mut effective = global.clone();
-        if let Some(hours) = self.session_ttl_hours {
-            effective.auth.session_ttl = Duration::hours(hours);
+        if let Some(own) = &self.sessions {
+            effective.tokens.sessions = own.apply(&global.tokens.sessions);
+        }
+        if let Some(own) = &self.security_headers {
+            effective.security_headers = own.clone();
+        }
+        if let Some(own) = &self.languages {
+            effective.languages = own.clone();
+        }
+        effective.brute_force = self.brute_force.clone();
+        if let Some(policy) = &self.password_policy {
+            // Checked when it was written: one that another version wrote and
+            // this one cannot read allows no new password.
+            let rules = PasswordRules::parse(policy);
+            effective.password_rules = rules.unwrap_or_else(|_| PasswordRules::unreadable());
+        }
+        let code = self.authorization_code_ttl_seconds;
+        for (value, own) in [
+            (&mut effective.oauth.code_ttl, code),
+            (
+                &mut effective.oauth.interaction_ttl,
+                self.interaction_ttl_seconds,
+            ),
+            (
+                &mut effective.grants.device_code_ttl,
+                self.device_code_ttl_seconds,
+            ),
+            (&mut effective.user_link_ttl, self.user_link_ttl_seconds),
+            (&mut effective.admin_link_ttl, self.admin_link_ttl_seconds),
+        ] {
+            if let Some(seconds) = own {
+                *value = Duration::seconds(seconds);
+            }
+        }
+        if let Some(seconds) = self.device_interval_seconds {
+            effective.grants.device_interval = seconds;
         }
         if let Some(seconds) = self.mfa_challenge_ttl_seconds {
             effective.hardening.mfa_challenge_ttl = Duration::seconds(seconds);
@@ -266,6 +328,12 @@ impl OrganizationSettings {
         if let Some(profile) = self.fapi_profile {
             effective.fapi_profile = global.fapi_profile.max(profile);
         }
+        if let Some(allowed) = self.login_with_email_allowed {
+            effective.login_with_email_allowed = allowed;
+        }
+        if let Some(email) = self.registration_email_as_username {
+            effective.registration_email_as_username = email;
+        }
         effective
     }
 }
@@ -275,9 +343,21 @@ impl OrganizationSettings {
 pub struct EffectiveSettings {
     pub auth: AuthConfig,
     pub hardening: LoginHardeningConfig,
+    /// An organization's own password rules (none for the deployment, whose
+    /// policy applies anyway).
+    pub password_rules: PasswordRules,
+    /// The security headers of pages, and their languages (per organization
+    /// only).
+    pub security_headers: BrowserHeaders,
+    pub languages: Languages,
+    /// An organization's own lockout, which counts at itself; the
+    /// deployment's is `hardening.lockout`.
+    pub brute_force: Option<BruteForce>,
     pub tokens: TokenSettings,
     /// Per-address limit on the OAuth endpoints.
     pub oauth_rate_limit: RateLimitPolicy,
+    /// Per confidential client on the password grant.
+    pub password_grant_rate_limit: RateLimitPolicy,
     /// `None`: tokens are not configured (no `issuer` and no `publicUrl`).
     pub issuer: Option<String>,
     pub scope_catalog: ScopeCatalog,
@@ -303,6 +383,14 @@ pub struct EffectiveSettings {
     /// The FAPI 2.0 profile (for an organization: the stricter of its own
     /// and the deployment's).
     pub fapi_profile: crate::fapi::FapiProfile,
+    /// How long a link in an email is good: one the user asked for, and one
+    /// an administrator sent.
+    pub user_link_ttl: Duration,
+    pub admin_link_ttl: Duration,
+    /// Whether an organization's members sign in to it with their email, and
+    /// whether that is their user name (per organization only).
+    pub login_with_email_allowed: bool,
+    pub registration_email_as_username: bool,
     /// OpenID Connect logout (deployment-wide).
     pub logout: crate::logout::settings::LogoutSettings,
     /// NIST SP 800-63B-4 password length and breached-password policy.
@@ -364,37 +452,75 @@ impl Default for EffectiveSettings {
 pub struct SettingsSnapshot {
     global: Arc<EffectiveSettings>,
     organizations: HashMap<Uuid, Arc<EffectiveSettings>>,
+    /// The one organization of each custom domain.
+    hosts: HashMap<String, Uuid>,
+    /// Stored fields without effect.
+    ignored: Vec<IgnoredField>,
 }
 
 impl SettingsSnapshot {
     /// Build from raw documents: `global` (`None` = all defaults) and each
-    /// organization's overrides. A document that does not parse is an
-    /// error — the server must not silently run on defaults when the
+    /// organization's overrides. A field this version does not know is
+    /// ignored; a document that does not parse otherwise is an error — the server must not silently run on defaults when the
     /// operator configured something else.
     pub fn from_documents(
         global: Option<&serde_json::Value>,
         organizations: &[(Uuid, serde_json::Value)],
     ) -> Result<Self, Error> {
+        let mut ignored = Vec::new();
+        let mut ignore = |organization, paths: Vec<String>| {
+            ignored.extend(
+                paths
+                    .into_iter()
+                    .map(|path| IgnoredField { organization, path }),
+            );
+        };
         let global_doc: GlobalSettings = match global {
             None => GlobalSettings::default(),
-            Some(document) => serde_json::from_value(document.clone()).map_err(|e| {
-                Error::Internal(format!("the stored global settings do not parse: {e}"))
-            })?,
+            Some(document) => {
+                let (parsed, paths) = load_stored(document).map_err(|e| {
+                    Error::Internal(format!("the stored global settings do not parse: {e}"))
+                })?;
+                ignore(None, paths);
+                parsed
+            }
         };
         let global = Arc::new(global_doc.to_effective());
         let mut by_org = HashMap::new();
+        let mut named: HashMap<String, Vec<Uuid>> = HashMap::new();
         for (org_id, document) in organizations {
-            let overrides: OrganizationSettings = serde_json::from_value(document.clone())
-                .map_err(|e| {
+            let (overrides, paths) =
+                load_stored::<OrganizationSettings>(document).map_err(|e| {
                     Error::Internal(format!(
                         "the stored settings of organization {org_id} do not parse: {e}"
                     ))
                 })?;
+            ignore(Some(*org_id), paths);
+            if let Some(domain) = &overrides.custom_domain {
+                named.entry(host_name(domain)).or_default().push(*org_id);
+            }
+            let policy = overrides.password_policy.as_deref();
+            if let Some(Err(e)) = policy.map(PasswordRules::parse) {
+                tracing::error!(%org_id, error = %e, "the organization's password policy cannot be \
+                     read: its members cannot set a password until an operator corrects it");
+            }
             by_org.insert(*org_id, Arc::new(overrides.apply(&global)));
+        }
+        let mut hosts = HashMap::new();
+        for (domain, organizations) in named {
+            if let [only] = organizations[..] {
+                hosts.insert(domain, only);
+                continue;
+            }
+            for org_id in organizations {
+                ignore(Some(org_id), vec![CUSTOM_DOMAIN.to_string()]);
+            }
         }
         Ok(SettingsSnapshot {
             global,
             organizations: by_org,
+            hosts,
+            ignored,
         })
     }
 
@@ -402,21 +528,17 @@ impl SettingsSnapshot {
         self.global.clone()
     }
 
-    /// The organization whose custom domain is `host` (compared without a
-    /// port, case-insensitively). With several claiming it, the one with the
-    /// smallest id wins — deterministic, and the settings route refuses a
-    /// domain another organization already uses.
+    /// The organization whose custom domain is `host`, compared by
+    /// [`host_name`]. Nobody's, when several have it: only settings from
+    /// before the storage refused that can be so.
     pub fn org_for_host(&self, host: &str) -> Option<Uuid> {
-        let host = host
-            .rsplit_once(':')
-            .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
-            .map_or(host, |(name, _)| name)
-            .to_ascii_lowercase();
-        self.organizations
-            .iter()
-            .filter(|(_, settings)| settings.custom_domain.as_deref() == Some(host.as_str()))
-            .map(|(org_id, _)| *org_id)
-            .min()
+        self.hosts.get(&host_name(host)).copied()
+    }
+
+    /// Every organization with settings of its own.
+    pub fn organizations(&self) -> impl Iterator<Item = (Uuid, &EffectiveSettings)> {
+        let organizations = self.organizations.iter();
+        organizations.map(|(org_id, settings)| (*org_id, settings.as_ref()))
     }
 
     /// The settings in force for `org_id`: its overrides over the global
@@ -434,19 +556,17 @@ pub struct SettingsCache {
     pub(crate) store: Arc<dyn SettingsStore>,
     cached: RwLock<Option<(Arc<SettingsSnapshot>, Instant)>>,
     refresh: StdDuration,
+    ignored: IgnoredFields,
 }
 
 impl SettingsCache {
-    pub fn new(pool: PgPool) -> Self {
-        Self::with_storage(&hekatekey_postgres::storage(pool))
-    }
-
     /// The same over any backend.
     pub fn with_storage(storage: &Storage) -> Self {
         SettingsCache {
             store: storage.settings.clone(),
             cached: RwLock::new(None),
             refresh: SETTINGS_REFRESH,
+            ignored: IgnoredFields::default(),
         }
     }
 
@@ -482,6 +602,7 @@ impl SettingsCache {
             global.as_ref(),
             &organizations,
         )?);
+        self.ignored.warn_about(&snapshot.ignored);
         *self.cached.write().expect("settings lock") = Some((snapshot.clone(), Instant::now()));
         Ok(snapshot)
     }

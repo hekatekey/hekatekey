@@ -8,14 +8,16 @@ use hekatekey_server::testing;
 
 use std::sync::Arc;
 
-use base64::Engine as _;
 use hekatekey_server::oauth::ciba::SafeNotificationSender;
 use serde_json::{json, Value};
 use testing::grants::{
     payment, post_form, settings, spawn_custom, CapturingMailer, CIBA_GRANT, PAYMENT,
 };
 use testing::oauth::{call, create_agent, now, DpopKey, JWT_BEARER};
-use testing::oidc::{decode_jwt, register, signup, Browser, User, PASSWORD};
+use testing::oidc::{
+    decode_jwt, make_operator, register, set_organization, signup, Browser, User, PASSWORD,
+};
+use testing::scim::provision;
 use testing::tls::{Route, TestHttps};
 use testing::{isolated_pool, App};
 use uuid::Uuid;
@@ -35,13 +37,16 @@ async fn world(label: &str, patch: Value, receiver: Option<&TestHttps>) -> Optio
     for (k, v) in patch.as_object().unwrap() {
         settings[k] = v.clone();
     }
-    let ca = receiver.map(|r| r.ca_der.clone());
-    let app = spawn_custom(&pool, settings, mailer.clone(), move |state| match ca {
-        Some(ca) => {
-            state.with_ciba_notification_sender(Arc::new(SafeNotificationSender::for_tests(&ca)))
-        }
-        None => state,
-    })
+    let outbound = receiver.map(TestHttps::outbound);
+    let app = spawn_custom(
+        &pool,
+        settings,
+        mailer.clone(),
+        move |state| match outbound {
+            Some(outbound) => state.with_outbound(outbound),
+            None => state,
+        },
+    )
     .await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     Some(World {
@@ -227,6 +232,56 @@ async fn poll_mode_the_user_approves_on_the_page_and_the_client_polls() {
         (status, body["error"].as_str()),
         (401, Some("invalid_client"))
     );
+    world.db.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_approval_follows_its_organization_and_the_session_it_is_given_in() {
+    let Some(world) = world("ciba_settings", json!({}), None).await else {
+        return;
+    };
+    make_operator(&world.app, &world.user).await;
+    let sessions = json!({ "rememberMe": true, "maxSeconds": 3600, "rememberMeMaxSeconds": 86400 });
+    let settings = json!({ "interactionTtlSeconds": 120, "sessions": sessions });
+    set_organization(&world.app, &world.user, settings).await;
+    let client = ciba_client(&world, "poll", json!({})).await;
+    let form = [("scope", "openid"), ("login_hint", "ada@example.com")];
+    let (status, started) = bc_authorize(&world, &client, &form).await;
+    assert_eq!(status, 200, "{started}");
+
+    let link = world.mailer.approve_link("ada@example.com").await;
+    let browser = Browser::new(&world.app);
+    let login = browser.open(&link).await.page();
+    let number = |sql: &'static str| {
+        let pool = world.pool.clone();
+        async move {
+            let number: i64 = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();
+            number
+        }
+    };
+    let allowed = number(
+        "SELECT round(extract(epoch FROM expires_at - created_at))::bigint \
+         FROM hekatekey_interactions",
+    )
+    .await;
+    assert!((60..=120).contains(&allowed), "{allowed}");
+
+    let fields = [
+        ("email", "ada@example.com"),
+        ("password", PASSWORD),
+        ("rememberMe", "on"),
+    ];
+    let approval = browser.submit(&login, &fields, None).await.page();
+    let done = browser
+        .submit(&approval, &[], Some(("decision", "approve")))
+        .await
+        .page();
+    let outcome = done.attr("#result", "data-outcome");
+    assert_eq!(outcome.as_deref(), Some("approved"));
+    // The one signed in with, and the one behind the tokens.
+    let remembered = "SELECT count(*) FROM hekatekey_sessions WHERE remember_me \
+                      AND expires_at > now() + interval '20 hours'";
+    assert_eq!(number(remembered).await, 2);
     world.db.cleanup().await;
 }
 
@@ -1001,7 +1056,7 @@ async fn an_agent_asks_its_sponsor_to_approve_a_payment() {
 #[tokio::test]
 async fn the_sender_only_calls_https_public_endpoints() {
     use hekatekey_server::oauth::ciba::{ClientNotificationSender, NotificationSendError};
-    let sender = SafeNotificationSender::new();
+    let sender = SafeNotificationSender::new(Arc::default());
     let timeout = std::time::Duration::from_secs(2);
     for endpoint in [
         "http://client.example.com/cb",
@@ -1230,35 +1285,18 @@ async fn an_agent_limited_to_resources_names_one() {
 }
 
 /// The default sender reaches a private client only when its host is
-/// allowed and its certificate authority trusted, by the settings.
+/// allowed and its certificate authority trusted by the operator.
 #[tokio::test]
-async fn private_notification_endpoints_need_the_settings() {
+async fn private_notification_endpoints_need_the_operator() {
     let receiver = TestHttps::start().await;
     receiver.set("/cb", Route::text("", "text/plain").status(204));
-    let pem = format!(
-        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-        base64::engine::general_purpose::STANDARD
-            .encode(&receiver.ca_der)
-            .as_bytes()
-            .chunks(64)
-            .map(|line| std::str::from_utf8(line).unwrap())
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
     for allowed in [false, true] {
-        let patch = if allowed {
-            json!({"ciba": {"enabled": true, "notification": {
-                "allowedPrivateHosts": ["localhost"], "trustedCertificates": [pem.clone()]
-            }}})
+        let (label, reaching) = if allowed {
+            ("ciba_private_ok", Some(&receiver))
         } else {
-            json!({})
+            ("ciba_private_no", None)
         };
-        let label = if allowed {
-            "ciba_private_ok"
-        } else {
-            "ciba_private_no"
-        };
-        let Some(world) = world(label, patch, None).await else {
+        let Some(world) = world(label, json!({}), reaching).await else {
             return;
         };
         let client = ciba_client(
@@ -1595,5 +1633,56 @@ async fn push_mode_retries_transient_failures_without_consuming_the_grant() {
     assert_eq!(again.delivered, 0);
     assert_eq!(receiver.requests("/push").len(), 2);
 
+    world.db.cleanup().await;
+}
+
+/// A member without an email is named by user name, finds the request in the
+/// inbox or at its link, and is sent no email.
+#[tokio::test]
+async fn a_member_without_an_email_is_asked_by_user_name() {
+    let Some(world) = world("ciba_user_name", json!({}), None).await else {
+        return;
+    };
+    let client = ciba_client(&world, "poll", json!({})).await;
+    let bob = provision(&world.app, &world.user, "bob", None).await;
+    let hint = |name: &'static str| [("scope", "openid"), ("login_hint", name)];
+    let (status, started) = bc_authorize(&world, &client, &hint("BOB")).await;
+    assert_eq!(status, 200, "{started}");
+    let auth_req_id = started["auth_req_id"].as_str().unwrap().to_string();
+
+    // The email of someone else, asked after, is the only one sent.
+    let (status, _) = bc_authorize(&world, &client, &hint("ada@example.com")).await;
+    assert_eq!(status, 200);
+    world.mailer.approve_link("ada@example.com").await;
+    let sent = world.mailer.sent.lock().unwrap().len();
+    assert_eq!(sent, 1);
+
+    let approval: String = sqlx::query_scalar(
+        "SELECT approval_id::text FROM hekatekey_backchannel_requests WHERE user_id::text = $1",
+    )
+    .bind(&bob)
+    .fetch_one(&world.pool)
+    .await
+    .unwrap();
+    let browser = Browser::new(&world.app);
+    let page = browser
+        .open(&world.app.url(&format!("/approve/{approval}")))
+        .await
+        .page();
+    assert_eq!(
+        page.attr("input[name=email]", "value").as_deref(),
+        Some("bob"),
+        "the requested account is suggested"
+    );
+    let page = browser.login(&page, "bob", PASSWORD).await.page();
+    assert!(page.has("button#approve"), "{}", page.body);
+    browser
+        .submit(&page, &[], Some(("decision", "approve")))
+        .await
+        .page();
+    let (status, tokens) = poll(&world, &client, &auth_req_id).await;
+    assert_eq!(status, 200, "{tokens}");
+    let (_, id) = decode_jwt(tokens["id_token"].as_str().unwrap());
+    assert_eq!(id["sub"], bob.as_str());
     world.db.cleanup().await;
 }

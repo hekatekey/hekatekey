@@ -49,6 +49,7 @@
 //! module's own doc comment is the one that predates it.)
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -261,7 +262,15 @@ pub trait CredentialStore: Send + Sync {
     /// hash; there is no separate "create vs update" split, same reasoning
     /// [`OrganizationStore::upsert_user`]'s doc comment gives for why that
     /// trait has no create/update split either.
-    async fn set_password_hash(&self, user_id: Uuid, password_hash: &str) -> Result<(), Error>;
+    ///
+    /// In the same step the hash it replaces joins the previous passwords,
+    /// of which the newest `keep` stay and the rest is forgotten.
+    async fn set_password_hash(
+        &self,
+        user_id: Uuid,
+        password_hash: &str,
+        keep: usize,
+    ) -> Result<(), Error>;
 
     /// Store the same password as `rehashed` if the hash is still `current`.
     /// Not an error if it is not: the password was changed while the old one
@@ -299,6 +308,22 @@ pub trait CredentialStore: Send + Sync {
     /// this defensively ("make sure this user can't password-login anymore")
     /// without first checking whether a password was ever set.
     async fn delete_password_hash(&self, user_id: Uuid) -> Result<(), Error>;
+
+    /// When the password was last set. Storing the same one hashed again
+    /// ([`CredentialStore::rehash_password`]) does not count. The epoch when
+    /// that was not kept, `None` without a password.
+    async fn password_set_at(&self, user_id: Uuid) -> Result<Option<DateTime<Utc>>, Error>;
+
+    /// The previous passwords, the most recently retired first. The same
+    /// trust boundary as [`CredentialStore::get_password_hash`].
+    async fn previous_passwords(&self, user_id: Uuid) -> Result<Vec<PreviousPassword>, Error>;
+}
+
+/// A password an account used before.
+#[derive(Clone)]
+pub struct PreviousPassword {
+    pub password_hash: String,
+    pub set_at: DateTime<Utc>,
 }
 
 /// Resolves `(email, password)` to an authenticated [`User`] — the

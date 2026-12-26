@@ -33,6 +33,7 @@ use serde_json::{json, Map, Value};
 use super::params::Params;
 use crate::auth::token_routes::token_config;
 use crate::auth::HekatekeyState;
+use crate::keycloak::claims::extend_userinfo;
 use crate::REALM;
 
 /// An RFC 6750 §3 error response.
@@ -335,9 +336,9 @@ async fn respond(
     if service_account {
         body.insert("sub".into(), json!(claims.sub));
         if let Some(realm) = &realm {
-            match crate::keycloak::claims::userinfo_claims(realm, claims, SignIn::default()).await {
-                Ok(mapped) => body.extend(mapped),
-                Err(e) => return crate::internal_error("UserInfo claims", e).into_response(),
+            let sign_in = SignIn::default();
+            if let Err(e) = extend_userinfo(realm, claims, sign_in, &mut body).await {
+                return crate::internal_error("UserInfo claims", e).into_response();
             }
         }
         return answer(state, &config, &client, body).await;
@@ -356,10 +357,10 @@ async fn respond(
         .and_then(|context| context.claims.as_ref())
         .and_then(|value| ClaimsRequest::from_value(value).ok())
         .unwrap_or_default();
-    let profile = match state.provider.oidc.user_profile(user_id).await {
+    let profile = match super::profile::member_profile(state, claims.org_id, user_id).await {
         Ok(Some(profile)) => profile,
         Ok(None) => return invalid_token(),
-        Err(e) => return crate::internal_error("loading the profile", e).into_response(),
+        Err(e) => return e.into_response(),
     };
     body.insert("sub".into(), json!(subjects.subject_for(&client, user_id)));
     let userinfo = (!requested.userinfo.is_empty()).then_some(&requested.userinfo);
@@ -377,13 +378,8 @@ async fn respond(
                 claims_request: context.and_then(|context| context.claims.clone()),
                 ..SignIn::default()
             };
-            match crate::keycloak::claims::userinfo_claims(realm, claims, sign_in).await {
-                Ok(mapped) => {
-                    for (name, value) in mapped {
-                        body.entry(name).or_insert(value);
-                    }
-                }
-                Err(e) => return crate::internal_error("UserInfo claims", e).into_response(),
+            if let Err(e) = extend_userinfo(realm, claims, sign_in, &mut body).await {
+                return crate::internal_error("UserInfo claims", e).into_response();
             }
         }
     }

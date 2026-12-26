@@ -27,9 +27,12 @@ use crate::client::ClientStore;
 use crate::credential::CredentialStore;
 use crate::device::DeviceAuthorizationStore;
 use crate::group::GroupStore;
+use crate::install::Installer;
 use crate::invitation::Invitation;
 use crate::invitation::InvitationStore;
+use crate::keycloak_import::KeycloakImporter;
 use crate::keycloak_storage::KeycloakStore;
+use crate::ldap::store::DirectoryStore;
 use crate::lockout::LockoutStore;
 use crate::mfa::MfaStore;
 use crate::mfa_challenge::MfaChallengeStore;
@@ -41,8 +44,8 @@ use crate::par::PushedRequestStore;
 use crate::password_reset::PasswordResetStore;
 use crate::rate_limit::RateLimitStore;
 use crate::refresh::{
-    AccessTokenDenylist, FamilyRevocationReason, FamilyStatus, RefreshExchange, RefreshTokenRecord,
-    RefreshTokenStore,
+    AccessTokenDenylist, FamilyRevocationReason, FamilyStatus, RefreshExchange, RefreshRule,
+    RefreshTokenRecord, RefreshTokenStore,
 };
 use crate::saml::store::SamlStorage;
 use crate::scim::store::{ScimStore, ScimTokenStore};
@@ -77,6 +80,8 @@ pub struct StoredClientPolicy {
     /// Origins allowed to call the client-facing endpoints from a browser
     /// (CORS), besides its redirect URIs' origins.
     pub web_origins: Vec<String>,
+    /// The client's own token and session lifetimes.
+    pub lifetimes: crate::session_lifetimes::ClientLifetimes,
 }
 
 impl Default for StoredClientPolicy {
@@ -89,6 +94,7 @@ impl Default for StoredClientPolicy {
             headless_origins: Vec::new(),
             fapi_profile: None,
             web_origins: Vec::new(),
+            lifetimes: Default::default(),
         }
     }
 }
@@ -279,8 +285,9 @@ pub trait OidcStore: Send + Sync {
     /// Mark `user_id`'s email address verified (or not).
     async fn set_email_verified(&self, user_id: Uuid, verified: bool) -> Result<(), Error>;
 
-    /// The organization whose slug is `slug` (case-insensitive).
-    async fn organization_by_slug(&self, slug: &str) -> Result<Option<Uuid>, Error>;
+    /// The organization whose slug is `slug`, whatever the case, and its
+    /// slug as it was written.
+    async fn organization_by_slug(&self, slug: &str) -> Result<Option<(Uuid, String)>, Error>;
 
     /// Set (or clear) `org_id`'s slug. A slug taken by another organization
     /// is a validation error.
@@ -584,6 +591,12 @@ pub trait TokenBindingStore: Send + Sync {
 }
 
 /// Settings documents. Untyped here: the server validates before writing.
+///
+/// One field is the store's to look at: no two organizations have the same
+/// `customDomain`, compared by [`host_name`](crate::custom_domain::host_name).
+/// The transaction that writes the second one fails with
+/// [`taken`](crate::custom_domain::taken) and changes nothing, however many
+/// write at once.
 #[async_trait]
 pub trait SettingsStore: Send + Sync {
     /// The document for `scope`, if one was ever written.
@@ -601,6 +614,16 @@ pub trait SettingsStore: Send + Sync {
         document: &serde_json::Value,
         updated_by: Option<Uuid>,
     ) -> Result<SettingsRow, Error>;
+
+    /// [`Self::put`], only while the document is still at `version` (`None`:
+    /// while there is none). `None`: it is not, and nothing was written.
+    async fn replace(
+        &self,
+        scope: SettingsScope,
+        document: &serde_json::Value,
+        version: Option<i64>,
+        updated_by: Option<Uuid>,
+    ) -> Result<Option<SettingsRow>, Error>;
 
     /// Remove an organization's overrides (it then follows the global
     /// settings). `false` when there were none. The global row cannot be
@@ -789,7 +812,7 @@ pub trait RefreshTokenStorage: RefreshTokenStore + AccessTokenDenylist + Send + 
         &self,
         presented_hash: &str,
         next_hash: &str,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
         audit: Option<NewAuditEvent>,
     ) -> Result<RefreshExchange, Error>;
 
@@ -798,7 +821,7 @@ pub trait RefreshTokenStorage: RefreshTokenStore + AccessTokenDenylist + Send + 
     async fn renew_recording(
         &self,
         presented_hash: &str,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
         audit: Option<NewAuditEvent>,
     ) -> Result<RefreshExchange, Error>;
 }
@@ -934,7 +957,7 @@ pub struct Storage {
     pub initial_access_tokens: Arc<dyn InitialAccessTokenStore>,
     /// `jti`s of client assertions already accepted.
     pub jwt_replay: Arc<dyn JwtReplayStore>,
-    /// Accounts linked to an external issuer.
+    /// Accounts linked to a trusted issuer of JWT authorization grants.
     pub federated_identities: Arc<dyn FederatedIdentityStore>,
     /// Upstream OIDC identity providers configured per organization.
     pub identity_providers: Arc<dyn IdentityProviderStore>,
@@ -942,6 +965,8 @@ pub struct Storage {
     pub broker_states: Arc<dyn BrokerStateStore>,
     /// Accounts linked to upstream brokered identity providers.
     pub broker_identities: Arc<dyn BrokerFederatedIdentityStore>,
+    /// The same for SAML identity providers.
+    pub saml_identities: Arc<dyn BrokerFederatedIdentityStore>,
     /// The pairwise subject salt.
     pub subject_salt: Arc<dyn SubjectSaltStore>,
     /// SCIM resources and tokens.
@@ -960,6 +985,13 @@ pub struct Storage {
     pub saml: Arc<dyn SamlStorage>,
     /// The Keycloak-compatible surface; its routes exist only when it does.
     pub keycloak: Option<Arc<dyn KeycloakStore>>,
+    /// Writes an imported Keycloak realm; `None` where that is unsupported.
+    pub keycloak_importer: Option<Arc<dyn KeycloakImporter>>,
+    /// Schema and first-time initialization.
+    pub installer: Arc<dyn Installer>,
+    /// LDAP directories and the members imported from them; `None` for a
+    /// backend whose organizations cannot have one.
+    pub directories: Option<Arc<dyn DirectoryStore>>,
     /// Backend health probe and optional connection-pool diagnostics.
     pub diagnostics: Arc<dyn StorageDiagnostics>,
     /// Unified background TTL / expired-row pruner.

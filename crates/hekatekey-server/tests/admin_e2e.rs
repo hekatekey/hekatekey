@@ -614,7 +614,7 @@ async fn only_platform_operators_read_and_change_settings_and_writes_are_validat
     assert_eq!(
         call(
             ops.put(&org_settings_url)
-                .json(&json!({ "sessionTtlHours": 0 }))
+                .json(&json!({ "sessions": { "maxSeconds": 0 } }))
         )
         .await
         .0,
@@ -632,17 +632,20 @@ async fn only_platform_operators_read_and_change_settings_and_writes_are_validat
     );
     let (status, saved) = call(
         ops.put(&org_settings_url)
-            .json(&json!({ "sessionTtlHours": 2 })),
+            .json(&json!({ "sessions": { "maxSeconds": 7200 } })),
     )
     .await;
     assert_eq!(status, 200, "{saved}");
-    assert_eq!(saved["overrides"]["sessionTtlHours"], 2);
+    assert_eq!(saved["overrides"]["sessions"]["maxSeconds"], 7200);
     let missing = app.url(&format!("/admin/organizations/{}/settings", Uuid::now_v7()));
     assert_eq!(call(ops.get(&missing)).await.0, 404);
     assert_eq!(
-        call(ops.put(&missing).json(&json!({ "sessionTtlHours": 2 })))
-            .await
-            .0,
+        call(
+            ops.put(&missing)
+                .json(&json!({ "sessions": { "maxSeconds": 7200 } }))
+        )
+        .await
+        .0,
         404
     );
     assert_eq!(call(ops.delete(&org_settings_url)).await.0, 204);

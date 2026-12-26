@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::ldap::config::EditMode;
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::scim::patch;
@@ -16,9 +17,10 @@ use hekatekey_identity::scim::projection::Projection;
 use hekatekey_identity::scim::resource::{check_schemas, normalize};
 use hekatekey_identity::scim::schema::ResourceKind;
 use hekatekey_identity::scim::store::{
-    GroupWrite, ScimGroupRecord, ScimStoreError, ScimUserRecord, UserUpdate, UserWrite,
+    AccountEmail, GroupWrite, ScimGroupRecord, ScimStoreError, ScimUserRecord, UserUpdate,
+    UserWrite, PASSWORD_NOT_PROVISIONED,
 };
-use hekatekey_identity::scim::{ScimError, ENTERPRISE_USER_SCHEMA};
+use hekatekey_identity::scim::{ScimError, ScimType, ENTERPRISE_USER_SCHEMA};
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
 use hekatekey_identity::storage::ScimStorage;
 use serde_json::{Map, Value};
@@ -28,7 +30,9 @@ use super::auth::Caller;
 use super::http::{internal, tag_matches};
 use super::render::{self, Base};
 use crate::auth::login_hardening::{record, ClientContext};
-use crate::auth::routes::{normalize_email, validate_password_for_policy};
+use crate::auth::new_password::{self, Holder};
+use crate::auth::routes::normalize_email;
+use crate::ldap::password::{keeper, read_only, Keeper};
 use crate::settings::EffectiveSettings;
 use crate::HekatekeyState;
 
@@ -44,6 +48,10 @@ pub(crate) struct Ctx {
     pub base: Base,
     pub settings: Arc<EffectiveSettings>,
     pub client: ClientContext,
+    /// Whether an email-shaped `userName` is the email of a user whose
+    /// `emails` has none. Identity providers send it as one; in the Keycloak
+    /// APIs a user name is only a name.
+    pub user_name_is_email: bool,
 }
 
 impl Ctx {
@@ -199,35 +207,65 @@ fn user_input(mut document: Map<String, Value>) -> Result<UserInput, ScimError> 
     })
 }
 
-/// The email an account is created with (and, while the organization owns
-/// it, kept at): the primary email, else the first work email, else the
-/// first email, else an email-shaped `userName`.
-fn account_email(input: &UserInput) -> Option<String> {
-    let emails: Vec<&Value> = input
-        .document
-        .get("emails")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().collect())
-        .unwrap_or_default();
-    let value = |e: &&Value| e.get("value").and_then(Value::as_str).map(str::to_string);
-    let mut candidates: Vec<String> = Vec::new();
-    candidates.extend(
-        emails
-            .iter()
-            .filter(|e| e.get("primary") == Some(&Value::Bool(true)))
-            .filter_map(value),
-    );
-    candidates.extend(
-        emails
-            .iter()
-            .filter(|e| e.get("type").and_then(Value::as_str) == Some("work"))
-            .filter_map(value),
-    );
-    candidates.extend(emails.iter().filter_map(value));
-    candidates.push(input.user_name.clone());
-    candidates
-        .into_iter()
-        .find_map(|candidate| normalize_email(&candidate).ok())
+/// The email a User asks its account to have: the primary email, else the
+/// first work email, else the first email, else (`user_name_is_email`) an
+/// email-shaped `userName`. An email that cannot be used is an error, never
+/// "no email": that would take the account's away.
+fn account_email(input: &UserInput, user_name_is_email: bool) -> Result<Option<String>, ScimError> {
+    let usable = |attribute: &str, value: Option<&str>| {
+        value
+            .and_then(|value| normalize_email(value).ok())
+            .ok_or_else(|| {
+                ScimError::invalid_value(format!("{attribute}: not a valid email address"))
+            })
+    };
+    let mut emails: Vec<(&Value, String)> = Vec::new();
+    let entries = input.document.get("emails").and_then(Value::as_array);
+    for entry in entries.into_iter().flatten() {
+        let value = entry.get("value").and_then(Value::as_str);
+        emails.push((entry, usable("emails", value)?));
+    }
+    let primary = |e: &Value| e.get("primary") == Some(&Value::Bool(true));
+    let work = |e: &Value| e.get("type").and_then(Value::as_str) == Some("work");
+    let chosen = emails
+        .iter()
+        .find(|(entry, _)| primary(entry))
+        .or_else(|| emails.iter().find(|(entry, _)| work(entry)))
+        .or_else(|| emails.first());
+    if let Some((_, email)) = chosen {
+        return Ok(Some(email.clone()));
+    }
+    if user_name_is_email && input.user_name.contains('@') {
+        return usable("userName", Some(&input.user_name)).map(Some);
+    }
+    Ok(None)
+}
+
+/// What a change of a User from `now` to `next` asks of the account's email:
+/// nothing unless what the email is read from changed.
+fn account_email_change(
+    now: &UserInput,
+    next: &UserInput,
+    user_name_is_email: bool,
+) -> Result<AccountEmail, ScimError> {
+    let emails = |input: &UserInput| {
+        let emails = input.document.get("emails").and_then(Value::as_array);
+        emails.cloned().unwrap_or_default()
+    };
+    let same_emails = emails(now) == emails(next);
+    if same_emails && (now.user_name == next.user_name || !emails(next).is_empty()) {
+        return Ok(AccountEmail::Keep);
+    }
+    let email = account_email(next, user_name_is_email)?;
+    // Stored before emails were checked, `now` may have none that is usable.
+    let unchanged = matches!(account_email(now, user_name_is_email), Ok(was) if was == email);
+    // Only `emails` going away takes the email away; a new `userName` that is
+    // not one does not.
+    Ok(if unchanged || (same_emails && email.is_none()) {
+        AccountEmail::Keep
+    } else {
+        AccountEmail::Set(email)
+    })
 }
 
 fn account_display_name(input: &UserInput) -> Option<String> {
@@ -245,16 +283,50 @@ fn account_display_name(input: &UserInput) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
-/// Hash a password set through SCIM: the deployment's password rules,
-/// PRECIS OpaqueString preparation, then Argon2id off the async executor.
-async fn hash_new_password(ctx: &Ctx, password: &str) -> Result<String, ScimError> {
+/// The password as it is stored, if the password rules accept it.
+async fn check_new_password(
+    ctx: &Ctx,
+    holder: Holder<'_>,
+    password: &str,
+) -> Result<String, ScimError> {
     let prepared = prepare_password(password);
-    validate_password_for_policy(&ctx.state, &prepared, false)
+    new_password::check(&ctx.state, holder, &prepared)
         .await
         .map_err(|e| ScimError::invalid_value(e.message().to_string()))?;
+    Ok(prepared)
+}
+
+/// Hash a password set through SCIM: the password rules, PRECIS OpaqueString
+/// preparation, then Argon2id off the async executor.
+async fn hash_new_password(
+    ctx: &Ctx,
+    holder: Holder<'_>,
+    password: &str,
+) -> Result<String, ScimError> {
+    let prepared = check_new_password(ctx, holder, password).await?;
     crate::auth::argon2_pool::hash_password(prepared)
         .await
         .map_err(|e| internal("hashing a password", e))
+}
+
+fn of_directory(e: crate::ApiError) -> ScimError {
+    let scim_type = (e.status() == StatusCode::BAD_REQUEST).then_some(ScimType::InvalidValue);
+    ScimError::new(e.status().as_u16(), scim_type, e.message())
+}
+
+/// Refuse a change to what the member's directory keeps: the next
+/// synchronization would undo it.
+async fn directory_allows(ctx: &Ctx, user_id: Uuid) -> Result<(), ScimError> {
+    let mode = crate::ldap::password::edit_mode(&ctx.state, user_id)
+        .await
+        .map_err(|e| internal("reading a member's directory", e))?;
+    match mode {
+        None | Some(EditMode::Unsynced) => Ok(()),
+        Some(EditMode::ReadOnly | EditMode::Writable) => Err(ScimError::mutability(
+            "the member's name and email are kept in the organization's directory: \
+             change them there",
+        )),
+    }
 }
 
 /// Whether `password` is already the account's password (an identity
@@ -273,7 +345,12 @@ async fn is_current_password(ctx: &Ctx, user_id: Uuid, password: &str) -> Result
 }
 
 impl UserInput {
-    fn write(&self, caller: &Caller, password_hash: Option<String>) -> UserWrite {
+    fn write(
+        &self,
+        caller: &Caller,
+        password_hash: Option<String>,
+        account_email: AccountEmail,
+    ) -> UserWrite {
         UserWrite {
             user_name: self.user_name.clone(),
             user_name_key: self.key.clone(),
@@ -283,7 +360,8 @@ impl UserInput {
             role: self.role,
             active: self.active,
             password_hash,
-            account_email: account_email(self),
+            keep_passwords: 0,
+            account_email,
             account_display_name: account_display_name(self),
         }
     }
@@ -396,12 +474,13 @@ async fn after_user_update(
         )
         .await;
     }
-    if !before.email.eq_ignore_ascii_case(&after.email) {
+    let lower = |r: &ScimUserRecord| r.email.as_deref().map(str::to_ascii_lowercase);
+    if lower(before) != lower(after) {
         events::identifier_changed(
             state,
             user_id,
-            &before.email,
-            &after.email,
+            before.email.as_deref(),
+            after.email.as_deref(),
             InitiatingEntity::Admin,
             SCIM_REASON,
         )
@@ -437,11 +516,17 @@ pub(crate) async fn create_user(ctx: &Ctx, body: &Value) -> Result<Outcome, Scim
         .ok_or_else(|| ScimError::invalid_syntax("a User is a JSON object"))?;
     check_schemas(ResourceKind::User, object)?;
     let input = user_input(normalize(ResourceKind::User, body)?)?;
+    let email = account_email(&input, ctx.user_name_is_email)?;
+    let holder = Holder::Member {
+        org_id: ctx.caller.org_id,
+        user_name: Some(&input.user_name),
+        email: email.as_deref(),
+    };
     let password_hash = match &input.password {
-        Some(password) => Some(hash_new_password(ctx, password).await?),
+        Some(password) => Some(hash_new_password(ctx, holder, password).await?),
         None => None,
     };
-    let write = input.write(&ctx.caller, password_hash);
+    let write = input.write(&ctx.caller, password_hash, AccountEmail::Set(email));
     let created = ctx
         .store()
         .create_user(ctx.caller.org_id, &write)
@@ -479,16 +564,19 @@ enum Semantics {
 
 /// Shared by PUT and PATCH: read, check `If-Match`, compute the new state
 /// with `change`, write it if it differs, retry if the resource moved.
+/// `required_email`: see [`patch_user_and_email`].
 async fn update_user(
     ctx: &Ctx,
     raw_id: &str,
     if_match: Option<&str>,
     semantics: Semantics,
+    required_email: Option<Option<&str>>,
     change: &(dyn Fn(&Value) -> Result<Value, ScimError> + Send + Sync),
 ) -> Result<Outcome, ScimError> {
     ctx.caller.require_write()?;
     let id = parse_id(raw_id)?;
     let mut hashed: Option<(String, String)> = None;
+    let mut in_directory = false;
     for _ in 0..WRITE_ATTEMPTS {
         let record = load_user(ctx, id).await?;
         let (current, etag) = render::user(&ctx.base, &record);
@@ -501,6 +589,7 @@ async fn update_user(
         }
         let mut next = user_input(normalize(ResourceKind::User, &proposed)?)?;
         let now = user_input(normalize(ResourceKind::User, &current)?)?;
+        let sets_active = next.active.is_some();
         match semantics {
             Semantics::Put => {
                 if next.role.is_none() {
@@ -517,12 +606,24 @@ async fn update_user(
             }
         }
         if let Some(password) = next.password.clone() {
+            // First, and the same whatever the password is.
+            let may = ctx.store().may_set_password(ctx.caller.org_id, id).await;
+            if !may.map_err(|e| internal("reading who may set a password", e))? {
+                return Err(store_error(ScimStoreError::Mutability(
+                    PASSWORD_NOT_PROVISIONED.into(),
+                )));
+            }
             if is_current_password(ctx, id, &password).await? {
                 next.password = None;
             }
         }
         let current_active = Some(record.suspended_at.is_none());
+        let email = match required_email {
+            Some(email) => AccountEmail::Require(email.map(str::to_string)),
+            None => account_email_change(&now, &next, ctx.user_name_is_email)?,
+        };
         let unchanged = next.password.is_none()
+            && required_email.is_none_or(|email| email == record.email.as_deref())
             && next.user_name == now.user_name
             && next.document == now.document
             && next.external_id == now.external_id
@@ -531,6 +632,14 @@ async fn update_user(
         if unchanged {
             // Deactivating again finishes a sign-out that failed before.
             if next.active == Some(false) {
+                // And lasts when it was only their directory's word.
+                if sets_active {
+                    let admin = &ctx.state.storage.admin;
+                    let pinned = admin.set_member_suspended(ctx.caller.org_id, id, true);
+                    pinned
+                        .await
+                        .map_err(|e| internal("suspending a member", e))?;
+                }
                 end_member_access(ctx, id).await?;
             }
             return Ok(Outcome::new(
@@ -539,27 +648,62 @@ async fn update_user(
                 user_location(ctx, id),
             ));
         }
+        let attributes_changed = next.user_name != now.user_name
+            || next.document != now.document
+            || next.external_id != now.external_id;
+        if next.user_name != now.user_name
+            || next.document != now.document
+            || required_email.is_some_and(|email| email != record.email.as_deref())
+        {
+            directory_allows(ctx, id).await?;
+        }
+        let keeper = match &next.password {
+            Some(_) => keeper(&ctx.state, id).await.map_err(of_directory)?,
+            None => Keeper::Here,
+        };
         let password_hash = match &next.password {
+            Some(_) if matches!(keeper, Keeper::ReadOnly) => {
+                return Err(ScimError::mutability(read_only().message().to_string()));
+            }
+            Some(password) if matches!(keeper, Keeper::Directory(..)) => {
+                check_new_password(ctx, Holder::Account(id), password).await?;
+                None
+            }
             Some(password) => match &hashed {
                 Some((plain, hash)) if plain == password => Some(hash.clone()),
                 _ => {
-                    let hash = hash_new_password(ctx, password).await?;
+                    let hash = hash_new_password(ctx, Holder::Account(id), password).await?;
                     hashed = Some((password.clone(), hash.clone()));
                     Some(hash)
                 }
             },
             None => None,
         };
-        let attributes_changed = next.user_name != now.user_name
-            || next.document != now.document
-            || next.external_id != now.external_id;
-        let write = next.write(&ctx.caller, password_hash);
+        // First, as it may be refused: nothing else is changed then.
+        if let (Keeper::Directory(directory, link), Some(password), false) =
+            (&keeper, &next.password, in_directory)
+        {
+            let password = prepare_password(password);
+            crate::ldap::password::write(&ctx.state, directory, link, &password)
+                .await
+                .map_err(|not_set| of_directory(not_set.into()))?;
+            in_directory = true;
+            // Whatever comes of the rest.
+            end_all_sessions(ctx, id).await?;
+        }
+        let mut write = next.write(&ctx.caller, password_hash, email);
+        if write.password_hash.is_some() {
+            write.keep_passwords = new_password::keeps(&ctx.state, id)
+                .await
+                .map_err(|e| internal("reading the password rules", e.message()))?;
+        }
         match ctx
             .store()
             .update_user(ctx.caller.org_id, id, record.revision, &write)
             .await
         {
-            Ok(update) => {
+            Ok(mut update) => {
+                update.password_changed |= in_directory;
                 let updated = load_user(ctx, id).await?;
                 after_user_update(ctx, id, update, attributes_changed, &record, &updated).await?;
                 return Ok(Outcome::new(
@@ -592,7 +736,7 @@ pub(crate) async fn replace_user(
     // types), so a bad PUT fails the same whether or not the id exists.
     normalize(ResourceKind::User, body)?;
     let body = body.clone();
-    update_user(ctx, raw_id, if_match, Semantics::Put, &move |_| {
+    update_user(ctx, raw_id, if_match, Semantics::Put, None, &move |_| {
         Ok(body.clone())
     })
     .await
@@ -605,12 +749,42 @@ pub(crate) async fn patch_user(
     body: &Value,
     if_match: Option<&str>,
 ) -> Result<Outcome, ScimError> {
+    patch_with(ctx, raw_id, body, if_match, None).await
+}
+
+/// [`patch_user`] that also gives the account itself `email` (`None`:
+/// removes the one it has), whatever `body` does to the attributes. Nothing
+/// is changed when this organization cannot change the account's email.
+pub(crate) async fn patch_user_and_email(
+    ctx: &Ctx,
+    raw_id: &str,
+    body: &Value,
+    email: Option<&str>,
+) -> Result<Outcome, ScimError> {
+    patch_with(ctx, raw_id, body, None, Some(email)).await
+}
+
+async fn patch_with(
+    ctx: &Ctx,
+    raw_id: &str,
+    body: &Value,
+    if_match: Option<&str>,
+    required_email: Option<Option<&str>>,
+) -> Result<Outcome, ScimError> {
     let operations = patch::parse_request(body)?;
-    update_user(ctx, raw_id, if_match, Semantics::Patch, &move |current| {
+    let change = move |current: &Value| {
         let mut next = current.clone();
         patch::apply(ResourceKind::User, &mut next, &operations)?;
         Ok(next)
-    })
+    };
+    update_user(
+        ctx,
+        raw_id,
+        if_match,
+        Semantics::Patch,
+        required_email,
+        &change,
+    )
     .await
 }
 
@@ -625,7 +799,7 @@ pub(crate) async fn delete_user(
     let record = load_user(ctx, id).await?;
     let (_, etag) = render::user(&ctx.base, &record);
     precondition(if_match, &etag)?;
-    let agents = crate::ssf::events::sponsored_agents(&ctx.state, id, ctx.caller.org_id).await;
+    let leaving = crate::ssf::events::LeavingMember::read(&ctx.state, id, ctx.caller.org_id).await;
     let deleted = ctx
         .store()
         .delete_user(ctx.caller.org_id, id)
@@ -641,35 +815,14 @@ pub(crate) async fn delete_user(
         serde_json::json!({ "accountDeleted": deleted.account_deleted }),
     )
     .await;
-    if deleted.account_deleted {
-        crate::ssf::events::deleted_account_purged(
-            &ctx.state,
-            id,
-            &record.email,
-            &agents,
-            ctx.caller.org_id,
-            InitiatingEntity::Admin,
-            "Deleted by the organization's identity provider (SCIM)",
-        )
-        .await;
+    let reason = if deleted.account_deleted {
+        "Deleted by the organization's identity provider (SCIM)"
     } else {
-        crate::ssf::events::sessions_revoked(
-            &ctx.state,
-            id,
-            crate::ssf::events::Audience::Organization(ctx.caller.org_id),
-            InitiatingEntity::Admin,
-            "Removed by the organization's identity provider (SCIM)",
-        )
+        "Removed by the organization's identity provider (SCIM)"
+    };
+    leaving
+        .removed(&ctx.state, InitiatingEntity::Admin, reason)
         .await;
-        crate::ssf::events::account_purged(
-            &ctx.state,
-            id,
-            ctx.caller.org_id,
-            InitiatingEntity::Admin,
-            "Removed by the organization's identity provider (SCIM)",
-        )
-        .await;
-    }
     signed_out
 }
 
@@ -1024,7 +1177,7 @@ mod tests {
             { "value": "main@x.org", "primary": true }
         ] });
         assert_eq!(
-            account_email(&input(emails, "u")).as_deref(),
+            account_email(&input(emails, "u"), true).unwrap().as_deref(),
             Some("main@x.org")
         );
         let emails = json!({ "emails": [
@@ -1032,14 +1185,26 @@ mod tests {
             { "value": "work@x.org", "type": "work" }
         ] });
         assert_eq!(
-            account_email(&input(emails, "u")).as_deref(),
+            account_email(&input(emails, "u"), true).unwrap().as_deref(),
             Some("work@x.org")
         );
         assert_eq!(
-            account_email(&input(json!({}), "Bob@Example.org")).as_deref(),
+            account_email(&input(json!({}), "Bob@Example.org"), true)
+                .unwrap()
+                .as_deref(),
             Some("bob@example.org")
         );
-        assert_eq!(account_email(&input(json!({}), "bob")), None);
+        assert_eq!(account_email(&input(json!({}), "bob"), true).unwrap(), None);
+        let named = input(json!({}), "Bob@Example.org");
+        assert_eq!(account_email(&named, false).unwrap(), None, "only a name");
+
+        // Never "no email", which would remove the account's.
+        for unusable in ["", "ada", "ada@localhost", "ada@x."] {
+            let emails = json!({ "emails": [{ "value": unusable }] });
+            let refused = account_email(&input(emails, "u"), true).unwrap_err();
+            assert_eq!(refused.status, 400, "{unusable:?}");
+        }
+        assert!(account_email(&input(json!({}), "ada@localhost"), true).is_err());
     }
 
     #[test]

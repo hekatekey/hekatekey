@@ -2,7 +2,7 @@
 //! environment.
 //!
 //! Two documents shapes, both JSON in `hekatekey_settings` (see
-//! `hekatekey_postgres::settings_store`):
+//! `hekatekey_identity::storage::SettingsStore`):
 //!
 //! - [`GlobalSettings`] — one per deployment. Every field has a safe
 //!   [`Default`]; a stored document may omit any of them.
@@ -21,17 +21,24 @@
 //! at most every [`SETTINGS_REFRESH`], and immediately after a write through
 //! this process; another instance picks a write up within that interval.
 //!
+//! A stored document may come from another version of the server: a field
+//! this one does not know is ignored with a warning, while a submitted
+//! document with one is refused.
+//!
 //! `docs/configuration.md` documents every field.
 
 mod cache;
+mod stored;
 mod types;
 mod validate;
 
 pub use cache::{EffectiveSettings, SettingsCache, SettingsSnapshot, SETTINGS_REFRESH};
+pub(crate) use stored::load_stored;
 pub use types::{
     DpopSettings, GlobalSettings, LockoutSettings, MfaSettings, OAuthRateLimitSettings,
-    OAuthSettings, OrganizationSettings, PasswordPolicySettings, RateLimitSettings,
-    TokenExchangeSettings, TokenSettingsDocument, WebAuthnConfig, WebAuthnSettings,
+    OAuthSettings, OrganizationSettings, PasswordGrantRateLimitSettings, PasswordPolicySettings,
+    RateLimitSettings, TokenExchangeSettings, TokenSettingsDocument, WebAuthnConfig,
+    WebAuthnSettings,
 };
 #[allow(unused_imports)]
 pub(crate) use validate::is_secure_issuer;
@@ -60,11 +67,11 @@ mod tests {
         defaults.validate().unwrap();
         let effective = defaults.to_effective();
         let auth = AuthConfig::default();
-        assert_eq!(effective.auth.session_ttl, auth.session_ttl);
+        assert_eq!(effective.tokens.sessions.max, chrono::Duration::hours(168));
         assert_eq!(effective.auth.signup, auth.signup);
         assert_eq!(effective.auth.mailer, auth.mailer);
         assert!(!effective.auth.secure_cookies);
-        assert_eq!(effective.hardening.lockout, LockoutPolicy::default());
+        assert_eq!(effective.hardening.lockout, Some(LockoutPolicy::default()));
         assert_eq!(
             effective.hardening.rate_limit,
             LoginHardeningConfig::default().rate_limit
@@ -215,6 +222,7 @@ mod tests {
         .unwrap();
         assert_eq!(snapshot.org_for_host("login.acme.com"), Some(org));
         assert_eq!(snapshot.org_for_host("LOGIN.acme.com:443"), Some(org));
+        assert_eq!(snapshot.org_for_host("login.acme.com.:443"), Some(org));
         assert_eq!(snapshot.org_for_host("other.example"), None);
         let theme = &snapshot.for_org(org).theme;
         assert_eq!(theme.display_name.as_deref(), Some("Acme"));
@@ -223,6 +231,22 @@ mod tests {
             snapshot.global().theme.display_name.as_deref(),
             Some("Platform")
         );
+    }
+
+    #[test]
+    fn a_domain_of_several_organizations_is_nobodys() {
+        let orgs = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+        let domains = ["login.acme.com", "Login.acme.com.", "other.example"];
+        let documents: Vec<_> = orgs
+            .iter()
+            .zip(domains)
+            .map(|(org, domain)| (*org, json!({ "customDomain": domain })))
+            .collect();
+        let snapshot = SettingsSnapshot::from_documents(None, &documents).unwrap();
+        assert_eq!(snapshot.org_for_host("login.acme.com"), None);
+        assert_eq!(snapshot.org_for_host("other.example"), Some(orgs[2]));
+        let snapshot = SettingsSnapshot::from_documents(None, &documents[1..]).unwrap();
+        assert_eq!(snapshot.org_for_host("login.acme.com"), Some(orgs[1]));
     }
 
     #[test]
@@ -273,7 +297,7 @@ mod tests {
             &[(
                 org,
                 json!({
-                    "sessionTtlHours": 2,
+                    "sessions": { "maxSeconds": 7200 },
                     "mfaChallengeTtlSeconds": 60,
                     "accessTokenTtlSeconds": 3600
                 }),
@@ -281,9 +305,9 @@ mod tests {
         )
         .unwrap();
         let global = snapshot.global();
-        assert_eq!(global.auth.session_ttl, Duration::hours(24));
+        assert_eq!(global.tokens.sessions.max, Duration::hours(24));
         let overridden = snapshot.for_org(org);
-        assert_eq!(overridden.auth.session_ttl, Duration::hours(2));
+        assert_eq!(overridden.tokens.sessions.max, Duration::hours(2));
         assert_eq!(
             overridden.hardening.mfa_challenge_ttl,
             Duration::seconds(60)
@@ -297,7 +321,7 @@ mod tests {
         assert_eq!(overridden.hardening.lockout, global.hardening.lockout);
         // An organization without overrides gets the global settings.
         assert_eq!(
-            snapshot.for_org(other).auth.session_ttl,
+            snapshot.for_org(other).tokens.sessions.max,
             Duration::hours(24)
         );
 
@@ -315,7 +339,7 @@ mod tests {
     #[test]
     fn organization_documents_are_validated() {
         assert!(parse_organization(&json!({})).is_ok());
-        assert!(parse_organization(&json!({ "sessionTtlHours": 0 })).is_err());
+        assert!(parse_organization(&json!({ "sessions": { "maxSeconds": 0 } })).is_err());
         assert!(parse_organization(&json!({ "mfaChallengeTtlSeconds": 5 })).is_err());
         assert!(parse_organization(&json!({ "accessTokenTtlSeconds": 7200 })).is_err());
     }

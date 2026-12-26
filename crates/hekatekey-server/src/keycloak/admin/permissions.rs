@@ -145,7 +145,13 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         ),
         "/clients/{id}/client-secret" => Need::Each(&[&[ManageClients]]),
         "/clients/{id}/roles/{name}/users" => Need::Each(&[READ_CLIENTS, SEARCH_USERS]),
+        // These answer with a private key.
+        "/clients/{id}/certificates/{attr}/generate"
+        | "/clients/{id}/certificates/{attr}/generate-and-download"
+        | "/clients/{id}/certificates/{attr}/download" => Need::Full,
         "/clients/{id}"
+        | "/clients/{id}/certificates/{attr}"
+        | "/clients/{id}/certificates/{attr}/upload-certificate"
         | "/clients/{id}/service-account-user"
         | "/clients/{id}/roles"
         | "/clients/{id}/roles/{name}"
@@ -155,6 +161,19 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
             &[&[ViewIdentityProviders, ManageIdentityProviders]],
             &[&[ManageIdentityProviders]],
         ),
+        // LDAP directories; the handlers ask for a full administrator
+        // where one is added or changed.
+        "/components" | "/components/{id}" => either(&[READ_REALM], &[&[ManageRealm]]),
+        "/testLDAPConnection" => Need::Each(&[&[ManageRealm]]),
+        "/user-storage/{id}/name" | "/user-storage/{id}/status" => {
+            either(&[READ_USERS], &[&[ManageUsers]])
+        }
+        "/user-storage/{id}/sync"
+        | "/user-storage/{id}/remove-imported-users"
+        | "/user-storage/{id}/unlink-users"
+        | "/user-storage/{id}/confirm-removals"
+        | "/user-storage/{id}/members/{user}/release-name"
+        | "/user-storage/{id}/mappers/{mapper}/sync" => Need::Each(&[&[ManageUsers]]),
         // Everything of one user or group.
         _ if ["/users/{id}", "/groups/{id}", "/group-by-path/"]
             .iter()

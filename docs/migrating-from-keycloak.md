@@ -23,7 +23,9 @@ hekatekey import-keycloak --realm-file /tmp/export/acme-realm.json \
 
 The database must already be initialized (`hekatekey init`). The organization's
 slug is the realm name, so Keycloak's `/realms/acme/...` URLs map to it; pass
-`--slug` when the realm name is not a valid slug (2 to 63 of `a-z`, `0-9`, `-`).
+`--slug` when the realm name is not a valid slug (1 to 255 of `A-Z`, `a-z`,
+`0-9`, `-`, `_` and `.`, starting with a letter, a digit or `_`; so not a name
+with a space or an accent). The case is kept, and is part of the URL.
 
 ## Options
 
@@ -33,7 +35,8 @@ slug is the realm name, so Keycloak's `/realms/acme/...` URLs map to it; pass
 | `--dry-run` | Does every write in a transaction, prints the real counts and the report, then rolls back. |
 | `--drop-wildcard-redirects` | Drops redirect URIs containing `*` (reported) instead of refusing the import. |
 | `--map-role <keycloak>=<owner\|admin\|member\|viewer>` | Repeatable. Without it every user is a `member`. |
-| `--apply-global-settings` | Also writes the realm settings that are deployment-wide in Hekatekey (lockout, signup, secure cookies). They then apply to **every** organization. |
+| `--apply-global-settings` | Also writes the realm settings that are deployment-wide in Hekatekey (signup, secure cookies). They then apply to **every** organization. |
+| `--unseal-passphrase-file <path>` | Keeps the key and certificate the realm signs SAML with, sealed like the server's own keys. Without it they are reported and left out, and every service provider needs a new certificate. |
 | `--slug <slug>` | The organization slug when the realm name is not a valid one. |
 | `--format json` | Machine-readable report. |
 | `--database-url`, `--config` | As for `hekatekey serve`. |
@@ -47,8 +50,14 @@ errors, nothing was written), `1` any other failure.
 | --- | --- |
 | Realm (`realm`, `displayName`) | Organization: slug = realm name, name = display name (or realm name). |
 | `accessTokenLifespan` | Organization `accessTokenTtlSeconds` (clamped to 60 to 3600 s, reported; never longer than the deployment's). |
-| `ssoSessionMaxLifespan` | Organization `sessionTtlHours` (rounded up to whole hours, reported). |
-| `bruteForceProtected`, `failureFactor`, `maxFailureWaitSeconds`, `maxDeltaTimeSeconds` | `lockout` (`maxFailures`, `lockSeconds`, `windowSeconds`) — deployment-wide, with `--apply-global-settings`. Keycloak's growing wait becomes one fixed lock. |
+| `ssoSession*`, `clientSession*`, `offlineSession*`, `clientOfflineSession*`, `rememberMe` | Organization [`sessions`](configuration.md#session-lifetimes-of-an-organization), the same seconds. One equal to the deployment's follows the deployment. |
+| `accessCodeLifespan`, `accessCodeLifespanLogin`, `oauth2DeviceCodeLifespan`, `oauth2DevicePollingInterval`, `actionTokenGeneratedBy*Lifespan` | The organization settings of the same purpose, brought into their range (reported). |
+| Client `access.token.lifespan`, `client.session.*`, `client.offline.session.*` | The client's own lifetimes; one that is out of range is reported and left out, the others are kept. |
+| `bruteForceProtected` and its settings, `permanentLockout` | The organization's `bruteForce`, the same rule. Not protected in Keycloak: the deployment's `lockout` stays on, and the report says so. |
+| `passwordPolicy` | The organization's `passwordPolicy`, for the next password set. Rules without effect are reported. |
+| `browserSecurityHeaders` | The organization's [`securityHeaders`](configuration.md#pages-of-an-organization). |
+| `internationalizationEnabled`, `supportedLocales`, `defaultLocale` | The organization's [`languages`](configuration.md#pages-of-an-organization). Pages exist in English and Portuguese; the report names the others. |
+| `directAccessGrantsEnabled` | The client's `password` grant, on the realm's token endpoint. |
 | `registrationAllowed` | `signup`: `open` / `invite-only` — deployment-wide, with `--apply-global-settings`. |
 | `sslRequired` (`external`, `all`) | `secureCookies: true` — deployment-wide, with `--apply-global-settings`. |
 | Client `clientId` | A Hekatekey client id `wsc_…` derived from realm and `clientId` (stable across runs). The application keeps using its `clientId` under `/realms/{realm}`, see [Client ids](#client-ids). Clients created through the Admin REST API get the same treatment. |
@@ -59,6 +68,9 @@ errors, nothing was written), `1` any other failure.
 | `serviceAccountsEnabled` | `client_credentials`, and a service account: a user of the realm that is no account of a person (it cannot sign in and is in no member list). |
 | Service-account user (`serviceAccountClientId`) | The client's service account, with the same id (its tokens' `sub`), its attributes, groups, realm and client roles, and `enabled`. |
 | `realm-management` roles of users, groups, roles and service accounts | The same roles in Hekatekey's `realm-management` client. The ones Hekatekey does not have (`create-client`, `impersonation`, `*-authorization`, `*-organizations`) are reported and left out. Manage-identity-providers edits and deletes a provider, but adding one, changing its endpoints, keys or client id, or linking by email takes realm-admin. |
+| SAML client (`protocol: saml`) | A service provider of the organization, with the client's attributes: signatures, certificate, NameID format, assertion consumer and logout URLs, IdP-initiated sign-in. Its `clientId` is the entity id it sends. An attribute without effect is in the report. |
+| User attributes `saml.persistent.name.id.for.*` | The persistent NameID the user already has at a service provider. |
+| Active RS256 key of a realm with SAML clients | The key that realm signs SAML with, with its certificate, given `--unseal-passphrase-file`. Every other realm keeps the deployment's key. |
 | `redirectUris` | Exact `redirect_uris`; relative ones are resolved against an absolute `rootUrl`. |
 | `webOrigins` | The client's CORS `web_origins` policy (`+` is implicit: Hekatekey always allows the redirect URIs' origins). |
 | `pkce.code.challenge.method: S256` | PKCE required (`require_pkce`); public clients always require it. |
@@ -73,7 +85,8 @@ errors, nothing was written), `1` any other failure.
 | `scopeMappings`, `clientScopeMappings` | The roles in the scope of clients and client scopes. A role that is not imported is left out and reported. |
 | User `email`, `firstName`, `lastName`, `enabled` | Account email, display name (`first last`), `disabled_at`. |
 | User `emailVerified` | The account's `email_verified`. |
-| User `username`, `firstName`, `lastName` | `hekatekey_keycloak_users` (per organization), how a re-run finds the account again. |
+| User `username`, `firstName`, `lastName` | The member's user name and names in the organization (`hekatekey_scim_users`): what people sign in with, `preferred_username` in tokens, the Admin API's `username` and SCIM's `userName`. |
+| `loginWithEmailAllowed`, `registrationEmailAsUsername` | The organization's settings of the same names. |
 | User `attributes` | `hekatekey_keycloak_user_attributes`, shown by the Admin REST API. |
 | User realm and client role mappings | `hekatekey_keycloak_user_roles`: in `realm_access` / `resource_access` of tokens issued under the realm, and in the Admin REST API. |
 | Realm membership | An active membership, role `member` unless `--map-role` says otherwise. |
@@ -115,8 +128,8 @@ import rows of the
 
 **Refused (blocks the import, nothing written)**
 
-- Redirect URIs with wildcards (`https://app/*`, `/*`). OAuth 2.1 requires
-  exact redirect URI matching (RFC 9700 §2.1); a wildcard is never turned into
+- Redirect URIs with wildcards (`https://app/*`, `/*`). URIs match
+  exactly (RFC 9700 §2.1); a wildcard is never turned into
   a prefix match. Replace them with exact URIs in Keycloak, or pass
   `--drop-wildcard-redirects`.
 - `--map-role` naming a role the realm does not have, or mapping to
@@ -128,41 +141,49 @@ import rows of the
 - Keycloak's built-in clients (`account`, `account-console`, `admin-cli`,
   `broker`, `realm-management`, `security-admin-console`). Every realm has its
   own `realm-management`, so roles mapped from it are kept.
-- Bearer-only clients (register the API as a resource server), SAML clients,
+- Bearer-only clients (register the API as a resource server),
   `client-secret-jwt` and `client-x509` clients (register them
   in Hekatekey: `client_secret_jwt` needs a secret sealed under the root key, and
   Keycloak's X.509 subject is a regular expression), clients left with no OAuth
   2.1 grant or no exact redirect URI, and clients the registration policy
   refuses.
-- Users without an email address (Hekatekey accounts are identified by email),
-  and a second user with an email already used in the realm.
-- Passwords of federated (LDAP/Kerberos) users, password hashes with an
+- A second user with an email already used in the realm, and a user whose
+  username is the email of another account.
+- A user whose username a member already has whom no import wrote, unless the
+  email is the same too: they may be two people, so nothing of the member
+  changes. Rename one of them, or give the member the email first.
+- Passwords of users of a federation provider that is not imported
+  (Kerberos, custom ones), password hashes with an
   unsupported algorithm or more than 1,000,000 PBKDF2 iterations (the user
   resets), HOTP and non-default TOTP devices (the user enrolls again), WebAuthn
   and other credential types.
 
+A user without an email, or with one that cannot be used, is imported: the
+account belongs to this organization only and signs in by username. A later
+import never takes an email away.
+
 **Unmapped (no Hekatekey equivalent; reported)**
 
-- Implicit flow and direct access grants (resource owner password): OAuth 2.1
-  removed them.
-- `ssoSessionIdleTimeout`, client and offline session lifetimes: refresh token
-  lifetimes are deployment-wide (`tokens.refreshIdleTimeoutSeconds`,
-  `tokens.refreshAbsoluteLifetimeSeconds`).
-- Password policy rules. Set `passwordPolicy.minLength` and
-  `passwordPolicy.maxLength` instead: they hold for every realm of the
-  deployment, and common passwords are refused by default. Hash algorithm rules
-  do not apply, since imported hashes are verified as they are.
-- `verifyEmail`, `rememberMe`, `permanentLockout`,
-  `loginWithEmailAllowed: false` (users sign in with their email),
-  `duplicateEmailsAllowed`.
+- Implicit flow: OAuth 2.1 removed it.
+- Every other realm or client field and attribute that asks for something
+  Hekatekey does not do, by name (`without effect in Hekatekey: …`). The Admin
+  API keeps such a field and names it in the `Hekatekey-Without-Effect` header
+  of its answer.
+- Password policy rules without effect: `hashAlgorithm`, `hashIterations` (an
+  imported hash is verified as it is) and `recoveryCodesWarningThreshold`; the
+  file of `passwordBlacklist` is not read.
+- `verifyEmail`.
+- `duplicateEmailsAllowed: true`. Accounts are shared by email across the
+  deployment, so an email names one account; the Admin API answers it with 400.
 - Protocol mappers with no effect in Hekatekey (scripts, pairwise subject,
   parameterized scopes, providers of your own), mappers that write a claim the
   server relies on (`sub`, `iss`, `exp`, `scope`, `client_id`, `org_id`,
   `role`, …), mappers past the limits (a claim path of 16 segments and 256
   bytes, 1024 bytes for a configuration value, 64 mappers for a scope or a
-  client), and client scopes of other protocols.
-- Identity providers, user federation, custom authentication flows, SMTP
-  settings (SMTP lives in `hekatekey.toml`), user required actions and linked
+  client), those of SAML clients, and client scopes of other protocols.
+- Identity providers, custom authentication flows, SMTP
+  settings (an export masks the password: write the realm's `smtpServer` with
+  the Admin API, see [Mail](configuration.md#mail-of-an-organization)), user required actions and linked
   identity-provider accounts.
 - Deployment-wide settings, unless `--apply-global-settings`.
 - Keycloak's `defaultSignatureAlgorithm` when set to an algorithm Hekatekey
@@ -175,8 +196,14 @@ import rows of the
 - A token or session lifetime outside Hekatekey's range, or not a whole hour.
 - A masked secret (partial export) replaced by a fresh one, printed once.
 - PKCE required for a public client that did not require it.
+- The same email in two realms is one account with two memberships, not two
+  users: one password and one second factor, and a user name in each.
 - An account that already exists in Hekatekey with the same email: it joins the
   organization, its password, MFA and profile are left untouched.
+- An attribute of a SAML client that this server does not apply, such as
+  assertion encryption or SHA-512 signatures; the client is imported without it.
+- The SAML signing key, when `--unseal-passphrase-file` is not given or the
+  export does not have it.
 - A client secret is registered for `client_secret_basic`; Keycloak also
   accepted `client_secret_post`.
 
@@ -212,6 +239,33 @@ A user's token issued to an application administers nothing, unless it has the
 `realm-admin` scope. `realm-management` roles mapped to the scope of its client
 do not change that; Keycloak accepts them.
 
+## LDAP directories
+
+A realm's LDAP directories are imported with their mappers, and their users
+stay linked to their entries and keep their ids. A directory is imported
+**disabled and without its bind password**, whatever the export has: the
+importer runs beside a sealed server and cannot encrypt it. To let its users
+sign in:
+
+1. Allow the connection in `hekatekey.toml` if the server is on a private
+   address or its certificate is from a private authority (see
+   [ldap.md](ldap.md#the-connection)).
+2. `GET` the component, set `bindCredential` to the password and `enabled` to
+   `true`, and `PUT` it back.
+
+Settings and mappers without behaviour in Hekatekey (Kerberos,
+`syncRegistrations`, `LDAP_ONLY` memberships, certificate mappers) are
+adjusted or left out, and reported. The groups and roles a `READ_ONLY` group
+or role mapper decides about are taken as the directory's: one that was given
+by hand in Keycloak, or that administers the realm, goes away when the user is
+next read. A directory the organization already has is left as it is by a later
+import.
+
+Whoever answers for a directory can sign in as its users, so two things differ
+for them, and are reported: `--role-map` gives them no role that manages the
+organization, and `trustEmail` is off, which leaves their email in the
+organization and not on the account (see [ldap.md](ldap.md#emails)).
+
 ## Re-running
 
 The import is idempotent: everything is found again through the organization
@@ -234,7 +288,7 @@ import turns it into a PHC string without ever seeing the password:
   checked by the same Argon2 verifier as Hekatekey's own hashes.
 
 At the first successful sign-in the hash is replaced by Hekatekey's Argon2id
-(current parameters). A failed sign-in changes nothing, and an unknown email
+(current parameters). A failed sign-in changes nothing, and an unknown name
 still pays for a dummy Argon2id verification, as before.
 
 One property to know about: until a user signs in once, verifying their

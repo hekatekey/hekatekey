@@ -11,6 +11,8 @@
 //!   never the client itself — so dynamic registration can never set it.
 //!   Platform operators only (`/admin/oauth-clients/{client_id}/policy`).
 
+use std::sync::Arc;
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -20,13 +22,17 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::authorization::{validate_resource_indicator, ResourceServer};
 use hekatekey_identity::oauth_client::{validate_redirect_uri, ApplicationType, OAuthClient};
 use hekatekey_identity::role::Role;
-use hekatekey_postgres::StoredClientPolicy;
+use hekatekey_identity::session_lifetimes::ClientLifetimes;
+use hekatekey_identity::slug::{is_valid_slug, SLUG_RULE};
+use hekatekey_identity::storage::StoredClientPolicy;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::auth::login_hardening::{record_action, ClientContext};
+use crate::auth::token_routes::TokenSettings;
 use crate::auth::{CurrentUser, HekatekeyState};
+use crate::settings::EffectiveSettings;
 use crate::{internal_error, ApiError, ErrorResponse};
 
 // ── client policies ──────────────────────────────────────────────────────
@@ -69,6 +75,13 @@ pub struct ClientPolicy {
     /// the client's redirect URIs.
     #[serde(default)]
     pub web_origins: Vec<String>,
+    /// Token and session lifetimes of the client's own, in seconds:
+    /// `accessTokenSeconds` (60 to the deployment's), `sessionIdleSeconds`,
+    /// `sessionMaxSeconds`, `offlineSessionIdleSeconds` and
+    /// `offlineSessionMaxSeconds`. What is absent follows the organization.
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub lifetimes: ClientLifetimes,
 }
 
 fn yes() -> bool {
@@ -93,6 +106,7 @@ impl From<StoredClientPolicy> for ClientPolicy {
                 .fapi_profile
                 .and_then(|raw| serde_json::from_value(serde_json::Value::String(raw)).ok()),
             web_origins: stored.web_origins,
+            lifetimes: stored.lifetimes,
         }
     }
 }
@@ -109,12 +123,19 @@ impl ClientPolicy {
                 .fapi_profile
                 .map(|profile| profile.as_str().to_string()),
             web_origins: self.web_origins.clone(),
+            lifetimes: self.lifetimes.clone(),
         }
     }
 
-    /// Every problem with this policy.
-    pub fn problems(&self) -> Vec<String> {
-        let mut problems = Vec::new();
+    /// Every problem with this policy, and with the lifetimes it changes
+    /// from `before`, for a client of an organization with `tokens`.
+    pub fn problems(&self, before: &ClientLifetimes, tokens: &TokenSettings) -> Vec<String> {
+        let mut problems: Vec<String> = self
+            .lifetimes
+            .problems(before, tokens.longest_access_token_ttl, &tokens.sessions)
+            .into_iter()
+            .map(|problem| format!("lifetimes.{problem}"))
+            .collect();
         if let Some(uri) = &self.headless_login_uri {
             if !self.first_party {
                 problems.push(
@@ -199,7 +220,34 @@ pub async fn get_client_policy(
 ) -> Result<Json<ClientPolicy>, ApiError> {
     crate::auth::settings_routes::require_operator(&state, &user).await?;
     let client = existing_client(&state, &client_id).await?;
-    Ok(Json(client_policy(&state, &client).await?))
+    Ok(Json(shown_policy(&state, &client).await?))
+}
+
+/// The settings for a client of `org_id`, or the deployment's for a client
+/// of none.
+pub(crate) async fn settings_of(
+    state: &HekatekeyState,
+    org_id: Option<Uuid>,
+) -> Result<Arc<EffectiveSettings>, ApiError> {
+    match org_id {
+        Some(org_id) => state.org_settings(org_id).await,
+        None => state.global_settings().await,
+    }
+}
+
+/// The policy as it is in force: one stored when the deployment's access
+/// tokens lasted longer is capped by it.
+async fn shown_policy(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+) -> Result<ClientPolicy, ApiError> {
+    let mut policy = client_policy(state, client).await?;
+    let longest = settings_of(state, client.org_id)
+        .await?
+        .tokens
+        .longest_access_token_ttl;
+    policy.lifetimes = policy.lifetimes.in_force(longest);
+    Ok(policy)
 }
 
 /// Replace a client's provider policy (platform operators only).
@@ -218,7 +266,9 @@ pub async fn put_client_policy(
 ) -> Result<Json<ClientPolicy>, ApiError> {
     crate::auth::settings_routes::require_operator(&state, &user).await?;
     let client = existing_client(&state, &client_id).await?;
-    let problems = policy.problems();
+    let before = client_policy(&state, &client).await?;
+    let settings = settings_of(&state, client.org_id).await?;
+    let problems = policy.problems(&before.lifetimes, &settings.tokens);
     if !problems.is_empty() {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, problems.join("; ")));
     }
@@ -238,7 +288,7 @@ pub async fn put_client_policy(
         serde_json::json!({ "clientId": client.client_id }),
     )
     .await;
-    Ok(Json(client_policy(&state, &client).await?))
+    Ok(Json(shown_policy(&state, &client).await?))
 }
 
 /// What deleting a client ends: its refresh families (and with them every
@@ -560,20 +610,10 @@ pub async fn org_delete_resource(
 #[derive(Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SlugDocument {
-    /// 2 to 63 characters of `a-z`, `0-9` and `-`, not starting or ending
-    /// with `-`. `null` removes the slug.
+    /// 1 to 255 characters of `A-Z`, `a-z`, `0-9`, `-`, `_` and `.`, starting
+    /// with a letter, a digit or `_`; not a UUID, nor `master`. Unique
+    /// whatever the case. `null` removes the slug.
     pub slug: Option<String>,
-}
-
-/// Whether `slug` is an acceptable organization slug.
-pub fn is_valid_slug(slug: &str) -> bool {
-    (2..=63).contains(&slug.len())
-        && slug
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !slug.starts_with('-')
-        && !slug.ends_with('-')
-        && Uuid::parse_str(slug).is_err()
 }
 
 /// Set or clear the current organization's slug.
@@ -592,11 +632,12 @@ pub async fn put_organization_slug(
             "only owners set the organization's slug",
         ));
     }
-    let slug = document.slug.map(|slug| slug.trim().to_ascii_lowercase());
+    crate::auth::federated::require_direct_sign_in(&state, &user).await?;
+    let slug = document.slug.map(|slug| slug.trim().to_string());
     if slug.as_deref().is_some_and(|slug| !is_valid_slug(slug)) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "slug: 2 to 63 characters of a-z, 0-9 and -, not at either end",
+            format!("slug: {SLUG_RULE}"),
         ));
     }
     state
@@ -623,22 +664,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slugs_are_short_lowercase_names_never_ids() {
-        assert!(is_valid_slug("acme"));
-        assert!(is_valid_slug("acme-2"));
-        for bad in [
-            "a",
-            "-acme",
-            "acme-",
-            "Acme",
-            "acme_co",
-            "0190f1e2-7a2b-7c3d-8e4f-5a6b7c8d9e0f",
-        ] {
-            assert!(!is_valid_slug(bad), "{bad}");
-        }
-    }
-
-    #[test]
     fn policies_default_to_the_strict_choice_and_are_validated() {
         let policy = ClientPolicy::default();
         assert!(!policy.first_party && policy.require_pkce && !policy.all_organizations);
@@ -649,7 +674,9 @@ mod tests {
             headless_origins: vec!["https://app.example/".into(), "http://evil.example".into()],
             ..ClientPolicy::default()
         };
-        let problems = bad.problems().join("; ");
+        let problems = bad
+            .problems(&ClientLifetimes::default(), &TokenSettings::default())
+            .join("; ");
         assert!(problems.contains("only first-party"));
         assert!(problems.contains("https URL"));
         assert!(problems.contains("https://app.example/"));
@@ -660,6 +687,8 @@ mod tests {
             headless_origins: vec!["https://app.example".into(), "http://localhost:3000".into()],
             ..ClientPolicy::default()
         };
-        assert!(good.problems().is_empty());
+        assert!(good
+            .problems(&ClientLifetimes::default(), &TokenSettings::default())
+            .is_empty());
     }
 }

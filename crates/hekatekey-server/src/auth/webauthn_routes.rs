@@ -43,9 +43,11 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use hekatekey_identity::lockout::FailedFactor;
+
 use super::login_hardening::{
-    enforce_rate_limit, is_account_locked, record, record_credential_failure, record_sign_in,
-    ClientContext,
+    enforce_rate_limit, is_account_locked, is_locked_at, record, record_credential_failure,
+    record_sign_in, turn, ClientContext,
 };
 use super::routes::{
     active_organizations, me_response, require_same_origin, start_oidc_session, MeResponse,
@@ -303,10 +305,11 @@ pub async fn register_passkey_start(
         .await
         .map_err(|e| internal_error("creating a WebAuthn registration challenge", e))?;
 
+    let label = super::sign_in_name::label(&state, user.org_id, &account).await?;
     let options = build_registration_options(
         &rp,
         user.user_id,
-        &account.email,
+        &label,
         account.display_name.as_deref(),
         &stored.challenge,
         &existing,
@@ -674,7 +677,9 @@ pub async fn login_passkey_finish(
     }
 
     let user_id = credential.account_id;
-    if is_account_locked(auth, user_id).await? {
+    let wanted_org = body.organization_id.or(challenge.org_id);
+    let _turn = turn(auth, user_id).await;
+    if is_account_locked(auth, user_id, wanted_org).await? {
         record(
             auth,
             client
@@ -716,7 +721,8 @@ pub async fn login_passkey_finish(
                     })),
             )
             .await;
-            record_credential_failure(auth, user_id, None, &client).await;
+            record_credential_failure(auth, user_id, wanted_org, FailedFactor::Password, &client)
+                .await;
             record(
                 auth,
                 client
@@ -731,7 +737,8 @@ pub async fn login_passkey_finish(
             return Err(unauthorized("invalid passkey assertion"));
         }
         Err(_) => {
-            record_credential_failure(auth, user_id, None, &client).await;
+            record_credential_failure(auth, user_id, wanted_org, FailedFactor::Password, &client)
+                .await;
             record(
                 auth,
                 client
@@ -779,7 +786,6 @@ pub async fn login_passkey_finish(
     super::admin_routes::refuse_disabled_account(auth, user_id).await?;
 
     let organizations = active_organizations(auth, user_id).await?;
-    let wanted_org = body.organization_id.or(challenge.org_id);
     let chosen = wanted_org
         .and_then(|wanted| {
             organizations
@@ -795,6 +801,10 @@ pub async fn login_passkey_finish(
             )
         })?;
 
+    if is_locked_at(auth, user_id, chosen, &client).await? {
+        return Err(unauthorized("invalid passkey assertion"));
+    }
+
     // Without user verification the passkey is one factor, like a password.
     if !verified.user_verified {
         if let Some(challenge) =
@@ -806,7 +816,7 @@ pub async fn login_passkey_finish(
 
     let amr = amr_for_passkey(verified.user_verified);
     let acr = acr_for(&amr).to_string();
-    let session = start_oidc_session(auth, user_id, chosen, &client, now, &amr).await?;
+    let session = start_oidc_session(auth, user_id, chosen, &client, now, &amr, false).await?;
     record_sign_in(auth, user_id, chosen, &client, "passkey").await;
     crate::ssf::events::session_established_with_amr(
         auth,

@@ -588,7 +588,7 @@ pub struct PublicKeyCredentialRequestOptions {
 pub fn build_registration_options(
     rp: &RelyingParty,
     account_id: Uuid,
-    email: &str,
+    account_name: &str,
     display_name: Option<&str>,
     challenge: &str,
     existing_credentials: &[WebAuthnCredential],
@@ -600,7 +600,7 @@ pub fn build_registration_options(
     let display = display_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(email);
+        .unwrap_or(account_name);
     let exclude_credentials = existing_credentials
         .iter()
         .map(|cred| PublicKeyCredentialDescriptor {
@@ -624,7 +624,7 @@ pub fn build_registration_options(
         },
         user: PublicKeyCredentialUserEntity {
             id: user_handle,
-            name: email.to_string(),
+            name: account_name.to_string(),
             display_name: display.to_string(),
         },
         pub_key_cred_params,

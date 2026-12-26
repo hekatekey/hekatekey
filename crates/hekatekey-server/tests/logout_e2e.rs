@@ -15,11 +15,13 @@ use base64::Engine;
 use hekatekey_identity::seal::RootKey;
 use hekatekey_identity::security_event::{SecurityEvent, SecurityEventSink};
 use hekatekey_identity::signing_key::{open_signer, KeyEncryptionKeyRing, SigningAlgorithm};
+use hekatekey_server::outbound::Outbound;
 use hekatekey_server::HekatekeyState;
 use serde_json::{json, Value};
 use testing::oidc::*;
 use testing::{
-    default_test_settings, isolated_pool, serve, spawn, spawn_with, store_settings, App,
+    default_test_settings, isolated_pool, serve, spawn, spawn_with, spawn_with_outbound,
+    store_settings, App,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -46,7 +48,7 @@ impl Received {
 
 struct Rp {
     port: u16,
-    ca_pem: String,
+    ca_der: Vec<u8>,
     received: Arc<Mutex<Vec<Received>>>,
     /// Statuses to answer, in order; 200 once empty.
     answers: Arc<Mutex<VecDeque<u16>>>,
@@ -146,7 +148,7 @@ impl Rp {
         });
         Rp {
             port,
-            ca_pem: ca.pem(),
+            ca_der: ca.der().to_vec(),
             received,
             answers,
         }
@@ -165,21 +167,10 @@ impl Rp {
     }
 }
 
-/// Settings letting back-channel logout reach `rp` (a loopback host with a
-/// private CA: both need the operator's say-so).
-fn reaching(rp: &Rp, extra: Value) -> Value {
-    let mut logout = json!({
-        "backchannel": {
-            "trustedCertificates": [rp.ca_pem],
-            "allowedPrivateHosts": ["localhost"],
-        }
-    });
-    if let Some(extra) = extra.as_object() {
-        for (key, value) in extra {
-            logout[key] = value.clone();
-        }
-    }
-    json!({ "logout": logout })
+/// Outbound connections letting back-channel logout reach `rp` (a loopback
+/// host with a private CA: both need the operator's say-so).
+fn reaching(rp: &Rp) -> Arc<Outbound> {
+    testing::tls::outbound(&rp.ca_der, &["localhost"])
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────
@@ -430,7 +421,8 @@ async fn logout_asks_ends_the_session_and_returns_to_the_rp_with_state() {
     settings["issuer"] = json!(base);
     store_settings(&pool, &settings).await;
     let events = Arc::new(Events::default());
-    let state = HekatekeyState::new(pool.clone()).with_event_sink(events.clone());
+    let state = HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()))
+        .with_event_sink(events.clone());
     state.install_root_key(&RootKey::generate());
     let app = serve(state, listener, base);
 
@@ -1137,7 +1129,7 @@ async fn back_channel_logout_tokens_reach_every_rp_of_the_session_once() {
         return;
     };
     let rp = Rp::start().await;
-    let app = spawn(&pool, reaching(&rp, json!({}))).await;
+    let app = spawn_with_outbound(&pool, json!({}), reaching(&rp)).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let (a, a_secret) = register(
         &app,
@@ -1245,7 +1237,7 @@ async fn a_realm_client_gets_logout_tokens_with_the_realms_names() {
         return;
     };
     let rp = Rp::start().await;
-    let app = spawn(&pool, reaching(&rp, json!({}))).await;
+    let app = spawn_with_outbound(&pool, json!({}), reaching(&rp)).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let slug = user.api.put(app.url("/organizations/current/slug"));
     let response = slug.json(&json!({ "slug": "acme" })).send().await.unwrap();
@@ -1333,7 +1325,7 @@ async fn back_channel_logout_retries_only_recoverable_failures_with_backoff() {
         return;
     };
     let rp = Rp::start().await;
-    let app = spawn(&pool, reaching(&rp, json!({}))).await;
+    let app = spawn_with_outbound(&pool, json!({}), reaching(&rp)).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let (a, a_secret) = register(
         &app,
@@ -1474,7 +1466,7 @@ async fn every_way_a_session_ends_sends_back_channel_logout() {
         return;
     };
     let rp = Rp::start().await;
-    let app = spawn(&pool, reaching(&rp, json!({}))).await;
+    let app = spawn_with_outbound(&pool, json!({}), reaching(&rp)).await;
     let owner = signup(&app, "owner@example.com", "Acme").await;
     make_operator(&app, &owner).await;
     let (client_id, secret) = register(

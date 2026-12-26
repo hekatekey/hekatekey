@@ -77,6 +77,18 @@ pub fn build_authn_request(params: &AuthnRequestParams<'_>) -> String {
     )
 }
 
+/// A message as the redirect binding carries it: raw DEFLATE, then base64.
+pub(super) fn deflate_base64(xml: &str) -> Result<String, SamlError> {
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(xml.as_bytes())
+        .map_err(|e| SamlError::Encoding(format!("DEFLATE write failed: {e}")))?;
+    let deflated = encoder
+        .finish()
+        .map_err(|e| SamlError::Encoding(format!("DEFLATE finish failed: {e}")))?;
+    Ok(STANDARD.encode(&deflated))
+}
+
 /// Encode a SAML `AuthnRequest` for HTTP-Redirect binding (SAML 2.0 Bindings §3.4.4.1):
 /// raw DEFLATE (RFC 1951) -> standard base64 -> URL query parameter `SAMLRequest` (+ optional `RelayState`).
 pub fn encode_redirect_binding(
@@ -84,14 +96,7 @@ pub fn encode_redirect_binding(
     saml_request_xml: &str,
     relay_state: Option<&str>,
 ) -> Result<String, SamlError> {
-    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-    encoder
-        .write_all(saml_request_xml.as_bytes())
-        .map_err(|e| SamlError::Encoding(format!("DEFLATE write failed: {e}")))?;
-    let deflated = encoder
-        .finish()
-        .map_err(|e| SamlError::Encoding(format!("DEFLATE finish failed: {e}")))?;
-    let b64 = STANDARD.encode(&deflated);
+    let b64 = deflate_base64(saml_request_xml)?;
 
     let mut parsed = url::Url::parse(sso_url)
         .map_err(|e| SamlError::Validation(format!("invalid IdP SSO URL: {e}")))?;
@@ -495,8 +500,16 @@ pub fn validate_saml_response_xml(
         });
     }
 
-    // 10. Extract SessionIndex from <saml:AuthnStatement>.
-    let session_index = direct_child(assertion, NS_SAML, "AuthnStatement")
+    // 10. When the user was authenticated, and the session's index.
+    let statement = direct_child(assertion, NS_SAML, "AuthnStatement");
+    let authn_instant = statement
+        .and_then(|n| n.attribute("AuthnInstant"))
+        .map(parse_saml_instant)
+        .transpose()?;
+    if authn_instant.is_some_and(|instant| params.now + skew < instant) {
+        return Err(SamlError::AssertionNotYetValid);
+    }
+    let session_index = statement
         .and_then(|n| n.attribute("SessionIndex"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -608,7 +621,9 @@ pub fn validate_saml_response_xml(
         display_name,
         groups,
         attributes,
+        authn_instant,
         not_on_or_after: effective_not_on_or_after,
+        accepted_until: effective_not_on_or_after + skew,
     })
 }
 

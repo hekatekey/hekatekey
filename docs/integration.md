@@ -107,7 +107,7 @@ the metadata's `end_session_endpoint` (`/oauth/logout`) with:
 | `client_id` | Your client id — required to be sent back when you send no `id_token_hint`; must be the hint's audience when both are sent. |
 | `post_logout_redirect_uri` | One of your registered `post_logout_redirect_uris`, exactly. |
 | `state` | Returned unchanged on the redirect back. |
-| `logout_hint` | The account's email, as a hint. |
+| `logout_hint` | The account's email or, for a client of one organization, user name, as a hint. |
 | `ui_locales` | The page language. |
 
 The user is asked to confirm (an operator may let a valid `id_token_hint`
@@ -195,15 +195,17 @@ Ask for it in the ID token too with the `claims` parameter,
 token's `org_id` and `role`.
 
 The slug is set by an owner at `PUT /organizations/current/slug` with
-`{"slug": "acme"}` (2–63 characters of `a-z`, `0-9` and `-`; `null`
-removes it). Slugs are unique and compared case-insensitively.
+`{"slug": "acme"}` (1–255 characters of `A-Z`, `a-z`, `0-9`, `-`, `_` and
+`.`, starting with a letter, a digit or `_`; not a UUID, nor `master`;
+`null` removes it). Two slugs cannot differ in case only. `organization=`
+takes it in any case; in `/realms/{slug}` it is written as it was set.
 
-A request arriving on an organization's **custom domain** (the
-organization setting `customDomain`) behaves as if it named that
-organization, and the pages wear its theme. Hekatekey does not terminate
-TLS: point the name at the reverse proxy, give the proxy a certificate for
-it, and have the proxy pass the original `Host` header. The issuer, and so
-`iss` in tokens and responses, stays the configured one.
+A request arriving on an organization's **custom domain** (the organization
+setting `customDomain`) behaves as if it named that organization, and the
+pages wear its theme. A name is one organization's. Hekatekey does not
+terminate TLS: point the name at the reverse proxy, give the proxy a
+certificate for it, and have the proxy pass the original `Host` header. The
+issuer, and so `iss` in tokens and responses, stays the configured one.
 
 ## Resources (RFC 8707)
 
@@ -235,7 +237,9 @@ policy: a third party must never see the user's password.
    hosted login page.
 2. The application reads the interaction with `GET /interaction/{id}`
    (the current step, what it needs, and a CSRF token) and posts each step
-   as JSON: `POST /interaction/{id}/login` `{email, password, csrf}`,
+   as JSON: `POST /interaction/{id}/login` `{email, password, csrf}` (`email`
+   carries the user name too, when the state's `signInWith` is `username` or
+   `username_or_email`),
    `/mfa` `{code, csrf}`, `/organization` `{organizationId, csrf}`,
    `/consent` `{decision: "approve" | "deny", csrf}`. Each answer is the
    new state; a refused step says why.

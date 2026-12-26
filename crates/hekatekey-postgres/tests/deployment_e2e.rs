@@ -6,9 +6,10 @@
 
 use std::str::FromStr;
 
+use hekatekey_identity::install::{InitOutcome, Installation};
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::seal::SealedRootKey;
-use hekatekey_postgres::install::{self, InitOutcome, Installation};
+use hekatekey_postgres::install;
 use hekatekey_postgres::{
     NewAccount, PgOrganizationStore, PgSealStore, PgSettingsStore, SettingsScope,
 };
@@ -246,7 +247,7 @@ async fn settings_documents_are_versioned_scoped_and_cascade() {
     let scope = SettingsScope::Organization(org.org_id);
     assert_eq!(scope.id(), format!("org:{}", org.org_id));
     store
-        .put(scope, &json!({ "sessionTtlHours": 2 }), None)
+        .put(scope, &json!({ "accessTokenTtlSeconds": 120 }), None)
         .await
         .unwrap();
     let all = store.list().await.unwrap();

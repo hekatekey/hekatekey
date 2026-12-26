@@ -325,7 +325,7 @@ mod tests {
     fn revoked(org: Uuid) -> SecurityEvent {
         SecurityEvent::new(
             SecurityEventKind::SessionRevoked,
-            EventSubject::user(Uuid::from_u128(1), "ada@example.com").in_org(org),
+            EventSubject::user(Uuid::from_u128(1), Some("ada@example.com")).in_org(org),
             vec![org],
         )
     }

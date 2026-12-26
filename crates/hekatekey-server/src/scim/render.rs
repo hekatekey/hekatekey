@@ -53,10 +53,12 @@ fn finish(mut resource: Value, meta: Value) -> (Value, String) {
 /// account's own email and display name.
 fn unprovisioned_document(record: &ScimUserRecord) -> Map<String, Value> {
     let mut document = Map::new();
-    document.insert(
-        "emails".into(),
-        json!([{ "value": record.email, "type": "work", "primary": true }]),
-    );
+    if let Some(email) = &record.email {
+        document.insert(
+            "emails".into(),
+            json!([{ "value": email, "type": "work", "primary": true }]),
+        );
+    }
     if let Some(name) = &record.display_name {
         document.insert("displayName".into(), Value::String(name.clone()));
     }

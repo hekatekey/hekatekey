@@ -136,15 +136,15 @@ And per page:
 
 | Page | Variables |
 |---|---|
-| `login` | `form.email` (to prefill), `form.error`. |
+| `login` | `sign_in_with` (`email`, `username` or `username_or_email`: what the `email` field takes here), `form.email` (to prefill), `form.error`. |
 | `mfa` | `form.error`. |
 | `organization` | `organizations` (`id`, `name`, `role`), `form.error`. |
-| `consent` | `user` (`email`, `name`), `organization` (`name`), `scopes` (`name`, `description`), `authorization_details` (see below; absent without), `device` (`user_code`, when a device is being signed in). |
+| `consent` | `user` (`account`: the email or, without one, the user name; `email`, which may be `null`; `name`), `organization` (`name`), `scopes` (`name`, `description`), `authorization_details` (see below; absent without), `device` (`user_code`, when a device is being signed in). |
 | `error` | `error.code`, `error.description`. |
-| `logout` | `user` (`email`), `client` (the RP that asked, when it could be verified, else `null`), `problem` (why the user will not be sent back to the RP, or `null`). |
+| `logout` | `user` (as on `consent`), `client` (the RP that asked, when it could be verified, else `null`), `problem` (why the user will not be sent back to the RP, or `null`). |
 | `logged_out` | `cancelled` (`true`: the user chose to stay signed in), `problem`, `client`. No form. |
 | `device` | `user_code` (prefilled from `verification_uri_complete`), `confirm` (true when it was: ask the user to compare it), `form.error`. `interaction` is empty. |
-| `approve` | `client`, `agent` (`name`, `description`, when an agent asks), `binding_message`, `user` (`email`), `organization` (`name`), `scopes`, `authorization_details`, `expires_at`. `interaction` is the approval id. |
+| `approve` | `client`, `agent` (`name`, `description`, when an agent asks), `binding_message`, `user` (as on `consent`), `organization` (`name`), `scopes`, `authorization_details`, `expires_at`. `interaction` is the approval id. |
 | `result` | `result.kind` (`device` or `approval`), `result.outcome` (`approved`, `denied`, `expired`), `client.name`. |
 
 `authorization_details` (RFC 9396) is a list of entries as people should

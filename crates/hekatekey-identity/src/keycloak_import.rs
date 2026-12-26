@@ -3,8 +3,8 @@
 //! console's partial export, which has no users and masks secrets) and
 //! turns it into an [`ImportPlan`]: what Hekatekey creates, and a
 //! [`Finding`] for every Keycloak setting, client, user or credential that
-//! is not carried over unchanged. `hekatekey-postgres`'s `keycloak_import`
-//! applies a plan in one transaction. Zero I/O here.
+//! is not carried over unchanged. A backend's [`KeycloakImporter`] applies
+//! a plan in one transaction. Zero I/O here.
 //!
 //! # Rules this module keeps
 //!
@@ -27,27 +27,125 @@
 //!   reported, not enabled.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
+use async_trait::async_trait;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine;
+use hekatekey_core::Error;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
+use crate::browser_headers::BrowserHeaders;
+use crate::brute_force::{self, BruteForce};
 use crate::client_scope;
 use crate::credential::MAX_PBKDF2_ITERATIONS;
 use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
+use crate::keycloak_realm;
+use crate::languages::{self, Languages};
+use crate::ldap::component::STORAGE_PROVIDER;
+use crate::ldap::import::{self, PlannedDirectory, PlannedLink};
 use crate::oauth_client::{
-    ClientMetadata, CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE, GRANT_CLIENT_CREDENTIALS,
-    GRANT_REFRESH_TOKEN,
+    ClientMetadata, RegistrationPolicy, CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE,
+    GRANT_CLIENT_CREDENTIALS, GRANT_PASSWORD, GRANT_REFRESH_TOKEN,
 };
+use crate::org_store::usable_email;
+use crate::password_rules::PasswordRules;
 use crate::protocol_mapper::{check_count, ProtocolMapper};
 use crate::role::Role;
+use crate::saml::keycloak as saml_client;
+use crate::saml::keycloak_key::{active_key, ExportedKey, KEY_PROVIDER};
+use crate::saml::UpdateSamlServiceProvider;
+use crate::session_lifetimes::{
+    ClientLifetimes, LifetimeOverrides, MAX_LIFETIME_SECONDS, WHILE_SIGNED_IN,
+};
+use crate::signing_key::KeyEncryptionKey;
+use crate::slug::{is_valid_slug, SLUG_RULE};
+
+// ── applying a plan ──────────────────────────────────────────────────────
+
+/// Writes an [`ImportPlan`] to a backend.
+#[async_trait]
+pub trait KeycloakImporter: Send + Sync {
+    /// Apply `plan`, all of it or nothing. Clients are validated with
+    /// `policy` (the deployment's registration policy, as the admin API
+    /// validates them). Refuses a blocked plan. Running it again updates in
+    /// place.
+    async fn import(
+        &self,
+        plan: &ImportPlan,
+        policy: &RegistrationPolicy,
+        run: &ImportRun,
+    ) -> Result<ImportSummary, Error>;
+}
+
+/// What [`KeycloakImporter::import`] did (or, in a dry run, would do).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ImportSummary {
+    pub org_id: Uuid,
+    pub organization_created: bool,
+    pub clients_created: usize,
+    pub clients_updated: usize,
+    pub users_created: usize,
+    pub users_updated: usize,
+    /// Accounts that existed (same email) and only joined.
+    pub users_linked: usize,
+    pub passwords_imported: usize,
+    /// Passwords left alone because they changed since the last import.
+    pub passwords_kept: usize,
+    pub totp_imported: usize,
+    pub service_accounts: usize,
+    pub directories_created: usize,
+    pub client_scopes: usize,
+    pub groups: usize,
+    pub roles: usize,
+    /// Secrets generated for clients the export masked. Shown once.
+    #[serde(skip)]
+    pub generated_secrets: Vec<GeneratedSecret>,
+    /// Findings only the database could tell (validation, existing data).
+    pub findings: Vec<Finding>,
+    pub dry_run: bool,
+}
+
+#[derive(Clone)]
+pub struct GeneratedSecret {
+    pub keycloak_client_id: String,
+    pub client_id: String,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for GeneratedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratedSecret")
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How [`KeycloakImporter::import`] runs.
+#[derive(Clone, Debug, Default)]
+pub struct ImportRun {
+    /// Roll back at the end.
+    pub dry_run: bool,
+    /// Also write the deployment-wide settings (signup, secure
+    /// cookies), which affect every organization.
+    pub apply_global_settings: bool,
+    /// What the realm's SAML signing key is sealed with. Without it the key
+    /// is reported and left out.
+    pub kek: Option<Arc<KeyEncryptionKey>>,
+}
+
+/// A random secret for clients whose export masked theirs.
+pub fn generate_secret() -> String {
+    crate::oauth_client::generate_client_secret()
+}
 
 // ── the export ───────────────────────────────────────────────────────────
 
-/// The parts of Keycloak's `RealmRepresentation` the import reads. Unknown
-/// members are ignored (Keycloak adds some in every release).
+/// Keycloak's `RealmRepresentation`. Members no release up to the one this
+/// server follows has are ignored.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RealmExport {
@@ -55,26 +153,14 @@ pub struct RealmExport {
     pub display_name: Option<String>,
     pub enabled: Option<bool>,
     pub access_token_lifespan: Option<i64>,
-    pub sso_session_max_lifespan: Option<i64>,
-    pub sso_session_idle_timeout: Option<i64>,
-    pub offline_session_idle_timeout: Option<i64>,
-    pub client_session_idle_timeout: Option<i64>,
-    pub client_session_max_lifespan: Option<i64>,
     pub ssl_required: Option<String>,
     pub registration_allowed: Option<bool>,
     pub registration_email_as_username: Option<bool>,
     pub verify_email: Option<bool>,
     pub reset_password_allowed: Option<bool>,
-    pub remember_me: Option<bool>,
     pub login_with_email_allowed: Option<bool>,
     pub duplicate_emails_allowed: Option<bool>,
     pub password_policy: Option<String>,
-    pub brute_force_protected: Option<bool>,
-    pub permanent_lockout: Option<bool>,
-    pub failure_factor: Option<i64>,
-    pub max_failure_wait_seconds: Option<i64>,
-    pub wait_increment_seconds: Option<i64>,
-    pub max_delta_time_seconds: Option<i64>,
     pub otp_policy_type: Option<String>,
     pub otp_policy_algorithm: Option<String>,
     pub otp_policy_digits: Option<i64>,
@@ -94,6 +180,9 @@ pub struct RealmExport {
     pub smtp_server: BTreeMap<String, Value>,
     pub authentication_flows: Vec<FlowExport>,
     pub components: BTreeMap<String, Vec<Value>>,
+    /// Everything else, by its Keycloak name.
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
 }
 
 /// Roles in the scope of a client or of a client scope.
@@ -167,6 +256,9 @@ pub struct ClientExport {
     pub optional_client_scopes: Option<Vec<String>>,
     pub protocol_mappers: Vec<Value>,
     pub full_scope_allowed: Option<bool>,
+    /// Everything else, by its Keycloak name.
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
 }
 
 impl ClientExport {
@@ -270,29 +362,40 @@ pub struct ImportOptions {
     pub slug: Option<String>,
 }
 
-/// Hekatekey's organization slug rule: 2 to 63 characters of `a-z`, `0-9`
-/// and `-`, not starting or ending with `-`, and not a UUID (the server's
-/// `is_valid_slug`).
-pub fn is_valid_slug(slug: &str) -> bool {
-    (2..=63).contains(&slug.len())
-        && slug
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !slug.starts_with('-')
-        && !slug.ends_with('-')
-        && uuid::Uuid::parse_str(slug).is_err()
-}
-
 /// Organization-level settings (Hekatekey's `OrganizationSettings`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrganizationSettingsPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_ttl_hours: Option<i64>,
+    pub sessions: Option<LifetimeOverrides>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization_code_ttl_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interaction_ttl_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_code_ttl_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_interval_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_link_ttl_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admin_link_ttl_seconds: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_token_ttl_seconds: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub password_policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brute_force: Option<BruteForce>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security_headers: Option<BrowserHeaders>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub languages: Option<Languages>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub signing_algorithm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login_with_email_allowed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registration_email_as_username: Option<bool>,
 }
 
 /// Settings that are deployment-wide in Hekatekey (`GlobalSettings`). The
@@ -301,23 +404,12 @@ pub struct OrganizationSettingsPatch {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GlobalSettingsPatch {
-    /// `lockout`: `{maxFailures, windowSeconds, lockSeconds}`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lockout: Option<LockoutPatch>,
     /// `signup`: `open` or `invite-only`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signup: Option<String>,
     /// `secureCookies`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secure_cookies: Option<bool>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LockoutPatch {
-    pub max_failures: u32,
-    pub window_seconds: i64,
-    pub lock_seconds: i64,
 }
 
 /// A client to create (or update on a re-run).
@@ -338,6 +430,8 @@ pub struct PlannedClient {
     /// No consent screen (Keycloak's `consentRequired: false`).
     pub first_party: bool,
     pub require_pkce: bool,
+    /// Token and session lifetimes of its own.
+    pub lifetimes: ClientLifetimes,
     /// CORS origins besides the redirect URIs' own.
     pub web_origins: Vec<String>,
     pub enabled: bool,
@@ -394,6 +488,14 @@ impl std::fmt::Debug for PlannedClient {
     }
 }
 
+/// A SAML client to create (or update on a re-run).
+#[derive(Clone, Debug)]
+pub struct PlannedSamlClient {
+    /// Keycloak's `clientId`: the Service Provider's entity id.
+    pub keycloak_client_id: String,
+    pub client: UpdateSamlServiceProvider,
+}
+
 /// A realm or client role, kept for the realm-compatibility layer
 /// (`realm_access` / `resource_access` claims).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -421,8 +523,9 @@ pub struct PlannedGroup {
 #[derive(Clone, PartialEq, Eq)]
 pub struct PlannedUser {
     pub keycloak_id: Option<String>,
+    /// Lower case, as Keycloak stores it.
     pub username: String,
-    pub email: String,
+    pub email: Option<String>,
     pub email_verified: bool,
     pub enabled: bool,
     pub first_name: Option<String>,
@@ -438,6 +541,8 @@ pub struct PlannedUser {
     pub password_hash: Option<String>,
     /// The TOTP secret, base32 (Hekatekey's `hekatekey_mfa` form).
     pub totp_secret_base32: Option<String>,
+    /// The directory entry the user comes from.
+    pub directory: Option<PlannedLink>,
 }
 
 impl std::fmt::Debug for PlannedUser {
@@ -487,6 +592,10 @@ pub struct ImportPlan {
     pub default_client_scopes: Option<ScopeNames>,
     pub scope_mappings: Vec<PlannedScopeMapping>,
     pub clients: Vec<PlannedClient>,
+    pub directories: Vec<PlannedDirectory>,
+    pub saml_clients: Vec<PlannedSamlClient>,
+    /// The key the realm signs SAML with, when it has SAML clients.
+    pub saml_key: Option<ExportedKey>,
     pub users: Vec<PlannedUser>,
     pub service_accounts: Vec<PlannedServiceAccount>,
     pub findings: Vec<Finding>,
@@ -601,10 +710,7 @@ pub fn plan_import(
         report.push(
             Severity::Error,
             "realm",
-            format!(
-                "{slug:?} is not a valid organization slug (2 to 63 of a-z, 0-9 and -): pass \
-                 --slug"
-            ),
+            format!("{slug:?} cannot be an organization's slug ({SLUG_RULE}): pass --slug"),
         );
     }
     let (organization_settings, global_settings) = plan_settings(export, &mut report);
@@ -621,6 +727,17 @@ pub fn plan_import(
         .iter()
         .filter_map(|client| plan_client(export, client, options, generate_secret, &mut report))
         .collect();
+    let saml_clients: Vec<PlannedSamlClient> = export
+        .clients
+        .iter()
+        .filter(|client| client.protocol.as_deref() == Some(saml_client::PROTOCOL))
+        .filter_map(|client| plan_saml_client(client, options, &mut report))
+        .collect();
+    let saml_key = if saml_clients.is_empty() {
+        None
+    } else {
+        plan_saml_key(export, &mut report)
+    };
     for group in &groups {
         report_admin_roles(
             &format!("group:{}", group.path),
@@ -628,7 +745,8 @@ pub fn plan_import(
             &mut report,
         );
     }
-    let users = plan_users(export, options, &groups, &mut report);
+    let directories = plan_directories(export, &mut report);
+    let users = plan_users(export, options, &groups, &directories, &mut report);
     let service_accounts = plan_service_accounts(export, &groups, &mut report);
     ImportPlan {
         realm,
@@ -642,6 +760,9 @@ pub fn plan_import(
         default_client_scopes,
         scope_mappings,
         clients,
+        directories,
+        saml_clients,
+        saml_key,
         users,
         service_accounts,
         findings: report.0,
@@ -760,7 +881,10 @@ fn plan_client_scopes(export: &RealmExport, report: &mut Report) -> Vec<PlannedC
         report.push(
             Severity::Info,
             "client-scopes",
-            format!("{saml} SAML client scope(s) not imported: SAML clients have no scopes here"),
+            format!(
+                "{saml} SAML client scope(s) not imported: of its scopes, a SAML client keeps \
+                 whether it has role_list"
+            ),
         );
     }
     planned
@@ -795,6 +919,181 @@ fn with_new_builtins(export: &RealmExport, mut names: Vec<String>) -> Vec<String
 
 // ── realm settings ───────────────────────────────────────────────────────
 
+/// The realm's session lifetimes; one out of range is reported and left to
+/// the deployment.
+fn plan_sessions(export: &RealmExport, report: &mut Report) -> Option<LifetimeOverrides> {
+    let mut own = LifetimeOverrides::default();
+    for (field, value) in &export.rest {
+        if keycloak_realm::is_lifetime(field) && !value.is_null() {
+            if let Err(problem) = keycloak_realm::set_lifetime(&mut own, field, value) {
+                report.push(Severity::Changed, format!("realm.{field}"), problem);
+            }
+        }
+    }
+    (own != LifetimeOverrides::default()).then_some(own)
+}
+
+/// The other lifetimes, brought into the range each setting takes.
+fn plan_lifetimes(export: &RealmExport, org: &mut OrganizationSettingsPatch, report: &mut Report) {
+    for (field, own, min, max) in [
+        (
+            "accessCodeLifespan",
+            &mut org.authorization_code_ttl_seconds,
+            10,
+            600,
+        ),
+        (
+            "accessCodeLifespanLogin",
+            &mut org.interaction_ttl_seconds,
+            60,
+            3600,
+        ),
+        (
+            "oauth2DeviceCodeLifespan",
+            &mut org.device_code_ttl_seconds,
+            60,
+            3600,
+        ),
+        (
+            "oauth2DevicePollingInterval",
+            &mut org.device_interval_seconds,
+            1,
+            60,
+        ),
+        (
+            "actionTokenGeneratedByAdminLifespan",
+            &mut org.admin_link_ttl_seconds,
+            60,
+            86_400,
+        ),
+        (
+            "actionTokenGeneratedByUserLifespan",
+            &mut org.user_link_ttl_seconds,
+            60,
+            86_400,
+        ),
+    ] {
+        let Some(seconds) = export.rest.get(field).and_then(Value::as_i64) else {
+            continue;
+        };
+        let clamped = seconds.clamp(min, max);
+        *own = Some(clamped);
+        if clamped != seconds {
+            report.push(
+                Severity::Changed,
+                format!("realm.{field}"),
+                format!("{seconds} s is outside {min} to {max} s; set to {clamped} s"),
+            );
+        }
+    }
+}
+
+/// The realm's brute-force detection. A realm without it follows the
+/// deployment's lockout: an import never turns protection off.
+fn plan_brute_force(export: &RealmExport, report: &mut Report) -> Option<BruteForce> {
+    match export.rest.get("bruteForceProtected") {
+        Some(Value::Bool(true)) => {}
+        Some(Value::Bool(false)) => {
+            report.push(
+                Severity::Changed,
+                "realm.bruteForceProtected",
+                "off in the realm; the organization follows the deployment's lockout until its \
+                 `bruteForce.protected` is set to false",
+            );
+            return None;
+        }
+        _ => return None,
+    }
+    let mut own = BruteForce::default();
+    for (field, value) in &export.rest {
+        let one = Map::from_iter([(field.clone(), value.clone())]);
+        if brute_force::is_brute_force(field) {
+            match own.with(&one) {
+                Ok(with) => own = with,
+                Err(problem) => {
+                    report.push(Severity::Changed, format!("realm.{field}"), problem);
+                }
+            }
+        }
+    }
+    Some(own)
+}
+
+/// The realm's password policy, without the rules that cannot be read.
+fn plan_password_policy(export: &RealmExport, report: &mut Report) -> Option<String> {
+    let policy = export.password_policy.as_deref()?.trim();
+    let mut kept = Vec::new();
+    for rule in policy.split(" and ").map(str::trim) {
+        if rule.is_empty() {
+            continue;
+        }
+        let name = rule.split('(').next().unwrap_or(rule);
+        let subject = format!("realm.passwordPolicy.{name}");
+        match PasswordRules::parse(rule) {
+            Err(problem) => {
+                let message = format!("password policy rule `{rule}` not carried over: {problem}");
+                report.push(Severity::Unmapped, subject, message);
+            }
+            Ok(rules) => {
+                if !rules.inert().is_empty() {
+                    let message = match name {
+                        "hashAlgorithm" | "hashIterations" => {
+                            "Hekatekey hashes new passwords with Argon2id; imported hashes are \
+                             verified as they are and rehashed at the first sign-in"
+                        }
+                        "passwordBlacklist" => {
+                            "the built-in list of common passwords applies, not Keycloak's file"
+                        }
+                        _ => "kept without effect",
+                    };
+                    report.push(Severity::Unmapped, subject, message);
+                }
+                kept.push(rule);
+            }
+        }
+    }
+    (!kept.is_empty()).then(|| kept.join(" and "))
+}
+
+fn plan_security_headers(export: &RealmExport, report: &mut Report) -> Option<BrowserHeaders> {
+    const FIELD: &str = "browserSecurityHeaders";
+    let given = export.rest.get(FIELD)?.as_object()?;
+    let problem = match BrowserHeaders::default().with(given) {
+        Err(problem) => problem,
+        Ok(own) => match own.problems().first() {
+            None => {
+                if own.framing_is_idle() {
+                    let message = "has no effect while the policy's `frame-ancestors` is `'none'`";
+                    let subject = format!("realm.{FIELD}.xFrameOptions");
+                    report.push(Severity::Changed, subject, message);
+                }
+                return Some(own).filter(|own| *own != BrowserHeaders::default());
+            }
+            Some((field, message)) => format!("{field}: {message}"),
+        },
+    };
+    let message = format!("not carried over; the deployment's apply: {problem}");
+    report.push(Severity::Unmapped, format!("realm.{FIELD}"), message);
+    None
+}
+
+fn plan_languages(export: &RealmExport, report: &mut Report) -> Option<Languages> {
+    let given = |field: &str| export.rest.get(field).is_some_and(|value| !value.is_null());
+    if !languages::FIELDS.into_iter().any(given) {
+        return None;
+    }
+    let problem = match Languages::default().with(&export.rest) {
+        Err(problem) => problem,
+        Ok(own) => match own.problems().first() {
+            None => return Some(own).filter(|own| *own != Languages::default()),
+            Some((field, message)) => format!("{field}: {message}"),
+        },
+    };
+    let message = format!("not carried over; pages come in every language: {problem}");
+    report.push(Severity::Unmapped, "realm.supportedLocales", message);
+    None
+}
+
 fn plan_settings(
     export: &RealmExport,
     report: &mut Report,
@@ -802,8 +1101,16 @@ fn plan_settings(
     let mut org = OrganizationSettingsPatch::default();
     let mut global = GlobalSettingsPatch::default();
 
-    if let Some(seconds) = export.access_token_lifespan.filter(|s| *s > 0) {
-        let clamped = seconds.clamp(60, 3600);
+    // -1 is "as long as the session".
+    if let Some(seconds) = export
+        .access_token_lifespan
+        .filter(|s| *s > 0 || *s == WHILE_SIGNED_IN)
+    {
+        let clamped = if seconds == WHILE_SIGNED_IN {
+            3600
+        } else {
+            seconds.clamp(60, 3600)
+        };
         org.access_token_ttl_seconds = Some(clamped);
         if clamped != seconds {
             report.push(
@@ -813,42 +1120,8 @@ fn plan_settings(
             );
         }
     }
-    if let Some(seconds) = export.sso_session_max_lifespan.filter(|s| *s > 0) {
-        let hours = ((seconds + 3599) / 3600).clamp(1, 8760);
-        org.session_ttl_hours = Some(hours);
-        if hours * 3600 != seconds {
-            report.push(
-                Severity::Changed,
-                "realm.ssoSessionMaxLifespan",
-                format!("{seconds} s becomes {hours} h: Hekatekey sessions last whole hours"),
-            );
-        }
-    }
-    for (field, value) in [
-        ("ssoSessionIdleTimeout", export.sso_session_idle_timeout),
-        (
-            "clientSessionIdleTimeout",
-            export.client_session_idle_timeout,
-        ),
-        (
-            "clientSessionMaxLifespan",
-            export.client_session_max_lifespan,
-        ),
-        (
-            "offlineSessionIdleTimeout",
-            export.offline_session_idle_timeout,
-        ),
-    ] {
-        if value.is_some_and(|v| v > 0) {
-            report.push(
-                Severity::Unmapped,
-                format!("realm.{field}"),
-                "no per-organization equivalent: refresh-token idle and absolute lifetimes are \
-                 deployment-wide (tokens.refreshIdleTimeoutSeconds, \
-                 tokens.refreshAbsoluteLifetimeSeconds)",
-            );
-        }
-    }
+    org.sessions = plan_sessions(export, report);
+    plan_lifetimes(export, &mut org, report);
     match export.ssl_required.as_deref() {
         Some("none") => report.push(
             Severity::Unmapped,
@@ -866,75 +1139,15 @@ fn plan_settings(
         }
         None => {}
     }
+    org.login_with_email_allowed = export.login_with_email_allowed;
+    org.registration_email_as_username = export.registration_email_as_username;
     if let Some(allowed) = export.registration_allowed {
         global.signup = Some(if allowed { "open" } else { "invite-only" }.to_string());
     }
-    if export.brute_force_protected == Some(true) {
-        let max_failures = export.failure_factor.unwrap_or(30).clamp(1, 100) as u32;
-        let lock_seconds = export
-            .max_failure_wait_seconds
-            .or(export.wait_increment_seconds)
-            .unwrap_or(900)
-            .clamp(60, 86_400);
-        let window_seconds = export
-            .max_delta_time_seconds
-            .unwrap_or(43_200)
-            .clamp(60, 86_400);
-        global.lockout = Some(LockoutPatch {
-            max_failures,
-            window_seconds,
-            lock_seconds,
-        });
-        report.push(
-            Severity::Info,
-            "realm.bruteForceProtected",
-            format!(
-                "maps to lockout: {max_failures} failures within {window_seconds} s lock for \
-                 {lock_seconds} s (Keycloak's growing wait increments become one fixed lock)"
-            ),
-        );
-        if export.permanent_lockout == Some(true) {
-            report.push(
-                Severity::Unmapped,
-                "realm.permanentLockout",
-                "Hekatekey locks for a fixed time, never permanently",
-            );
-        }
-    }
-    if let Some(policy) = export
-        .password_policy
-        .as_deref()
-        .filter(|p| !p.trim().is_empty())
-    {
-        for rule in policy
-            .split(" and ")
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-        {
-            let name = rule.split('(').next().unwrap_or(rule);
-            let message = match name {
-                "hashAlgorithm" | "hashIterations" => {
-                    "Hekatekey hashes new passwords with Argon2id; imported hashes are verified \
-                     as they are and rehashed at the first sign-in"
-                        .to_string()
-                }
-                "length" => {
-                    "set the setting `passwordPolicy.minLength`, for every realm of the deployment"
-                        .to_string()
-                }
-                "maxLength" => {
-                    "set the setting `passwordPolicy.maxLength`, for every realm of the deployment"
-                        .to_string()
-                }
-                _ => format!("password policy rule `{rule}` has no Hekatekey equivalent"),
-            };
-            report.push(
-                Severity::Unmapped,
-                format!("realm.passwordPolicy.{name}"),
-                message,
-            );
-        }
-    }
+    org.brute_force = plan_brute_force(export, report);
+    org.password_policy = plan_password_policy(export, report);
+    org.security_headers = plan_security_headers(export, report);
+    org.languages = plan_languages(export, report);
     let otp_default = export.otp_policy_type.as_deref().unwrap_or("totp") == "totp"
         && export.otp_policy_algorithm.as_deref().unwrap_or("HmacSHA1") == "HmacSHA1"
         && export.otp_policy_digits.unwrap_or(6) == 6
@@ -954,24 +1167,10 @@ fn plan_settings(
             "Hekatekey does not hold sign-in until the email is verified",
         ),
         (
-            "rememberMe",
-            export.remember_me == Some(true),
-            "no remember-me sessions; sessions last the organization's session lifetime",
-        ),
-        (
-            "loginWithEmailAllowed",
-            export.login_with_email_allowed == Some(false),
-            "Hekatekey signs in by email; users who used their username now use their email",
-        ),
-        (
             "duplicateEmailsAllowed",
             export.duplicate_emails_allowed == Some(true),
-            "Hekatekey needs one account per email; duplicates are skipped",
-        ),
-        (
-            "registrationEmailAsUsername",
-            export.registration_email_as_username == Some(true),
-            "Hekatekey always identifies accounts by email",
+            "not carried over: an email names one account of the deployment, so of several users \
+             with the same email only the first keeps it; the others sign in by user name",
         ),
         (
             "resetPasswordAllowed",
@@ -1022,23 +1221,13 @@ fn plan_settings(
             ),
         );
     }
-    if export
-        .components
-        .get("org.keycloak.storage.UserStorageProvider")
-        .is_some_and(|c| !c.is_empty())
-    {
-        report.push(
-            Severity::Unmapped,
-            "realm.userFederation",
-            "user federation (LDAP/Kerberos) is not imported; federated users' passwords stay in \
-             the directory",
-        );
-    }
     if !export.smtp_server.is_empty() {
         report.push(
             Severity::Unmapped,
             "realm.smtpServer",
-            "SMTP is configured in hekatekey.toml ([smtp]), not per organization",
+            "not imported, because an export masks its password: set it on the realm with the \
+             Keycloak Admin API; until then the deployment's mail server ([smtp] in \
+             hekatekey.toml) delivers",
         );
     }
     let custom_flows: Vec<&str> = export
@@ -1055,6 +1244,14 @@ fn plan_settings(
                 "custom authentication flows are not imported: {}",
                 custom_flows.join(", ")
             ),
+        );
+    }
+    let inert = keycloak_realm::realm_without_effect(&export.rest);
+    if !inert.is_empty() {
+        report.push(
+            Severity::Unmapped,
+            "realm",
+            format!("without effect in Hekatekey: {}", inert.join(", ")),
         );
     }
     (org, global)
@@ -1193,8 +1390,8 @@ fn plan_uris(
                     Severity::Changed,
                     subject,
                     format!(
-                        "{field} {uri:?} dropped: wildcards have no OAuth 2.1 equivalent (exact \
-                         matching); register each exact URI"
+                        "{field} {uri:?} dropped: a wildcard has no equivalent (URIs match \
+                         exactly); register each exact URI"
                     ),
                 );
             } else {
@@ -1202,8 +1399,8 @@ fn plan_uris(
                     Severity::Error,
                     subject,
                     format!(
-                        "{field} {uri:?} is a wildcard, which OAuth 2.1 does not allow (exact \
-                         matching). Replace it with exact URIs in Keycloak and export again, or \
+                        "{field} {uri:?} is a wildcard, which Hekatekey does not take (URIs \
+                         match exactly). Replace it with exact URIs in Keycloak and export again, or \
                          pass --drop-wildcard-redirects to import without it"
                     ),
                 );
@@ -1227,6 +1424,139 @@ fn origin_of(uri: &str) -> Option<String> {
     }
 }
 
+/// The client's own lifetimes; an access token's is brought into Hekatekey's
+/// 60 to 3600 seconds, and one the deployment does not reach is capped there.
+/// One that cannot be kept is reported, and the others are.
+fn plan_client_lifetimes(
+    client: &ClientExport,
+    subject: &str,
+    report: &mut Report,
+) -> ClientLifetimes {
+    let attributes: Map<String, Value> = client.attributes.clone().into_iter().collect();
+    let (mut own, problems) = keycloak_realm::client_lifetimes(&attributes);
+    for problem in problems {
+        let message = format!("not imported: {problem}");
+        report.push(Severity::Changed, subject, message);
+    }
+    let asked = own.access_token_seconds;
+    own.access_token_seconds = asked.map(|seconds| match seconds {
+        WHILE_SIGNED_IN => seconds,
+        seconds => seconds.clamp(60, 3600),
+    });
+    if own.access_token_seconds != asked {
+        report.push(
+            Severity::Changed,
+            subject,
+            "access.token.lifespan is brought into Hekatekey's 60 to 3600 s",
+        );
+    }
+    let sessions = [
+        &mut own.session_idle_seconds,
+        &mut own.session_max_seconds,
+        &mut own.offline_session_idle_seconds,
+        &mut own.offline_session_max_seconds,
+    ];
+    let mut shortened = false;
+    for seconds in sessions.into_iter().flatten() {
+        shortened |= *seconds > MAX_LIFETIME_SECONDS;
+        *seconds = MAX_LIFETIME_SECONDS.min(*seconds);
+    }
+    if shortened {
+        report.push(
+            Severity::Changed,
+            subject,
+            format!("its session lifetimes are at most {MAX_LIFETIME_SECONDS} s"),
+        );
+    }
+    own
+}
+
+fn plan_saml_client(
+    client: &ClientExport,
+    options: &ImportOptions,
+    report: &mut Report,
+) -> Option<PlannedSamlClient> {
+    let subject = format!("client:{}", client.client_id);
+    let errors = |report: &Report| {
+        let errors = report.0.iter().filter(|f| f.severity == Severity::Error);
+        errors.count()
+    };
+    let before = errors(report);
+    let redirect_uris = plan_uris(
+        client,
+        &subject,
+        "redirect URI",
+        &client.redirect_uris,
+        options,
+        report,
+    );
+    if errors(report) > before {
+        return None;
+    }
+    let mut body = client.rest.clone();
+    let known = json!({
+        "clientId": client.client_id,
+        "name": client.name.as_deref().filter(|n| !n.starts_with("${")),
+        "enabled": client.enabled.unwrap_or(true),
+        "rootUrl": client.root_url.as_deref().filter(|u| !u.starts_with("${")),
+        "consentRequired": client.consent_required,
+        "bearerOnly": client.bearer_only,
+        "standardFlowEnabled": client.standard_flow_enabled.unwrap_or(true),
+        "serviceAccountsEnabled": client.service_accounts_enabled,
+        "frontchannelLogout": client.frontchannel_logout,
+        "redirectUris": redirect_uris,
+        "attributes": client.attributes,
+        "protocolMappers": client.protocol_mappers,
+    });
+    if let Value::Object(known) = known {
+        body.extend(known);
+    }
+    // An export of an old release has none: the default mapper applies.
+    if let Some(scopes) = client
+        .default_client_scopes
+        .as_ref()
+        .filter(|s| !s.is_empty())
+    {
+        body.insert("defaultClientScopes".to_string(), json!(scopes));
+    }
+    if let Some(full) = client.full_scope_allowed {
+        body.insert("fullScopeAllowed".to_string(), json!(full));
+    }
+    match saml_client::apply(&body, None) {
+        Ok(wanted) => {
+            for unsupported in wanted.unsupported {
+                report.push(Severity::Changed, subject.clone(), unsupported);
+            }
+            Some(PlannedSamlClient {
+                keycloak_client_id: client.client_id.clone(),
+                client: wanted.client,
+            })
+        }
+        Err(why) => {
+            report.push(Severity::Skipped, subject, why);
+            None
+        }
+    }
+}
+
+fn plan_saml_key(export: &RealmExport, report: &mut Report) -> Option<ExportedKey> {
+    let providers = export.components.get(KEY_PROVIDER);
+    let why = match providers.and_then(|providers| active_key(providers)) {
+        Some(Ok(key)) => return Some(key),
+        Some(Err(why)) => why,
+        None => "the export has no active RS256 key".to_string(),
+    };
+    report.push(
+        Severity::Changed,
+        "realm.keys",
+        format!(
+            "the key the realm signs SAML with is not kept: {why}. Every service provider needs \
+             the certificate of this server's metadata"
+        ),
+    );
+    None
+}
+
 fn plan_client(
     export: &RealmExport,
     client: &ClientExport,
@@ -1247,17 +1577,18 @@ fn plan_client(
         );
         return None;
     }
-    if client
-        .protocol
-        .as_deref()
-        .is_some_and(|p| p != "openid-connect")
-    {
-        report.push(
-            Severity::Skipped,
-            subject,
-            "only OpenID Connect clients are imported",
-        );
-        return None;
+    match client.protocol.as_deref() {
+        None | Some("openid-connect") => {}
+        // plan_saml_client
+        Some(saml_client::PROTOCOL) => return None,
+        Some(other) => {
+            report.push(
+                Severity::Skipped,
+                subject,
+                format!("clients of protocol {other:?} are not imported"),
+            );
+            return None;
+        }
     }
     if client.bearer_only {
         report.push(
@@ -1374,11 +1705,11 @@ fn plan_client(
         );
     }
     if client.direct_access_grants_enabled {
-        report.push(
-            Severity::Unmapped,
-            subject.clone(),
-            "direct access grants (resource owner password) not enabled: OAuth 2.1 removed them",
-        );
+        grants.push(GRANT_PASSWORD.to_string());
+        let refresh = GRANT_REFRESH_TOKEN.to_string();
+        if client.attribute("use.refresh.tokens") != Some("false") && !grants.contains(&refresh) {
+            grants.push(refresh);
+        }
     }
     if client.attribute("oauth2.device.authorization.grant.enabled") == Some("true") {
         report.push(
@@ -1452,6 +1783,18 @@ fn plan_client(
         ),
         None => {}
     }
+
+    let mut rest = client.rest.clone();
+    rest.insert("attributes".into(), json!(client.attributes));
+    let inert = keycloak_realm::client_without_effect(&rest);
+    if !inert.is_empty() {
+        report.push(
+            Severity::Unmapped,
+            subject.clone(),
+            format!("without effect in Hekatekey: {}", inert.join(", ")),
+        );
+    }
+    let lifetimes = plan_client_lifetimes(client, &subject, report);
 
     // Logout.
     if client.frontchannel_logout {
@@ -1560,6 +1903,7 @@ fn plan_client(
         secret_generated,
         first_party: !client.consent_required,
         require_pkce,
+        lifetimes,
         enabled: client.enabled != Some(false),
         web_origins,
         client_scopes,
@@ -1675,10 +2019,25 @@ fn plan_service_accounts(
     accounts
 }
 
+fn plan_directories(export: &RealmExport, report: &mut Report) -> Vec<PlannedDirectory> {
+    let providers = export.components.get(STORAGE_PROVIDER);
+    let (directories, notes) = import::plan(providers.map_or(&[], Vec::as_slice));
+    for note in notes {
+        let severity = if note.left_out {
+            Severity::Skipped
+        } else {
+            Severity::Changed
+        };
+        report.push(severity, note.subject, note.message);
+    }
+    directories
+}
+
 fn plan_users(
     export: &RealmExport,
     options: &ImportOptions,
     groups: &[PlannedGroup],
+    directories: &[PlannedDirectory],
     report: &mut Report,
 ) -> Vec<PlannedUser> {
     let mut users: Vec<PlannedUser> = Vec::new();
@@ -1689,27 +2048,33 @@ fn plan_users(
         if user.service_account_client_id.is_some() {
             continue; // plan_service_accounts
         }
-        let Some(email) = user
+        let username = user.username.trim().to_lowercase();
+        if username.is_empty() {
+            report.push(Severity::Skipped, subject, "no username");
+            continue;
+        }
+        let mut email = user
             .email
             .as_deref()
             .map(str::trim)
-            .filter(|e| e.contains('@'))
-            .map(str::to_string)
-        else {
+            .filter(|e| !e.is_empty())
+            .map(str::to_string);
+        if let Some(raw) = email.take_if(|e| usable_email(e).is_none()) {
             report.push(
-                Severity::Skipped,
-                subject,
-                "no email address: Hekatekey accounts are identified by email",
+                Severity::Changed,
+                subject.clone(),
+                format!("{raw:?} is not an email address: imported without an email"),
             );
-            continue;
-        };
-        if !emails.insert(email.to_lowercase()) {
+        }
+        if let Some(raw) = email.take_if(|e| !emails.insert(e.to_lowercase())) {
             report.push(
-                Severity::Skipped,
-                subject,
-                format!("{email} is used by another user of the realm"),
+                Severity::Changed,
+                subject.clone(),
+                format!(
+                    "{raw} is used by another user of the realm: imported without an email, so \
+                     the user signs in by user name and cannot reset the password by email"
+                ),
             );
-            continue;
         }
         if !user.required_actions.is_empty() {
             report.push(
@@ -1728,19 +2093,34 @@ fn plan_users(
                 "linked identity-provider accounts are not imported",
             );
         }
+        let user_groups = known_groups(user, &subject, &group_paths, report);
+        let realm_roles = mapped_realm_roles(export, user);
+        let federated = user.federation_link.as_deref();
+        let directory = federated.and_then(|id| directories.iter().find(|d| d.component.id == id));
+        let link = directory.and_then(|directory| {
+            directory.link(
+                &user.attributes,
+                &user_groups,
+                &realm_roles,
+                &user.client_roles,
+            )
+        });
         let mut password_hash = None;
         let mut totp_secret_base32 = None;
-        if user.federation_link.is_some() {
+        if federated.is_some() && link.is_none() {
             report.push(
                 Severity::Skipped,
                 subject.clone(),
-                "password lives in a federated user store; not imported",
+                "password lives in a federated user store that is not imported, or the export \
+                 does not say which of its entries the user is: imported without a password",
             );
         } else {
+            // Under any other mode only the directory's password counts.
+            let own_password = directory.is_none_or(|directory| directory.unsynced);
             let mut passwords: Vec<&CredentialExport> = user
                 .credentials
                 .iter()
-                .filter(|c| c.kind == "password")
+                .filter(|c| c.kind == "password" && own_password)
                 .collect();
             passwords.sort_by_key(|c| c.priority.unwrap_or(0));
             if let Some(credential) = passwords.first() {
@@ -1795,7 +2175,18 @@ fn plan_users(
                 }
             }
         }
-        let user_groups = known_groups(user, &subject, &group_paths, report);
+        if link.is_some() && role.can_manage() {
+            report.push(
+                Severity::Skipped,
+                subject.clone(),
+                format!(
+                    "the role map gives {} to a user of a directory: whoever answers for the \
+                     directory could sign in with it, so the user is imported as a member",
+                    role.as_str()
+                ),
+            );
+            role = Role::Member;
+        }
         report_admin_roles(&subject, &user.client_roles, report);
         let display_name = match (&user.first_name, &user.last_name) {
             (Some(f), Some(l)) => Some(format!("{f} {l}")),
@@ -1804,20 +2195,21 @@ fn plan_users(
         };
         users.push(PlannedUser {
             keycloak_id: user.id.clone(),
-            username: user.username.clone(),
+            username,
+            email_verified: user.email_verified && email.is_some(),
             email,
-            email_verified: user.email_verified,
             enabled: user.enabled.unwrap_or(true),
             first_name: user.first_name.clone(),
             last_name: user.last_name.clone(),
             display_name,
             attributes: user.attributes.clone(),
-            realm_roles: mapped_realm_roles(export, user),
+            realm_roles,
             client_roles: user.client_roles.clone(),
             groups: user_groups,
             role,
             password_hash,
             totp_secret_base32,
+            directory: link,
         });
     }
     users
@@ -2097,7 +2489,7 @@ mod tests {
     }
 
     #[test]
-    fn grants_follow_keycloak_flags_and_removed_grants_are_reported() {
+    fn grants_follow_keycloak_flags_and_the_implicit_flow_is_reported() {
         let e = export(serde_json::json!({
             "realm": "test",
             "clients": [{"clientId": "web", "secret": "s", "serviceAccountsEnabled": true,
@@ -2108,7 +2500,12 @@ mod tests {
         let c = &plan.clients[0];
         assert_eq!(
             c.metadata.grant_types.as_deref().unwrap(),
-            ["authorization_code", "refresh_token", "client_credentials"]
+            [
+                "authorization_code",
+                "refresh_token",
+                "client_credentials",
+                "password"
+            ]
         );
         assert_eq!(c.secret.as_deref(), Some("s"));
         assert_eq!(c.web_origins, vec!["https://other.test"]);
@@ -2122,9 +2519,6 @@ mod tests {
             .map(|f| f.message.as_str())
             .collect();
         assert!(unmapped.iter().any(|m| m.contains("implicit")));
-        assert!(unmapped
-            .iter()
-            .any(|m| m.contains("resource owner password")));
     }
 
     #[test]
@@ -2171,42 +2565,150 @@ mod tests {
     }
 
     #[test]
+    fn a_role_map_gives_no_administration_to_a_directorys_users() {
+        let user = |name: &str, link: Option<&str>| {
+            serde_json::json!({
+                "username": name, "realmRoles": ["ops"], "federationLink": link,
+                "attributes": { "LDAP_ID": [name], "LDAP_ENTRY_DN": ["uid=x,dc=test"] },
+            })
+        };
+        let e = export(serde_json::json!({
+            "realm": "test",
+            "roles": {"realm": [{"name": "ops"}]},
+            "users": [user("a", Some("corp")), user("b", Some("corp")), user("c", None)],
+            "components": { "org.keycloak.storage.UserStorageProvider": [{
+                "id": "corp", "name": "corp", "providerId": "ldap", "config": {
+                    "connectionUrl": ["ldaps://ldap.test"], "usersDn": ["dc=test"],
+                    "authType": ["none"], "editMode": ["READ_ONLY"], "trustEmail": ["true"],
+                },
+            }]},
+        }));
+        let role_map = BTreeMap::from([("ops".to_string(), Role::Admin)]);
+        let options = ImportOptions {
+            role_map,
+            ..ImportOptions::default()
+        };
+        let plan = plan_import(&e, &options, &mut || "x".to_string());
+        let roles: Vec<Role> = plan.users.iter().map(|user| user.role).collect();
+        assert_eq!(
+            roles,
+            [Role::Member, Role::Member, Role::Admin],
+            "{:?}",
+            plan.findings
+        );
+        let said = |what: &str| {
+            let findings = plan.findings.iter();
+            findings.filter(|f| f.message.contains(what)).count()
+        };
+        assert_eq!(said("to a user of a directory"), 2, "each");
+        assert_eq!(plan.directories.len(), 1);
+        assert!(!plan.directories[0].component.flag("trustEmail"));
+        assert!(said("trustEmail") > 0);
+    }
+
+    #[test]
     fn realm_settings_map_or_are_reported() {
         let e = export(serde_json::json!({
             "realm": "test", "accessTokenLifespan": 30, "ssoSessionMaxLifespan": 36000,
+            "ssoSessionIdleTimeout": 1800, "rememberMe": true, "accessCodeLifespan": 900,
+            "offlineSessionMaxLifespan": -1, "refreshTokenMaxReuse": 2,
             "defaultSignatureAlgorithm": "RS256",
-            "bruteForceProtected": true, "failureFactor": 5, "maxFailureWaitSeconds": 900,
+            "bruteForceProtected": true, "failureFactor": 5, "maxFailureWaitSeconds": 600,
             "registrationAllowed": true, "sslRequired": "external",
-            "passwordPolicy": "length(12) and digits(1)"
+            "passwordPolicy": "length(12) and digits(1) and regexPattern((?=x)) and hashIterations(9)"
         }));
         let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
         assert_eq!(
             plan.organization_settings.access_token_ttl_seconds,
             Some(60)
         );
-        assert_eq!(plan.organization_settings.session_ttl_hours, Some(10));
+        let sessions = plan.organization_settings.sessions.as_ref().unwrap();
+        assert_eq!(sessions.max_seconds, Some(36000));
+        assert_eq!(sessions.idle_seconds, Some(1800));
+        assert_eq!(sessions.remember_me, Some(true));
+        assert_eq!(sessions.offline_max_seconds, None);
+        assert_eq!(
+            plan.organization_settings.authorization_code_ttl_seconds,
+            Some(600)
+        );
+        assert!(plan
+            .findings
+            .iter()
+            .any(|f| f.message == "without effect in Hekatekey: refreshTokenMaxReuse"));
         assert_eq!(
             plan.organization_settings.signing_algorithm.as_deref(),
             Some("RS256")
         );
-        let lockout = plan.global_settings.lockout.as_ref().unwrap();
-        assert_eq!((lockout.max_failures, lockout.lock_seconds), (5, 900));
+        let expected = BruteForce {
+            failure_factor: 5,
+            max_failure_wait_seconds: 600,
+            ..BruteForce::default()
+        };
+        assert_eq!(plan.organization_settings.brute_force, Some(expected));
+        assert_eq!(
+            plan.organization_settings.password_policy.as_deref(),
+            Some("length(12) and digits(1) and hashIterations(9)")
+        );
         assert_eq!(plan.global_settings.signup.as_deref(), Some("open"));
-        assert!(plan
-            .findings
-            .iter()
-            .any(|f| f.subject == "realm.passwordPolicy.digits"));
+        for rule in ["regexPattern", "hashIterations"] {
+            let subject = format!("realm.passwordPolicy.{rule}");
+            assert!(plan.findings.iter().any(|f| f.subject == subject));
+        }
 
         let unsupported = export(serde_json::json!({
-            "realm": "test", "defaultSignatureAlgorithm": "RS512"
+            "realm": "test", "defaultSignatureAlgorithm": "RS512", "bruteForceProtected": false
         }));
         let plan = plan_import(&unsupported, &ImportOptions::default(), &mut || {
             "x".to_string()
         });
         assert_eq!(plan.organization_settings.signing_algorithm, None);
+        assert_eq!(plan.organization_settings.brute_force, None);
+        assert!(plan
+            .findings
+            .iter()
+            .any(|f| f.subject == "realm.bruteForceProtected"));
         assert!(plan.findings.iter().any(|f| {
             f.severity == Severity::Unmapped && f.subject == "realm.defaultSignatureAlgorithm"
         }));
+    }
+
+    #[test]
+    fn users_without_an_email_of_their_own_are_planned_without_one() {
+        let e = export(serde_json::json!({
+            "realm": "test", "loginWithEmailAllowed": false, "duplicateEmailsAllowed": true,
+            "registrationEmailAsUsername": false,
+            "users": [
+                {"username": "Ada", "email": "shared@x.test", "emailVerified": true},
+                {"username": "bob", "email": "Shared@x.test", "emailVerified": true},
+                {"username": "carol", "email": ""},
+                {"username": "dan"}
+            ]
+        }));
+        let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
+        let users: Vec<_> = plan
+            .users
+            .iter()
+            .map(|u| (u.username.as_str(), u.email.as_deref(), u.email_verified))
+            .collect();
+        assert_eq!(
+            users,
+            [
+                ("ada", Some("shared@x.test"), true),
+                ("bob", None, false),
+                ("carol", None, false),
+                ("dan", None, false),
+            ]
+        );
+        assert_eq!(
+            plan.organization_settings.login_with_email_allowed,
+            Some(false)
+        );
+        assert_eq!(
+            plan.organization_settings.registration_email_as_username,
+            Some(false)
+        );
+        let reported: Vec<&str> = plan.findings.iter().map(|f| f.subject.as_str()).collect();
+        assert_eq!(reported, ["realm.duplicateEmailsAllowed", "user:bob"]);
     }
 
     #[test]
@@ -2252,7 +2754,7 @@ mod tests {
 
     #[test]
     fn a_realm_name_that_is_not_a_slug_needs_one() {
-        let e = export(serde_json::json!({"realm": "My_Realm"}));
+        let e = export(serde_json::json!({"realm": "My Realm"}));
         let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
         assert!(plan.is_blocked());
         let plan = plan_import(
@@ -2266,7 +2768,49 @@ mod tests {
         assert!(!plan.is_blocked());
         assert_eq!(
             (plan.realm.as_str(), plan.slug.as_str()),
-            ("My_Realm", "my-realm")
+            ("My Realm", "my-realm")
         );
+        let e = export(serde_json::json!({"realm": "My_Realm.v2"}));
+        let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
+        assert_eq!(
+            (plan.is_blocked(), plan.slug.as_str()),
+            (false, "My_Realm.v2")
+        );
+    }
+
+    #[test]
+    fn security_headers_and_languages_are_the_organizations() {
+        let of = |realm: Value| {
+            plan_import(&export(realm), &ImportOptions::default(), &mut || {
+                "x".to_string()
+            })
+        };
+        let plan = of(serde_json::json!({
+            "realm": "acme",
+            "browserSecurityHeaders": {
+                "xFrameOptions": "SAMEORIGIN", "xRobotsTag": "none", "xXSSProtection": "1"
+            },
+            "internationalizationEnabled": true,
+            "supportedLocales": ["pt-BR", "de"], "defaultLocale": "pt-BR",
+            "smtpServer": { "host": "mail.acme.test", "password": "**********" }
+        }));
+        let settings = serde_json::to_value(&plan.organization_settings).unwrap();
+        assert_eq!(settings["securityHeaders"]["xFrameOptions"], "SAMEORIGIN");
+        assert_eq!(settings["securityHeaders"]["xRobotsTag"], "none");
+        assert_eq!(settings["languages"]["default"], "pt-BR");
+        let said = |subject: &str, words: &str| {
+            let mut findings = plan.findings.iter();
+            findings.any(|f| f.subject == subject && f.message.contains(words))
+        };
+        assert!(said("realm", "browserSecurityHeaders.xXSSProtection"));
+        assert!(said("realm", "supportedLocales.de"));
+        assert!(said("realm.smtpServer", "Admin API"));
+
+        let plan = of(serde_json::json!({
+            "realm": "acme", "browserSecurityHeaders": { "xFrameOptions": "ALLOWALL" }
+        }));
+        assert_eq!(plan.organization_settings.security_headers, None);
+        let subject = "realm.browserSecurityHeaders";
+        assert!(plan.findings.iter().any(|f| f.subject == subject));
     }
 }

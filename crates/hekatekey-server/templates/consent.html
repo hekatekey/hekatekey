@@ -7,7 +7,7 @@
   {% if client.domain %}<p class="ws-client-domain"><span class="ws-muted">{{ t["consent.domain"] }}:</span> <strong>{{ client.domain }}</strong></p>{% endif %}
 </div>
 {% if device %}<div class="ws-warning" id="device-warning"><strong>{{ t["consent.device_heading"] }}</strong> {{ t["consent.device_warning"] }}<span class="ws-code-display" id="device-code">{{ device.user_code }}</span></div>{% endif %}
-<p class="ws-account">{{ t["consent.as"] }} <strong>{{ user.email }}</strong>{% if organization %} {{ t["consent.in_organization"] }} <strong>{{ organization.name }}</strong>{% endif %}</p>
+<p class="ws-account">{{ t["consent.as"] }} <strong>{{ user.account }}</strong>{% if organization %} {{ t["consent.in_organization"] }} <strong>{{ organization.name }}</strong>{% endif %}</p>
 <h2 class="ws-section">{{ t["consent.scopes_heading"] }}</h2>
 <ul class="ws-scopes">
   {% for scope in scopes %}<li class="ws-scope"><span class="ws-scope-check" aria-hidden="true">✓</span><span>{{ scope.description }}</span></li>{% endfor %}

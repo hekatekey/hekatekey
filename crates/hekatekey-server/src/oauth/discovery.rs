@@ -25,7 +25,7 @@ use axum::Json;
 use hekatekey_identity::client::ScopeSet;
 use hekatekey_identity::client_assertion::ID_JAG_PROFILE;
 use hekatekey_identity::jose::JwsAlgorithm;
-use hekatekey_identity::oauth_client::GRANT_JWT_BEARER;
+use hekatekey_identity::oauth_client::{GRANT_JWT_BEARER, GRANT_PASSWORD};
 use hekatekey_identity::oidc::{ACR_VALUES, OPENID_SCOPES};
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use serde::Serialize;
@@ -35,7 +35,6 @@ use utoipa::ToSchema;
 use crate::auth::token_routes::{token_config, TokenConfig};
 use crate::auth::HekatekeyState;
 use crate::clients::settings::{ClientSettings, RegistrationPolicy};
-use crate::ui::i18n::Locale;
 use crate::{ApiError, ErrorResponse};
 
 /// The claims UserInfo and ID tokens can carry.
@@ -220,6 +219,9 @@ pub fn discovery_document(
         "client_credentials",
         GRANT_JWT_BEARER,
     ]);
+    if crate::keycloak::current().is_some() {
+        grant_types.push(GRANT_PASSWORD.to_string());
+    }
     if config.settings.exchange.enabled {
         grant_types.push(hekatekey_identity::delegation::TOKEN_EXCHANGE_GRANT.to_string());
     }
@@ -277,7 +279,10 @@ pub fn discovery_document(
         claims_parameter_supported: true,
         request_parameter_supported: clients.request_by_value,
         request_uri_parameter_supported: clients.request_by_reference,
-        ui_locales_supported: Locale::ALL.iter().map(|l| l.tag().to_string()).collect(),
+        ui_locales_supported: crate::ui::render::page_locales()
+            .iter()
+            .map(|locale| locale.tag().to_string())
+            .collect(),
         code_challenge_methods_supported: strings(&["S256"]),
         authorization_response_iss_parameter_supported: true,
         access_token_signing_alg_values_supported: vec![config
@@ -339,6 +344,9 @@ pub fn restrict_to_fapi(document: &mut DiscoveryDocument, profile: crate::fapi::
     signed(&mut document.authorization_signing_alg_values_supported);
     signed(&mut document.introspection_signing_alg_values_supported);
     document.require_pushed_authorization_requests = true;
+    document
+        .grant_types_supported
+        .retain(|grant| grant != GRANT_PASSWORD);
     // FAPI-CIBA §5.2.2: poll and ping, signed with PS256, ES256 or EdDSA
     // (see `crate::oauth::ciba`).
     if let Some(modes) = document

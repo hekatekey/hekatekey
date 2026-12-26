@@ -189,12 +189,12 @@ async fn a_realm_representation_round_trips() {
     let realm = get(&app, &api, "/admin/realms/acme").await;
     assert_eq!(realm.body["displayName"], "Acme Inc");
 
-    // Lifetimes Hekatekey has no per-realm value for cannot be changed.
+    // A lifetime out of range is refused.
     let idle = put(
         &app,
         &api,
         "/admin/realms/acme",
-        json!({ "ssoSessionIdleTimeout": 1 }),
+        json!({ "ssoSessionIdleTimeout": 1_000_000_000 }),
     )
     .await;
     assert_eq!(idle.status, 400, "{}", idle.text);
@@ -868,19 +868,17 @@ async fn brute_force_endpoints_isolate_shared_accounts_across_realms() {
     assert_eq!(solo_status.body["numFailures"], 2);
     assert_ne!(solo_status.body["lastIPFailure"], "n/a");
 
-    // For a user shared with Acme, Globex's admin does not receive global
-    // failure IPs and cannot clear the shared lockout.
+    // Of a user shared with Acme, Globex's admin does not see the
+    // deployment's count, and clears only Globex's own.
     let shared_status = get(&app, &bob_api, &format!("{base}/{shared_id}")).await;
     assert_eq!(shared_status.status, 200, "{}", shared_status.text);
-    assert_eq!(shared_status.body["numFailures"], 2);
+    assert_eq!(shared_status.body["numFailures"], 0);
     assert_eq!(shared_status.body["lastIPFailure"], "n/a");
 
     let clear_shared = delete(&app, &bob_api, &format!("{base}/{shared_id}")).await;
-    assert_eq!(clear_shared.status, 403, "{}", clear_shared.text);
+    assert_eq!(clear_shared.status, 204, "{}", clear_shared.text);
     assert_eq!(
-        get(&app, &bob_api, &format!("{base}/{shared_id}"))
-            .await
-            .body["numFailures"],
+        get(&app, &ops, &format!("{base}/{shared_id}")).await.body["numFailures"],
         2
     );
 
@@ -892,9 +890,7 @@ async fn brute_force_endpoints_isolate_shared_accounts_across_realms() {
         0
     );
     assert_eq!(
-        get(&app, &bob_api, &format!("{base}/{shared_id}"))
-            .await
-            .body["numFailures"],
+        get(&app, &ops, &format!("{base}/{shared_id}")).await.body["numFailures"],
         2
     );
 

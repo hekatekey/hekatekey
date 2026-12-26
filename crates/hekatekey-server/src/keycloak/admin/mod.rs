@@ -39,6 +39,7 @@
 
 mod attack;
 mod clients;
+mod components;
 mod credentials;
 mod evaluate_scopes;
 mod events;
@@ -50,6 +51,8 @@ mod permissions;
 mod profile;
 mod realms;
 mod roles;
+pub(crate) use roles::group_administers;
+mod saml_clients;
 mod scope_mappings;
 pub(crate) mod scopes;
 pub(crate) mod service_accounts;
@@ -60,7 +63,7 @@ pub(super) mod users;
 
 use axum::extract::{FromRequestParts, MatchedPath};
 use axum::http::request::Parts;
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Json;
@@ -464,6 +467,26 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             get(clients::get_secret).post(clients::regenerate_secret),
         )
         .at(
+            &format!("{r}/clients/{{id}}/certificates/{{attr}}"),
+            get(saml_clients::get_certificate),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/certificates/{{attr}}/generate"),
+            post(saml_clients::generate_certificate),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/certificates/{{attr}}/upload-certificate"),
+            post(saml_clients::upload_certificate),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/certificates/{{attr}}/download"),
+            post(saml_clients::keystore),
+        )
+        .at(
+            &format!("{r}/clients/{{id}}/certificates/{{attr}}/generate-and-download"),
+            post(saml_clients::keystore),
+        )
+        .at(
             &format!("{r}/clients/{{id}}/service-account-user"),
             get(clients::service_account_user),
         )
@@ -498,7 +521,62 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
                 .put(identity_providers::update)
                 .delete(identity_providers::delete),
         )
+        // LDAP directories
+        .at(
+            &format!("{r}/components"),
+            get(components::list).post(components::create),
+        )
+        .at(
+            &format!("{r}/components/{{id}}"),
+            get(components::get)
+                .put(components::update)
+                .delete(components::delete),
+        )
+        .at(
+            &format!("{r}/testLDAPConnection"),
+            post(components::test_connection),
+        )
+        .at(
+            &format!("{r}/user-storage/{{id}}/name"),
+            get(components::storage_name),
+        )
+        .at(
+            &format!("{r}/user-storage/{{id}}/sync"),
+            post(components::synchronize),
+        )
+        .at(
+            &format!("{r}/user-storage/{{id}}/remove-imported-users"),
+            post(components::remove_imported),
+        )
+        .at(
+            &format!("{r}/user-storage/{{id}}/unlink-users"),
+            post(components::unlink),
+        )
+        // Not Keycloak's
+        .at(
+            &format!("{r}/user-storage/{{id}}/status"),
+            get(components::status),
+        )
+        .at(
+            &format!("{r}/user-storage/{{id}}/confirm-removals"),
+            post(components::confirm_removals),
+        )
+        .at(
+            &format!("{r}/user-storage/{{id}}/members/{{user}}/release-name"),
+            post(components::release_name),
+        )
+        .at(
+            &format!("{r}/user-storage/{{id}}/mappers/{{mapper}}/sync"),
+            post(components::synchronize_mapper),
+        )
         .0
+        // Many of the answers have a secret in them.
+        .layer(axum::middleware::map_response(
+            |mut response: Response| async {
+                crate::oauth::no_store(&mut response);
+                response
+            },
+        ))
 }
 
 /// Routes registered with and without a trailing slash (the admin
@@ -578,6 +656,10 @@ impl KcError {
 
     pub fn status(&self) -> StatusCode {
         self.status
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
     }
 }
 
@@ -712,12 +794,10 @@ pub(crate) fn realm_name(org_id: Uuid, slug: Option<String>) -> String {
 /// The organization a realm name names, if any.
 pub(crate) async fn find_realm(state: &HekatekeyState, name: &str) -> KcResult<Option<Realm>> {
     let oidc = &state.storage.oidc;
-    if let Some(org_id) = oidc.organization_by_slug(name).await? {
-        let slug = oidc.organization_slug(org_id).await?;
-        return Ok(Some(Realm {
-            org_id,
-            name: realm_name(org_id, slug),
-        }));
+    if let Some((org_id, slug)) = oidc.organization_by_slug(name).await? {
+        let realm = Realm { org_id, name: slug };
+        // Realm names are told apart by case, as in Keycloak.
+        return Ok(Some(realm).filter(|realm| realm.name == name));
     }
     let Ok(org_id) = Uuid::parse_str(name) else {
         return Ok(None);
@@ -814,6 +894,7 @@ impl Admin {
             },
             settings,
             client,
+            user_name_is_email: false,
         })
     }
 }
@@ -841,6 +922,25 @@ pub(crate) async fn created(state: &HekatekeyState, path: &str) -> Response {
         response.headers_mut().insert(header::LOCATION, value);
     }
     response
+}
+
+/// Names what a representation asks for and this server does not do.
+const WITHOUT_EFFECT: HeaderName = HeaderName::from_static("hekatekey-without-effect");
+
+/// `response`, naming the `fields` it kept that have no effect.
+pub(crate) fn without_effect(mut response: Response, fields: &[String]) -> Response {
+    if !fields.is_empty() {
+        if let Ok(value) = HeaderValue::from_str(&fields.join(", ")) {
+            response.headers_mut().insert(WITHOUT_EFFECT, value);
+        }
+    }
+    response
+}
+
+pub(crate) fn log_without_effect(what: &str, name: &str, fields: &[String]) {
+    if !fields.is_empty() {
+        tracing::warn!(what, name, ?fields, "keycloak admin: kept without effect");
+    }
 }
 
 /// Keycloak's `first`/`max` paging over an in-memory list.

@@ -89,7 +89,11 @@ pub struct RevokedSessions {
 #[serde(rename_all = "camelCase")]
 pub struct AdminMemberView {
     pub user_id: Uuid,
-    pub email: String,
+    /// `null` for an account without one.
+    pub email: Option<String>,
+    /// The member's user name in this organization; the email if they have
+    /// no other.
+    pub user_name: Option<String>,
     pub display_name: Option<String>,
     pub role: String,
     /// `pending` or `active` (the invitation lifecycle).
@@ -355,7 +359,7 @@ async fn own_sessions(
     if crate::auth::federated::is_federated_session(state, user.session_id).await? {
         sessions.retain(|session| session.org_id == user.org_id);
     }
-    Ok(sessions)
+    super::active_sessions(state, sessions).await
 }
 
 /// The signed-in user's active sessions, newest first: in every
@@ -539,6 +543,7 @@ pub async fn list_org_users(
         members.push(AdminMemberView {
             user_id: record.user.user_id,
             email: record.user.email,
+            user_name: record.user_name,
             display_name: record.user.display_name,
             role: record.membership.role.as_str().to_string(),
             status: record.membership.status.as_str().to_string(),
@@ -751,6 +756,7 @@ pub async fn remove_org_member(
     )
     .map_err(|violation| ApiError::new(StatusCode::BAD_REQUEST, violation.to_string()))?;
     guard_owner_loss(auth, org_id, &target).await?;
+    let leaving = crate::ssf::events::LeavingMember::read(auth, user_id, org_id).await;
     auth.orgs
         .remove_member(org_id, user_id)
         .await
@@ -763,22 +769,13 @@ pub async fn remove_org_member(
     )
     .await
     .map_err(|e| internal_error("signing a member out", e))?;
-    crate::ssf::events::sessions_revoked(
-        auth,
-        user_id,
-        crate::ssf::events::Audience::Organization(org_id),
-        InitiatingEntity::Admin,
-        "Removed from the organization",
-    )
-    .await;
-    crate::ssf::events::account_purged(
-        auth,
-        user_id,
-        org_id,
-        InitiatingEntity::Admin,
-        "Removed from the organization",
-    )
-    .await;
+    leaving
+        .removed(
+            auth,
+            InitiatingEntity::Admin,
+            "Removed from the organization",
+        )
+        .await;
     record_action(
         auth,
         &client,
@@ -823,6 +820,7 @@ pub async fn list_org_sessions(
         .list_active_sessions_for_org(org_id, query.user_id)
         .await
         .map_err(|e| internal_error("listing sessions", e))?;
+    let sessions = super::active_sessions(auth, sessions).await?;
     Ok(Json(
         sessions
             .iter()
@@ -1131,6 +1129,8 @@ mod tests {
             revoked_at: None,
             ip_address: None,
             user_agent: None,
+            idle_expires_at: None,
+            remember_me: false,
         };
         let view = session_view(&session, session.session_id);
         assert!(view.current);

@@ -197,11 +197,12 @@ pub struct TokenSettingsDocument {
 impl Default for TokenSettingsDocument {
     fn default() -> Self {
         let settings = TokenSettings::default();
+        let refresh = hekatekey_identity::refresh::RefreshPolicy::default();
         TokenSettingsDocument {
             audience: settings.audience,
             access_token_ttl_seconds: settings.access_token_ttl.num_seconds(),
-            refresh_idle_timeout_seconds: settings.refresh_idle_timeout.num_seconds(),
-            refresh_absolute_lifetime_seconds: settings.refresh_absolute_lifetime.num_seconds(),
+            refresh_idle_timeout_seconds: refresh.idle_timeout.num_seconds(),
+            refresh_absolute_lifetime_seconds: refresh.absolute_lifetime.num_seconds(),
             signing_algorithm: settings.signing_algorithm.as_str().to_string(),
             response_signing_algorithm: settings.response_signing_algorithm.as_str().to_string(),
             key_retire_grace_seconds: settings.key_retire_grace.num_seconds(),
@@ -292,6 +293,26 @@ impl Default for OAuthRateLimitSettings {
     }
 }
 
+/// Password grants per confidential client per window, on top of the limit
+/// each user name has (`rateLimit`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct PasswordGrantRateLimitSettings {
+    /// Requests allowed per window (1 to 1000000).
+    pub max_requests: u32,
+    /// Window length (1 to 86400 seconds).
+    pub window_seconds: i64,
+}
+
+impl Default for PasswordGrantRateLimitSettings {
+    fn default() -> Self {
+        PasswordGrantRateLimitSettings {
+            max_requests: 600,
+            window_seconds: 60,
+        }
+    }
+}
+
 /// NIST SP 800-63B-4 password policy and breached-password defense.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
@@ -348,6 +369,9 @@ pub struct GlobalSettings {
     pub secure_cookies: bool,
     /// Session lifetime (1 to 8760 hours).
     pub session_ttl_hours: i64,
+    /// A session unused this long ends (60 to 31536000 seconds). `null`:
+    /// only `sessionTtlHours` ends it.
+    pub session_idle_timeout_seconds: Option<i64>,
     pub lockout: LockoutSettings,
     pub rate_limit: RateLimitSettings,
     /// Networks of this deployment's own reverse proxies (CIDR or bare
@@ -360,6 +384,8 @@ pub struct GlobalSettings {
     pub dpop: DpopSettings,
     pub token_exchange: TokenExchangeSettings,
     pub oauth_rate_limit: OAuthRateLimitSettings,
+    /// Limit of a confidential client on the password grant.
+    pub password_grant_rate_limit: PasswordGrantRateLimitSettings,
     /// Scope names API keys may be minted with. Empty: none.
     pub scope_catalog: Vec<String>,
     /// Scopes a signed-in member holds, by role (`owner`, `admin`,
@@ -412,7 +438,8 @@ impl Default for GlobalSettings {
             signup: auth.signup.as_str().to_string(),
             mailer: auth.mailer.as_str().to_string(),
             secure_cookies: auth.secure_cookies,
-            session_ttl_hours: auth.session_ttl.num_hours(),
+            session_ttl_hours: 168,
+            session_idle_timeout_seconds: None,
             lockout: LockoutSettings::default(),
             rate_limit: RateLimitSettings::default(),
             trusted_proxies: Vec::new(),
@@ -422,6 +449,7 @@ impl Default for GlobalSettings {
             dpop: DpopSettings::default(),
             token_exchange: TokenExchangeSettings::default(),
             oauth_rate_limit: OAuthRateLimitSettings::default(),
+            password_grant_rate_limit: PasswordGrantRateLimitSettings::default(),
             scope_catalog: Vec::new(),
             role_scopes: BTreeMap::new(),
             oauth: OAuthSettings::default(),
@@ -446,9 +474,30 @@ impl Default for GlobalSettings {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct OrganizationSettings {
-    /// Session lifetime for sessions in this organization (1 to 8760
-    /// hours).
-    pub session_ttl_hours: Option<i64>,
+    /// How long sessions and refresh tokens of this organization last, in
+    /// seconds, over the deployment's: `idleSeconds`, `maxSeconds`,
+    /// `rememberMe`, `rememberMeIdleSeconds`, `rememberMeMaxSeconds`,
+    /// `clientIdleSeconds`, `clientMaxSeconds`, `offlineIdleSeconds`,
+    /// `offlineMaxEnabled`, `offlineMaxSeconds`, `clientOfflineIdleSeconds`
+    /// and `clientOfflineMaxSeconds` (see docs/configuration.md).
+    #[schema(value_type = Option<Object>)]
+    pub sessions: Option<hekatekey_identity::session_lifetimes::LifetimeOverrides>,
+    /// How long an authorization code of this organization is good (10 to
+    /// 600 seconds).
+    pub authorization_code_ttl_seconds: Option<i64>,
+    /// How long a sign-in at a client of this organization may take (60 to
+    /// 3600 seconds).
+    pub interaction_ttl_seconds: Option<i64>,
+    /// How long a device code is good (60 to 3600 seconds).
+    pub device_code_ttl_seconds: Option<i64>,
+    /// How often a device may ask for its tokens (1 to 60 seconds).
+    pub device_interval_seconds: Option<i64>,
+    /// How long a link in an email the user asked for is good (60 to 86400
+    /// seconds).
+    pub user_link_ttl_seconds: Option<i64>,
+    /// How long a link in an email an administrator sent is good (60 to
+    /// 86400 seconds).
+    pub admin_link_ttl_seconds: Option<i64>,
     /// Second-factor wait for sign-ins into this organization (30 to 1800
     /// seconds).
     pub mfa_challenge_ttl_seconds: Option<i64>,
@@ -457,6 +506,31 @@ pub struct OrganizationSettings {
     /// longer value is capped at the global one when used, because signing
     /// keys are retired on the global lifetime's schedule.
     pub access_token_ttl_seconds: Option<i64>,
+    /// Password rules of this organization, on top of the deployment's
+    /// `passwordPolicy`, in Keycloak's syntax: `length(12) and digits(1)`
+    /// (see docs/configuration.md).
+    pub password_policy: Option<String>,
+    /// The account lockout of this organization's members, instead of the
+    /// deployment's `lockout`: `protected`, `failureFactor`, `strategy`
+    /// (`MULTIPLE` or `LINEAR`), `waitIncrementSeconds`,
+    /// `maxFailureWaitSeconds`, `maxDeltaTimeSeconds`,
+    /// `quickLoginCheckMilliseconds`, `minimumQuickLoginWaitSeconds`,
+    /// `permanentLockout`, `maxTemporaryLockouts` and
+    /// `maxSecondaryAuthFailures` (see docs/configuration.md).
+    #[schema(value_type = Option<Object>)]
+    pub brute_force: Option<hekatekey_identity::brute_force::BruteForce>,
+    /// The security headers of this organization's pages, instead of the
+    /// deployment's: `xFrameOptions`, `contentSecurityPolicy`,
+    /// `contentSecurityPolicyReportOnly`, `xContentTypeOptions`,
+    /// `xRobotsTag`, `strictTransportSecurity` and `referrerPolicy` (see
+    /// docs/configuration.md). Empty: not sent.
+    #[schema(value_type = Option<Object>)]
+    pub security_headers: Option<hekatekey_identity::browser_headers::BrowserHeaders>,
+    /// The languages of the pages under this organization's realm URLs:
+    /// `enabled` (`false`: English only), `supported` and `default` (see
+    /// docs/configuration.md).
+    #[schema(value_type = Option<Object>)]
+    pub languages: Option<hekatekey_identity::languages::Languages>,
     /// `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the
     /// algorithm access tokens of this organization are signed with. Also
     /// becomes this organization's default for signed responses unless
@@ -499,4 +573,14 @@ pub struct OrganizationSettings {
     /// The FAPI 2.0 profile this organization's clients are held to; it
     /// can only be stricter than the deployment's (the stricter applies).
     pub fapi_profile: Option<crate::fapi::FapiProfile>,
+    /// Whether members sign in with their email besides their user name
+    /// where the organization is known: its realm endpoints and its own
+    /// clients (default `true`; Keycloak's `loginWithEmailAllowed`). A
+    /// member without a user name of their own goes by the email either way.
+    pub login_with_email_allowed: Option<bool>,
+    /// Whether a member's user name is their email: users created and
+    /// updated through the Keycloak Admin and Account APIs get it as their
+    /// user name (default `false`; Keycloak's
+    /// `registrationEmailAsUsername`).
+    pub registration_email_as_username: Option<bool>,
 }

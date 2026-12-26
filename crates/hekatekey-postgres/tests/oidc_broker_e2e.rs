@@ -30,7 +30,7 @@ use chrono::Utc;
 use hekatekey_identity::authorization::s256_challenge;
 use hekatekey_identity::jose::{JwsAlgorithm, JwsSigningKey};
 use hekatekey_identity::seal::RootKey;
-use hekatekey_server::clients::fetch::SafeFetcher;
+use hekatekey_server::outbound::Outbound;
 use hekatekey_server::testing::{merged_settings, store_settings};
 use hekatekey_server::{router, HekatekeyState};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -223,8 +223,10 @@ impl MockUpstreamIdp {
         &self.inner.issuer
     }
 
-    fn fetcher(&self) -> Arc<SafeFetcher> {
-        Arc::new(SafeFetcher::for_tests(&self.ca_der, true))
+    /// Outbound connections trusting this provider's private CA and
+    /// reaching `private_hosts`.
+    fn outbound(&self, private_hosts: &[&str]) -> Arc<Outbound> {
+        hekatekey_server::testing::tls::outbound(&self.ca_der, private_hosts)
     }
 
     fn set_next_user(&self, spec: MockUserSpec) {
@@ -412,10 +414,15 @@ struct BrokerServer {
     base_url: String,
     pool: sqlx::PgPool,
     db: TestDb,
+    state: HekatekeyState,
 }
 
 impl BrokerServer {
     async fn start(label: &str, upstream: &MockUpstreamIdp) -> Option<Self> {
+        Self::start_with(label, upstream.outbound(&["localhost"])).await
+    }
+
+    async fn start_with(label: &str, outbound: Arc<Outbound>) -> Option<Self> {
         let (pool, db) = isolated_pool(label).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -436,9 +443,10 @@ impl BrokerServer {
         )
         .await;
 
-        let state = HekatekeyState::new(pool.clone()).with_fetcher(upstream.fetcher());
+        let state = HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()))
+            .with_outbound(outbound);
         state.install_root_key(&RootKey::generate());
-        let app = router(state);
+        let app = router(state.clone());
         tokio::spawn(async move {
             axum::serve(
                 listener,
@@ -448,7 +456,12 @@ impl BrokerServer {
             .unwrap();
         });
 
-        Some(BrokerServer { base_url, pool, db })
+        Some(BrokerServer {
+            base_url,
+            pool,
+            db,
+            state,
+        })
     }
 
     fn client(&self) -> reqwest::Client {
@@ -843,6 +856,31 @@ async fn verified_email_linking_succeeds_and_unverified_email_is_refused() {
     assert_eq!(me["user"]["userId"], owner_id.to_string());
     assert_eq!(me["user"]["email"], "alice@link.test");
 
+    // 3. Never a platform operator, however verified the email.
+    hekatekey_postgres::storage(server.pool.clone())
+        .admin
+        .grant_platform_admin(owner_id)
+        .await
+        .unwrap();
+    upstream.set_next_user(MockUserSpec {
+        sub: "ext-alice-operator".to_string(),
+        email: "alice@link.test".to_string(),
+        email_verified: true,
+        name: "Alice".to_string(),
+        override_nonce: None,
+    });
+    let browser = server.client();
+    let login3 = browser
+        .get(server.url(&format!("/auth/broker/{org_id}/corp/login")))
+        .send()
+        .await
+        .unwrap();
+    let cb3 = upstream
+        .simulate_authorize_redirect(login3.headers().get("location").unwrap().to_str().unwrap());
+    let resp3 = browser.get(&cb3).send().await.unwrap();
+    assert_eq!(resp3.status(), StatusCode::FORBIDDEN);
+    assert!(resp3.headers().get("set-cookie").is_none());
+
     server.db.cleanup().await;
 }
 
@@ -1027,8 +1065,8 @@ async fn production_fetcher_blocks_ssrf_authorization_endpoint() {
         &merged_settings(&base_url, &json!({ "publicUrl": base_url })),
     )
     .await;
-    // Production default SafeFetcher (allow_loopback = false!).
-    let state = HekatekeyState::new(pool.clone());
+    // Production default SafeFetcher (no private host allowed).
+    let state = HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()));
     state.install_root_key(&RootKey::generate());
     let app = router(state);
     tokio::spawn(async move {
@@ -1090,6 +1128,57 @@ async fn production_fetcher_blocks_ssrf_authorization_endpoint() {
     assert_eq!(login_resp.status(), StatusCode::BAD_REQUEST);
 
     db.cleanup().await;
+}
+
+/// A provider on the private network, with a private CA: signing in through
+/// it is the operator's decision, by name or by network, and an owner of an
+/// organization who configures one cannot reach it otherwise.
+#[tokio::test]
+async fn a_private_provider_is_reached_only_when_the_operator_allows_it() {
+    for (label, private_hosts, allowed) in [
+        ("broker_priv_name", vec!["localhost"], true),
+        ("broker_priv_net", vec!["127.0.0.0/8", "::1"], true),
+        ("broker_priv_other", vec!["idp.corp", "10.0.0.0/8"], false),
+        ("broker_priv_none", vec![], false),
+    ] {
+        let upstream = MockUpstreamIdp::start("s3cret").await;
+        let Some(server) = BrokerServer::start_with(label, upstream.outbound(&private_hosts)).await
+        else {
+            return;
+        };
+        // Endpoints given, not discovered, so the provider is always stored.
+        let (_, org_id) = corp(
+            &server,
+            &upstream,
+            json!({
+                "discover": false,
+                "authorizationEndpoint": format!("{}/authorize", upstream.issuer()),
+                "tokenEndpoint": format!("{}/token", upstream.issuer()),
+                "jwksUri": format!("{}/jwks", upstream.issuer()),
+            }),
+        )
+        .await;
+        if allowed {
+            let user = upstream.inner.next_user.lock().unwrap().clone();
+            let (browser, status) = sign_in(&server, &upstream, &org_id, user).await;
+            assert_eq!(status, StatusCode::SEE_OTHER, "{private_hosts:?}");
+            assert_eq!(
+                me(&server, &browser).await["user"]["email"],
+                "jit.user@example.com"
+            );
+        } else {
+            let response = server
+                .client()
+                .get(server.url(&format!("/auth/broker/{org_id}/corp/login")))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = response.text().await.unwrap();
+            assert!(body.contains("does not fetch from"), "{body}");
+        }
+        server.db.cleanup().await;
+    }
 }
 
 /// Create a provider that provisions and links, and return the callback URL
@@ -1712,6 +1801,57 @@ async fn a_sign_in_the_provider_cannot_finish_is_not_continued() {
         assert!(finished.headers().get("set-cookie").is_none(), "{path}");
         change(path, allowed).await;
     }
+
+    server.db.cleanup().await;
+}
+
+/// Neither what only an owner does, nor a locked account, comes through the
+/// provider, and nothing stays of a sign-in that expired.
+#[tokio::test]
+async fn a_providers_word_has_limits() {
+    let upstream = MockUpstreamIdp::start("limits-secret-1").await;
+    let Some(server) = BrokerServer::start("broker_limits", &upstream).await else {
+        return;
+    };
+    let link = json!({ "linkByVerifiedEmail": true });
+    let (_, org_id) = corp(&server, &upstream, link).await;
+    let someone_else = someone("l-1", "new@corp.test", "New");
+    let (browser, _) = sign_in(&server, &upstream, &org_id, someone_else).await;
+    let member = me(&server, &browser).await["user"]["userId"].clone();
+
+    let owner = || someone("l-2", "owner@corp.test", "Owner");
+    let (browser, status) = sign_in(&server, &upstream, &org_id, owner()).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        me(&server, &browser).await["user"]["email"],
+        "owner@corp.test"
+    );
+    let transferred = browser
+        .post(server.url("/organizations/current/transfer-ownership"))
+        .json(&json!({ "userId": member }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(transferred.status(), StatusCode::FORBIDDEN);
+
+    for _ in 0..20 {
+        let wrong = json!({ "email": "owner@corp.test", "password": "wrong" });
+        let login = server.client().post(server.url("/auth/login")).json(&wrong);
+        assert_ne!(login.send().await.unwrap().status(), StatusCode::OK);
+    }
+    let (_, status) = sign_in(&server, &upstream, &org_id, owner()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    sqlx::query("UPDATE hekatekey_broker_auth_states SET expires_at = now() - interval '1 minute'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    server.state.run_logout_worker_once().await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM hekatekey_broker_auth_states")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
 
     server.db.cleanup().await;
 }

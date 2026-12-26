@@ -151,4 +151,22 @@ impl PasswordResetStore for DynamoPasswordResetStore {
         let updated = self.table.update(reset_key(reset_id), used, Some(pending));
         Ok(updated.await?.is_some())
     }
+
+    async fn unmark_password_reset_used(&self, reset_id: Uuid) -> Result<bool, Error> {
+        let Some(item) = self.table.get(reset_key(reset_id)).await? else {
+            return Ok(false);
+        };
+        let mut tx = Tx::new();
+        // Still the newest one.
+        let latest = Expr::new("reset_id = :latest").value(":latest", reset_id);
+        tx.check(&self.table, latest_key(item.uuid("user_id")?), latest);
+        let used = Expr::new("attribute_exists(used_at) AND attribute_not_exists(superseded_at)");
+        let unmark = Expr::new("REMOVE used_at");
+        tx.update(&self.table, reset_key(reset_id), unmark, Some(used));
+        match self.table.commit(tx).await {
+            Ok(()) => Ok(true),
+            Err(TxError::Condition(_)) => Ok(false),
+            Err(e) => Err(e.unexpected("unmark password reset")),
+        }
+    }
 }

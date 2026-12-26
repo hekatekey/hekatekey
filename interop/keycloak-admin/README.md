@@ -85,8 +85,12 @@ Hekatekey's real ones: 600 s access tokens, refresh families that rotate
   (`/realms/{realm}/protocol/openid-connect/*`) accept as `client_id`, in
   the body or HTTP Basic. Hekatekey's own `/oauth/token` takes only the
   `wsc_` id.
-- Realm names must be slugs (lowercase letters, digits, hyphens). A user
-  needs an email, or a username that is one.
+- Realm names must be slugs (lowercase letters, digits, hyphens).
+- `duplicateEmailsAllowed: true` is refused (400): an email names one account
+  of the deployment, whatever realms it belongs to. An email that belongs to
+  an account outside the realm is refused for a new user (409) until that
+  person accepts an invitation. `email: ""` removes the email only from an
+  account the realm created and does not share.
 - Custom roles held directly, through a group (or a parent group) and
   through composites appear in tokens issued under the realm
   (`realm_access`, `resource_access` by clientId). Built-in roles (`owner`, `admin`, `member`, `viewer`) are the
@@ -100,7 +104,9 @@ Hekatekey's real ones: 600 s access tokens, refresh families that rotate
   (501), and moving a group by id (501).
 - Keycloak 26 drops user attributes the user profile does not declare.
   Hekatekey keeps them.
-- Realm fields Hekatekey has no model for (themes, SMTP, registration
+- `loginWithEmailAllowed` and `registrationEmailAsUsername` take effect; like
+  the organization's other settings, only a platform operator changes them.
+  Realm fields Hekatekey has no model for (themes, SMTP, other registration
   flags, policies, ...) are kept as written and read back, not enforced.
   Of the lifetimes, `accessTokenLifespan` and `ssoSessionMaxLifespan`
   (whole hours) are the organization's settings; the others follow the

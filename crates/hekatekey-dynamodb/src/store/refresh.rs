@@ -15,9 +15,9 @@ use hekatekey_identity::audit::NewAuditEvent;
 use hekatekey_identity::client::ScopeSet;
 use hekatekey_identity::refresh::{
     evaluate_refresh, AccessTokenDenylist, FamilyRevocationReason, FamilyStatus, NewRefreshFamily,
-    RefreshDecision, RefreshExchange, RefreshFamily, RefreshTokenRecord, RefreshTokenStore,
+    RefreshDecision, RefreshExchange, RefreshFamily, RefreshRule, RefreshTokenRecord,
+    RefreshTokenStore,
 };
-use hekatekey_identity::session::is_session_active;
 use hekatekey_identity::storage::{InspectedRefreshToken, RefreshTokenStorage};
 use uuid::Uuid;
 
@@ -175,7 +175,7 @@ async fn load(table: &Table, family_id: Uuid) -> Result<Option<Loaded>, Error> {
     }
     let status = FamilyStatus {
         family,
-        session_active: is_session_active(&session, Utc::now()),
+        session: Some(session.life()),
     };
     Ok(Some(Loaded { item, status }))
 }
@@ -199,10 +199,12 @@ fn family_from(item: &Item) -> Result<RefreshFamily, Error> {
 }
 
 fn token_from(item: &Item) -> Result<RefreshTokenRecord, Error> {
+    let created_at = item.time("created_at")?;
     Ok(RefreshTokenRecord {
         family_id: item.uuid("family_id")?,
         generation: i32::try_from(item.int("generation")?).unwrap_or(i32::MAX),
-        created_at: item.time("created_at")?,
+        created_at,
+        renewed_at: item.opt_time("renewed_at")?.unwrap_or(created_at),
         idle_expires_at: item.time("idle_expires_at")?,
         used_at: item.opt_time("used_at")?,
     })
@@ -341,7 +343,7 @@ impl DynamoRefreshTokenStore {
         &self,
         presented_hash: &str,
         next_hash: Option<&str>,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
         audit: Option<NewAuditEvent>,
     ) -> Result<RefreshExchange, Error> {
         let audit = audit.map(|event| audit_item(event).1);
@@ -352,11 +354,11 @@ impl DynamoRefreshTokenStore {
             let token = token_from(&token)?;
             let FamilyStatus {
                 mut family,
-                session_active,
+                session,
             } = loaded.status;
             let at = now();
             let next_idle_expires_at =
-                match evaluate_refresh(&family, &token, session_active, at, idle_timeout) {
+                match evaluate_refresh(&family, &token, session.as_ref(), rule, at) {
                     RefreshDecision::Rotate {
                         next_idle_expires_at,
                     } => next_idle_expires_at,
@@ -381,7 +383,9 @@ impl DynamoRefreshTokenStore {
                     token.generation + 1,
                 ),
                 None => (
-                    Expr::new("SET idle_expires_at = :idle").value(":idle", next_idle_expires_at),
+                    Expr::new("SET idle_expires_at = :idle, renewed_at = :now")
+                        .value(":idle", next_idle_expires_at)
+                        .value(":now", at),
                     token.generation,
                 ),
             };
@@ -500,19 +504,18 @@ impl RefreshTokenStore for DynamoRefreshTokenStore {
         &self,
         presented_hash: &str,
         next_hash: &str,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
     ) -> Result<RefreshExchange, Error> {
-        self.use_token(presented_hash, Some(next_hash), idle_timeout, None)
+        self.use_token(presented_hash, Some(next_hash), rule, None)
             .await
     }
 
     async fn renew(
         &self,
         presented_hash: &str,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
     ) -> Result<RefreshExchange, Error> {
-        self.use_token(presented_hash, None, idle_timeout, None)
-            .await
+        self.use_token(presented_hash, None, rule, None).await
     }
 
     async fn inspect(
@@ -673,20 +676,19 @@ impl RefreshTokenStorage for DynamoRefreshTokenStore {
         &self,
         presented_hash: &str,
         next_hash: &str,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
         audit: Option<NewAuditEvent>,
     ) -> Result<RefreshExchange, Error> {
-        self.use_token(presented_hash, Some(next_hash), idle_timeout, audit)
+        self.use_token(presented_hash, Some(next_hash), rule, audit)
             .await
     }
 
     async fn renew_recording(
         &self,
         presented_hash: &str,
-        idle_timeout: Duration,
+        rule: &RefreshRule,
         audit: Option<NewAuditEvent>,
     ) -> Result<RefreshExchange, Error> {
-        self.use_token(presented_hash, None, idle_timeout, audit)
-            .await
+        self.use_token(presented_hash, None, rule, audit).await
     }
 }

@@ -605,7 +605,7 @@ pub(crate) async fn agent_client_credentials(
         .tokens
         .mint_with(
             config.access_token_alg(),
-            agent_grant(&config, agent, scopes),
+            agent_grant(&config, agent, client, scopes),
             ClaimExtras {
                 cnf_jkt: proof.map(|p| p.jkt.clone()),
                 cnf_x5t: client.certificate_binding_with(proof.is_some()),
@@ -654,6 +654,7 @@ pub(crate) async fn agent_audience(
 pub(crate) fn agent_grant(
     config: &TokenConfig,
     agent: &Agent,
+    client: &AuthenticatedClient,
     scopes: ScopeSet,
 ) -> AccessTokenGrant {
     AccessTokenGrant {
@@ -666,7 +667,7 @@ pub(crate) fn agent_grant(
         client_id: agent.client_id.clone(),
         role: None,
         family_id: None,
-        ttl: config.access_token_ttl(),
+        ttl: config.access_token_ttl_for(&client.lifetimes),
         more_audiences: Vec::new(),
         auth_time: None,
         acr: None,

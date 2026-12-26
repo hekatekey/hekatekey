@@ -14,7 +14,7 @@
 #     certificate-bound access tokens, ES256 ID tokens, the CIBA and
 #     refresh-token grants, poll mode (CIBA_MODE=ping: ping mode, notified
 #     at the suite's endpoint through ssf-push-relay, https://localhost:9443,
-#     whose CA and host the notification settings allow) — and a TLS client
+#     whose CA and host the configuration file allows) — and a TLS client
 #     certificate each;
 #   - hekatekey serving in the background, and ciba-approver.py (port
 #     $CIBA_APPROVER_PORT, default 8093) answering the suite's
@@ -53,14 +53,13 @@ sleep 1
 
 umask 077
 printf '%s' "$password" >"$work/operator-password.txt"
-: >"$work/relay-root.pem"
 if [ "$mode" = ping ]; then
   "${compose[@]}" exec -T ssf-push-relay cat /data/caddy/pki/authorities/local/root.crt >"$work/relay-root.pem"
 fi
 "$python" -c 'import secrets; print(secrets.token_urlsafe(24))' >"$work/passphrase.txt"
-"$python" - "$work" "$email" "$mode" <<'EOF'
+"$python" - "$work" "$email" <<'EOF'
 import json, pathlib, sys
-work, email, mode = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+work, email = pathlib.Path(sys.argv[1]), sys.argv[2]
 seed = {
     "unseal_passphrase_file": "passphrase.txt",
     "operator": {"email": email, "password_file": "operator-password.txt"},
@@ -77,19 +76,22 @@ seed = {
         "ciba": {"enabled": True, "notifyByEmail": False},
     },
 }
-if mode == "ping":
-    seed["settings"]["ciba"]["notification"] = {
-        "allowedPrivateHosts": ["localhost"],
-        "trustedCertificates": [(work / "relay-root.pem").read_text()],
-    }
 (work / "seed.json").write_text(json.dumps(seed, indent=2))
 EOF
 
 dropdb --if-exists "$db"
 createdb "$db"
 url="${POSTGRES_URL:-postgres://localhost}/$db"
-"$bin" init --database-url "$url" --seed "$work/seed.json"
-"$bin" serve --database-url "$url" --bind "127.0.0.1:$port" \
+printf 'database_url = "%s"\n' "$url" >"$work/hekatekey.toml"
+if [ "$mode" = ping ]; then
+  cat >>"$work/hekatekey.toml" <<'EOF'
+[outbound]
+trusted_ca_paths = ["relay-root.pem"]
+allowed_private_hosts = ["localhost"]
+EOF
+fi
+"$bin" init --config "$work/hekatekey.toml" --seed "$work/seed.json"
+"$bin" serve --config "$work/hekatekey.toml" --bind "127.0.0.1:$port" \
   --unseal-passphrase-file "$work/passphrase.txt" >"$work/hekatekey.log" 2>&1 &
 echo $! >"$work/hekatekey.pid"
 for _ in $(seq 1 50); do

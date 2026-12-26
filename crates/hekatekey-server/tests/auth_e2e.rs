@@ -1595,7 +1595,7 @@ async fn the_session_lifetime_follows_the_organization_override() {
     hekatekey_postgres::PgSettingsStore::new(pool.clone())
         .put(
             hekatekey_postgres::SettingsScope::Organization(org_id(&me).parse().unwrap()),
-            &json!({ "sessionTtlHours": 1 }),
+            &json!({ "sessions": { "maxSeconds": 3600 } }),
             None,
         )
         .await

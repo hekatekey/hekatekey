@@ -18,8 +18,6 @@
 //! - **Attributes.** Keycloak's free-form `attributes` of users and groups.
 //! - **Client extras.** The parts of a Keycloak client representation
 //!   client metadata has no field for.
-//! - **Imported users.** What a re-run of an import needs to find an
-//!   account again (username, Keycloak id, the password hash it wrote).
 //!
 //! Every row is scoped to one organization and goes with it, with its
 //! client, with the group or with the membership it hangs on.
@@ -28,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 
 use hekatekey_core::Error;
 pub use hekatekey_identity::keycloak_storage::RoleClaims;
-use sqlx::{PgExecutor, PgPool};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 /// The schema (idempotent; run by [`crate::schema::migrate`]).
@@ -164,26 +162,55 @@ pub async fn keycloak_client_ids<'e>(
 }
 
 /// Record (or move) the Keycloak `clientId` of Hekatekey client `client_id`.
-/// `Ok(false)`: another client of the organization already has it.
-pub async fn set_keycloak_client_id<'e>(
-    executor: impl PgExecutor<'e>,
+/// `Ok(false)`: another client of the organization, a SAML one included,
+/// already has it.
+pub async fn set_keycloak_client_id(
+    tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
     keycloak_client_id: &str,
     client_id: &str,
 ) -> Result<bool, Error> {
+    lock_client_names(tx, org_id).await?;
     let written = sqlx::query(
-        "INSERT INTO hekatekey_keycloak_clients (org_id, keycloak_client_id, client_id) VALUES ($1, $2, $3) \
+        "INSERT INTO hekatekey_keycloak_clients (org_id, keycloak_client_id, client_id) \
+         SELECT $1, $2, $3 WHERE NOT EXISTS ( \
+            SELECT 1 FROM hekatekey_saml_service_providers WHERE org_id = $1 AND entity_id = $2) \
          ON CONFLICT (org_id, keycloak_client_id) DO UPDATE SET client_id = EXCLUDED.client_id \
          WHERE hekatekey_keycloak_clients.client_id = EXCLUDED.client_id",
     )
     .bind(org_id)
     .bind(keycloak_client_id)
     .bind(client_id)
-    .execute(executor)
+    .execute(&mut **tx)
     .await
     .map_err(db_err)?
     .rows_affected();
     Ok(written == 1)
+}
+
+/// Serialize the writes that name an organization's clients: an OAuth client
+/// and a SAML one cannot share a name, which spans two tables, so no index
+/// can hold it.
+pub(crate) async fn lock_client_names(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+) -> Result<(), Error> {
+    lock_names(tx, "client", org_id).await
+}
+
+/// Serialize the writes that name what `kind` says of an organization, where
+/// the names span tables.
+pub(crate) async fn lock_names(
+    tx: &mut Transaction<'_, Postgres>,
+    kind: &str,
+    org_id: Uuid,
+) -> Result<(), Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("hekatekey-{kind}-names:{org_id}"))
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    Ok(())
 }
 
 /// `held`: the roles member or service account `$2` holds in organization
@@ -232,9 +259,10 @@ pub async fn effective_roles(
 /// The roles `user_id` holds in organization `org_id` ([`RoleClaims`]).
 pub async fn role_claims(pool: &PgPool, org_id: Uuid, user_id: Uuid) -> Result<RoleClaims, Error> {
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(&format!(
-        "{HELD} SELECT DISTINCT r.name, coalesce(kc.keycloak_client_id, r.client_id) \
+        "{HELD} SELECT DISTINCT r.name, coalesce(kc.keycloak_client_id, sp.entity_id, r.client_id) \
          FROM held JOIN hekatekey_keycloak_roles r USING (role_id) \
          LEFT JOIN hekatekey_keycloak_clients kc ON kc.client_id = r.client_id \
+         LEFT JOIN hekatekey_saml_service_providers sp ON sp.id = r.saml_client_id \
          WHERE r.org_id = $1 ORDER BY 1",
     ))
     .bind(org_id)
@@ -265,22 +293,6 @@ pub async fn keycloak_client_id<'e>(
     )
     .bind(org_id)
     .bind(client_id)
-    .fetch_optional(executor)
-    .await
-    .map_err(db_err)
-}
-
-/// The Keycloak username an import gave `user_id` in organization `org_id`.
-pub async fn username<'e>(
-    executor: impl PgExecutor<'e>,
-    org_id: Uuid,
-    user_id: Uuid,
-) -> Result<Option<String>, Error> {
-    sqlx::query_scalar(
-        "SELECT username FROM hekatekey_keycloak_users WHERE org_id = $1 AND user_id = $2",
-    )
-    .bind(org_id)
-    .bind(user_id)
     .fetch_optional(executor)
     .await
     .map_err(db_err)

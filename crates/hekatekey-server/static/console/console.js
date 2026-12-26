@@ -288,7 +288,7 @@
     state.me = me;
     $("auth-view").hidden = true;
     $("app-view").hidden = false;
-    $("user-email").textContent = me.user.email;
+    $("user-email").textContent = me.user.email || me.user.userName || me.user.userId;
     $("user-role").textContent = me.organization.role;
 
     const sel = $("org-select");
@@ -420,12 +420,13 @@
             loadMembers();
           }
         });
+        const name = m.email || m.userName || m.userId;
         const removeBtn = el("button", {
           class: "ty-btn ty-btn-danger ty-btn-sm",
           type: "button",
           text: "Remove",
           onclick: async () => {
-            if (!confirm(`Remove ${m.email}?`)) return;
+            if (!confirm(`Remove ${name}?`)) return;
             try {
               await api(`/organizations/current/members/${m.userId}`, { method: "DELETE" });
               toast("Member removed");
@@ -436,7 +437,7 @@
           },
         });
         return [
-          m.email,
+          name,
           roleSelect,
           badge(m.status, m.status === "active" ? "ok" : "warn"),
           fmtDate(m.joinedAt),

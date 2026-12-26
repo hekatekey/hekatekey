@@ -32,10 +32,9 @@ none with warnings.
   The config's `ssf.receiver.base_url_override` points push deliveries at
   `https://localhost:9443/test/a/hekatekey-ssf/ssf-push`, served by
   docker-compose's `ssf-push-relay` (Caddy, internal CA) and forwarded to
-  the suite. hekatekey trusts the relay's CA through
-  `ssf.push.trustedCertificates` and may reach `localhost` through
-  `ssf.push.allowedPrivateHosts` — the two settings a deployment uses for
-  a receiver on its own network.
+  the suite. hekatekey trusts the relay's CA and may reach `localhost`
+  through the `[outbound]` section of its configuration file, which a
+  deployment uses for a receiver on its own network.
 - **CAEP events.** `openid-ssf-transmitter-stream-caep-interop` waits for
   the transmitter to deliver every CAEP type in `events_delivered`
   (session-revoked and credential-change: hekatekey does not produce

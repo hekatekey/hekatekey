@@ -121,7 +121,7 @@ async fn stream(
 fn revoked(org: Uuid, email: &str) -> SecurityEvent {
     SecurityEvent::new(
         SecurityEventKind::SessionRevoked,
-        EventSubject::user(Uuid::now_v7(), email).in_org(org),
+        EventSubject::user(Uuid::now_v7(), Some(email)).in_org(org),
         vec![org],
     )
 }
@@ -189,7 +189,7 @@ async fn events_fan_out_once_to_their_organizations_streams_only() {
     // An event nobody may see is not even stored.
     sink.emit(SecurityEvent::new(
         SecurityEventKind::AccountPurged,
-        EventSubject::user(Uuid::now_v7(), "x@x.test"),
+        EventSubject::user(Uuid::now_v7(), Some("x@x.test")),
         vec![],
     ))
     .await

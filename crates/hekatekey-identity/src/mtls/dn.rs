@@ -167,7 +167,7 @@ impl Ava {
 /// RFC 4518 preparation, as far as matching needs: NFKC, then
 /// insignificant spaces removed, then (for case-insensitive rules) case
 /// folded.
-fn prepare(value: &str, fold: bool) -> String {
+pub(crate) fn prepare(value: &str, fold: bool) -> String {
     let normalized: String = value.nfkc().collect();
     let spaced = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
     if fold {

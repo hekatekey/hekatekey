@@ -65,6 +65,7 @@ use hekatekey_identity::mtls::{
 use hekatekey_identity::oauth_client::{
     looks_like_client_id, OAuthClient, TokenEndpointAuthMethod,
 };
+use hekatekey_identity::session_lifetimes::ClientLifetimes;
 
 use super::{lookup_client_with_secret_hash, ClientLookupError};
 use crate::auth::token_routes::{form_decode, token_config};
@@ -148,6 +149,8 @@ pub struct AuthenticatedClient {
     pub certificate: Option<Arc<ClientCertificate>>,
     /// The FAPI 2.0 profile the client is held to (`crate::fapi`).
     pub profile: crate::fapi::FapiProfile,
+    /// The token and session lifetimes the client has of its own.
+    pub lifetimes: ClientLifetimes,
 }
 
 impl AuthenticatedClient {
@@ -432,7 +435,7 @@ pub async fn authenticate(
     let now = Utc::now();
     // FAPI 2.0 §5.3.2.1-3, -6: confidential clients authenticating with
     // private_key_jwt or mutual TLS only.
-    let profile = crate::fapi::profile_for(state, &client)
+    let (profile, lifetimes) = crate::fapi::profile_and_lifetimes(state, &client)
         .await
         .map_err(|e| {
             ClientAuthError::server("loading the client's profile", e.message().to_string())
@@ -488,6 +491,7 @@ pub async fn authenticate(
         client,
         certificate: credentials.certificate.clone(),
         profile,
+        lifetimes,
     })
 }
 

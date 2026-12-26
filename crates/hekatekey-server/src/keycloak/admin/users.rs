@@ -25,6 +25,7 @@ use super::service_accounts::{self, account, account_to_change, Account};
 use super::{created, db, millis, object, page, search_term, Admin, KcError, KcResult, Realm};
 use crate::auth::admin_routes::sign_out_in_org;
 use crate::auth::login_hardening::ClientContext;
+use crate::auth::password_reset_routes::{issue_password_reset, ResetMail};
 use crate::scim::service;
 use crate::HekatekeyState;
 
@@ -71,18 +72,9 @@ fn text<'a>(document: &'a Map<String, Value>, path: &[&str]) -> Option<&'a str> 
     value.as_str()
 }
 
-/// The username a member has in this realm.
-pub(super) fn username(record: &ScimUserRecord) -> String {
-    record
-        .provisioned
-        .as_ref()
-        .map(|p| p.user_name.clone())
-        .unwrap_or_else(|| record.email.clone())
-}
-
 /// The member's email in this realm: the provisioned primary email, else
 /// the account's.
-fn email(record: &ScimUserRecord) -> String {
+pub(in crate::keycloak) fn email(record: &ScimUserRecord) -> Option<String> {
     record
         .provisioned
         .as_ref()
@@ -97,13 +89,14 @@ fn email(record: &ScimUserRecord) -> String {
         .and_then(|e| e.get("value"))
         .and_then(Value::as_str)
         .map(str::to_string)
-        .unwrap_or_else(|| record.email.clone())
+        .or_else(|| record.email.clone())
 }
 
 /// Whether the email the member has in this realm is verified. The account
 /// keeps the mark for its own address only.
 pub(in crate::keycloak) fn email_verified(record: &ScimUserRecord, account: Option<bool>) -> bool {
-    account.unwrap_or(false) && email(record).eq_ignore_ascii_case(&record.email)
+    let lower = |email: Option<String>| email.map(|email| email.to_ascii_lowercase());
+    account.unwrap_or(false) && lower(email(record)) == lower(record.email.clone())
 }
 
 /// A UserRepresentation.
@@ -113,8 +106,7 @@ pub(super) fn representation(record: &ScimUserRecord, extras: &Extras) -> Value 
     let last = document.and_then(|d| text(d, &["name", "familyName"]));
     let mut user = json!({
         "id": record.user_id,
-        "username": username(record),
-        "email": email(record),
+        "username": record.user_name(),
         "emailVerified": email_verified(record, extras.verified.get(&record.user_id).copied()),
         "enabled": record.is_active() && record.disabled_at.is_none(),
         "createdTimestamp": millis(record.member_since),
@@ -130,6 +122,9 @@ pub(super) fn representation(record: &ScimUserRecord, extras: &Extras) -> Value 
             "manage": true
         }
     });
+    if let Some(email) = email(record) {
+        user["email"] = Value::String(email);
+    }
     if let Some(first) = first {
         user["firstName"] = Value::String(first.to_string());
     }
@@ -151,7 +146,7 @@ pub(super) async fn all_records(
         .scim
         .list_users(org_id, DEFAULT_PROVISIONING_DOMAIN)
         .await?;
-    records.sort_by_key(|r| username(r).to_lowercase());
+    records.sort_by_key(|r| r.user_name().to_lowercase());
     Ok(records)
 }
 
@@ -354,7 +349,13 @@ pub(super) async fn get(
     Ok(Json(match account(&state, realm.org_id, &id).await? {
         Account::Member(record) => {
             let extras = extras(&state, realm.org_id, &[record.user_id]).await?;
-            representation(&record, &extras)
+            let mut user = representation(&record, &extras);
+            if let Some(store) = &state.storage.directories {
+                if let Some(link) = store.link_of(realm.org_id, record.user_id).await? {
+                    user["federationLink"] = json!(link.component_id);
+                }
+            }
+            user
         }
         Account::Service(account) => service_accounts::representation(
             &account,
@@ -455,6 +456,12 @@ async fn apply_extras(
     Ok(())
 }
 
+/// An email the account can keep. Any other would be shown and never used.
+fn checked_email(email: &str) -> KcResult<String> {
+    crate::auth::routes::normalize_email(email)
+        .map_err(|_| KcError::bad_request("Invalid email address."))
+}
+
 fn string_field<'a>(body: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
     body.get(name).and_then(Value::as_str)
 }
@@ -478,7 +485,7 @@ async fn groups_named(
             .find(|(p, _)| p == path || p.trim_start_matches('/') == path)
             .map(|(_, g)| g.group_id)
             .ok_or_else(|| KcError::bad_request(format!("Group {path} not found")))?;
-        admin.check_grants(realm, &group_grants(state, realm, group).await?)?;
+        admin.check_grants(realm, &group_grants(state, realm.org_id, group).await?)?;
         groups.push(group);
     }
     Ok(groups)
@@ -493,7 +500,17 @@ pub(super) async fn create(
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
     let body = object(body)?;
-    let username = string_field(&body, "username")
+    let email = string_field(&body, "email")
+        .map(str::trim)
+        .filter(|e| !e.is_empty());
+    // `UsersResource.java:154`: the realm's setting makes the email the name.
+    let settings = state.org_settings(realm.org_id).await?;
+    let username = if settings.registration_email_as_username {
+        email
+    } else {
+        string_field(&body, "username")
+    };
+    let username = username
         .map(|u| u.trim().to_lowercase())
         .filter(|u| !u.is_empty())
         .ok_or_else(|| KcError::bad_request("User name is missing"))?;
@@ -515,12 +532,9 @@ pub(super) async fn create(
     if !name.is_empty() {
         scim["name"] = Value::Object(name);
     }
-    if let Some(email) = string_field(&body, "email").filter(|e| !e.trim().is_empty()) {
-        scim["emails"] = json!([{ "value": email.trim(), "primary": true, "type": "work" }]);
-    } else if !username.contains('@') {
-        return Err(KcError::bad_request(
-            "a Hekatekey account needs an email: give email, or a username that is one",
-        ));
+    if let Some(email) = email {
+        scim["emails"] =
+            json!([{ "value": checked_email(email)?, "primary": true, "type": "work" }]);
     }
     if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
         scim["active"] = Value::Bool(enabled);
@@ -557,14 +571,26 @@ fn replace(path: &str, value: Value) -> Value {
     json!({ "op": "replace", "path": path, "value": value })
 }
 
-async fn patch(ctx: &service::Ctx, id: Uuid, operations: Vec<Value>) -> KcResult<()> {
+/// `email`: what the account's own email must become (`Some(None)`: none),
+/// see [`service::patch_user_and_email`].
+async fn patch(
+    ctx: &service::Ctx,
+    id: Uuid,
+    operations: Vec<Value>,
+    email: Option<Option<&str>>,
+) -> KcResult<()> {
     if operations.is_empty() {
         return Ok(());
     }
-    let body = json!({ "schemas": [PATCH_OP], "Operations": operations });
-    service::patch_user(ctx, &id.to_string(), &body, None)
-        .await
-        .map_err(|e| conflict(e.into()))?;
+    let (id, body) = (
+        id.to_string(),
+        json!({ "schemas": [PATCH_OP], "Operations": operations }),
+    );
+    match email {
+        Some(email) => service::patch_user_and_email(ctx, &id, &body, email).await,
+        None => service::patch_user(ctx, &id, &body, None).await,
+    }
+    .map_err(|e| conflict(e.into()))?;
     Ok(())
 }
 
@@ -586,10 +612,43 @@ pub(super) async fn update(
         }
     };
     let mut operations = Vec::new();
-    if let Some(username) = string_field(&body, "username").map(|u| u.trim().to_lowercase()) {
-        if !username.is_empty() && username != username_of(&current) {
-            service_accounts::check_username(&state, &realm, &username).await?;
-            operations.push(replace("userName", Value::String(username)));
+    // An empty email removes it; a missing one leaves it as it is.
+    let email = match string_field(&body, "email").map(str::trim) {
+        Some("") => Some(None),
+        Some(email) => Some(Some(checked_email(email)?)),
+        None => None,
+    };
+    // What the account's own email must become, not just this realm's view of
+    // the user: said instead of being read back from the view, which may show
+    // another address or none.
+    let mut account_email = None;
+    let settings = state.org_settings(realm.org_id).await?;
+    if settings.registration_email_as_username {
+        match &email {
+            Some(None) => {
+                return Err(KcError::bad_request(
+                    "email: it is the user name in this realm (registrationEmailAsUsername), so \
+                     it cannot be removed",
+                ))
+            }
+            // The name is the account's email, so it only changes with it.
+            Some(Some(email)) if current.email.as_ref() != Some(email) => {
+                service_accounts::check_username(&state, &realm, email).await?;
+                operations.push(replace("userName", Value::String(email.clone())));
+                account_email = Some(Some(email.as_str()));
+            }
+            _ => {}
+        }
+    } else {
+        let username = string_field(&body, "username").map(|u| u.trim().to_lowercase());
+        if let Some(username) = username {
+            if !username.is_empty() && username != current.user_name() {
+                service_accounts::check_username(&state, &realm, &username).await?;
+                operations.push(replace("userName", Value::String(username)));
+            }
+        }
+        if email == Some(None) {
+            account_email = Some(None);
         }
     }
     if let Some(first) = string_field(&body, "firstName") {
@@ -598,11 +657,13 @@ pub(super) async fn update(
     if let Some(last) = string_field(&body, "lastName") {
         operations.push(replace("name.familyName", last.into()));
     }
-    if let Some(email) = string_field(&body, "email").filter(|e| !e.trim().is_empty()) {
-        operations.push(replace(
+    match &email {
+        Some(None) => operations.push(json!({ "op": "remove", "path": "emails" })),
+        Some(Some(email)) => operations.push(replace(
             "emails",
-            json!([{ "value": email.trim(), "primary": true, "type": "work" }]),
-        ));
+            json!([{ "value": email, "primary": true, "type": "work" }]),
+        )),
+        None => {}
     }
     if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
         operations.push(replace("active", Value::Bool(enabled)));
@@ -614,15 +675,11 @@ pub(super) async fn update(
     if current.provisioned.is_none() && !operations.is_empty() {
         // A member no identity provider wrote yet: the SCIM view starts
         // from the account (its email as the userName).
-        operations.insert(0, replace("userName", Value::String(username_of(&current))));
+        operations.insert(0, replace("userName", Value::String(current.user_name())));
     }
-    patch(&ctx, current.user_id, operations).await?;
+    patch(&ctx, current.user_id, operations, account_email).await?;
     apply_extras(&state, &realm, current.user_id, &body).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-fn username_of(record: &ScimUserRecord) -> String {
-    username(record)
 }
 
 pub(super) async fn delete(
@@ -679,18 +736,26 @@ pub(super) async fn reset_password(
     let ctx = admin.scim(&state, &realm, client).await?;
     let mut operations = vec![replace("password", Value::String(value))];
     if current.provisioned.is_none() {
-        operations.insert(0, replace("userName", Value::String(username(&current))));
+        operations.insert(0, replace("userName", Value::String(current.user_name())));
     }
-    patch(&ctx, current.user_id, operations).await?;
+    patch(&ctx, current.user_id, operations, None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+pub(super) struct ActionsQuery {
+    lifespan: Option<i64>,
+}
+
 /// `PUT /users/{id}/execute-actions-email`: `UPDATE_PASSWORD` sends the
-/// Hekatekey password-reset email; other actions have no equivalent.
+/// Hekatekey password-reset email, good for `lifespan` seconds or the
+/// realm's `actionTokenGeneratedByAdminLifespan`; other actions have no
+/// equivalent.
 pub(super) async fn execute_actions_email(
     State(state): State<HekatekeyState>,
     admin: Admin,
     Path((realm, id)): Path<(String, String)>,
+    Query(query): Query<ActionsQuery>,
     Json(actions): Json<Vec<String>>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
@@ -706,18 +771,45 @@ pub(super) async fn execute_actions_email(
     if actions.is_empty() {
         return Ok(StatusCode::NO_CONTENT);
     }
-    let sent =
-        crate::auth::password_reset_routes::issue_password_reset(&state, &current.email).await?;
-    if sent.is_some() {
-        admin
-            .audit(
-                &state,
-                realm.org_id,
-                AuditEventType::PasswordResetRequested,
-                sent,
-                json!({}),
-            )
-            .await;
+    let account = state.orgs.get_user(current.user_id).await?;
+    let storage = &state.storage;
+    let org = Some(realm.org_id);
+    if account.email.is_none()
+        && crate::auth::sign_in_name::directory_email(storage, org, account.user_id)
+            .await?
+            .is_none()
+    {
+        // `UserResource.java`, `executeActionsEmail`.
+        return Err(KcError::bad_request("User email missing"));
+    }
+    let lasting = match query.lifespan {
+        None => state.org_settings(realm.org_id).await?.admin_link_ttl,
+        Some(seconds) if (60..=86_400).contains(&seconds) => chrono::Duration::seconds(seconds),
+        Some(_) => {
+            return Err(KcError::bad_request(
+                "lifespan: between 60 and 86400 seconds",
+            ))
+        }
+    };
+    match issue_password_reset(&state, &account, lasting).await? {
+        ResetMail::Sent => {
+            admin
+                .audit(
+                    &state,
+                    realm.org_id,
+                    AuditEventType::PasswordResetRequested,
+                    Some(account.user_id),
+                    json!({}),
+                )
+                .await;
+        }
+        ResetMail::TooMany => {
+            return Err(KcError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "The account was sent as many password reset emails as it may within an hour",
+            ));
+        }
+        ResetMail::Pointless => {}
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -753,7 +845,8 @@ pub(super) async fn sessions(
         .admin
         .list_active_sessions_for_org(realm.org_id, Some(current.user_id))
         .await?;
-    let name = username(&current);
+    let sessions = crate::auth::active_sessions(&state, sessions).await?;
+    let name = current.user_name();
     Ok(Json(Value::Array(
         sessions
             .iter()
@@ -765,7 +858,7 @@ pub(super) async fn sessions(
                     "ipAddress": s.ip_address,
                     "start": millis(s.created_at),
                     "lastAccess": millis(s.last_seen_at),
-                    "rememberMe": false,
+                    "rememberMe": s.remember_me,
                     "clients": {}
                 })
             })
@@ -908,7 +1001,7 @@ async fn change_membership(
     let current = account_to_change(state, admin, realm, id).await?;
     let group = group_in_realm(state, realm, group_id).await?;
     // A member of a group holds its roles.
-    admin.check_grants(realm, &group_grants(state, realm, group).await?)?;
+    admin.check_grants(realm, &group_grants(state, realm.org_id, group).await?)?;
     let groups = &state.storage.groups;
     let user_id = match current.holder() {
         RoleHolder::User(id) | RoleHolder::ServiceAccount(id) => Some(id),

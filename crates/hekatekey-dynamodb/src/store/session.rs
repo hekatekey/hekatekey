@@ -12,7 +12,7 @@ use chrono::{DateTime, Duration, Utc};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::session_ref;
-use hekatekey_identity::session::{is_session_active, Session, SessionStore};
+use hekatekey_identity::session::{Session, SessionLimits, SessionStore};
 use uuid::Uuid;
 
 use super::{activity_key, get_array, live, now, org_key, org_pk, user_key, user_pk};
@@ -85,6 +85,8 @@ pub(crate) fn resolve(
         revoked_at,
         ip_address: item.opt_str("ip_address")?.map(str::to_string),
         user_agent: item.opt_str("user_agent")?.map(str::to_string),
+        idle_expires_at: item.opt_time("idle_expires_at")?,
+        remember_me: item.flag("remember_me")?,
     }))
 }
 
@@ -121,7 +123,7 @@ fn unexpired(pointers: &[Item], now: DateTime<Utc>) -> Result<Vec<Uuid>, Error> 
     Ok(ids)
 }
 
-/// The active sessions behind `pk`'s pointers under `prefix`, newest first.
+/// The open sessions behind `pk`'s pointers under `prefix`, newest first.
 pub(crate) async fn list_active(
     table: &Table,
     pk: &str,
@@ -130,7 +132,7 @@ pub(crate) async fn list_active(
     let pointers = table.query(pk, prefix).await?;
     let now = now();
     let mut sessions = load(table, &unexpired(&pointers, now)?).await?;
-    sessions.retain(|session| is_session_active(session, now));
+    sessions.retain(|session| session.life().is_open(now));
     sessions.sort_by_key(|s| std::cmp::Reverse((s.created_at, s.session_id)));
     Ok(sessions)
 }
@@ -230,7 +232,7 @@ impl SessionStore for DynamoSessionStore {
         session_id: Uuid,
         user_id: Uuid,
         org_id: Uuid,
-        ttl: Duration,
+        limits: SessionLimits,
         ip_address: Option<&str>,
         user_agent: Option<&str>,
     ) -> Result<Session, Error> {
@@ -241,7 +243,7 @@ impl SessionStore for DynamoSessionStore {
         ];
         let [user, org, activity] = get_array(&self.table, keys).await?;
         let created_at = now();
-        let expires_at = created_at + ttl;
+        let expires_at = created_at + limits.max;
         let garbage_at = expires_at + Duration::days(30);
         let item = Item::new(session_key(session_id), "session")
             .with("session_id", session_id)
@@ -252,6 +254,8 @@ impl SessionStore for DynamoSessionStore {
             .with("expires_at", expires_at)
             .with_opt("ip_address", ip_address)
             .with_opt("user_agent", user_agent)
+            .with_opt("idle_expires_at", limits.idle.map(|idle| created_at + idle))
+            .with("remember_me", limits.remember_me)
             .with("user_epoch", epoch(user.as_ref())?)
             .with("org_epoch", epoch(org.as_ref())?)
             .with("member_epoch", epoch(activity.as_ref())?)
@@ -290,14 +294,29 @@ impl SessionStore for DynamoSessionStore {
         found.ok_or_else(|| no_session(session_id))
     }
 
-    async fn touch_session(&self, session_id: Uuid) -> Result<(), Error> {
+    async fn touch_session(&self, session_id: Uuid, idle: Option<Duration>) -> Result<(), Error> {
         let now = now();
         let seen = || Expr::new("SET last_seen_at = :now").value(":now", now);
-        let session = self
-            .table
-            .update(session_key(session_id), seen(), Some(Expr::exists()))
-            .await?
-            .ok_or_else(|| no_session(session_id))?;
+        // The idle limit moves only while it has not passed.
+        let used = match idle {
+            Some(idle) => Expr::new("SET last_seen_at = :now, idle_expires_at = :idle")
+                .value(":now", now)
+                .value(":idle", now + idle),
+            None => Expr::new("SET last_seen_at = :now REMOVE idle_expires_at").value(":now", now),
+        };
+        let live = Expr::new(
+            "attribute_exists(pk) AND \
+             (attribute_not_exists(idle_expires_at) OR idle_expires_at > :now)",
+        );
+        let key = session_key(session_id);
+        let session = match self.table.update(key.clone(), used, Some(live)).await? {
+            Some(session) => session,
+            None => self
+                .table
+                .update(key, seen(), Some(Expr::exists()))
+                .await?
+                .ok_or_else(|| no_session(session_id))?,
+        };
         // Only forward, and only where creating the session left an item.
         let later = Expr::new("last_seen_at < :now");
         let key = activity_key(session.uuid("org_id")?, session.uuid("user_id")?);

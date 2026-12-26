@@ -4,6 +4,7 @@ use chrono::{Duration, TimeZone, Utc};
 use hekatekey_identity::admin::{session_ref, MemberQuery};
 use hekatekey_identity::org_store::{Organization, OrganizationStore, User};
 use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::session::SessionLimits;
 use uuid::Uuid;
 
 use crate::Stores;
@@ -13,7 +14,9 @@ async fn user(
     email: &str,
     name: Option<&str>,
 ) -> User {
-    orgs.upsert_user(Uuid::now_v7(), email, name).await.unwrap()
+    orgs.upsert_user(Uuid::now_v7(), Some(email), name)
+        .await
+        .unwrap()
 }
 
 /// An organization with an active owner, an active admin, an active member
@@ -156,7 +159,7 @@ pub async fn member_directory_searches_filters_pages_and_reports_activity(stores
             Uuid::new_v4(),
             owner.user_id,
             org.org_id,
-            Duration::hours(1),
+            SessionLimits::lasting(Duration::hours(1)),
             None,
             None,
         )
@@ -432,14 +435,21 @@ pub async fn session_administration_never_crosses_the_organization_boundary(stor
             Uuid::new_v4(),
             member.user_id,
             org.org_id,
-            ttl,
+            SessionLimits::lasting(ttl),
             Some("10.0.0.1"),
             Some("ua-1"),
         )
         .await
         .unwrap();
     let m2 = sessions
-        .create_session(Uuid::new_v4(), member.user_id, org.org_id, ttl, None, None)
+        .create_session(
+            Uuid::new_v4(),
+            member.user_id,
+            org.org_id,
+            SessionLimits::lasting(ttl),
+            None,
+            None,
+        )
         .await
         .unwrap();
     let m_away = sessions
@@ -447,14 +457,21 @@ pub async fn session_administration_never_crosses_the_organization_boundary(stor
             Uuid::new_v4(),
             member.user_id,
             other.org_id,
-            ttl,
+            SessionLimits::lasting(ttl),
             None,
             None,
         )
         .await
         .unwrap();
     let o1 = sessions
-        .create_session(Uuid::new_v4(), owner.user_id, org.org_id, ttl, None, None)
+        .create_session(
+            Uuid::new_v4(),
+            owner.user_id,
+            org.org_id,
+            SessionLimits::lasting(ttl),
+            None,
+            None,
+        )
         .await
         .unwrap();
     let expired = sessions
@@ -462,7 +479,7 @@ pub async fn session_administration_never_crosses_the_organization_boundary(stor
             Uuid::new_v4(),
             member.user_id,
             org.org_id,
-            Duration::seconds(-1),
+            SessionLimits::lasting(Duration::seconds(-1)),
             None,
             None,
         )
