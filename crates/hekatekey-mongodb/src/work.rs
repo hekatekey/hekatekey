@@ -9,11 +9,17 @@
 use chrono::{DateTime, Duration, Utc};
 use futures_util::TryStreamExt;
 use hekatekey_core::Error;
+use hekatekey_identity::storage::SettingsScope;
 use mongodb::bson::{doc, Bson, Document};
 use uuid::Uuid;
 
 use crate::db::{db_error, micros, Db};
-use crate::store::{org, GROUPS, GROUP_MEMBERS, LOCKOUTS, MEMBERSHIPS};
+use crate::store::{
+    oauth_client, org, settings, AGENTS, AUTHORIZATION_CODES, BACKCHANNEL_REQUESTS, CLIENTS,
+    CONSENTS, CREDENTIALS, DEVICE_AUTHORIZATIONS, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS,
+    INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, PASSWORD_RESETS, PLATFORM_ADMINS,
+    RESOURCES, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS,
+};
 use crate::transaction;
 use crate::tx::{Tx, TxError};
 use crate::value::{as_uuid, now, uuid, uuids, Fields};
@@ -137,15 +143,53 @@ impl Pending {
             Job::Organization(org_id) => {
                 let of_org = doc! { "org_id": uuid(*org_id) };
                 org::delete_memberships(db, *org_id, self).await?;
-                for collection in [GROUP_MEMBERS, GROUPS, LOCKOUTS] {
+                oauth_client::delete_clients(db, *org_id, self).await?;
+                settings::delete_settings(db, *org_id, self).await?;
+                let pages = doc! { "scope": SettingsScope::Organization(*org_id).id() };
+                for collection in [UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS] {
+                    self.delete_all(db, collection, &pages).await?;
+                }
+                for collection in [
+                    GROUP_MEMBERS,
+                    GROUPS,
+                    LOCKOUTS,
+                    INVITATIONS,
+                    MFA,
+                    MFA_CHALLENGES,
+                    CLIENTS,
+                    AGENTS,
+                    INITIAL_ACCESS_TOKENS,
+                    AUTHORIZATION_CODES,
+                    CONSENTS,
+                    RESOURCES,
+                    DEVICE_AUTHORIZATIONS,
+                    BACKCHANNEL_REQUESTS,
+                ] {
                     self.delete_all(db, collection, &of_org).await?;
                 }
             }
             Job::Account(user_id) => {
                 let of_user = doc! { "user_id": uuid(*user_id) };
-                for collection in [MEMBERSHIPS, GROUP_MEMBERS, LOCKOUTS] {
+                for collection in [
+                    MEMBERSHIPS,
+                    GROUP_MEMBERS,
+                    LOCKOUTS,
+                    PASSWORD_RESETS,
+                    MFA_CHALLENGES,
+                    AUTHORIZATION_CODES,
+                    CONSENTS,
+                    BACKCHANNEL_REQUESTS,
+                ] {
                     self.delete_all(db, collection, &of_user).await?;
                 }
+                let own = doc! { "_id": uuid(*user_id) };
+                for collection in [CREDENTIALS, MFA, PLATFORM_ADMINS] {
+                    self.delete_all(db, collection, &own).await?;
+                }
+                let sent = doc! { "invited_by": uuid(*user_id) };
+                self.delete_all(db, INVITATIONS, &sent).await?;
+                let sponsored = doc! { "sponsor_user_id": uuid(*user_id) };
+                self.delete_all(db, AGENTS, &sponsored).await?;
             }
             Job::Groups(groups) => {
                 for groups in groups.chunks(BATCH as usize) {
@@ -174,11 +218,13 @@ impl Pending {
 
 /// Run the second pass of every job that is due at `now`. Safe to run from
 /// several instances at once. Returns how many it finished. A job that fails
-/// does not keep the others from running; the last failure is the answer.
+/// does not keep the others from running, now or later: it goes to the back of
+/// the line. The last failure is the answer.
 pub async fn finish_due(db: &Db, now: DateTime<Utc>) -> Result<u64, Error> {
     let due: Vec<Document> = db
         .collection::<Document>(WORK)
         .find(doc! { "due": { "$lte": micros(now) } })
+        .sort(doc! { "due": 1 })
         .limit(BATCH)
         .await
         .map_err(db_error)?
@@ -194,10 +240,23 @@ pub async fn finish_due(db: &Db, now: DateTime<Utc>) -> Result<u64, Error> {
             Err(error) => {
                 tracing::warn!(%error, "a deletion could not be finished");
                 failure = Some(error);
+                if let Err(error) = postpone(db, document, now + SECOND_PASS).await {
+                    tracing::warn!(%error, "a deletion could not be postponed");
+                }
             }
         }
     }
     failure.map_or(Ok(finished), Err)
+}
+
+/// Try the job again at `due`, unless it is no longer the one that was read.
+async fn postpone(db: &Db, document: &Document, due: DateTime<Utc>) -> Result<(), Error> {
+    let read = doc! { "_id": document.get("_id"), "due": document.get("due") };
+    db.collection::<Document>(WORK)
+        .update_one(read, doc! { "$set": { "due": micros(due) } })
+        .await
+        .map_err(db_error)?;
+    Ok(())
 }
 
 async fn finish(db: &Db, document: &Document) -> Result<u64, Error> {

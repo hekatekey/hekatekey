@@ -143,8 +143,8 @@ pub(crate) async fn authenticate(
             .body(())
             .map_err(|e| internal("building an authentication request", e))?
             .into_parts();
-        let principal = match crate::auth::authenticate(state, &parts).await {
-            Ok(Some(principal)) => principal,
+        let resolved = match crate::auth::resolve(state, &parts).await {
+            Ok(Some(resolved)) => resolved,
             Ok(None) => return Err(Failure::invalid_token()),
             Err(e) if e.status().as_u16() == 401 => return Err(Failure::invalid_token()),
             Err(e) => {
@@ -153,11 +153,20 @@ pub(crate) async fn authenticate(
                 )
             }
         };
+        let agents = resolved.is_agents();
+        let principal = resolved.principal;
         if principal.org_id() != org_id {
             return Err(other_organization());
         }
         if !principal.allows(SCIM_SCOPE) {
             return Err(Failure::insufficient_scope(SCIM_SCOPE));
+        }
+        // Provisioning an organization's accounts is an identity
+        // administrator's job (a SCIM token, an API key, an owner or admin);
+        // an agent never does it, whatever scope it was minted and whoever
+        // it acts for.
+        if agents {
+            return Err(ScimError::forbidden("agents do not provision users").into());
         }
         let actor = match &principal {
             Principal::User { user_id, role, .. } => {
@@ -170,9 +179,6 @@ pub(crate) async fn authenticate(
                 Actor::User(*user_id)
             }
             Principal::ApiKey { client_id, .. } => Actor::ApiKey(*client_id),
-            // Provisioning an organization's accounts is an identity
-            // administrator's job (a SCIM token, an API key, an owner or
-            // admin); an agent never does it, whatever scope it was minted.
             Principal::Agent { .. } => {
                 return Err(ScimError::forbidden("agents do not provision users").into())
             }

@@ -22,7 +22,8 @@ use crate::authorization::{AuthorizationCodeStore, ConsentStore, ResourceStore};
 use crate::authorization_services::AuthorizationServicesStore;
 use crate::backchannel::BackchannelStore;
 use crate::broker::{
-    BrokerStateStore, FederatedIdentityStore as BrokerFederatedIdentityStore, IdentityProviderStore,
+    BrokerStateStore, BrokerTokenStore, FederatedIdentityStore as BrokerFederatedIdentityStore,
+    IdentityProviderStore,
 };
 use crate::client::ClientStore;
 use crate::credential::CredentialStore;
@@ -493,6 +494,7 @@ pub trait UiStore: Send + Sync {
     /// The active stylesheet of `scope`.
     async fn active_stylesheet(&self, scope: &str) -> Result<Option<UiVersion>, Error>;
 
+    /// Every stylesheet of `scope`, newest first.
     async fn stylesheet_versions(&self, scope: &str) -> Result<Vec<UiVersion>, Error>;
 
     /// Make `version` the active stylesheet again (`None`: deactivate all,
@@ -511,6 +513,7 @@ pub trait UiStore: Send + Sync {
     /// Every active template override of `scope`: `(page, version, source)`.
     async fn active_templates(&self, scope: &str) -> Result<Vec<(String, i32, String)>, Error>;
 
+    /// Every template of `page` in `scope`, newest first.
     async fn template_versions(&self, scope: &str, page: &str) -> Result<Vec<UiVersion>, Error>;
 
     async fn activate_template(
@@ -966,6 +969,8 @@ pub struct Storage {
     pub broker_states: Arc<dyn BrokerStateStore>,
     /// Accounts linked to upstream brokered identity providers.
     pub broker_identities: Arc<dyn BrokerFederatedIdentityStore>,
+    /// The tokens those providers issued, for the providers that keep them.
+    pub broker_tokens: Arc<dyn BrokerTokenStore>,
     /// The same for SAML identity providers.
     pub saml_identities: Arc<dyn BrokerFederatedIdentityStore>,
     /// The pairwise subject salt.

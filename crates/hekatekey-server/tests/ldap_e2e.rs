@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use hekatekey_identity::ldap::store::{SyncOutcome, Work};
 use hekatekey_identity::mailer::{EmailMessage, Mailer};
+use hekatekey_identity::role::Role;
 use hekatekey_identity::ssrf::PrivateHosts;
 use hekatekey_server::outbound::{Outbound, OutboundConfig};
 use hekatekey_server::testing::ldap::{
@@ -806,7 +807,7 @@ async fn a_directorys_sign_in_holds_in_its_organization_and_operates_nothing() {
 
     // Nor as the organization's owner what only an owner does.
     let org = uuid::Uuid::parse_str(&world.owner.org).unwrap();
-    let owner = hekatekey_identity::role::Role::Owner;
+    let owner = Role::Owner;
     let orgs = &world.app.state.storage().orgs;
     orgs.change_member_role(org, ana_id, owner).await.unwrap();
     let transfer = browser
@@ -1118,6 +1119,22 @@ async fn groups_and_roles_come_from_the_directory_but_no_administration() {
             ],
         )
         .await;
+    // The built-in clients' roles are not a directory's.
+    let clients = world.get("/clients?clientId=broker").await;
+    let broker = clients[0]["id"].as_str().unwrap().to_string();
+    world
+        .mapper(
+            &directory,
+            "role-ldap-mapper",
+            &[
+                ("roles.dn", GROUPS),
+                ("mode", "READ_ONLY"),
+                ("roles.ldap.filter", "(cn=seller)"),
+                ("use.realm.roles.mapping", "false"),
+                ("client.id", "broker"),
+            ],
+        )
+        .await;
     world
         .mapper(
             &directory,
@@ -1142,6 +1159,9 @@ async fn groups_and_roles_come_from_the_directory_but_no_administration() {
     assert!(names.contains(&"seller"), "{mappings}");
     assert!(!names.contains(&"owner"), "{mappings}");
     assert!(!mappings.to_string().contains("realm-admin"), "{mappings}");
+    let of_broker = world.get(&format!("/clients/{broker}/roles")).await;
+    assert_eq!(of_broker.as_array().unwrap().len(), 1, "{of_broker}");
+    assert_eq!(of_broker[0]["name"], "read-token");
 
     // What the directory takes away goes; what was given here stays.
     let path = format!("/users/{ana_id}/groups/{by_hand}");
@@ -1768,8 +1788,11 @@ async fn an_imported_realm_keeps_its_directorys_users() {
     assert_eq!(claims["sub"], id);
     assert_eq!(world.groups_of("ana").await, ["/sales"]);
 
-    // The account that was here is not the directory's.
+    // The account that was here is not the directory's, and still the owner.
     let owner = world.user("owner").await.unwrap();
+    let owners = "SELECT count(*) FROM hekatekey_memberships WHERE role = 'owner'";
+    let owners = sqlx::query_scalar::<_, i64>(owners).fetch_one(&world.pool);
+    assert_eq!(owners.await.unwrap(), 1);
     assert_eq!(owner["id"], world.owner.user_id.as_str());
     assert_eq!(owner.get("federationLink"), None);
     assert_eq!(
@@ -2436,7 +2459,7 @@ async fn an_administrators_suspension_outlasts_the_directorys() {
         let ldap = &world.ldap;
         ldap.set(&dn(uid), "userAccountControl", &[control]);
     };
-    for uid in ["ana", "bia"] {
+    for uid in ["ana", "bia", "eva"] {
         world.ldap.add_person(uid, SECRET);
         set(uid, "512");
     }
@@ -2444,7 +2467,12 @@ async fn an_administrators_suspension_outlasts_the_directorys() {
     let mapper = "msad-user-account-control-mapper";
     world.mapper(&directory, mapper, &[]).await;
     world.full_sync(&directory).await;
-    for uid in ["ana", "bia"] {
+    let eva = world.id_of("eva").await;
+    let (acme, owner) = (world.owner.org.parse().unwrap(), Role::Owner);
+    let orgs = &world.app.state.storage().orgs;
+    let promoted = orgs.change_member_role(acme, eva.parse().unwrap(), owner);
+    promoted.await.unwrap();
+    for uid in ["ana", "bia", "eva"] {
         set(uid, "514");
     }
     world.full_sync(&directory).await;
@@ -2459,12 +2487,18 @@ async fn an_administrators_suspension_outlasts_the_directorys() {
     let url = world.app.url(&format!("/scim/v2/{org}/Users/{ana}"));
     let scim = bearer(token["token"].as_str().unwrap());
     assert_eq!(send(scim.patch(url).json(&body)).await.status, 200);
-    for uid in ["ana", "bia"] {
+    // Not an owner, suspended or not: nothing of it is kept.
+    assert!(!world.is_enabled("eva").await);
+    let url = world.app.url(&format!("/scim/v2/{org}/Users/{eva}"));
+    let refused = send(scim.patch(url).json(&body)).await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    for uid in ["ana", "bia", "eva"] {
         set(uid, "512");
     }
     world.full_sync(&directory).await;
     assert!(!world.is_enabled("ana").await);
     assert!(world.is_enabled("bia").await);
+    assert!(world.is_enabled("eva").await);
     world.done().await;
 }
 

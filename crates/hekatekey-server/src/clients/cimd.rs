@@ -22,6 +22,7 @@ use hekatekey_identity::cimd::{
     cache_lifetime, parse_client_id_url, validate_document, CimdError, DomainPolicy,
 };
 use hekatekey_identity::oauth_client::{OAuthClient, RegistrationPolicy};
+use serde_json::Value;
 
 use super::fetch::{get_json, FetchError, FetchLimits, Fetcher};
 use super::settings::ClientSettings;
@@ -33,7 +34,7 @@ const MAX_ENTRIES: usize = 1000;
 /// See the module doc comment.
 #[derive(Default)]
 pub struct CimdResolver {
-    cache: Mutex<HashMap<String, (OAuthClient, Instant)>>,
+    cache: Mutex<HashMap<String, (Value, Instant)>>,
 }
 
 impl CimdResolver {
@@ -57,11 +58,14 @@ impl CimdResolver {
         if !domains.permits(&url.host) {
             return Err(CimdError::HostNotAllowed);
         }
-        if let Some((client, expires)) = self.cache.lock().expect("cimd cache lock").get(client_id)
-        {
-            if *expires > Instant::now() {
-                return Ok(client.clone());
-            }
+        let cached = self
+            .cache
+            .lock()
+            .expect("cimd cache lock")
+            .get(client_id)
+            .and_then(|(document, expires)| (*expires > Instant::now()).then(|| document.clone()));
+        if let Some(document) = cached {
+            return validate_document(&url, &document, policy, Utc::now());
         }
         let limits = FetchLimits {
             max_bytes: settings.metadata_document_max_bytes,
@@ -92,7 +96,7 @@ impl CimdResolver {
                     }
                 }
             }
-            cache.insert(client_id.to_string(), (client.clone(), now + lifetime));
+            cache.insert(client_id.to_string(), (document, now + lifetime));
         }
         Ok(client)
     }
@@ -109,5 +113,104 @@ impl CimdResolver {
             .expect("cimd cache lock")
             .get(client_id)
             .is_some_and(|(_, expires)| *expires > Instant::now())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use serde_json::json;
+
+    use super::*;
+    use crate::clients::fetch::FetchedResponse;
+
+    struct CountingFetcher {
+        body: Vec<u8>,
+        hits: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Fetcher for CountingFetcher {
+        async fn get(
+            &self,
+            _url: &str,
+            _limits: FetchLimits,
+        ) -> Result<FetchedResponse, FetchError> {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            Ok(FetchedResponse {
+                status: 200,
+                content_type: Some("application/json".into()),
+                cache_control: Some("max-age=600".into()),
+                body: self.body.clone(),
+            })
+        }
+
+        async fn check_url(&self, _url: &str) -> Result<(), FetchError> {
+            Ok(())
+        }
+
+        async fn get_with_bearer(
+            &self,
+            _url: &str,
+            _bearer: &str,
+            _limits: FetchLimits,
+        ) -> Result<FetchedResponse, FetchError> {
+            Err(FetchError::Transport)
+        }
+
+        async fn post_form(
+            &self,
+            _url: &str,
+            _form: &[(String, String)],
+            _basic_auth: Option<(&str, &str)>,
+            _limits: FetchLimits,
+        ) -> Result<FetchedResponse, FetchError> {
+            Err(FetchError::Transport)
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_metadata_documents_are_revalidated_against_each_callers_policy() {
+        let client_id = "https://app.example.com/client.json";
+        let doc = json!({
+            "client_id": client_id,
+            "client_name": "Refresh App",
+            "redirect_uris": ["https://app.example.com/cb"],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "token_endpoint_auth_method": "none"
+        });
+        let fetcher = CountingFetcher {
+            body: serde_json::to_vec(&doc).unwrap(),
+            hits: AtomicUsize::new(0),
+        };
+        let resolver = CimdResolver::default();
+        let settings = ClientSettings {
+            metadata_documents_enabled: true,
+            ..crate::clients::settings::ClientSettingsDocument::default().to_effective()
+        };
+        let domains = DomainPolicy::default();
+
+        let permissive = RegistrationPolicy {
+            grant_types: vec!["authorization_code".into(), "refresh_token".into()],
+            ..RegistrationPolicy::default()
+        };
+        let strict = RegistrationPolicy {
+            grant_types: vec!["authorization_code".into()],
+            ..RegistrationPolicy::default()
+        };
+
+        assert!(resolver
+            .resolve(&fetcher, &settings, &permissive, &domains, client_id)
+            .await
+            .is_ok());
+        assert_eq!(fetcher.hits.load(Ordering::SeqCst), 1);
+
+        assert!(resolver
+            .resolve(&fetcher, &settings, &strict, &domains, client_id)
+            .await
+            .is_err());
+        assert_eq!(fetcher.hits.load(Ordering::SeqCst), 1);
     }
 }

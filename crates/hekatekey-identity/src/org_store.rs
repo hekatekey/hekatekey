@@ -120,12 +120,11 @@ pub struct Membership {
 
 /// What a host needs to implement to back organization/user/membership
 /// data with its own storage. Every mutating method is a single, focused
-/// operation — the `rules.rs` guards are NOT baked into implementations of
-/// this trait; a caller (a host's service layer) is expected to run the
-/// relevant guard (with an `active_owner_count` it reads via
-/// [`count_active_owners`](Self::count_active_owners)) BEFORE calling a
-/// mutating method here, keeping "what storage does" apart from "what the
-/// business rules require."
+/// operation. An implementation applies one `rules.rs` guard itself, in the
+/// write: [`validate_owner_loss`](crate::rules::validate_owner_loss). A
+/// change it refuses fails with that violation and changes nothing, however
+/// many run at once. The other guards are the caller's to run BEFORE calling
+/// a mutating method here.
 #[async_trait]
 pub trait OrganizationStore: Send + Sync {
     async fn create_organization(&self, name: &str) -> Result<Organization, Error>;
@@ -251,9 +250,11 @@ pub trait OrganizationStore: Send + Sync {
 
     /// Errors with [`Error::NotFound`] if no membership
     /// exists for this `(org_id, user_id)` pair. An account without an email
-    /// is deleted with its only membership: nobody could sign in to it.
+    /// is deleted with its only membership: nobody could sign in to it. The
+    /// organization's last usable owner is refused (see the trait).
     async fn remove_member(&self, org_id: Uuid, user_id: Uuid) -> Result<(), Error>;
 
+    /// Refuses to demote the last usable owner (see the trait).
     async fn change_member_role(
         &self,
         org_id: Uuid,
@@ -263,13 +264,19 @@ pub trait OrganizationStore: Send + Sync {
 
     /// Sets a membership's status directly — the mechanism both "accept an
     /// invite" (`Pending` -> `Active`, also stamping `joined_at`) and any
-    /// other status transition a host needs go through.
+    /// other status transition a host needs go through. The last usable
+    /// owner stays active (see the trait).
     async fn set_member_status(
         &self,
         org_id: Uuid,
         user_id: Uuid,
         status: MemberStatus,
     ) -> Result<Membership, Error>;
+
+    /// Make `to` an owner and `from` an admin, both or neither, if
+    /// [`validate_transfer_ownership`](crate::rules::validate_transfer_ownership)
+    /// allows it by what they are at that moment.
+    async fn transfer_ownership(&self, org_id: Uuid, from: Uuid, to: Uuid) -> Result<(), Error>;
 
     /// Errors with [`Error::NotFound`] if no membership
     /// exists for this `(org_id, user_id)` pair — the read a caller uses
@@ -278,12 +285,6 @@ pub trait OrganizationStore: Send + Sync {
     async fn get_membership(&self, org_id: Uuid, user_id: Uuid) -> Result<Membership, Error>;
 
     async fn list_members(&self, org_id: Uuid) -> Result<Vec<Membership>, Error>;
-
-    /// The `active_owner_count` every last-active-owner guard in
-    /// `rules.rs` is parametrized by. Implementations must count only
-    /// memberships at `role == Owner` AND `status == Active` — a `Pending`
-    /// owner invite, or a member at any other role, must not contribute.
-    async fn count_active_owners(&self, org_id: Uuid) -> Result<u32, Error>;
 
     /// Same trust boundary as [`get_user`](OrganizationStore::get_user):
     /// unscoped by design (a user's own org list has no single `org_id` to

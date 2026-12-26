@@ -15,7 +15,12 @@ use mongodb::IndexModel;
 use crate::db::{db_error, Db};
 use crate::lease::{Lease, LEASES};
 use crate::store::{
-    AUDIT_EVENTS, GROUPS, GROUP_MEMBERS, LOCKOUTS, MEMBERSHIPS, ORGANIZATIONS, RATE_LIMITS, USERS,
+    AGENTS, AUDIT_EVENTS, AUTHORIZATION_CODES, BACKCHANNEL_REQUESTS, CLIENTS, CONSENTS,
+    CREDENTIALS, DEVICE_AUTHORIZATIONS, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS, INSTALLATION,
+    INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES,
+    OAUTH_CLIENT_SECRETS, ORGANIZATIONS, PASSWORD_RESETS, PLATFORM_ADMINS, PUSHED_REQUESTS,
+    RATE_LIMITS, RESOURCES, SEAL, SETTINGS, SIGNING_KEYS, SIGNING_KEY_SECRETS, UI_ASSETS,
+    UI_CUSTOMIZATIONS, UI_VERSIONS, USERS,
 };
 use crate::tx::LOCKS;
 use crate::unique::UNIQUE;
@@ -88,6 +93,99 @@ const STEPS: &[Step] = &[
                 AUDIT_EVENTS,
                 &[("target_user_id", 1), ("created_at", -1), ("_id", -1)],
             ),
+        ],
+    },
+    Step {
+        collections: &[CREDENTIALS, INVITATIONS, PASSWORD_RESETS],
+        indexes: &[
+            index(GROUP_MEMBERS, &[("org_id", 1)]),
+            index(INVITATIONS, &[("invitation_id", 1)]),
+            index(INVITATIONS, &[("org_id", 1)]),
+            index(INVITATIONS, &[("invited_by", 1)]),
+            index(PASSWORD_RESETS, &[("reset_id", 1)]),
+            index(PASSWORD_RESETS, &[("user_id", 1), ("created_at", 1)]),
+            index(PASSWORD_RESETS, &[(TTL, 1)]),
+        ],
+    },
+    Step {
+        collections: &[MFA, MFA_CHALLENGES],
+        indexes: &[
+            index(MFA, &[("org_id", 1)]),
+            index(MFA_CHALLENGES, &[("challenge_id", 1)]),
+            index(MFA_CHALLENGES, &[("org_id", 1)]),
+            index(MFA_CHALLENGES, &[("user_id", 1)]),
+            index(MFA_CHALLENGES, &[(TTL, 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            CLIENTS,
+            OAUTH_CLIENTS,
+            OAUTH_CLIENT_SECRETS,
+            AGENTS,
+            INITIAL_ACCESS_TOKENS,
+        ],
+        indexes: &[
+            index(CLIENTS, &[("org_id", 1)]),
+            index(OAUTH_CLIENTS, &[("org_id", 1)]),
+            index(OAUTH_CLIENTS, &[("source", 1), ("idle_since", 1)]),
+            index(AGENTS, &[("agent_id", 1)]),
+            index(AGENTS, &[("org_id", 1)]),
+            index(AGENTS, &[("sponsor_user_id", 1)]),
+            index(INITIAL_ACCESS_TOKENS, &[("token_id", 1)]),
+            index(INITIAL_ACCESS_TOKENS, &[("org_id", 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            SIGNING_KEYS,
+            SIGNING_KEY_SECRETS,
+            AUTHORIZATION_CODES,
+            CONSENTS,
+            RESOURCES,
+            PUSHED_REQUESTS,
+            DEVICE_AUTHORIZATIONS,
+            BACKCHANNEL_REQUESTS,
+        ],
+        indexes: &[
+            index(UNIQUE, &[(TTL, 1)]),
+            index(AUTHORIZATION_CODES, &[("org_id", 1)]),
+            index(AUTHORIZATION_CODES, &[("user_id", 1)]),
+            index(AUTHORIZATION_CODES, &[(TTL, 1)]),
+            index(CONSENTS, &[("org_id", 1)]),
+            index(CONSENTS, &[("user_id", 1)]),
+            index(RESOURCES, &[("org_id", 1)]),
+            index(PUSHED_REQUESTS, &[(TTL, 1)]),
+            index(DEVICE_AUTHORIZATIONS, &[("org_id", 1)]),
+            index(DEVICE_AUTHORIZATIONS, &[(TTL, 1)]),
+            index(BACKCHANNEL_REQUESTS, &[("org_id", 1)]),
+            index(
+                BACKCHANNEL_REQUESTS,
+                &[("user_id", 1), ("created_at", -1), ("approval_id", -1)],
+            ),
+            index(
+                BACKCHANNEL_REQUESTS,
+                &[("delivery_status", 1), ("delivery_next_attempt_at", 1)],
+            ),
+            index(BACKCHANNEL_REQUESTS, &[(TTL, 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            SETTINGS,
+            SEAL,
+            INSTALLATION,
+            PLATFORM_ADMINS,
+            OAUTH_CLIENT_POLICIES,
+            UI_ASSETS,
+            UI_CUSTOMIZATIONS,
+            UI_VERSIONS,
+        ],
+        indexes: &[
+            index(UI_ASSETS, &[("scope", 1)]),
+            index(UI_CUSTOMIZATIONS, &[("scope", 1)]),
+            index(UI_VERSIONS, &[("customization", 1)]),
+            index(UI_VERSIONS, &[("scope", 1)]),
         ],
     },
 ];

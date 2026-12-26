@@ -1460,6 +1460,51 @@ async fn changes_at_the_same_time_are_all_made_or_refused() {
     db.cleanup().await;
 }
 
+/// The clients every realm has are nobody's to change, so none of them is made
+/// a resource server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_built_in_client_does_not_become_a_resource_server() {
+    let (app, db, _pool) = setup!("kc_authz_built_in");
+    let acme = acme(&app).await;
+    for name in ["broker", "realm-management"] {
+        let found = acme.get(&format!("/clients?clientId={name}")).await.body;
+        let client = format!("/clients/{}", found[0]["id"].as_str().unwrap());
+        let on = json!({ "authorizationServicesEnabled": true });
+        let answer = acme.put(&client, on).await;
+        assert_eq!(answer.status, 400, "{name}: {}", answer.text);
+        assert!(answer.text.contains("built in"), "{}", answer.text);
+        let server = format!("{client}/authz/resource-server");
+        assert_eq!(acme.get(&server).await.status, 404, "{name}");
+        let import = acme.post(&format!("{server}/import"), json!({})).await;
+        assert_eq!(import.status, 404, "{name}: {}", import.text);
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_is_not_worked_out_from_too_many_resources() {
+    let (app, db, pool) = setup!("kc_authz_draft");
+    let acme = acme(&app).await;
+    let ana = acme.user("ana").await;
+    let server = acme.resource_server("vault", json!({})).await;
+    let hers = json!({ "name": "Hers", "type": "album", "owner": { "id": ana } });
+    let hers = acme.add(&format!("{server}/resource"), hers).await;
+    let more = "INSERT INTO hekatekey_authz_resources \
+                (resource_id, client_id, org_id, name, kind, uris, owner_managed_access, attributes) \
+                SELECT gen_random_uuid(), client_id, org_id, n::text, 'album', '{}', false, '{}' \
+                FROM hekatekey_authz_resources, generate_series(1, $1) n WHERE name = 'Hers'";
+    let made = sqlx::query(more).bind(10_001).execute(&pool).await;
+    assert_eq!(made.unwrap().rows_affected(), 10_001);
+    let about = json!({ "name": "hers", "resources": [hers["_id"]] });
+    let permission = format!("{server}/permission/resource");
+    acme.refused(&permission, about.clone(), 400, "More than 10000 resources")
+        .await;
+    let one = "DELETE FROM hekatekey_authz_resources WHERE name = '1'";
+    sqlx::query(one).execute(&pool).await.unwrap();
+    acme.add(&permission, about).await;
+    db.cleanup().await;
+}
+
 /// Who removes a member takes the places policies name them in, one after the
 /// other; who removes the resource server takes the same in another order.
 #[tokio::test(flavor = "multi_thread")]

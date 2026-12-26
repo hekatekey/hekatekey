@@ -23,6 +23,7 @@ use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::par::PushedRequestStore;
 use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::rate_limit::RateLimitStore;
+use hekatekey_identity::rules::OrgRuleViolation;
 use hekatekey_identity::scim::store::ScimStore;
 use hekatekey_identity::session::SessionStore;
 use hekatekey_identity::signing_key::SigningKeyStore;
@@ -34,14 +35,18 @@ use hekatekey_identity::storage::{
 
 pub mod administration;
 pub mod authorization_services;
+pub mod broker;
 pub mod clients;
 pub mod configuration;
 pub mod directories;
 pub mod grants;
 pub mod identity;
+pub mod installation;
 pub mod keycloak;
 pub mod login_hardening;
+pub mod logout;
 pub mod member_names;
+pub mod pages;
 pub mod password_reset;
 pub mod provision;
 pub mod saml;
@@ -117,6 +122,12 @@ impl From<Storage> for Stores {
     }
 }
 
+/// The change was refused for taking the last owner away.
+pub(crate) fn last_owner<T: std::fmt::Debug>(result: Result<T, hekatekey_core::Error>) {
+    let refused = OrgRuleViolation::of(&result.unwrap_err());
+    assert_eq!(refused, Some(OrgRuleViolation::LastActiveOwner));
+}
+
 /// One `#[tokio::test]` per scenario. `$open` is an async function returning
 /// `Option<(Stores, Guard)>`, `None` to skip; `Guard` has an async `cleanup`.
 #[macro_export]
@@ -126,13 +137,18 @@ macro_rules! identity_contract {
             identity::create_org_and_add_members_with_different_roles,
             identity::organization_timezone_defaults_to_utc_and_can_be_updated,
             identity::add_member_rejects_super_admin,
-            identity::last_active_owner_guard_blocks_removal_and_demotion,
-            identity::pending_owner_invite_does_not_count_as_an_active_owner,
+            identity::the_last_owner_is_neither_removed_nor_demoted,
+            identity::owners_going_at_once_leave_one,
+            identity::owners_suspended_at_once_leave_one,
+            identity::an_account_enabled_meanwhile_does_not_leave_nobody,
+            identity::ownership_goes_to_one_who_is_still_there,
             identity::invite_lifecycle_guards,
-            identity::transfer_ownership_guard,
+            identity::ownership_goes_from_an_owner_to_an_active_member,
+            identity::ownership_goes_only_to_who_can_act,
             identity::create_group_hierarchy_and_list_members,
             identity::group_parent_must_belong_to_the_same_org,
             identity::groups_end_with_the_membership,
+            identity::the_last_owner_keeps_their_groups,
             identity::links_end_with_the_membership,
             identity::authenticate_with_correct_wrong_and_unknown_credentials,
             identity::previous_passwords_are_kept_newest_first,
@@ -150,7 +166,7 @@ macro_rules! identity_contract {
             identity::an_empty_email_is_refused,
             identity::deleting_an_organization_deletes_its_accounts_without_an_email,
             administration::member_directory_searches_filters_pages_and_reports_activity,
-            administration::suspension_disable_and_org_suspension_drive_access_state_and_owner_count,
+            administration::suspension_disable_and_org_suspension_drive_access_state_and_the_last_owner,
             administration::tokens_are_refused_by_age,
             administration::platform_admin_registry_grants_and_revokes_idempotently,
             administration::session_administration_never_crosses_the_organization_boundary,
@@ -200,6 +216,7 @@ macro_rules! identity_contract {
             tokens::ending_a_session_ends_its_families,
             tokens::a_clients_families_are_revoked_together,
             tokens::a_users_families_are_revoked_together,
+            tokens::a_kept_session_is_kept_by_each_of_several_calls,
             tokens::an_organizations_families_are_revoked_together,
             tokens::a_family_goes_with_its_organization,
             tokens::a_family_is_bound_to_one_key_and_certificate,
@@ -273,6 +290,7 @@ macro_rules! keycloak_contract {
             keycloak::a_service_account_goes_with_its_client_and_the_grant,
             keycloak::a_service_account_holds_roles_and_groups,
             keycloak::a_realm_gets_its_admin_roles_once,
+            keycloak::a_realm_gets_its_broker_client_once,
             keycloak::a_realm_keeps_its_mail_server_and_password_together,
         }
     };
@@ -297,6 +315,26 @@ macro_rules! saml_contract {
             saml::a_link_goes_with_its_provider,
             saml::an_alias_is_one_providers,
             saml::a_saml_request_is_answered_once_for_its_interaction,
+        }
+    };
+}
+
+/// The same for OpenID Connect and OAuth 2.0 identity providers, which a
+/// backend may not have yet: `$open` returns
+/// `Option<(BrokerStores, Guard)>`.
+#[macro_export]
+macro_rules! broker_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            broker::a_provider_keeps_its_settings,
+            broker::an_organization_has_one_default_provider,
+            broker::links_go_when_the_provider_becomes_another,
+            broker::a_token_is_kept_with_its_link,
+            broker::a_sign_in_under_way_writes_nothing_to_a_changed_provider,
+            broker::a_token_is_replaced_by_who_read_it,
+            broker::a_link_takes_a_new_subject_once,
+            broker::a_broker_link_goes_with_the_membership,
+            broker::one_refreshes_a_token_at_a_time,
         }
     };
 }
@@ -331,6 +369,61 @@ macro_rules! authorization_services_contract {
             authorization_services::settings_and_resources_are_read_at_one_moment,
             authorization_services::a_change_and_a_deletion_of_what_it_is_about_both_end,
             authorization_services::a_resource_server_and_a_public_client_exclude_each_other,
+        }
+    };
+}
+
+/// [`identity_contract!`] for what `init` writes; `$open` returns
+/// [`InstallationStores`](installation::InstallationStores).
+#[macro_export]
+macro_rules! installation_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            installation::an_installation_writes_everything_once,
+            installation::a_seed_is_written_with_the_installation,
+            installation::a_failed_installation_leaves_nothing,
+            installation::storage_with_accounts_is_not_initialized,
+        }
+    };
+}
+
+/// [`identity_contract!`] for the rights `init` gives; `$open` returns
+/// [`OperatorStores`](installation::OperatorStores).
+#[macro_export]
+macro_rules! operator_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            installation::only_the_operator_administers_the_platform,
+        }
+    };
+}
+
+/// [`identity_contract!`] for OpenID Connect logout; `$open` returns
+/// [`LogoutStores`](logout::LogoutStores).
+#[macro_export]
+macro_rules! logout_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            logout::a_grant_ends_with_its_session_and_is_handled_once,
+            logout::a_logout_request_is_leased_and_retried_until_it_is_finished,
+            logout::a_lease_that_ran_out_is_given_again,
+            logout::ending_offline_access_ends_the_sessions_offline_families_only,
+            logout::a_confirmation_is_of_one_browser_and_answered_once,
+            logout::housekeeping_drops_only_what_is_finished,
+        }
+    };
+}
+
+/// [`identity_contract!`] for the hosted pages; `$open` returns
+/// [`PagesStores`](pages::PagesStores).
+#[macro_export]
+macro_rules! pages_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            pages::an_asset_is_of_one_scope,
+            pages::one_stylesheet_of_a_scope_is_active,
+            pages::one_template_of_a_page_is_active,
+            pages::the_fingerprint_follows_what_is_active,
         }
     };
 }
