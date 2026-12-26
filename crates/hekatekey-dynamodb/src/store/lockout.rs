@@ -2,7 +2,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::lockout::{
-    register_failure, FailedFactor, FailureOutcome, LockoutPolicy, LockoutState, LockoutStore,
+    register_failure, Cleared, FailedFactor, FailureOutcome, LockoutKey, LockoutPolicy,
+    LockoutState, LockoutStore,
 };
 use uuid::Uuid;
 
@@ -16,8 +17,14 @@ store! {
     DynamoLockoutStore
 }
 
-fn lockout_key(user_id: Uuid) -> Key {
-    Key::new(user_pk(user_id), "LOCKOUT")
+const LOCKOUT: &str = "LOCKOUT";
+
+fn lockout_key(key: LockoutKey) -> Key {
+    let sk = match key.org_id {
+        None => LOCKOUT.to_string(),
+        Some(org_id) => format!("{LOCKOUT}#{org_id}"),
+    };
+    Key::new(user_pk(key.user_id), sk)
 }
 
 fn state_from(item: Option<&Item>) -> Result<LockoutState, Error> {
@@ -41,46 +48,29 @@ fn state_from(item: Option<&Item>) -> Result<LockoutState, Error> {
 
 #[async_trait]
 impl LockoutStore for DynamoLockoutStore {
-    async fn get_lockout_state(&self, user_id: Uuid) -> Result<LockoutState, Error> {
-        state_from(self.table.get(lockout_key(user_id)).await?.as_ref())
+    async fn get_lockout_state(&self, key: LockoutKey) -> Result<LockoutState, Error> {
+        state_from(self.table.get(lockout_key(key)).await?.as_ref())
     }
 
     async fn record_failed_attempt(
         &self,
-        user_id: Uuid,
+        key: LockoutKey,
         policy: &LockoutPolicy,
         factor: FailedFactor,
         now: DateTime<Utc>,
     ) -> Result<FailureOutcome, Error> {
         for attempt in 0..MAX_RACES {
-            let current = self.table.get(lockout_key(user_id)).await?;
+            let current = self.table.get(lockout_key(key)).await?;
             let outcome = register_failure(&state_from(current.as_ref())?, policy, factor, now);
-            let (condition, revision) = match &current {
-                Some(item) => (Expr::at_revision(item.revision()?), item.revision()? + 1),
-                None => (Expr::absent(), 1),
-            };
-            // Kept long past the reset window, and never less than the lock.
-            let garbage_at =
-                (now + Duration::days(30)).max(outcome.state.locked_until.unwrap_or(now));
-            let state = &outcome.state;
-            let item = Item::new(lockout_key(user_id), "lockout")
-                .with(REVISION, revision)
-                .with("failed_attempts", i64::from(outcome.state.failed_attempts))
-                .with_opt("last_failed_at", outcome.state.last_failed_at)
-                .with_opt("locked_until", outcome.state.locked_until)
-                .with("temporary_lockouts", i64::from(state.temporary_lockouts))
-                .with(
-                    "second_factor_failures",
-                    i64::from(state.second_factor_failures),
-                )
-                .with("permanent", state.permanent);
-            // A permanent lock stays until an administrator ends it.
-            let item = if state.permanent || policy.growth.is_some_and(|g| g.permanent) {
-                item
-            } else {
-                item.with_ttl(garbage_at)
-            };
-            if self.table.put(item, Some(condition)).await? {
+            // A permanent lock, and wrong second factors that can add up to
+            // one, stay until they are cleared.
+            let lasting = policy
+                .growth
+                .is_some_and(|g| g.permanent || g.second_factor_failures > 0);
+            if self
+                .put_state(lockout_key(key), current, &outcome.state, lasting, now)
+                .await?
+            {
                 return Ok(outcome);
             }
             backoff(attempt).await;
@@ -88,7 +78,76 @@ impl LockoutStore for DynamoLockoutStore {
         Err(lost_race("lockout"))
     }
 
-    async fn clear(&self, user_id: Uuid) -> Result<(), Error> {
-        self.table.delete_many(&[lockout_key(user_id)]).await
+    async fn clear(&self, key: LockoutKey, what: Cleared) -> Result<(), Error> {
+        match what {
+            Cleared::Everything => self.table.delete_many(&[lockout_key(key)]).await,
+            Cleared::Password => self.clear_password(lockout_key(key)).await,
+        }
+    }
+
+    async fn clear_password_failures(&self, user_id: Uuid) -> Result<(), Error> {
+        for item in self.table.query(&user_pk(user_id), LOCKOUT).await? {
+            self.clear_password(item.key()?).await?;
+        }
+        Ok(())
+    }
+}
+
+impl DynamoLockoutStore {
+    /// Write `state` where `current` was read; `false` when something else
+    /// was written since.
+    async fn put_state(
+        &self,
+        key: Key,
+        current: Option<Item>,
+        state: &LockoutState,
+        lasting: bool,
+        now: DateTime<Utc>,
+    ) -> Result<bool, Error> {
+        let (condition, revision) = match &current {
+            Some(item) => (Expr::at_revision(item.revision()?), item.revision()? + 1),
+            None => (Expr::absent(), 1),
+        };
+        let item = Item::new(key, "lockout")
+            .with(REVISION, revision)
+            .with("failed_attempts", i64::from(state.failed_attempts))
+            .with_opt("last_failed_at", state.last_failed_at)
+            .with_opt("locked_until", state.locked_until)
+            .with("temporary_lockouts", i64::from(state.temporary_lockouts))
+            .with(
+                "second_factor_failures",
+                i64::from(state.second_factor_failures),
+            )
+            .with("permanent", state.permanent);
+        let item = if state.permanent || lasting {
+            item
+        } else {
+            // Kept long past the reset window, and never less than the lock.
+            let garbage_at = (now + Duration::days(30)).max(state.locked_until.unwrap_or(now));
+            item.with_ttl(garbage_at)
+        };
+        self.table.put(item, Some(condition)).await
+    }
+
+    async fn clear_password(&self, key: Key) -> Result<(), Error> {
+        for attempt in 0..MAX_RACES {
+            let Some(current) = self.table.get(key.clone()).await? else {
+                return Ok(());
+            };
+            let state = state_from(Some(&current))?;
+            let cleared = state.without_password_failures();
+            if cleared == state {
+                return Ok(());
+            }
+            let lasting = cleared.second_factor_failures > 0;
+            if self
+                .put_state(key.clone(), Some(current), &cleared, lasting, Utc::now())
+                .await?
+            {
+                return Ok(());
+            }
+            backoff(attempt).await;
+        }
+        Err(lost_race("lockout"))
     }
 }

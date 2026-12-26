@@ -151,6 +151,7 @@ macro_rules! identity_contract {
             administration::session_administration_never_crosses_the_organization_boundary,
             login_hardening::lockout_counts_locks_and_clears,
             login_hardening::a_permanent_lock_ends_only_when_cleared,
+            login_hardening::an_organizations_count_is_apart_from_the_deployments,
             login_hardening::concurrent_failures_are_all_counted,
             login_hardening::rate_limit_counts_exactly_under_concurrency,
             login_hardening::mfa_challenges_are_single_use_expire_and_burn_after_too_many_wrong_codes,
@@ -209,6 +210,7 @@ macro_rules! identity_contract {
 pub struct MemberNameStores {
     pub orgs: Arc<dyn OrganizationStore>,
     pub scim: Arc<dyn ScimStore>,
+    pub credentials: Arc<dyn CredentialStore>,
 }
 
 /// [`identity_contract!`] for the user names of members; `$open` returns
@@ -222,6 +224,7 @@ macro_rules! member_name_contract {
             member_names::a_name_and_an_email_never_name_two_members,
             member_names::a_user_without_an_email_goes_with_the_membership,
             member_names::an_account_shared_with_another_organization_keeps_its_email,
+            member_names::a_password_only_its_organization_may_set_is_replaced_with_its_history,
         }
     };
 }

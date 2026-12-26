@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::lockout::{
-    register_failure, FailedFactor, FailureOutcome, LockoutPolicy, LockoutState, LockoutStore,
+    register_failure, Cleared, FailedFactor, FailureOutcome, LockoutKey, LockoutPolicy,
+    LockoutState, LockoutStore,
 };
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -47,16 +48,24 @@ fn stored(count: u32) -> i32 {
     i32::try_from(count).unwrap_or(i32::MAX)
 }
 
+/// `hekatekey_login_lockouts_key` has the deployment's count under the nil id.
+fn org(key: LockoutKey) -> Uuid {
+    key.org_id.unwrap_or_default()
+}
+
 #[async_trait]
 impl LockoutStore for PgLockoutStore {
-    #[tracing::instrument(skip(self), fields(%user_id))]
-    async fn get_lockout_state(&self, user_id: Uuid) -> Result<LockoutState, Error> {
+    #[tracing::instrument(skip(self))]
+    async fn get_lockout_state(&self, key: LockoutKey) -> Result<LockoutState, Error> {
         let row = sqlx::query(
             "SELECT failed_attempts, last_failed_at, locked_until, temporary_lockouts, \
                 second_factor_failures, permanent \
-             FROM hekatekey_login_lockouts WHERE user_id = $1",
+             FROM hekatekey_login_lockouts \
+             WHERE user_id = $1 \
+               AND COALESCE(org_id, '00000000-0000-0000-0000-000000000000') = $2",
         )
-        .bind(user_id)
+        .bind(key.user_id)
+        .bind(org(key))
         .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?;
@@ -66,35 +75,40 @@ impl LockoutStore for PgLockoutStore {
         }
     }
 
-    /// Read-compute-write inside one transaction holding the user's row
-    /// lock (`SELECT ... FOR UPDATE`), so concurrent failures for the same
-    /// user serialize: each one sees the previous one's write. The row is
+    /// Read-compute-write inside one transaction holding the row's lock
+    /// (`SELECT ... FOR UPDATE`), so concurrent failures for the same
+    /// key serialize: each one sees the previous one's write. The row is
     /// created first (`ON CONFLICT DO NOTHING`) so there is always a row to
     /// lock — without it, two first-ever failures would both see "no row"
     /// and both write a count of 1.
-    #[tracing::instrument(skip(self, policy), fields(%user_id))]
+    #[tracing::instrument(skip(self, policy))]
     async fn record_failed_attempt(
         &self,
-        user_id: Uuid,
+        key: LockoutKey,
         policy: &LockoutPolicy,
         factor: FailedFactor,
         now: DateTime<Utc>,
     ) -> Result<FailureOutcome, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         sqlx::query(
-            "INSERT INTO hekatekey_login_lockouts (user_id) VALUES ($1) \
-             ON CONFLICT (user_id) DO NOTHING",
+            "INSERT INTO hekatekey_login_lockouts (user_id, org_id) VALUES ($1, $2) \
+             ON CONFLICT DO NOTHING",
         )
-        .bind(user_id)
+        .bind(key.user_id)
+        .bind(key.org_id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
         let row = sqlx::query(
             "SELECT failed_attempts, last_failed_at, locked_until, temporary_lockouts, \
                 second_factor_failures, permanent \
-             FROM hekatekey_login_lockouts WHERE user_id = $1 FOR UPDATE",
+             FROM hekatekey_login_lockouts \
+             WHERE user_id = $1 \
+               AND COALESCE(org_id, '00000000-0000-0000-0000-000000000000') = $2 \
+             FOR UPDATE",
         )
-        .bind(user_id)
+        .bind(key.user_id)
+        .bind(org(key))
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
@@ -102,12 +116,14 @@ impl LockoutStore for PgLockoutStore {
         let outcome = register_failure(&current, policy, factor, now);
         sqlx::query(
             "UPDATE hekatekey_login_lockouts \
-             SET failed_attempts = $2, last_failed_at = $3, locked_until = $4, \
-                 temporary_lockouts = $5, second_factor_failures = $6, permanent = $7, \
+             SET failed_attempts = $3, last_failed_at = $4, locked_until = $5, \
+                 temporary_lockouts = $6, second_factor_failures = $7, permanent = $8, \
                  updated_at = now() \
-             WHERE user_id = $1",
+             WHERE user_id = $1 \
+               AND COALESCE(org_id, '00000000-0000-0000-0000-000000000000') = $2",
         )
-        .bind(user_id)
+        .bind(key.user_id)
+        .bind(org(key))
         .bind(stored(outcome.state.failed_attempts))
         .bind(outcome.state.last_failed_at)
         .bind(outcome.state.locked_until)
@@ -121,13 +137,44 @@ impl LockoutStore for PgLockoutStore {
         Ok(outcome)
     }
 
-    #[tracing::instrument(skip(self), fields(%user_id))]
-    async fn clear(&self, user_id: Uuid) -> Result<(), Error> {
-        sqlx::query("DELETE FROM hekatekey_login_lockouts WHERE user_id = $1")
-            .bind(user_id)
+    #[tracing::instrument(skip(self))]
+    async fn clear(&self, key: LockoutKey, what: Cleared) -> Result<(), Error> {
+        let sql = match what {
+            Cleared::Everything => {
+                "DELETE FROM hekatekey_login_lockouts \
+                 WHERE user_id = $1 \
+                   AND COALESCE(org_id, '00000000-0000-0000-0000-000000000000') = $2"
+            }
+            Cleared::Password => {
+                "UPDATE hekatekey_login_lockouts \
+                 SET failed_attempts = 0, last_failed_at = NULL, locked_until = NULL, \
+                     temporary_lockouts = 0, updated_at = now() \
+                 WHERE user_id = $1 \
+                   AND COALESCE(org_id, '00000000-0000-0000-0000-000000000000') = $2 \
+                   AND NOT permanent"
+            }
+        };
+        sqlx::query(sql)
+            .bind(key.user_id)
+            .bind(org(key))
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id))]
+    async fn clear_password_failures(&self, user_id: Uuid) -> Result<(), Error> {
+        sqlx::query(
+            "UPDATE hekatekey_login_lockouts \
+             SET failed_attempts = 0, last_failed_at = NULL, locked_until = NULL, \
+                 temporary_lockouts = 0, updated_at = now() \
+             WHERE user_id = $1 AND NOT permanent",
+        )
+        .bind(user_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
         Ok(())
     }
 }

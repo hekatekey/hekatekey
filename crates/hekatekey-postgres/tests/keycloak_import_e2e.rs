@@ -410,6 +410,7 @@ async fn re_import_is_idempotent_and_keeps_changed_passwords() {
         .set_password_hash(
             carol.user_id,
             &hash_password("carol's new password").unwrap(),
+            0,
         )
         .await
         .unwrap();
@@ -515,6 +516,7 @@ async fn an_existing_account_joins_without_its_password_being_replaced() {
         .set_password_hash(
             existing.user_id,
             &hash_password("hekatekey password").unwrap(),
+            0,
         )
         .await
         .unwrap();
@@ -644,6 +646,7 @@ async fn an_import_leaves_a_member_who_only_has_the_same_name() {
         role: None,
         active: None,
         password_hash: None,
+        keep_passwords: 0,
         account_email: AccountEmail::Set(Some(email.into())),
         account_display_name: None,
     };

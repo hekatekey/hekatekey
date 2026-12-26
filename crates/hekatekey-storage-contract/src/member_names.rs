@@ -17,6 +17,7 @@ fn named(user_name: &str, email: Option<&str>) -> UserWrite {
         role: None,
         active: None,
         password_hash: None,
+        keep_passwords: 0,
         account_email: AccountEmail::Set(email.map(str::to_string)),
         account_display_name: None,
     }
@@ -168,4 +169,49 @@ pub async fn an_account_shared_with_another_organization_keeps_its_email(stores:
     assert_eq!(email().await, new());
     update("ada", AccountEmail::Require(None)).await.unwrap();
     assert_eq!(email().await, None);
+}
+
+pub async fn a_password_only_its_organization_may_set_is_replaced_with_its_history(
+    stores: &Stores,
+) {
+    let acme = organization(stores, "Acme").await;
+    let ada = create(stores, acme, "ada", Some("ada@acme.test")).await;
+    let may = |org| stores.scim.may_set_password(org, ada);
+    assert!(may(acme).await.unwrap());
+
+    let set = |org, hash: &'static str| async move {
+        let record = stores.scim.get_user(org, "default", ada).await;
+        let revision = record.unwrap().unwrap().revision;
+        let write = UserWrite {
+            password_hash: Some(hash.into()),
+            keep_passwords: 2,
+            ..named("ada", Some("ada@acme.test"))
+        };
+        stores.scim.update_user(org, ada, revision, &write).await
+    };
+    let kept = || async {
+        let kept = stores.credentials.previous_passwords(ada).await.unwrap();
+        let hashes: Vec<String> = kept.into_iter().map(|p| p.password_hash).collect();
+        hashes
+    };
+    for hash in ["one", "two"] {
+        assert!(set(acme, hash).await.unwrap().password_changed);
+    }
+    assert_eq!(kept().await, ["one"]);
+
+    // Once another organization relies on the account, a refused write
+    // leaves the password and its history as they were.
+    let globex = organization(stores, "Globex").await;
+    let join = stores
+        .orgs
+        .add_member(globex, ada, Role::Member, MemberStatus::Active);
+    join.await.unwrap();
+    for org in [acme, globex] {
+        assert!(!may(org).await.unwrap());
+        let refused = set(org, "three").await;
+        assert!(matches!(refused, Err(ScimStoreError::Mutability(_))));
+    }
+    assert_eq!(kept().await, ["one"]);
+    let current = stores.credentials.get_password_hash(ada).await.unwrap();
+    assert_eq!(current, "two");
 }

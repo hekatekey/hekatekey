@@ -66,6 +66,7 @@ async fn open_member_names() -> Option<(MemberNameStores, TestDb)> {
     let stores = MemberNameStores {
         orgs: storage.orgs,
         scim: storage.scim,
+        credentials: storage.credentials,
     };
     Some((stores, db))
 }

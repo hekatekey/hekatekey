@@ -32,7 +32,17 @@ ALTER TABLE hekatekey_login_lockouts
 ALTER TABLE hekatekey_login_lockouts
     ADD COLUMN IF NOT EXISTS second_factor_failures INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE hekatekey_login_lockouts
-    ADD COLUMN IF NOT EXISTS permanent BOOLEAN NOT NULL DEFAULT false
+    ADD COLUMN IF NOT EXISTS permanent BOOLEAN NOT NULL DEFAULT false;
+-- One count for the deployment (no organization) and one for each
+-- organization with a policy of its own.
+ALTER TABLE hekatekey_login_lockouts
+    ADD COLUMN IF NOT EXISTS org_id UUID
+        REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE;
+ALTER TABLE hekatekey_login_lockouts
+    DROP CONSTRAINT IF EXISTS hekatekey_login_lockouts_pkey;
+CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_login_lockouts_key
+    ON hekatekey_login_lockouts
+        (user_id, COALESCE(org_id, '00000000-0000-0000-0000-000000000000'))
 "#;
 
 pub struct PgCredentialStore {
@@ -45,6 +55,49 @@ impl PgCredentialStore {
     }
 }
 
+/// Set the password, and keep the one it replaces among the `keep` previous.
+pub(crate) async fn replace_password(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: Uuid,
+    password_hash: &str,
+    keep: usize,
+) -> Result<(), sqlx::Error> {
+    // Two changes at once: the second retires what the first one set.
+    sqlx::query("SELECT 1 FROM hekatekey_credentials WHERE user_id = $1 FOR UPDATE")
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO hekatekey_previous_passwords (user_id, password_hash, set_at) \
+         SELECT user_id, password_hash, updated_at FROM hekatekey_credentials \
+         WHERE user_id = $1 AND $2 > 0",
+    )
+    .bind(user_id)
+    .bind(i64::try_from(keep).unwrap_or(i64::MAX))
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM hekatekey_previous_passwords WHERE user_id = $1 AND seq NOT IN (\
+            SELECT seq FROM hekatekey_previous_passwords WHERE user_id = $1 \
+            ORDER BY seq DESC LIMIT $2)",
+    )
+    .bind(user_id)
+    .bind(i64::try_from(keep).unwrap_or(i64::MAX))
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO hekatekey_credentials (user_id, password_hash) \
+         VALUES ($1, $2) \
+         ON CONFLICT (user_id) DO UPDATE \
+            SET password_hash = EXCLUDED.password_hash, updated_at = now()",
+    )
+    .bind(user_id)
+    .bind(password_hash)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 fn db_err(e: sqlx::Error) -> Error {
     Error::Database(e.to_string())
 }
@@ -52,19 +105,17 @@ fn db_err(e: sqlx::Error) -> Error {
 #[async_trait]
 impl CredentialStore for PgCredentialStore {
     #[tracing::instrument(skip(self, password_hash), fields(%user_id))]
-    async fn set_password_hash(&self, user_id: Uuid, password_hash: &str) -> Result<(), Error> {
-        sqlx::query(
-            "INSERT INTO hekatekey_credentials (user_id, password_hash) \
-             VALUES ($1, $2) \
-             ON CONFLICT (user_id) DO UPDATE \
-                SET password_hash = EXCLUDED.password_hash, updated_at = now()",
-        )
-        .bind(user_id)
-        .bind(password_hash)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
-        Ok(())
+    async fn set_password_hash(
+        &self,
+        user_id: Uuid,
+        password_hash: &str,
+        keep: usize,
+    ) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        replace_password(&mut tx, user_id, password_hash, keep)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)
     }
 
     #[tracing::instrument(skip(self, current, rehashed), fields(%user_id))]
@@ -117,31 +168,6 @@ impl CredentialStore for PgCredentialStore {
             .fetch_optional(&self.pool)
             .await
             .map_err(db_err)
-    }
-
-    #[tracing::instrument(skip(self), fields(%user_id))]
-    async fn retire_password(&self, user_id: Uuid, keep: usize) -> Result<(), Error> {
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
-        sqlx::query(
-            "INSERT INTO hekatekey_previous_passwords (user_id, password_hash, set_at) \
-             SELECT user_id, password_hash, updated_at FROM hekatekey_credentials \
-             WHERE user_id = $1",
-        )
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        sqlx::query(
-            "DELETE FROM hekatekey_previous_passwords WHERE user_id = $1 AND seq NOT IN (\
-                SELECT seq FROM hekatekey_previous_passwords WHERE user_id = $1 \
-                ORDER BY seq DESC LIMIT $2)",
-        )
-        .bind(user_id)
-        .bind(i64::try_from(keep).unwrap_or(i64::MAX))
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)
     }
 
     #[tracing::instrument(skip(self), fields(%user_id))]

@@ -79,6 +79,7 @@ fn write(user_name: &str, email: &str) -> UserWrite {
         role: None,
         active: None,
         password_hash: None,
+        keep_passwords: 0,
         account_email: AccountEmail::Set(Some(email.into())),
         account_display_name: None,
     }

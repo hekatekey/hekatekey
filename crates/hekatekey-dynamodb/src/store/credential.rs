@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::{lost_race, user_key, user_pk, MAX_RACES};
 use crate::item::{Item, REVISION};
 use crate::key::Key;
-use crate::tx::{backoff, Expr, Tx};
+use crate::tx::{backoff, Expr, Tx, TxError};
 
 store! {
     /// Password hashes, in an item of their own.
@@ -23,6 +23,13 @@ pub(crate) fn credential_item(user_id: Uuid, password_hash: &str) -> Item {
     Item::new(credential_key(user_id), "credential")
         .with("password_hash", password_hash)
         .with("set_at", Utc::now())
+}
+
+/// When a password was set; the epoch for an item from before that was kept.
+fn set_at(credential: &Item) -> Result<DateTime<Utc>, Error> {
+    Ok(credential
+        .opt_time("set_at")?
+        .unwrap_or(DateTime::UNIX_EPOCH))
 }
 
 fn previous_key(user_id: Uuid) -> Key {
@@ -40,14 +47,53 @@ fn previous(item: Option<&Item>) -> Result<Vec<Value>, Error> {
 
 #[async_trait]
 impl CredentialStore for DynamoCredentialStore {
-    async fn set_password_hash(&self, user_id: Uuid, password_hash: &str) -> Result<(), Error> {
-        let mut tx = Tx::new();
-        tx.check(&self.table, user_key(user_id), Expr::exists());
-        tx.put(&self.table, credential_item(user_id, password_hash), None);
-        self.table
-            .commit(tx)
-            .await
-            .map_err(|e| e.unexpected("the user does not exist"))
+    async fn set_password_hash(
+        &self,
+        user_id: Uuid,
+        password_hash: &str,
+        keep: usize,
+    ) -> Result<(), Error> {
+        for attempt in 0..MAX_RACES {
+            let current = self.table.get(credential_key(user_id)).await?;
+            let stored = self.table.get(previous_key(user_id)).await?;
+            let mut tx = Tx::new();
+            let user = tx.check(&self.table, user_key(user_id), Expr::exists());
+            let unchanged = match &current {
+                Some(item) => Expr::new("password_hash = :current")
+                    .value(":current", item.str("password_hash")?),
+                None => Expr::absent(),
+            };
+            let item = credential_item(user_id, password_hash);
+            tx.put(&self.table, item, Some(unchanged));
+
+            let mut passwords = previous(stored.as_ref())?;
+            if let Some(current) = &current {
+                let retired = json!({
+                    "hash": current.str("password_hash")?, "setAt": set_at(current)?,
+                });
+                passwords.insert(0, retired);
+            }
+            passwords.truncate(keep);
+            if stored.is_some() || !passwords.is_empty() {
+                let (condition, revision) = match &stored {
+                    Some(item) => (Expr::at_revision(item.revision()?), item.revision()? + 1),
+                    None => (Expr::absent(), 1),
+                };
+                let item = Item::new(previous_key(user_id), "previous_passwords")
+                    .with(REVISION, revision)
+                    .with("passwords", &Value::Array(passwords));
+                tx.put(&self.table, item, Some(condition));
+            }
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                Err(e) if e.failed_at(user) => {
+                    return Err(e.unexpected("the user does not exist"));
+                }
+                Err(TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("setting a password")),
+            }
+        }
+        Err(lost_race("password"))
     }
 
     async fn rehash_password(
@@ -76,33 +122,7 @@ impl CredentialStore for DynamoCredentialStore {
 
     async fn password_set_at(&self, user_id: Uuid) -> Result<Option<DateTime<Utc>>, Error> {
         let found = self.table.get(credential_key(user_id)).await?;
-        found.map_or(Ok(None), |item| item.opt_time("set_at"))
-    }
-
-    async fn retire_password(&self, user_id: Uuid, keep: usize) -> Result<(), Error> {
-        let Some(current) = self.table.get(credential_key(user_id)).await? else {
-            return Ok(());
-        };
-        let set_at = current.opt_time("set_at")?.unwrap_or_else(Utc::now);
-        let retired = json!({ "hash": current.str("password_hash")?, "setAt": set_at });
-        for attempt in 0..MAX_RACES {
-            let stored = self.table.get(previous_key(user_id)).await?;
-            let mut passwords = previous(stored.as_ref())?;
-            passwords.insert(0, retired.clone());
-            passwords.truncate(keep);
-            let (condition, revision) = match &stored {
-                Some(item) => (Expr::at_revision(item.revision()?), item.revision()? + 1),
-                None => (Expr::absent(), 1),
-            };
-            let item = Item::new(previous_key(user_id), "previous_passwords")
-                .with(REVISION, revision)
-                .with("passwords", &Value::Array(passwords));
-            if self.table.put(item, Some(condition)).await? {
-                return Ok(());
-            }
-            backoff(attempt).await;
-        }
-        Err(lost_race("previous passwords"))
+        found.as_ref().map(set_at).transpose()
     }
 
     async fn previous_passwords(&self, user_id: Uuid) -> Result<Vec<PreviousPassword>, Error> {
