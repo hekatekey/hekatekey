@@ -27,6 +27,7 @@ mod saml_key;
 pub(crate) mod settings;
 pub(crate) mod signing_key;
 mod ui;
+pub(crate) mod webauthn;
 
 use chrono::{DateTime, Duration, Utc};
 use futures_util::future::try_join;
@@ -66,6 +67,7 @@ pub use saml::MongoSamlStore;
 pub use settings::MongoSettingsStore;
 pub use signing_key::MongoSigningKeyStore;
 pub use ui::MongoUiStore;
+pub use webauthn::MongoWebAuthnStore;
 
 /// Read what decides who may do what in an organization, with a block like that
 /// of [`transaction!`](crate::transaction). All of it is from one moment, and
@@ -161,6 +163,8 @@ pub(crate) const BROKER_STATES: &str = "broker_auth_states";
 pub(crate) const BROKER_LINKS: &str = "broker_federated_identities";
 pub(crate) const SAML_LINKS: &str = "saml_federated_identities";
 pub(crate) const FEDERATED_IDENTITIES: &str = "federated_identities";
+pub(crate) const WEBAUTHN_CREDENTIALS: &str = "webauthn_credentials";
+pub(crate) const WEBAUTHN_CHALLENGES: &str = "webauthn_challenges";
 
 /// How long a code or a request is kept after it expired: one presented late is
 /// then still answered as expired, denied or used, and not as unknown.

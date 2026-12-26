@@ -11,6 +11,7 @@ use hekatekey_storage_contract::configuration::ConfigurationStores;
 use hekatekey_storage_contract::installation::InstallationStores;
 use hekatekey_storage_contract::pages::PagesStores;
 use hekatekey_storage_contract::saml::SamlStores;
+use hekatekey_storage_contract::webauthn::WebAuthnStores;
 use hekatekey_storage_contract::Stores;
 
 struct Guard(TestDb);
@@ -186,6 +187,16 @@ async fn open_saml() -> Option<(SamlStores, Guard)> {
 }
 
 hekatekey_storage_contract::saml_contract!(open_saml);
+async fn open_webauthn() -> Option<(WebAuthnStores, Guard)> {
+    let test = migrated().await?;
+    let stores = WebAuthnStores {
+        orgs: Arc::new(MongoOrganizationStore::new(test.db.clone())),
+        webauthn: Arc::new(MongoWebAuthnStore::new(test.db.clone())),
+    };
+    Some((stores, Guard(test)))
+}
+
+hekatekey_storage_contract::webauthn_contract!(open_webauthn);
 hekatekey_storage_contract::broker_contract!(open_broker);
 hekatekey_storage_contract::installation_contract!(open_installation);
 hekatekey_storage_contract::pages_contract!(open_pages);

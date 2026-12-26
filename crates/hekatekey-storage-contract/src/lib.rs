@@ -50,6 +50,7 @@ pub mod password_reset;
 pub mod provision;
 pub mod saml;
 pub mod tokens;
+pub mod webauthn;
 
 /// The stores the scenarios use, all of one backend.
 #[derive(Clone)]
@@ -312,6 +313,20 @@ macro_rules! saml_contract {
             saml::a_link_goes_with_its_provider,
             saml::an_alias_is_one_providers,
             saml::a_saml_request_is_answered_once_for_its_interaction,
+        }
+    };
+}
+
+/// [`identity_contract!`] for passkeys; `$open` returns
+/// [`WebAuthnStores`](webauthn::WebAuthnStores).
+#[macro_export]
+macro_rules! webauthn_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            webauthn::a_passkey_is_one_accounts,
+            webauthn::of_registrations_at_once_one_has_the_passkey,
+            webauthn::a_passkeys_counter_only_advances,
+            webauthn::a_webauthn_challenge_is_answered_once,
         }
     };
 }

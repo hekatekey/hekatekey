@@ -104,7 +104,7 @@ account that has none, simply has no document, so no partial index is needed.
 | Members | user name per organization, one for SCIM and Keycloak |
 | Client names | per organization, one kind for OAuth client ids, Keycloak client ids and SAML entity ids |
 | Identity providers | alias per organization, one kind for OpenID Connect and SAML; one default provider per organization |
-| Credentials found by hash | WebAuthn challenge, SCIM token, registration token |
+| Credentials found by hash | SCIM token, registration token |
 | WebAuthn | credential id |
 | Grants | device user code; CIBA approval id |
 | SAML clients | name in the URL of an IdP-initiated sign-in, per organization |
@@ -128,7 +128,7 @@ its client, so that a rotation replaces it. A stylesheet, by scope, and a
 template, by scope and page, have one document that says which version is active
 and which is the last: so one is active at most, and each number is given once.
 
-An invitation, a password reset, an MFA challenge, an initial access token, an authorization code, a pushed request,
+An invitation, a password reset, an MFA challenge, a WebAuthn challenge, an initial access token, an authorization code, a pushed request,
 a device authorization and a CIBA request have the hash of their token, which
 never changes, so one read finds them. A password reset has no unique value for
 "one pending": the transaction that creates one increments `rev` on the account
@@ -320,6 +320,9 @@ not given the organization, and read it first. A write in bulk, such as a SCIM
 request with many members, changes it once.
 
 Platform administrators are one document per account, read with `linearizable`.
+
+The passkeys of an account are listed the same way, with a `passkeys_rev` on the
+account: whether it has one decides what a sign-in asks for.
 
 ### Caches in the server
 

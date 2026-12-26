@@ -769,7 +769,9 @@ impl BrokerTokenStore for MongoBrokerTokenStore {
             // Again, by name: this gives a token away.
             let name = found.text("_id")?;
             let link: Option<Document> = self.db.authorizing_read(BROKER_LINKS, name).await?;
-            let Some(link) = link else { continue };
+            let Some(link) = live(&self.db, link).await? else {
+                continue;
+            };
             let Some(token) = token_of(&link)? else {
                 continue;
             };
