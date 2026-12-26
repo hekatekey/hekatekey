@@ -199,9 +199,11 @@ again and sees the first one's result.
 | Advisory lock for migrations and pruning | a lease with an owner and an expiry |
 | `FOR UPDATE SKIP LOCKED` (outbox, deliveries, logouts) | a lease taken with `findOneAndUpdate` |
 
-The rule of the last owner is not in the table. The server counts the owners and
-then changes one, in two calls, on every backend. It moves into the storage
-contract first; here it will be `rev` of the organization.
+The rule of the last owner is checked in the transaction that ends or lowers an
+ownership. It reads all owners and changes one, and conflicts with every other
+such change through `authz_rev`. Suspending a member has to do the same, also
+when their account is disabled: enabling an account does not touch the
+organization.
 
 A lease does not stop a slow owner whose lease ran out, so migrations are
 idempotent, pruning only deletes what is expired, and a delivery may be sent

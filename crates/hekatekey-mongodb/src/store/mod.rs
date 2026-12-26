@@ -4,6 +4,7 @@ mod audit;
 mod group;
 mod lockout;
 pub(crate) mod org;
+mod owners;
 mod rate_limit;
 
 use hekatekey_core::Error;

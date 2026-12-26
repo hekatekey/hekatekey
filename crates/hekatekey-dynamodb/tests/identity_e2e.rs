@@ -5,14 +5,20 @@
 mod support;
 
 use std::collections::BTreeSet;
+use std::sync::{mpsc, Mutex};
 
+use aws_sdk_dynamodb::config::interceptors::BeforeSerializationInterceptorContextRef;
+use aws_sdk_dynamodb::config::{ConfigBag, Intercept};
+use aws_sdk_dynamodb::error::BoxError;
+use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsInput;
 use chrono::{DateTime, Duration, Utc};
 use futures_util::{stream, StreamExt};
 use hekatekey_dynamodb::tx::Expr;
-use hekatekey_dynamodb::{work, Item, Key, Table};
+use hekatekey_dynamodb::{work, Client, Item, Key, Table};
 use hekatekey_identity::audit::{AuditEventType, AuditQuery, NewAuditEvent};
 use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::rules::OrgRuleViolation;
 use hekatekey_identity::session::SessionLimits;
 use hekatekey_storage_contract::Stores;
 use support::{drop_table, stores, test_table};
@@ -581,5 +587,67 @@ async fn many_people_sign_in_to_one_organization_at_once() {
     }
     let active = stores.admin.list_active_sessions_for_org(acme, None).await;
     assert_eq!(active.unwrap().len(), 40);
+    drop_table(table).await;
+}
+
+/// Stops before the first transaction: says so, and goes on when told.
+#[derive(Debug)]
+struct Pause(Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>);
+
+impl Intercept for Pause {
+    fn name(&self) -> &'static str {
+        "Pause"
+    }
+
+    fn read_before_execution(
+        &self,
+        context: &BeforeSerializationInterceptorContextRef<'_>,
+        _: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let input = context.input();
+        if input.downcast_ref::<TransactWriteItemsInput>().is_some() {
+            if let Some((reached, go_on)) = self.0.lock().unwrap().take() {
+                reached.send(())?;
+                tokio::task::block_in_place(|| go_on.recv())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An owner with a disabled account is being suspended. Before it is
+/// written, the account is enabled and the only other owner leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_owner_enabled_meanwhile_is_not_suspended_as_the_last() {
+    let Some(table) = test_table().await else {
+        return;
+    };
+    let stores_now = stores(&table);
+    let org = org(&stores_now).await;
+    let (back, other) = (person(&stores_now, 0).await, person(&stores_now, 1).await);
+    for owner in [back, other] {
+        let (role, active) = (Role::Owner, MemberStatus::Active);
+        let added = stores_now.orgs.add_member(org, owner, role, active);
+        added.await.unwrap();
+    }
+    let disable = |on| stores_now.admin.set_user_disabled(back, on);
+    disable(true).await.unwrap();
+
+    let ((reached, is_reached), (go, go_on)) = (mpsc::channel(), mpsc::channel());
+    let pause = Pause(Mutex::new(Some((reached, go_on))));
+    let config = table.client().config().to_builder().interceptor(pause);
+    let slow = Table::new(Client::from_conf(config.build()), table.name());
+    let slow = stores(&slow).admin;
+    let suspended = tokio::spawn(async move { slow.set_member_suspended(org, back, true).await });
+    tokio::task::block_in_place(|| is_reached.recv()).unwrap();
+    disable(false).await.unwrap();
+    stores_now.orgs.remove_member(org, other).await.unwrap();
+    go.send(()).unwrap();
+
+    let refused = suspended.await.unwrap().unwrap_err();
+    let last = Some(OrgRuleViolation::LastActiveOwner);
+    assert_eq!(OrgRuleViolation::of(&refused), last);
+    let kept = stores_now.admin.get_member_record(org, back).await.unwrap();
+    assert!(kept.standing().is_usable_owner());
     drop_table(table).await;
 }

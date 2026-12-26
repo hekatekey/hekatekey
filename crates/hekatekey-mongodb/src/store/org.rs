@@ -13,12 +13,13 @@ use hekatekey_identity::org_store::{
     OrganizationStore, User,
 };
 use hekatekey_identity::role::{normalize_role, MemberStatus, Role};
+use hekatekey_identity::rules::{validate_transfer_ownership, MemberStanding};
 use hekatekey_identity::scim::precis::user_name_key;
 use mongodb::bson::{doc, Document};
 use mongodb::options::ReturnDocument;
 use uuid::Uuid;
 
-use super::{of_one_moment, GROUP_MEMBERS, MEMBERSHIPS, ORGANIZATIONS, USERS};
+use super::{of_one_moment, owners, GROUP_MEMBERS, MEMBERSHIPS, ORGANIZATIONS, USERS};
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -49,7 +50,7 @@ fn user_from(document: &Document) -> Result<User, Error> {
     })
 }
 
-fn membership_from(document: &Document) -> Result<Membership, Error> {
+pub(super) fn membership_from(document: &Document) -> Result<Membership, Error> {
     let status = match document.text("status")?.as_str() {
         "pending" => MemberStatus::Pending,
         "active" => MemberStatus::Active,
@@ -81,7 +82,7 @@ fn no_user(user_id: Uuid) -> Error {
     Error::not_found("User", user_id.to_string())
 }
 
-fn no_member(org_id: Uuid, user_id: Uuid) -> Error {
+pub(super) fn no_member(org_id: Uuid, user_id: Uuid) -> Error {
     Error::not_found("Membership", format!("{org_id}/{user_id}"))
 }
 
@@ -284,6 +285,12 @@ async fn create_member(
     Ok(membership)
 }
 
+async fn write_role(tx: &mut Tx, org_id: Uuid, user_id: Uuid, role: Role) -> Result<(), TxError> {
+    let changed = doc! { "$set": { "role": role.as_str() }, "$inc": { "rev": 1_i64 } };
+    let id = member_id(org_id, user_id);
+    tx.update(MEMBERSHIPS, id, changed).await.map(|_| ())
+}
+
 /// End a membership, and the account with it when nobody could sign in to it
 /// any more: it has no email and no other organization. The caller has called
 /// [`authorization_changed`], unless the organization is already deleted.
@@ -391,7 +398,15 @@ impl MongoOrganizationStore {
             let found = tx.find(MEMBERSHIPS, doc! { "_id": &id }).await?;
             let mut member = membership_from(&found.ok_or_else(|| no_member(org_id, user_id))?)?;
             change(&mut member);
+            let next = |now| {
+                Some(MemberStanding {
+                    role: member.role,
+                    status: member.status,
+                    ..now
+                })
+            };
             authorization_changed(tx, org_id).await?;
+            owners::check_change(tx, org_id, user_id, next).await?;
             let changed = doc! {
                 "$set": {
                     "role": member.role.as_str(),
@@ -509,11 +524,8 @@ impl OrganizationStore for MongoOrganizationStore {
     #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
     async fn remove_member(&self, org_id: Uuid, user_id: Uuid) -> Result<(), Error> {
         let account = transaction!(&self.db, |tx| {
-            let id = member_id(org_id, user_id);
-            if tx.find(MEMBERSHIPS, doc! { "_id": id }).await?.is_none() {
-                return Err(no_member(org_id, user_id).into());
-            }
             authorization_changed(tx, org_id).await?;
+            owners::check_change(tx, org_id, user_id, |_| None).await?;
             end_membership(tx, org_id, user_id).await
         })?;
         if let Some(account) = account {
@@ -551,6 +563,26 @@ impl OrganizationStore for MongoOrganizationStore {
         .await
     }
 
+    #[tracing::instrument(skip(self), fields(%org_id, %from, %to))]
+    async fn transfer_ownership(&self, org_id: Uuid, from: Uuid, to: Uuid) -> Result<(), Error> {
+        transaction!(&self.db, |tx| {
+            authorization_changed(tx, org_id).await?;
+            let owner = owners::standing(tx, org_id, from).await?;
+            let heir = owners::standing(tx, org_id, to).await?;
+            validate_transfer_ownership((from, owner.role), (to, heir)).map_err(Error::from)?;
+            // The new owner first: the rule then counts them.
+            write_role(tx, org_id, to, Role::Owner).await?;
+            let next = |now| {
+                Some(MemberStanding {
+                    role: Role::Admin,
+                    ..now
+                })
+            };
+            owners::check_change(tx, org_id, from, next).await?;
+            write_role(tx, org_id, from, Role::Admin).await
+        })
+    }
+
     #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
     async fn get_membership(&self, org_id: Uuid, user_id: Uuid) -> Result<Membership, Error> {
         // Memberships go after their organization, so both have to be there.
@@ -575,19 +607,6 @@ impl OrganizationStore for MongoOrganizationStore {
         let mut members = members?;
         members.sort_by_key(|member| (member.invited_at, member.user_id));
         Ok(members)
-    }
-
-    #[tracing::instrument(skip(self), fields(%org_id))]
-    async fn count_active_owners(&self, org_id: Uuid) -> Result<u32, Error> {
-        let owners = doc! {
-            "org_id": uuid(org_id),
-            "role": Role::Owner.as_str(),
-            "status": MemberStatus::Active.as_str(),
-        };
-        let owners = of_one_moment!(&self.db, org_id, |tx| {
-            tx.count(MEMBERSHIPS, owners.clone()).await
-        })?;
-        Ok(u32::try_from(owners.unwrap_or(0)).unwrap_or(u32::MAX))
     }
 
     #[tracing::instrument(skip(self), fields(%user_id))]

@@ -174,6 +174,15 @@ async fn member(stores: &Stores, org: Uuid, email: &str, role: Role, status: Mem
     user
 }
 
+/// The owners who accepted, able to act or not.
+async fn active_owners(stores: &Stores, org: Uuid) -> Vec<Uuid> {
+    let members = stores.orgs.list_members(org).await.unwrap();
+    let owners = members
+        .iter()
+        .filter(|member| member.role == Role::Owner && member.status == MemberStatus::Active);
+    owners.map(|owner| owner.user_id).collect()
+}
+
 /// The owners who can act.
 async fn usable_owners(stores: &Stores, org: Uuid) -> Vec<Uuid> {
     let mut owners = Vec::new();
@@ -200,9 +209,8 @@ pub async fn the_last_owner_is_neither_removed_nor_demoted(stores: &Stores) {
     last_owner(orgs.remove_member(org, owner).await);
     last_owner(orgs.change_member_role(org, owner, Role::Admin).await);
     last_owner(orgs.set_member_status(org, owner, pending).await);
-    last_owner(stores.admin.set_member_suspended(org, owner, true).await);
     assert_eq!(orgs.get_membership(org, owner).await.unwrap(), before);
-    assert_eq!(usable_owners(stores, org).await, [owner]);
+    assert_eq!(active_owners(stores, org).await, [owner]);
     // Owner again, or active again, is no loss.
     let again = orgs.change_member_role(org, owner, Role::Owner).await;
     assert_eq!(again.unwrap(), before);
@@ -217,7 +225,7 @@ pub async fn the_last_owner_is_neither_removed_nor_demoted(stores: &Stores) {
         .unwrap();
     let demoted = orgs.change_member_role(org, invited, Role::Member).await;
     assert_eq!(demoted.unwrap().role, Role::Member);
-    assert_eq!(usable_owners(stores, org).await, [admin]);
+    assert_eq!(active_owners(stores, org).await, [admin]);
     let nobody = orgs.remove_member(org, Uuid::now_v7()).await.unwrap_err();
     assert_eq!(nobody.status_code(), 404);
 }
@@ -225,6 +233,15 @@ pub async fn the_last_owner_is_neither_removed_nor_demoted(stores: &Stores) {
 /// Every owner goes at the same time, each in another way: one is refused,
 /// and stays.
 pub async fn owners_going_at_once_leave_one(stores: &Stores) {
+    everybody_goes(stores, false).await;
+}
+
+/// The same when some are suspended.
+pub async fn owners_suspended_at_once_leave_one(stores: &Stores) {
+    everybody_goes(stores, true).await;
+}
+
+async fn everybody_goes(stores: &Stores, suspending: bool) {
     for round in 0..4 {
         let emails: Vec<String> = (0..6).map(|n| format!("o{n}@r{round}.test")).collect();
         let (org, owners) = owned(stores, "Everybody Out", &emails).await;
@@ -237,7 +254,12 @@ pub async fn owners_going_at_once_leave_one(stores: &Stores) {
                         let demoted = stores.orgs.change_member_role(org, owner, Role::Admin);
                         demoted.await.map(|_| ())
                     }
-                    _ => stores.admin.set_member_suspended(org, owner, true).await,
+                    _ if suspending => stores.admin.set_member_suspended(org, owner, true).await,
+                    _ => {
+                        let pending = MemberStatus::Pending;
+                        let undone = stores.orgs.set_member_status(org, owner, pending);
+                        undone.await.map(|_| ())
+                    }
                 }
             })
         });
@@ -249,7 +271,11 @@ pub async fn owners_going_at_once_leave_one(stores: &Stores) {
             }
         }
         assert_eq!(stayed.len(), 1);
-        assert_eq!(usable_owners(stores, org).await, stayed);
+        if suspending {
+            assert_eq!(usable_owners(stores, org).await, stayed);
+        } else {
+            assert_eq!(active_owners(stores, org).await, stayed);
+        }
     }
 }
 
@@ -318,7 +344,7 @@ pub async fn ownership_goes_to_one_who_is_still_there(stores: &Stores) {
             [false, true] => heirs[1],
             _ => panic!("round {round}: {transferred:?}"),
         };
-        assert_eq!(usable_owners(stores, org).await, [heir]);
+        assert_eq!(active_owners(stores, org).await, [heir]);
         assert_eq!(removed, heir == heirs[1]);
         let was = stores.orgs.get_membership(org, owners[0]).await.unwrap();
         assert_eq!(was.role, Role::Admin);
@@ -364,58 +390,70 @@ pub async fn invite_lifecycle_guards(stores: &Stores) {
     assert!(rules::validate_resend_invite(accepted.status).is_err());
 }
 
-/// Only an owner hands over, and only to another active member who can act,
-/// also when somebody else still could.
+/// Only an owner hands over, and only to another member who accepted.
 pub async fn ownership_goes_from_an_owner_to_an_active_member(stores: &Stores) {
+    use rules::OrgRuleViolation as V;
     let (orgs, active) = (&stores.orgs, MemberStatus::Active);
     let (org, owners) = owned(stores, "Transfer Co", &["owner@transfer.test".into()]).await;
     let owner = owners[0];
     let (pending, admin) = (MemberStatus::Pending, Role::Admin);
     let invited = member(stores, org, "invited@transfer.test", admin, pending).await;
-    let suspended = member(stores, org, "suspended@transfer.test", admin, active).await;
-    let suspend = stores.admin.set_member_suspended(org, suspended, true);
-    suspend.await.unwrap();
-    let disabled = member(stores, org, "disabled@transfer.test", admin, active).await;
-    stores
-        .admin
-        .set_user_disabled(disabled, true)
-        .await
-        .unwrap();
     let heir = member(stores, org, "heir@transfer.test", admin, active).await;
 
-    let transfer = async |from, to| {
-        let refused = orgs.transfer_ownership(org, from, to).await.err()?;
-        rules::OrgRuleViolation::of(&refused)
-    };
-    use rules::OrgRuleViolation as V;
-    assert_eq!(
-        transfer(owner, invited).await,
-        Some(V::TargetNotActiveMember)
-    );
-    assert_eq!(
-        transfer(heir, owner).await,
-        Some(V::OnlyOwnerCanTransferOwnership)
-    );
-    let (cannot_act, to_self) = (Some(V::TargetCannotAct), Some(V::TransferToSelf));
-    assert_eq!(transfer(owner, suspended).await, cannot_act);
-    assert_eq!(transfer(owner, disabled).await, cannot_act);
-    assert_eq!(transfer(owner, owner).await, to_self);
+    for (from, to, refused) in [
+        (owner, invited, V::TargetNotActiveMember),
+        (heir, owner, V::OnlyOwnerCanTransferOwnership),
+        (owner, owner, V::TransferToSelf),
+    ] {
+        assert_eq!(transfer(stores, org, from, to).await, Err(Some(refused)));
+    }
     let nobody = orgs.transfer_ownership(org, owner, Uuid::now_v7()).await;
     assert_eq!(nobody.unwrap_err().status_code(), 404);
-    assert_eq!(usable_owners(stores, org).await, [owner]);
-    let kept = orgs.get_membership(org, suspended).await.unwrap();
-    assert_eq!(kept.role, Role::Admin);
-    // Nor with another owner beside them.
+    assert_eq!(active_owners(stores, org).await, [owner]);
+
+    // Another owner beside them does not make it a way to step down.
     let second = member(stores, org, "second@transfer.test", Role::Owner, active).await;
-    assert_eq!(transfer(owner, owner).await, to_self);
-    assert_eq!(transfer(owner, suspended).await, cannot_act);
-    assert_eq!(usable_owners(stores, org).await.len(), 2);
+    let to_self = transfer(stores, org, owner, owner).await;
+    assert_eq!(to_self, Err(Some(V::TransferToSelf)));
+    assert_eq!(active_owners(stores, org).await.len(), 2);
     orgs.remove_member(org, second).await.unwrap();
 
-    orgs.transfer_ownership(org, owner, heir).await.unwrap();
-    assert_eq!(usable_owners(stores, org).await, [heir]);
+    transfer(stores, org, owner, heir).await.unwrap();
+    assert_eq!(active_owners(stores, org).await, [heir]);
     let was = orgs.get_membership(org, owner).await.unwrap();
     assert_eq!(was.role, Role::Admin);
+}
+
+/// Ownership does not go to who is suspended or disabled, also when another
+/// owner could still act.
+pub async fn ownership_goes_only_to_who_can_act(stores: &Stores) {
+    let (admin, active) = (Role::Admin, MemberStatus::Active);
+    let emails = ["one@able.test".into(), "two@able.test".into()];
+    let (org, owners) = owned(stores, "Able Co", &emails).await;
+    let suspended = member(stores, org, "suspended@able.test", admin, active).await;
+    let suspend = stores.admin.set_member_suspended(org, suspended, true);
+    suspend.await.unwrap();
+    let disabled = member(stores, org, "disabled@able.test", admin, active).await;
+    let disable = stores.admin.set_user_disabled(disabled, true);
+    disable.await.unwrap();
+    for heir in [suspended, disabled] {
+        let refused = transfer(stores, org, owners[0], heir).await;
+        let cannot_act = rules::OrgRuleViolation::TargetCannotAct;
+        assert_eq!(refused, Err(Some(cannot_act)));
+        let kept = stores.orgs.get_membership(org, heir).await.unwrap();
+        assert_eq!(kept.role, Role::Admin);
+    }
+    assert_eq!(usable_owners(stores, org).await.len(), 2);
+}
+
+async fn transfer(
+    stores: &Stores,
+    org: Uuid,
+    from: Uuid,
+    to: Uuid,
+) -> Result<(), Option<rules::OrgRuleViolation>> {
+    let transferred = stores.orgs.transfer_ownership(org, from, to).await;
+    transferred.map_err(|refused| rules::OrgRuleViolation::of(&refused))
 }
 
 /// Hierarchical groups: a parent/child pair within one org, membership
