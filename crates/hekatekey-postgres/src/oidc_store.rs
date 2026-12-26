@@ -212,15 +212,14 @@ impl PgOidcStore {
 
     /// The organization whose slug is `slug` (case-insensitive).
     #[tracing::instrument(skip(self))]
-    pub async fn organization_by_slug(&self, slug: &str) -> Result<Option<Uuid>, Error> {
-        let row =
-            sqlx::query("SELECT org_id FROM hekatekey_organizations WHERE lower(slug) = lower($1)")
-                .bind(slug)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(db_err)?;
-        row.map(|row| row.try_get("org_id").map_err(db_err))
-            .transpose()
+    pub async fn organization_by_slug(&self, slug: &str) -> Result<Option<(Uuid, String)>, Error> {
+        sqlx::query_as(
+            "SELECT org_id, slug FROM hekatekey_organizations WHERE lower(slug) = lower($1)",
+        )
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)
     }
 
     /// Set (or clear) `org_id`'s slug. A slug taken by another organization

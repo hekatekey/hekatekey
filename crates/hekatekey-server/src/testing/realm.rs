@@ -31,6 +31,11 @@ pub async fn world_with(label: &str, settings: Value) -> Option<World> {
         return None;
     };
     let app = spawn(&pool, settings).await;
+    Some(world_on(app, pool, db).await)
+}
+
+/// The same on a server of the test's own.
+pub async fn world_on(app: App, pool: sqlx::PgPool, db: TestDb) -> World {
     let owner = signup(&app, "owner@example.com", "Acme").await;
     let slug = owner
         .api
@@ -59,7 +64,7 @@ pub async fn world_with(label: &str, settings: Value) -> Option<World> {
     assert_eq!(created.header("hekatekey-without-effect"), None);
     let location = created.header("location").unwrap();
     world.client = location.rsplit('/').next().unwrap().to_string();
-    Some(world)
+    world
 }
 
 impl World {
@@ -72,6 +77,16 @@ impl World {
 
     pub async fn realm(&self) -> Value {
         self.admin(Method::GET, "", Value::Null).await.body
+    }
+
+    /// What the audit log says the last update of an organization changed.
+    pub async fn last_changes(&self) -> Value {
+        let last = "SELECT metadata -> 'changes' FROM hekatekey_audit_events \
+                    WHERE event_type = 'organization_updated' ORDER BY event_id DESC LIMIT 1";
+        sqlx::query_scalar(last)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
     }
 
     pub async fn set(&self, settings: Value) -> Resp {
