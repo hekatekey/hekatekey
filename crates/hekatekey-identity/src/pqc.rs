@@ -330,6 +330,10 @@ impl std::fmt::Debug for HybridMlKem768KeyProvider {
     }
 }
 
+fn zeroize_bytes(bytes: &mut [u8]) {
+    zeroize::Zeroize::zeroize(bytes);
+}
+
 #[async_trait]
 impl KeyProvider for HybridMlKem768KeyProvider {
     fn kind(&self) -> &'static str {
@@ -342,7 +346,7 @@ impl KeyProvider for HybridMlKem768KeyProvider {
         let mut nonce_bytes = [0u8; HYBRID_NONCE_LEN];
         OsRng.fill_bytes(&mut nonce_bytes);
 
-        let (ct, shared) = self.keypair.encapsulation_key().encapsulate();
+        let (ct, mut shared) = self.keypair.encapsulation_key().encapsulate();
         let wrapping = self
             .derive_hybrid_wrapping_key(
                 &salt,
@@ -351,8 +355,9 @@ impl KeyProvider for HybridMlKem768KeyProvider {
                 self.p_cost,
                 shared.as_ref(),
             )
-            .await?;
-        drop(shared);
+            .await;
+        zeroize_bytes(shared.as_mut());
+        let wrapping = wrapping?;
         let ct_bytes: &[u8] = ct.as_ref();
 
         let cipher = Aes256Gcm::new_from_slice(wrapping.as_ref())
@@ -408,7 +413,7 @@ impl KeyProvider for HybridMlKem768KeyProvider {
             .try_into()
             .map_err(|_| SealError::Malformed("wrong ML-KEM-768 ciphertext length".into()))?;
 
-        let shared = self.keypair.decapsulation_key().decapsulate(&ct);
+        let mut shared = self.keypair.decapsulation_key().decapsulate(&ct);
         let wrapping = self
             .derive_hybrid_wrapping_key(
                 &sealed.salt,
@@ -417,8 +422,9 @@ impl KeyProvider for HybridMlKem768KeyProvider {
                 params.p_cost,
                 shared.as_ref(),
             )
-            .await?;
-        drop(shared);
+            .await;
+        zeroize_bytes(shared.as_mut());
+        let wrapping = wrapping?;
 
         let cipher = Aes256Gcm::new_from_slice(wrapping.as_ref())
             .map_err(|_| SealError::Malformed("invalid wrapping key length".into()))?;
