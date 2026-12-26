@@ -535,13 +535,11 @@ pub async fn broker_callback(
 
     let now = Utc::now();
     let started = broker_state.expires_at - Duration::seconds(DEFAULT_BROKER_STATE_TTL_SECONDS);
-    let since = interaction
-        .as_ref()
-        .and_then(|i| account::authenticated_since(i, started));
+    let since = freshness::since(interaction.as_ref(), started, now);
     let auth_time = match freshness::auth_time(&verified.raw_claims, since, now) {
         Ok(auth_time) => auth_time,
         Err(refused) => {
-            record_failure(&state, &client_ctx, org_id, &provider, "earlier_sign_in").await;
+            record_failure(&state, &client_ctx, org_id, &provider, "sign_in_not_recent").await;
             return Err(refused);
         }
     };

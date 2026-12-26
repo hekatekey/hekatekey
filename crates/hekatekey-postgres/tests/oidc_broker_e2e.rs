@@ -117,7 +117,7 @@ struct MockIdpInner {
     codes: Mutex<HashMap<String, IssuedCode>>,
     last_token_form: Mutex<Option<HashMap<String, String>>>,
     /// The `auth_time` of ID tokens.
-    auth_time: Mutex<Option<i64>>,
+    auth_time: Mutex<Value>,
     /// Sign ID tokens with a key the JWKS does not have.
     unpublished_key: Mutex<bool>,
     /// What the token endpoint answers instead of tokens.
@@ -180,7 +180,7 @@ impl MockUpstreamIdp {
             }),
             codes: Mutex::new(HashMap::new()),
             last_token_form: Mutex::new(None),
-            auth_time: Mutex::new(None),
+            auth_time: Mutex::new(Value::Null),
             unpublished_key: Mutex::new(false),
             token_answer: Mutex::new(None),
             userinfo: Mutex::new((StatusCode::NOT_FOUND, Value::Null)),
@@ -392,8 +392,9 @@ fn issue_tokens(idp: &MockIdpInner, body: &str) -> (StatusCode, Json<Value>) {
     if let Some(n) = nonce {
         claims["nonce"] = Value::String(n);
     }
-    if let Some(auth_time) = *idp.auth_time.lock().unwrap() {
-        claims["auth_time"] = json!(auth_time);
+    let auth_time = idp.auth_time.lock().unwrap().clone();
+    if !auth_time.is_null() {
+        claims["auth_time"] = auth_time;
     }
     let unpublished = JwsSigningKey::generate_ec(JwsAlgorithm::Es256).unwrap();
     let key = if *idp.unpublished_key.lock().unwrap() {
@@ -1900,14 +1901,21 @@ async fn a_sign_in_is_as_old_as_the_provider_says() {
     };
     upstream.set_next_user(someone("age-1", "new@corp.test", "New"));
 
-    for (wanted, asked, ago, accepted) in [
-        ("", None, 86_400, true),
-        ("&max_age=3600", Some(("max_age", "3600")), 3_720, false),
-        ("&max_age=3600", Some(("max_age", "3600")), 3_480, true),
-        ("&prompt=login", Some(("prompt", "login")), 120, false),
-        ("&prompt=login", Some(("prompt", "login")), 0, true),
-        ("&max_age=0", Some(("prompt", "login")), 120, false),
-    ] {
+    /// What the provider says in `auth_time`.
+    #[derive(Clone, Debug)]
+    enum Says {
+        Ago(i64),
+        Other(Value),
+    }
+    use Says::{Ago, Other};
+    let fresh = [("prompt", "login"), ("max_age", "0")];
+    let hour = [("max_age", "3600")];
+    let essential = [("claims", r#"{"id_token":{"auth_time":{"essential":true}}}"#)];
+    let nothing = || Other(Value::Null);
+
+    // `waited`: how long ago the user was sent to the provider, in seconds.
+    let sign_in = async |wanted: &str, asked: &[(&str, &str)], waited: i64, says: Says| {
+        let case = format!("{wanted}, {waited}, {says:?}");
         let browser = server.client();
         let auth = browser.get(server.url(&format!("{request}{wanted}")));
         let login = location(&auth.send().await.unwrap());
@@ -1916,33 +1924,126 @@ async fn a_sign_in_is_as_old_as_the_provider_says() {
             .unwrap()
             .query_pairs()
             .into_owned()
-            .filter(|(name, _)| name == "prompt" || name == "max_age")
+            .filter(|(name, _)| ["prompt", "max_age", "claims"].contains(&name.as_str()))
             .collect();
         let asked: Vec<(String, String)> = asked
-            .into_iter()
+            .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
-        assert_eq!(params, asked, "{wanted}");
+        assert_eq!(params, asked, "{case}");
+        sqlx::query(
+            "UPDATE hekatekey_broker_auth_states
+             SET expires_at = expires_at - make_interval(secs => $1)",
+        )
+        .bind(waited as f64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
 
-        let auth_time = Utc::now().timestamp() - ago;
-        *upstream.inner.auth_time.lock().unwrap() = Some(auth_time);
+        let auth_time = match says {
+            Ago(seconds) => json!(Utc::now().timestamp() - seconds),
+            Other(value) => value,
+        };
+        *upstream.inner.auth_time.lock().unwrap() = auth_time.clone();
         let callback = upstream.simulate_authorize_redirect(&authorize);
         let status = status_of(&browser, callback).await;
         let me = status_of(&browser, server.url("/auth/me")).await;
-        if !accepted {
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{wanted}, {ago}");
-            assert_eq!(me, StatusCode::UNAUTHORIZED, "{wanted}, {ago}");
-            continue;
+        if status == StatusCode::BAD_REQUEST {
+            assert_eq!(me, StatusCode::UNAUTHORIZED, "{case}");
+            return false;
         }
-        assert_eq!(status, StatusCode::SEE_OTHER, "{wanted}, {ago}");
-        assert_eq!(me, StatusCode::OK, "{wanted}, {ago}");
+        assert_eq!(status, StatusCode::SEE_OTHER, "{case}");
+        assert_eq!(me, StatusCode::OK, "{case}");
         let kept: chrono::DateTime<Utc> = sqlx::query_scalar(
             "SELECT auth_time FROM hekatekey_sessions ORDER BY created_at DESC LIMIT 1",
         )
         .fetch_one(&server.pool)
         .await
         .unwrap();
-        assert_eq!(kept.timestamp(), auth_time, "{wanted}");
+        // Of the provider, or this server's own when it does not say.
+        match auth_time.as_f64() {
+            Some(said) => assert_eq!(kept.timestamp(), said as i64, "{case}"),
+            None => assert!((Utc::now() - kept).num_seconds() < 60, "{case}"),
+        }
+        true
+    };
+
+    for (wanted, asked, waited, says, accepted) in [
+        ("", &[][..], 0, Ago(86_400), true),
+        ("", &[], 0, nothing(), true),
+        ("&max_age=3600", &hour, 0, Ago(3_720), false),
+        ("&max_age=3600", &hour, 0, Ago(3_480), true),
+        ("&max_age=3600", &hour, 0, nothing(), false),
+        // `max_age` counts from now, however long the sign-in took.
+        ("&max_age=3600", &hour, 300, Ago(3_720), false),
+        ("&prompt=login", &fresh, 0, Ago(120), false),
+        ("&prompt=login", &fresh, 0, Ago(0), true),
+        ("&prompt=login", &fresh, 0, nothing(), false),
+        ("&max_age=0", &fresh, 0, Ago(120), false),
+        ("&max_age=0", &fresh, 0, nothing(), false),
+        // A new sign-in is one since the user was sent there.
+        ("&prompt=login", &fresh, 300, Ago(240), true),
+        ("&max_age=0", &fresh, 300, Ago(240), true),
+        ("&prompt=login", &fresh, 300, Ago(420), false),
+        // A number may have a fraction; anything else is no time.
+        (
+            "&prompt=login",
+            &fresh,
+            0,
+            Other(json!(1_000_000_000.5)),
+            false,
+        ),
+        ("", &[], 0, Other(json!(1_000_000_000.5)), true),
+        ("", &[], 0, Other(json!("1000000000")), false),
+        ("", &[], 0, Ago(-600), false),
+        ("&prompt=login", &fresh, 0, Other(json!(i64::MAX)), false),
+        (
+            "&prompt=login",
+            &fresh,
+            0,
+            Other(json!(8_210_266_876_799_i64)),
+            false,
+        ),
+    ] {
+        let case = format!("{wanted}, {waited}, {says:?}");
+        let answer = sign_in(wanted, asked, waited, says).await;
+        assert_eq!(answer, accepted, "{case}");
+    }
+
+    // Google has a parameter of its own for the claim, and none for a new
+    // sign-in.
+    let preset = |preset: &'static str| {
+        sqlx::query("UPDATE hekatekey_identity_providers SET provider_preset = $1")
+            .bind(preset)
+            .execute(&server.pool)
+    };
+    preset("google").await.unwrap();
+    for (wanted, asked, says, accepted) in [
+        ("", &[][..], nothing(), true),
+        ("&max_age=3600", &essential, Ago(3_480), true),
+        ("&max_age=3600", &essential, nothing(), false),
+        ("&prompt=login", &essential, Ago(0), true),
+        ("&prompt=login", &essential, Ago(120), false),
+    ] {
+        let case = format!("google, {wanted}, {says:?}");
+        assert_eq!(sign_in(wanted, asked, 0, says).await, accepted, "{case}");
+    }
+
+    // A provider with no ID token cannot say it: it is not asked.
+    preset("github").await.unwrap();
+    sqlx::query("UPDATE hekatekey_identity_providers SET jwks_uri = NULL")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    for (wanted, expected) in [
+        ("", StatusCode::SEE_OTHER),
+        ("&max_age=3600", StatusCode::BAD_REQUEST),
+        ("&prompt=login", StatusCode::BAD_REQUEST),
+    ] {
+        let browser = server.client();
+        let auth = browser.get(server.url(&format!("{request}{wanted}")));
+        let login = location(&auth.send().await.unwrap());
+        assert_eq!(status_of(&browser, login).await, expected, "{wanted}");
     }
 
     server.db.cleanup().await;

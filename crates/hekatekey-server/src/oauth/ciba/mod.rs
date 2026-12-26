@@ -92,7 +92,7 @@ use hekatekey_identity::backchannel::{
 use hekatekey_identity::client_assertion::single_jwt;
 use hekatekey_identity::device::{ApprovedGrant, PollDecision};
 use hekatekey_identity::jose::{
-    audiences, check_times, string_claim, JwsAlgorithm, TimeRules, VerificationKeys,
+    audiences, check_times, numeric_claim, string_claim, JwsAlgorithm, TimeRules, VerificationKeys,
 };
 use hekatekey_identity::oauth_client::OAuthClient;
 use hekatekey_identity::oidc::{

@@ -1211,6 +1211,8 @@ async fn an_assertions_scope_is_the_most_its_token_has() {
         (Some(both), Some("reports:write"), Some("reports:write")),
         (Some("reports:read"), Some("reports:write"), None),
         (Some("reports:read"), Some(both), None),
+        (Some(""), None, Some("")),
+        (Some(""), Some("reports:read"), None),
     ] {
         let mut claims = grant_claims("ada", Some(&acme.email));
         if let Some(scope) = vouched {
@@ -1233,6 +1235,16 @@ async fn an_assertions_scope_is_the_most_its_token_has() {
             None => assert_eq!((status, &body["error"]), (400, &json!("invalid_scope"))),
         }
     }
+    // A `scope` that is not a string is not an absent one.
+    let mut claims = grant_claims("ada", Some(&acme.email));
+    claims["scope"] = json!(["reports:read"]);
+    let assertion = grants.idp.sign(&json!({"kid": "idp"}), &claims).unwrap();
+    let request = reqwest::Client::new()
+        .post(app.url("/oauth/token"))
+        .basic_auth(&id, Some(&secret))
+        .form(&[("grant_type", JWT_BEARER), ("assertion", &assertion)]);
+    let (status, _, body) = call(request).await;
+    assert_eq!((status, &body["error"]), (400, &json!("invalid_grant")));
     db.cleanup().await;
 }
 

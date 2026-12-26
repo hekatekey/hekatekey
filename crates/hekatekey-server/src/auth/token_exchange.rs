@@ -390,7 +390,8 @@ pub(crate) async fn grant(
 
     // ── issue ──
     let mut outcome = outcome;
-    if client_x5t.is_some() {
+    // What is handed to an agent is the agent's to present, not the client's.
+    if client_x5t.is_some() && outcome.mode != "handoff" {
         outcome.extras.cnf_x5t = client_x5t;
     }
     // RFC 9396: the subject's authorization details, narrowed by the

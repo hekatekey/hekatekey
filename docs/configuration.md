@@ -569,6 +569,27 @@ What the provider may do beyond that is off until turned on:
 | `allowIdpInitiated` | Accept a response to no request of this server, as from an application portal. Without it, a response is accepted only in the browser that started the sign-in. |
 | `groupMappings` | Pairs of `value`, a group the provider names, and `groupId`, a group here. Each sign-in puts the user in the mapped groups that are asserted and takes them out of the others. No other group is touched or made, and a group with a role that administers the realm cannot be mapped. |
 
+### New sign-ins at an OpenID Connect provider
+
+`auth_time` of a user who came in through an OpenID Connect identity provider
+(`/organizations/current/identity-providers`) is the one in the provider's ID
+token, or the time of the sign-in here when the provider does not say.
+
+When the application asks for a new sign-in (`prompt=login`, `max_age=0`, an
+action of the user's such as a new password) or a recent one (`max_age`), the
+provider must say when it was. It is asked with `prompt=login` and `max_age=0`
+for the first and with the application's `max_age` for the second. The answer is refused when `auth_time`
+is missing, or earlier than what was asked: than the moment the user was sent
+to the provider for a new sign-in, or than `max_age` ago. One minute of
+difference between the clocks is accepted. What that means for each provider:
+
+| Provider | A new or recent sign-in |
+|---|---|
+| OpenID Connect | Works when the provider returns `auth_time`, which it must when it is sent a `max_age` (OpenID Connect Core, section 2). |
+| Google | Asked for `auth_time` with the `claims` parameter. Google returns it only to an app that is in production and verified and has [session age claims](https://developers.google.com/identity/siwg/security-bundle) turned on. Google has no way to ask for a new sign-in, so `prompt=login` succeeds only for a user who does sign in to Google again; with an open Google session it is refused. Use `max_age` with a time that suits the application. |
+| Microsoft | Returned once `auth_time` is an [optional claim](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference) of the ID token in the app registration. |
+| GitHub, and any provider without an ID token (no `jwksUri`) | Not available: OAuth 2.0 alone does not say when the user signed in. The sign-in is refused before the user is sent there. |
+
 ### DPoP (sender-constrained tokens)
 
 | Field | Type | Default | Scope | Meaning |
