@@ -385,9 +385,11 @@ pub struct JwksDocument {
 pub struct SigningKeyView {
     pub kid: String,
     pub alg: String,
-    /// `active`, `retiring` or `retired`.
+    /// `next`, `active`, `retiring` or `retired`.
     pub state: String,
     pub created_at: DateTime<Utc>,
+    /// When a `next` key may start to sign.
+    pub activate_after: Option<DateTime<Utc>>,
     pub activated_at: Option<DateTime<Utc>>,
     pub retire_after: Option<DateTime<Utc>>,
     pub retired_at: Option<DateTime<Utc>>,
@@ -399,6 +401,7 @@ pub(super) fn signing_key_view(key: SigningKey) -> SigningKeyView {
         alg: key.alg.as_str().to_string(),
         state: key.state.as_str().to_string(),
         created_at: key.created_at,
+        activate_after: key.activate_after,
         activated_at: key.activated_at,
         retire_after: key.retire_after,
         retired_at: key.retired_at,

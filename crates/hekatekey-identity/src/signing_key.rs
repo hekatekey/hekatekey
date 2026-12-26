@@ -51,20 +51,29 @@
 //! it to `Retiring` it is only ever used to VERIFY, which needs nothing but
 //! the public half. A store therefore clears the sealed private material at
 //! that transition (see [`SigningKeyStore::rotate`]), which also means a
-//! key-encryption-key rotation never has to re-encrypt anything but the one
-//! active key — see the crate README's runbook.
+//! key-encryption-key rotation never has to re-encrypt anything but the
+//! active key and the next one, if there is one.
 //!
 //! # Rotation
 //!
-//! `Active -> Retiring -> Retired`, one way, never back
+//! `Next -> Active -> Retiring -> Retired`, one way, never back
 //! ([`SigningKeyState::can_transition_to`]). Exactly one key is active at a
-//! time and signs every new token. Rotating ([`plan_rotation`]) inserts a
-//! fresh active key and demotes the previous one to retiring with a
-//! `retire_after` far enough in the future ([`retirement_delay`]) that
-//! every token it ever signed has expired by then; until that instant the
-//! retiring key stays in the JWKS, so tokens minted just before the
-//! rotation keep verifying everywhere. After `retire_after` it is retired:
-//! out of the JWKS, kept only as an audit record.
+//! time and signs every new token. A rotation has two steps:
+//!
+//! 1. [`SigningKeyStore::publish_next`] puts the new key in the JWKS as
+//!    `Next`. It signs nothing until `activate_after`
+//!    ([`activation_delay`]): by then every key set cached without it has
+//!    expired, so nobody meets a token whose `kid` they cannot find.
+//! 2. [`SigningKeyStore::activate_next`] makes it active and demotes the
+//!    previous key to retiring, with a `retire_after` far enough in the
+//!    future ([`retirement_delay`]) that every token it ever signed has
+//!    expired by then. Until that instant the retiring key stays in the
+//!    JWKS. After it, it is retired: out of the JWKS, kept only as an audit
+//!    record.
+//!
+//! [`SigningKeyStore::rotate`] does both at once, for a key that must not
+//! sign any more. Verifiers with a cached key set then refuse the new tokens
+//! until they fetch it again.
 //!
 //! # What this module is NOT
 //!
@@ -72,9 +81,9 @@
 //! implementation that forwards the signing input to a cloud KMS `Sign`
 //! call and publishes the KMS key's public half — but none ships here:
 //! [`LocalEs256Signer`] and [`LocalRs256Signer`] (in-process keys opened
-//! from the store) are the only implementations. Not an automatic rotation scheduler either;
-//! rotation is a function a host calls (from an admin route, a cron job, a
-//! deploy step).
+//! from the store) are the only implementations. Not a scheduler either: a
+//! host decides when to rotate, and calls
+//! [`SigningKeyStore::activate_next`] regularly to finish what it started.
 
 use aes_gcm::aead::{Aead, AeadCore, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
@@ -169,6 +178,9 @@ impl SigningAlgorithm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SigningKeyState {
+    /// Published, but signs nothing before `activate_after`. At most one key
+    /// per algorithm.
+    Next,
     /// Signs every new token. Exactly one key is active at a time.
     Active,
     /// No longer signs; still published so tokens it signed keep verifying
@@ -181,6 +193,7 @@ pub enum SigningKeyState {
 impl SigningKeyState {
     pub fn as_str(self) -> &'static str {
         match self {
+            SigningKeyState::Next => "next",
             SigningKeyState::Active => "active",
             SigningKeyState::Retiring => "retiring",
             SigningKeyState::Retired => "retired",
@@ -189,6 +202,7 @@ impl SigningKeyState {
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
+            "next" => Some(SigningKeyState::Next),
             "active" => Some(SigningKeyState::Active),
             "retiring" => Some(SigningKeyState::Retiring),
             "retired" => Some(SigningKeyState::Retired),
@@ -196,7 +210,8 @@ impl SigningKeyState {
         }
     }
 
-    /// The only legal moves: `Active -> Retiring -> Retired`. A key never
+    /// The only legal moves: `Next -> Active -> Retiring -> Retired`, and
+    /// `Next -> Retired` for a key replaced before it signed. A key never
     /// goes back to signing once demoted — reactivating one whose private
     /// half has been destroyed is impossible anyway, and reactivating one
     /// that has not would undo exactly the containment a rotation after a
@@ -204,7 +219,9 @@ impl SigningKeyState {
     pub fn can_transition_to(self, next: SigningKeyState) -> bool {
         matches!(
             (self, next),
-            (SigningKeyState::Active, SigningKeyState::Retiring)
+            (SigningKeyState::Next, SigningKeyState::Active)
+                | (SigningKeyState::Next, SigningKeyState::Retired)
+                | (SigningKeyState::Active, SigningKeyState::Retiring)
                 | (SigningKeyState::Retiring, SigningKeyState::Retired)
         )
     }
@@ -357,22 +374,25 @@ pub struct SigningKey {
     pub state: SigningKeyState,
     pub public_jwk: Jwk,
     pub created_at: DateTime<Utc>,
+    /// Set on a key published before it signs: the instant from which it may
+    /// become the active key.
+    pub activate_after: Option<DateTime<Utc>>,
     pub activated_at: Option<DateTime<Utc>>,
     /// Set when the key is demoted to retiring: the instant after which it
-    /// may leave the JWKS. `None` while active.
+    /// may leave the JWKS. `None` before that.
     pub retire_after: Option<DateTime<Utc>>,
     pub retired_at: Option<DateTime<Utc>>,
 }
 
 /// Whether `key` belongs in the published JWKS as of `now`: the active key,
-/// and every retiring key whose `retire_after` has not yet passed. Zero
+/// the next one, and every retiring key whose `retire_after` has not yet passed. Zero
 /// I/O — same "storage returns truth, a pure function decides what it
 /// means" split as [`crate::session::is_session_active`]. A retiring key
 /// past its `retire_after` is unpublished here even before a store has
 /// gotten around to marking it retired.
 pub fn is_publishable(key: &SigningKey, now: DateTime<Utc>) -> bool {
     match key.state {
-        SigningKeyState::Active => true,
+        SigningKeyState::Next | SigningKeyState::Active => true,
         SigningKeyState::Retiring => key.retire_after.is_some_and(|at| at > now),
         SigningKeyState::Retired => false,
     }
@@ -390,6 +410,22 @@ pub fn publishable_jwks(keys: &[SigningKey], now: DateTime<Utc>) -> Jwks {
             .map(|key| key.public_jwk.clone())
             .collect(),
     }
+}
+
+/// How long a new key must be published before it signs: until every key set
+/// fetched without it has expired everywhere.
+///
+/// - `key_set_cache_ttl` — how long an instance keeps serving the key set it
+///   loaded.
+/// - `max_age` — how long a client may cache that answer.
+/// - `leeway` — the clock skew between instances: the one that activates the
+///   key need not be the one that published it.
+pub fn activation_delay(
+    key_set_cache_ttl: Duration,
+    max_age: Duration,
+    leeway: Duration,
+) -> Duration {
+    key_set_cache_ttl + max_age + leeway
 }
 
 /// How long a demoted key must stay published: long enough that every
@@ -422,26 +458,58 @@ pub struct RotationPlan {
     /// one only if storage somehow held several active keys; all are
     /// demoted, never left signing.
     pub demote_to_retiring: Vec<String>,
-    /// Retiring keys already past their `retire_after`, to become retired.
+    /// Keys to become retired: a next key, replaced before it signed (its
+    /// private half destroyed), then retiring keys past their
+    /// `retire_after`.
     pub mark_retired: Vec<String>,
     /// When the keys in [`Self::demote_to_retiring`] leave the JWKS.
     pub retire_after: DateTime<Utc>,
 }
 
-/// Plan a rotation at `now`: every active key is demoted to retiring until
+/// Plan an immediate rotation at `now`: every active key is demoted to retiring until
 /// `now + delay` (see [`retirement_delay`]), and every retiring key whose
-/// window has closed is retired. The new key itself is not in the plan —
-/// the store inserts it as active in the same transaction.
+/// window has closed is retired, and so is a next key that never signed. The
+/// new key itself is not in the plan — the store inserts it as active in the
+/// same transaction.
 pub fn plan_rotation(existing: &[SigningKey], now: DateTime<Utc>, delay: Duration) -> RotationPlan {
+    let mut mark_retired = kids_in(existing, SigningKeyState::Next);
+    mark_retired.extend(expired_retiring(existing, now));
     RotationPlan {
-        demote_to_retiring: existing
-            .iter()
-            .filter(|key| key.state == SigningKeyState::Active)
-            .map(|key| key.kid.clone())
-            .collect(),
-        mark_retired: expired_retiring(existing, now),
+        demote_to_retiring: kids_in(existing, SigningKeyState::Active),
+        mark_retired,
         retire_after: now + delay,
     }
+}
+
+/// Plan the switch to a published key: the next key of `existing` (the keys
+/// of ONE algorithm) whose `activate_after` has come, and what it does to the
+/// others. `None` when no key is due.
+pub fn plan_activation(
+    existing: &[SigningKey],
+    now: DateTime<Utc>,
+    delay: Duration,
+) -> Option<(SigningKey, RotationPlan)> {
+    let next = existing.iter().find(|key| is_due(key, now))?;
+    Some((
+        next.clone(),
+        RotationPlan {
+            demote_to_retiring: kids_in(existing, SigningKeyState::Active),
+            mark_retired: expired_retiring(existing, now),
+            retire_after: now + delay,
+        },
+    ))
+}
+
+/// Whether `key` is a published key that may start signing at `now`.
+pub fn is_due(key: &SigningKey, now: DateTime<Utc>) -> bool {
+    key.state == SigningKeyState::Next && key.activate_after.is_none_or(|at| at <= now)
+}
+
+fn kids_in(keys: &[SigningKey], state: SigningKeyState) -> Vec<String> {
+    keys.iter()
+        .filter(|key| key.state == state)
+        .map(|key| key.kid.clone())
+        .collect()
 }
 
 /// Retiring keys whose `retire_after` is at or before `now` — the
@@ -1160,10 +1228,34 @@ pub trait SigningKeyStore: Send + Sync {
         alg: SigningAlgorithm,
     ) -> Result<Option<(SigningKey, SealedPrivateKey)>, Error>;
 
-    /// Rotate atomically at `now`: apply [`plan_rotation`] (with
+    /// Publish `new_key` as the next key of its algorithm, to sign from
+    /// `activate_after` on ([`Self::activate_next`]). When a next key is
+    /// already published it is kept and returned: asking again never
+    /// postpones a rotation. With no active key there is nothing to wait
+    /// for, and `new_key` becomes active at once.
+    async fn publish_next(
+        &self,
+        new_key: NewSigningKey,
+        now: DateTime<Utc>,
+        activate_after: DateTime<Utc>,
+    ) -> Result<SigningKey, Error>;
+
+    /// Apply [`plan_activation`] (with `retire_delay`) atomically to the keys
+    /// of `alg`: the next key becomes active if its time has come, and the
+    /// previous one retiring, its sealed private half destroyed. Returns the
+    /// new active key, or `None` when no key was due. Safe for several
+    /// instances to call at once.
+    async fn activate_next(
+        &self,
+        alg: SigningAlgorithm,
+        now: DateTime<Utc>,
+        retire_delay: Duration,
+    ) -> Result<Option<SigningKey>, Error>;
+
+    /// Rotate at once, atomically, at `now`: apply [`plan_rotation`] (with
     /// `retire_delay`) to the existing keys of `new_key`'s algorithm — demoting the active key to
-    /// retiring and destroying its sealed private half, retiring expired
-    /// retiring keys — and insert `new_key` as the one active key. Two
+    /// retiring and destroying its sealed private half, retiring a next key
+    /// and expired retiring keys — and insert `new_key` as the one active key. Two
     /// concurrent rotations must serialize; neither may leave two keys
     /// active.
     async fn rotate(
@@ -1184,7 +1276,7 @@ pub trait SigningKeyStore: Send + Sync {
     async fn retire_expired(&self, now: DateTime<Utc>) -> Result<u64, Error>;
 }
 
-/// Rotate the signing key: generate a fresh ES256 key sealed under `kek`
+/// Rotate the signing key at once: generate a fresh ES256 key sealed under `kek`
 /// and hand it to [`SigningKeyStore::rotate`], which demotes the current
 /// active key to retiring for `retire_delay` (compute it with
 /// [`retirement_delay`]). Returns the new active key. The whole operation a
@@ -1230,6 +1322,7 @@ mod tests {
                 ..generated.public_jwk
             },
             created_at: Utc::now(),
+            activate_after: None,
             activated_at: Some(Utc::now()),
             retire_after,
             retired_at: None,
@@ -1260,10 +1353,14 @@ mod tests {
     #[test]
     fn the_state_machine_only_moves_forward() {
         use SigningKeyState::*;
+        assert!(Next.can_transition_to(Active));
+        assert!(Next.can_transition_to(Retired));
         assert!(Active.can_transition_to(Retiring));
         assert!(Retiring.can_transition_to(Retired));
         for (from, to) in [
             (Active, Retired),
+            (Active, Next),
+            (Next, Retiring),
             (Retiring, Active),
             (Retired, Active),
             (Retired, Retiring),
@@ -1271,6 +1368,40 @@ mod tests {
         ] {
             assert!(!from.can_transition_to(to), "{from:?} -> {to:?}");
         }
+    }
+
+    #[test]
+    fn a_new_key_is_published_before_it_signs() {
+        let now = Utc::now();
+        let wait = activation_delay(
+            Duration::seconds(60),
+            Duration::seconds(300),
+            Duration::seconds(30),
+        );
+        assert_eq!(wait, Duration::seconds(390));
+        let next = SigningKey {
+            activate_after: Some(now + wait),
+            activated_at: None,
+            ..key("next", SigningKeyState::Next, None)
+        };
+        let keys = [next, key("signing", SigningKeyState::Active, None)];
+        let published = publishable_jwks(&keys, now).keys;
+        let published: Vec<_> = published.iter().map(|k| k.kid.as_str()).collect();
+        assert_eq!(published, ["signing", "next"], "the active key first");
+
+        let delay = Duration::minutes(10);
+        let early = now + wait - Duration::seconds(1);
+        assert_eq!(plan_activation(&keys, early, delay), None);
+        let (activated, plan) = plan_activation(&keys, now + wait, delay).unwrap();
+        assert_eq!(activated.kid, "next");
+        assert_eq!(plan.demote_to_retiring, ["signing"]);
+        assert!(plan.mark_retired.is_empty());
+        assert_eq!(plan.retire_after, now + wait + delay);
+
+        // An immediate rotation replaces both.
+        let plan = plan_rotation(&keys, now, delay);
+        assert_eq!(plan.demote_to_retiring, ["signing"]);
+        assert_eq!(plan.mark_retired, ["next"]);
     }
 
     #[test]
@@ -1472,6 +1603,7 @@ mod tests {
             state: SigningKeyState::Active,
             public_jwk: jwk.clone(),
             created_at: Utc::now(),
+            activate_after: None,
             activated_at: Some(Utc::now()),
             retire_after: None,
             retired_at: None,
@@ -1558,6 +1690,7 @@ mod tests {
                     state: SigningKeyState::Active,
                     public_jwk: new.public_jwk,
                     created_at: now,
+                    activate_after: None,
                     activated_at: Some(now),
                     retire_after: None,
                     retired_at: None,
@@ -1640,6 +1773,7 @@ mod tests {
                 state: SigningKeyState::Active,
                 public_jwk: new.public_jwk.clone(),
                 created_at: Utc::now(),
+                activate_after: None,
                 activated_at: Some(Utc::now()),
                 retire_after: None,
                 retired_at: None,

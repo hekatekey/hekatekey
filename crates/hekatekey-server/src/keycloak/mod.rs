@@ -70,6 +70,9 @@ pub struct Realm {
     /// The realm name: the organization's slug, as in the URL.
     pub name: String,
     pub org_id: Uuid,
+    /// The organization's configured default access-token audience
+    /// (`TokenConfig::audience()`).
+    pub(crate) default_audience: String,
     /// The stores, for the claims the realm adds to tokens.
     pub(crate) storage: Arc<Storage>,
 }
@@ -269,6 +272,7 @@ mod tests {
         let realm = Realm {
             name: "acme".into(),
             org_id: Uuid::nil(),
+            default_audience: "https://id.example.test/realms/acme".into(),
             storage: Arc::new(hekatekey_postgres::storage(
                 sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap(),
             )),

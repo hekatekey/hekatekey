@@ -483,7 +483,38 @@ async fn existing_accounts_are_linked_not_taken_over() {
     let (erin, erin_me) = signup(&scim.app, "erin@example.com", "Erin's").await;
     let erin_id = erin_me["user"]["userId"].as_str().unwrap().to_string();
 
-    // Acme's IdP provisions her: the account is linked, not duplicated.
+    // Acme's IdP cannot silently pull an existing account from another
+    // organization without her consent.
+    let refused = scim
+        .post(
+            "/Users",
+            json!({
+                "schemas": [USER_SCHEMA],
+                "userName": "erin.acme",
+                "displayName": "Erin at Acme",
+                "emails": [{ "value": "ERIN@example.com", "type": "work" }]
+            }),
+        )
+        .await;
+    refused.assert_error(409, None);
+
+    // Once Acme invites Erin and she explicitly accepts, SCIM links her
+    // membership without taking over her account.
+    let invite = send(
+        scim.owner
+            .post(scim.app.url("/organizations/current/invitations"))
+            .json(&json!({ "email": "erin@example.com", "role": "member" })),
+    )
+    .await;
+    assert_eq!(invite.status, 201, "{}", invite.text);
+    let invite_token = invite.body["token"].as_str().unwrap();
+    let accepted = send(
+        erin.post(scim.app.url(&format!("/invitations/{invite_token}/accept")))
+            .json(&json!({})),
+    )
+    .await;
+    assert_eq!(accepted.status, 200, "{}", accepted.text);
+
     let resp = scim
         .post(
             "/Users",

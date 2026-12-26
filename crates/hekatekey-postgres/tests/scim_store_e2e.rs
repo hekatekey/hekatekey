@@ -258,8 +258,23 @@ async fn owners_are_protected_and_linked_accounts_survive_deletion() {
         Err(ScimStoreError::Forbidden(_))
     ));
 
-    // A linked account is never deleted with its membership.
+    // Another organization cannot link an existing account through SCIM
+    // until the user is already a member (e.g. after accepting an invitation).
     let other = orgs.create_organization("Other").await.unwrap();
+    assert!(matches!(
+        store
+            .create_user(other.org_id, &write("o", "owner@example.com"))
+            .await,
+        Err(ScimStoreError::Conflict(_))
+    ));
+    orgs.add_member(
+        other.org_id,
+        owner.user_id,
+        Role::Member,
+        MemberStatus::Active,
+    )
+    .await
+    .unwrap();
     let linked_elsewhere = store
         .create_user(other.org_id, &write("o", "owner@example.com"))
         .await

@@ -518,13 +518,6 @@ impl ScimStore for PgScimStore {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(store_err)?;
-                if write.password_hash.is_some() {
-                    return Err(ScimStoreError::Mutability(
-                        "an account with this email already exists and is not managed by this \
-                         organization: its password cannot be set through SCIM"
-                            .into(),
-                    ));
-                }
                 match membership {
                     Some((_, true)) => {
                         return Err(ScimStoreError::Uniqueness(
@@ -532,13 +525,23 @@ impl ScimStore for PgScimStore {
                         ))
                     }
                     Some((role, false)) => {
+                        if write.password_hash.is_some() {
+                            return Err(ScimStoreError::Mutability(
+                                "an account with this email already exists and is not managed by this \
+                                 organization: its password cannot be set through SCIM"
+                                    .into(),
+                            ));
+                        }
                         let role = normalize_role(&role);
                         guard_owner(Some(role), write)?;
                         apply_membership_changes(&mut tx, org_id, user_id, role, write).await?;
                     }
                     None => {
-                        guard_owner(None, write)?;
-                        insert_membership(&mut tx, org_id, user_id, write).await?;
+                        return Err(ScimStoreError::Conflict(
+                            "an account with this email already exists outside this organization: \
+                             the user must accept an invitation before SCIM provisioning can link it"
+                                .into(),
+                        ))
                     }
                 }
                 insert_scim_user(&mut tx, org_id, user_id, write, false).await?;

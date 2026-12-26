@@ -262,6 +262,21 @@ impl HekatekeyState {
         crate::ssf::worker::run_once(self).await
     }
 
+    /// Start the task that makes published signing keys active when their time
+    /// comes (see [`crate::auth::token_routes::rotation`]). `hekatekey serve`
+    /// starts one per process.
+    pub fn spawn_signing_key_worker(&self) -> tokio::task::JoinHandle<()> {
+        crate::auth::token_routes::rotation::spawn(self.clone())
+    }
+
+    /// One pass of that task, now — for tests and tools that do not run
+    /// [`Self::spawn_signing_key_worker`]. Returns the keys it activated.
+    pub async fn run_signing_key_worker_once(
+        &self,
+    ) -> Result<Vec<hekatekey_identity::signing_key::SigningKey>, hekatekey_core::Error> {
+        crate::auth::token_routes::rotation::run_once(self).await
+    }
+
     /// Start the back-channel logout worker on the current runtime (see
     /// [`crate::logout::backchannel`]). `hekatekey serve` starts one per
     /// process.

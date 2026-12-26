@@ -4,7 +4,7 @@
 //!
 //! Hekatekey signs every realm's tokens with the deployment's keys, so each
 //! realm lists the same ones: the active key per algorithm is `ACTIVE`, a
-//! key still published while it retires is `PASSIVE`. `publicKey` and
+//! key published before it signs or while it retires is `PASSIVE`. `publicKey` and
 //! `certificate` (base64 DER and X.509) are left out: the public keys are
 //! in the realm's JWKS (`/protocol/openid-connect/certs`), and Hekatekey
 //! issues no certificates for its keys. Keys are managed with Hekatekey's key

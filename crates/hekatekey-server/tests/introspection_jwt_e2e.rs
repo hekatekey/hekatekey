@@ -89,6 +89,52 @@ async fn a_resource_server_gets_a_signed_introspection_response() {
         "service-specific members inside"
     );
 
+    // A dynamically registered client cannot introspect another client's token,
+    // only its own (or one naming it in `aud`).
+    let (status, _, iat) = call(
+        user.api
+            .post(app.url(&format!(
+                "/admin/organizations/{}/initial-access-tokens",
+                user.org
+            )))
+            .json(&json!({})),
+    )
+    .await;
+    assert_eq!(status, 201, "{iat}");
+    let (status, _, dynamic) = call(
+        reqwest::Client::new()
+            .post(app.url("/oauth/register"))
+            .bearer_auth(iat["token"].as_str().unwrap())
+            .json(&json!({
+                "client_name": "Dynamic App",
+                "grant_types": ["client_credentials"],
+                "response_types": [],
+                "scope": "reports:read"
+            })),
+    )
+    .await;
+    assert_eq!(status, 201, "{dynamic}");
+    let dyn_id = dynamic["client_id"].as_str().unwrap();
+    let dyn_secret = dynamic["client_secret"].as_str().unwrap();
+    let (_, _, dyn_other) = introspect_jwt(&app, Some((dyn_id, dyn_secret)), access).await;
+    let dyn_other_claims = verify_with_jwks(&app, &dyn_other).await;
+    assert_eq!(
+        dyn_other_claims["token_introspection"],
+        json!({ "active": false })
+    );
+    let (_, _, dyn_tokens) = token_request(
+        &app,
+        &[("grant_type", "client_credentials")],
+        Some((dyn_id, dyn_secret)),
+        None,
+    )
+    .await;
+    let dyn_access = dyn_tokens["access_token"].as_str().unwrap();
+    let (_, _, dyn_own) = introspect_jwt(&app, Some((dyn_id, dyn_secret)), dyn_access).await;
+    let dyn_own_claims = verify_with_jwks(&app, &dyn_own).await;
+    assert_eq!(dyn_own_claims["token_introspection"]["active"], true);
+    assert_eq!(dyn_own_claims["token_introspection"]["client_id"], dyn_id);
+
     // An unknown token: active false, and nothing else.
     let (_, _, body) = introspect_jwt(&app, Some((&rs_id, &rs_secret)), "not-a-token").await;
     let claims = verify_with_jwks(&app, &body).await;

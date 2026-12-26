@@ -258,6 +258,151 @@ async fn open_registration_is_a_policy_and_is_rate_limited() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn open_registration_refuses_non_interactive_grants() {
+    let Some((pool, db)) = isolated_pool("register_open_grants").await else {
+        return;
+    };
+    let app = spawn(&pool, issuer_patch()).await;
+    let (owner, org) = owner(&app, "ada@example.com").await;
+    testing::store_settings(
+        &pool,
+        &json!({
+            "issuer": ISSUER,
+            "scopeCatalog": ["reports:read", "reports:write"],
+            "clients": { "registration": {
+                "policy": "open", "openRegistrationOrganization": org,
+                "rateLimit": { "maxRequests": 20, "windowSeconds": 3600 }
+            }}
+        }),
+    )
+    .await;
+    app.state.reload_settings().await.unwrap();
+
+    // Anonymous open registration cannot mint client_credentials or jwt-bearer clients.
+    for (case, body) in [
+        (
+            "client_credentials",
+            json!({
+                "client_name": "Anon Machine",
+                "grant_types": ["client_credentials"],
+                "response_types": [],
+                "scope": "reports:read"
+            }),
+        ),
+        (
+            "jwt-bearer",
+            json!({
+                "client_name": "Anon Assertion",
+                "grant_types": ["urn:ietf:params:oauth:grant-type:jwt-bearer"],
+                "response_types": [],
+                "scope": "reports:read"
+            }),
+        ),
+    ] {
+        let (status, _, err) = register(&app, None, &body).await;
+        assert_eq!(status, 400, "{case}: {err}");
+        assert_eq!(err["error"], "invalid_client_metadata", "{case}: {err}");
+    }
+
+    // Nor can an open-registered authorization_code client escalate via PUT.
+    let (status, _, info) = register(&app, None, &web_client()).await;
+    assert_eq!(status, 201, "{info}");
+    let id = info["client_id"].as_str().unwrap();
+    let rat = info["registration_access_token"].as_str().unwrap();
+    let uri = app.url(&format!("/oauth/register/{id}"));
+    let (status, _, err) = call(with_token(rat).put(&uri).json(&json!({
+        "client_id": id,
+        "grant_types": ["client_credentials"],
+        "response_types": [],
+        "scope": "reports:read"
+    })))
+    .await;
+    assert_eq!(status, 400, "{err}");
+    assert_eq!(err["error"], "invalid_client_metadata", "{err}");
+
+    // Switching the organization off open registration does not let an
+    // existing dynamic client add non-interactive grants via PUT either.
+    hekatekey_postgres::PgSettingsStore::new(pool.clone())
+        .put(
+            hekatekey_postgres::SettingsScope::Organization(org.parse().unwrap()),
+            &json!({ "registrationPolicy": "initial-access-token" }),
+            None,
+        )
+        .await
+        .unwrap();
+    app.state.reload_settings().await.unwrap();
+    assert_eq!(register(&app, None, &web_client()).await.0, 401);
+    for grant in [
+        "client_credentials",
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+    ] {
+        let (status, _, err) = call(with_token(rat).put(&uri).json(&json!({
+            "client_id": id,
+            "grant_types": [grant],
+            "response_types": [],
+            "scope": "reports:read"
+        })))
+        .await;
+        assert_eq!(status, 400, "{grant}: {err}");
+        assert_eq!(err["error"], "invalid_client_metadata", "{grant}: {err}");
+    }
+
+    // An administrator can still grant client_credentials via the admin route.
+    let (status, _, updated) = call(
+        owner
+            .put(app.url(&format!("/admin/organizations/{org}/clients/{id}")))
+            .json(&json!({
+                "grant_types": ["client_credentials"],
+                "response_types": [],
+                "scope": "reports:read"
+            })),
+    )
+    .await;
+    assert_eq!(status, 200, "{updated}");
+
+    // With an initial access token, client_credentials registration still works,
+    // and the client can update its own metadata while keeping that grant.
+    let iat = initial_token(&app, &owner, &org, json!({})).await;
+    let (status, _, machine) = register(
+        &app,
+        Some(&iat),
+        &json!({
+            "client_name": "Trusted Machine",
+            "grant_types": ["client_credentials"],
+            "response_types": [],
+            "scope": "reports:read"
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{machine}");
+    let m_id = machine["client_id"].as_str().unwrap();
+    let m_secret = machine["client_secret"].as_str().unwrap();
+    let m_rat = machine["registration_access_token"].as_str().unwrap();
+    let (status, _, kept) = call(
+        with_token(m_rat)
+            .put(app.url(&format!("/oauth/register/{m_id}")))
+            .json(&json!({
+                "client_id": m_id,
+                "client_name": "Trusted Machine v2",
+                "grant_types": ["client_credentials"],
+                "response_types": [],
+                "scope": "reports:read"
+            })),
+    )
+    .await;
+    assert_eq!(status, 200, "{kept}");
+    let (status, _, token) = call(
+        reqwest::Client::new()
+            .post(app.url("/oauth/token"))
+            .basic_auth(m_id, Some(m_secret))
+            .form(&[("grant_type", "client_credentials")]),
+    )
+    .await;
+    assert_eq!(status, 200, "{token}");
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_organization_can_disable_registration() {
     let Some((pool, db)) = isolated_pool("register_disabled").await else {
         return;
@@ -599,24 +744,26 @@ async fn deleting_a_client_invalidates_everything_about_it() {
         return;
     };
     let app = spawn(&pool, issuer_patch()).await;
-    let (info, owner) = registered(&app).await;
-    let (_, _, me) = call(owner.get(app.url("/auth/me"))).await;
-    let org = me["organization"]["organizationId"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let (owner, org) = owner(&app, "ada@example.com").await;
+    let iat = initial_token(&app, &owner, &org, json!({})).await;
+    let (status, _, info) = register(
+        &app,
+        Some(&iat),
+        &json!({
+            "client_name": "Machine App",
+            "grant_types": ["client_credentials"],
+            "response_types": [],
+            "scope": "reports:read"
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{info}");
     let id = info["client_id"].as_str().unwrap();
     let secret = info["client_secret"].as_str().unwrap();
     let rat = info["registration_access_token"].as_str().unwrap();
     let uri = app.url(&format!("/oauth/register/{id}"));
 
-    // Give it client credentials and a token first.
-    let (status, _, _) = call(with_token(rat).put(&uri).json(&json!({
-        "client_id": id, "grant_types": ["client_credentials"], "response_types": [],
-        "scope": "reports:read"
-    })))
-    .await;
-    assert_eq!(status, 200);
+    // Mint a client-credentials token first.
     let (status, _, token) = call(
         reqwest::Client::new()
             .post(app.url("/oauth/token"))

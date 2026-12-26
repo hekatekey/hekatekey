@@ -370,7 +370,7 @@ signingAlgorithm = "ML-DSA-65"</code></pre>
     <section class="doc-section" id="jwks-rotation">
       <div class="doc-kicker" data-doc-s="jwks_k">Cryptography</div>
       <h2><span data-doc-s="jwks_h">JWKS Publication &amp; Key Rotation</span> <a class="anchor-link" href="#jwks-rotation">#</a></h2>
-      <p data-doc-html="jwks_p">A fresh deployment bootstraps one active key per algorithm (<code>ES256</code>, <code>RS256</code>, <code>PS256</code>, <code>ML-DSA-65</code>, <code>ML-DSA-87</code>) and publishes all five at <code>GET /.well-known/jwks.json</code>. Calling <code>POST /auth/signing-keys/rotate</code> rotates all algorithms atomically while retaining retiring keys until every token they signed has expired.</p>
+      <p data-doc-html="jwks_p">A fresh deployment bootstraps one active key per algorithm (<code>ES256</code>, <code>RS256</code>, <code>PS256</code>, <code>ML-DSA-65</code>, <code>ML-DSA-87</code>) and publishes all five at <code>GET /.well-known/jwks.json</code>. Calling <code>POST /auth/signing-keys/rotate</code> publishes a new key per algorithm first. The new keys start to sign a few minutes later, when no cached key set can lack them, and the previous keys stay published until every token they signed has expired. Add <code>?immediate=true</code> for keys that must stop signing at once.</p>
     </section>
 
     <section class="doc-section" id="oauth-fapi">

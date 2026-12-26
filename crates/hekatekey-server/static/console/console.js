@@ -363,7 +363,7 @@
           ? el("span", { class: "ty-btn-row" }, [k.alg, badge("PQC", "ok")])
           : k.alg,
         badge(k.state, k.state === "active" ? "ok" : "warn"),
-        fmtDate(k.activatedAt || k.createdAt),
+        k.activatedAt ? fmtDate(k.activatedAt) : `from ${fmtDate(k.activateAfter)}`,
       ]),
       "No signing keys visible."
     );
@@ -876,7 +876,7 @@
   $("rotate-key-btn").addEventListener("click", async () => {
     try {
       await api("/auth/signing-keys/rotate", { method: "POST", body: {} });
-      toast("Signing key rotated");
+      toast("New signing keys published. They start to sign when cached key sets have expired.");
       loadOverview();
     } catch (err) {
       toast(err.message, true);

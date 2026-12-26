@@ -9,7 +9,7 @@
 //!   with a path, `/.well-known/oauth-authorization-server{path}`, RFC 8414
 //!   §3) — authorization-server metadata, the same document as OpenID
 //!   Connect discovery (see `crate::oauth::discovery`).
-//! - `GET /.well-known/jwks.json` — the active and retiring public keys.
+//! - `GET /.well-known/jwks.json` — the next, active and retiring public keys.
 //! - `POST /auth/token` — a signed-in browser session obtains its first
 //!   access + refresh pair (see below).
 //! - `POST /oauth/token` (RFC 6749 §3.2, form-encoded) —
@@ -65,6 +65,9 @@
 //! operators, to a `SuperAdmin`, and to owners of the one organization
 //! named by [`TokenSettings::key_admin_org`].
 //!
+//! A new key is published before it signs, and [`rotation`] makes the switch
+//! once no cached key set can lack it. `?immediate=true` switches at once.
+//!
 //! # Configuration and the seal
 //!
 //! The issuer and every tunable come from the settings documents (see
@@ -80,7 +83,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use axum::extract::rejection::FormRejection;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Form, Json};
@@ -97,9 +100,10 @@ use hekatekey_identity::refresh::{
 };
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::signing_key::{
-    generate_signing_key_for, open_private_key, open_signer, publishable_jwks, retirement_delay,
-    rotate_signing_key_for, seal_private_key, Jwks, KeyEncryptionKeyRing, SealedPrivateKey,
-    SigningAlgorithm, SigningKey, SigningKeyStore, TokenSigner,
+    activation_delay, generate_signing_key_for, is_due, open_private_key, open_signer,
+    publishable_jwks, retirement_delay, rotate_signing_key_for, seal_private_key, Jwks,
+    KeyEncryptionKeyRing, SealedPrivateKey, SigningAlgorithm, SigningKey, SigningKeyStore,
+    TokenSigner,
 };
 use hekatekey_identity::storage::{RefreshTokenStorage, Storage};
 use hekatekey_identity::token::{
@@ -327,6 +331,16 @@ impl TokenConfig {
         }
     }
 
+    /// How long a new key is published before it signs: every key set an
+    /// instance or a client cached without it has expired by then.
+    pub fn activation_delay(&self) -> Duration {
+        activation_delay(
+            Duration::seconds(KEY_CACHE_SECONDS),
+            Duration::seconds(i64::from(JWKS_MAX_AGE_SECONDS)),
+            self.clock_leeway(),
+        )
+    }
+
     /// How long a demoted key stays published: the longest lifetime of any
     /// JWT the key can have signed (access token, ID token, JARM response,
     /// logout token) plus the configured grace, but never less than
@@ -426,6 +440,7 @@ pub(crate) struct ClaimExtras {
 mod service;
 #[allow(unused_imports)]
 pub use service::*;
+pub mod rotation;
 mod wire;
 #[allow(unused_imports)]
 pub use wire::*;
