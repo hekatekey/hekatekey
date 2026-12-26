@@ -345,6 +345,12 @@ mod tests {
             ),
             ("regexPattern(a|b)", "ab", RuleViolation::Pattern, "b"),
             (
+                r"regexPattern(\p{Lu}.*)",
+                "ab",
+                RuleViolation::Pattern,
+                "Ab",
+            ),
+            (
                 "passwordBlacklist(top.txt)",
                 "Password1",
                 RuleViolation::Common,
