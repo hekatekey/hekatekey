@@ -15,10 +15,10 @@ use uuid::Uuid;
 
 use crate::db::{db_error, micros, Db};
 use crate::store::{
-    oauth_client, org, settings, AGENTS, AUTHORIZATION_CODES, BACKCHANNEL_REQUESTS, CLIENTS,
+    oauth_client, org, saml, settings, AGENTS, AUTHORIZATION_CODES, BACKCHANNEL_REQUESTS, CLIENTS,
     CONSENTS, CREDENTIALS, DEVICE_AUTHORIZATIONS, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS,
     INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, PASSWORD_RESETS, PLATFORM_ADMINS,
-    RESOURCES, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS,
+    RESOURCES, SAML_REALM_KEYS, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USER_ATTRIBUTES,
 };
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -145,6 +145,7 @@ impl Pending {
                 org::delete_memberships(db, *org_id, self).await?;
                 oauth_client::delete_clients(db, *org_id, self).await?;
                 settings::delete_settings(db, *org_id, self).await?;
+                saml::delete_saml(db, *org_id, self).await?;
                 let pages = doc! { "scope": SettingsScope::Organization(*org_id).id() };
                 for collection in [UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS] {
                     self.delete_all(db, collection, &pages).await?;
@@ -162,6 +163,8 @@ impl Pending {
                     AUTHORIZATION_CODES,
                     CONSENTS,
                     RESOURCES,
+                    SAML_REALM_KEYS,
+                    USER_ATTRIBUTES,
                     DEVICE_AUTHORIZATIONS,
                     BACKCHANNEL_REQUESTS,
                 ] {
@@ -178,6 +181,7 @@ impl Pending {
                     MFA_CHALLENGES,
                     AUTHORIZATION_CODES,
                     CONSENTS,
+                    USER_ATTRIBUTES,
                     BACKCHANNEL_REQUESTS,
                 ] {
                     self.delete_all(db, collection, &of_user).await?;
