@@ -1110,7 +1110,7 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: crate::authorization_services_store::MIGRATIONS,
     },
     Migration {
-        version: "0027_uma_tickets",
+        version: "0028_uma_tickets",
         description: "What is asked of the owners of resources (UMA 2.0 permission tickets)",
         sql: crate::authorization_services_store::TICKET_MIGRATIONS,
     },
