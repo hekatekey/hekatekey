@@ -569,6 +569,11 @@ async fn a_session_enters_another_realm_with_the_age_of_its_sign_in() {
         async move { sqlx::query(&sql).execute(pool).await.unwrap() }
     };
 
+    // The password is older than every sign-in below.
+    world
+        .sql("UPDATE hekatekey_credentials SET updated_at = now() - interval '1 day'")
+        .await;
+
     // Recent enough: a session for the rest of the time.
     let browser = Browser::new(app);
     world.sign_in(&browser, "openid").await;
