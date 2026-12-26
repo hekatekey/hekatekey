@@ -104,16 +104,13 @@ account that has none, simply has no document, so no partial index is needed.
 | Members | user name per organization, one for SCIM and Keycloak |
 | Client names | per organization, one kind for OAuth client ids, Keycloak client ids and SAML entity ids |
 | Provider aliases | per organization, one kind for OpenID Connect and SAML |
-| Credentials found by hash | WebAuthn challenge, SCIM token, initial access token, registration token |
+| Credentials found by hash | WebAuthn challenge, SCIM token, registration token |
 | WebAuthn | credential id |
 | Grants | device user code; CIBA approval id |
-| Agents | one per client |
-| Resource servers | organization, or none, and URI |
 | Federated accounts | provider and external subject, for each protocol |
 | SAML clients | name in the URL of an IdP-initiated sign-in, per organization |
-| Signing keys | one active and one next: per algorithm for tokens, one pair for SAML; one active for security events |
+| Signing keys | one active and one next for SAML; one active for security events |
 | Shared signals | event id; delivery `jti`; stream and event |
-| Hosted pages | one active template per scope and page; one active stylesheet per scope |
 | Keycloak | role name per organization and client; client scope name per organization; service account per client, and its user name per organization |
 
 Names that span two tables on PostgreSQL, where a lock and a query keep them
@@ -124,11 +121,23 @@ before.
 
 These are composite primary keys instead: a lockout, by account and organization
 or none; a participant of a SAML session, by session and client; the settings
-of an organization. A registration token has its client as primary key, so that
-a rotation replaces it. An invitation, a password reset and an MFA challenge
-have the hash of their token, which never changes, so one read finds them. A password reset has
-no unique value for "one pending": the transaction that creates one increments
-`rev` on the account and ends the others.
+of an organization; an agent, by its client; a consent, by account, organization
+and client; a resource server, by organization or none and URI; the private half
+of a token signing key, by algorithm and whether it is the active or the next
+one. A registration token is a field of
+its client, so that a rotation replaces it. A stylesheet, by scope, and a
+template, by scope and page, have one document that says which version is active
+and which is the last: so one is active at most, and each number is given once.
+
+An invitation, a password reset, an MFA challenge, an initial access token, an authorization code, a pushed request,
+a device authorization and a CIBA request have the hash of their token, which
+never changes, so one read finds them. A password reset has no unique value for
+"one pending": the transaction that creates one increments `rev` on the account
+and ends the others.
+
+The `unique` document of a user code or an approval id has the `ttl` of its
+owner, and no one releases it before. A code that expired is therefore taken a
+little longer, and the caller draws another one.
 
 Values are normalized as the code compares them today:
 
@@ -189,7 +198,7 @@ again and sees the first one's result.
 
 | PostgreSQL | Here |
 |---|---|
-| Row lock on a device, CIBA request or consent | one conditional `findOneAndUpdate`, or `rev` when the rule is in Rust |
+| Row lock on a code, device, CIBA request or consent | a transaction that reads it and writes to it, if only `rev` |
 | Row locks on a refresh token and its family | `rev` of the family |
 | Row lock on a lockout | `rev` of the lockout |
 | Row lock on an account (password reset, joining an organization, a sign-in linked to a directory) | `rev` of the account |
@@ -203,9 +212,11 @@ again and sees the first one's result.
 | Advisory lock for migrations and pruning | a lease with an owner and an expiry |
 | `FOR UPDATE SKIP LOCKED` (outbox, deliveries, logouts) | a lease taken with `findOneAndUpdate` |
 
-The rule of the last owner is not in the table. The server counts the owners and
-then changes one, in two calls, on every backend. It moves into the storage
-contract first; here it will be `rev` of the organization.
+The rule of the last owner is checked in the transaction that ends or lowers an
+ownership. It reads all owners and changes one, and conflicts with every other
+such change through `authz_rev`. Suspending a member has to do the same, also
+when their account is disabled: enabling an account does not touch the
+organization.
 
 A lease does not stop a slow owner whose lease ran out, so migrations are
 idempotent, pruning only deletes what is expired, and a delivery may be sent
@@ -232,8 +243,9 @@ twice. PostgreSQL also sends again after a crash; receivers deduplicate by
 - `ON CONFLICT DO NOTHING` has no equivalent inside a transaction: a duplicate
   key ends it. Default client scopes, the built-in client's roles, the subject
   salt, the first settings and memberships that may exist are read first, and
-  inserted as missing. `SettingsStore::replace` for a first version is the
-  exception: there the duplicate is the answer.
+  inserted as missing. So are the first settings that `SettingsStore::replace`
+  writes: of two at once, the second runs again, finds them, and answers that
+  the version is another.
 - A failed condition is an answer, never retried.
 
 Random values (tokens, ids) are generated before the first attempt, so a
@@ -262,13 +274,13 @@ by `_id`, with a time limit. If no majority answers in time, the request fails.
 | Membership, organization, and its `tokens_not_before` | `linearizable` |
 | Agent, and its sponsor's account and membership | `linearizable` |
 | Client: enabled, its secrets, token settings and policy | `linearizable` |
-| Consent | `linearizable` |
+| Consent; device or CIBA request shown or looked up | `linearizable` |
 | API key, SCIM token, initial access token, registration token | `linearizable` |
 | Roles that allow administration: platform administrators, realm and client roles, groups, service accounts | below |
 | Identity provider and SAML client: enabled, addresses, certificates | `linearizable` |
 | Account linked to an external subject | `linearizable` |
 | Event stream, before each poll or delivery | `linearizable` |
-| Code, refresh token, challenge, pushed request | none of its own: the write that consumes it needs a majority |
+| Code, refresh token, challenge, pushed request; a poll, a decision and the use of a device or CIBA request | none of its own: the write that consumes it needs a majority |
 | Resource server, settings, signing keys, hosted pages | `majority`: most are cached by the server, see below |
 | Lists for administration | `majority` |
 
@@ -380,8 +392,9 @@ TTL indexes only clean up, and late. Every read compares `expires_at` itself.
 `Installer::migrate` creates the indexes and runs numbered, idempotent steps
 under a lease; the number of the last one is stored. A binary older than the
 stored number refuses to start. `Installer::initialize` is one transaction that
-inserts the installation document: of two concurrent runs, one gets a duplicate
-key and reports that the deployment is already initialized.
+inserts the installation document first: of two concurrent runs, one conflicts
+there, runs again, finds it and reports that the deployment is already
+initialized.
 
 The URL is `mongodb://` or `mongodb+srv://` and must name a database. A URL
 that sets `retryWrites`, `readPreference`, `readConcernLevel`, `w` or `journal`
@@ -415,8 +428,12 @@ Each is one pull request and leaves the main branch working.
    Done so far: accounts, organizations, groups, lockout, rate limits, audit,
    passwords and their resets, invitations, sign-up, TOTP and its challenges.
 3. OAuth clients, codes, refresh tokens, agents, CIBA, devices, signing keys;
-   `initialize`, which writes accounts and clients.
+   `initialize`, which writes accounts and clients. Done so far: API keys,
+   OAuth clients with their credentials, initial access tokens, agents, token
+   signing keys, authorization codes, consent, resource servers, pushed requests,
+   devices, CIBA, `initialize`.
 4. OpenID Connect, logout, settings, hosted pages, SAML, SCIM, shared signals.
+   Done so far: settings, hosted pages.
 5. Keycloak API and import. `hekatekey init` and `serve` accept the URL from
    step 4 on, without the Keycloak routes until this one.
 6. Benchmark against PostgreSQL, with its method, in `performance.md`.

@@ -152,6 +152,10 @@ pub struct MayAct {
     pub sub: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<TokenSubjectKind>,
+    /// Where it may act: the audience of the token the subject handed over,
+    /// when that was not the deployment as a whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aud: Option<Audience>,
 }
 
 /// `aud` may be one string or an array (RFC 7519 §4.1.3); this crate mints

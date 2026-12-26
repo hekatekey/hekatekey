@@ -3,14 +3,15 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
-use mongodb::bson::{doc, Document};
+use mongodb::bson::{doc, Bson, Document};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::db::Db;
 use crate::tx::{Tx, TxError};
-use crate::value::{uuid, Fields};
+use crate::value::{date, uuid, Fields};
 
 pub(crate) const UNIQUE: &str = "unique";
 
@@ -48,6 +49,19 @@ impl Unique<'_> {
         taken: impl FnOnce() -> Error,
     ) -> Result<(), TxError> {
         let document = doc! { "_id": self.id(), "owner": owner };
+        tx.insert_new(UNIQUE, document, taken).await
+    }
+
+    /// As [`Self::claim`], for an owner that is deleted by its `ttl`: so is the
+    /// claim. Nothing releases it before.
+    pub(crate) async fn claim_until(
+        &self,
+        tx: &mut Tx,
+        owner: &str,
+        ttl: DateTime<Utc>,
+        taken: impl FnOnce() -> Error,
+    ) -> Result<(), TxError> {
+        let document = doc! { "_id": self.id(), "owner": owner, "ttl": date(ttl) };
         tx.insert_new(UNIQUE, document, taken).await
     }
 
@@ -100,11 +114,33 @@ impl Unique<'_> {
         };
         let id = Uuid::parse_str(&owner)
             .map_err(|_| Error::Database(format!("the owner of a unique {}", self.kind)))?;
-        let found: Option<Document> = db.authorizing_read(collection, uuid(id)).await?;
-        match found {
-            Some(document) if has_it(&document)? => Ok(Some(document)),
-            _ => Ok(None),
+        read_owner(db, collection, uuid(id), has_it).await
+    }
+
+    /// As [`Self::find`], when the `_id` of the owner is a string.
+    pub(crate) async fn find_named(
+        &self,
+        db: &Db,
+        collection: &str,
+        has_it: impl FnOnce(&Document) -> Result<bool, Error>,
+    ) -> Result<Option<Document>, Error> {
+        match self.owner(db).await? {
+            Some(owner) => read_owner(db, collection, owner.into(), has_it).await,
+            None => Ok(None),
         }
+    }
+}
+
+async fn read_owner(
+    db: &Db,
+    collection: &str,
+    id: Bson,
+    has_it: impl FnOnce(&Document) -> Result<bool, Error>,
+) -> Result<Option<Document>, Error> {
+    let found: Option<Document> = db.authorizing_read(collection, id).await?;
+    match found {
+        Some(document) if has_it(&document)? => Ok(Some(document)),
+        _ => Ok(None),
     }
 }
 

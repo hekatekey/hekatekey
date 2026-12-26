@@ -278,6 +278,11 @@ hash it wrote and replaces only a credential still equal to it. An existing
 TOTP enrollment is kept, and an account a platform operator disabled stays so.
 Masked secrets are not regenerated on a re-run.
 
+Roles follow `--map-role` on each run. When no role
+of the realm makes an owner, the owners the organization already has stay
+owners, and the report says so. A run that disables all of them is refused and
+changes nothing.
+
 ## Passwords
 
 Keycloak stores a password credential as `secretData` `{value, salt}` and

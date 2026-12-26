@@ -271,6 +271,14 @@ impl HekatekeyState {
         crate::ssf::worker::spawn(self.clone())
     }
 
+    /// Start the SSF delivery worker and exit cleanly when `shutdown` resolves.
+    pub fn spawn_ssf_worker_with_shutdown<F>(&self, shutdown: F) -> tokio::task::JoinHandle<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        crate::ssf::worker::spawn_with_shutdown(self.clone(), shutdown)
+    }
+
     /// One pass of the delivery worker, now — for tests and tools that do
     /// not run [`Self::spawn_ssf_worker`].
     pub async fn run_ssf_worker_once(
@@ -284,6 +292,17 @@ impl HekatekeyState {
     /// starts one per process.
     pub fn spawn_signing_key_worker(&self) -> tokio::task::JoinHandle<()> {
         crate::auth::token_routes::rotation::spawn(self.clone())
+    }
+
+    /// Start the signing key rotation worker and exit cleanly when `shutdown` resolves.
+    pub fn spawn_signing_key_worker_with_shutdown<F>(
+        &self,
+        shutdown: F,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        crate::auth::token_routes::rotation::spawn_with_shutdown(self.clone(), shutdown)
     }
 
     /// One pass of that task, now — for tests and tools that do not run
@@ -300,6 +319,17 @@ impl HekatekeyState {
         crate::ldap::sync::spawn(self.clone())
     }
 
+    /// Start the directory sync worker and exit cleanly when `shutdown` resolves.
+    pub fn spawn_directory_worker_with_shutdown<F>(
+        &self,
+        shutdown: F,
+    ) -> tokio::task::JoinHandle<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        crate::ldap::sync::spawn_with_shutdown(self.clone(), shutdown)
+    }
+
     /// One pass of that task, now: how many directories it synchronized.
     /// For tests and tools that do not run [`Self::spawn_directory_worker`].
     pub async fn run_directory_worker_once(&self) -> Result<usize, hekatekey_core::Error> {
@@ -311,6 +341,14 @@ impl HekatekeyState {
     /// process.
     pub fn spawn_logout_worker(&self) -> tokio::task::JoinHandle<()> {
         crate::logout::backchannel::spawn(self.clone())
+    }
+
+    /// Start the back-channel logout worker and exit cleanly when `shutdown` resolves.
+    pub fn spawn_logout_worker_with_shutdown<F>(&self, shutdown: F) -> tokio::task::JoinHandle<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        crate::logout::backchannel::spawn_with_shutdown(self.clone(), shutdown)
     }
 
     /// One pass of the back-channel logout worker, now — for tests and
