@@ -125,6 +125,9 @@ async fn sessions(
                 ..*query
             };
             let policies = offline_policies(state, realm, &of_any_client).await?;
+            if policies.is_empty() {
+                return Ok(Vec::new());
+            }
             store.offline_sessions(query, &policies, page).await
         }
     };
@@ -147,6 +150,9 @@ async fn counts(
         }
         Kind::Offline => {
             let policies = offline_policies(state, realm, query).await?;
+            if policies.is_empty() {
+                return Ok(HashMap::new());
+            }
             store.offline_session_counts(query, &policies).await
         }
     };
