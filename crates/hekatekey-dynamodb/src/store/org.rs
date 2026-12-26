@@ -8,6 +8,7 @@ use hekatekey_identity::org_store::{
 use hekatekey_identity::role::{normalize_role, MemberStatus, Role};
 use uuid::Uuid;
 
+use super::group::leave_groups;
 use super::{
     get_array, live, lost_race, member_key, now, org_key, query_org, user_key, user_org_key,
     user_pk, MAX_RACES,
@@ -424,6 +425,9 @@ impl OrganizationStore for DynamoOrganizationStore {
     }
 
     async fn remove_member(&self, org_id: Uuid, user_id: Uuid) -> Result<(), Error> {
+        // Or a member who returns would have the old groups. Before, so that a
+        // removal cut short leaves none; and after, for one joined meanwhile.
+        leave_groups(&self.table, org_id, user_id).await?;
         let mut tx = Tx::new();
         let key = member_key(org_id, user_id);
         let member = tx.delete(&self.table, key, Some(Expr::exists()));
@@ -435,6 +439,7 @@ impl OrganizationStore for DynamoOrganizationStore {
                 e.unexpected("remove member")
             }
         })?;
+        leave_groups(&self.table, org_id, user_id).await?;
         delete_unreachable(&self.table, user_id).await
     }
 

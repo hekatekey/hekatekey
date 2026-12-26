@@ -362,6 +362,13 @@ impl OrganizationStore for PgOrganizationStore {
                 format!("{org_id}/{user_id}"),
             ));
         }
+        // Or a member who returns would have the old groups and their roles.
+        sqlx::query("DELETE FROM hekatekey_group_members WHERE org_id = $1 AND user_id = $2")
+            .bind(org_id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
         member_names::delete_unreachable(&mut tx, &[user_id]).await?;
         tx.commit().await.map_err(db_err)
     }

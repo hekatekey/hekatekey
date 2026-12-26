@@ -1305,3 +1305,24 @@ pub async fn deleting_an_organization_deletes_its_accounts_without_an_email(stor
     assert_eq!(orgs.get_user(named).await.unwrap_err().status_code(), 404);
     orgs.get_user(reachable).await.unwrap();
 }
+
+/// Groups carry roles: who leaves and returns must not find the old ones.
+pub async fn a_member_who_returns_does_not_have_the_old_groups(stores: &Stores) {
+    let (orgs, groups) = (&stores.orgs, &stores.groups);
+    let org = orgs.create_organization("Acme").await.unwrap().org_id;
+    let ada = Uuid::now_v7();
+    let email = Some("ada@acme.test");
+    orgs.upsert_user(ada, email, None).await.unwrap();
+    let join = || orgs.add_member(org, ada, Role::Member, MemberStatus::Active);
+    join().await.unwrap();
+    let group = groups.create_group(org, "Admins", None).await.unwrap();
+    let group = group.group_id;
+    groups.add_group_member(org, group, ada).await.unwrap();
+
+    orgs.remove_member(org, ada).await.unwrap();
+    join().await.unwrap();
+    let theirs = groups.list_groups_for_user(org, ada).await.unwrap();
+    assert!(theirs.is_empty());
+    let members = groups.list_group_members(org, group).await.unwrap();
+    assert!(members.is_empty());
+}
