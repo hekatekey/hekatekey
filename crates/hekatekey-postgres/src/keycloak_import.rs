@@ -27,7 +27,7 @@ use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
 use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, REALM_MANAGEMENT};
 use hekatekey_identity::keycloak_import::{
     Finding, GeneratedSecret, ImportPlan, ImportRun, ImportSummary, PlannedClient,
-    PlannedSamlClient, PlannedServiceAccount, PlannedUser, Severity,
+    PlannedSamlClient, PlannedServiceAccount, PlannedUser, Severity, TotpSeeds,
 };
 use hekatekey_identity::keycloak_storage::{service_account_username, ServiceAccount};
 use hekatekey_identity::ldap::store::Link;
@@ -211,12 +211,12 @@ pub async fn import(
             &group_ids,
             &roles,
             &clients,
-            run.totp_seeds.as_deref(),
+            &run.totp_seeds,
             &mut summary,
         )
         .await?;
     }
-    if let Some(seeds) = &run.totp_seeds {
+    if let TotpSeeds::Sealed(seeds) = &run.totp_seeds {
         seal_seeds(&mut tx, org_id, seeds).await?;
     }
     for client in &plan.clients {
@@ -743,7 +743,7 @@ async fn write_user(
     group_ids: &BTreeMap<&str, Uuid>,
     roles: &RoleIds,
     clients: &BTreeMap<&str, String>,
-    seeds: Option<&TotpSeedKeeper>,
+    seeds: &TotpSeeds,
     summary: &mut ImportSummary,
 ) -> Result<(), Error> {
     let subject = format!("user:{}", user.username);
@@ -918,8 +918,8 @@ async fn write_user(
         }
         if let Some(secret) = &user.totp_secret_base32 {
             let stored = match seeds {
-                Some(seeds) => seeds.seal(user_id, secret)?,
-                None => secret.clone(),
+                TotpSeeds::Sealed(seeds) => seeds.seal(user_id, secret)?,
+                TotpSeeds::AsTheyCame => secret.to_string(),
             };
             let inserted = sqlx::query(
                 "INSERT INTO hekatekey_mfa (user_id, org_id, secret_base32, confirmed_at) \

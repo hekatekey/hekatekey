@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use hekatekey_identity::keycloak_import::{
     generate_secret, plan_import, Finding, ImportOptions, ImportPlan, ImportRun, ImportSummary,
-    Severity,
+    Severity, TotpSeeds,
 };
 use hekatekey_identity::role::Role;
 use hekatekey_identity::seal::{KeyProvider, PassphraseKeyProvider, RootKey};
@@ -241,11 +241,14 @@ pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, Strin
         Some(path) => Some(root_key(&storage, path).await?),
         None => None,
     };
-    let totp_seeds = root.as_ref().map(|root| {
-        let seeds = TotpSeedKeeper::default();
-        seeds.install_key(&root.totp_seed_key());
-        Arc::new(seeds)
-    });
+    let totp_seeds = match &root {
+        Some(root) => {
+            let seeds = TotpSeedKeeper::default();
+            seeds.install_key(&root.totp_seed_key());
+            TotpSeeds::Sealed(Arc::new(seeds))
+        }
+        None => TotpSeeds::AsTheyCame,
+    };
     let run = ImportRun {
         dry_run: args.dry_run,
         apply_global_settings: args.apply_global_settings,
