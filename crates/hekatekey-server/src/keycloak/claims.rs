@@ -33,6 +33,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::Realm;
+use crate::auth::sign_in_name::fill_email;
 use crate::ApiError;
 
 /// What every Keycloak user holds on the built-in `account` client.
@@ -104,12 +105,11 @@ async fn profile_claims(
     user_id: Uuid,
     scopes: &[String],
 ) -> Result<Map<String, Value>, Error> {
-    let profile = realm
-        .storage
-        .oidc
-        .user_profile(user_id)
-        .await?
-        .unwrap_or_default();
+    let profile = realm.storage.oidc.user_profile(user_id).await?;
+    let mut profile = profile.unwrap_or_default();
+    if scopes.iter().any(|scope| scope == "email") {
+        fill_email(&realm.storage, realm.org_id, user_id, &mut profile).await?;
+    }
     let mut claims = claims_for(&profile, scopes, None);
     claims.remove("updated_at");
     // The name the user signs in with here, never the one their profile

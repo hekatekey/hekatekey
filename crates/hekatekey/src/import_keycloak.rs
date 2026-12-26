@@ -122,6 +122,7 @@ fn print_summary(summary: &ImportSummary) {
     );
     println!("  TOTP: {} imported", summary.totp_imported);
     println!("  service accounts: {}", summary.service_accounts);
+    println!("  directories: {} created", summary.directories_created);
     println!("  groups: {}, roles: {}", summary.groups, summary.roles);
     if summary.dry_run {
         println!("Dry run: nothing was written.");

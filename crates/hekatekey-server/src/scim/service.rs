@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::ldap::config::EditMode;
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::scim::patch;
@@ -19,7 +20,7 @@ use hekatekey_identity::scim::store::{
     AccountEmail, GroupWrite, ScimGroupRecord, ScimStoreError, ScimUserRecord, UserUpdate,
     UserWrite, PASSWORD_NOT_PROVISIONED,
 };
-use hekatekey_identity::scim::{ScimError, ENTERPRISE_USER_SCHEMA};
+use hekatekey_identity::scim::{ScimError, ScimType, ENTERPRISE_USER_SCHEMA};
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
 use hekatekey_identity::storage::ScimStorage;
 use serde_json::{Map, Value};
@@ -31,6 +32,7 @@ use super::render::{self, Base};
 use crate::auth::login_hardening::{record, ClientContext};
 use crate::auth::new_password::{self, Holder};
 use crate::auth::routes::normalize_email;
+use crate::ldap::password::{keeper, read_only, Keeper};
 use crate::settings::EffectiveSettings;
 use crate::HekatekeyState;
 
@@ -281,8 +283,8 @@ fn account_display_name(input: &UserInput) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
-/// Hash a password set through SCIM: the password rules, PRECIS OpaqueString preparation, then Argon2id off the async executor.
-async fn hash_new_password(
+/// The password as it is stored, if the password rules accept it.
+async fn check_new_password(
     ctx: &Ctx,
     holder: Holder<'_>,
     password: &str,
@@ -291,9 +293,40 @@ async fn hash_new_password(
     new_password::check(&ctx.state, holder, &prepared)
         .await
         .map_err(|e| ScimError::invalid_value(e.message().to_string()))?;
+    Ok(prepared)
+}
+
+/// Hash a password set through SCIM: the password rules, PRECIS OpaqueString
+/// preparation, then Argon2id off the async executor.
+async fn hash_new_password(
+    ctx: &Ctx,
+    holder: Holder<'_>,
+    password: &str,
+) -> Result<String, ScimError> {
+    let prepared = check_new_password(ctx, holder, password).await?;
     crate::auth::argon2_pool::hash_password(prepared)
         .await
         .map_err(|e| internal("hashing a password", e))
+}
+
+fn of_directory(e: crate::ApiError) -> ScimError {
+    let scim_type = (e.status() == StatusCode::BAD_REQUEST).then_some(ScimType::InvalidValue);
+    ScimError::new(e.status().as_u16(), scim_type, e.message())
+}
+
+/// Refuse a change to what the member's directory keeps: the next
+/// synchronization would undo it.
+async fn directory_allows(ctx: &Ctx, user_id: Uuid) -> Result<(), ScimError> {
+    let mode = crate::ldap::password::edit_mode(&ctx.state, user_id)
+        .await
+        .map_err(|e| internal("reading a member's directory", e))?;
+    match mode {
+        None | Some(EditMode::Unsynced) => Ok(()),
+        Some(EditMode::ReadOnly | EditMode::Writable) => Err(ScimError::mutability(
+            "the member's name and email are kept in the organization's directory: \
+             change them there",
+        )),
+    }
 }
 
 /// Whether `password` is already the account's password (an identity
@@ -543,6 +576,7 @@ async fn update_user(
     ctx.caller.require_write()?;
     let id = parse_id(raw_id)?;
     let mut hashed: Option<(String, String)> = None;
+    let mut in_directory = false;
     for _ in 0..WRITE_ATTEMPTS {
         let record = load_user(ctx, id).await?;
         let (current, etag) = render::user(&ctx.base, &record);
@@ -555,6 +589,7 @@ async fn update_user(
         }
         let mut next = user_input(normalize(ResourceKind::User, &proposed)?)?;
         let now = user_input(normalize(ResourceKind::User, &current)?)?;
+        let sets_active = next.active.is_some();
         match semantics {
             Semantics::Put => {
                 if next.role.is_none() {
@@ -597,6 +632,14 @@ async fn update_user(
         if unchanged {
             // Deactivating again finishes a sign-out that failed before.
             if next.active == Some(false) {
+                // And lasts when it was only their directory's word.
+                if sets_active {
+                    let admin = &ctx.state.storage.admin;
+                    let pinned = admin.set_member_suspended(ctx.caller.org_id, id, true);
+                    pinned
+                        .await
+                        .map_err(|e| internal("suspending a member", e))?;
+                }
                 end_member_access(ctx, id).await?;
             }
             return Ok(Outcome::new(
@@ -605,7 +648,27 @@ async fn update_user(
                 user_location(ctx, id),
             ));
         }
+        let attributes_changed = next.user_name != now.user_name
+            || next.document != now.document
+            || next.external_id != now.external_id;
+        if next.user_name != now.user_name
+            || next.document != now.document
+            || required_email.is_some_and(|email| email != record.email.as_deref())
+        {
+            directory_allows(ctx, id).await?;
+        }
+        let keeper = match &next.password {
+            Some(_) => keeper(&ctx.state, id).await.map_err(of_directory)?,
+            None => Keeper::Here,
+        };
         let password_hash = match &next.password {
+            Some(_) if matches!(keeper, Keeper::ReadOnly) => {
+                return Err(ScimError::mutability(read_only().message().to_string()));
+            }
+            Some(password) if matches!(keeper, Keeper::Directory(..)) => {
+                check_new_password(ctx, Holder::Account(id), password).await?;
+                None
+            }
             Some(password) => match &hashed {
                 Some((plain, hash)) if plain == password => Some(hash.clone()),
                 _ => {
@@ -616,9 +679,18 @@ async fn update_user(
             },
             None => None,
         };
-        let attributes_changed = next.user_name != now.user_name
-            || next.document != now.document
-            || next.external_id != now.external_id;
+        // First, as it may be refused: nothing else is changed then.
+        if let (Keeper::Directory(directory, link), Some(password), false) =
+            (&keeper, &next.password, in_directory)
+        {
+            let password = prepare_password(password);
+            crate::ldap::password::write(&ctx.state, directory, link, &password)
+                .await
+                .map_err(|not_set| of_directory(not_set.into()))?;
+            in_directory = true;
+            // Whatever comes of the rest.
+            end_all_sessions(ctx, id).await?;
+        }
         let mut write = next.write(&ctx.caller, password_hash, email);
         if write.password_hash.is_some() {
             write.keep_passwords = new_password::keeps(&ctx.state, id)
@@ -630,7 +702,8 @@ async fn update_user(
             .update_user(ctx.caller.org_id, id, record.revision, &write)
             .await
         {
-            Ok(update) => {
+            Ok(mut update) => {
+                update.password_changed |= in_directory;
                 let updated = load_user(ctx, id).await?;
                 after_user_update(ctx, id, update, attributes_changed, &record, &updated).await?;
                 return Ok(Outcome::new(

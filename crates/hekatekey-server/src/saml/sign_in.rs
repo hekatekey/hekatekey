@@ -366,11 +366,16 @@ async fn assertion(
         session_id,
     } = subject;
     let org_id = sign_in.org_id;
-    let user = state
+    let mut user = state
         .orgs
         .get_user(user_id)
         .await
         .map_err(|e| internal_error("loading user for SAML assertion", e))?;
+    if user.email.is_none() {
+        user.email = sign_in_name::directory_email(&state.storage, Some(org_id), user_id)
+            .await
+            .map_err(|e| internal_error("reading a directory's email", e))?;
+    }
     let Some(name_id) = name_id(state, sp, &sign_in.name_id_format, &user).await? else {
         return refuse(state, ctx, sign_in, Refusal::NoNameId).await;
     };
