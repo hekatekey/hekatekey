@@ -2381,7 +2381,7 @@ impl World {
         let ttl = chrono::Duration::minutes(30);
         let address = format!("{name}@directory.example");
         let made = resets
-            .create_password_reset(user, &address, &hash, ttl)
+            .create_password_reset(user, &address, &hash, ttl, None)
             .await;
         made.unwrap();
         token

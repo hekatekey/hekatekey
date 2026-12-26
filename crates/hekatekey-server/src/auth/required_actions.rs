@@ -124,7 +124,7 @@ pub(crate) async fn barriers(
 }
 
 /// Whether `user_id` can sign in by themselves.
-async fn has_credentials(state: &HekatekeyState, user_id: Uuid) -> Result<bool, Error> {
+pub(crate) async fn has_credentials(state: &HekatekeyState, user_id: Uuid) -> Result<bool, Error> {
     match state.credentials.get_password_hash(user_id).await {
         Ok(_) => return Ok(true),
         Err(e) if e.is_not_found() => {}

@@ -208,6 +208,7 @@ macro_rules! identity_contract {
             password_reset::concurrent_requests_leave_exactly_one_pending_reset,
             password_reset::a_reset_ends_when_the_account_gets_another_email,
             password_reset::a_reset_and_another_email_at_once_leave_no_link,
+            password_reset::a_link_for_a_first_password_says_whose_it_is,
             provision::signup_is_atomic_and_rejects_a_taken_email_without_leftovers,
             provision::an_organization_can_take_a_chosen_id_and_be_renamed,
             provision::an_invitation_is_redeemed_once_by_a_new_user,

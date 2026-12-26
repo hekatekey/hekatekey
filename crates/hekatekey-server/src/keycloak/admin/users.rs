@@ -12,7 +12,9 @@ use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_representation::{string, user};
 use hekatekey_identity::keycloak_storage::RoleHolder;
-use hekatekey_identity::mailer::{password_reset_email, required_actions_email};
+use hekatekey_identity::mailer::{
+    first_password_email, password_reset_email, required_actions_email,
+};
 use hekatekey_identity::org_store::User;
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::required_actions::RequiredAction;
@@ -30,7 +32,7 @@ use super::service_accounts::{self, account, account_to_change, Account};
 use super::{created, db, millis, object, page, search_term, Admin, KcError, KcResult, Realm};
 use crate::auth::admin_routes::sign_out_in_org;
 use crate::auth::login_hardening::ClientContext;
-use crate::auth::password_reset_routes::{issue_password_reset, ResetMail};
+use crate::auth::password_reset_routes::{issue_password_reset, MailedLink, ResetMail};
 use crate::auth::required_actions::realm_actions;
 use crate::keycloak::mail::mailer_of;
 use crate::scim::service;
@@ -869,19 +871,29 @@ async fn ask_by_email(
     let sent = async {
         let organization = state.orgs.get_organization(org_id).await?.name;
         if new_password {
-            let with_link = |to: &str, link: &str, minutes| match names.is_empty() {
-                true => password_reset_email(to, link, minutes),
-                false => required_actions_email(to, &organization, &names, Some((link, minutes))),
+            let with_link = |mailed: &MailedLink| {
+                let (to, link, minutes) = (mailed.to, mailed.link, mailed.minutes);
+                if !names.is_empty() {
+                    let link = Some((link, minutes));
+                    return required_actions_email(to, &organization, &names, link);
+                }
+                match mailed.first {
+                    true => first_password_email(to, &organization, link, minutes),
+                    false => password_reset_email(to, link, minutes),
+                }
             };
-            return match issue_password_reset(state, &account, lasting, &with_link).await? {
+            let sent =
+                issue_password_reset(state, &account, lasting, Some(org_id), &with_link).await?;
+            return match sent {
                 ResetMail::Sent => Ok(()),
                 ResetMail::TooMany => Err(KcError::new(
                     StatusCode::TOO_MANY_REQUESTS,
                     "The account was sent as many password reset emails as it may within an hour",
                 )),
                 ResetMail::Pointless => Err(KcError::bad_request(
-                    "UPDATE_PASSWORD: the user has no password a link could reset, or the \
-                     server has no public address to link to",
+                    "UPDATE_PASSWORD: a link gives no password to a user who signs in in another \
+                     way or belongs to other organizations too, or the server has no public \
+                     address to link to",
                 )),
             };
         }
