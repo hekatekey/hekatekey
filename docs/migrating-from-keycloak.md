@@ -134,8 +134,10 @@ import rows of the
   settings (SMTP lives in `hekatekey.toml`), user required actions and linked
   identity-provider accounts.
 - Deployment-wide settings, unless `--apply-global-settings`.
-- Keycloak's `defaultSignatureAlgorithm`: Hekatekey signs with the deployment's
-  `tokens.signingAlgorithm`.
+- Keycloak's `defaultSignatureAlgorithm` when set to an algorithm Hekatekey
+  does not sign with (such as `RS512` or `ES384`); supported values (`RS256`,
+  `ES256`, `PS256`, `ML-DSA-65`, `ML-DSA-87`) are imported as the
+  organization's `signingAlgorithm` override.
 
 **Changed (imported, not exactly as Keycloak had it)**
 

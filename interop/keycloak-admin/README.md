@@ -103,6 +103,8 @@ Hekatekey's real ones: 600 s access tokens, refresh families that rotate
   token side and their protocol mappers are not there yet. The user
   profile is stored, not enforced. Keys have no `publicKey` or
   `certificate` (the JWKS has the keys).
-- `defaultSignatureAlgorithm` is not in the realm representation (the
-  provider reads anything but its own default as drift). The algorithm is
-  in the discovery document and the JWKS.
+- `defaultSignatureAlgorithm` accepts `ML-DSA-65`, `ML-DSA-87`, `ES256`,
+  `RS256` and `PS256` per realm (platform operators only) and switches that
+  realm's signing algorithm without affecting other realms. It is omitted from
+  the realm representation while unset so Terraform sees no drift when
+  `default_signature_algorithm` is omitted.
