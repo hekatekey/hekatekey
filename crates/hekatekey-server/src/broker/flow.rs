@@ -5,6 +5,8 @@
 //! - `GET /auth/broker/{org}/{alias}/callback` (and Keycloak alias
 //!   `GET /realms/{realm}/broker/{alias}/endpoint`)
 //!
+//! A SAML provider's alias at the login URL starts a SAML sign-in.
+//!
 //! Every outbound request (`token_endpoint`, `jwks_uri`, `userinfo_endpoint`)
 //! and the upstream `authorization_endpoint` redirect pass through the
 //! SSRF-guarded [`crate::clients::fetch::Fetcher`].
@@ -16,23 +18,23 @@ use chrono::{Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{
     broker_secret_label, build_authorization_url, hash_broker_state, parse_email_verified,
-    resolve_broker_identity, validate_return_to, verify_broker_state, verify_upstream_id_token,
-    AccountResolution, AccountResolutionPolicy, BrokerError, ExistingUserMatch,
-    GeneratedBrokerAuth, IdentityProvider, NewBrokerAuthState, ProviderPreset,
+    validate_return_to, verify_broker_state, verify_upstream_id_token, AccountResolutionPolicy,
+    BrokerError, GeneratedBrokerAuth, IdentityProvider, NewBrokerAuthState, ProviderPreset,
     VerifiedUpstreamIdentity, DEFAULT_BROKER_STATE_TTL_SECONDS,
 };
-use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::saml::models::SamlIdentityProvider;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use super::account::{self, Protocol, Voucher};
 use super::{resolve_org_id, BROKER_FETCH_LIMITS};
 use crate::auth::federated::{self, FederatedFlow, AMR_FEDERATED};
 use crate::auth::login_hardening::{self, ClientContext};
-use crate::auth::sign_in_name;
 use crate::oauth::authorize;
-use crate::oauth::interaction::{self, Authenticated};
+use crate::oauth::interaction;
+use crate::saml::sp_routes;
 use crate::{internal_error, ApiError, ErrorResponse, HekatekeyState};
 
 #[derive(Deserialize)]
@@ -89,9 +91,8 @@ async fn callback_url(
     }
 }
 
-/// The open interaction `id` that a sign-in through `org_id`'s provider can
-/// continue: not one that allows no page (`prompt=none`, a passive SAML
-/// request), nor a SAML sign-in to another organization.
+/// The open interaction `id` of this browser, if a sign-in through
+/// `org_id`'s provider can continue it.
 async fn interaction_for(
     state: &HekatekeyState,
     id: Uuid,
@@ -99,15 +100,13 @@ async fn interaction_for(
     org_id: Uuid,
 ) -> Result<Option<interaction::Interaction>, ApiError> {
     let found = interaction::load(state, id, headers).await?;
-    Ok(found.filter(|interaction| {
-        let request = &interaction.state.request;
-        !request.prompt.none && request.saml.as_ref().is_none_or(|s| s.org_id == org_id)
-    }))
+    Ok(found.filter(|interaction| account::can_continue(interaction, org_id)))
 }
 
 /// Start an upstream OIDC brokered sign-in: creates single-use CSRF `state`,
 /// OIDC `nonce`, and PKCE `S256` challenge, checks the upstream
-/// `authorization_endpoint` against SSRF rules, and redirects the browser.
+/// `authorization_endpoint` against SSRF rules, and redirects the browser. The
+/// alias of a SAML provider starts a SAML sign-in.
 #[utoipa::path(
     get,
     path = "/auth/broker/{org}/{alias}/login",
@@ -121,13 +120,14 @@ async fn interaction_for(
         ("login_hint" = Option<String>, Query, description = "Optional upstream login hint"),
     ),
     responses(
-        (status = 303, description = "Redirect to upstream authorization_endpoint"),
+        (status = 303, description = "Redirect to the upstream identity provider"),
         (status = 400, description = "Invalid request or blocked upstream URL", body = ErrorResponse),
         (status = 404, description = "Unknown organization or disabled/unknown provider", body = ErrorResponse),
     )
 )]
 pub async fn broker_login(
     State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
     headers: HeaderMap,
     Path((org_segment, alias)): Path<(String, String)>,
     Query(query): Query<BrokerLoginQuery>,
@@ -135,19 +135,51 @@ pub async fn broker_login(
     let org_id = resolve_org_id(&state, &org_segment)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such organization"))?;
+    // If linked to an OAuth interaction, ensure it is open and bound to this browser.
+    let interaction = match query.interaction {
+        Some(id) => Some(
+            interaction_for(&state, id, &headers, org_id)
+                .await?
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "the authorization interaction is invalid or expired",
+                    )
+                })?,
+        ),
+        None => None,
+    };
+
+    let return_to = query.return_to.as_deref().and_then(validate_return_to);
+
     let provider = state
         .storage
         .identity_providers
         .get_by_alias(org_id, &alias)
         .await
         .map_err(|e| internal_error("loading identity provider", e))?
-        .filter(|p| p.enabled)
-        .ok_or_else(|| {
-            ApiError::new(
+        .filter(|p| p.enabled);
+    let saml = super::saml_provider(&state, org_id, &alias).await?;
+    let provider = match (provider, saml) {
+        (Some(provider), None) => provider,
+        (None, Some(provider)) => {
+            return sign_in_with_saml(&state, &client_ctx, provider, interaction, return_to).await
+        }
+        (None, None) => {
+            return Err(ApiError::new(
                 StatusCode::NOT_FOUND,
                 "no enabled identity provider with that alias",
-            )
-        })?;
+            ))
+        }
+        // From before an alias was one provider's.
+        (Some(_), Some(_)) => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "two identity providers have that alias: an administrator must disable or \
+                 delete one",
+            ))
+        }
+    };
 
     // SSRF-check the upstream authorization endpoint before redirecting.
     state
@@ -161,25 +193,6 @@ pub async fn broker_login(
                 format!("upstream authorization endpoint refused: {e}"),
             )
         })?;
-
-    // If linked to an OAuth interaction, ensure it is open and bound to this browser.
-    let interaction_id = match query.interaction {
-        Some(id) => {
-            if interaction_for(&state, id, &headers, org_id)
-                .await?
-                .is_none()
-            {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    "the authorization interaction is invalid or expired",
-                ));
-            }
-            Some(id)
-        }
-        None => None,
-    };
-
-    let return_to = query.return_to.as_deref().and_then(validate_return_to);
 
     let redirect_uri = callback_url(&state, &org_segment, &provider.alias).await?;
     let now = Utc::now();
@@ -197,7 +210,7 @@ pub async fn broker_login(
             nonce: generated.nonce.clone(),
             code_verifier: generated.code_verifier.clone(),
             redirect_uri: redirect_uri.clone(),
-            interaction_id,
+            interaction_id: interaction.map(|i| i.id),
             return_to,
             expires_at: generated.expires_at,
         })
@@ -222,6 +235,35 @@ pub async fn broker_login(
             secure,
         )],
     ))
+}
+
+/// Start the sign-in with a SAML provider: both protocols share this URL.
+async fn sign_in_with_saml(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    provider: SamlIdentityProvider,
+    interaction: Option<interaction::Interaction>,
+    return_to: Option<String>,
+) -> Result<Response, ApiError> {
+    let target = match &interaction {
+        // Back under the realm the sign-in started in.
+        Some(interaction) => Some(format!(
+            "{}/oauth/authorize/resume?interaction={}",
+            crate::ui::render::base_path(state).await,
+            interaction.id
+        )),
+        None => return_to,
+    };
+    let start = sp_routes::Start {
+        target,
+        interaction_id: interaction.as_ref().map(|i| i.id),
+        authenticated_since: interaction
+            .as_ref()
+            .and_then(|i| account::authenticated_since(i, Utc::now())),
+        relay_state: None,
+        post: false,
+    };
+    sp_routes::start(state, client_ctx, provider, start).await
 }
 
 /// Complete an upstream OIDC brokered sign-in: atomically consumes the
@@ -447,174 +489,32 @@ pub async fn broker_callback(
         }
     };
 
-    // 5. Resolve, link, or JIT-provision the local account.
-    let existing_link = state
-        .storage
-        .broker_identities
-        .find_by_subject(provider.id, &verified.subject)
-        .await
-        .map_err(|e| internal_error("looking up federated identity link", e))?;
-
-    let existing_user_by_email = if existing_link.is_none() {
-        if let Some(email) = verified.email.as_deref() {
-            match state.orgs.get_user_by_email(email).await {
-                Ok(user) => {
-                    let is_member_of_org = state
-                        .orgs
-                        .get_membership(org_id, user.user_id)
-                        .await
-                        .is_ok_and(|m| m.status == MemberStatus::Active);
-                    Some(ExistingUserMatch {
-                        user_id: user.user_id,
-                        is_member_of_org,
-                    })
-                }
-                Err(e) if e.is_not_found() => None,
-                Err(e) => return Err(internal_error("looking up user by email", e)),
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let resolution = match resolve_broker_identity(
-        existing_link.map(|l| l.account_id),
-        existing_user_by_email,
-        &verified,
-        AccountResolutionPolicy {
-            jit_provisioning: provider.jit_provisioning,
-            link_by_verified_email: provider.link_by_verified_email,
+    // 5. Resolve, link, or JIT-provision the local account, and check its standing.
+    let resolved = match account::resolve(
+        &state,
+        &client_ctx,
+        &Voucher {
+            org_id,
+            provider_id: provider.id,
+            alias: &provider.alias,
+            issuer: &provider.issuer_url,
+            protocol: Protocol::Oidc,
+            policy: AccountResolutionPolicy {
+                jit_provisioning: provider.jit_provisioning,
+                link_by_verified_email: provider.link_by_verified_email,
+            },
         },
-    ) {
-        Ok(res) => res,
-        Err(e) => {
-            record_failure(
-                &state,
-                &client_ctx,
-                org_id,
-                &provider,
-                "account_resolution_refused",
-            )
-            .await;
-            let status = match e {
-                BrokerError::MissingEmail => StatusCode::BAD_REQUEST,
-                _ => StatusCode::FORBIDDEN,
-            };
-            return Err(ApiError::new(status, e.to_string()));
-        }
-    };
-
-    let (user_id, resolution_label) = match resolution {
-        AccountResolution::ExistingLinked { user_id } => (user_id, "existing_link"),
-        AccountResolution::LinkExistingUser { user_id } => {
-            crate::auth::admin_routes::refuse_disabled_account(&state, user_id).await?;
-            state
-                .storage
-                .broker_identities
-                .link(
-                    user_id,
-                    org_id,
-                    provider.id,
-                    &verified.subject,
-                    verified.email.as_deref(),
-                )
-                .await
-                .map_err(|e| internal_error("linking federated identity", e))?;
-            login_hardening::record(
-                &state,
-                client_ctx
-                    .event(AuditEventType::BrokerIdentityLinked)
-                    .org(org_id)
-                    .actor_user(user_id)
-                    .target_user(user_id)
-                    .metadata(json!({
-                        "providerId": provider.id,
-                        "alias": provider.alias,
-                        "issuer": provider.issuer_url,
-                    })),
-            )
-            .await;
-            (user_id, "linked_by_verified_email")
-        }
-        AccountResolution::ProvisionNewUser {
-            email,
-            display_name,
-        } => {
-            // The account's email stays unverified: only this organization's
-            // identity provider vouches for it, and every client would see it.
-
-            if sign_in_name::taken_by_a_member(&state, org_id, &email).await? {
-                record_failure(
-                    &state,
-                    &client_ctx,
-                    org_id,
-                    &provider,
-                    "email_is_a_user_name",
-                )
-                .await;
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "this email is another member's user name in this organization",
-                ));
-            }
-            let new_user_id = Uuid::now_v7();
-            state
-                .orgs
-                .upsert_user(new_user_id, Some(&email), display_name.as_deref())
-                .await
-                .map_err(|e| internal_error("JIT-provisioning user", e))?;
-            state
-                .orgs
-                .add_member(org_id, new_user_id, Role::Member, MemberStatus::Active)
-                .await
-                .map_err(|e| internal_error("adding provisioned user to organization", e))?;
-            state
-                .storage
-                .broker_identities
-                .link(
-                    new_user_id,
-                    org_id,
-                    provider.id,
-                    &verified.subject,
-                    Some(&email),
-                )
-                .await
-                .map_err(|e| internal_error("linking provisioned federated identity", e))?;
-            login_hardening::record(
-                &state,
-                client_ctx
-                    .event(AuditEventType::BrokerUserProvisioned)
-                    .org(org_id)
-                    .actor_user(new_user_id)
-                    .target_user(new_user_id)
-                    .metadata(json!({
-                        "providerId": provider.id,
-                        "alias": provider.alias,
-                        "issuer": provider.issuer_url,
-                    })),
-            )
-            .await;
-            (new_user_id, "jit_provisioned")
-        }
-    };
-
-    // 6. Verify account and organization standing before starting a session.
-    let active_member = state
-        .orgs
-        .get_membership(org_id, user_id)
-        .await
-        .is_ok_and(|m| m.status == MemberStatus::Active);
-    if !active_member
-        || crate::auth::admin_routes::access_blocked(&state, Some(user_id), org_id).await?
+        &verified,
+    )
+    .await
     {
-        record_failure(&state, &client_ctx, org_id, &provider, "account_blocked").await;
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "this account or organization is suspended or disabled",
-        ));
-    }
+        Ok(resolved) => resolved,
+        Err(refusal) => {
+            record_failure(&state, &client_ctx, org_id, &provider, &refusal.reason).await;
+            return Err(refusal.error);
+        }
+    };
+    let user_id = resolved.user_id;
 
     // The authorization request this sign-in was for must still be this
     // browser's before a session starts.
@@ -655,7 +555,7 @@ pub async fn broker_callback(
                 "providerId": provider.id,
                 "alias": provider.alias,
                 "issuer": provider.issuer_url,
-                "resolution": resolution_label,
+                "resolution": resolved.how,
             })),
     )
     .await;
@@ -670,16 +570,16 @@ pub async fn broker_callback(
     // 7. Resume the OAuth interaction that started this broker login, or
     //    redirect to `return_to` (or `/`), carrying the session cookie.
     if let Some(mut interaction) = interaction {
-        interaction.state.authenticated = Some(Authenticated {
+        account::authenticate(
+            &state,
+            &mut interaction,
+            org_id,
             user_id,
+            session.session_id,
             auth_time,
             amr,
-            federated_org: Some(org_id),
-        });
-        interaction.state.organization_id = Some(org_id);
-        interaction.state.session_id = Some(session.session_id);
-        interaction.state.pending_second_factor = None;
-        interaction::save(&state, &interaction).await?;
+        )
+        .await?;
         let response = authorize::run_interaction(&state, &headers, &client_ctx, interaction).await;
         return Ok(interaction::with_cookies(response, cookies));
     }

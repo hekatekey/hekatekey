@@ -36,8 +36,73 @@ pub struct SamlIdentityProvider {
     pub want_assertions_signed: bool,
     pub enabled: bool,
     pub jit_provisioning: bool,
+    pub settings: SamlProviderSettings,
+    /// Until when what its metadata said holds. `None`: it set no end, or
+    /// there is no metadata URL.
+    pub metadata_valid_until: Option<DateTime<Utc>>,
+    /// The metadata was signed by a certificate known to be the provider's:
+    /// from then on an unsigned document changes nothing.
+    pub metadata_signed: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// What an administrator decides about an identity provider besides how to
+/// reach it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SamlProviderSettings {
+    /// Its word on an email is enough to sign in to the member who has it.
+    pub link_by_email: bool,
+    /// Accept responses to no request of ours. Nothing then says that the
+    /// user of the browser wanted to sign in.
+    pub allow_idp_initiated: bool,
+    /// The groups it decides about, at every sign-in. No others.
+    pub group_mappings: Vec<GroupMapping>,
+    /// Where its metadata is read from.
+    pub metadata: Option<MetadataSource>,
+}
+
+/// Members of the provider's group `value` are in group `group_id` here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMapping {
+    pub value: String,
+    pub group_id: Uuid,
+}
+
+/// More than any organization maps by hand.
+pub const MAX_GROUP_MAPPINGS: usize = 200;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataSource {
+    pub url: String,
+    /// Who signs the document. Without it, a key the provider already signs
+    /// with must have signed a document that changes them.
+    pub certificate_pem: Option<String>,
+}
+
+impl SamlProviderSettings {
+    /// The mapped groups, and whether a user the provider puts in `asserted`
+    /// belongs to each.
+    pub fn memberships(&self, asserted: &[String]) -> BTreeMap<Uuid, bool> {
+        let mut memberships = BTreeMap::new();
+        for mapping in &self.group_mappings {
+            *memberships.entry(mapping.group_id).or_default() |= asserted.contains(&mapping.value);
+        }
+        memberships
+    }
+}
+
+/// What a metadata document read again changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetadataUpdate {
+    pub sso_url: String,
+    pub x509_certs_pem: Vec<String>,
+    pub valid_until: Option<DateTime<Utc>>,
+    /// When to read it again.
+    pub refresh_at: DateTime<Utc>,
+    /// See [`SamlIdentityProvider::metadata_signed`].
+    pub signed: bool,
 }
 
 /// Input to create a [`SamlIdentityProvider`].
@@ -54,6 +119,11 @@ pub struct NewSamlIdentityProvider {
     pub want_assertions_signed: bool,
     pub enabled: bool,
     pub jit_provisioning: bool,
+    pub settings: SamlProviderSettings,
+    pub metadata_valid_until: Option<DateTime<Utc>>,
+    /// When to read the metadata URL again, if there is one.
+    pub metadata_refresh_at: Option<DateTime<Utc>>,
+    pub metadata_signed: bool,
 }
 
 /// Input to update a [`SamlIdentityProvider`].
@@ -68,6 +138,11 @@ pub struct UpdateSamlIdentityProvider {
     pub want_assertions_signed: bool,
     pub enabled: bool,
     pub jit_provisioning: bool,
+    pub settings: SamlProviderSettings,
+    pub metadata_valid_until: Option<DateTime<Utc>>,
+    /// When to read the metadata URL again, if there is one.
+    pub metadata_refresh_at: Option<DateTime<Utc>>,
+    pub metadata_signed: bool,
 }
 
 /// A downstream SAML 2.0 Service Provider client configured for an organization
@@ -298,7 +373,13 @@ pub struct SamlAuthRequestRecord {
     pub request_id: String,
     pub org_id: Uuid,
     pub provider_id: Uuid,
+    /// Where the browser goes once signed in.
     pub relay_state: Option<String>,
+    /// The application's request the sign-in is for.
+    pub interaction_id: Option<Uuid>,
+    /// The provider must have authenticated the user since then: it was asked
+    /// to (`ForceAuthn`).
+    pub authenticated_since: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub consumed_at: Option<DateTime<Utc>>,
@@ -313,6 +394,10 @@ pub struct ParsedIdpMetadata {
     /// The certificates it may sign with: several while it changes keys.
     pub x509_certs_pem: Vec<String>,
     pub name_id_formats: Vec<String>,
+    /// The earliest `validUntil` that covers the identity provider.
+    pub valid_until: Option<DateTime<Utc>>,
+    /// The shortest `cacheDuration`.
+    pub cache_duration: Option<chrono::Duration>,
 }
 
 impl ParsedIdpMetadata {
@@ -349,7 +434,12 @@ pub struct ValidatedSamlAssertion {
     pub display_name: Option<String>,
     pub groups: Vec<String>,
     pub attributes: BTreeMap<String, Vec<String>>,
+    /// When the provider authenticated the user, if it says so.
+    pub authn_instant: Option<DateTime<Utc>>,
     pub not_on_or_after: DateTime<Utc>,
+    /// Until when this very assertion passes validation, clock skew included:
+    /// how long its id must be remembered.
+    pub accepted_until: DateTime<Utc>,
 }
 
 /// Parsed SAML 2.0 `<samlp:AuthnRequest>` received by HekateKey when acting as IdP.

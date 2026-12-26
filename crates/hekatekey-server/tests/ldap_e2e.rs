@@ -804,6 +804,23 @@ async fn a_directorys_sign_in_holds_in_its_organization_and_operates_nothing() {
         assert_eq!(refused.status, 403, "{path}: {}", refused.text);
     }
 
+    // Nor as the organization's owner what only an owner does.
+    let org = uuid::Uuid::parse_str(&world.owner.org).unwrap();
+    let owner = hekatekey_identity::role::Role::Owner;
+    let orgs = &world.app.state.storage().orgs;
+    orgs.change_member_role(org, ana_id, owner).await.unwrap();
+    let transfer = browser
+        .http
+        .post(world.app.url("/organizations/current/transfer-ownership"))
+        .json(&json!({ "userId": world.owner.user_id }));
+    let refused = send(transfer).await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    assert!(
+        refused.text.contains("identity provider"),
+        "{}",
+        refused.text
+    );
+
     // The sign-in that belongs to no organization does not take it.
     let login = |name: &str, password: &str| {
         let body = json!({ "email": name, "password": password });

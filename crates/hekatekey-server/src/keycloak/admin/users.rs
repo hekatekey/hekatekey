@@ -485,7 +485,7 @@ async fn groups_named(
             .find(|(p, _)| p == path || p.trim_start_matches('/') == path)
             .map(|(_, g)| g.group_id)
             .ok_or_else(|| KcError::bad_request(format!("Group {path} not found")))?;
-        admin.check_grants(realm, &group_grants(state, realm, group).await?)?;
+        admin.check_grants(realm, &group_grants(state, realm.org_id, group).await?)?;
         groups.push(group);
     }
     Ok(groups)
@@ -1001,7 +1001,7 @@ async fn change_membership(
     let current = account_to_change(state, admin, realm, id).await?;
     let group = group_in_realm(state, realm, group_id).await?;
     // A member of a group holds its roles.
-    admin.check_grants(realm, &group_grants(state, realm, group).await?)?;
+    admin.check_grants(realm, &group_grants(state, realm.org_id, group).await?)?;
     let groups = &state.storage.groups;
     let user_id = match current.holder() {
         RoleHolder::User(id) | RoleHolder::ServiceAccount(id) => Some(id),
