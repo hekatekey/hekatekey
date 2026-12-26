@@ -26,6 +26,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::admin::{authorize_admin_read, effective_admin_role};
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::ssf::delivery::{poll_response, PollRequest};
 use hekatekey_identity::ssf::store::{DeliveryMethod, NewStream, Stream, StreamProperties};
 use hekatekey_identity::ssf::stream::{
@@ -43,6 +44,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{events_supported, push_authorization_label, transmitter};
+use crate::auth::login_hardening::{record_action, ClientContext};
 use crate::auth::{CurrentUser, Principal};
 use crate::settings::EffectiveSettings;
 use crate::state::HekatekeyState;
@@ -1001,6 +1003,7 @@ pub struct AdminStatusRequest {
 )]
 pub async fn admin_set_stream_status(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path((org_id, stream_id)): Path<(Uuid, String)>,
     Json(request): Json<AdminStatusRequest>,
@@ -1030,6 +1033,16 @@ pub async fn admin_set_stream_status(
         .map_err(|e| store_error("changing a stream's status", e))?;
     tracing::warn!(stream_id = %updated.stream_id, %org_id, actor = %user.user_id,
         status = status.as_str(), "ssf stream status changed by an administrator");
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::SharedSignalsStreamUpdated,
+        Some(org_id),
+        None,
+        serde_json::json!({ "streamId": updated.stream_id, "status": status.as_str() }),
+    )
+    .await;
     state.ssf.wake();
     Ok(Json(admin_view(&updated)))
 }
@@ -1105,6 +1118,7 @@ pub async fn list_set_keys(
 )]
 pub async fn rotate_set_key(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
 ) -> Result<Json<SetKeyView>, ApiError> {
     require_operator(&state, &user).await?;
@@ -1120,5 +1134,15 @@ pub async fn rotate_set_key(
         .await
         .map_err(|e| internal_error("rotating the SET key", e))?;
     tracing::warn!(kid = %key.kid, actor = %user.user_id, "SET signing key rotated");
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::SigningKeysRotated,
+        None,
+        None,
+        serde_json::json!({ "use": "shared_signals", "kids": [key.kid] }),
+    )
+    .await;
     Ok(Json(key_view(key)))
 }

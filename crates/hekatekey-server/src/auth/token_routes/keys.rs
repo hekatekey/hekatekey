@@ -76,6 +76,7 @@ pub struct RotateKeysQuery {
 )]
 pub async fn rotate_signing_keys(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Query(query): Query<RotateKeysQuery>,
 ) -> Result<Json<Vec<SigningKeyView>>, ApiError> {
@@ -94,6 +95,21 @@ pub async fn rotate_signing_keys(
     for key in &rotated {
         tracing::info!(kid = %key.kid, alg = key.alg.as_str(), state = key.state.as_str(), actor = %format!("user:{}", user.user_id), "signing key rotated");
     }
+    let kids: Vec<&str> = rotated.iter().map(|key| key.kid.as_str()).collect();
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::SigningKeysRotated,
+        None,
+        None,
+        serde_json::json!({
+            "use": "tokens",
+            "kids": kids,
+            "immediate": query.immediate,
+        }),
+    )
+    .await;
     let keys = service
         .list_signing_keys()
         .await

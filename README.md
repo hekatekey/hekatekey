@@ -163,7 +163,8 @@ one (4.8 KB against 0.5 KB), which matters for cookies, headers
 - Per-account lockout indistinguishable from a wrong password; fail-closed
   per-address rate limits; trusted-proxy `X-Forwarded-For` and client certificate
   parsing read right to left.
-- Append-only security audit log per organization.
+- Append-only security audit log per organization: sign-ins, tokens and every
+  administrative change, with who made it and from where, never a secret.
 
 **Machine access, tokens and sender constraints**
 - Organization API keys (`wsk_…`), shown once, stored as Argon2id hashes, scoped

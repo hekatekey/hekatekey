@@ -30,6 +30,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration, Utc};
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::mailer::{password_reset_email, public_link, redact_email};
 use hekatekey_identity::password_reset::{
     generate_password_reset_token, hash_password_reset_token, is_well_formed_password_reset_token,
@@ -39,7 +40,9 @@ use hekatekey_identity::password_reset::{
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use uuid::Uuid;
 
+use super::login_hardening::{record, ClientContext};
 use super::routes::{normalize_email, validate_password_for_policy};
 use super::{clear_session_cookie, is_same_origin, HekatekeyState};
 use crate::{internal_error, ApiError, ErrorResponse};
@@ -103,7 +106,7 @@ fn invalid_link() -> ApiError {
 )]
 pub async fn forgot_password(
     State(state): State<HekatekeyState>,
-    client: super::login_hardening::ClientContext,
+    client: ClientContext,
     headers: HeaderMap,
     Json(body): Json<ForgotPasswordRequest>,
 ) -> Result<Response, ApiError> {
@@ -123,8 +126,20 @@ pub async fn forgot_password(
     tokio::spawn(async move {
         // A failure is already logged (without the address) where it
         // happened; add the redacted recipient for correlation.
-        if issue_password_reset(&auth, &email).await.is_err() {
-            tracing::warn!(to = %redact_email(&email), "password reset request failed");
+        match issue_password_reset(&auth, &email).await {
+            Ok(Some(user_id)) => {
+                record(
+                    &auth,
+                    client
+                        .event(AuditEventType::PasswordResetRequested)
+                        .target_user(user_id),
+                )
+                .await
+            }
+            Ok(None) => {}
+            Err(_) => {
+                tracing::warn!(to = %redact_email(&email), "password reset request failed")
+            }
         }
     });
     Ok((
@@ -136,26 +151,27 @@ pub async fn forgot_password(
         .into_response())
 }
 
-/// Everything `forgot` does after answering. Each early `Ok(())` is a
-/// case the requester must not be able to tell apart from a sent link.
+/// Everything `forgot` does after answering: the account a link was sent
+/// to. Each early `Ok(None)` is a case the requester must not be able to
+/// tell apart from a sent link.
 pub(crate) async fn issue_password_reset(
     auth: &HekatekeyState,
     email: &str,
-) -> Result<(), ApiError> {
+) -> Result<Option<Uuid>, ApiError> {
     let settings = auth.global_settings().await?;
     let Some(base_url) = settings.auth.public_url.as_deref() else {
         tracing::warn!("the publicUrl setting is empty: password reset links cannot be sent");
-        return Ok(());
+        return Ok(None);
     };
     let user = match auth.orgs.get_user_by_email(email).await {
         Ok(user) => user,
-        Err(e) if e.status_code() == 404 => return Ok(()),
+        Err(e) if e.status_code() == 404 => return Ok(None),
         Err(e) => return Err(internal_error("password reset: user lookup", e)),
     };
     match auth.credentials.get_password_hash(user.user_id).await {
         Ok(_) => {}
         // No first-party password: never let a reset create one.
-        Err(e) if e.status_code() == 404 => return Ok(()),
+        Err(e) if e.status_code() == 404 => return Ok(None),
         Err(e) => return Err(internal_error("password reset: credential lookup", e)),
     }
     let since = Utc::now() - Duration::minutes(PASSWORD_RESET_WINDOW_MINUTES);
@@ -166,7 +182,7 @@ pub(crate) async fn issue_password_reset(
         .map_err(|e| internal_error("password reset: counting requests", e))?;
     if !may_request_password_reset(recent, DEFAULT_MAX_PASSWORD_RESETS_PER_WINDOW) {
         tracing::info!(user_id = %user.user_id, "password reset request over the cap, dropped");
-        return Ok(());
+        return Ok(None);
     }
 
     let token = generate_password_reset_token();
@@ -178,7 +194,6 @@ pub(crate) async fn issue_password_reset(
         )
         .await
         .map_err(|e| internal_error("password reset: creating the token", e))?;
-    // audit: password_reset_requested (actor = target = user.user_id)
 
     let link = public_link(base_url, &password_reset_path(&token));
     let message = password_reset_email(&user.email, &link, DEFAULT_PASSWORD_RESET_TTL_MINUTES);
@@ -187,7 +202,7 @@ pub(crate) async fn issue_password_reset(
         .await
         .map_err(|e| internal_error("password reset: sending the email", e))?;
     tracing::info!(user_id = %user.user_id, "password reset requested");
-    Ok(())
+    Ok(Some(user.user_id))
 }
 
 /// Set a new password with the token from a reset link. Signs the account
@@ -206,6 +221,7 @@ pub(crate) async fn issue_password_reset(
 )]
 pub async fn reset_password(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     headers: HeaderMap,
     Json(body): Json<ResetPasswordRequest>,
 ) -> Result<Response, ApiError> {
@@ -303,7 +319,19 @@ pub async fn reset_password(
         )
         .await;
     }
-    // audit: password_reset_completed (actor = target = reset.user_id, revoked sessions)
+    // The link identified the account, not a session: no organization.
+    record(
+        auth,
+        client
+            .event(AuditEventType::PasswordChanged)
+            .actor_user(reset.user_id)
+            .target_user(reset.user_id)
+            .metadata(serde_json::json!({
+                "method": "reset_link",
+                "signedOutElsewhere": revoked,
+            })),
+    )
+    .await;
     tracing::info!(
         user_id = %reset.user_id,
         revoked_sessions = revoked,

@@ -1038,6 +1038,12 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "The Keycloak realm a session signed in under, for its Logout Tokens",
         sql: crate::logout_store::REALM_MIGRATIONS,
     },
+    Migration {
+        version: "0015_not_before",
+        description: "Tokens and sessions of an organization refused by age",
+        sql: "ALTER TABLE hekatekey_organizations \
+              ADD COLUMN IF NOT EXISTS tokens_not_before TIMESTAMPTZ",
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

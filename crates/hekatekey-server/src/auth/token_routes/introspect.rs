@@ -280,10 +280,10 @@ pub(super) async fn introspect_token(
         if !authorized_caller {
             return Ok(inactive());
         }
-        let standing = member_in_good_standing(auth, family.org_id, family.user_id)
+        let standing = member_standing(auth, family.org_id, family.user_id)
             .await
             .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
-        if standing.is_none() {
+        if standing.role_for_token(record.created_at).is_none() {
             return Ok(inactive());
         }
         if let Some(agent_id) = family.context.as_ref().and_then(|ctx| ctx.agent_id) {
