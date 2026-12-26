@@ -6038,7 +6038,7 @@
           "tokens"
         ],
         "summary": "Token introspection (RFC 7662). The caller authenticates as a client\n(HTTP Basic or `client_id`/`client_secret`, or an API key as a bearer\ntoken). A token of any other organization is reported inactive, and so\nis a token issued for a specific resource unless the caller is that\nresource (its API key's token settings name it): a resource learns\nnothing about tokens that are not for it (RFC 7662 §4).",
-        "description": "With `Accept: application/token-introspection+jwt` the answer is a\nsigned JWT (RFC 9701): `iss`, `aud` (the caller's client id), `iat` and\nthe response in `token_introspection`, typed `token-introspection+jwt`\nand signed with the caller's `introspection_signed_response_alg` (RS256\nby default).",
+        "description": "With `Accept: application/token-introspection+jwt` the answer is a\nsigned JWT (RFC 9701): `iss`, `aud` (the caller's client id), `iat` and\nthe response in `token_introspection`, typed `token-introspection+jwt`\nand signed with the caller's `introspection_signed_response_alg` (by\ndefault the deployment's `tokens.responseSigningAlgorithm`).",
         "operationId": "introspect",
         "requestBody": {
           "content": {
@@ -11667,7 +11667,7 @@
             "items": {
               "type": "string"
             },
-            "description": "JWS algorithms accepted on DPoP proofs, advertised as\n`dpop_signing_alg_values_supported`. Asymmetric only: `ES256`,\n`ES384`, `EdDSA`, `PS256`, `RS256`.",
+            "description": "JWS algorithms accepted on DPoP proofs, advertised as\n`dpop_signing_alg_values_supported`. Asymmetric only: RSA\n(`RS*`, `PS*`), `ES256`, `ES384`, `EdDSA`, `ML-DSA-65`, `ML-DSA-87`.",
             "default": [
               "RS256",
               "RS384",

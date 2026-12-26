@@ -7,8 +7,8 @@ use super::*;
 pub(crate) const JARM_TTL_SECONDS: i64 = 300;
 
 /// JARM §2.1: the response parameters as one JWT for `client_id`, signed
-/// with its `authorization_signed_response_alg` (RS256 by default, JARM
-/// §3; under a FAPI profile PS256 unless it registered PS256 or ES256).
+/// with its `authorization_signed_response_alg` (by default the deployment's
+/// `tokens.responseSigningAlgorithm`, JARM §3; under a FAPI profile PS256 unless it registered PS256 or ES256).
 /// `iss` goes only inside the JWT (FAPI 2.0 Message Signing §5.4.1).
 pub(super) async fn jarm_response(
     state: &HekatekeyState,

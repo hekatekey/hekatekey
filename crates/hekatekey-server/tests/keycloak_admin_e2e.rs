@@ -8,6 +8,8 @@ use hekatekey_server::testing::scim::{send, signup, Resp, PASSWORD};
 use hekatekey_server::testing::{isolated_pool, spawn, App, TestDb};
 use serde_json::{json, Value};
 
+const SECRET: &str = "acme-secret-0123456789abcdef0123456789ab";
+
 const TOKEN: &str = "/realms/master/protocol/openid-connect/token";
 
 macro_rules! setup {
@@ -614,12 +616,19 @@ async fn an_operator_manages_a_realm_end_to_end() {
             .body["realmRoles"],
         json!(["reader"])
     );
+    assert_eq!(
+        get(&app, &api, "/admin/realms/acme/group-by-path/staff")
+            .await
+            .body["realmRoles"],
+        json!(["reader"]),
+        "by path as by id"
+    );
 
     // clients
     let app_client = post(&app, &api, "/admin/realms/acme/clients", json!({
         "clientId": "acme-web", "name": "Acme Web", "redirectUris": ["https://acme.example.test/cb"],
         "webOrigins": ["https://acme.example.test"], "standardFlowEnabled": true,
-        "serviceAccountsEnabled": true, "secret": "acme-secret-0123456789abcdef0123456789ab"
+        "serviceAccountsEnabled": true, "secret": SECRET
     })).await;
     assert_eq!(app_client.status, 201, "{}", app_client.text);
     let client_uuid = id_from_location(&app_client);
@@ -659,10 +668,7 @@ async fn an_operator_manages_a_realm_end_to_end() {
         &format!("/admin/realms/acme/clients/{client_uuid}/client-secret"),
     )
     .await;
-    assert_eq!(
-        secret.body["value"],
-        "acme-secret-0123456789abcdef0123456789ab"
-    );
+    assert_eq!(secret.body["value"], SECRET);
     let rotated = post(
         &app,
         &api,
@@ -764,6 +770,31 @@ async fn an_operator_manages_a_realm_end_to_end() {
         404,
         "sub-groups go too"
     );
+    let events = get(
+        &app,
+        &api,
+        "/admin/realms/acme/admin-events?resourceTypes=GROUP",
+    )
+    .await;
+    let seen: Vec<(&str, &str)> = events
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["operationType"].as_str().unwrap(),
+                e["resourcePath"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let (staff, team) = (format!("groups/{staff_id}"), format!("groups/{team_id}"));
+    for expected in [("CREATE", &staff), ("CREATE", &team), ("DELETE", &staff)] {
+        assert!(
+            seen.contains(&(expected.0, expected.1.as_str())),
+            "{expected:?} in {seen:?}"
+        );
+    }
     assert_eq!(
         delete(&app, &api, "/admin/realms/acme/roles/reader")
             .await
@@ -950,7 +981,6 @@ async fn an_api_key_needs_the_realm_admin_scope() {
 async fn a_client_created_through_the_admin_api_gets_tokens_with_its_roles() {
     use hekatekey_server::testing::oidc::{self, Authorize, Browser};
     const REDIRECT: &str = "https://acme.example.test/cb";
-    const SECRET: &str = "acme-secret-0123456789abcdef0123456789ab";
     let (app, db) = setup!("kc3_client_tokens", on());
     let api = operator(&app).await;
     let ada = oidc::signup(&app, "ada@example.com", "Acme").await;

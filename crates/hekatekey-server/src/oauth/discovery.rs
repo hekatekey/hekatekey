@@ -271,7 +271,7 @@ pub fn discovery_document(
         require_request_uri_registration: true,
         require_signed_request_object: clients.require_signed_request_object,
         authorization_grant_profiles_supported: vec![ID_JAG_PROFILE.to_string()],
-        display_values_supported: strings(&["page", "popup", "touch", "wap"]),
+        display_values_supported: strings(&["page"]),
         claim_types_supported: strings(&["normal"]),
         claims_supported: strings(CLAIMS_SUPPORTED),
         claims_parameter_supported: true,
