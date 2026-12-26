@@ -5,9 +5,12 @@
 use hekatekey_identity::password_reset::{
     generate_password_reset_token, hash_password_reset_token,
 };
+use hekatekey_identity::saml::NAMEID_FORMAT_UNSPECIFIED;
+use hekatekey_server::testing::grants::{post_form, DEVICE_GRANT};
 use hekatekey_server::testing::oauth::{add_member, user_id};
 use hekatekey_server::testing::oidc::*;
 use hekatekey_server::testing::realm::{world, world_with, World};
+use hekatekey_server::testing::saml::Sp;
 use hekatekey_server::testing::scim::{bearer, send};
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -214,6 +217,82 @@ async fn earlier_passwords_are_refused_and_old_ones_replaced_at_sign_in() {
     // Once is enough.
     let (landing, _) = world.authorize(&browser, "openid").await;
     assert!(landing.param("code").is_some());
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_password_starts_no_session() {
+    let Some(world) = world("rp_expired_everywhere").await else {
+        return;
+    };
+    let email = "owner@example.com";
+    let policy = "forceExpiredPasswordChange(30)";
+    world.set(json!({ "passwordPolicy": policy })).await;
+    let sp = Sp::new("sp");
+    let created = world.admin(Method::POST, "/clients", sp.client(json!({})));
+    let created = created.await;
+    assert_eq!(created.status, 201, "{}", created.text);
+    let device = json!({
+        "client_name": "TV", "token_endpoint_auth_method": "none", "scope": "openid",
+        "grant_types": [DEVICE_GRANT], "response_types": []
+    });
+    let device = register(&world.app, &world.owner, device).await.0;
+    let form = [("client_id", device.as_str()), ("scope", "openid")];
+    let (status, _, started) =
+        post_form(&world.app, "/oauth/device_authorization", &form, None).await;
+    assert_eq!(status, 200, "{started}");
+
+    // Signed in before it expired.
+    let before = Browser::new(&world.app);
+    let tokens = world.sign_in(&before, "openid offline_access").await;
+    let age =
+        || world.sql("UPDATE hekatekey_credentials SET updated_at = now() - interval '31 days'");
+    age().await;
+    let sessions = "SELECT count(*) FROM hekatekey_sessions WHERE revoked_at IS NULL";
+    let open = world.number(sessions).await;
+
+    // No page, no session.
+    assert_eq!(sign_in(&world, email, PASSWORD).await, 403);
+    // The page comes first: an application, a SAML service provider, a device.
+    let (_, xml) = sp.authn(&world.app, chrono::Utc::now(), NAMEID_FORMAT_UNSPECIFIED);
+    let verification = started["verification_uri_complete"].as_str().unwrap();
+    let web = world.authorize(&Browser::new(&world.app), "openid").await.0;
+    assert!(web.page().has("input[name=password]"));
+    let mut last = None;
+    for start in [
+        sp.redirect(&world.app, &xml, None),
+        verification.to_string(),
+    ] {
+        let browser = Browser::new(&world.app);
+        let mut page = browser.open(&start).await.page();
+        if !page.has("input[name=password]") {
+            page = browser.submit(&page, &[], None).await.page();
+        }
+        let page = browser.login(&page, email, PASSWORD).await.page();
+        assert!(page.has("#password-expired"), "{}", page.body);
+        // Nobody can put it off.
+        assert!(!page.has("#cancel-aia"));
+        let put_off = browser.submit(&page, &[], Some(("cancel-aia", "true")));
+        assert!(put_off.await.page().has("input[name=password-new]"));
+        assert_eq!(browser.get("/auth/me").await.status, 401);
+        last = Some((browser, page));
+    }
+    assert_eq!(world.number(sessions).await, open);
+
+    // What was open goes on, as in Keycloak, until an application asks again.
+    assert_eq!(before.get("/auth/me").await.status, 200);
+    let refreshed = world.refresh(&tokens).await;
+    assert_eq!(refreshed.status, 200, "{}", refreshed.text);
+    let asked = world.authorize(&before, "openid").await.0.page();
+    assert!(asked.has("#password-expired"));
+
+    let (browser, page) = last.unwrap();
+    let new = "copper lantern quiet harbor";
+    let fields = [("password-new", new), ("password-confirm", new)];
+    let consent = browser.submit(&page, &fields, None).await.page();
+    assert!(consent.has("button#consent-approve"), "{}", consent.body);
+    assert_eq!(browser.get("/auth/me").await.status, 200);
+    assert_eq!(sign_in(&world, email, new).await, 200);
     world.done().await;
 }
 

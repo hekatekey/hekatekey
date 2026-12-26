@@ -272,11 +272,10 @@ pub(crate) enum Step {
         org_id: Uuid,
         scopes: Vec<String>,
     },
-    /// A required action's page: the organization's (`demanded`), or
-    /// Keycloak's application-initiated one (`kc_action`).
+    /// A required action's page.
     RequiredAction {
         action: RequiredAction,
-        demanded: bool,
+        why: Why,
         user_id: Uuid,
         org_id: Uuid,
     },
@@ -285,6 +284,18 @@ pub(crate) enum Step {
     Resume,
     /// Answered: a code or an error went to the client.
     Done(Response),
+}
+
+/// Why a required action is asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// Keycloak's application-initiated action (`kc_action`), which the user
+    /// may cancel.
+    Initiated,
+    /// The organization demands it.
+    Demanded,
+    /// The password they signed in with has expired.
+    Expired,
 }
 
 /// Who is signing in, and how they authenticated.
@@ -589,7 +600,7 @@ pub(crate) async fn advance(
         }
         return Ok(Step::RequiredAction {
             action: RequiredAction::UpdatePassword,
-            demanded: false,
+            why: Why::Expired,
             user_id: identity.user_id,
             org_id,
         });
@@ -615,26 +626,6 @@ pub(crate) async fn advance(
         }
     }
 
-    // An expired password is changed before anything is granted, by someone
-    // who has just used it (`UpdatePassword.evaluateTriggers`): a sign-in
-    // that is too old happens again. Whoever signed in without a password, by
-    // an identity provider or a passkey, did not use it.
-    let used_password = identity.amr.iter().any(|amr| amr == "pwd");
-    let expired = used_password
-        && crate::auth::new_password::expired(state, org_id, identity.user_id).await?;
-    if expired && !identity.fresh {
-        let change = RequiredAction::UpdatePassword;
-        if required_action::needs_login(state, change, org_id, identity.auth_time).await? {
-            if prompt_none {
-                return Err(error(
-                    flow,
-                    "login_required",
-                    "the user must sign in again to change their password",
-                ));
-            }
-            return Ok(Step::Login);
-        }
-    }
     if identity.fresh
         && identity.federated_org.is_none()
         && flow
@@ -650,11 +641,14 @@ pub(crate) async fn advance(
         ));
     }
 
-    // What the organization demands of the user comes before any session of
-    // theirs, whichever way they signed in and whatever they opened.
-    let demanded = outstanding(state, org_id, identity.user_id).await?;
-    if let Some(action) = demanded.first() {
-        return demand(state, flow, &identity, org_id, *action).await;
+    // What the organization demands of the user, a new password for one that
+    // has expired included, comes before any session of theirs, whichever way
+    // they signed in and whatever they opened.
+    let demands = demands(state, org_id, identity.user_id, &identity.amr).await?;
+    if let Some(action) = demands.asked.first() {
+        let expired = *action == RequiredAction::UpdatePassword && demands.password_expired;
+        let why = if expired { Why::Expired } else { Why::Demanded };
+        return demand(state, flow, &identity, org_id, *action, why).await;
     }
 
     // 3. The session this authorization belongs to (`None` on the headless
@@ -675,22 +669,6 @@ pub(crate) async fn advance(
             return Ok(Step::Login);
         }
     };
-
-    if expired {
-        if prompt_none {
-            return Err(error(
-                flow,
-                "interaction_required",
-                "the user must change their password",
-            ));
-        }
-        return Ok(required_action::password_expired(
-            flow,
-            identity.user_id,
-            org_id,
-            session_id,
-        ));
-    }
 
     // A sign-in for a backchannel approval ends here: the approval page
     // (which asks the question itself) takes over, now signed in.
@@ -838,15 +816,27 @@ pub(crate) async fn advance(
     Ok(Step::Done(response))
 }
 
-/// The step for `action`, which `org_id` demands of `identity`.
+/// The step for `action`, which `org_id` asks of `identity`.
 async fn demand(
     state: &HekatekeyState,
     flow: &Flow,
     identity: &Identity,
     org_id: Uuid,
     action: RequiredAction,
+    why: Why,
 ) -> Result<Step, Rejection> {
+    // Credentials are set only by who has just signed in.
+    let too_old = action.changes_credentials()
+        && !identity.fresh
+        && required_action::needs_login(state, action, org_id, identity.auth_time).await?;
     if flow.request.prompt.none {
+        if too_old && why == Why::Expired {
+            return Err(error(
+                flow,
+                "login_required",
+                "the user must sign in again to change their password",
+            ));
+        }
         return Err(error(
             flow,
             "interaction_required",
@@ -870,12 +860,9 @@ async fn demand(
             }
             return Ok(Step::Login);
         }
-        // Set only by who has just signed in.
-        if !identity.fresh
-            && required_action::needs_login(state, action, org_id, identity.auth_time).await?
-        {
-            return Ok(Step::Login);
-        }
+    }
+    if too_old {
+        return Ok(Step::Login);
     }
     // The headless API has no page for it: the browser runs it on resume.
     if !flow.in_browser {
@@ -883,7 +870,7 @@ async fn demand(
     }
     Ok(Step::RequiredAction {
         action,
-        demanded: true,
+        why,
         user_id: identity.user_id,
         org_id,
     })

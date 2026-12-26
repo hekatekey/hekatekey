@@ -619,7 +619,7 @@ async fn jwt_bearer(
     {
         return Err(OAuthError::invalid_grant("the account is locked"));
     }
-    let demands = required_actions::demands(state, org_id, user_id)
+    let demands = required_actions::demands(state, org_id, user_id, &[])
         .await
         .map_err(|_| OAuthError::server("reading required actions", "lookup failed"))?;
     if !demands.asked.is_empty() {

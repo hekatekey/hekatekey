@@ -299,7 +299,7 @@ pub(crate) async fn start_session(
     interaction: Option<&Interaction>,
 ) -> Result<Option<NewSession>, ApiError> {
     if interaction.is_some()
-        && !required_actions::outstanding(state, org_id, user_id)
+        && !required_actions::outstanding(state, org_id, user_id, &signed_in.amr)
             .await?
             .is_empty()
     {

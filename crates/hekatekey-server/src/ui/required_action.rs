@@ -55,7 +55,7 @@ use crate::auth::required_actions;
 use crate::auth::HekatekeyState;
 use crate::keycloak::account;
 use crate::ldap::password::{self, Keeper, Own};
-use crate::oauth::authorize::{self, AuthorizationRequest, Flow, InteractionQuery, Step};
+use crate::oauth::authorize::{self, AuthorizationRequest, Flow, InteractionQuery, Step, Why};
 use crate::oauth::interaction::{self, Interaction};
 use crate::oauth::pages;
 use crate::ui::email_code::{self, Unverified};
@@ -118,30 +118,10 @@ pub(crate) fn pending(
     }
     Some(Step::RequiredAction {
         action,
-        demanded: false,
+        why: Why::Initiated,
         user_id,
         org_id,
     })
-}
-
-/// The step for a password the organization's rules say has expired: its
-/// change, which nobody asked for and nobody can put off
-/// (`UpdatePassword.evaluateTriggers`).
-pub(crate) fn password_expired(
-    flow: &Flow,
-    user_id: Uuid,
-    org_id: Uuid,
-    session_id: Option<Uuid>,
-) -> Step {
-    if !flow.in_browser || session_id.is_none() {
-        return Step::Resume;
-    }
-    Step::RequiredAction {
-        action: RequiredAction::UpdatePassword,
-        demanded: false,
-        user_id,
-        org_id,
-    }
 }
 
 /// Whether `action` is the one credential change open to a user signed in
@@ -233,8 +213,7 @@ pub(crate) fn response_params(flow: &Flow) -> Vec<(&'static str, String)> {
 struct At {
     interaction: Interaction,
     action: RequiredAction,
-    /// The organization demands it.
-    demanded: bool,
+    why: Why,
     user_id: Uuid,
     org_id: Uuid,
     /// The session of the user this authorization runs in, if any yet.
@@ -247,9 +226,13 @@ impl At {
         requested(&self.interaction.state.request) == Some(self.action)
     }
 
+    fn is_demanded(&self) -> bool {
+        self.why == Why::Demanded
+    }
+
     /// Whether there is no sign-in without it.
     fn is_enforced(&self) -> bool {
-        self.demanded || self.interaction.state.must_change_password
+        self.why != Why::Initiated
     }
 }
 
@@ -264,7 +247,7 @@ async fn at_action(
     let (mut flow, step) = pages::current_step(state, headers, client_ctx, interaction).await?;
     let Step::RequiredAction {
         action,
-        demanded,
+        why,
         user_id,
         org_id,
     } = step
@@ -281,7 +264,7 @@ async fn at_action(
     let at = At {
         interaction,
         action,
-        demanded,
+        why,
         user_id,
         org_id,
         session_id,
@@ -333,8 +316,8 @@ async fn finish(
 async fn render(state: &HekatekeyState, headers: &HeaderMap, at: At, extra: Value) -> Response {
     let mut context = json!({ "action": {
         "alias": at.action.alias(),
-        "initiated": at.initiated() && !at.demanded,
-        "demanded": at.demanded,
+        "initiated": !at.is_enforced(),
+        "demanded": at.is_demanded(),
     } });
     if let (Some(base), Value::Object(extra)) = (context.as_object_mut(), extra) {
         base.extend(extra);
@@ -455,7 +438,7 @@ async fn totp_page(
     at: At,
 ) -> Response {
     match state.hardening.mfa.is_totp_enabled(at.user_id).await {
-        Ok(true) if at.demanded => return done(state, headers, client_ctx, at).await,
+        Ok(true) if at.is_demanded() => return done(state, headers, client_ctx, at).await,
         Ok(true) => return finish(state, headers, client_ctx, at, "error").await,
         Ok(false) => {}
         Err(e) => return crate::internal_error("reading MFA status", e).into_response(),
@@ -503,7 +486,7 @@ async fn webauthn_page(
     let (rp, cfg) = match crate::auth::webauthn_routes::resolve_relying_party(state).await {
         Ok(resolved) => resolved,
         // Nobody can do it here, and it is not to be skipped.
-        Err(e) if at.demanded => return e.into_response(),
+        Err(e) if at.is_demanded() => return e.into_response(),
         Err(_) => return finish(state, headers, client_ctx, at, "error").await,
     };
     let (user, label) = match account_label(state, org_id, user_id).await {

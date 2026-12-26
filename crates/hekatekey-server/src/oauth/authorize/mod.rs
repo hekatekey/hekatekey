@@ -63,7 +63,7 @@ use super::interaction::{self, BrowserSession, Interaction};
 use super::params::Params;
 use super::resources::ClientPolicy;
 use crate::auth::login_hardening::{self, ClientContext};
-use crate::auth::required_actions::outstanding;
+use crate::auth::required_actions::demands;
 use crate::auth::routes::{try_start_session, SignedIn};
 use crate::auth::token_routes::{token_config, TokenConfig};
 use crate::auth::HekatekeyState;

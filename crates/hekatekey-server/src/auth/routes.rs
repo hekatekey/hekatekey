@@ -605,7 +605,7 @@ pub(crate) async fn try_start_session(
     let limits = lifetimes
         .session_since(remember_me, signed_in.auth_time, Utc::now())
         .ok_or_else(sign_in_again)?;
-    let not_asked = required_actions::require_none(auth, org_id, user_id).await?;
+    let not_asked = required_actions::require_none(auth, org_id, user_id, &signed_in.amr).await?;
     // The address comes from `ClientContext`, which only believes a
     // forwarded-for header when the TCP peer is a trusted proxy — see
     // `super::client_ip`.
@@ -1594,7 +1594,8 @@ pub async fn leave_organization(
             Err(refused) if refused.status() == StatusCode::FORBIDDEN => continue,
             Err(failed) => return Err(failed),
         }
-        let asked = required_actions::outstanding(auth, org_id, user.user_id).await?;
+        let asked =
+            required_actions::outstanding(auth, org_id, user.user_id, &signed_in.amr).await?;
         if !asked.is_empty() {
             continue;
         }
@@ -2059,7 +2060,7 @@ pub async fn accept_invitation(
     email_proved(auth, &client, user_id, &invitation).await;
     // They joined; a session waits for what the organization asks first, and
     // the one they have stays.
-    let asked = required_actions::outstanding(auth, org_id, user_id).await?;
+    let asked = required_actions::outstanding(auth, org_id, user_id, &signed_in_by.amr).await?;
     if !asked.is_empty() {
         return Err(forbidden(format!(
             "joined_action_required: you joined the organization. Before you sign in to it, it \

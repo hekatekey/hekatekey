@@ -48,7 +48,7 @@ pub(super) async fn session_fits(
     if session.user_id != request.user_id {
         return Ok(false);
     }
-    let asked = outstanding(state, request.org_id, request.user_id).await?;
+    let asked = outstanding(state, request.org_id, request.user_id, &session.amr).await?;
     if !asked.is_empty() {
         return Ok(false);
     }
@@ -829,7 +829,7 @@ pub(super) async fn issue(
         push_auth_req_id,
     } = input;
     // The organization may have demanded something since the approval.
-    let asked = outstanding(state, grant.org_id, grant.user_id)
+    let asked = outstanding(state, grant.org_id, grant.user_id, &grant.amr)
         .await
         .map_err(|_| OAuthError::server("reading required actions", "lookup failed"))?;
     if !asked.is_empty() {

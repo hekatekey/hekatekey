@@ -1747,6 +1747,41 @@ async fn nobody_approves_before_doing_what_the_organization_demands() {
     world.db.cleanup().await;
 }
 
+#[tokio::test]
+async fn nobody_approves_with_an_expired_password() {
+    let Some(world) = world("ciba_expired_password", json!({}), None).await else {
+        return;
+    };
+    hekatekey_server::testing::oidc::make_operator(&world.app, &world.user).await;
+    let settings = format!("/admin/organizations/{}/settings", world.user.org);
+    let policy = json!({ "passwordPolicy": "forceExpiredPasswordChange(30)" });
+    let set = world.user.api.put(world.app.url(&settings)).json(&policy);
+    assert_eq!(set.send().await.unwrap().status().as_u16(), 200);
+    let set_days_ago = async |days: u8| {
+        let aged =
+            format!("UPDATE hekatekey_credentials SET updated_at = now() - interval '{days} days'");
+        sqlx::query(&aged).execute(&world.pool).await.unwrap();
+    };
+    let client = ciba_client(&world, "poll", json!({})).await;
+    let ask = [("scope", "openid"), ("login_hint", "ada@example.com")];
+    let (status, started) = bc_authorize(&world, &client, &ask).await;
+    assert_eq!(status, 200, "{started}");
+    let auth_req_id = started["auth_req_id"].as_str().unwrap();
+    let requests = pending(&world).await;
+    let approval = requests[0]["id"].as_str().unwrap();
+    set_days_ago(31).await;
+    let (status, refused) = inbox_decide(&world, approval, "approve").await;
+    assert!(status >= 400, "{status} {refused}");
+    // Approved in time, and expired before the client asks for the tokens.
+    set_days_ago(29).await;
+    let (status, approved) = inbox_decide(&world, approval, "approve").await;
+    assert_eq!(status, 200, "{approved}");
+    set_days_ago(31).await;
+    let (_, body) = poll(&world, &client, auth_req_id).await;
+    assert_eq!(body["error"], "invalid_grant", "{body}");
+    world.db.cleanup().await;
+}
+
 /// A push the client did not take is prepared again: what the organization
 /// demanded meanwhile counts.
 #[tokio::test]

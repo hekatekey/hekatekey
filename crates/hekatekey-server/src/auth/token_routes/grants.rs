@@ -52,7 +52,8 @@ pub async fn session_token(
     if cookie_session != Some(user.session_id) {
         return Err(unauthorized().into());
     }
-    required_actions::require_none(auth, user.org_id, user.user_id).await?;
+    let signed_in = SignedIn::by_session(auth, user.session_id).await?;
+    required_actions::require_none(auth, user.org_id, user.user_id, &signed_in.amr).await?;
     let session = auth
         .sessions
         .get_session(user.session_id)
@@ -987,9 +988,10 @@ pub(crate) async fn operator_password_grant(
     // password or factor that somebody told them to set.
     let mut open = None;
     let mut asked = Vec::new();
+    let amr = ["pwd".to_string()];
     for organization in &organizations {
         let org_id = organization.organization_id;
-        let there = required_actions::outstanding(auth, org_id, user.user_id).await?;
+        let there = required_actions::outstanding(auth, org_id, user.user_id, &amr).await?;
         if there.is_empty() {
             open = open.or(Some(org_id));
         }
