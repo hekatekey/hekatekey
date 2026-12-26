@@ -66,4 +66,5 @@ async fn open_saml() -> Option<(Arc<dyn SamlStorage>, TestDb)> {
 }
 
 hekatekey_storage_contract::identity_contract!(open);
+hekatekey_storage_contract::keycloak_contract!(open);
 hekatekey_storage_contract::saml_contract!(open_saml);

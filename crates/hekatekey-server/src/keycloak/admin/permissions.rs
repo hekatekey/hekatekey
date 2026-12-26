@@ -1,0 +1,450 @@
+//! What a caller who holds only some `realm-management` roles may do
+//! ([`hekatekey_identity::keycloak_admin_roles`]).
+//!
+//! Owners, admins and [`super::ADMIN_SCOPE`] keys administer the whole
+//! realm. Anyone else of the organization, a service account above all, has
+//! the roles they were granted, read from storage on every request, so one
+//! taken away stops working at once. [`need`] lists what each route asks
+//! for, as Keycloak's `fgap` evaluators do; a route missing from it is for
+//! full administrators.
+//!
+//! Such a caller never gives, or reaches through what they manage, more
+//! than they hold: [`Admin::check_grants`] on roles and groups (Keycloak
+//! `RolePermissions.checkAdminRoles`), and, where Keycloak has no check,
+//! [`Admin::check_user`] and [`Admin::check_client`] on the accounts and
+//! clients that hold more, whose password or secret would be a way to it.
+
+use std::collections::HashSet;
+
+use axum::http::Method;
+use hekatekey_identity::keycloak_admin_roles::AdminRole::{self, *};
+use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, AdminRoles};
+use hekatekey_identity::keycloak_storage::RoleHolder;
+use hekatekey_identity::oauth_client::OAuthClient;
+use hekatekey_identity::role::Role;
+use uuid::Uuid;
+
+use super::{db, Admin, KcError, KcResult, Realm, ADMIN_SCOPE};
+use crate::{HekatekeyState, Principal};
+
+/// The prefix of the realm routes.
+const REALM: &str = "/admin/realms/{realm}";
+
+/// What a caller holds.
+#[derive(Clone, Debug)]
+pub(crate) enum Access {
+    /// The whole realm.
+    Full,
+    /// These roles, and nothing without one.
+    Limited(AdminRoles),
+}
+
+/// What a route asks of a limited caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Need {
+    /// Full administrators only.
+    Full,
+    /// Any `realm-management` role; the handler narrows what it shows.
+    AnyRole,
+    /// One role of each list.
+    Each(&'static [&'static [AdminRole]]),
+}
+
+const READ_REALM: &[AdminRole] = &[ViewRealm, ManageRealm];
+const READ_USERS: &[AdminRole] = &[ViewUsers, ManageUsers];
+const SEARCH_USERS: &[AdminRole] = &[QueryUsers, ViewUsers, ManageUsers];
+const SEARCH_GROUPS: &[AdminRole] = &[QueryGroups, ViewUsers, ManageUsers];
+const READ_CLIENTS: &[AdminRole] = &[ViewClients, ManageClients];
+
+/// The need of `method` on the matched route `path`; `None` when nobody
+/// decided one.
+pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let read = method == Method::GET || method == Method::HEAD;
+    if path == "/admin/serverinfo" {
+        return Some(Need::AnyRole);
+    }
+    if path == "/admin/realms" {
+        return Some(if read { Need::AnyRole } else { Need::Full });
+    }
+    let route = path.strip_prefix(REALM)?;
+    let either = |reads, writes| Need::Each(if read { reads } else { writes });
+    Some(match route {
+        "" if read => Need::AnyRole,
+        // Deleting the realm is not the realm's to grant.
+        "" if method == Method::DELETE => Need::Full,
+        "" => Need::Each(&[&[ManageRealm]]),
+        "/keys" => Need::Each(&[READ_REALM]),
+        "/push-revocation" => Need::Each(&[&[ManageRealm]]),
+        "/sessions/{session}" | "/logout-all" => Need::Each(&[&[ManageUsers]]),
+        "/attack-detection/brute-force/users" | "/attack-detection/brute-force/users/{id}" => {
+            either(&[READ_USERS], &[&[ManageUsers]])
+        }
+        "/events" | "/admin-events" | "/events/config" => {
+            either(&[&[ViewEvents, ManageEvents]], &[&[ManageEvents]])
+        }
+        // client scopes
+        "/client-scopes" => either(
+            &[&[ViewClients, ManageClients, QueryClients]],
+            &[&[ManageClients]],
+        ),
+        "/client-scopes/{id}" => either(&[READ_CLIENTS], &[&[ManageClients]]),
+        "/default-default-client-scopes"
+        | "/default-default-client-scopes/{id}"
+        | "/default-optional-client-scopes"
+        | "/default-optional-client-scopes/{id}" => either(&[READ_CLIENTS], &[&[ManageRealm]]),
+        "/clients/{id}/default-client-scopes"
+        | "/clients/{id}/default-client-scopes/{scope}"
+        | "/clients/{id}/optional-client-scopes"
+        | "/clients/{id}/optional-client-scopes/{scope}" => {
+            either(&[READ_CLIENTS], &[&[ManageClients]])
+        }
+        // users
+        "/users/profile" | "/users/profile/metadata" => either(
+            &[&[ViewRealm, ManageRealm, QueryUsers, ViewUsers, ManageUsers]],
+            &[&[ManageRealm]],
+        ),
+        "/users" => either(&[SEARCH_USERS], &[&[ManageUsers]]),
+        "/users/count" => Need::Each(&[SEARCH_USERS]),
+        // groups
+        "/groups" => either(&[SEARCH_GROUPS], &[&[ManageUsers]]),
+        "/groups/count" => Need::Each(&[SEARCH_GROUPS]),
+        // roles
+        "/roles" => either(
+            &[&[ViewRealm, ManageRealm, ManageIdentityProviders]],
+            &[&[ManageRealm]],
+        ),
+        "/roles/{name}/users" => Need::Each(&[READ_REALM, SEARCH_USERS]),
+        "/roles/{name}" | "/roles/{name}/composites" => either(&[READ_REALM], &[&[ManageRealm]]),
+        // The role's container decides (`Admin::check_role`).
+        "/roles-by-id/{id}" | "/roles-by-id/{id}/composites" => either(
+            &[&[ViewRealm, ManageRealm, ViewClients, ManageClients]],
+            &[&[ManageRealm, ManageClients]],
+        ),
+        // clients
+        "/clients" => either(
+            &[&[ViewClients, ManageClients, QueryClients]],
+            &[&[ManageClients]],
+        ),
+        "/clients/{id}/client-secret" => Need::Each(&[&[ManageClients]]),
+        "/clients/{id}/roles/{name}/users" => Need::Each(&[READ_CLIENTS, SEARCH_USERS]),
+        "/clients/{id}"
+        | "/clients/{id}/service-account-user"
+        | "/clients/{id}/roles"
+        | "/clients/{id}/roles/{name}"
+        | "/clients/{id}/roles/{name}/composites" => either(&[READ_CLIENTS], &[&[ManageClients]]),
+        // identity providers
+        "/identity-provider/instances" | "/identity-provider/instances/{alias}" => either(
+            &[&[ViewIdentityProviders, ManageIdentityProviders]],
+            &[&[ManageIdentityProviders]],
+        ),
+        // Everything of one user or group.
+        _ if ["/users/{id}", "/groups/{id}", "/group-by-path/"]
+            .iter()
+            .any(|p| route.starts_with(p)) =>
+        {
+            either(&[READ_USERS], &[&[ManageUsers]])
+        }
+        _ => return None,
+    })
+}
+
+impl Need {
+    fn met_by(self, roles: &AdminRoles) -> bool {
+        match self {
+            Need::Full => false,
+            Need::AnyRole => !roles.is_empty(),
+            Need::Each(lists) => lists.iter().all(|any| roles.holds_any(any)),
+        }
+    }
+}
+
+/// The admin roles `user_id` (a member or a service account) holds.
+pub(super) async fn admin_roles(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> KcResult<AdminRoles> {
+    let held = state
+        .keycloak()
+        .effective_roles(org_id, user_id)
+        .await
+        .map_err(db("reading admin roles"))?;
+    Ok(AdminRoles::among(org_id, &held))
+}
+
+fn exceeds() -> KcError {
+    KcError::new(
+        axum::http::StatusCode::FORBIDDEN,
+        "this would reach administration rights you do not hold",
+    )
+}
+
+impl Admin {
+    /// What `principal` holds in its own organization. A user's token issued
+    /// to an application (`delegated`) carries none of their admin roles:
+    /// signing in to an application is not handing it the realm.
+    pub(super) async fn access_of(
+        state: &HekatekeyState,
+        principal: &Principal,
+        operator: bool,
+        delegated: bool,
+    ) -> KcResult<Access> {
+        let subject = match principal {
+            _ if operator => return Ok(Access::Full),
+            Principal::User { role, .. } if role.can_manage() && !delegated => {
+                return Ok(Access::Full)
+            }
+            Principal::ApiKey { .. } if principal.allows(ADMIN_SCOPE) => return Ok(Access::Full),
+            Principal::User { user_id, .. } if !delegated => *user_id,
+            Principal::ApiKey { client_id, .. } => *client_id,
+            _ => return Ok(Access::Limited(AdminRoles::default())),
+        };
+        Ok(Access::Limited(
+            admin_roles(state, principal.org_id(), subject).await?,
+        ))
+    }
+
+    /// Whether the caller meets `need` in their own organization.
+    pub(super) fn meets(&self, need: Need) -> bool {
+        match &self.access {
+            Access::Full => true,
+            Access::Limited(roles) => need.met_by(roles),
+        }
+    }
+
+    /// Whether the caller holds one of `roles`, or everything.
+    pub(super) fn holds(&self, roles: &[AdminRole]) -> bool {
+        match &self.access {
+            Access::Full => true,
+            Access::Limited(held) => held.holds_any(roles),
+        }
+    }
+
+    pub(super) fn sees_realm(&self) -> bool {
+        self.holds(READ_REALM)
+    }
+
+    pub(super) fn sees_users(&self) -> bool {
+        self.holds(READ_USERS)
+    }
+
+    pub(super) fn sees_clients(&self) -> bool {
+        self.holds(READ_CLIENTS)
+    }
+
+    /// Whether the caller may read, or change, a role of the realm
+    /// (`client` false) or of a client.
+    pub(super) fn check_role(&self, client: bool, change: bool) -> KcResult<()> {
+        let allowed = match (client, change) {
+            (false, false) => self.sees_realm(),
+            (false, true) => self.holds(&[ManageRealm]),
+            (true, false) => self.sees_clients(),
+            (true, true) => self.holds(&[ManageClients]),
+        };
+        allowed.then_some(()).ok_or_else(KcError::forbidden)
+    }
+
+    /// Refuse to give or take `roles`, already expanded through their
+    /// composites, when an admin role among them is not the caller's.
+    pub(super) fn check_grants(&self, realm: &Realm, roles: &HashSet<Uuid>) -> KcResult<()> {
+        match &self.access {
+            Access::Full => Ok(()),
+            Access::Limited(held) if held.covers(&AdminRoles::among(realm.org_id, roles)) => Ok(()),
+            Access::Limited(_) => Err(exceeds()),
+        }
+    }
+
+    /// Refuse what only a full administrator may do.
+    pub(super) fn check_everything(&self) -> KcResult<()> {
+        match &self.access {
+            Access::Full => Ok(()),
+            Access::Limited(held) if held.covers_all() => Ok(()),
+            Access::Limited(_) => Err(exceeds()),
+        }
+    }
+
+    /// Refuse membership roles that manage the organization to a caller who
+    /// does not hold all of it.
+    pub(super) fn check_membership_roles(&self, roles: &[Role]) -> KcResult<()> {
+        match &self.access {
+            Access::Limited(_) if roles.iter().any(|r| r.can_manage()) => Err(exceeds()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuse to change a user who holds more than the caller: an owner or
+    /// admin, a platform operator, or someone with other admin roles.
+    pub(super) async fn check_user(
+        &self,
+        state: &HekatekeyState,
+        realm: &Realm,
+        holder: RoleHolder,
+    ) -> KcResult<()> {
+        let Access::Limited(held) = &self.access else {
+            return Ok(());
+        };
+        let user_id = match holder {
+            RoleHolder::User(id) => {
+                let role = state.orgs.get_membership(realm.org_id, id).await?.role;
+                if role.can_manage() || state.storage.admin.is_platform_admin(id).await? {
+                    return Err(exceeds());
+                }
+                id
+            }
+            RoleHolder::ServiceAccount(id) => id,
+            RoleHolder::Group(_) => return Ok(()),
+        };
+        if held.covers(&admin_roles(state, realm.org_id, user_id).await?) {
+            Ok(())
+        } else {
+            Err(exceeds())
+        }
+    }
+
+    /// Refuse to change a client, or see its secret, when what it can do
+    /// exceeds the caller: its service account holds more, a scope it
+    /// registered administers the organization, or it is an
+    /// agent's.
+    pub(super) async fn check_client(
+        &self,
+        state: &HekatekeyState,
+        realm: &Realm,
+        client: &OAuthClient,
+    ) -> KcResult<()> {
+        let Access::Limited(held) = &self.access else {
+            return Ok(());
+        };
+        let scopes = client.metadata.scope.as_deref().unwrap_or_default();
+        if scopes
+            .split(' ')
+            .any(crate::clients::is_administrative_scope)
+            || state
+                .agents
+                .find_by_client(&client.client_id)
+                .await?
+                .is_some()
+        {
+            return Err(exceeds());
+        }
+        let account = state
+            .keycloak()
+            .client_service_account(&client.client_id)
+            .await
+            .map_err(db("reading a service account"))?;
+        match account {
+            Some(account)
+                if !held.covers(&admin_roles(state, realm.org_id, account.user_id).await?) =>
+            {
+                Err(exceeds())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The `realm-management` client and its roles are the same in every realm
+/// and not anyone's to change.
+pub(super) fn check_not_built_in(realm: &Realm, client_id: Option<&str>) -> KcResult<()> {
+    if client_id == Some(realm_management_client_id(realm.org_id).as_str()) {
+        return Err(KcError::bad_request(
+            "realm-management and its roles are built in and cannot be changed",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roles(names: &[AdminRole]) -> AdminRoles {
+        let org = Uuid::nil();
+        let ids: Vec<Uuid> = names.iter().map(|r| r.id(org)).collect();
+        AdminRoles::among(org, &ids)
+    }
+
+    fn allows(method: Method, path: &str, held: &[AdminRole]) -> bool {
+        need(&method, &format!("{REALM}{path}"))
+            .unwrap()
+            .met_by(&roles(held))
+    }
+
+    /// Every path given to `Routes` in `super::router`, as axum matches it.
+    fn routes() -> Vec<String> {
+        let source = include_str!("mod.rs");
+        let router = &source[source.find("pub fn router()").unwrap()
+            ..source
+                .find("/// Routes registered with and without")
+                .unwrap()];
+        router
+            .split("format!(\"{r}")
+            .skip(1)
+            .map(|rest| {
+                let path = &rest[..rest.find('"').unwrap()];
+                format!("{REALM}{}", path.replace("{{", "{").replace("}}", "}"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_route_says_what_it_needs() {
+        let routes = routes();
+        assert!(routes.len() > 60, "{}", routes.len());
+        for path in routes {
+            for method in [Method::GET, Method::POST, Method::PUT, Method::DELETE] {
+                assert!(need(&method, &path).is_some(), "{method} {path}");
+                assert_eq!(
+                    need(&method, &path),
+                    need(&method, &format!("{path}/")),
+                    "{method} {path}/"
+                );
+            }
+        }
+        assert_eq!(need(&Method::GET, "/admin/realms/{realm}/new-thing"), None);
+    }
+
+    #[test]
+    fn no_route_but_the_brief_ones_is_open_without_a_role() {
+        for path in routes() {
+            for method in [Method::GET, Method::POST, Method::PUT, Method::DELETE] {
+                assert!(
+                    !need(&method, &path).unwrap().met_by(&AdminRoles::default()),
+                    "{method} {path}"
+                );
+            }
+        }
+        assert!(!allows(Method::DELETE, "", &AdminRole::ALL));
+    }
+
+    #[test]
+    fn reading_does_not_write_and_one_area_is_not_another() {
+        assert!(allows(Method::GET, "/users/{id}", &[ViewUsers]));
+        assert!(!allows(Method::PUT, "/users/{id}", &[ViewUsers]));
+        assert!(allows(
+            Method::POST,
+            "/users/{id}/role-mappings/realm",
+            &[ManageUsers]
+        ));
+        assert!(!allows(
+            Method::POST,
+            "/users/{id}/role-mappings/realm",
+            &[ManageRealm, ManageClients]
+        ));
+        assert!(!allows(Method::GET, "/users/{id}", &[QueryUsers]));
+        assert!(allows(Method::GET, "/users", &[QueryUsers]));
+        assert!(!allows(
+            Method::GET,
+            "/clients/{id}/client-secret",
+            &[ViewClients]
+        ));
+        assert!(!allows(Method::GET, "/roles/{name}/users", &[ViewRealm]));
+        assert!(allows(
+            Method::GET,
+            "/roles/{name}/users",
+            &[ViewRealm, ViewUsers]
+        ));
+        assert!(!allows(Method::PUT, "/users/profile", &[ManageUsers]));
+        assert!(!allows(Method::DELETE, "/events", &[ViewEvents]));
+    }
+}

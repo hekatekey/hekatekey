@@ -186,6 +186,7 @@ issuer = "http://127.0.0.1:{port}"
     assert_eq!(report["summary"]["users_created"], 5);
     assert_eq!(report["summary"]["passwords_imported"], 4);
     assert_eq!(report["summary"]["totp_imported"], 1);
+    assert_eq!(report["summary"]["service_accounts"], 1);
     let findings = report["findings"].as_array().unwrap();
     assert!(findings
         .iter()

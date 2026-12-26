@@ -206,6 +206,36 @@ pub fn registration_policy(settings: &EffectiveSettings) -> RegistrationPolicy {
     policy
 }
 
+/// Scopes that administer an organization. Only its administrators give them
+/// to a client.
+const ADMINISTRATIVE_SCOPES: [&str; 4] = [
+    crate::keycloak::admin::ADMIN_SCOPE,
+    crate::scim::auth::SCIM_SCOPE,
+    hekatekey_identity::ssf::SCOPE_MANAGE,
+    hekatekey_identity::ssf::SCOPE_READ,
+];
+
+pub(crate) fn is_administrative_scope(scope: &str) -> bool {
+    ADMINISTRATIVE_SCOPES.contains(&scope)
+}
+
+/// [`registration_policy`] for metadata that comes from the client itself
+/// (dynamic registration, metadata documents): without the
+/// [`ADMINISTRATIVE_SCOPES`], except those an administrator already gave it.
+pub(crate) fn self_registration_policy(
+    settings: &EffectiveSettings,
+    existing: Option<&hekatekey_identity::oauth_client::ClientMetadata>,
+) -> RegistrationPolicy {
+    let held = existing
+        .and_then(|metadata| metadata.scope.as_deref())
+        .unwrap_or_default();
+    let mut policy = registration_policy(settings);
+    policy
+        .known_scopes
+        .retain(|scope| !is_administrative_scope(scope) || held.split(' ').any(|s| s == scope));
+    policy
+}
+
 fn base_registration_policy(settings: &EffectiveSettings) -> RegistrationPolicy {
     let mut known_scopes: Vec<String> = settings.scope_catalog.scopes().to_stored();
     known_scopes.extend(OIDC_SCOPES.iter().map(|s| s.to_string()));
@@ -354,7 +384,7 @@ async fn lookup(
         return Ok((client, secret_hash));
     }
     if is_metadata_document_client_id(client_id) {
-        let policy = registration_policy(&settings);
+        let policy = self_registration_policy(&settings, None);
         let client = state
             .oauth
             .documents
@@ -369,15 +399,4 @@ async fn lookup(
         return Ok((client, None));
     }
     Err(ClientLookupError::Unknown)
-}
-
-/// A stable UUID standing for an OAuth client in UUID-typed places (the
-/// `sub` of a client-credentials access token): UUIDv8 from the SHA-256 of
-/// the client id.
-pub fn client_subject_uuid(client_id: &str) -> Uuid {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(format!("hekatekey-oauth-client:{client_id}").as_bytes());
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    uuid::Builder::from_custom_bytes(bytes).into_uuid()
 }
