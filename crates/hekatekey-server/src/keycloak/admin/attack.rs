@@ -111,6 +111,15 @@ pub(super) async fn clear_user(
         ));
     }
     state.hardening.lockouts.clear(user).await?;
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::LockoutCleared,
+            Some(user),
+            json!({}),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -127,5 +136,14 @@ pub(super) async fn clear_all(
         }
         state.hardening.lockouts.clear(user.user_id).await?;
     }
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::LockoutCleared,
+            None,
+            json!({}),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -91,6 +91,8 @@ pub struct KeycloakRealm {
     pub name: String,
     pub slug: Option<String>,
     pub suspended: bool,
+    /// See `AccessState::tokens_not_before`.
+    pub tokens_not_before: Option<DateTime<Utc>>,
 }
 
 /// What a user's credential representations are built from.

@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 use super::registration::{audit, issue_secret, prepare_metadata, reconcile_secret, Reply};
 use super::registration_policy;
-use crate::auth::login_hardening::ClientContext;
+use crate::auth::login_hardening::{record_action, ClientContext};
 use crate::auth::CurrentUser;
 use crate::state::HekatekeyState;
 use crate::{internal_error, ApiError, ErrorResponse};
@@ -573,6 +573,7 @@ pub async fn list_initial_access_tokens(
 )]
 pub async fn create_initial_access_token(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(org_id): Path<Uuid>,
     Json(body): Json<NewInitialAccessToken>,
@@ -614,6 +615,16 @@ pub async fn create_initial_access_token(
         )
         .await
         .map_err(|e| internal_error("minting an initial access token", e))?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::InitialAccessTokenCreated,
+        Some(org_id),
+        None,
+        serde_json::json!({ "credentialId": stored.token_id }),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(token_view(stored, Some(token)))))
 }
 
@@ -634,6 +645,7 @@ pub async fn create_initial_access_token(
 )]
 pub async fn revoke_initial_access_token(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path((org_id, token_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
@@ -645,6 +657,16 @@ pub async fn revoke_initial_access_token(
         .await
         .map_err(|e| internal_error("revoking an initial access token", e))?;
     if revoked {
+        record_action(
+            &state,
+            &client,
+            &user,
+            AuditEventType::InitialAccessTokenRevoked,
+            Some(org_id),
+            None,
+            serde_json::json!({ "credentialId": token_id }),
+        )
+        .await;
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::new(StatusCode::NOT_FOUND, "no such token"))

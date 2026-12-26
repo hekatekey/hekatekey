@@ -230,16 +230,19 @@ pub(crate) async fn enrich_access_token(
     Ok(())
 }
 
-/// The `typ` of a Keycloak refresh token with scope `scope`: `Offline`
-/// when it carries `offline_access`, else `Refresh` (Keycloak
-/// `TokenUtil.TOKEN_TYPE_OFFLINE` / `TOKEN_TYPE_REFRESH`).
-pub fn refresh_token_typ(scope: &str) -> &'static str {
-    if scope.split(' ').any(|s| s == "offline_access") {
-        "Offline"
+/// The `typ` of a Keycloak refresh token: `Offline` when it outlives its
+/// session, else `Refresh` (Keycloak `TokenUtil.TOKEN_TYPE_OFFLINE` /
+/// `TOKEN_TYPE_REFRESH`).
+pub fn refresh_token_typ(offline: bool) -> &'static str {
+    if offline {
+        OFFLINE_TYP
     } else {
-        "Refresh"
+        REFRESH_TYP
     }
 }
+
+pub(crate) const REFRESH_TYP: &str = "Refresh";
+pub(crate) const OFFLINE_TYP: &str = "Offline";
 
 /// The origin (`scheme://host[:port]`, lowercase) of an `http(s)` URI.
 fn origin_of(uri: &str) -> Option<String> {
@@ -330,8 +333,8 @@ mod tests {
 
     #[test]
     fn offline_access_refresh_tokens_are_typ_offline() {
-        assert_eq!(refresh_token_typ("openid offline_access"), "Offline");
-        assert_eq!(refresh_token_typ("openid profile"), "Refresh");
+        assert_eq!(refresh_token_typ(true), "Offline");
+        assert_eq!(refresh_token_typ(false), "Refresh");
     }
 
     #[test]

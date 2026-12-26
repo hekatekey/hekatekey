@@ -318,7 +318,7 @@ impl Admin {
         let scopes = client.metadata.scope.as_deref().unwrap_or_default();
         if scopes
             .split(' ')
-            .any(|s| crate::clients::is_administrative_scope(s))
+            .any(crate::clients::is_administrative_scope)
             || state
                 .agents
                 .find_by_client(&client.client_id)
