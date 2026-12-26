@@ -95,6 +95,12 @@ fn rejection_error(rejection: Rejection) -> OAuthError {
             error,
             "the device authorization was not approved",
         ),
+        // Nor does one come from a SAML Service Provider.
+        Rejection::Saml { .. } => OAuthError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "not an authorization request",
+        ),
         Rejection::Server(e) => OAuthError::server("validating a pushed request", e.message()),
     }
 }

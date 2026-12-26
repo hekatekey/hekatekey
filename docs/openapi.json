@@ -8842,23 +8842,16 @@
         ],
         "responses": {
           "200": {
-            "description": "Auto-submit HTTP-POST form containing signed SAMLResponse",
+            "description": "Auto-submit HTTP-POST form containing signed SAMLResponse: an assertion, or why there is none",
             "content": {
               "text/html": {}
             }
           },
+          "303": {
+            "description": "To the sign-in pages, which end in the same form"
+          },
           "400": {
             "description": "Invalid AuthnRequest or unregistered SP",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Not signed in, or the request asks for a new sign-in",
             "content": {
               "application/json": {
                 "schema": {
@@ -8901,23 +8894,16 @@
         ],
         "responses": {
           "200": {
-            "description": "Auto-submit HTTP-POST form containing signed SAMLResponse",
+            "description": "Auto-submit HTTP-POST form containing signed SAMLResponse: an assertion, or why there is none",
             "content": {
               "text/html": {}
             }
           },
+          "303": {
+            "description": "To the sign-in pages, which end in the same form"
+          },
           "400": {
             "description": "Invalid AuthnRequest or unregistered SP",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Not signed in, or the request asks for a new sign-in",
             "content": {
               "application/json": {
                 "schema": {

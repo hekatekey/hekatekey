@@ -66,8 +66,9 @@ async fn load(
     id: Uuid,
 ) -> Result<(Interaction, OAuthClient, Option<HeaderValue>), Response> {
     let interaction = match interaction::load_bound(state, id, None).await {
-        Ok(Some(interaction)) => interaction,
-        Ok(None) => {
+        // The API belongs to first-party OAuth clients.
+        Ok(Some(interaction)) if interaction.state.request.saml.is_none() => interaction,
+        Ok(_) => {
             return Err(refuse(
                 StatusCode::NOT_FOUND,
                 "no such interaction, or it expired",

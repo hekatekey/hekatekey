@@ -8,39 +8,28 @@ use axum::extract::{Path, Query, RawQuery, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Form;
-use chrono::{Duration, Utc};
-use hekatekey_identity::admin::session_ref;
-use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::role::MemberStatus;
+use chrono::Utc;
 use hekatekey_identity::saml::idp::{
-    build_signed_logout_response, build_signed_saml_response, parse_authn_request_post,
-    parse_authn_request_redirect, parse_logout_request_post, parse_logout_request_redirect,
-    post_binding_csp, render_post_binding_html, verify_request_signature, ReceivedRequest,
-    SamlResponseBuildParams,
+    build_signed_logout_response, parse_authn_request_post, parse_authn_request_redirect,
+    parse_logout_request_post, parse_logout_request_redirect, verify_request_signature,
+    ReceivedRequest,
 };
 use hekatekey_identity::saml::metadata::generate_idp_metadata;
 use hekatekey_identity::saml::models::{
     ParsedAuthnRequest, ParsedLogoutRequest, SamlServiceProvider,
 };
-use hekatekey_identity::saml::sp::DEFAULT_SAML_CLOCK_SKEW_SECONDS;
 use hekatekey_identity::saml::xmldsig::extract_public_key_from_pem;
-use hekatekey_identity::saml::{AUTHN_CONTEXT_PASSWORD_PROTECTED, AUTHN_CONTEXT_UNSPECIFIED};
-use hekatekey_identity::session::is_session_active;
 use serde::Deserialize;
-use serde_json::json;
 use uuid::Uuid;
 
-use super::sp_routes::random_nonce;
-use super::{audit_saml, effective_base_url, resolve_org};
-use crate::auth::admin_routes::access_blocked;
+use super::sign_in::{self, post_to, session_index, Arrival, SamlSignIn};
+use super::{effective_base_url, resolve_org};
 use crate::auth::login_hardening::ClientContext;
 use crate::auth::{clear_session_cookie, cookie_session_id};
 use crate::keycloak::Realm;
-use crate::oauth::no_store;
 use crate::state::HekatekeyState;
 use crate::{internal_error, ApiError, ErrorResponse};
 
-const ASSERTION_TTL_MINUTES: i64 = 5;
 const MAX_SAML_FORM_BYTES: usize = 512 * 1024;
 
 #[derive(Deserialize)]
@@ -96,9 +85,9 @@ pub async fn idp_metadata(
         ("RelayState" = Option<String>, Query, description = "Opaque SP RelayState"),
     ),
     responses(
-        (status = 200, description = "Auto-submit HTTP-POST form containing signed SAMLResponse", content_type = "text/html"),
+        (status = 200, description = "Auto-submit HTTP-POST form containing signed SAMLResponse: an assertion, or why there is none", content_type = "text/html"),
+        (status = 303, description = "To the sign-in pages, which end in the same form"),
         (status = 400, description = "Invalid AuthnRequest or unregistered SP", body = ErrorResponse),
-        (status = 401, description = "Not signed in, or the request asks for a new sign-in", body = ErrorResponse),
         (status = 503, description = "Server is sealed", body = ErrorResponse),
     )
 )]
@@ -141,9 +130,9 @@ pub async fn idp_sso_get(
     tag = "saml",
     params(("org" = String, Path, description = "Organization UUID or slug")),
     responses(
-        (status = 200, description = "Auto-submit HTTP-POST form containing signed SAMLResponse", content_type = "text/html"),
+        (status = 200, description = "Auto-submit HTTP-POST form containing signed SAMLResponse: an assertion, or why there is none", content_type = "text/html"),
+        (status = 303, description = "To the sign-in pages, which end in the same form"),
         (status = 400, description = "Invalid AuthnRequest or unregistered SP", body = ErrorResponse),
-        (status = 401, description = "Not signed in, or the request asks for a new sign-in", body = ErrorResponse),
         (status = 503, description = "Server is sealed", body = ErrorResponse),
     )
 )]
@@ -461,150 +450,30 @@ async fn serve_idp_sso(
         }
     }
 
-    // 2. Authenticate active browser session belonging to `org_id`.
-    let now = Utc::now();
-    let (user_id, session_id) = authenticate_org_session(state, org_id, headers, now).await?;
-    let authentication = state
-        .provider
-        .oidc
-        .session_authentication(session_id)
-        .await
-        .map_err(|e| internal_error("reading the session's authentication", e))?
-        .ok_or_else(ApiError::unauthorized)?;
-    // ForceAuthn: a sign-in from before the request does not count.
-    if authn_req.force_authn {
-        let requested = authn_req.issue_instant.ok_or_else(|| {
-            ApiError::new(StatusCode::BAD_REQUEST, "ForceAuthn needs an IssueInstant")
-        })?;
-        if authentication.auth_time + Duration::seconds(DEFAULT_SAML_CLOCK_SKEW_SECONDS) < requested
-        {
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "the application asks you to sign in again",
-            ));
-        }
-    }
-    let authn_context = if authentication.amr.iter().any(|method| method == "pwd") {
-        AUTHN_CONTEXT_PASSWORD_PROTECTED
-    } else {
-        AUTHN_CONTEXT_UNSPECIFIED
+    // 2. Sign the user in, on the hosted pages when that takes one.
+    let arrival = match received.request {
+        ReceivedRequest::Redirect { .. } => Arrival::Redirect,
+        ReceivedRequest::Post { .. } => Arrival::Post,
     };
-
-    // 3. Load user, profile, and direct org groups.
-    let user = state
-        .orgs
-        .get_user(user_id)
-        .await
-        .map_err(|e| internal_error("loading user for SAML assertion", e))?;
-    let profile = state
-        .provider
-        .oidc
-        .user_profile(user_id)
-        .await
-        .ok()
-        .flatten();
-    let groups: Vec<String> = state
-        .storage
-        .groups
-        .list_groups_for_user(org_id, user_id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|g| g.name)
-        .collect();
-
-    // 4. Sign SAML 2.0 Response / Assertion using HekateKey's sealed RS256 signing key.
-    let signer = state.saml.signer_for(state, idp_entity_id).await?;
-    let name_id_format = authn_req
-        .name_id_policy_format
-        .as_deref()
-        .unwrap_or(&sp.name_id_format);
-    let name_id = if name_id_format.contains("persistent") {
-        user_id.to_string()
-    } else {
-        user.email.clone()
-    };
-    let session_index = session_index(session_id);
-    let given_name = profile.as_ref().and_then(|p| p.given_name.as_deref());
-    let surname = profile.as_ref().and_then(|p| p.family_name.as_deref());
-    let display_name = profile
-        .as_ref()
-        .and_then(|p| p.name.as_deref())
-        .or(user.display_name.as_deref());
-
-    let built = build_signed_saml_response(
-        &SamlResponseBuildParams {
-            idp_entity_id,
-            sp_entity_id: &sp.entity_id,
-            acs_url: &sp.acs_url,
-            in_response_to: Some(&authn_req.id),
-            name_id: &name_id,
-            name_id_format,
-            session_index: &session_index,
-            email: Some(&user.email),
-            given_name,
-            surname,
-            display_name,
-            groups: &groups,
-            sign_response: sp.sign_response,
-            sign_assertion: sp.sign_assertion,
-            now,
-            authn_instant: authentication.auth_time,
-            authn_context,
-            assertion_ttl: Duration::minutes(ASSERTION_TTL_MINUTES),
-        },
-        &signer,
-    )
-    .map_err(|e| internal_error("signing SAML Response", e))?;
-
-    audit_saml(
+    sign_in::begin(
         state,
-        AuditEventType::SamlAssertionIssued,
-        org_id,
-        Some(user_id),
-        Some(user_id),
+        headers,
         ctx,
-        json!({
-            "clientId": sp.id,
-            "spEntityId": sp.entity_id,
-            "assertionId": built.assertion_id,
-            "inResponseTo": authn_req.id,
-        }),
+        SamlSignIn {
+            org_id,
+            idp_entity_id: idp_entity_id.to_string(),
+            sp_id: sp.id,
+            sp_entity_id: sp.entity_id,
+            acs_url: sp.acs_url,
+            request_id: authn_req.id.clone(),
+            name_id_format: authn_req.name_id_policy_format.clone(),
+            relay_state: received.relay_state.map(str::to_string),
+            force_authn: authn_req.force_authn,
+            is_passive: authn_req.is_passive,
+        },
+        arrival,
     )
-    .await;
-
-    // 5. Render auto-submit HTTP-POST form with Zero-JS fallback button and strict CSP.
-    let nonce = random_nonce();
-    let html = render_post_binding_html(
-        &sp.acs_url,
-        "SAMLResponse",
-        &built.base64,
-        received.relay_state,
-        &nonce,
-    );
-    let csp = post_binding_csp(&sp.acs_url, &nonce);
-
-    let mut response = (StatusCode::OK, html).into_response();
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    if let Ok(v) = HeaderValue::from_str(&csp) {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_SECURITY_POLICY, v);
-    }
-    response
-        .headers_mut()
-        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    no_store(&mut response);
-    Ok(response)
-}
-
-/// The `SessionIndex` a Service Provider sees: a one-way reference, since the
-/// session id itself is what the session cookie holds.
-fn session_index(session_id: Uuid) -> String {
-    format!("_{}", session_ref(session_id).simple())
+    .await
 }
 
 async fn serve_idp_slo(
@@ -661,65 +530,11 @@ async fn serve_idp_slo(
             .map_err(|e| internal_error("signing SAML LogoutResponse", e))?;
 
     let settings = state.org_settings(org_id).await?;
-    let nonce = random_nonce();
-    let html = render_post_binding_html(
-        slo_url,
-        "SAMLResponse",
-        &built.base64,
-        received.relay_state,
-        &nonce,
-    );
-    let csp = post_binding_csp(slo_url, &nonce);
-
-    let mut response = (StatusCode::OK, html).into_response();
+    let mut response = post_to(slo_url, &built.base64, received.relay_state);
     if ended {
         response
             .headers_mut()
             .append(header::SET_COOKIE, clear_session_cookie(&settings.auth));
     }
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    if let Ok(v) = HeaderValue::from_str(&csp) {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_SECURITY_POLICY, v);
-    }
-    response
-        .headers_mut()
-        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    no_store(&mut response);
     Ok(response)
-}
-
-async fn authenticate_org_session(
-    state: &HekatekeyState,
-    org_id: Uuid,
-    headers: &HeaderMap,
-    now: chrono::DateTime<Utc>,
-) -> Result<(Uuid, Uuid), ApiError> {
-    let session_id = cookie_session_id(headers).ok_or_else(ApiError::unauthorized)?;
-    let session = state
-        .sessions
-        .get_session(session_id)
-        .await
-        .map_err(|_| ApiError::unauthorized())?;
-    if !is_session_active(&session, now) || session.org_id != org_id {
-        return Err(ApiError::unauthorized());
-    }
-    let membership = state
-        .orgs
-        .get_membership(org_id, session.user_id)
-        .await
-        .map_err(|_| ApiError::unauthorized())?;
-    if membership.status != MemberStatus::Active
-        || access_blocked(state, Some(session.user_id), org_id).await?
-    {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "account or organization access is suspended",
-        ));
-    }
-    Ok((session.user_id, session.session_id))
 }
