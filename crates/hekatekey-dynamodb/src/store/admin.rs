@@ -5,7 +5,7 @@ use hekatekey_identity::admin::{
     AccessState, MemberQuery, MemberRecord, SessionAdminStore, UserAdminStore, MAX_MEMBER_PAGE,
 };
 use hekatekey_identity::org_store::Membership;
-use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::rules::MemberStanding;
 use hekatekey_identity::session::Session;
 use hekatekey_identity::storage::AdminStorage;
 use uuid::Uuid;
@@ -13,7 +13,8 @@ use uuid::Uuid;
 use super::org::{membership_from, user_from};
 use super::session::{list_active, revoke_all, Scope};
 use super::{
-    activity_key, get_array, live, member_key, now, org_key, org_pk, query_org, user_key, user_pk,
+    activity_key, get_array, live, member_key, now, org_key, org_pk, owners, query_org, user_key,
+    user_pk,
 };
 use crate::item::Item;
 use crate::key::Key;
@@ -142,32 +143,11 @@ impl UserAdminStore for DynamoAdminStore {
         user_id: Uuid,
         suspended: bool,
     ) -> Result<(), Error> {
-        let key = member_key(org_id, user_id);
         let update = block("suspended_at", suspended);
-        self.table
-            .update(key, update, Some(Expr::exists()))
-            .await?
+        let next = |now| MemberStanding { suspended, ..now };
+        owners::change_member(&self.table, (org_id, user_id), update, next)
+            .await
             .map(|_| ())
-            .ok_or_else(|| Error::not_found("Membership", user_id.to_string()))
-    }
-
-    async fn count_usable_owners(&self, org_id: Uuid) -> Result<u32, Error> {
-        let members = query_org(&self.table, org_id, "MEMBER#").await?;
-        let mut owners = Vec::new();
-        for member in &members {
-            let membership = membership_from(member)?;
-            if membership.role == Role::Owner
-                && membership.status == MemberStatus::Active
-                && member.opt_time("suspended_at")?.is_none()
-            {
-                owners.push(user_key(membership.user_id));
-            }
-        }
-        let mut usable = 0;
-        for user in self.table.get_many(&owners).await?.into_iter().flatten() {
-            usable += u32::from(user.opt_time("disabled_at")?.is_none());
-        }
-        Ok(usable)
     }
 
     async fn set_user_disabled(&self, user_id: Uuid, disabled: bool) -> Result<(), Error> {

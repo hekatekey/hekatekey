@@ -23,6 +23,7 @@ use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::par::PushedRequestStore;
 use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::rate_limit::RateLimitStore;
+use hekatekey_identity::rules::OrgRuleViolation;
 use hekatekey_identity::scim::store::ScimStore;
 use hekatekey_identity::session::SessionStore;
 use hekatekey_identity::signing_key::SigningKeyStore;
@@ -116,6 +117,12 @@ impl From<Storage> for Stores {
     }
 }
 
+/// The change was refused for taking the last owner away.
+pub(crate) fn last_owner<T: std::fmt::Debug>(result: Result<T, hekatekey_core::Error>) {
+    let refused = OrgRuleViolation::of(&result.unwrap_err());
+    assert_eq!(refused, Some(OrgRuleViolation::LastActiveOwner));
+}
+
 /// One `#[tokio::test]` per scenario. `$open` is an async function returning
 /// `Option<(Stores, Guard)>`, `None` to skip; `Guard` has an async `cleanup`.
 #[macro_export]
@@ -125,13 +132,18 @@ macro_rules! identity_contract {
             identity::create_org_and_add_members_with_different_roles,
             identity::organization_timezone_defaults_to_utc_and_can_be_updated,
             identity::add_member_rejects_super_admin,
-            identity::last_active_owner_guard_blocks_removal_and_demotion,
-            identity::pending_owner_invite_does_not_count_as_an_active_owner,
+            identity::the_last_owner_is_neither_removed_nor_demoted,
+            identity::owners_going_at_once_leave_one,
+            identity::owners_suspended_at_once_leave_one,
+            identity::an_account_enabled_meanwhile_does_not_leave_nobody,
+            identity::ownership_goes_to_one_who_is_still_there,
             identity::invite_lifecycle_guards,
-            identity::transfer_ownership_guard,
+            identity::ownership_goes_from_an_owner_to_an_active_member,
+            identity::ownership_goes_only_to_who_can_act,
             identity::create_group_hierarchy_and_list_members,
             identity::group_parent_must_belong_to_the_same_org,
             identity::groups_end_with_the_membership,
+            identity::the_last_owner_keeps_their_groups,
             identity::links_end_with_the_membership,
             identity::authenticate_with_correct_wrong_and_unknown_credentials,
             identity::previous_passwords_are_kept_newest_first,
@@ -149,7 +161,7 @@ macro_rules! identity_contract {
             identity::an_empty_email_is_refused,
             identity::deleting_an_organization_deletes_its_accounts_without_an_email,
             administration::member_directory_searches_filters_pages_and_reports_activity,
-            administration::suspension_disable_and_org_suspension_drive_access_state_and_owner_count,
+            administration::suspension_disable_and_org_suspension_drive_access_state_and_the_last_owner,
             administration::tokens_are_refused_by_age,
             administration::platform_admin_registry_grants_and_revokes_idempotently,
             administration::session_administration_never_crosses_the_organization_boundary,
