@@ -248,20 +248,12 @@ pub(crate) async fn grant(
                 "this client is not registered for the token-exchange grant",
             ));
         }
-        // RFC 9449 §5.2.
-        if client.client.metadata.requires_dpop() && proof.is_none() {
-            return Err(OAuthError::dpop_required(
-                "this client must send a DPoP proof (dpop_bound_access_tokens)",
-            ));
-        }
-        // RFC 8705 §3.4.
-        if client.missing_bound_certificate() {
-            return Err(crate::clients::jwt_bearer::missing_certificate());
-        }
+        crate::clients::jwt_bearer::require_sender_constraint(client, proof)?;
     }
-    // What the issued token is bound to by the client's registration.
+    // The certificate the issued token is bound to, by the client's
+    // registration or its FAPI profile.
     let client_x5t = match &client {
-        TokenClient::OAuth { client, .. } => client.certificate_binding(),
+        TokenClient::OAuth { client, .. } => client.certificate_binding_with(proof.is_some()),
         _ => None,
     };
 

@@ -5643,7 +5643,7 @@
         "tags": [
           "organizations"
         ],
-        "summary": "Accept an invitation and sign in to its organization: as the signed-in\nuser (whose email must match), with the existing account's password, or\nby creating the account with a new password. An existing account with MFA\njoins and is answered 202 with a challenge, as `POST /auth/login` does.",
+        "summary": "Accept an invitation and sign in to its organization: as the signed-in\nuser (whose email must match), with the existing account's password, or\nby creating the account with a new password. An existing account with MFA\njoins and is answered 202 with a challenge, as `POST /auth/login` does.\nAccepting does not verify the email: whoever invites also gets the token,\nso it says nothing about who reads that address.",
         "operationId": "accept_invitation",
         "parameters": [
           {
@@ -8016,7 +8016,7 @@
         "tags": [
           "organizations"
         ],
-        "summary": "Invite someone by email. The response carries the redemption token.",
+        "summary": "Invite someone by email. The response carries the redemption token, for\nwhoever invites to hand over when this server sends no email.",
         "operationId": "create_invitation",
         "requestBody": {
           "content": {
@@ -11461,7 +11461,7 @@
               "string",
               "null"
             ],
-            "description": "For whom it may act through token exchange: `none`, `sponsor`\n(default) or `members`."
+            "description": "For whom it may act through token exchange: `none`, `sponsor`\n(default) or `members` (owners and admins only)."
           },
           "name": {
             "type": "string"
@@ -11478,7 +11478,7 @@
             "items": {
               "type": "string"
             },
-            "description": "The most any of its tokens may carry; each in the scope catalog."
+            "description": "The most any of its tokens may carry; each in the scope catalog and,\nunless an owner or admin registers it, among the caller's role's."
           },
           "sponsorUserId": {
             "type": [

@@ -29,7 +29,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::account::{self, Protocol, Voucher};
-use super::{resolve_org_id, BROKER_FETCH_LIMITS};
+use super::{freshness, resolve_org_id, BROKER_FETCH_LIMITS};
 use crate::auth::federated::{self, FederatedFlow, AMR_FEDERATED};
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::oauth::authorize;
@@ -210,7 +210,7 @@ pub async fn broker_login(
             nonce: generated.nonce.clone(),
             code_verifier: generated.code_verifier.clone(),
             redirect_uri: redirect_uri.clone(),
-            interaction_id: interaction.map(|i| i.id),
+            interaction_id: interaction.as_ref().map(|i| i.id),
             return_to,
             expires_at: generated.expires_at,
         })
@@ -224,6 +224,7 @@ pub async fn broker_login(
         query.login_hint.as_deref(),
     )
     .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let authorize_url = freshness::ask(authorize_url, &provider, interaction.as_ref(), now)?;
 
     let secure = state.global_settings().await?.auth.secure_cookies;
     Ok(interaction::with_cookies(
@@ -532,18 +533,37 @@ pub async fn broker_callback(
         None => None,
     };
 
-    let auth_time = Utc::now();
+    let now = Utc::now();
+    let started = broker_state.expires_at - Duration::seconds(DEFAULT_BROKER_STATE_TTL_SECONDS);
+    let since = interaction
+        .as_ref()
+        .and_then(|i| account::authenticated_since(i, started));
+    let auth_time = match freshness::auth_time(&verified.raw_claims, since, now) {
+        Ok(auth_time) => auth_time,
+        Err(refused) => {
+            record_failure(&state, &client_ctx, org_id, &provider, "earlier_sign_in").await;
+            return Err(refused);
+        }
+    };
     let amr = vec![AMR_FEDERATED.to_string()];
     let session = crate::auth::routes::start_oidc_session(
         &state,
         user_id,
         org_id,
         &client_ctx,
-        auth_time,
+        now,
         &amr,
         interaction.as_ref().is_some_and(|i| i.state.remember_me),
     )
     .await?;
+    // The session lasts from now on, but the user may have signed in to the
+    // provider long before.
+    state
+        .provider
+        .oidc
+        .set_session_authentication(session.session_id, auth_time, &amr)
+        .await
+        .map_err(|e| internal_error("recording the session's authentication", e))?;
 
     login_hardening::record(
         &state,

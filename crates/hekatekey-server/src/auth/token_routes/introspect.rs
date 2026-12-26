@@ -1,14 +1,18 @@
 use super::*;
+use hekatekey_identity::oauth_client::ClientSource;
 
 // ── introspection + revocation ───────────────────────────────────────────
 
 /// Who is calling introspection: the organization, the API key's client
-/// when it is one, and the OAuth client's source when it is an OAuth client.
+/// when it is one, and whether it reads the organization's tokens.
 #[derive(Clone, Debug)]
 pub(super) struct Caller {
     org_id: Uuid,
     api_key: Option<Uuid>,
-    oauth_source: Option<hekatekey_identity::oauth_client::ClientSource>,
+    /// Whether it may introspect every default-audience access token of the
+    /// organization: API keys and the OAuth clients an administrator
+    /// registered, but not agents, which any member may register.
+    organization_wide: bool,
     /// The caller's client id: the `aud` of a JWT response (RFC 9701 §5).
     client_id: String,
     /// The OAuth client's `introspection_signed_response_alg` (RFC 9701
@@ -53,6 +57,10 @@ pub(super) async fn caller(
             .client
             .org_id
             .ok_or_else(|| OAuthError::invalid_client(false))?;
+        let organization_wide = client.client.source == ClientSource::Admin
+            && crate::auth::agent_routes::agent_for_client(auth, &client.client)
+                .await?
+                .is_none();
         let registered = client
             .client
             .metadata
@@ -62,7 +70,7 @@ pub(super) async fn caller(
         return Ok(Some(Caller {
             org_id,
             api_key: None,
-            oauth_source: Some(client.client.source.clone()),
+            organization_wide,
             client_id: client.client.client_id.clone(),
             // FAPI 2.0 §5.4.1: PS256 or ES256 for a FAPI client.
             signing_alg: if client.profile.is_fapi() {
@@ -81,7 +89,7 @@ pub(super) async fn caller(
         return Ok(Some(Caller {
             org_id: client.org_id,
             api_key: Some(client.client_id),
-            oauth_source: None,
+            organization_wide: true,
             client_id: client.client_id.to_string(),
             signing_alg: None,
         }));
@@ -92,7 +100,7 @@ pub(super) async fn caller(
         }) => Some(Caller {
             org_id: *org_id,
             api_key: Some(*client_id),
-            oauth_source: None,
+            organization_wide: true,
             client_id: client_id.to_string(),
             signing_alg: None,
         }),
@@ -230,9 +238,9 @@ async fn published(client_id: &str) -> Result<String, OAuthError> {
 /// Scope introspection to the caller's organization and authority (RFC 7662 §4):
 /// resource-bound API keys see only tokens addressed to their resource,
 /// admin-provisioned confidential OAuth clients and default organization API
-/// keys see default-audience access tokens of their organization, dynamically
-/// registered and metadata-document OAuth clients see only access tokens issued
-/// to themselves or explicitly addressed to them in `aud`, and refresh tokens
+/// keys see default-audience access tokens of their organization, agents,
+/// dynamically registered and metadata-document OAuth clients see only access
+/// tokens issued to themselves or explicitly addressed to them in `aud`, and refresh tokens
 /// are visible only to the owning client (or a default organization API key for
 /// first-party sessions).
 pub(super) async fn introspect_token(
@@ -341,9 +349,7 @@ pub(super) async fn introspect_token(
         claims.aud.contains(resource)
     } else if !general {
         names_caller
-    } else if caller.api_key.is_some()
-        || caller.oauth_source == Some(hekatekey_identity::oauth_client::ClientSource::Admin)
-    {
+    } else if caller.organization_wide {
         true
     } else {
         claims.client_id == caller.client_id || names_caller

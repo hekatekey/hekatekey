@@ -79,8 +79,16 @@ struct Client {
 
 impl Client {
     fn self_signed(cn: &str) -> Client {
+        Self::self_signed_until(cn, 4096)
+    }
+
+    /// Valid from 2000 to the start of `year`.
+    fn self_signed_until(cn: &str, year: i32) -> Client {
         let key = KeyPair::generate().unwrap();
-        let cert = client_params(cn, Vec::new()).self_signed(&key).unwrap();
+        let mut params = client_params(cn, Vec::new());
+        params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+        params.not_after = rcgen::date_time_ymd(year, 1, 1);
+        let cert = params.self_signed(&key).unwrap();
         Client { cert, key }
     }
 
@@ -374,6 +382,14 @@ async fn self_signed_tls_client_auth_matches_a_registered_certificate() {
         claims_of(body["access_token"].as_str().unwrap())["cnf"]["x5t#S256"],
         mine.thumbprint()
     );
+    // Registered, but no longer valid.
+    let expired = Client::self_signed_until("device-8", 2001);
+    let metadata = json!({ "jwks": expired.jwks() });
+    let metadata = service("self_signed_tls_client_auth", metadata);
+    let (expired_id, _) = create_client(&app, &owner, metadata).await;
+    let (status, _, body) = mtls_token(&app, Some(&expired_id), Some(&expired)).await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body["error"], "invalid_client");
     // Same subject, another key: not the registered certificate.
     let impostor = Client::self_signed("device-7");
     let (status, _, body) = mtls_token(&app, Some(&client_id), Some(&impostor)).await;
