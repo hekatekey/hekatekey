@@ -334,7 +334,8 @@ pub async fn a_sign_in_under_way_writes_nothing_to_a_changed_provider(
             providers.update(org, "one", update),
             link(read.version(), "3")
         );
-        (updated.unwrap(), linked.unwrap());
+        updated.unwrap();
+        linked.unwrap();
         assert!(links.find_by_subject(read.id, "3").await.unwrap().is_none());
     }
     assert!(providers.delete(org, "one").await.unwrap());
