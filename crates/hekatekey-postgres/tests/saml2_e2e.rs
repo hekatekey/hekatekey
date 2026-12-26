@@ -628,8 +628,9 @@ async fn a_provider_without_settings_trusts_nothing_more() {
     // its alias from an OpenID Connect provider.
     let (ada, root) = (Uuid::now_v7(), Uuid::now_v7());
     for (user, email) in [(ada, "ada@acme.test"), (root, "root@acme.test")] {
-        PgOrganizationStore::new(pool.clone())
-            .upsert_user(user, Some(email), None)
+        let orgs = PgOrganizationStore::new(pool.clone());
+        orgs.upsert_user(user, Some(email), None).await.unwrap();
+        orgs.add_member(org, user, Role::Member, MemberStatus::Active)
             .await
             .unwrap();
         for issuer in ["https://idp.test", "https://jwt.test"] {

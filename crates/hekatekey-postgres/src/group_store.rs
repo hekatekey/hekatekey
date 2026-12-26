@@ -16,6 +16,8 @@ use hekatekey_identity::group::{Group, GroupStore};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+use crate::memberships;
+
 pub struct PgGroupStore {
     pool: PgPool,
 }
@@ -161,7 +163,13 @@ impl GroupStore for PgGroupStore {
         .bind(user_id)
         .execute(&self.pool)
         .await
-        .map_err(db_err)?;
+        .map_err(|e| match e.as_database_error() {
+            // Deleted since the checks above.
+            Some(refused) if refused.is_foreign_key_violation() && !memberships::is_missing(&e) => {
+                Error::not_found("Group", group_id.to_string())
+            }
+            _ => memberships::required(e, user_id),
+        })?;
         Ok(())
     }
 

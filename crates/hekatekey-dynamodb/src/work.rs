@@ -20,7 +20,7 @@ use crate::store::{
     refresh, registration, time_key, user_key, user_org_key,
 };
 use crate::table::Table;
-use crate::tx::Tx;
+use crate::tx::{Expr, Tx};
 
 const QUEUE: &str = "CASCADE";
 
@@ -127,7 +127,8 @@ pub(crate) async fn finish_now(table: &Table, work: &Work) {
 
 /// Do up to `limit` jobs whose own call did not finish them. Returns how
 /// many were done. One that fails does not keep the others from being done;
-/// its error is returned after them. Two callers at the same time are safe.
+/// its error is returned after them, and it goes to the back of the line: the
+/// first `limit` could all fail each time. Two callers at the same time are safe.
 pub async fn finish_pending(table: &Table, limit: i32) -> Result<usize, Error> {
     let due = table
         .query_index(Index::Work, QUEUE, &time_key(now()), limit)
@@ -148,6 +149,12 @@ pub async fn finish_pending(table: &Table, limit: i32) -> Result<usize, Error> {
             Ok(_) => done += 1,
             Err(error) => {
                 tracing::warn!(%error, work = %key.pk, "pending work failed");
+                let (_, due) = Index::Work.attributes();
+                let later = Expr::new(format!("SET {due} = :later"))
+                    .value(":later", time_key(now() + GRACE));
+                table
+                    .update(key.clone(), later, Some(Expr::exists()))
+                    .await?;
                 failure = Some(error);
             }
         }
