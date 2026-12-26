@@ -11,3 +11,12 @@ crates/hekatekey-server/tests/token_exchange_e2e.rs:generic-api-key:104
 crates/hekatekey-server/tests/fapi_e2e.rs:generic-api-key:505
 crates/hekatekey-server/tests/oauth_endpoints_e2e.rs:generic-api-key:99
 interop/keycloak-admin/admin-client.mjs:generic-api-key:74
+
+# Historical commit fingerprints of the same test-only fixtures for `gitleaks git`.
+a5fda9e2220f525af23c9dbbc94c2fa65d95e7a3:crates/hekatekey-identity/src/seal.rs:generic-api-key:532
+e4e4119b8a96ace1b7232597cb1231b7b5a72d6c:crates/hekatekey-identity/src/seal.rs:generic-api-key:532
+dcfb666bdc6c2f90ad5f2d506a5e141cfba23950:conformance/review-uploader.py:generic-api-key:120
+dcfb666bdc6c2f90ad5f2d506a5e141cfba23950:crates/hekatekey-identity/src/oidc.rs:generic-api-key:776
+dcfb666bdc6c2f90ad5f2d506a5e141cfba23950:crates/hekatekey-identity/src/refresh.rs:generic-api-key:652
+dcfb666bdc6c2f90ad5f2d506a5e141cfba23950:crates/hekatekey-identity/src/token.rs:generic-api-key:768
+dcfb666bdc6c2f90ad5f2d506a5e141cfba23950:crates/hekatekey-server/tests/keycloak_admin_e2e.rs:generic-api-key:622
