@@ -59,6 +59,7 @@ use hekatekey_identity::oauth_client::{
     check_sector_identifier, generate_client_id, generate_client_secret,
     generate_registration_access_token, validate_metadata, ClientMetadata, ClientSource,
     NewOAuthClient, OAuthClient, RegistrationError, TokenEndpointAuthMethod,
+    GRANT_CLIENT_CREDENTIALS,
 };
 use hekatekey_identity::rate_limit::check_rate_limit;
 use hekatekey_identity::signing_key::SealedPrivateKey;
@@ -317,6 +318,31 @@ pub(crate) async fn prepare_metadata(
         .map_err(registration_error)?;
     }
     Ok(metadata)
+}
+
+/// Refuse to make a client with authorization services one that is public or
+/// has no service account: its Protection API would be anybody's, and its
+/// administrator is asked to turn them off first.
+pub(crate) async fn check_resource_server(
+    state: &HekatekeyState,
+    client_id: &str,
+    metadata: &ClientMetadata,
+) -> Result<(), Reply> {
+    let own_token = (metadata.grant_types().iter()).any(|grant| grant == GRANT_CLIENT_CREDENTIALS);
+    let Some(store) = state.storage.authorization_services.as_deref() else {
+        return Ok(());
+    };
+    if metadata.auth_method() != TokenEndpointAuthMethod::None && own_token {
+        return Ok(());
+    }
+    match store.settings(client_id).await {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(metadata_error(
+            "a client with authorization services is confidential and has the \
+             client_credentials grant",
+        )),
+        Err(e) => Err(server_error("reading a resource server", e)),
+    }
 }
 
 /// A freshly issued client secret.
@@ -934,6 +960,7 @@ async fn update(
     let policy = self_registration_policy(&settings, Some(&client.metadata));
     let metadata = prepare_metadata(state, &settings, &policy, &body).await?;
     check_open_registration_grants(&metadata, Some(&client.metadata))?;
+    check_resource_server(state, &client.client_id, &metadata).await?;
     let new_secret =
         reconcile_secret(state, &client, &metadata, settings.clients.secret_ttl).await?;
     let updated = state

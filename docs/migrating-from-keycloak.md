@@ -166,7 +166,8 @@ import never takes an email away.
   as Keycloak would: a JavaScript policy (the `Default Policy` older releases
   created is one: replace it before exporting), or a policy that names a role,
   group, client, client scope or user the import does not have, or a realm role
-  called like a membership role. Without the policy, what the others grant
+  called like a membership role, or a regular expression this server does not
+  run, or more than 5000 policies or 32 levels of them. Without the policy, what the others grant
   would not be what Keycloak granted.
 - Every other realm or client field and attribute that asks for something
   Hekatekey does not do, by name (`without effect in Hekatekey: …`). The Admin

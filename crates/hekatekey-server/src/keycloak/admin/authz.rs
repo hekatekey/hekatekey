@@ -6,7 +6,7 @@
 //! the realm ([`Directory`]) and the routes. Policies and permissions are
 //! the same routes under two names: `PERMISSION` tells which.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -38,6 +38,15 @@ pub(super) mod evaluation;
 
 const DEFAULT_MAX: i64 = 100;
 
+/// How often a request starts again because somebody else changed the
+/// resource server while it was at it.
+const ATTEMPTS: u32 = 20;
+
+/// Up to how many users are read one by one, rather than all of the realm.
+const FEW_USERS: usize = 8;
+
+const CHANGED: &str = "The resource server was changed at the same time: try again";
+
 /// A resource server and the realm around it.
 pub(super) struct Server {
     realm: Realm,
@@ -66,15 +75,46 @@ async fn load(state: &HekatekeyState, admin: &Admin, realm: &str, id: &str) -> K
         .map_err(db("reading a resource server"))?
         .ok_or_else(|| KcError::not_found("The client is not a resource server"))?;
     let directory = directory(state, &realm).await?;
-    let mut server = Server {
+    Ok(Server {
         realm,
         client,
         settings,
         directory,
-    };
-    let users = users_of_policies(&server.settings);
-    server.know(state, users).await?;
+    })
+}
+
+/// [`load`], to change it: a client that can do more than the caller is not
+/// the caller's to change, as at the routes of the client itself.
+async fn load_to_change(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &str,
+    id: &str,
+) -> KcResult<Server> {
+    let server = load(state, admin, realm, id).await?;
+    admin
+        .check_client(state, &server.realm, &server.client)
+        .await?;
     Ok(server)
+}
+
+/// Do `work`, which reads a resource server and decides or writes, again
+/// from the start when it changed in between.
+async fn consistently<T, F>(work: impl Fn() -> F) -> KcResult<T>
+where
+    F: std::future::Future<Output = KcResult<T>>,
+{
+    for attempt in 1..ATTEMPTS {
+        match work().await {
+            Err(e) if e.status == StatusCode::CONFLICT && e.message == CHANGED => {
+                // Not all of those that failed together at once.
+                let wait = Uuid::new_v4().as_u128() % (10 * u128::from(attempt));
+                tokio::time::sleep(std::time::Duration::from_millis(wait as u64)).await;
+            }
+            done => return done,
+        }
+    }
+    work().await
 }
 
 /// Everything of the realm that has a name, but its users.
@@ -149,15 +189,16 @@ impl Server {
             return Ok(());
         }
         let known = &mut self.directory.users;
+        let wanted: HashSet<String> = users.iter().map(|user| user.to_lowercase()).collect();
         let asked = |id: Uuid, name: &str| {
-            (users.iter()).any(|u| *u == id.to_string() || u.eq_ignore_ascii_case(name))
+            wanted.contains(&id.to_string()) || wanted.contains(&name.to_lowercase())
         };
         for account in service_accounts::all(state, &self.realm).await? {
             if asked(account.user_id, &account.username) {
                 known.push((account.user_id, account.username));
             }
         }
-        if users.iter().all(|user| Uuid::parse_str(user).is_ok()) {
+        if users.len() <= FEW_USERS && users.iter().all(|user| Uuid::parse_str(user).is_ok()) {
             for user in &users {
                 match record(state, self.realm.org_id, user).await {
                     Ok(found) => known.push((found.user_id, found.user_name())),
@@ -176,10 +217,13 @@ impl Server {
     }
 
     async fn find(&self, state: &HekatekeyState, query: &ResourceQuery) -> KcResult<Vec<Resource>> {
-        store(state)?
-            .resources(&self.client.client_id, query)
-            .await
-            .map_err(db("reading resources"))
+        let found = store(state)?.resources(&self.client.client_id, query).await;
+        let (revision, resources) = found.map_err(db("reading resources"))?;
+        // The settings are what a decision or a change takes them with.
+        if revision != self.settings.revision {
+            return Err(KcError::conflict(CHANGED));
+        }
+        Ok(resources)
     }
 
     /// The resources, and the resource server's own that share a type with
@@ -302,10 +346,14 @@ fn refused(refusal: Refusal) -> KcError {
 
 /// Write what a draft says.
 async fn commit(state: &HekatekeyState, client_id: &str, draft: &Draft<'_>) -> KcResult<()> {
-    let applied = store(state)?.apply(client_id, &draft.changes).await;
+    let revision = draft.settings.revision;
+    let applied = store(state)?
+        .apply(client_id, revision, &draft.changes)
+        .await;
     match applied.map_err(db("writing a resource server"))? {
         Applied::Done => Ok(()),
         Applied::Conflict => Err(KcError::conflict("The id or the name is already taken")),
+        Applied::Stale => Err(KcError::conflict(CHANGED)),
         Applied::Missing => Err(KcError::conflict(
             "Something this refers to was removed at the same time: read it again",
         )),
@@ -375,7 +423,14 @@ pub(super) struct Wanted {
 /// Protection API tokens are for: switched on with it, as in Keycloak.
 pub(super) fn wanted(body: &mut Map<String, Value>, current: bool) -> KcResult<Wanted> {
     let flag = |name: &str| body.get(name).and_then(Value::as_bool);
-    let enabled = flag("authorizationServicesEnabled");
+    let enabled = match body.get("authorizationServicesEnabled") {
+        Some(value) if !value.is_null() && !value.is_boolean() => {
+            return Err(KcError::bad_request(
+                "authorizationServicesEnabled must be a boolean",
+            ))
+        }
+        _ => flag("authorizationServicesEnabled"),
+    };
     let settings = (body.get("authorizationSettings"))
         .filter(|settings| settings.as_object().is_some_and(|s| !s.is_empty()))
         .cloned();
@@ -437,12 +492,17 @@ pub(super) async fn set_enabled(
         .enable(realm.org_id, &ResourceServer::new(&client.client_id))
         .await
         .map_err(db("creating a resource server"))?;
-    let mut server = load(state, admin, &realm.name, &id).await?;
-    if let Some(settings) = settings {
-        let mut draft = server.draft(state, settings, Vec::new()).await?;
-        draft.import(settings).map_err(refused)?;
-        commit(state, &client.client_id, &draft).await?;
-    }
+    let (name, id) = (&realm.name, &id);
+    let server = consistently(|| async move {
+        let mut server = load(state, admin, name, id).await?;
+        if let Some(settings) = settings {
+            let mut draft = server.draft(state, settings, Vec::new()).await?;
+            draft.import(settings).map_err(refused)?;
+            commit(state, &client.client_id, &draft).await?;
+        }
+        Ok(server)
+    })
+    .await?;
     log(
         state,
         admin,
@@ -480,33 +540,36 @@ pub(super) async fn update(
     Path((realm, id)): OfServer,
     Json(body): Json<Value>,
 ) -> KcResult<StatusCode> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    let mut body = object(body)?;
-    // What it keeps is written at its own routes, or imported.
-    for list in ["resources", "policies", "scopes"] {
-        match body.remove(list) {
-            None | Some(Value::Null) => {}
-            Some(Value::Array(items)) if items.is_empty() => {}
-            Some(_) => {
-                return Err(KcError::bad_request(format!(
-                    "{list}: use the {list} routes, or import"
-                )))
+    consistently(|| async {
+        let server = load_to_change(&state, &admin, &realm, &id).await?;
+        let mut body = object(body.clone())?;
+        // What it keeps is written at its own routes, or imported.
+        for list in ["resources", "policies", "scopes"] {
+            match body.remove(list) {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(items)) if items.is_empty() => {}
+                Some(_) => {
+                    return Err(KcError::bad_request(format!(
+                        "{list}: use the {list} routes, or import"
+                    )))
+                }
             }
         }
-    }
-    let mut draft = Draft::new(server.settings.clone(), Vec::new(), &server.directory);
-    draft.import(&Value::Object(body)).map_err(refused)?;
-    commit(&state, &server.client.client_id, &draft).await?;
-    log(
-        &state,
-        &admin,
-        &server,
-        "UPDATE",
-        "resource-server",
-        String::new(),
-    )
-    .await;
-    Ok(StatusCode::NO_CONTENT)
+        let mut draft = Draft::new(server.settings.clone(), Vec::new(), &server.directory);
+        draft.import(&Value::Object(body)).map_err(refused)?;
+        commit(&state, &server.client.client_id, &draft).await?;
+        log(
+            &state,
+            &admin,
+            &server,
+            "UPDATE",
+            "resource-server",
+            String::new(),
+        )
+        .await;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 pub(super) async fn get_settings(
@@ -514,9 +577,15 @@ pub(super) async fn get_settings(
     admin: Admin,
     Path((realm, id)): OfServer,
 ) -> KcResult<Json<Value>> {
-    let mut server = load(&state, &admin, &realm, &id).await?;
-    let resources = server.find(&state, &ResourceQuery::default()).await?;
-    server.know(&state, owners(&resources)).await?;
+    let (mut server, resources) = consistently(|| async {
+        let server = load(&state, &admin, &realm, &id).await?;
+        let resources = server.find(&state, &ResourceQuery::default()).await?;
+        Ok((server, resources))
+    })
+    .await?;
+    let mut users = users_of_policies(&server.settings);
+    users.extend(owners(&resources));
+    server.know(&state, users).await?;
     Ok(Json(export(
         &server.settings,
         &resources,
@@ -530,21 +599,24 @@ pub(super) async fn import(
     Path((realm, id)): OfServer,
     Json(body): Json<Value>,
 ) -> KcResult<StatusCode> {
-    let mut server = load(&state, &admin, &realm, &id).await?;
-    let client_id = server.client.client_id.clone();
-    let mut draft = server.draft(&state, &body, Vec::new()).await?;
-    draft.import(&body).map_err(refused)?;
-    commit(&state, &client_id, &draft).await?;
-    log(
-        &state,
-        &admin,
-        &server,
-        "UPDATE",
-        "resource-server",
-        "/import".into(),
-    )
-    .await;
-    Ok(StatusCode::NO_CONTENT)
+    consistently(|| async {
+        let mut server = load_to_change(&state, &admin, &realm, &id).await?;
+        let client_id = server.client.client_id.clone();
+        let mut draft = server.draft(&state, &body, Vec::new()).await?;
+        draft.import(&body).map_err(refused)?;
+        commit(&state, &client_id, &draft).await?;
+        log(
+            &state,
+            &admin,
+            &server,
+            "UPDATE",
+            "resource-server",
+            "/import".into(),
+        )
+        .await;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 // ── resources ────────────────────────────────────────────────────────────
@@ -640,15 +712,18 @@ pub(super) async fn list_resources(
     Path((realm, id)): OfServer,
     Query(filter): Query<ResourceFilter>,
 ) -> KcResult<Json<Value>> {
-    let mut server = load(&state, &admin, &realm, &id).await?;
-    let found = filtered(&state, &mut server, &filter).await?;
-    server.know(&state, owners(&found)).await?;
-    let deep = filter.deep.unwrap_or(true);
-    Ok(Json(
-        (found.iter())
-            .map(|resource| resource_json(resource, &server.settings, &server.directory, deep))
-            .collect(),
-    ))
+    consistently(|| async {
+        let mut server = load(&state, &admin, &realm, &id).await?;
+        let found = filtered(&state, &mut server, &filter).await?;
+        server.know(&state, owners(&found)).await?;
+        let deep = filter.deep.unwrap_or(true);
+        Ok(Json(
+            (found.iter())
+                .map(|resource| resource_json(resource, &server.settings, &server.directory, deep))
+                .collect(),
+        ))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -672,24 +747,27 @@ pub(super) async fn search_resource(
     Path((realm, id)): OfServer,
     Query(q): Query<Named>,
 ) -> KcResult<Response> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    let query = ResourceQuery {
-        mentioned: Some(vec![q.name()?.to_string()]),
-        owner: Some(Owner::Server),
-        ..ResourceQuery::default()
-    };
-    let found = server.find(&state, &query).await?;
-    let found = found.iter().find(|r| Some(&r.name) == q.name.as_ref());
-    Ok(match found {
-        Some(found) => Json(resource_json(
-            found,
-            &server.settings,
-            &server.directory,
-            true,
-        ))
-        .into_response(),
-        None => none(),
+    consistently(|| async {
+        let server = load(&state, &admin, &realm, &id).await?;
+        let query = ResourceQuery {
+            mentioned: Some(vec![q.name()?.to_string()]),
+            owner: Some(Owner::Server),
+            ..ResourceQuery::default()
+        };
+        let found = server.find(&state, &query).await?;
+        let found = found.iter().find(|r| Some(&r.name) == q.name.as_ref());
+        Ok(match found {
+            Some(found) => Json(resource_json(
+                found,
+                &server.settings,
+                &server.directory,
+                true,
+            ))
+            .into_response(),
+            None => none(),
+        })
     })
+    .await
 }
 
 pub(super) async fn create_resource(
@@ -698,13 +776,24 @@ pub(super) async fn create_resource(
     Path((realm, id)): OfServer,
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
-    let mut server = load(&state, &admin, &realm, &id).await?;
-    let client_id = server.client.client_id.clone();
-    let mut draft = server.draft(&state, &body, Vec::new()).await?;
-    let created = draft.create_resource(&object(body)?).map_err(refused)?;
-    commit(&state, &client_id, &draft).await?;
-    let resource = server.resource(&state, &created.to_string()).await?;
-    server = load(&state, &admin, &realm, &id).await?;
+    let created = consistently(|| async {
+        let mut server = load_to_change(&state, &admin, &realm, &id).await?;
+        let client_id = server.client.client_id.clone();
+        let mut draft = server.draft(&state, &body, Vec::new()).await?;
+        let created = draft
+            .create_resource(&object(body.clone())?)
+            .map_err(refused)?;
+        commit(&state, &client_id, &draft).await?;
+        Ok(created)
+    })
+    .await?;
+    // Read apart: it is made only once.
+    let (mut server, resource) = consistently(|| async {
+        let server = load(&state, &admin, &realm, &id).await?;
+        let resource = server.resource(&state, &created.to_string()).await?;
+        Ok((server, resource))
+    })
+    .await?;
     server
         .know(&state, owners(std::slice::from_ref(&resource)))
         .await?;
@@ -719,17 +808,20 @@ pub(super) async fn get_resource(
     admin: Admin,
     Path((realm, id, resource)): OfItem,
 ) -> KcResult<Json<Value>> {
-    let mut server = load(&state, &admin, &realm, &id).await?;
-    let resource = server.resource(&state, &resource).await?;
-    server
-        .know(&state, owners(std::slice::from_ref(&resource)))
-        .await?;
-    Ok(Json(resource_json(
-        &resource,
-        &server.settings,
-        &server.directory,
-        true,
-    )))
+    consistently(|| async {
+        let mut server = load(&state, &admin, &realm, &id).await?;
+        let resource = server.resource(&state, &resource).await?;
+        server
+            .know(&state, owners(std::slice::from_ref(&resource)))
+            .await?;
+        Ok(Json(resource_json(
+            &resource,
+            &server.settings,
+            &server.directory,
+            true,
+        )))
+    })
+    .await
 }
 
 pub(super) async fn update_resource(
@@ -738,19 +830,22 @@ pub(super) async fn update_resource(
     Path((realm, id, resource)): OfItem,
     Json(body): Json<Value>,
 ) -> KcResult<StatusCode> {
-    let mut server = load(&state, &admin, &realm, &id).await?;
-    let resource = server.resource(&state, &resource).await?;
-    server
-        .know(&state, owners(std::slice::from_ref(&resource)))
-        .await?;
-    let client_id = server.client.client_id.clone();
-    let target = resource.id;
-    let mut draft = server.draft(&state, &body, vec![resource]).await?;
-    (draft.update_resource(&object(body)?, target)).map_err(refused)?;
-    commit(&state, &client_id, &draft).await?;
-    let path = format!("/resource/{target}");
-    log(&state, &admin, &server, "UPDATE", "resource", path).await;
-    Ok(StatusCode::NO_CONTENT)
+    consistently(|| async {
+        let mut server = load_to_change(&state, &admin, &realm, &id).await?;
+        let resource = server.resource(&state, &resource).await?;
+        server
+            .know(&state, owners(std::slice::from_ref(&resource)))
+            .await?;
+        let client_id = server.client.client_id.clone();
+        let target = resource.id;
+        let mut draft = server.draft(&state, &body, vec![resource]).await?;
+        (draft.update_resource(&object(body.clone())?, target)).map_err(refused)?;
+        commit(&state, &client_id, &draft).await?;
+        let path = format!("/resource/{target}");
+        log(&state, &admin, &server, "UPDATE", "resource", path).await;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 pub(super) async fn delete_resource(
@@ -758,14 +853,17 @@ pub(super) async fn delete_resource(
     admin: Admin,
     Path((realm, id, resource)): OfItem,
 ) -> KcResult<StatusCode> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    let resource = server.resource(&state, &resource).await?.id;
-    let mut draft = Draft::new(server.settings.clone(), Vec::new(), &server.directory);
-    draft.delete_resource(resource);
-    commit(&state, &server.client.client_id, &draft).await?;
-    let path = format!("/resource/{resource}");
-    log(&state, &admin, &server, "DELETE", "resource", path).await;
-    Ok(StatusCode::NO_CONTENT)
+    consistently(|| async {
+        let server = load_to_change(&state, &admin, &realm, &id).await?;
+        let resource = server.resource(&state, &resource).await?.id;
+        let mut draft = Draft::new(server.settings.clone(), Vec::new(), &server.directory);
+        draft.delete_resource(resource);
+        commit(&state, &server.client.client_id, &draft).await?;
+        let path = format!("/resource/{resource}");
+        log(&state, &admin, &server, "DELETE", "resource", path).await;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 /// What hangs on a resource: its `scopes`, `permissions` or `attributes`.
@@ -774,42 +872,45 @@ pub(super) async fn of_resource(
     admin: Admin,
     Path((realm, id, resource, what)): Path<(String, String, String, String)>,
 ) -> KcResult<Json<Value>> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    let resource = server.resource(&state, &resource).await?;
-    if what == "attributes" {
-        return Ok(Json(json!(resource.attributes)));
-    }
-    let all = server.with_types(&state, vec![resource.clone()]).await?;
-    let typed: Vec<&Resource> = all.iter().filter(|other| other.id != resource.id).collect();
-    let mut scopes: Vec<Uuid> = resource.scopes.clone();
-    scopes.extend(typed.iter().flat_map(|other| other.scopes.iter().copied()));
-    if what == "scopes" {
-        return Ok(Json(
-            (server.settings.scopes.iter())
-                .filter(|scope| scopes.contains(&scope.id))
-                .map(|scope| json!({ "id": scope.id, "name": scope.name }))
+    consistently(|| async {
+        let server = load(&state, &admin, &realm, &id).await?;
+        let resource = server.resource(&state, &resource).await?;
+        if what == "attributes" {
+            return Ok(Json(json!(resource.attributes)));
+        }
+        let all = server.with_types(&state, vec![resource.clone()]).await?;
+        let typed: Vec<&Resource> = all.iter().filter(|other| other.id != resource.id).collect();
+        let mut scopes: Vec<Uuid> = resource.scopes.clone();
+        scopes.extend(typed.iter().flat_map(|other| other.scopes.iter().copied()));
+        if what == "scopes" {
+            return Ok(Json(
+                (server.settings.scopes.iter())
+                    .filter(|scope| scopes.contains(&scope.id))
+                    .map(|scope| json!({ "id": scope.id, "name": scope.name }))
+                    .collect(),
+            ));
+        }
+        if what != "permissions" {
+            return Err(KcError::not_found("HTTP 404 Not Found"));
+        }
+        let about = |policy: &&Policy| {
+            policy.kind.is_permission()
+                && (policy.resources.contains(&resource.id)
+                    || (typed.iter()).any(|other| policy.resources.contains(&other.id))
+                    || (resource.kind.is_some() && policy.resource_type == resource.kind)
+                    || (policy.kind == PolicyKind::Scope
+                        && policy.resources.is_empty()
+                        && policy.resource_type.is_none()
+                        && policy.scopes.iter().any(|scope| scopes.contains(scope))))
+        };
+        Ok(Json(
+            (server.settings.policies.iter())
+                .filter(about)
+                .map(brief)
                 .collect(),
-        ));
-    }
-    if what != "permissions" {
-        return Err(KcError::not_found("HTTP 404 Not Found"));
-    }
-    let about = |policy: &&Policy| {
-        policy.kind.is_permission()
-            && (policy.resources.contains(&resource.id)
-                || (typed.iter()).any(|other| policy.resources.contains(&other.id))
-                || (resource.kind.is_some() && policy.resource_type == resource.kind)
-                || (policy.kind == PolicyKind::Scope
-                    && policy.resources.is_empty()
-                    && policy.resource_type.is_none()
-                    && policy.scopes.iter().any(|scope| scopes.contains(scope))))
-    };
-    Ok(Json(
-        (server.settings.policies.iter())
-            .filter(about)
-            .map(brief)
-            .collect(),
-    ))
+        ))
+    })
+    .await
 }
 
 fn brief(policy: &Policy) -> Value {
@@ -859,14 +960,17 @@ pub(super) async fn create_scope(
     Path((realm, id)): OfServer,
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    let mut draft = Draft::new(server.settings.clone(), Vec::new(), &server.directory);
-    let created = draft.scope(&object(body)?, None).map_err(refused)?;
-    commit(&state, &server.client.client_id, &draft).await?;
-    let path = format!("/scope/{created}");
-    log(&state, &admin, &server, "CREATE", "scope", path).await;
-    let shown = draft.settings.scope(created).map(scope_json);
-    Ok((StatusCode::CREATED, Json(shown)).into_response())
+    consistently(|| async {
+        let server = load_to_change(&state, &admin, &realm, &id).await?;
+        let mut draft = Draft::new(server.settings.clone(), Vec::new(), &server.directory);
+        let created = draft.scope(&object(body.clone())?, None).map_err(refused)?;
+        commit(&state, &server.client.client_id, &draft).await?;
+        let path = format!("/scope/{created}");
+        log(&state, &admin, &server, "CREATE", "scope", path).await;
+        let shown = draft.settings.scope(created).map(scope_json);
+        Ok((StatusCode::CREATED, Json(shown)).into_response())
+    })
+    .await
 }
 
 pub(super) async fn get_scope(
@@ -885,14 +989,19 @@ pub(super) async fn update_scope(
     Path((realm, id, scope)): OfItem,
     Json(body): Json<Value>,
 ) -> KcResult<StatusCode> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    let scope = server.scope(&scope)?;
-    let mut draft = Draft::new(server.settings.clone(), Vec::new(), &server.directory);
-    draft.scope(&object(body)?, Some(scope)).map_err(refused)?;
-    commit(&state, &server.client.client_id, &draft).await?;
-    let path = format!("/scope/{scope}");
-    log(&state, &admin, &server, "UPDATE", "scope", path).await;
-    Ok(StatusCode::NO_CONTENT)
+    consistently(|| async {
+        let server = load_to_change(&state, &admin, &realm, &id).await?;
+        let scope = server.scope(&scope)?;
+        let mut draft = Draft::new(server.settings.clone(), Vec::new(), &server.directory);
+        draft
+            .scope(&object(body.clone())?, Some(scope))
+            .map_err(refused)?;
+        commit(&state, &server.client.client_id, &draft).await?;
+        let path = format!("/scope/{scope}");
+        log(&state, &admin, &server, "UPDATE", "scope", path).await;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 async fn having_scope(
@@ -912,19 +1021,22 @@ pub(super) async fn delete_scope(
     admin: Admin,
     Path((realm, id, scope)): OfItem,
 ) -> KcResult<StatusCode> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    let scope = server.scope(&scope)?;
-    if !having_scope(&state, &server, scope).await?.is_empty() {
-        return Err(KcError::bad_request(
-            "Scopes can not be removed while associated with resources.",
-        ));
-    }
-    let mut draft = Draft::new(server.settings.clone(), Vec::new(), &server.directory);
-    draft.delete_scope(scope);
-    commit(&state, &server.client.client_id, &draft).await?;
-    let path = format!("/scope/{scope}");
-    log(&state, &admin, &server, "DELETE", "scope", path).await;
-    Ok(StatusCode::NO_CONTENT)
+    consistently(|| async {
+        let server = load_to_change(&state, &admin, &realm, &id).await?;
+        let scope = server.scope(&scope)?;
+        if !having_scope(&state, &server, scope).await?.is_empty() {
+            return Err(KcError::bad_request(
+                "Scopes can not be removed while associated with resources.",
+            ));
+        }
+        let mut draft = Draft::new(server.settings.clone(), Vec::new(), &server.directory);
+        draft.delete_scope(scope);
+        commit(&state, &server.client.client_id, &draft).await?;
+        let path = format!("/scope/{scope}");
+        log(&state, &admin, &server, "DELETE", "scope", path).await;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 /// What a scope is part of: `resources` or `permissions`.
@@ -933,22 +1045,25 @@ pub(super) async fn of_scope(
     admin: Admin,
     Path((realm, id, scope, what)): Path<(String, String, String, String)>,
 ) -> KcResult<Json<Value>> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    let scope = server.scope(&scope)?;
-    match what.as_str() {
-        "resources" => Ok(Json(
-            (having_scope(&state, &server, scope).await?.iter())
-                .map(|resource| json!({ "_id": resource.id, "name": resource.name }))
-                .collect(),
-        )),
-        "permissions" => Ok(Json(
-            (server.settings.policies.iter())
-                .filter(|policy| policy.scopes.contains(&scope))
-                .map(brief)
-                .collect(),
-        )),
-        _ => Err(KcError::not_found("HTTP 404 Not Found")),
-    }
+    consistently(|| async {
+        let server = load(&state, &admin, &realm, &id).await?;
+        let scope = server.scope(&scope)?;
+        match what.as_str() {
+            "resources" => Ok(Json(
+                (having_scope(&state, &server, scope).await?.iter())
+                    .map(|resource| json!({ "_id": resource.id, "name": resource.name }))
+                    .collect(),
+            )),
+            "permissions" => Ok(Json(
+                (server.settings.policies.iter())
+                    .filter(|policy| policy.scopes.contains(&scope))
+                    .map(brief)
+                    .collect(),
+            )),
+            _ => Err(KcError::not_found("HTTP 404 Not Found")),
+        }
+    })
+    .await
 }
 
 // ── policies and permissions ─────────────────────────────────────────────
@@ -987,7 +1102,7 @@ async fn shown(
     form: Form,
     fields: Option<&str>,
 ) -> KcResult<Value> {
-    let mut value = policy_json(policy, &server.directory, form);
+    let mut value = policy_json(policy, form);
     if fields == Some("*") {
         let mut resources = Vec::new();
         if !policy.resources.is_empty() {
@@ -1101,8 +1216,11 @@ pub(super) async fn list_policies<const PERMISSION: bool>(
     Path((realm, id)): OfServer,
     Query(q): Query<PolicyFilter>,
 ) -> KcResult<Response> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    list_where(&state, &server, PERMISSION, None, &q).await
+    consistently(|| async {
+        let server = load(&state, &admin, &realm, &id).await?;
+        list_where(&state, &server, PERMISSION, None, &q).await
+    })
+    .await
 }
 
 pub(super) async fn search_policy<const PERMISSION: bool>(
@@ -1111,8 +1229,11 @@ pub(super) async fn search_policy<const PERMISSION: bool>(
     Path((realm, id)): OfServer,
     Query(q): Query<Named>,
 ) -> KcResult<Response> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    search_where(&state, &server, PERMISSION, None, &q).await
+    consistently(|| async {
+        let server = load(&state, &admin, &realm, &id).await?;
+        search_where(&state, &server, PERMISSION, None, &q).await
+    })
+    .await
 }
 
 pub(super) async fn providers<const PERMISSION: bool>(
@@ -1163,7 +1284,7 @@ async fn create(
     let mut value = Value::Null;
     if let Some(policy) = draft.settings.policy(created) {
         let form = form(permission, kind.is_some(), policy.kind);
-        value = policy_json(policy, &server.directory, form);
+        value = policy_json(policy, form);
         value["policies"] = json!(policy.policies);
         value["resources"] = json!(policy.resources);
         value["scopes"] = json!(policy.scopes);
@@ -1180,8 +1301,11 @@ pub(super) async fn create_policy<const PERMISSION: bool>(
     Path((realm, id)): OfServer,
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    create(&state, &admin, server, PERMISSION, None, body).await
+    consistently(|| async {
+        let server = load_to_change(&state, &admin, &realm, &id).await?;
+        create(&state, &admin, server, PERMISSION, None, body.clone()).await
+    })
+    .await
 }
 
 /// `/{type}`: the policies of a type, or `/{id}`: one policy.
@@ -1191,14 +1315,17 @@ pub(super) async fn get_policy<const PERMISSION: bool>(
     Path((realm, id, policy)): OfItem,
     Query(q): Query<PolicyFilter>,
 ) -> KcResult<Response> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    if let Some(kind) = PolicyKind::parse(&policy) {
-        return list_where(&state, &server, PERMISSION, Some(kind), &q).await;
-    }
-    let policy = server.policy(&policy)?;
-    let form = form(PERMISSION, false, policy.kind);
-    let value = shown(&state, &server, policy, form, q.fields.as_deref()).await?;
-    Ok(Json(value).into_response())
+    consistently(|| async {
+        let server = load(&state, &admin, &realm, &id).await?;
+        if let Some(kind) = PolicyKind::parse(&policy) {
+            return list_where(&state, &server, PERMISSION, Some(kind), &q).await;
+        }
+        let policy = server.policy(&policy)?;
+        let form = form(PERMISSION, false, policy.kind);
+        let value = shown(&state, &server, policy, form, q.fields.as_deref()).await?;
+        Ok(Json(value).into_response())
+    })
+    .await
 }
 
 pub(super) async fn create_typed<const PERMISSION: bool>(
@@ -1207,11 +1334,14 @@ pub(super) async fn create_typed<const PERMISSION: bool>(
     Path((realm, id, kind)): OfItem,
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    let kind = PolicyKind::parse(&kind).ok_or_else(|| {
-        KcError::bad_request(format!("Policies of type [{kind}] are not supported"))
-    })?;
-    create(&state, &admin, server, PERMISSION, Some(kind), body).await
+    consistently(|| async {
+        let server = load_to_change(&state, &admin, &realm, &id).await?;
+        let kind = PolicyKind::parse(&kind).ok_or_else(|| {
+            KcError::bad_request(format!("Policies of type [{kind}] are not supported"))
+        })?;
+        create(&state, &admin, server, PERMISSION, Some(kind), body.clone()).await
+    })
+    .await
 }
 
 async fn write(
@@ -1286,8 +1416,11 @@ pub(super) async fn update_policy(
     Path((realm, id, policy)): OfItem,
     Json(body): Json<Value>,
 ) -> KcResult<StatusCode> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    write(&state, &admin, server, &policy, None, body).await
+    consistently(|| async {
+        let server = load_to_change(&state, &admin, &realm, &id).await?;
+        write(&state, &admin, server, &policy, None, body.clone()).await
+    })
+    .await
 }
 
 pub(super) async fn delete_policy(
@@ -1295,8 +1428,11 @@ pub(super) async fn delete_policy(
     admin: Admin,
     Path((realm, id, policy)): OfItem,
 ) -> KcResult<StatusCode> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    remove(&state, &admin, server, &policy, None).await
+    consistently(|| async {
+        let server = load_to_change(&state, &admin, &realm, &id).await?;
+        remove(&state, &admin, server, &policy, None).await
+    })
+    .await
 }
 
 /// `associatedPolicies`, `dependentPolicies`, `resources` or `scopes` of a
@@ -1310,7 +1446,7 @@ async fn links(
     let shown = |policies: Vec<&Policy>| -> Value {
         policies
             .into_iter()
-            .map(|policy| policy_json(policy, &server.directory, Form::Typed(policy.kind)))
+            .map(|policy| policy_json(policy, Form::Typed(policy.kind)))
             .collect()
     };
     let all = server.settings.policies.iter();
@@ -1349,23 +1485,26 @@ pub(super) async fn get_typed<const PERMISSION: bool>(
     Path((realm, id, first, second)): OfTyped,
     Query(q): Query<Named>,
 ) -> KcResult<Response> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    let Some(kind) = PolicyKind::parse(&first) else {
-        let policy = server.policy(&first)?;
-        return Ok(links(&state, &server, policy, &second)
-            .await?
-            .into_response());
-    };
-    if second == "search" {
-        return search_where(&state, &server, PERMISSION, Some(kind), &q).await;
-    }
-    let policy = server.policy(&second)?;
-    if policy.kind != kind {
-        return Err(KcError::not_found("Could not find policy"));
-    }
-    let form = Form::Typed(kind);
-    let value = shown(&state, &server, policy, form, q.fields.as_deref()).await?;
-    Ok(Json(value).into_response())
+    consistently(|| async {
+        let server = load(&state, &admin, &realm, &id).await?;
+        let Some(kind) = PolicyKind::parse(&first) else {
+            let policy = server.policy(&first)?;
+            return Ok(links(&state, &server, policy, &second)
+                .await?
+                .into_response());
+        };
+        if second == "search" {
+            return search_where(&state, &server, PERMISSION, Some(kind), &q).await;
+        }
+        let policy = server.policy(&second)?;
+        if policy.kind != kind {
+            return Err(KcError::not_found("Could not find policy"));
+        }
+        let form = Form::Typed(kind);
+        let value = shown(&state, &server, policy, form, q.fields.as_deref()).await?;
+        Ok(Json(value).into_response())
+    })
+    .await
 }
 
 fn kind_or_404(name: &str) -> KcResult<PolicyKind> {
@@ -1378,9 +1517,12 @@ pub(super) async fn update_typed(
     Path((realm, id, kind, policy)): OfTyped,
     Json(body): Json<Value>,
 ) -> KcResult<StatusCode> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    let kind = kind_or_404(&kind)?;
-    write(&state, &admin, server, &policy, Some(kind), body).await
+    consistently(|| async {
+        let server = load_to_change(&state, &admin, &realm, &id).await?;
+        let kind = kind_or_404(&kind)?;
+        write(&state, &admin, server, &policy, Some(kind), body.clone()).await
+    })
+    .await
 }
 
 pub(super) async fn delete_typed(
@@ -1388,9 +1530,12 @@ pub(super) async fn delete_typed(
     admin: Admin,
     Path((realm, id, kind, policy)): OfTyped,
 ) -> KcResult<StatusCode> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    let kind = kind_or_404(&kind)?;
-    remove(&state, &admin, server, &policy, Some(kind)).await
+    consistently(|| async {
+        let server = load_to_change(&state, &admin, &realm, &id).await?;
+        let kind = kind_or_404(&kind)?;
+        remove(&state, &admin, server, &policy, Some(kind)).await
+    })
+    .await
 }
 
 /// `/{type}/{id}/scopes` and its like.
@@ -1399,13 +1544,16 @@ pub(super) async fn of_typed(
     admin: Admin,
     Path((realm, id, kind, policy, what)): Path<(String, String, String, String, String)>,
 ) -> KcResult<Json<Value>> {
-    let server = load(&state, &admin, &realm, &id).await?;
-    let kind = kind_or_404(&kind)?;
-    let policy = server.policy(&policy)?;
-    if policy.kind != kind {
-        return Err(KcError::not_found("Could not find policy"));
-    }
-    links(&state, &server, policy, &what).await
+    consistently(|| async {
+        let server = load(&state, &admin, &realm, &id).await?;
+        let kind = kind_or_404(&kind)?;
+        let policy = server.policy(&policy)?;
+        if policy.kind != kind {
+            return Err(KcError::not_found("Could not find policy"));
+        }
+        links(&state, &server, policy, &what).await
+    })
+    .await
 }
 
 #[cfg(test)]

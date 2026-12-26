@@ -1142,3 +1142,294 @@ async fn a_new_role_group_client_or_user_does_not_inherit_a_deleted_one() {
     }
     db.cleanup().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_can_do_more_than_the_caller_is_not_the_callers_to_change() {
+    let (app, db) = setup!("kc_authz_exceeds");
+    let acme = acme(&app).await;
+    let server = acme.resource_server("root", json!({})).await;
+    let client = server.strip_suffix("/authz/resource-server").unwrap();
+    let scope = acme
+        .add(&format!("{server}/scope"), json!({ "name": "view" }))
+        .await;
+    let (manager, _) = acme.signed_in("manager", &["manage-authorization"]).await;
+    let add = format!("{server}/scope");
+    assert_eq!(
+        manager.post(&add, json!({ "name": "own" })).await.status,
+        201
+    );
+
+    // Its service account administers the realm from now on.
+    let account = acme.get(&format!("{client}/service-account-user")).await;
+    let account = account.body["id"].as_str().unwrap().to_string();
+    let granted = acme.grant(&account, &["realm-admin"]).await;
+    assert_eq!(granted.status, 204, "{}", granted.text);
+    assert_eq!(manager.get(&add).await.status, 200);
+    let one = format!("{add}/{}", scope["id"].as_str().unwrap());
+    let named = json!({ "name": "x" });
+    for path in [
+        "/import",
+        "/scope",
+        "/resource",
+        "/policy/user",
+        "/permission/resource",
+    ] {
+        let answer = manager
+            .post(&format!("{server}{path}"), named.clone())
+            .await;
+        assert_eq!(answer.status, 403, "{path}: {}", answer.text);
+    }
+    assert_eq!(manager.put(&server, json!({})).await.status, 403);
+    assert_eq!(manager.put(&one, named).await.status, 403);
+    assert_eq!(manager.delete(&one).await.status, 403);
+    assert_eq!(acme.delete(&one).await.status, 204);
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_evaluation_for_nobody_is_for_the_service_account() {
+    let (app, db) = setup!("kc_authz_service");
+    let acme = acme(&app).await;
+    acme.create("/roles", json!({ "name": "keeper" })).await;
+    let group = acme.create("/groups", json!({ "name": "guards" })).await;
+    let server = acme
+        .resource_server(
+            "vault",
+            json!({ "resources": [{ "name": "Gold" }, { "name": "Silver" }], "policies": [
+                { "name": "keepers", "type": "role",
+                  "config": { "fetchRoles": "true", "roles": "[{\"id\":\"keeper\"}]" } },
+                { "name": "guards", "type": "group",
+                  "config": { "groups": "[{\"path\":\"/guards\"}]" } },
+                { "name": "gold", "type": "resource",
+                  "config": { "resources": "[\"Gold\"]", "applyPolicies": "[\"keepers\"]" } },
+                { "name": "silver", "type": "resource",
+                  "config": { "resources": "[\"Silver\"]", "applyPolicies": "[\"guards\"]" } },
+            ] }),
+        )
+        .await;
+    let (_, account) = acme.robot("robot").await;
+    let account = account["id"].as_str().unwrap();
+    // What Keycloak takes and does nothing with is taken too.
+    let asked = json!({ "clientId": acme.client_id("robot").await, "resourceType": "Users",
+                        "context": { "attributes": {}, "anything": { "else": 1 } } });
+    let both = async || {
+        let (_, answer) = acme.evaluate(&server, asked.clone()).await;
+        ["Gold", "Silver"].map(|name| result(&answer, name)["status"].clone())
+    };
+    assert_eq!(both().await, ["DENY", "DENY"]);
+    let role = acme.get("/roles/keeper").await.body;
+    let path = format!("/users/{account}/role-mappings/realm");
+    assert_eq!(acme.post(&path, json!([role])).await.status, 204);
+    assert_eq!(both().await, ["PERMIT", "DENY"]);
+    let path = format!("/users/{account}/groups/{group}");
+    assert_eq!(acme.put(&path, json!({})).await.status, 204);
+    assert_eq!(both().await, ["PERMIT", "PERMIT"]);
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_read_and_written_back_still_denies_who_left() {
+    let (app, db) = setup!("kc_authz_round_trip");
+    let acme = acme(&app).await;
+    let server = acme
+        .resource_server("vault", json!({ "resources": [{ "name": "Gold" }] }))
+        .await;
+    let (ana, bob) = (acme.user("ana").await, acme.user("bob").await);
+    let policy = json!({ "name": "but them", "logic": "NEGATIVE", "users": ["ana", "bob"] });
+    let policy = acme.add(&format!("{server}/policy/user"), policy).await;
+    let one = format!("{server}/policy/user/{}", policy["id"].as_str().unwrap());
+    let gold = json!({ "name": "gold", "resources": ["Gold"], "policies": ["but them"] });
+    acme.add(&format!("{server}/permission/resource"), gold)
+        .await;
+    let carol = acme.user("carol").await;
+    let decide = async |user: &str| {
+        let body = json!({ "userId": user, "resources": [{ "name": "Gold" }] });
+        acme.evaluate(&server, body).await.0
+    };
+    assert_eq!(decide(&carol).await, "PERMIT");
+    assert_eq!(decide(&bob).await, "DENY");
+
+    assert_eq!(acme.delete(&format!("/users/{ana}")).await.status, 204);
+    let ana_again = acme.user("ana").await;
+    assert_eq!(decide(&ana_again).await, "DENY");
+    let read = acme.get(&one).await.body;
+    assert_eq!(read["users"], json!([ana, bob]), "{read}");
+    assert_eq!(acme.put(&one, read.clone()).await.status, 201);
+    assert_eq!(acme.get(&one).await.body, read);
+    let settings = acme.get(&format!("{server}/settings")).await.body;
+    let import = format!("{server}/import");
+    let imported = acme.post(&import, settings.clone()).await;
+    assert_eq!(imported.status, 204, "{}", imported.text);
+    assert_eq!(acme.get(&one).await.body["users"], json!([ana, bob]));
+    assert_eq!(decide(&ana_again).await, "DENY");
+
+    // Nowhere else is it anybody.
+    let other = Api {
+        app: &app,
+        http: acme.http.clone(),
+        realm: "other",
+    };
+    other.user("bob").await;
+    let elsewhere = other.resource_server("vault", json!({})).await;
+    let import = format!("{elsewhere}/import");
+    other
+        .refused(&import, settings, 400, "could not be found")
+        .await;
+
+    // Left out on purpose, it is gone.
+    let only_bob = json!({ "name": "but them", "logic": "NEGATIVE", "users": [bob] });
+    assert_eq!(acme.put(&one, only_bob).await.status, 201);
+    assert_eq!(decide(&ana_again).await, "PERMIT");
+    assert_eq!(decide(&bob).await, "DENY");
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_at_the_same_time_are_all_made_or_refused() {
+    let (app, db) = setup!("kc_authz_concurrent");
+    let acme = acme(&app).await;
+    let server = acme.resource_server("vault", json!({})).await;
+    let user = acme.user("ana").await;
+    let users = format!("{server}/policy/user");
+    let new = |i: usize| {
+        let body = json!({ "name": format!("p{i}"), "users": [user] });
+        acme.post(&users, body)
+    };
+    let made = tokio::join!(new(0), new(1), new(2), new(3), new(4), new(5));
+    for made in [made.0, made.1, made.2, made.3, made.4, made.5] {
+        assert_eq!(made.status, 201, "{}", made.text);
+    }
+    let all = acme.get(&format!("{server}/policy")).await.body;
+    assert_eq!(all.as_array().unwrap().len(), 6);
+
+    // Each of two would be fine alone; together they are a circle.
+    let aggregates = format!("{server}/policy/aggregate");
+    let mut paths = Vec::new();
+    for name in ["a", "b"] {
+        let made = acme
+            .add(&aggregates, json!({ "name": name, "policies": ["p0"] }))
+            .await;
+        paths.push(format!("{aggregates}/{}", made["id"].as_str().unwrap()));
+    }
+    let over = |at: usize, name: &str, other: &str| {
+        let body = json!({ "name": name, "policies": [other] });
+        let path = paths[at].clone();
+        let acme = &acme;
+        async move { acme.put(&path, body).await }
+    };
+    let (one, two) = tokio::join!(over(0, "a", "b"), over(1, "b", "a"));
+    let mut answers = [one.status, two.status];
+    answers.sort_unstable();
+    assert_eq!(answers, [201, 400], "{} {}", one.text, two.text);
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resource_server_has_only_so_many_policies_and_levels() {
+    let (app, db) = setup!("kc_authz_limits");
+    let acme = acme(&app).await;
+    acme.user("ana").await;
+    let server = acme.resource_server("vault", json!({})).await;
+    let import = format!("{server}/import");
+    let who = json!({ "name": "0", "type": "user", "config": { "users": "[\"ana\"]" } });
+    let above = |name: usize, policy: usize| {
+        json!({ "name": name.to_string(), "type": "aggregate",
+                "config": { "applyPolicies": format!("[\"{policy}\"]") } })
+    };
+    let chain = |levels: usize| -> Value {
+        let above = (1..levels).rev().map(|level| above(level, level - 1));
+        json!({ "policies": above.chain([who.clone()]).collect::<Vec<_>>() })
+    };
+    acme.refused(&import, chain(33), 400, "32 levels").await;
+    assert_eq!(acme.post(&import, chain(32)).await.status, 204);
+    acme.refused(
+        &format!("{server}/policy/aggregate"),
+        json!({ "name": "top", "policies": ["31"] }),
+        400,
+        "32 levels",
+    )
+    .await;
+
+    let wide = |count: usize| -> Value {
+        let above = (1..count).map(|name| above(name, 0));
+        json!({ "policies": above.chain([who.clone()]).collect::<Vec<_>>() })
+    };
+    let second = acme.resource_server("wide", json!({})).await;
+    let import = format!("{second}/import");
+    acme.refused(&import, wide(5_001), 400, "at most 5000")
+        .await;
+    let started = std::time::Instant::now();
+    let done = acme.post(&import, wide(5_000)).await;
+    assert_eq!(done.status, 204, "{}", done.text);
+    let taken = started.elapsed();
+    eprintln!("5000 policies imported in {taken:?}");
+    assert!(taken.as_secs() < 60, "{taken:?}");
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resource_server_stays_confidential_by_every_way_in() {
+    let (app, db) = setup!("kc_authz_native");
+    let ops = operator(&app, &[]).await;
+    let (owner, me) = signup(&app, "owner@example.com", "Native").await;
+    let org = me["organization"]["organizationId"].as_str().unwrap();
+    let native = Api {
+        app: &app,
+        http: ops,
+        realm: org,
+    };
+
+    // Registered by itself, made a resource server by an administrator.
+    let token = send(
+        owner
+            .post(app.url(&format!("/admin/organizations/{org}/initial-access-tokens")))
+            .json(&json!({})),
+    )
+    .await;
+    assert_eq!(token.status, 201, "{}", token.text);
+    let token = bearer(token.body["token"].as_str().unwrap());
+    let metadata = json!({ "client_name": "Photos", "scope": "reports:read", "response_types": [],
+                           "grant_types": ["client_credentials"] });
+    let register = app.url("/oauth/register");
+    let made = send(token.post(register).json(&metadata)).await;
+    assert_eq!(made.status, 201, "{}", made.text);
+    let client = made.body["client_id"].as_str().unwrap();
+    let id = native.client_id(client).await;
+    let on = json!({ "authorizationServicesEnabled": "yes" });
+    let answer = native.put(&format!("/clients/{id}"), on).await;
+    assert_eq!(answer.status, 400, "{}", answer.text);
+    let on = json!({ "authorizationServicesEnabled": true });
+    let answer = native.put(&format!("/clients/{id}"), on).await;
+    assert_eq!(answer.status, 204, "{}", answer.text);
+
+    let itself = bearer(made.body["registration_access_token"].as_str().unwrap());
+    let own = app.url(&format!("/oauth/register/{client}"));
+    let admin = app.url(&format!("/admin/organizations/{org}/clients/{client}"));
+    let with = |change: Value| {
+        let mut body = metadata.clone();
+        for (name, value) in change.as_object().unwrap() {
+            body[name] = value.clone();
+        }
+        body
+    };
+    let web = json!({ "redirect_uris": ["https://app.example/cb"], "response_types": ["code"],
+                      "grant_types": ["authorization_code"] });
+    let mut public = web.clone();
+    public["token_endpoint_auth_method"] = json!("none");
+    for (change, status) in [(web, 400), (public, 400), (json!({}), 200)] {
+        let mut body = with(change);
+        let answer = send(owner.put(&admin).json(&body)).await;
+        assert_eq!(answer.status, status, "{body}: {}", answer.text);
+        body["client_id"] = json!(client);
+        let answer = send(itself.put(&own).json(&body)).await;
+        assert_eq!(answer.status, status, "{body}: {}", answer.text);
+        if status == 400 {
+            assert!(
+                answer.text.contains("authorization services"),
+                "{}",
+                answer.text
+            );
+        }
+    }
+    db.cleanup().await;
+}

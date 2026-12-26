@@ -68,10 +68,18 @@ fn policy(name: &str, kind: PolicyKind) -> Policy {
     }
 }
 
+/// Something a policy names, as `id` in its representation.
+fn to(target: Target, flag: bool) -> Reference {
+    Reference {
+        id: format!("{target:?}"),
+        target: Some(target),
+        flag,
+    }
+}
+
 fn naming(name: &str, kind: PolicyKind, target: Target) -> Policy {
-    let target = Some(target);
     Policy {
-        references: vec![Reference { target, flag: true }],
+        references: vec![to(target, true)],
         ..policy(name, kind)
     }
 }
@@ -97,6 +105,23 @@ async fn server(stores: &AuthorizationServicesStores, org_id: Uuid) -> String {
     id
 }
 
+/// Changes to it as it is now.
+async fn apply(stores: &AuthorizationServicesStores, client: &str, changes: &[Change]) -> Applied {
+    let store = &stores.authorization_services;
+    let revision = store.settings(client).await.unwrap();
+    let revision = revision.map_or(0, |settings| settings.revision);
+    store.apply(client, revision, changes).await.unwrap()
+}
+
+async fn resources(
+    stores: &AuthorizationServicesStores,
+    client: &str,
+    query: &ResourceQuery,
+) -> Vec<Resource> {
+    let found = stores.authorization_services.resources(client, query).await;
+    found.unwrap().1
+}
+
 async fn read(stores: &AuthorizationServicesStores, client: &str) -> Settings {
     let settings = stores.authorization_services.settings(client).await;
     settings.unwrap().expect("a resource server")
@@ -120,37 +145,37 @@ pub async fn a_client_of_the_realm_becomes_a_resource_server_once(
         ..new.clone()
     };
     assert!(!store.enable(acme, &changed).await.unwrap(), "it is one");
-    let empty = |server| Settings {
+    let empty = |revision, server| Settings {
+        revision,
         server,
         scopes: Vec::new(),
         policies: Vec::new(),
     };
-    assert_eq!(read(stores, &api).await, empty(new.clone()));
-    let applied = store.apply(&api, &[Change::Server(changed.clone())]).await;
-    assert_eq!(applied.unwrap(), Applied::Done);
-    assert_eq!(read(stores, &api).await, empty(changed));
+    assert_eq!(read(stores, &api).await, empty(0, new.clone()));
+    let applied = apply(stores, &api, &[Change::Server(changed.clone())]).await;
+    assert_eq!(applied, Applied::Done);
+    assert_eq!(read(stores, &api).await, empty(1, changed));
 
     let view = scope("view");
     let album = resource("album", &[&view]);
-    let changes = [Change::PutScope(view), Change::PutResource(album)];
-    assert_eq!(store.apply(&api, &changes).await.unwrap(), Applied::Done);
+    let changes = [Change::AddScope(view), Change::AddResource(album)];
+    assert_eq!(apply(stores, &api, &changes).await, Applied::Done);
     assert!(store.disable(&api).await.unwrap());
     assert!(!store.disable(&api).await.unwrap());
     assert_eq!(store.settings(&api).await.unwrap(), None);
-    let applied = store.apply(&api, &changes).await.unwrap();
+    let applied = apply(stores, &api, &changes).await;
     assert_eq!(applied, Applied::Missing);
     // Turned on again, it starts empty.
     assert!(store.enable(acme, &new).await.unwrap());
-    assert_eq!(read(stores, &api).await, empty(new));
-    let left = store.resources(&api, &ResourceQuery::default()).await;
-    assert!(left.unwrap().is_empty());
+    assert_eq!(read(stores, &api).await, empty(0, new));
+    let left = resources(stores, &api, &ResourceQuery::default()).await;
+    assert!(left.is_empty());
 
     stores.stores.oauth_clients.delete(&api).await.unwrap();
     assert_eq!(store.settings(&api).await.unwrap(), None);
 }
 
 pub async fn a_resource_server_reads_back_what_was_written(stores: &AuthorizationServicesStores) {
-    let store = &stores.authorization_services;
     let acme = org(&stores.stores, "Acme").await;
     let api = server(stores, acme).await;
     let alice = member(&stores.stores, acme).await;
@@ -186,10 +211,8 @@ pub async fn a_resource_server_reads_back_what_was_written(stores: &Authorizatio
         ..resource("100%_done", &[&view])
     };
     let mut users = naming("users", PolicyKind::User, Target::User(alice));
-    users.references.push(Reference {
-        target: Some(Target::User(robot_user.user_id)),
-        flag: false,
-    });
+    let robot_too = to(Target::User(robot_user.user_id), false);
+    users.references.push(robot_too);
     let clients = Policy {
         logic: Logic::Negative,
         ..naming("clients", PolicyKind::Client, Target::Client(robot.clone()))
@@ -218,15 +241,15 @@ pub async fn a_resource_server_reads_back_what_was_written(stores: &Authorizatio
     };
     let policies = [&about, &clients, &hours, &owners, &typed, &users].map(Clone::clone);
     let changes: Vec<Change> = [&view, &edit]
-        .map(|scope| Change::PutScope(scope.clone()))
+        .map(|scope| Change::AddScope(scope.clone()))
         .into_iter()
-        .chain([&of_alice, &album, &of_robot].map(|r| Change::PutResource(r.clone())))
+        .chain([&of_alice, &album, &of_robot].map(|r| Change::AddResource(r.clone())))
         .chain(
             [&hours, &owners, &users, &clients, &typed, &about]
-                .map(|p| Change::PutPolicy(p.clone())),
+                .map(|p| Change::AddPolicy(p.clone())),
         )
         .collect();
-    assert_eq!(store.apply(&api, &changes).await.unwrap(), Applied::Done);
+    assert_eq!(apply(stores, &api, &changes).await, Applied::Done);
     let settings = read(stores, &api).await;
     assert_eq!(settings.scopes, [edit.clone(), view.clone()], "by name");
     assert_eq!(settings.policies, policies, "by name");
@@ -235,11 +258,11 @@ pub async fn a_resource_server_reads_back_what_was_written(stores: &Authorizatio
     let find = |query: ResourceQuery| {
         let api = &api;
         async move {
-            let found = store.resources(api, &query).await.unwrap();
+            let found = resources(stores, api, &query).await;
             found.iter().map(|r| r.id).collect::<Vec<_>>()
         }
     };
-    let found = store.resources(&api, &all).await.unwrap();
+    let found = resources(stores, &api, &all).await;
     assert_eq!(found.len(), 3);
     for wanted in [&album, &of_alice, &of_robot] {
         assert!(found.contains(wanted), "{wanted:?}");
@@ -397,18 +420,18 @@ pub async fn a_resource_server_reads_back_what_was_written(stores: &Authorizatio
         ..policy("simple", PolicyKind::Scope)
     };
     let changes = [
-        Change::PutScope(edit.clone()),
-        Change::PutResource(plain.clone()),
-        Change::PutPolicy(simple.clone()),
+        Change::SetScope(edit.clone()),
+        Change::SetResource(plain.clone()),
+        Change::SetPolicy(simple.clone()),
         Change::DeletePolicy(typed.id),
         Change::DeleteResource(of_alice.id),
         Change::DeleteScope(view.id),
     ];
-    assert_eq!(store.apply(&api, &changes).await.unwrap(), Applied::Done);
+    assert_eq!(apply(stores, &api, &changes).await, Applied::Done);
     let settings = read(stores, &api).await;
     assert_eq!(settings.scopes, [edit]);
     assert_eq!(settings.policies, [clients, hours, owners, simple, users]);
-    let left = store.resources(&api, &all).await.unwrap();
+    let left = resources(stores, &api, &all).await;
     let of_robot = Resource {
         scopes: Vec::new(),
         ..of_robot
@@ -417,7 +440,6 @@ pub async fn a_resource_server_reads_back_what_was_written(stores: &Authorizatio
 }
 
 pub async fn changes_are_made_together_or_not_at_all(stores: &AuthorizationServicesStores) {
-    let store = &stores.authorization_services;
     let acme = org(&stores.stores, "Acme").await;
     let elsewhere = org(&stores.stores, "Elsewhere").await;
     let (api, second) = (server(stores, acme).await, server(stores, acme).await);
@@ -429,38 +451,41 @@ pub async fn changes_are_made_together_or_not_at_all(stores: &AuthorizationServi
         ..policy("hours", PolicyKind::Time)
     };
     let first = [
-        Change::PutScope(view.clone()),
-        Change::PutResource(album.clone()),
-        Change::PutPolicy(hours.clone()),
+        Change::AddScope(view.clone()),
+        Change::AddResource(album.clone()),
+        Change::AddPolicy(hours.clone()),
     ];
-    assert_eq!(store.apply(&api, &first).await.unwrap(), Applied::Done);
+    assert_eq!(apply(stores, &api, &first).await, Applied::Done);
     let before = read(stores, &api).await;
 
     let conflicts = [
-        Change::PutScope(scope("view")),
-        Change::PutResource(resource("album", &[])),
-        Change::PutPolicy(policy("hours", PolicyKind::Time)),
+        Change::AddScope(scope("view")),
+        Change::AddResource(resource("album", &[])),
+        Change::AddPolicy(policy("hours", PolicyKind::Time)),
     ];
     let link = |change: fn(&mut Policy, Uuid), id| {
         let mut policy = policy("new", PolicyKind::Scope);
         change(&mut policy, id);
-        Change::PutPolicy(policy)
+        Change::AddPolicy(policy)
     };
     let nobody = Uuid::new_v4();
     let missing = [
-        Change::PutResource(resource("new", &[&scope("unsaved")])),
-        Change::PutResource(Resource {
+        Change::SetScope(scope("new")),
+        Change::SetResource(resource("new", &[])),
+        Change::SetPolicy(policy("new", PolicyKind::Time)),
+        Change::AddResource(resource("new", &[&scope("unsaved")])),
+        Change::AddResource(Resource {
             owner: Owner::User(stranger),
             ..resource("new", &[])
         }),
         link(|policy, id| policy.resources = vec![id], nobody),
         link(|policy, id| policy.scopes = vec![id], nobody),
         link(|policy, id| policy.policies = vec![id], nobody),
-        Change::PutPolicy(naming("new", PolicyKind::User, Target::User(stranger))),
-        Change::PutPolicy(naming("new", PolicyKind::Client, Target::Client(theirs))),
-        Change::PutPolicy(naming("new", PolicyKind::Role, Target::Role(nobody))),
-        Change::PutPolicy(naming("new", PolicyKind::Group, Target::Group(nobody))),
-        Change::PutPolicy(naming(
+        Change::AddPolicy(naming("new", PolicyKind::User, Target::User(stranger))),
+        Change::AddPolicy(naming("new", PolicyKind::Client, Target::Client(theirs))),
+        Change::AddPolicy(naming("new", PolicyKind::Role, Target::Role(nobody))),
+        Change::AddPolicy(naming("new", PolicyKind::Group, Target::Group(nobody))),
+        Change::AddPolicy(naming(
             "new",
             PolicyKind::ClientScope,
             Target::ClientScope(nobody),
@@ -471,24 +496,33 @@ pub async fn changes_are_made_together_or_not_at_all(stores: &AuthorizationServi
         .map(|change| (change, Applied::Conflict)))
     .chain(missing.into_iter().map(|change| (change, Applied::Missing)));
     for (change, expected) in cases {
-        let changes = [Change::PutScope(scope("extra")), change.clone()];
-        let applied = store.apply(&api, &changes).await.unwrap();
+        let changes = [Change::AddScope(scope("extra")), change.clone()];
+        let applied = apply(stores, &api, &changes).await;
         assert_eq!(applied, expected, "{change:?}");
         assert_eq!(read(stores, &api).await, before, "{change:?}");
     }
 
     // Another resource server neither takes, uses nor deletes them.
     for change in &first {
-        let applied = store.apply(&second, std::slice::from_ref(change)).await;
-        assert_eq!(applied.unwrap(), Applied::Conflict, "{change:?}");
+        let applied = apply(stores, &second, std::slice::from_ref(change)).await;
+        assert_eq!(applied, Applied::Conflict, "{change:?}");
     }
     for change in [
-        Change::PutResource(resource("new", &[&view])),
+        Change::AddResource(resource("new", &[&view])),
         link(|policy, id| policy.resources = vec![id], album.id),
         link(|policy, id| policy.scopes = vec![id], view.id),
         link(|policy, id| policy.policies = vec![id], hours.id),
     ] {
-        let applied = store.apply(&second, &[change]).await.unwrap();
+        let applied = apply(stores, &second, &[change]).await;
+        assert_eq!(applied, Applied::Missing);
+    }
+    let theirs = [
+        Change::SetScope(view.clone()),
+        Change::SetResource(album.clone()),
+        Change::SetPolicy(hours.clone()),
+    ];
+    for change in theirs {
+        let applied = apply(stores, &second, &[change]).await;
         assert_eq!(applied, Applied::Missing);
     }
     let deletions = [
@@ -496,20 +530,19 @@ pub async fn changes_are_made_together_or_not_at_all(stores: &AuthorizationServi
         Change::DeleteResource(album.id),
         Change::DeletePolicy(hours.id),
     ];
-    store.apply(&second, &deletions).await.unwrap();
+    apply(stores, &second, &deletions).await;
     assert_eq!(read(stores, &api).await, before);
     let mine = ResourceQuery {
         ids: Some(vec![album.id]),
         ..ResourceQuery::default()
     };
-    assert_eq!(store.resources(&api, &mine).await.unwrap(), [album]);
-    assert!(store.resources(&second, &mine).await.unwrap().is_empty());
+    assert_eq!(resources(stores, &api, &mine).await, [album]);
+    assert!(resources(stores, &second, &mine).await.is_empty());
 }
 
 pub async fn a_policy_does_not_find_a_new_thing_under_an_old_id(
     stores: &AuthorizationServicesStores,
 ) {
-    let store = &stores.authorization_services;
     let base = &stores.stores;
     let keycloak = keycloak(base);
     let acme = org(base, "Acme").await;
@@ -541,7 +574,12 @@ pub async fn a_policy_does_not_find_a_new_thing_under_an_old_id(
         .unwrap());
     let client_scope = client_scope.scope_id;
 
+    let carol = member(base, acme).await;
+    // An exclusion of two, of which one leaves and comes back.
+    let mut but_two = naming("but two", PolicyKind::User, Target::User(alice));
+    but_two.references.push(to(Target::User(carol), false));
     let policies = [
+        but_two,
         naming("client", PolicyKind::Client, Target::Client(robot.clone())),
         naming("group", PolicyKind::Group, Target::Group(group.group_id)),
         naming("robot", PolicyKind::User, Target::User(robot_user.user_id)),
@@ -553,8 +591,8 @@ pub async fn a_policy_does_not_find_a_new_thing_under_an_old_id(
         ),
         naming("user", PolicyKind::User, Target::User(alice)),
     ];
-    let changes = policies.clone().map(Change::PutPolicy);
-    assert_eq!(store.apply(&api, &changes).await.unwrap(), Applied::Done);
+    let changes = policies.clone().map(Change::AddPolicy);
+    assert_eq!(apply(stores, &api, &changes).await, Applied::Done);
     assert_eq!(read(stores, &api).await.policies, policies);
 
     base.oauth_clients.delete(&robot).await.unwrap();
@@ -595,18 +633,66 @@ pub async fn a_policy_does_not_find_a_new_thing_under_an_old_id(
         .await
         .unwrap();
 
-    let left = read(stores, &api).await.policies;
-    assert_eq!(left.len(), policies.len());
-    for policy in left {
-        let gone = policy.references.iter().all(|r| r.target.is_none());
-        assert!(gone, "{policy:?}");
+    // Each keeps its place, its id and its flag, without the thing.
+    let mut expected = policies.clone();
+    for policy in &mut expected {
+        for reference in &mut policy.references {
+            if reference.target != Some(Target::User(carol)) {
+                reference.target = None;
+            }
+        }
     }
+    assert_eq!(read(stores, &api).await.policies, expected);
+    // Written back, it stays gone.
+    let again = expected.clone().map(Change::SetPolicy);
+    assert_eq!(apply(stores, &api, &again).await, Applied::Done);
+    assert_eq!(read(stores, &api).await.policies, expected);
+}
+
+pub async fn a_change_is_made_to_what_was_read(stores: &AuthorizationServicesStores) {
+    let store = &stores.authorization_services;
+    let acme = org(&stores.stores, "Acme").await;
+    let api = server(stores, acme).await;
+    let aggregate = |name: &str| policy(name, PolicyKind::Aggregate);
+    let (a, b) = (aggregate("a"), aggregate("b"));
+    let first = [Change::AddPolicy(a.clone()), Change::AddPolicy(b.clone())];
+    assert_eq!(apply(stores, &api, &first).await, Applied::Done);
+    let seen = read(stores, &api).await.revision;
+
+    // Two that read the same: together they would make a circle.
+    let over = |policy: &Policy, other: &Policy| {
+        [Change::SetPolicy(Policy {
+            policies: vec![other.id],
+            ..policy.clone()
+        })]
+    };
+    let (one, two) = (over(&a, &b), over(&b, &a));
+    let both = tokio::join!(store.apply(&api, seen, &one), store.apply(&api, seen, &two));
+    let mut both = [both.0.unwrap(), both.1.unwrap()];
+    both.sort_by_key(|applied| *applied != Applied::Done);
+    assert_eq!(both, [Applied::Done, Applied::Stale]);
+
+    // What was deleted meanwhile does not come back.
+    let seen = read(stores, &api).await.revision;
+    let gone = [Change::DeletePolicy(a.id)];
+    assert_eq!(apply(stores, &api, &gone).await, Applied::Done);
+    let late = [Change::SetPolicy(a.clone())];
+    let late = store.apply(&api, seen, &late).await;
+    assert_eq!(late.unwrap(), Applied::Stale);
+    let settings = read(stores, &api).await;
+    assert_eq!(settings.policies.len(), 1);
+    assert_eq!(settings.revision, seen + 1);
+    // Resources say which one they are of, and a refused change is none.
+    let all = ResourceQuery::default();
+    assert_eq!(store.resources(&api, &all).await.unwrap().0, seen + 1);
+    let refused = [Change::SetPolicy(a)];
+    assert_eq!(apply(stores, &api, &refused).await, Applied::Missing);
+    assert_eq!(read(stores, &api).await, settings);
 }
 
 pub async fn a_permission_goes_with_the_last_resource_it_was_about(
     stores: &AuthorizationServicesStores,
 ) {
-    let store = &stores.authorization_services;
     let acme = org(&stores.stores, "Acme").await;
     let api = server(stores, acme).await;
     let alice = member(&stores.stores, acme).await;
@@ -615,19 +701,25 @@ pub async fn a_permission_goes_with_the_last_resource_it_was_about(
         owner: Owner::User(alice),
         ..resource("hers", &[])
     };
+    let typed = Policy {
+        resources: vec![of_alice.id],
+        resource_type: Some("urn:album".into()),
+        ..policy("typed", PolicyKind::Resource)
+    };
     let about = |name: &str, resources: &[&Resource]| Policy {
         resources: resources.iter().map(|resource| resource.id).collect(),
         ..policy(name, PolicyKind::Scope)
     };
     let changes = [
-        Change::PutResource(own.clone()),
-        Change::PutResource(of_alice.clone()),
-        Change::PutPolicy(about("any", &[])),
-        Change::PutPolicy(about("both", &[&of_alice, &own])),
-        Change::PutPolicy(about("hers", &[&of_alice])),
+        Change::AddResource(own.clone()),
+        Change::AddResource(of_alice.clone()),
+        Change::AddPolicy(about("any", &[])),
+        Change::AddPolicy(about("both", &[&of_alice, &own])),
+        Change::AddPolicy(about("hers", &[&of_alice])),
+        Change::AddPolicy(typed),
     ];
-    assert_eq!(store.apply(&api, &changes).await.unwrap(), Applied::Done);
-    assert_eq!(read(stores, &api).await.policies.len(), 3);
+    assert_eq!(apply(stores, &api, &changes).await, Applied::Done);
+    assert_eq!(read(stores, &api).await.policies.len(), 4);
 
     let orgs = &stores.stores.orgs;
     orgs.remove_member(acme, alice).await.unwrap();
@@ -636,9 +728,18 @@ pub async fn a_permission_goes_with_the_last_resource_it_was_about(
         .iter()
         .map(|policy| (policy.name.as_str(), policy.resources.as_slice()))
         .collect();
-    assert_eq!(left, [("any", &[][..]), ("both", &[own.id])]);
+    // One about a type too is still about it.
+    let expected = [("any", &[][..]), ("both", &[own.id]), ("typed", &[])];
+    assert_eq!(left, expected);
     // Its name is free.
-    let again = [Change::PutPolicy(about("hers", &[&own]))];
-    assert_eq!(store.apply(&api, &again).await.unwrap(), Applied::Done);
-    assert_eq!(read(stores, &api).await.policies.len(), 3);
+    let again = [Change::AddPolicy(about("hers", &[&own]))];
+    assert_eq!(apply(stores, &api, &again).await, Applied::Done);
+    assert_eq!(read(stores, &api).await.policies.len(), 4);
+
+    // Deleted by an administrator, the same.
+    let gone = [Change::DeleteResource(own.id)];
+    assert_eq!(apply(stores, &api, &gone).await, Applied::Done);
+    let left = read(stores, &api).await.policies;
+    let left: Vec<&str> = left.iter().map(|policy| policy.name.as_str()).collect();
+    assert_eq!(left, ["any", "typed"]);
 }

@@ -13,19 +13,32 @@
 //! decided counts as a denial that a `NEGATIVE` logic then turns into a
 //! grant. Here a policy that cannot be decided (a deleted role, a cycle, an
 //! unreadable setting) has a third answer, `Failed`, that no logic inverts
-//! and that never makes a grant.
+//! and that never makes a grant. The same holds for what the caller brings:
+//! a group nobody knows or a claim that cannot be read is not a "no".
 
 pub mod evaluate;
+mod pattern;
 pub mod representation;
 pub mod uri;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use async_trait::async_trait;
 use hekatekey_core::Error;
 use uuid::Uuid;
 
 use crate::role::Role;
+
+/// How many policies and permissions a resource server has at most. Every
+/// decision reads all of them. Keycloak has no limit.
+pub const MAX_POLICIES: usize = 5_000;
+
+/// How many things they name or link to at most, all together.
+pub const MAX_LINKS: usize = 100_000;
+
+/// How many levels of policies a permission applies at most, one applying
+/// the next.
+pub const MAX_DEPTH: usize = 32;
 
 /// What a client without a decision gets (`PolicyEnforcementMode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -209,6 +222,9 @@ pub struct Reference {
     /// that required it does not get looser, and so that something created
     /// later under the same id is not what the policy meant.
     pub target: Option<Target>,
+    /// Its id in representations. That of a deleted thing is still shown, so
+    /// that a policy written back as it was read keeps denying.
+    pub id: String,
     /// `required` of a role or client scope, `extendChildren` of a group.
     pub flag: bool,
 }
@@ -237,6 +253,8 @@ pub struct Policy {
 /// Everything about a resource server but its resources, which can be many.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
+    /// Changes with every [`AuthorizationServicesStore::apply`].
+    pub revision: i64,
     pub server: ResourceServer,
     /// By name.
     pub scopes: Vec<Scope>,
@@ -251,6 +269,57 @@ impl Settings {
 
     pub fn policy(&self, id: Uuid) -> Option<&Policy> {
         self.policies.iter().find(|policy| policy.id == id)
+    }
+
+    /// Whether there is more than is written or evaluated.
+    pub fn is_too_large(&self) -> bool {
+        let links = |policy: &Policy| {
+            policy.references.len()
+                + policy.resources.len()
+                + policy.scopes.len()
+                + policy.policies.len()
+        };
+        self.policies.len() > MAX_POLICIES
+            || self.policies.iter().map(links).sum::<usize>() > MAX_LINKS
+    }
+
+    /// How many levels of policies each one is, itself included. One that is
+    /// missing is in a circle, or applies one that is.
+    pub fn depths(&self) -> HashMap<Uuid, usize> {
+        let mut left: HashMap<Uuid, usize> = HashMap::new();
+        let mut above: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+        for policy in &self.policies {
+            left.insert(policy.id, 0);
+        }
+        for policy in &self.policies {
+            for applied in &policy.policies {
+                if left.contains_key(applied) {
+                    above.entry(*applied).or_default().push(policy.id);
+                    *left.entry(policy.id).or_default() += 1;
+                }
+            }
+        }
+        let mut ready: Vec<Uuid> = (left.iter())
+            .filter(|(_, left)| **left == 0)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut below: HashMap<Uuid, usize> = HashMap::new();
+        let mut depths = HashMap::with_capacity(self.policies.len());
+        while let Some(id) = ready.pop() {
+            let depth = 1 + below.get(&id).copied().unwrap_or(0);
+            depths.insert(id, depth);
+            for other in above.remove(&id).unwrap_or_default() {
+                let deepest = below.entry(other).or_default();
+                *deepest = depth.max(*deepest);
+                if let Some(left) = left.get_mut(&other) {
+                    *left -= 1;
+                    if *left == 0 {
+                        ready.push(other);
+                    }
+                }
+            }
+        }
+        depths
     }
 }
 
@@ -280,16 +349,21 @@ pub struct ResourceQuery {
     pub max: Option<i64>,
 }
 
-/// One change to a resource server. A `Put` writes the whole thing, new or
-/// not.
+/// One change to a resource server. An `Add` is of something new, a `Set`
+/// writes the whole of something that is there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
     Server(ResourceServer),
-    PutScope(Scope),
+    AddScope(Scope),
+    SetScope(Scope),
     DeleteScope(Uuid),
-    PutResource(Resource),
+    AddResource(Resource),
+    SetResource(Resource),
+    /// A permission left without any resource, and without a type, goes
+    /// too: it would speak of every resource instead of none.
     DeleteResource(Uuid),
-    PutPolicy(Policy),
+    AddPolicy(Policy),
+    SetPolicy(Policy),
     DeletePolicy(Uuid),
 }
 
@@ -300,9 +374,11 @@ pub enum Applied {
     Done,
     /// A name is taken, or an id belongs to another resource server.
     Conflict,
-    /// The resource server, or something a change refers to, does not
-    /// exist.
+    /// The resource server, something to write over, or something a change
+    /// refers to, does not exist.
     Missing,
+    /// Somebody else changed the resource server since it was read.
+    Stale,
 }
 
 /// Storage of the resource servers. Everything is found through its client,
@@ -319,12 +395,21 @@ pub trait AuthorizationServicesStore: Send + Sync {
     /// `None`: `client_id` is not a resource server.
     async fn settings(&self, client_id: &str) -> Result<Option<Settings>, Error>;
 
+    /// The resources, and the revision they are of. What `settings` says
+    /// goes with them when it has the same revision.
     async fn resources(
         &self,
         client_id: &str,
         query: &ResourceQuery,
-    ) -> Result<Vec<Resource>, Error>;
+    ) -> Result<(i64, Vec<Resource>), Error>;
 
-    /// Apply every change, in order, or none.
-    async fn apply(&self, client_id: &str, changes: &[Change]) -> Result<Applied, Error>;
+    /// Apply every change to the resource server as it was at `revision`, in
+    /// order, or none. What changes was decided from what was read: written
+    /// over something newer it could undo a deletion or close a circle.
+    async fn apply(
+        &self,
+        client_id: &str,
+        revision: i64,
+        changes: &[Change],
+    ) -> Result<Applied, Error>;
 }

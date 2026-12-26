@@ -34,7 +34,9 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::administrator_policy;
-use super::registration::{audit, issue_secret, prepare_metadata, reconcile_secret, Reply};
+use super::registration::{
+    audit, check_resource_server, issue_secret, prepare_metadata, reconcile_secret, Reply,
+};
 use crate::auth::login_hardening::{record_action, ClientContext};
 use crate::auth::CurrentUser;
 use crate::state::HekatekeyState;
@@ -375,6 +377,9 @@ pub async fn update_client(
     let body = body_object(body)?;
     let settings = state.org_settings(org_id).await?;
     let metadata = prepare_metadata(&state, &settings, &administrator_policy(&settings), &body)
+        .await
+        .map_err(AdminError::Response)?;
+    check_resource_server(&state, &client.client_id, &metadata)
         .await
         .map_err(AdminError::Response)?;
     let secret = reconcile_secret(&state, &client, &metadata, settings.clients.secret_ttl)

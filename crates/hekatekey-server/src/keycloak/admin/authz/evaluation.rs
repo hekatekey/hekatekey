@@ -29,10 +29,14 @@ pub(in crate::keycloak::admin) struct Asked {
     resources: Option<Vec<Value>>,
     #[serde(default)]
     entitlements: bool,
+    /// Of admin permissions. For any other client Keycloak reads it and it
+    /// changes nothing.
+    #[serde(default, rename = "resourceType")]
+    _resource_type: Option<String>,
 }
 
+/// Keycloak takes any key, and reads this one.
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Context {
     #[serde(default)]
     attributes: BTreeMap<String, Option<String>>,
@@ -44,16 +48,27 @@ pub(in crate::keycloak::admin) async fn evaluate(
     Path((realm, id)): OfServer,
     Json(body): Json<Value>,
 ) -> KcResult<Json<Value>> {
-    let mut server = load(&state, &admin, &realm, &id).await?;
     let asked: Asked = serde_json::from_value(body)
         .map_err(|e| KcError::bad_request(format!("not an evaluation request: {e}")))?;
+    // The settings and the resources are of the same moment.
+    consistently(|| evaluate_once(&state, &admin, &realm, &id, &asked)).await
+}
+
+async fn evaluate_once(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &str,
+    id: &str,
+    asked: &Asked,
+) -> KcResult<Json<Value>> {
+    let mut server = load(state, admin, realm, id).await?;
     if asked.entitlements {
         return Err(KcError::bad_request(
             "entitlements: ask with no resources to evaluate all of them",
         ));
     }
-    let caller = caller(&state, &admin, &mut server, &asked).await?;
-    let (requests, known) = requests(&state, &server, &caller, &asked).await?;
+    let caller = caller(state, admin, &mut server, asked).await?;
+    let (requests, known) = requests(state, &server, &caller, asked).await?;
     let evaluator = Evaluator::new(&server.settings, &server.directory.groups, &caller);
     let decided: Vec<(Request, Decision)> = requests
         .into_iter()
@@ -136,31 +151,20 @@ async fn caller(
             None => Some(state.orgs.get_membership(org_id, subject).await?.role),
         };
         caller.claims = token_claims(state, server, &client, subject, role, &names).await?;
-        caller.groups = match account {
-            Some(_) => {
-                let groups = state.keycloak().service_account_groups(subject).await?;
-                groups.into_iter().collect()
-            }
-            None => {
-                let groups = state
-                    .storage
-                    .groups
-                    .list_groups_for_user(org_id, subject)
-                    .await?;
-                groups.into_iter().map(|group| group.group_id).collect()
-            }
-        };
-        let held = state.keycloak().effective_roles(org_id, subject).await?;
-        caller.stored_roles = held.into_iter().map(Target::Role).collect();
+        held_by(state, org_id, subject, account.is_some(), &mut caller).await?;
         caller.stored_roles.extend(role.map(Target::MembershipRole));
         caller.roles = server.directory.roles_in(&caller.claims);
     } else {
-        // Nobody in particular: only the roles named.
+        // Nobody in particular: the client itself, whose token would have only
+        // the roles named.
         caller
             .claims
             .insert("azp".into(), json!(server.directory.name_of(&client)));
         let account = state.keycloak().client_service_account(&client).await?;
-        caller.subject = account.map(|account| account.user_id);
+        if let Some(account) = account {
+            caller.subject = Some(account.user_id);
+            held_by(state, org_id, account.user_id, true, &mut caller).await?;
+        }
     }
     for role in asked.role_ids.iter().flatten() {
         let role = server
@@ -170,6 +174,27 @@ async fn caller(
         caller.roles.insert(role.target.clone());
     }
     Ok(caller)
+}
+
+/// The groups and the stored roles of a member or a service account.
+async fn held_by(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    subject: Uuid,
+    account: bool,
+    caller: &mut Caller,
+) -> KcResult<()> {
+    caller.groups = if account {
+        let groups = state.keycloak().service_account_groups(subject).await?;
+        groups.into_iter().collect()
+    } else {
+        let groups = &state.storage.groups;
+        let groups = groups.list_groups_for_user(org_id, subject).await?;
+        groups.into_iter().map(|group| group.group_id).collect()
+    };
+    let held = state.keycloak().effective_roles(org_id, subject).await?;
+    caller.stored_roles = held.into_iter().map(Target::Role).collect();
+    Ok(())
 }
 
 async fn token_claims(

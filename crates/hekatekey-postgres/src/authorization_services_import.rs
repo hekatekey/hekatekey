@@ -31,24 +31,27 @@ pub(crate) async fn import(
 ) -> Result<Option<String>, Error> {
     let directory = directory(tx, org_id, &mentioned_users(exported)).await?;
     let current = settings(tx, client_id).await?.unwrap_or_else(|| Settings {
+        revision: 0,
         server: ResourceServer::new(client_id),
         scopes: Vec::new(),
         policies: Vec::new(),
     });
     let known = resources(tx, client_id, &ResourceQuery::default()).await?;
+    let revision = current.revision;
     let mut draft = Draft::new(current, known, &directory);
     if let Err(refusal) = draft.import(exported) {
         return Ok(Some(refusal.message));
     }
     let mut attempt = tx.begin().await.map_err(db_err)?;
     enable(&mut attempt, org_id, &ResourceServer::new(client_id)).await?;
-    match apply(&mut attempt, client_id, &draft.changes).await? {
+    match apply(&mut attempt, client_id, revision, &draft.changes).await? {
         Applied::Done => {
             attempt.commit().await.map_err(db_err)?;
             Ok(None)
         }
         Applied::Conflict => Ok(Some("an id is another resource server's already".into())),
         Applied::Missing => Ok(Some("it refers to something that does not exist".into())),
+        Applied::Stale => Ok(Some("it was changed at the same time".into())),
     }
 }
 
