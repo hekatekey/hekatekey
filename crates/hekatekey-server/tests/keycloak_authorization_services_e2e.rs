@@ -15,7 +15,7 @@ const MASTER_TOKEN: &str = "/realms/master/protocol/openid-connect/token";
 macro_rules! setup {
     ($label:expr) => {
         match isolated_pool($label).await {
-            Some((pool, db)) => (spawn(&pool, settings()).await, db),
+            Some((pool, db)) => (spawn(&pool, settings()).await, db, pool),
             None => {
                 eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
                 return;
@@ -38,6 +38,44 @@ fn bearer(token: &str) -> Client {
         format!("Bearer {token}").parse().unwrap(),
     );
     Client::builder().default_headers(headers).build().unwrap()
+}
+
+/// Send both requests while a row of `table` is locked, and let go of it
+/// once both wait: each has read what it decides on before the other writes.
+async fn both_at_once(
+    pool: &sqlx::PgPool,
+    table: &str,
+    client: &str,
+    one: impl std::future::Future<Output = Resp>,
+    two: impl std::future::Future<Output = Resp>,
+) -> (Resp, Resp) {
+    let mut held = pool.begin().await.unwrap();
+    let lock = format!("SELECT 1 FROM {table} WHERE client_id = $1 FOR UPDATE");
+    let locked = sqlx::query(&lock).bind(client).execute(&mut *held).await;
+    assert_eq!(locked.unwrap().rows_affected(), 1);
+    let release = async {
+        let waiting = "SELECT count(*) FROM pg_stat_activity \
+                       WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        for _ in 0..200 {
+            let count: i64 = sqlx::query_scalar(waiting).fetch_one(pool).await.unwrap();
+            if count == 2 {
+                held.commit().await.unwrap();
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        held.commit().await.unwrap();
+        panic!("they never waited for each other");
+    };
+    let answered = async {
+        let both = tokio::join!(one, two);
+        eprintln!(
+            "{} {}, {} {}",
+            both.0.status, both.0.text, both.1.status, both.1.text
+        );
+        both
+    };
+    tokio::join!(answered, release).0
 }
 
 /// The admin API as one caller, in one realm.
@@ -246,7 +284,7 @@ fn sorted(mut names: Vec<String>) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_becomes_a_resource_server_and_stops_being_one() {
-    let (app, db) = setup!("kc_authz_client");
+    let (app, db, _) = setup!("kc_authz_client");
     let acme = acme(&app).await;
 
     // Only a confidential client with its service account can be one, and a
@@ -317,8 +355,11 @@ async fn a_client_becomes_a_resource_server_and_stops_being_one() {
     }
 
     // Told to stop, everything it kept is gone, also if it comes back.
-    let off = json!({ "authorizationServicesEnabled": false });
-    assert_eq!(acme.put(client, off).await.status, 204);
+    // In the same request it can be made public.
+    let off = json!({ "authorizationServicesEnabled": false, "publicClient": true,
+                      "serviceAccountsEnabled": false });
+    let answer = acme.put(client, off).await;
+    assert_eq!(answer.status, 204, "{}", answer.text);
     assert!(acme
         .get(client)
         .await
@@ -339,7 +380,8 @@ async fn a_client_becomes_a_resource_server_and_stops_being_one() {
             "{path}"
         );
     }
-    let on = json!({ "authorizationServicesEnabled": true });
+    let on = json!({ "authorizationServicesEnabled": true, "publicClient": false,
+                     "serviceAccountsEnabled": true });
     assert_eq!(acme.put(client, on).await.status, 204);
     assert_eq!(acme.get(&format!("{server}/scope")).await.body, json!([]));
 
@@ -358,7 +400,7 @@ async fn a_client_becomes_a_resource_server_and_stops_being_one() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn resources_and_scopes_are_kept_as_in_keycloak() {
-    let (app, db) = setup!("kc_authz_resources");
+    let (app, db, _) = setup!("kc_authz_resources");
     let acme = acme(&app).await;
     let server = acme.resource_server("photos", json!({})).await;
     let (scopes, resources) = (format!("{server}/scope"), format!("{server}/resource"));
@@ -561,7 +603,7 @@ fn result<'a>(answer: &'a Value, resource: &str) -> &'a Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_evaluation_says_what_each_one_would_be_granted() {
-    let (app, db) = setup!("kc_authz_evaluate");
+    let (app, db, _) = setup!("kc_authz_evaluate");
     let acme = acme(&app).await;
     let (server, ana, bob) = library(&acme).await;
     let book = |user: &str, scope: &str| json!({ "userId": user, "resources": [{ "name": "Book", "scopes": [{ "name": scope }] }] });
@@ -669,7 +711,7 @@ fn names_of_policies(permission: &Value) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn each_kind_of_policy_is_written_read_and_decides() {
-    let (app, db) = setup!("kc_authz_policies");
+    let (app, db, _) = setup!("kc_authz_policies");
     let acme = acme(&app).await;
     let (server, ana, _) = library(&acme).await;
     let (policies, permissions) = (format!("{server}/policy"), format!("{server}/permission"));
@@ -921,7 +963,7 @@ async fn each_kind_of_policy_is_written_read_and_decides() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_export_is_imported_into_another_realm() {
-    let (app, db) = setup!("kc_authz_export");
+    let (app, db, _) = setup!("kc_authz_export");
     let acme = acme(&app).await;
     let (server, _, _) = library(&acme).await;
     let export = acme.get(&format!("{server}/settings")).await;
@@ -975,7 +1017,7 @@ async fn an_export_is_imported_into_another_realm() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_authorization_roles_open_it_and_changes_are_recorded() {
-    let (app, db) = setup!("kc_authz_roles");
+    let (app, db, _) = setup!("kc_authz_roles");
     let acme = acme(&app).await;
     let (server, ana, _) = library(&acme).await;
     let (viewer, _) = acme.signed_in("viewer", &["view-authorization"]).await;
@@ -1059,7 +1101,7 @@ async fn only_the_authorization_roles_open_it_and_changes_are_recorded() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_role_group_client_or_user_does_not_inherit_a_deleted_one() {
-    let (app, db) = setup!("kc_authz_deleted");
+    let (app, db, _) = setup!("kc_authz_deleted");
     let acme = acme(&app).await;
     let server = acme
         .resource_server("vault", json!({ "resources": [{ "name": "Gold" }] }))
@@ -1140,12 +1182,23 @@ async fn a_new_role_group_client_or_user_does_not_inherit_a_deleted_one() {
     for (kind, logic, policy) in &permissions {
         assert_eq!(decide(policy, &id, &robot).await, "DENY", "{kind} {logic}");
     }
+
+    // The new client has the id of the old one. Sent again, the id says what
+    // was read; the clientId, what is there now.
+    let policy = &permissions[4];
+    assert_eq!((policy.0, policy.1), ("client", "POSITIVE"));
+    let one = format!("{server}/policy/client/{}", policy.2.as_str().unwrap());
+    for (client, expected) in [(robot.as_str(), "DENY"), ("robot", "PERMIT")] {
+        let named = json!({ "name": "client POSITIVE", "clients": [client] });
+        assert_eq!(acme.put(&one, named).await.status, 201);
+        assert_eq!(decide(&policy.2, &id, &robot).await, expected, "{client}");
+    }
     db.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn what_can_do_more_than_the_caller_is_not_the_callers_to_change() {
-    let (app, db) = setup!("kc_authz_exceeds");
+    let (app, db, _) = setup!("kc_authz_exceeds");
     let acme = acme(&app).await;
     let server = acme.resource_server("root", json!({})).await;
     let client = server.strip_suffix("/authz/resource-server").unwrap();
@@ -1188,7 +1241,7 @@ async fn what_can_do_more_than_the_caller_is_not_the_callers_to_change() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_evaluation_for_nobody_is_for_the_service_account() {
-    let (app, db) = setup!("kc_authz_service");
+    let (app, db, _) = setup!("kc_authz_service");
     let acme = acme(&app).await;
     acme.create("/roles", json!({ "name": "keeper" })).await;
     let group = acme.create("/groups", json!({ "name": "guards" })).await;
@@ -1229,7 +1282,7 @@ async fn an_evaluation_for_nobody_is_for_the_service_account() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_policy_read_and_written_back_still_denies_who_left() {
-    let (app, db) = setup!("kc_authz_round_trip");
+    let (app, db, _) = setup!("kc_authz_round_trip");
     let acme = acme(&app).await;
     let server = acme
         .resource_server("vault", json!({ "resources": [{ "name": "Gold" }] }))
@@ -1286,7 +1339,7 @@ async fn a_policy_read_and_written_back_still_denies_who_left() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn changes_at_the_same_time_are_all_made_or_refused() {
-    let (app, db) = setup!("kc_authz_concurrent");
+    let (app, db, pool) = setup!("kc_authz_concurrent");
     let acme = acme(&app).await;
     let server = acme.resource_server("vault", json!({})).await;
     let user = acme.user("ana").await;
@@ -1317,16 +1370,42 @@ async fn changes_at_the_same_time_are_all_made_or_refused() {
         let acme = &acme;
         async move { acme.put(&path, body).await }
     };
-    let (one, two) = tokio::join!(over(0, "a", "b"), over(1, "b", "a"));
+    let stored = "SELECT client_id FROM hekatekey_authz_servers";
+    let stored: String = sqlx::query_scalar(stored).fetch_one(&pool).await.unwrap();
+    let servers = "hekatekey_authz_servers";
+    let (one, two) = (over(0, "a", "b"), over(1, "b", "a"));
+    let (one, two) = both_at_once(&pool, servers, &stored, one, two).await;
     let mut answers = [one.status, two.status];
     answers.sort_unstable();
     assert_eq!(answers, [201, 400], "{} {}", one.text, two.text);
+
+    // Who only reads is not refused for what others change.
+    let one = &paths[0];
+    let writer = async {
+        for i in 0..40 {
+            let new = json!({ "name": format!("r{i}"), "scopes": [{ "name": format!("s{i}") }] });
+            acme.add(&format!("{server}/resource"), new).await;
+        }
+    };
+    let reader = async {
+        for _ in 0..40 {
+            for path in [
+                one.clone(),
+                format!("{server}/resource"),
+                format!("{server}/settings"),
+            ] {
+                let read = acme.get(&path).await;
+                assert_eq!(read.status, 200, "{path}: {}", read.text);
+            }
+        }
+    };
+    tokio::join!(writer, reader);
     db.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resource_server_has_only_so_many_policies_and_levels() {
-    let (app, db) = setup!("kc_authz_limits");
+    let (app, db, _) = setup!("kc_authz_limits");
     let acme = acme(&app).await;
     acme.user("ana").await;
     let server = acme.resource_server("vault", json!({})).await;
@@ -1364,12 +1443,59 @@ async fn a_resource_server_has_only_so_many_policies_and_levels() {
     let taken = started.elapsed();
     eprintln!("5000 policies imported in {taken:?}");
     assert!(taken.as_secs() < 60, "{taken:?}");
+
+    // All of them applied to each resource asked for.
+    let third = acme.resource_server("large", json!({})).await;
+    let names: Vec<String> = (0..2_000).map(|name| name.to_string()).collect();
+    let mut all = wide(2_000);
+    let every = json!({ "name": "every", "type": "resource", "config": {
+        "defaultResourceType": "album", "applyPolicies": json!(names).to_string() } });
+    all["policies"].as_array_mut().unwrap().push(every);
+    all["resources"] = (0..60)
+        .map(|i| json!({ "name": format!("r{i}"), "type": "album" }))
+        .collect();
+    let done = acme.post(&format!("{third}/import"), all).await;
+    assert_eq!(done.status, 204, "{}", done.text);
+    let evaluate = async |count: usize| {
+        let some: Vec<Value> = (0..count)
+            .map(|i| json!({ "name": format!("r{i}") }))
+            .collect();
+        let body = json!({ "userId": "ana", "resources": some });
+        let started = std::time::Instant::now();
+        let answer = acme.post(&format!("{third}/policy/evaluate"), body).await;
+        eprintln!(
+            "{count} resources: {} bytes in {:?}",
+            answer.text.len(),
+            started.elapsed()
+        );
+        assert!(started.elapsed().as_secs() < 30);
+        answer
+    };
+    let answer = evaluate(20).await;
+    assert_eq!(answer.status, 200, "{}", answer.text);
+    assert_eq!(answer.body["status"], "PERMIT");
+    let results = answer.body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 20);
+    let applied = &results[0]["policies"][0]["associatedPolicies"];
+    assert_eq!(applied.as_array().unwrap().len(), 2_000);
+    // Too long an answer, then too much to read at all, also as `{}`.
+    for (count, said) in [
+        (49, "longer than 16 MiB"),
+        (50, "Too much"),
+        (0, "Too much"),
+    ] {
+        let answer = evaluate(count).await;
+        assert_eq!(answer.status, 400);
+        assert!(answer.text.contains(said), "{}", answer.text);
+    }
+    let answer = evaluate(1_001).await;
+    assert!(answer.status == 400 && answer.text.contains("at most 1000"));
     db.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resource_server_stays_confidential_by_every_way_in() {
-    let (app, db) = setup!("kc_authz_native");
+    let (app, db, pool) = setup!("kc_authz_native");
     let ops = operator(&app, &[]).await;
     let (owner, me) = signup(&app, "owner@example.com", "Native").await;
     let org = me["organization"]["organizationId"].as_str().unwrap();
@@ -1401,6 +1527,34 @@ async fn a_resource_server_stays_confidential_by_every_way_in() {
     let on = json!({ "authorizationServicesEnabled": true });
     let answer = native.put(&format!("/clients/{id}"), on).await;
     assert_eq!(answer.status, 204, "{}", answer.text);
+
+    // Turned on, and made public, by two at once: one of them is refused.
+    let path = format!("/clients/{id}");
+    for _ in 0..3 {
+        let off = json!({ "authorizationServicesEnabled": false });
+        assert_eq!(native.put(&path, off).await.status, 204);
+        let on = json!({ "authorizationServicesEnabled": true });
+        let public = json!({ "publicClient": true, "serviceAccountsEnabled": false, "standardFlowEnabled": true,
+                             "redirectUris": ["https://app.example/cb"] });
+        let (one, two) = (native.put(&path, on), native.put(&path, public));
+        let clients = "hekatekey_oauth_clients";
+        let (one, two) = both_at_once(&pool, clients, client, one, two).await;
+        let now = native.get(&path).await.body;
+        let is = |name: &str| now[name].as_bool().unwrap_or_default();
+        assert!(
+            !(is("publicClient") && is("authorizationServicesEnabled")),
+            "{} {} {now}",
+            one.text,
+            two.text
+        );
+        let back = json!({ "publicClient": false, "serviceAccountsEnabled": true });
+        if is("publicClient") {
+            let back = native.put(&path, back).await;
+            assert_eq!(back.status, 204, "{}", back.text);
+        }
+    }
+    let on = json!({ "authorizationServicesEnabled": true });
+    assert_eq!(native.put(&path, on).await.status, 204);
 
     let itself = bearer(made.body["registration_access_token"].as_str().unwrap());
     let own = app.url(&format!("/oauth/register/{client}"));

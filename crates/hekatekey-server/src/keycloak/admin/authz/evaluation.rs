@@ -1,19 +1,30 @@
 //! `/policy/evaluate`: what somebody would be granted now, and why
 //! (`PolicyEvaluationService`, `PolicyEvaluationResponseBuilder`).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Write;
 
 use axum::extract::{Path, State};
 use axum::Json;
 use chrono::{Duration, Utc};
 use hekatekey_identity::authorization_services::evaluate::{
-    Caller, Decision, Effect, Evaluator, Request,
+    Caller, Decision, Effect, Evaluator, Request, TooMuch,
 };
 use hekatekey_identity::client::ScopeSet;
 use hekatekey_identity::token::{AccessTokenClaims, AccessTokenGrant, TokenSubjectKind};
 
+use serde::Serialize;
+use serde_json::value::RawValue;
+
 use super::*;
 use crate::keycloak::{claims, scoped};
+
+/// How many resources, types and sets of scopes can be asked for by name.
+const MAX_NAMED: usize = 1_000;
+
+/// How long an answer can be, in bytes: it repeats every policy at every
+/// resource it was applied to.
+const MAX_ANSWER: usize = 16 << 20;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -47,21 +58,48 @@ pub(in crate::keycloak::admin) async fn evaluate(
     admin: Admin,
     Path((realm, id)): OfServer,
     Json(body): Json<Value>,
-) -> KcResult<Json<Value>> {
+) -> KcResult<Response> {
     let asked: Asked = serde_json::from_value(body)
         .map_err(|e| KcError::bad_request(format!("not an evaluation request: {e}")))?;
-    // The settings and the resources are of the same moment.
-    consistently(|| evaluate_once(&state, &admin, &realm, &id, &asked)).await
+    if asked
+        .resources
+        .as_ref()
+        .is_some_and(|named| named.len() > MAX_NAMED)
+    {
+        let error = format!("resources: at most {MAX_NAMED} can be asked for at once");
+        return Err(KcError::bad_request(error));
+    }
+    let moment = Moment::default();
+    let (server, caller, requests, known) =
+        consistently(|| read(&state, &admin, &realm, &id, &asked, &moment)).await?;
+    // Long enough at the limits to hold up what else this thread serves.
+    let answer = tokio::task::spawn_blocking(move || {
+        let evaluator = Evaluator::new(&server.settings, &server.directory.groups, &caller);
+        let decisions = evaluator.decide(&requests).map_err(too_much)?;
+        let decided = requests.iter().zip(&decisions).collect();
+        answer(&server.settings, &caller, &known, decided)
+    });
+    let answer = answer
+        .await
+        .map_err(|e| KcError::internal("an evaluation", e))??;
+    Ok(([(header::CONTENT_TYPE, "application/json")], answer).into_response())
 }
 
-async fn evaluate_once(
+fn too_much(limit: TooMuch) -> KcError {
+    KcError::bad_request(limit.to_string())
+}
+
+/// Everything a decision depends on, the settings and the resources of the
+/// same moment.
+async fn read(
     state: &HekatekeyState,
     admin: &Admin,
     realm: &str,
     id: &str,
     asked: &Asked,
-) -> KcResult<Json<Value>> {
-    let mut server = load(state, admin, realm, id).await?;
+    moment: &Moment,
+) -> KcResult<(Server, Caller, Vec<Request>, Vec<Resource>)> {
+    let mut server = load(state, admin, realm, id, moment).await?;
     if asked.entitlements {
         return Err(KcError::bad_request(
             "entitlements: ask with no resources to evaluate all of them",
@@ -69,15 +107,7 @@ async fn evaluate_once(
     }
     let caller = caller(state, admin, &mut server, asked).await?;
     let (requests, known) = requests(state, &server, &caller, asked).await?;
-    let evaluator = Evaluator::new(&server.settings, &server.directory.groups, &caller);
-    let decided: Vec<(Request, Decision)> = requests
-        .into_iter()
-        .map(|request| {
-            let decision = evaluator.decide(&request);
-            (request, decision)
-        })
-        .collect();
-    Ok(Json(answer(&server, &caller, &known, &decided)))
+    Ok((server, caller, requests, known))
 }
 
 /// The caller an evaluation is about: the claims are those of a token the
@@ -247,8 +277,12 @@ async fn requests(
     caller: &Caller,
     asked: &Asked,
 ) -> KcResult<(Vec<Request>, Vec<Resource>)> {
-    let none = BTreeSet::new();
     let mut found: Vec<(Resource, BTreeSet<Uuid>)> = Vec::new();
+    // Each once, however often it is named.
+    let mut seen: HashSet<(Option<Uuid>, BTreeSet<Uuid>)> = HashSet::new();
+    let by_name: HashMap<&str, Uuid> = (server.settings.scopes.iter())
+        .map(|scope| (scope.name.as_str(), scope.id))
+        .collect();
     let mut requests = Vec::new();
     let named = asked.resources.as_deref().unwrap_or_default();
     if named.is_empty() {
@@ -259,7 +293,7 @@ async fn requests(
             };
             if owner.is_some() {
                 let owned = server.find(state, &query).await?;
-                found.extend(owned.into_iter().map(|r| (r, none.clone())));
+                found.extend(owned.into_iter().map(|r| (r, BTreeSet::new())));
             }
         }
     }
@@ -275,8 +309,8 @@ async fn requests(
         {
             let name = scope.as_str().or_else(|| scope.get("name")?.as_str());
             let name = name.unwrap_or_default();
-            let known = server.settings.scopes.iter().find(|s| s.name == name);
-            scopes.insert(known.ok_or_else(|| missing("Scope", name))?.id);
+            let known = by_name.get(name).ok_or_else(|| missing("Scope", name))?;
+            scopes.insert(*known);
         }
         let query = if let Some(id) = text("_id") {
             let id = Uuid::parse_str(id).map_err(|_| missing("Resource", id))?;
@@ -306,16 +340,24 @@ async fn requests(
             return Err(missing("Resource", name));
         }
         if matching.is_empty() && text("type").is_none() {
-            requests.extend(scopes.iter().map(|scope| Request::for_scope(*scope)));
+            for scope in &scopes {
+                if seen.insert((None, BTreeSet::from([*scope]))) {
+                    requests.push(Request::for_scope(*scope));
+                }
+            }
         }
-        found.extend(matching.into_iter().map(|r| (r, scopes.clone())));
+        for resource in matching {
+            if seen.insert((Some(resource.id), scopes.clone())) {
+                found.push((resource, scopes.clone()));
+            }
+        }
+        if found.len() + requests.len() > MAX_WORK {
+            return Err(too_much(TooMuch));
+        }
     }
     let resources: Vec<Resource> = found.iter().map(|(resource, _)| resource.clone()).collect();
     let known = server.with_types(state, resources).await?;
-    requests.extend(
-        (found.into_iter())
-            .map(|(resource, scopes)| Request::for_resource(resource, &scopes, &known)),
-    );
+    requests.extend(Request::for_resources(found, &known).map_err(too_much)?);
     let mut seen = HashSet::new();
     requests.retain(|request| {
         let resource = request.resource.as_ref().map(|resource| resource.id);
@@ -324,109 +366,232 @@ async fn requests(
     Ok((requests, known))
 }
 
-/// A `PolicyEvaluationResponse`.
+/// What a policy said, as `PolicyResultRepresentation`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Said<'a> {
+    policy: &'a RawValue,
+    status: &'static str,
+    associated_policies: Vec<Said<'a>>,
+    /// Only of one that did not permit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scopes: Option<&'a RawValue>,
+}
+
+#[derive(Serialize)]
+struct NamedScope<'a> {
+    id: Uuid,
+    name: &'a str,
+}
+
+/// An `EvaluationResultRepresentation`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Outcome<'a> {
+    resource: Value,
+    scopes: Vec<NamedScope<'a>>,
+    policies: Vec<Said<'a>>,
+    status: &'static str,
+    allowed_scopes: Vec<NamedScope<'a>>,
+    denied_scopes: Vec<NamedScope<'a>>,
+}
+
+#[derive(Serialize)]
+struct Granted<'a> {
+    #[serde(flatten)]
+    resource: Option<GrantedResource<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    scopes: Vec<&'a str>,
+}
+
+#[derive(Serialize)]
+struct GrantedResource<'a> {
+    rsid: Uuid,
+    rsname: &'a str,
+}
+
+/// A text that ends with an error at [`MAX_ANSWER`].
+struct Bounded(Vec<u8>);
+
+impl Write for Bounded {
+    fn write(&mut self, more: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() + more.len() > MAX_ANSWER {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.extend_from_slice(more);
+        Ok(more.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn status(permitted: bool) -> &'static str {
+    if permitted {
+        "PERMIT"
+    } else {
+        "DENY"
+    }
+}
+
+/// A `PolicyEvaluationResponse`, written one result at a time.
 fn answer(
-    server: &Server,
+    settings: &Settings,
     caller: &Caller,
     known: &[Resource],
-    decided: &[(Request, Decision)],
-) -> Value {
-    let settings = &server.settings;
-    let status = |permitted: bool| if permitted { "PERMIT" } else { "DENY" };
-    let scope_names = |ids: &mut dyn Iterator<Item = &Uuid>| -> Vec<String> {
-        ids.filter_map(|id| settings.scope(*id))
-            .map(|scope| scope.name.clone())
-            .collect()
-    };
-    let scopes_json = |ids: &mut dyn Iterator<Item = &Uuid>| -> Value {
-        ids.filter_map(|id| settings.scope(*id))
-            .map(|scope| json!({ "id": scope.id, "name": scope.name }))
-            .collect()
-    };
-    let policy_result = |id: Uuid, effect: Effect, associated: Vec<Value>| -> Option<Value> {
-        let policy = settings.policy(id)?;
-        let resources: Vec<&str> = (known.iter())
-            .filter(|resource| policy.resources.contains(&resource.id))
-            .map(|resource| resource.name.as_str())
-            .collect();
-        let names = scope_names(&mut policy.scopes.iter());
-        let mut value = json!({
-            "policy": {
-                "id": policy.id,
-                "name": policy.name,
-                "description": policy.description,
-                "type": policy.kind.as_str(),
-                "decisionStrategy": policy.strategy.as_str(),
-                "resources": resources,
-                "scopes": names,
-            },
-            "status": status(effect == Effect::Permit),
-            "associatedPolicies": associated,
-        });
-        if effect != Effect::Permit {
-            value["scopes"] = value["policy"]["scopes"].clone();
-        }
-        Some(value)
-    };
-    let mut results: Vec<Value> = (decided.iter())
-        .map(|(request, decision)| {
-            let asked = scope_names(&mut request.scopes.iter());
-            let resource = match &request.resource {
-                None => json!({
-                    "name": format!("Any Resource with Scopes [{}]", asked.join(", "))
-                }),
-                Some(resource) if asked.is_empty() => {
-                    json!({ "_id": resource.id, "name": resource.name })
-                }
-                Some(resource) => json!({
-                    "_id": resource.id,
-                    "name": format!("{} with scopes [{}]", resource.name, asked.join(", ")),
-                }),
-            };
-            let policies: Vec<Value> = (decision.permissions.iter())
-                .filter_map(|answer| {
-                    let associated = (answer.policies.iter())
-                        .filter_map(|(id, effect)| policy_result(*id, *effect, Vec::new()))
-                        .collect();
-                    policy_result(answer.permission, answer.effect, associated)
-                })
-                .collect();
-            let denied = request.scopes.difference(&decision.scopes);
-            json!({
-                "resource": resource,
-                "scopes": scopes_json(&mut request.scopes.iter()),
-                "policies": policies,
-                "status": status(decision.permitted),
-                "allowedScopes": scopes_json(&mut decision.scopes.iter()),
-                "deniedScopes": scopes_json(&mut denied.into_iter()),
+    mut decided: Vec<(&Request, &Decision)>,
+) -> KcResult<Vec<u8>> {
+    let scopes: HashMap<Uuid, &str> = (settings.scopes.iter())
+        .map(|scope| (scope.id, scope.name.as_str()))
+        .collect();
+    let resources: HashMap<Uuid, &str> = (known.iter())
+        .map(|resource| (resource.id, resource.name.as_str()))
+        .collect();
+    let named = |ids: &mut dyn Iterator<Item = &Uuid>| -> Vec<NamedScope> {
+        ids.filter_map(|id| {
+            Some(NamedScope {
+                id: *id,
+                name: scopes.get(id)?,
             })
         })
-        .collect();
-    results.sort_by_key(|result| result["resource"]["name"].as_str().map(str::to_string));
+        .collect()
+    };
+    let names = |ids: &[Uuid], names: &HashMap<Uuid, &str>| -> Value {
+        ids.iter().filter_map(|id| names.get(id).copied()).collect()
+    };
 
-    let permissions: Vec<Value> = (decided.iter())
+    // Every policy that was applied, once.
+    let applied: HashSet<Uuid> = (decided.iter())
+        .flat_map(|(_, decision)| &decision.permissions)
+        .flat_map(|said| (said.policies.iter().map(|(id, _)| *id)).chain([said.permission]))
+        .collect();
+    let mut shown: HashMap<Uuid, (Box<RawValue>, Box<RawValue>)> = HashMap::new();
+    let mut length = 0;
+    for policy in settings.policies.iter().filter(|p| applied.contains(&p.id)) {
+        let of = names(&policy.scopes, &scopes);
+        let raw = |value: &Value| serde_json::value::to_raw_value(value).map_err(unwritten);
+        let value = raw(&json!({
+            "id": policy.id,
+            "name": policy.name,
+            "description": policy.description,
+            "type": policy.kind.as_str(),
+            "decisionStrategy": policy.strategy.as_str(),
+            "resources": names(&policy.resources, &resources),
+            "scopes": of,
+        }))?;
+        // The answer has each of them at least once.
+        length += value.get().len();
+        if length > MAX_ANSWER {
+            return Err(too_long());
+        }
+        shown.insert(policy.id, (value, raw(&of)?));
+    }
+    let said = |id: Uuid, effect: Effect, associated_policies| {
+        let (policy, scopes) = shown.get(&id)?;
+        Some(Said {
+            policy,
+            status: status(effect == Effect::Permit),
+            associated_policies,
+            scopes: (effect != Effect::Permit).then_some(scopes),
+        })
+    };
+
+    // Those of no resource first, as their name starts with "Any".
+    decided.sort_by_key(|(request, _)| request.resource.as_ref().map(|r| (&r.name, r.id)));
+    let mut out = Bounded(Vec::new());
+    write!(out, "{{\"results\":[").map_err(unfinished)?;
+    for (at, (request, decision)) in decided.iter().enumerate() {
+        if at > 0 {
+            write!(out, ",").map_err(unfinished)?;
+        }
+        let asked = named(&mut request.scopes.iter());
+        let list: Vec<&str> = asked.iter().map(|scope| scope.name).collect();
+        let list = list.join(", ");
+        let resource = match &request.resource {
+            None => json!({ "name": format!("Any Resource with Scopes [{list}]") }),
+            Some(resource) if asked.is_empty() => {
+                json!({ "_id": resource.id, "name": resource.name })
+            }
+            Some(resource) => json!({
+                "_id": resource.id,
+                "name": format!("{} with scopes [{list}]", resource.name),
+            }),
+        };
+        let policies = (decision.permissions.iter())
+            .filter_map(|answer| {
+                let associated = (answer.policies.iter())
+                    .filter_map(|(id, effect)| said(*id, *effect, Vec::new()))
+                    .collect();
+                said(answer.permission, answer.effect, associated)
+            })
+            .collect();
+        let result = Outcome {
+            resource,
+            scopes: asked,
+            policies,
+            status: status(decision.permitted),
+            allowed_scopes: named(&mut decision.scopes.iter()),
+            denied_scopes: named(&mut request.scopes.difference(&decision.scopes)),
+        };
+        serde_json::to_writer(&mut out, &result).map_err(unwritten)?;
+    }
+
+    let permissions: Vec<Granted> = (decided.iter())
         .filter(|(_, decision)| decision.permitted)
-        .map(|(request, decision)| {
-            let mut permission = json!({});
-            if let Some(resource) = &request.resource {
-                permission["rsid"] = json!(resource.id);
-                permission["rsname"] = json!(resource.name);
-            }
-            if !decision.scopes.is_empty() {
-                permission["scopes"] = json!(scope_names(&mut decision.scopes.iter()));
-            }
-            permission
+        .map(|(request, decision)| Granted {
+            resource: (request.resource.as_ref()).map(|resource| GrantedResource {
+                rsid: resource.id,
+                rsname: &resource.name,
+            }),
+            scopes: (decision.scopes.iter())
+                .filter_map(|id| scopes.get(id).copied())
+                .collect(),
         })
         .collect();
-    let mut rpt = caller.claims.clone();
-    rpt.insert(
-        "authorization".into(),
-        json!({ "permissions": permissions }),
-    );
-    json!({
-        "results": results,
-        "entitlements": false,
-        "status": status(decided.iter().all(|(_, decision)| decision.permitted)),
-        "rpt": rpt,
-    })
+    #[derive(Serialize)]
+    struct Rpt<'a> {
+        #[serde(flatten)]
+        claims: Map<String, Value>,
+        authorization: Permissions<'a>,
+    }
+    #[derive(Serialize)]
+    struct Permissions<'a> {
+        permissions: Vec<Granted<'a>>,
+    }
+    let mut claims = caller.claims.clone();
+    claims.remove("authorization");
+    let rpt = Rpt {
+        claims,
+        authorization: Permissions { permissions },
+    };
+    let all = status(decided.iter().all(|(_, decision)| decision.permitted));
+    write!(
+        out,
+        "],\"entitlements\":false,\"status\":\"{all}\",\"rpt\":"
+    )
+    .map_err(unfinished)?;
+    serde_json::to_writer(&mut out, &rpt).map_err(unwritten)?;
+    write!(out, "}}").map_err(unfinished)?;
+    Ok(out.0)
+}
+
+fn too_long() -> KcError {
+    KcError::bad_request(format!(
+        "The answer would be longer than {} MiB: ask for fewer resources",
+        MAX_ANSWER >> 20
+    ))
+}
+
+/// Only its length ends an answer early.
+fn unfinished(_: std::io::Error) -> KcError {
+    too_long()
+}
+
+fn unwritten(e: serde_json::Error) -> KcError {
+    if e.is_io() {
+        too_long()
+    } else {
+        KcError::internal("the answer of an evaluation", e)
+    }
 }

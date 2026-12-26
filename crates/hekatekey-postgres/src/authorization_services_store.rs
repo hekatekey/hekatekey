@@ -13,7 +13,9 @@ use hekatekey_core::Error;
 use hekatekey_identity::authorization_services::{
     Applied, AuthorizationServicesStore, Change, Enforcement, Logic, Owner, Policy, PolicyKind,
     Reference, Resource, ResourceQuery, ResourceServer, Scope, Settings, Strategy, Target,
+    NEEDS_CONFIDENTIAL,
 };
+use hekatekey_identity::oauth_client::ClientMetadata;
 use hekatekey_identity::role::normalize_role;
 use sqlx::postgres::{PgQueryResult, PgRow};
 use sqlx::types::Json;
@@ -22,6 +24,10 @@ use uuid::Uuid;
 
 /// The schema (idempotent; run by [`crate::schema::migrate`]).
 pub const MIGRATIONS: &str = r#"
+-- What tells one state of a resource server from every other, also from
+-- those before it was one again.
+CREATE SEQUENCE IF NOT EXISTS hekatekey_authz_revisions;
+
 -- A client that is a resource server.
 CREATE TABLE IF NOT EXISTS hekatekey_authz_servers (
     client_id          TEXT    PRIMARY KEY REFERENCES hekatekey_oauth_clients (client_id) ON DELETE CASCADE,
@@ -29,7 +35,7 @@ CREATE TABLE IF NOT EXISTS hekatekey_authz_servers (
     remote_management  BOOLEAN NOT NULL,
     enforcement        TEXT    NOT NULL,
     strategy           TEXT    NOT NULL,
-    revision           BIGINT  NOT NULL DEFAULT 0
+    revision           BIGINT  NOT NULL DEFAULT nextval('hekatekey_authz_revisions')
 );
 
 CREATE TABLE IF NOT EXISTS hekatekey_authz_scopes (
@@ -225,6 +231,22 @@ impl AuthorizationServicesStore for PgAuthorizationServicesStore {
         settings(&mut *self.snapshot().await?, client_id).await
     }
 
+    async fn read(
+        &self,
+        client_id: &str,
+        queries: &[ResourceQuery],
+    ) -> Result<Option<(Settings, Vec<Vec<Resource>>)>, Error> {
+        let mut tx = self.snapshot().await?;
+        let Some(settings) = settings(&mut tx, client_id).await? else {
+            return Ok(None);
+        };
+        let mut found = Vec::with_capacity(queries.len());
+        for query in queries {
+            found.push(resources(&mut tx, client_id, query).await?);
+        }
+        Ok(Some((settings, found)))
+    }
+
     async fn resources(
         &self,
         client_id: &str,
@@ -259,6 +281,20 @@ pub(crate) async fn enable(
     org_id: Uuid,
     server: &ResourceServer,
 ) -> Result<bool, Error> {
+    let mut tx = conn.begin().await.map_err(db_err)?;
+    // Whoever changes the metadata waits here, or is waited for.
+    let metadata: Option<Json<ClientMetadata>> = sqlx::query_scalar(
+        "SELECT metadata FROM hekatekey_oauth_clients WHERE client_id = $1 AND org_id = $2 \
+         FOR NO KEY UPDATE",
+    )
+    .bind(&server.client_id)
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if metadata.is_some_and(|metadata| !metadata.can_be_resource_server()) {
+        return Err(Error::bad_request(NEEDS_CONFIDENTIAL));
+    }
     let result = sqlx::query(
         "INSERT INTO hekatekey_authz_servers (client_id, org_id, remote_management, enforcement, strategy) \
          SELECT client_id, org_id, $3, $4, $5 FROM hekatekey_oauth_clients \
@@ -269,10 +305,30 @@ pub(crate) async fn enable(
     .bind(server.allow_remote_resource_management)
     .bind(server.enforcement.as_str())
     .bind(server.strategy.as_str())
-    .execute(conn)
+    .execute(&mut *tx)
     .await
     .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
     Ok(result.rows_affected() > 0)
+}
+
+/// Whether `metadata` allows what the client is. The caller holds the lock
+/// on the client's row that [`enable`] takes.
+pub(crate) async fn allows(
+    conn: &mut PgConnection,
+    client_id: &str,
+    metadata: &ClientMetadata,
+) -> Result<bool, Error> {
+    if metadata.can_be_resource_server() {
+        return Ok(true);
+    }
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM hekatekey_authz_servers WHERE client_id = $1)",
+    )
+    .bind(client_id)
+    .fetch_one(conn)
+    .await
+    .map_err(db_err)
 }
 
 fn strategy(row: &PgRow) -> Result<Strategy, Error> {
@@ -579,7 +635,7 @@ pub(crate) async fn apply(
         }
     }
     forget_orphans(&mut tx, client_id).await?;
-    sqlx::query("UPDATE hekatekey_authz_servers SET revision = revision + 1 WHERE client_id = $1")
+    sqlx::query("UPDATE hekatekey_authz_servers SET revision = nextval('hekatekey_authz_revisions') WHERE client_id = $1")
         .bind(client_id)
         .execute(&mut *tx)
         .await

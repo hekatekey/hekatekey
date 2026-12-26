@@ -55,11 +55,11 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::authorization_services::NEEDS_CONFIDENTIAL;
 use hekatekey_identity::oauth_client::{
     check_sector_identifier, generate_client_id, generate_client_secret,
     generate_registration_access_token, validate_metadata, ClientMetadata, ClientSource,
     NewOAuthClient, OAuthClient, RegistrationError, TokenEndpointAuthMethod,
-    GRANT_CLIENT_CREDENTIALS,
 };
 use hekatekey_identity::rate_limit::check_rate_limit;
 use hekatekey_identity::signing_key::SealedPrivateKey;
@@ -321,27 +321,31 @@ pub(crate) async fn prepare_metadata(
 }
 
 /// Refuse to make a client with authorization services one that is public or
-/// has no service account: its Protection API would be anybody's, and its
-/// administrator is asked to turn them off first.
+/// has no service account, before anything of it is changed. The storage
+/// refuses it too: see [`update_failed`].
 pub(crate) async fn check_resource_server(
     state: &HekatekeyState,
     client_id: &str,
     metadata: &ClientMetadata,
 ) -> Result<(), Reply> {
-    let own_token = (metadata.grant_types().iter()).any(|grant| grant == GRANT_CLIENT_CREDENTIALS);
     let Some(store) = state.storage.authorization_services.as_deref() else {
         return Ok(());
     };
-    if metadata.auth_method() != TokenEndpointAuthMethod::None && own_token {
+    if metadata.can_be_resource_server() {
         return Ok(());
     }
     match store.settings(client_id).await {
         Ok(None) => Ok(()),
-        Ok(Some(_)) => Err(metadata_error(
-            "a client with authorization services is confidential and has the \
-             client_credentials grant",
-        )),
+        Ok(Some(_)) => Err(metadata_error(NEEDS_CONFIDENTIAL)),
         Err(e) => Err(server_error("reading a resource server", e)),
+    }
+}
+
+/// Why the storage did not keep new metadata.
+pub(crate) fn update_failed(e: hekatekey_core::Error) -> Reply {
+    match e {
+        hekatekey_core::Error::Validation { .. } => metadata_error(NEEDS_CONFIDENTIAL),
+        e => server_error("updating a client", e),
     }
 }
 
@@ -968,7 +972,7 @@ async fn update(
         .store
         .update_metadata(&client.client_id, &metadata)
         .await
-        .map_err(|e| server_error("updating a client", e))?;
+        .map_err(update_failed)?;
     audit(
         state,
         AuditEventType::ClientUpdated,

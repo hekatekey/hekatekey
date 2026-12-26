@@ -7,7 +7,7 @@ use hekatekey_identity::authorization_services::representation::{
     mentioned_users, Directory, Draft, NamedClient, NamedRole,
 };
 use hekatekey_identity::authorization_services::{
-    Applied, ResourceQuery, ResourceServer, Settings, Target,
+    Applied, ResourceQuery, ResourceServer, Target, NEEDS_CONFIDENTIAL,
 };
 use hekatekey_identity::keycloak_storage::client_uuid;
 use serde_json::Value;
@@ -29,21 +29,21 @@ pub(crate) async fn import(
     client_id: &str,
     exported: &Value,
 ) -> Result<Option<String>, Error> {
-    let directory = directory(tx, org_id, &mentioned_users(exported)).await?;
-    let current = settings(tx, client_id).await?.unwrap_or_else(|| Settings {
-        revision: 0,
-        server: ResourceServer::new(client_id),
-        scopes: Vec::new(),
-        policies: Vec::new(),
-    });
-    let known = resources(tx, client_id, &ResourceQuery::default()).await?;
+    let mut attempt = tx.begin().await.map_err(db_err)?;
+    match enable(&mut attempt, org_id, &ResourceServer::new(client_id)).await {
+        Err(Error::Validation { .. }) => return Ok(Some(NEEDS_CONFIDENTIAL.into())),
+        enabled => enabled?,
+    };
+    let directory = directory(&mut attempt, org_id, &mentioned_users(exported)).await?;
+    let Some(current) = settings(&mut attempt, client_id).await? else {
+        return Ok(Some("the client does not exist".into()));
+    };
+    let known = resources(&mut attempt, client_id, &ResourceQuery::default()).await?;
     let revision = current.revision;
     let mut draft = Draft::new(current, known, &directory);
     if let Err(refusal) = draft.import(exported) {
         return Ok(Some(refusal.message));
     }
-    let mut attempt = tx.begin().await.map_err(db_err)?;
-    enable(&mut attempt, org_id, &ResourceServer::new(client_id)).await?;
     match apply(&mut attempt, client_id, revision, &draft.changes).await? {
         Applied::Done => {
             attempt.commit().await.map_err(db_err)?;

@@ -7,9 +7,10 @@
 //! the same routes under two names: `PERMISSION` tells which.
 
 use std::collections::{BTreeSet, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
@@ -20,7 +21,7 @@ use hekatekey_identity::authorization_services::representation::{
 };
 use hekatekey_identity::authorization_services::{
     uri, Applied, AuthorizationServicesStore, Owner, Policy, PolicyKind, Resource, ResourceQuery,
-    ResourceServer, Settings, Target,
+    ResourceServer, Settings, Target, MAX_WORK,
 };
 use hekatekey_identity::oauth_client::OAuthClient;
 use serde::Deserialize;
@@ -53,6 +54,24 @@ pub(super) struct Server {
     client: OAuthClient,
     settings: Settings,
     directory: Directory,
+    moment: Moment,
+}
+
+/// What an earlier attempt read of a resource server at one moment: it went
+/// on changing between one read and the next.
+#[derive(Clone, Default)]
+pub(super) struct Moment(Arc<Mutex<Snapshot>>);
+
+#[derive(Default)]
+struct Snapshot {
+    settings: Option<Settings>,
+    resources: Vec<(ResourceQuery, Vec<Resource>)>,
+}
+
+impl Moment {
+    fn seen(&self) -> std::sync::MutexGuard<'_, Snapshot> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 fn store(state: &HekatekeyState) -> KcResult<&dyn AuthorizationServicesStore> {
@@ -66,20 +85,31 @@ fn store(state: &HekatekeyState) -> KcResult<&dyn AuthorizationServicesStore> {
 }
 
 /// 404 for a client that is not a resource server, as in Keycloak.
-async fn load(state: &HekatekeyState, admin: &Admin, realm: &str, id: &str) -> KcResult<Server> {
+async fn load(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &str,
+    id: &str,
+    moment: &Moment,
+) -> KcResult<Server> {
     let realm = admin.realm(state, realm).await?;
     let client = client_by_uuid(state, &realm, id).await?;
-    let settings = store(state)?
-        .settings(&client.client_id)
-        .await
-        .map_err(db("reading a resource server"))?
-        .ok_or_else(|| KcError::not_found("The client is not a resource server"))?;
+    let seen = moment.seen().settings.clone();
+    let settings = match seen {
+        Some(settings) => settings,
+        None => store(state)?
+            .settings(&client.client_id)
+            .await
+            .map_err(db("reading a resource server"))?
+            .ok_or_else(|| KcError::not_found("The client is not a resource server"))?,
+    };
     let directory = directory(state, &realm).await?;
     Ok(Server {
         realm,
         client,
         settings,
         directory,
+        moment: moment.clone(),
     })
 }
 
@@ -91,7 +121,8 @@ async fn load_to_change(
     realm: &str,
     id: &str,
 ) -> KcResult<Server> {
-    let server = load(state, admin, realm, id).await?;
+    // Always of now: what is written has to be on top of it.
+    let server = load(state, admin, realm, id, &Moment::default()).await?;
     admin
         .check_client(state, &server.realm, &server.client)
         .await?;
@@ -216,14 +247,37 @@ impl Server {
         Ok(())
     }
 
+    /// The resources that match, of the moment the settings are of. When
+    /// they are not any more, everything asked for so far is read again at
+    /// one moment, for the next attempt ([`consistently`]).
     async fn find(&self, state: &HekatekeyState, query: &ResourceQuery) -> KcResult<Vec<Resource>> {
-        let found = store(state)?.resources(&self.client.client_id, query).await;
+        let mut queries: Vec<ResourceQuery> = {
+            let seen = self.moment.seen();
+            if let Some((_, found)) = seen.resources.iter().find(|(asked, _)| asked == query) {
+                return Ok(found.clone());
+            }
+            seen.resources
+                .iter()
+                .map(|(asked, _)| asked.clone())
+                .collect()
+        };
+        let client = &self.client.client_id;
+        let found = store(state)?.resources(client, query).await;
         let (revision, resources) = found.map_err(db("reading resources"))?;
-        // The settings are what a decision or a change takes them with.
-        if revision != self.settings.revision {
-            return Err(KcError::conflict(CHANGED));
+        if revision == self.settings.revision {
+            return Ok(resources);
         }
-        Ok(resources)
+        queries.push(query.clone());
+        let read = store(state)?.read(client, &queries).await;
+        let read = read.map_err(db("reading a resource server"))?;
+        *self.moment.seen() = match read {
+            Some((settings, found)) => Snapshot {
+                settings: Some(settings),
+                resources: queries.into_iter().zip(found).collect(),
+            },
+            None => Snapshot::default(),
+        };
+        Err(KcError::conflict(CHANGED))
     }
 
     /// The resources, and the resource server's own that share a type with
@@ -237,17 +291,15 @@ impl Server {
             .filter(|resource| resource.owner != Owner::Server)
             .filter_map(|resource| resource.kind.clone())
             .collect();
+        let mut known: HashSet<Uuid> = resources.iter().map(|resource| resource.id).collect();
         for kind in kinds {
             let query = ResourceQuery {
                 kind: Some(kind),
                 owner: Some(Owner::Server),
                 ..ResourceQuery::default()
             };
-            for typed in self.find(state, &query).await? {
-                if !resources.iter().any(|other| other.id == typed.id) {
-                    resources.push(typed);
-                }
-            }
+            let typed = self.find(state, &query).await?;
+            resources.extend(typed.into_iter().filter(|typed| known.insert(typed.id)));
         }
         Ok(resources)
     }
@@ -472,7 +524,7 @@ pub(super) async fn set_enabled(
     let store = store(state)?;
     let id = client_uuid(&client.client_id).to_string();
     if !enabled {
-        let server = load(state, admin, &realm.name, &id).await?;
+        let server = load(state, admin, &realm.name, &id, &Moment::default()).await?;
         store
             .disable(&client.client_id)
             .await
@@ -490,11 +542,10 @@ pub(super) async fn set_enabled(
     }
     store
         .enable(realm.org_id, &ResourceServer::new(&client.client_id))
-        .await
-        .map_err(db("creating a resource server"))?;
+        .await?;
     let (name, id) = (&realm.name, &id);
     let server = consistently(|| async move {
-        let mut server = load(state, admin, name, id).await?;
+        let mut server = load(state, admin, name, id, &Moment::default()).await?;
         if let Some(settings) = settings {
             let mut draft = server.draft(state, settings, Vec::new()).await?;
             draft.import(settings).map_err(refused)?;
@@ -525,7 +576,7 @@ pub(super) async fn get(
     admin: Admin,
     Path((realm, id)): OfServer,
 ) -> KcResult<Json<Value>> {
-    let server = load(&state, &admin, &realm, &id).await?;
+    let server = load(&state, &admin, &realm, &id, &Moment::default()).await?;
     let mut value = server_json(&server.settings.server);
     let id = client_uuid(&server.client.client_id);
     value["id"] = json!(id);
@@ -577,8 +628,9 @@ pub(super) async fn get_settings(
     admin: Admin,
     Path((realm, id)): OfServer,
 ) -> KcResult<Json<Value>> {
+    let moment = Moment::default();
     let (mut server, resources) = consistently(|| async {
-        let server = load(&state, &admin, &realm, &id).await?;
+        let server = load(&state, &admin, &realm, &id, &moment).await?;
         let resources = server.find(&state, &ResourceQuery::default()).await?;
         Ok((server, resources))
     })
@@ -712,8 +764,9 @@ pub(super) async fn list_resources(
     Path((realm, id)): OfServer,
     Query(filter): Query<ResourceFilter>,
 ) -> KcResult<Json<Value>> {
+    let moment = Moment::default();
     consistently(|| async {
-        let mut server = load(&state, &admin, &realm, &id).await?;
+        let mut server = load(&state, &admin, &realm, &id, &moment).await?;
         let found = filtered(&state, &mut server, &filter).await?;
         server.know(&state, owners(&found)).await?;
         let deep = filter.deep.unwrap_or(true);
@@ -747,8 +800,9 @@ pub(super) async fn search_resource(
     Path((realm, id)): OfServer,
     Query(q): Query<Named>,
 ) -> KcResult<Response> {
+    let moment = Moment::default();
     consistently(|| async {
-        let server = load(&state, &admin, &realm, &id).await?;
+        let server = load(&state, &admin, &realm, &id, &moment).await?;
         let query = ResourceQuery {
             mentioned: Some(vec![q.name()?.to_string()]),
             owner: Some(Owner::Server),
@@ -788,8 +842,9 @@ pub(super) async fn create_resource(
     })
     .await?;
     // Read apart: it is made only once.
+    let moment = Moment::default();
     let (mut server, resource) = consistently(|| async {
-        let server = load(&state, &admin, &realm, &id).await?;
+        let server = load(&state, &admin, &realm, &id, &moment).await?;
         let resource = server.resource(&state, &created.to_string()).await?;
         Ok((server, resource))
     })
@@ -808,8 +863,9 @@ pub(super) async fn get_resource(
     admin: Admin,
     Path((realm, id, resource)): OfItem,
 ) -> KcResult<Json<Value>> {
+    let moment = Moment::default();
     consistently(|| async {
-        let mut server = load(&state, &admin, &realm, &id).await?;
+        let mut server = load(&state, &admin, &realm, &id, &moment).await?;
         let resource = server.resource(&state, &resource).await?;
         server
             .know(&state, owners(std::slice::from_ref(&resource)))
@@ -872,8 +928,9 @@ pub(super) async fn of_resource(
     admin: Admin,
     Path((realm, id, resource, what)): Path<(String, String, String, String)>,
 ) -> KcResult<Json<Value>> {
+    let moment = Moment::default();
     consistently(|| async {
-        let server = load(&state, &admin, &realm, &id).await?;
+        let server = load(&state, &admin, &realm, &id, &moment).await?;
         let resource = server.resource(&state, &resource).await?;
         if what == "attributes" {
             return Ok(Json(json!(resource.attributes)));
@@ -934,7 +991,7 @@ pub(super) async fn list_scopes(
     Path((realm, id)): OfServer,
     Query(q): Query<ScopeFilter>,
 ) -> KcResult<Json<Value>> {
-    let server = load(&state, &admin, &realm, &id).await?;
+    let server = load(&state, &admin, &realm, &id, &Moment::default()).await?;
     let found = (server.settings.scopes.iter())
         .filter(|scope| (q.scope_id.as_ref()).is_none_or(|id| scope.id.to_string() == *id))
         .filter(|scope| q.name.as_ref().is_none_or(|name| like(name, &scope.name)));
@@ -947,7 +1004,7 @@ pub(super) async fn search_scope(
     Path((realm, id)): OfServer,
     Query(q): Query<Named>,
 ) -> KcResult<Response> {
-    let server = load(&state, &admin, &realm, &id).await?;
+    let server = load(&state, &admin, &realm, &id, &Moment::default()).await?;
     let name = q.name()?;
     let found = server.settings.scopes.iter().find(|s| s.name == name);
     Ok(found.map_or_else(none, |scope| Json(scope_json(scope)).into_response()))
@@ -978,7 +1035,7 @@ pub(super) async fn get_scope(
     admin: Admin,
     Path((realm, id, scope)): OfItem,
 ) -> KcResult<Json<Value>> {
-    let server = load(&state, &admin, &realm, &id).await?;
+    let server = load(&state, &admin, &realm, &id, &Moment::default()).await?;
     let scope = server.scope(&scope)?;
     Ok(Json(json!(server.settings.scope(scope).map(scope_json))))
 }
@@ -1045,8 +1102,9 @@ pub(super) async fn of_scope(
     admin: Admin,
     Path((realm, id, scope, what)): Path<(String, String, String, String)>,
 ) -> KcResult<Json<Value>> {
+    let moment = Moment::default();
     consistently(|| async {
-        let server = load(&state, &admin, &realm, &id).await?;
+        let server = load(&state, &admin, &realm, &id, &moment).await?;
         let scope = server.scope(&scope)?;
         match what.as_str() {
             "resources" => Ok(Json(
@@ -1216,8 +1274,9 @@ pub(super) async fn list_policies<const PERMISSION: bool>(
     Path((realm, id)): OfServer,
     Query(q): Query<PolicyFilter>,
 ) -> KcResult<Response> {
+    let moment = Moment::default();
     consistently(|| async {
-        let server = load(&state, &admin, &realm, &id).await?;
+        let server = load(&state, &admin, &realm, &id, &moment).await?;
         list_where(&state, &server, PERMISSION, None, &q).await
     })
     .await
@@ -1229,8 +1288,9 @@ pub(super) async fn search_policy<const PERMISSION: bool>(
     Path((realm, id)): OfServer,
     Query(q): Query<Named>,
 ) -> KcResult<Response> {
+    let moment = Moment::default();
     consistently(|| async {
-        let server = load(&state, &admin, &realm, &id).await?;
+        let server = load(&state, &admin, &realm, &id, &moment).await?;
         search_where(&state, &server, PERMISSION, None, &q).await
     })
     .await
@@ -1241,7 +1301,7 @@ pub(super) async fn providers<const PERMISSION: bool>(
     admin: Admin,
     Path((realm, id)): OfServer,
 ) -> KcResult<Json<Value>> {
-    load(&state, &admin, &realm, &id).await?;
+    load(&state, &admin, &realm, &id, &Moment::default()).await?;
     Ok(Json(
         (PolicyKind::ALL.into_iter())
             .filter(|kind| !PERMISSION || kind.is_permission())
@@ -1315,8 +1375,9 @@ pub(super) async fn get_policy<const PERMISSION: bool>(
     Path((realm, id, policy)): OfItem,
     Query(q): Query<PolicyFilter>,
 ) -> KcResult<Response> {
+    let moment = Moment::default();
     consistently(|| async {
-        let server = load(&state, &admin, &realm, &id).await?;
+        let server = load(&state, &admin, &realm, &id, &moment).await?;
         if let Some(kind) = PolicyKind::parse(&policy) {
             return list_where(&state, &server, PERMISSION, Some(kind), &q).await;
         }
@@ -1485,8 +1546,9 @@ pub(super) async fn get_typed<const PERMISSION: bool>(
     Path((realm, id, first, second)): OfTyped,
     Query(q): Query<Named>,
 ) -> KcResult<Response> {
+    let moment = Moment::default();
     consistently(|| async {
-        let server = load(&state, &admin, &realm, &id).await?;
+        let server = load(&state, &admin, &realm, &id, &moment).await?;
         let Some(kind) = PolicyKind::parse(&first) else {
             let policy = server.policy(&first)?;
             return Ok(links(&state, &server, policy, &second)
@@ -1544,8 +1606,9 @@ pub(super) async fn of_typed(
     admin: Admin,
     Path((realm, id, kind, policy, what)): Path<(String, String, String, String, String)>,
 ) -> KcResult<Json<Value>> {
+    let moment = Moment::default();
     consistently(|| async {
-        let server = load(&state, &admin, &realm, &id).await?;
+        let server = load(&state, &admin, &realm, &id, &moment).await?;
         let kind = kind_or_404(&kind)?;
         let policy = server.policy(&policy)?;
         if policy.kind != kind {

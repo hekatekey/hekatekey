@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Timelike, Utc};
 use serde_json::{Map, Value};
@@ -12,9 +13,10 @@ use uuid::Uuid;
 
 use crate::org_store::validate_timezone;
 
-use super::pattern::whole_match;
+use super::pattern::compiled;
 use super::{
     Enforcement, Logic, Owner, Policy, PolicyKind, Resource, Settings, Strategy, Target, MAX_DEPTH,
+    MAX_WORK,
 };
 
 /// The attribute a time policy reads instead of the clock.
@@ -62,42 +64,90 @@ pub struct Caller {
     pub now: NaiveDateTime,
 }
 
+/// How long a value a regex policy matches can be, in bytes: the time to match
+/// grows with it.
+const MAX_VALUE: usize = 2_000;
+
+/// More would have to be read than [`MAX_WORK`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooMuch;
+
+impl std::fmt::Display for TooMuch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Too much to evaluate at once: ask for fewer resources")
+    }
+}
+
+/// The resource server's own resources and their scopes, by type.
+struct Types<'a>(HashMap<&'a str, (Arc<[Uuid]>, BTreeSet<Uuid>)>);
+
+impl<'a> Types<'a> {
+    fn new(resources: &'a [Resource]) -> Self {
+        let mut types: HashMap<&str, (Vec<Uuid>, BTreeSet<Uuid>)> = HashMap::new();
+        for resource in resources.iter().filter(|r| r.owner == Owner::Server) {
+            if let Some(kind) = &resource.kind {
+                let (ids, scopes) = types.entry(kind).or_default();
+                ids.push(resource.id);
+                scopes.extend(&resource.scopes);
+            }
+        }
+        let types = types.into_iter();
+        Self(
+            types
+                .map(|(kind, (ids, scopes))| (kind, (ids.into(), scopes)))
+                .collect(),
+        )
+    }
+}
+
 /// What is asked for: a resource, scopes, or scopes of a resource.
 #[derive(Clone, Debug, Default)]
 pub struct Request {
     pub resource: Option<Resource>,
     /// The resource server's own resources of the same type, when somebody
     /// else owns the resource: what is granted about them holds for it too.
-    pub same_type: Vec<Uuid>,
+    pub same_type: Arc<[Uuid]>,
     pub scopes: BTreeSet<Uuid>,
-    /// Its owner already gave it to the caller.
-    pub granted: bool,
 }
 
 impl Request {
-    /// Ask for `wanted` scopes of `resource`, or for all of them when none
-    /// is named (`Permissions.resolveScopes`). `typed` are the resource
-    /// server's own resources of the same type.
-    pub fn for_resource(resource: Resource, wanted: &BTreeSet<Uuid>, typed: &[Resource]) -> Self {
-        let typed: Vec<&Resource> = typed
-            .iter()
-            .filter(|other| {
-                resource.owner != Owner::Server
-                    && other.owner == Owner::Server
-                    && resource.kind.is_some()
-                    && other.kind == resource.kind
+    /// Ask for some scopes of each resource, or for all of them when none is
+    /// named (`Permissions.resolveScopes`). `known` has the resource server's
+    /// own resources of the same types.
+    pub fn for_resources(
+        wanted: Vec<(Resource, BTreeSet<Uuid>)>,
+        known: &[Resource],
+    ) -> Result<Vec<Self>, TooMuch> {
+        let types = Types::new(known);
+        let mut left = MAX_WORK;
+        (wanted.into_iter())
+            .map(|(resource, wanted)| {
+                let request = Self::for_resource(resource, &wanted, &types);
+                left = (left.checked_sub(1 + request.scopes.len())).ok_or(TooMuch)?;
+                Ok(request)
             })
-            .collect();
-        let mut scopes: BTreeSet<Uuid> = resource.scopes.iter().copied().collect();
-        scopes.extend(typed.iter().flat_map(|other| other.scopes.iter().copied()));
-        if !wanted.is_empty() {
-            scopes.retain(|scope| wanted.contains(scope));
-        }
+            .collect()
+    }
+
+    fn for_resource(resource: Resource, wanted: &BTreeSet<Uuid>, types: &Types) -> Self {
+        let kind = (resource.kind.as_deref()).filter(|_| resource.owner != Owner::Server);
+        let typed = kind.and_then(|kind| types.0.get(kind));
+        let of_type = typed.map(|(_, scopes)| scopes);
+        let own: BTreeSet<Uuid> = resource.scopes.iter().copied().collect();
+        let scopes = if wanted.is_empty() {
+            own.into_iter()
+                .chain(of_type.into_iter().flatten().copied())
+                .collect()
+        } else {
+            let has = |scope: &&Uuid| {
+                own.contains(scope) || of_type.is_some_and(|scopes| scopes.contains(scope))
+            };
+            wanted.iter().filter(has).copied().collect()
+        };
         Self {
-            same_type: typed.iter().map(|other| other.id).collect(),
+            same_type: typed.map(|(ids, _)| ids.clone()).unwrap_or_default(),
             resource: Some(resource),
             scopes,
-            granted: false,
         }
     }
 
@@ -126,6 +176,13 @@ pub struct Decision {
     pub permissions: Vec<PermissionAnswer>,
 }
 
+/// Permissions, by their place in the settings, and what they count for.
+#[derive(Debug, Default)]
+struct Found {
+    places: Vec<usize>,
+    work: usize,
+}
+
 /// Evaluates requests of one caller against one resource server.
 pub struct Evaluator<'a> {
     settings: &'a Settings,
@@ -137,10 +194,10 @@ pub struct Evaluator<'a> {
     /// More than is evaluated: nothing is permitted.
     too_large: bool,
     /// The permissions about a resource, about a type, and about a scope of
-    /// anything, by their place in the settings.
-    about: HashMap<Uuid, Vec<usize>>,
-    about_type: HashMap<&'a str, Vec<usize>>,
-    about_scope: HashMap<Uuid, Vec<usize>>,
+    /// anything.
+    about: HashMap<Uuid, Found>,
+    about_type: HashMap<&'a str, Found>,
+    about_scope: HashMap<Uuid, Found>,
     groups: HashMap<Uuid, &'a GroupNode>,
     /// The groups a path is of: several, when a name has a `/` in it.
     paths: HashMap<&'a str, Vec<Uuid>>,
@@ -152,22 +209,26 @@ pub struct Evaluator<'a> {
 
 impl<'a> Evaluator<'a> {
     pub fn new(settings: &'a Settings, groups: &'a [GroupNode], caller: &'a Caller) -> Self {
-        let too_large = settings.is_too_large();
-        let mut about: HashMap<Uuid, Vec<usize>> = HashMap::new();
-        let mut about_type: HashMap<&str, Vec<usize>> = HashMap::new();
-        let mut about_scope: HashMap<Uuid, Vec<usize>> = HashMap::new();
+        let too_large = settings.excess().is_some();
+        let mut about: HashMap<Uuid, Found> = HashMap::new();
+        let mut about_type: HashMap<&str, Found> = HashMap::new();
+        let mut about_scope: HashMap<Uuid, Found> = HashMap::new();
         let mut sound = HashSet::new();
         if !too_large {
             let permissions = settings.policies.iter().enumerate();
             for (at, policy) in permissions.filter(|(_, p)| p.kind.is_permission()) {
+                let add = |found: &mut Found| {
+                    found.places.push(at);
+                    found.work += 1 + policy.scopes.len() + policy.policies.len();
+                };
                 for resource in &policy.resources {
-                    about.entry(*resource).or_default().push(at);
+                    add(about.entry(*resource).or_default());
                 }
                 if let Some(kind) = &policy.resource_type {
-                    about_type.entry(kind).or_default().push(at);
+                    add(about_type.entry(kind).or_default());
                 } else if policy.kind == PolicyKind::Scope && policy.resources.is_empty() {
                     for scope in &policy.scopes {
-                        about_scope.entry(*scope).or_default().push(at);
+                        add(about_scope.entry(*scope).or_default());
                     }
                 }
             }
@@ -198,12 +259,40 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    pub fn decide(&self, request: &Request) -> Decision {
+    /// A decision for each request. Nothing is decided when all together
+    /// are more than one evaluation reads.
+    pub fn decide(&self, requests: &[Request]) -> Result<Vec<Decision>, TooMuch> {
+        let mut left = MAX_WORK;
+        let mut count = |work: usize| -> Result<(), TooMuch> {
+            left = left.checked_sub(work).ok_or(TooMuch)?;
+            Ok(())
+        };
+        let work = |found: Option<&Found>| 1 + found.map_or(0, |found| found.work);
+        for request in requests {
+            if let Some(resource) = &request.resource {
+                count(work(self.about.get(&resource.id)))?;
+                let kind = resource.kind.as_deref();
+                count(work(kind.and_then(|kind| self.about_type.get(kind))))?;
+            }
+            for other in request.same_type.iter() {
+                count(work(self.about.get(other)))?;
+            }
+            for scope in &request.scopes {
+                count(work(self.about_scope.get(scope)))?;
+            }
+        }
+        Ok(requests
+            .iter()
+            .map(|request| self.decision(request))
+            .collect())
+    }
+
+    fn decision(&self, request: &Request) -> Decision {
         let server = &self.settings.server;
         let lacks_scopes = request.scopes.is_empty()
             && (request.resource.as_ref()).is_some_and(|resource| !resource.scopes.is_empty());
         let nothing = request.resource.is_none() && request.scopes.is_empty();
-        if server.enforcement == Enforcement::Disabled || request.granted {
+        if server.enforcement == Enforcement::Disabled {
             return whole(request, !lacks_scopes && !nothing);
         }
         if self.too_large {
@@ -221,11 +310,14 @@ impl<'a> Evaluator<'a> {
                     && !nothing,
             );
         }
+        let directly =
+            (request.resource.as_ref()).and_then(|resource| self.about.get(&resource.id));
+        let directly = directly.map_or(0, |found| found.places.len());
         let answers: Vec<(&Policy, PermissionAnswer)> = applicable
             .into_iter()
             .map(|permission| (permission, self.answer(permission)))
             .collect();
-        let granted = self.collect(request, &answers);
+        let granted = self.collect(request, &answers, directly);
         Decision {
             // Asking only for scopes a resource does not have is no grant of
             // the resource.
@@ -239,8 +331,9 @@ impl<'a> Evaluator<'a> {
     fn applicable(&self, request: &Request) -> Vec<&'a Policy> {
         let mut found: Vec<&Policy> = Vec::new();
         let mut seen = HashSet::new();
-        let mut add = |places: Vec<&Vec<usize>>| {
-            let places: BTreeSet<usize> = places.into_iter().flatten().copied().collect();
+        let mut add = |found_by: Vec<&Found>| {
+            let places = found_by.into_iter().flat_map(|found| &found.places);
+            let places: BTreeSet<usize> = places.copied().collect();
             for at in places {
                 if seen.insert(at) {
                     found.push(&self.settings.policies[at]);
@@ -277,20 +370,21 @@ impl<'a> Evaluator<'a> {
     }
 
     /// The scopes granted; `None` when nothing is
-    /// (`DecisionPermissionCollector.onComplete`).
+    /// (`DecisionPermissionCollector.onComplete`). The first `directly` of the
+    /// answers are of permissions that name the resource.
     fn collect(
         &self,
         request: &Request,
         answers: &[(&Policy, PermissionAnswer)],
+        directly: usize,
     ) -> Option<BTreeSet<Uuid>> {
         let resource = request.resource.as_ref();
         let mut granted: BTreeSet<Uuid> = BTreeSet::new();
         let mut denied: BTreeSet<Uuid> = BTreeSet::new();
         let mut any_denied = false;
         let mut resource_granted = false;
-        for (permission, answer) in answers {
-            let about_it =
-                resource.is_some_and(|resource| permission.resources.contains(&resource.id));
+        for (at, (permission, answer)) in answers.iter().enumerate() {
+            let about_it = at < directly;
             let about_scopes = permission.kind == PolicyKind::Scope;
             if answer.effect == Effect::Permit {
                 if about_scopes {
@@ -693,7 +787,7 @@ fn value_at(value: &Value, names: &[String]) -> Option<Option<String>> {
 /// claim does not match.
 fn matches_pattern(policy: &Policy, caller: &Caller) -> Option<bool> {
     let names = claim_path(policy.settings.get("targetClaim")?)?;
-    let pattern = whole_match(policy.settings.get("pattern")?).ok()?;
+    let pattern = compiled(policy.settings.get("pattern")?).ok()?;
     let of_request = policy
         .settings
         .get("targetContextAttributes")
@@ -709,10 +803,11 @@ fn matches_pattern(policy: &Policy, caller: &Caller) -> Option<bool> {
         // The first of several, as Keycloak reads one.
         match caller.claims.get(first) {
             Some(Value::Array(values)) => values.first().cloned(),
-            value => value.cloned(),
+            // An empty one is none, only here (`KeycloakIdentity`).
+            value => value.cloned().filter(|value| *value != ""),
         }
     };
-    let given = given.filter(|value| !value.is_null() && *value != "");
+    let given = given.filter(|value| !value.is_null());
     let value = match (given, rest.is_empty()) {
         (None, _) => None,
         (Some(value), true) => Some(text_of(&value)?),
@@ -722,7 +817,10 @@ fn matches_pattern(policy: &Policy, caller: &Caller) -> Option<bool> {
             value_at(&inside, rest)?
         }
     };
-    Some(value.is_some_and(|value| pattern.is_match(&value)))
+    match value {
+        Some(value) if value.len() > MAX_VALUE => None,
+        value => Some(value.is_some_and(|value| pattern.is_match(&value))),
+    }
 }
 
 #[cfg(test)]
@@ -841,14 +939,19 @@ mod tests {
         Evaluator::new(&settings, &[], caller).policy(id)
     }
 
+    fn decide(settings: &Settings, request: &Request) -> Decision {
+        let caller = alice();
+        let evaluator = Evaluator::new(settings, &[], &caller);
+        evaluator
+            .decide(std::slice::from_ref(request))
+            .unwrap()
+            .remove(0)
+    }
+
     fn ask(settings: &Settings, resource: Resource, wanted: &[u128]) -> Decision {
         let wanted = wanted.iter().map(|id| Uuid::from_u128(*id)).collect();
-        let caller = alice();
-        Evaluator::new(settings, &[], &caller).decide(&Request::for_resource(
-            resource,
-            &wanted,
-            &[],
-        ))
+        let requests = Request::for_resources(vec![(resource, wanted)], &[]).unwrap();
+        decide(settings, &requests[0])
     }
 
     fn scopes(ids: &[u128]) -> BTreeSet<Uuid> {
@@ -874,7 +977,7 @@ mod tests {
         assert!(!ask(&settings, resource(10, &[]), &[]).permitted);
         settings.server.enforcement = Enforcement::Disabled;
         assert!(ask(&settings, resource(10, &[]), &[]).permitted);
-        let nothing = Evaluator::new(&settings, &[], &alice()).decide(&Request::default());
+        let nothing = decide(&settings, &Request::default());
         assert!(!nothing.permitted);
     }
 
@@ -992,20 +1095,21 @@ mod tests {
                 ..typed.clone()
             }
         };
-        let request = Request::for_resource(
-            of_bob.clone(),
-            &BTreeSet::new(),
-            std::slice::from_ref(&typed),
-        );
+        let all_of = |resource: Resource| {
+            let known = std::slice::from_ref(&typed);
+            let requests = Request::for_resources(vec![(resource, BTreeSet::new())], known);
+            requests.unwrap().remove(0)
+        };
+        let request = all_of(of_bob.clone());
         assert_eq!(request.scopes, scopes(&[21]));
-        assert_eq!(request.same_type, [typed.id]);
+        assert_eq!(request.same_type[..], [typed.id]);
 
         let mut by_type = permission(200, PolicyKind::Resource, &[], &[], &[100]);
         by_type.resource_type = Some("album".into());
         let by_resource = permission(200, PolicyKind::Resource, &[10], &[], &[100]);
         for about in [by_type, by_resource] {
             let settings = settings(vec![user(100, ALICE), about]);
-            let decision = Evaluator::new(&settings, &[], &alice()).decide(&request);
+            let decision = decide(&settings, &request);
             assert_eq!((decision.permitted, decision.scopes), (true, scopes(&[21])));
         }
         // Another type, or the resource server's own, borrows nothing.
@@ -1013,7 +1117,7 @@ mod tests {
             kind: Some("song".into()),
             ..of_bob
         };
-        let request = Request::for_resource(other, &BTreeSet::new(), &[typed]);
+        let request = all_of(other);
         assert!(request.scopes.is_empty() && request.same_type.is_empty());
     }
 
@@ -1205,6 +1309,11 @@ mod tests {
         caller
             .attributes
             .insert("ip".into(), vec!["10.0.0.1".into()]);
+        caller
+            .attributes
+            .insert("blank".into(), vec![String::new()]);
+        let long = "a".repeat(MAX_VALUE + 1);
+        caller.attributes.insert("long".into(), vec![long]);
         for (claim, pattern, request, expected) in [
             ("email", r".+@x\.org", false, Effect::Permit),
             ("email", r"a|b", false, Effect::Deny),
@@ -1221,7 +1330,11 @@ mod tests {
             (r"deep.a\.b", "v", false, Effect::Permit),
             ("deep.on", "true", false, Effect::Permit),
             ("deep.on.more", "true", false, Effect::Permit),
+            // Empty: nothing in a claim, a value in the context.
             ("blank", ".*", false, Effect::Deny),
+            ("blank", ".*", true, Effect::Permit),
+            ("blank", ".+", true, Effect::Deny),
+            ("long", ".*", true, Effect::Failed),
             // JSON in a text, a list as Java writes it, one of a list.
             ("text.k.n", r"\[1, x\]", false, Effect::Permit),
             ("text.k.n[1]", "x", false, Effect::Permit),
@@ -1280,6 +1393,58 @@ mod tests {
         assert_eq!(chain(MAX_DEPTH as u128), Effect::Permit);
         assert_eq!(chain(MAX_DEPTH as u128 + 1), Effect::Failed);
         assert_eq!(chain(100_000), Effect::Failed);
+    }
+
+    #[test]
+    fn an_evaluation_reads_only_so_much() {
+        // Each request counts for one, its two lookups, and the permission
+        // of the type with its policies.
+        let policies = MAX_POLICIES - 1;
+        let mut by_type = permission(1, PolicyKind::Resource, &[], &[], &[]);
+        by_type.resource_type = Some("album".into());
+        by_type.policies = (2..=policies as u128 + 1).map(Uuid::from_u128).collect();
+        let users = (2..=policies as u128 + 1).map(|id| user(id, ALICE));
+        let settings = settings(users.chain([by_type]).collect());
+        assert_eq!(settings.policies.len(), MAX_POLICIES);
+        let caller = alice();
+        let evaluator = Evaluator::new(&settings, &[], &caller);
+        let albums = |count: usize| {
+            let album = |id: usize| Resource {
+                kind: Some("album".into()),
+                ..resource(1_000_000 + id as u128, &[])
+            };
+            let wanted = (0..count).map(|id| (album(id), BTreeSet::new())).collect();
+            Request::for_resources(wanted, &[]).unwrap()
+        };
+        let most = MAX_WORK / (3 + policies);
+        let started = std::time::Instant::now();
+        let decided = evaluator.decide(&albums(most)).unwrap();
+        assert!(decided.len() == most && decided.iter().all(|one| one.permitted));
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        assert_eq!(evaluator.decide(&albums(most + 1)).unwrap_err(), TooMuch);
+
+        // So do scopes, before there is anything to decide.
+        let scopes: Vec<u128> = (1..=1_000).collect();
+        let wide = |count: usize| {
+            let wanted = vec![(resource(7, &scopes), BTreeSet::new()); count];
+            Request::for_resources(wanted, &[])
+        };
+        assert!(wide(MAX_WORK / 1_001).is_ok());
+        assert_eq!(wide(MAX_WORK / 1_001 + 1).unwrap_err(), TooMuch);
+
+        // And the resources of the same type, for each one of a user.
+        let known: Vec<Resource> = (0..1_000)
+            .map(|id| Resource {
+                kind: Some("album".into()),
+                ..resource(id, &[])
+            })
+            .collect();
+        let of_bob = Resource {
+            owner: Owner::User(BOB),
+            ..known[0].clone()
+        };
+        let requests = Request::for_resources(vec![(of_bob, BTreeSet::new()); 200], &known);
+        assert_eq!(evaluator.decide(&requests.unwrap()).unwrap_err(), TooMuch);
     }
 
     #[test]

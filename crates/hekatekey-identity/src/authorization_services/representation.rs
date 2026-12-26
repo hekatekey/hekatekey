@@ -17,7 +17,7 @@ use super::pattern::whole_match;
 use super::uri::invalid_template;
 use super::{
     Change, Enforcement, Logic, Owner, Policy, PolicyKind, Reference, Resource, ResourceServer,
-    Scope, Settings, Strategy, Target, MAX_DEPTH, MAX_LINKS, MAX_POLICIES,
+    Scope, Settings, Strategy, Target, MAX_DEPTH,
 };
 
 /// A role by the names it is written with.
@@ -1244,11 +1244,8 @@ impl<'a> Draft<'a> {
 
     /// What holds for all the policies together.
     fn check_limits(&self) -> Result<(), Refusal> {
-        if self.settings.is_too_large() {
-            return invalid(format!(
-                "A resource server can have at most {MAX_POLICIES} policies and permissions, with \
-                 {MAX_LINKS} links to others"
-            ));
+        if let Some(excess) = self.settings.excess() {
+            return invalid(excess);
         }
         let depths = self.settings.depths();
         for policy in &self.settings.policies {
@@ -2146,6 +2143,7 @@ mod tests {
 
     #[test]
     fn the_levels_and_number_of_policies_are_bounded() {
+        use super::super::{MAX_LINKS, MAX_PATTERNS, MAX_POLICIES};
         let directory = directory();
         // The last one first: in the worst order for whoever sorts them.
         let chain = |levels: usize| -> Vec<Value> {
@@ -2191,6 +2189,31 @@ mod tests {
         // looked at every other.
         let taken = started.elapsed();
         assert!(taken.as_secs() < 10, "{taken:?}");
+        // As many links as there can be, and one more.
+        let linked = |links: usize| -> Vec<Value> {
+            let all: Vec<String> = (0..1_000).map(|i| format!("u{i}")).collect();
+            let each = |i: usize| {
+                let some = &all[..(links - 1_000 - 1_000 * i).min(1_000)];
+                json!({ "name": format!("a{i}"), "type": "aggregate", "policies": some })
+            };
+            users(1_000).into_iter().chain((0..99).map(each)).collect()
+        };
+        let mut most = linked(MAX_LINKS);
+        import(most.clone()).unwrap();
+        most.push(json!({ "name": "more", "type": "user", "config": { "users": "[\"alice\"]" } }));
+        assert!(import(most).unwrap_err().contains("100000 links"));
+
+        let patterns = |count: usize| -> Vec<Value> {
+            let of = |i: usize| {
+                json!({ "name": format!("r{i}"), "type": "regex",
+                        "config": { "targetClaim": "x", "pattern": format!("a{i}") } })
+            };
+            (0..count).map(of).collect()
+        };
+        import(patterns(MAX_PATTERNS)).unwrap();
+        let error = import(patterns(MAX_PATTERNS + 1)).unwrap_err();
+        assert!(error.contains("200 regex"), "{error}");
+
         let mut draft = Draft::new(full, Vec::new(), &directory);
         let more = body(json!({ "name": "more", "users": ["alice"] }));
         let refusal = draft.create_policy(&more, Form::Typed(PolicyKind::User));

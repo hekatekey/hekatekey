@@ -321,6 +321,8 @@ macro_rules! authorization_services_contract {
             authorization_services::a_policy_does_not_find_a_new_thing_under_an_old_id,
             authorization_services::a_permission_goes_with_the_last_resource_it_was_about,
             authorization_services::a_change_is_made_to_what_was_read,
+            authorization_services::settings_and_resources_are_read_at_one_moment,
+            authorization_services::a_resource_server_and_a_public_client_exclude_each_other,
         }
     };
 }

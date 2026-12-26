@@ -1021,6 +1021,13 @@ pub(super) async fn update(
         }
     }
     service_accounts::check(&state, &realm, ids.of(&client.client_id), &metadata).await?;
+    // Keycloak drops it when the field is not given; here only when told to,
+    // like every other field of an update. Off first, as the new metadata may
+    // not allow it.
+    let wanted = authorization.enabled.filter(|w| *w != had_authorization);
+    if wanted == Some(false) {
+        authz::set_enabled(&state, &admin, &realm, &client, false, None).await?;
+    }
     let updated = state
         .oauth
         .store
@@ -1042,10 +1049,8 @@ pub(super) async fn update(
             .set_enabled(&client.client_id, enabled)
             .await?;
     }
-    // Keycloak drops it when the field is not given; here only when told to,
-    // like every other field of an update.
-    if let Some(wanted) = authorization.enabled.filter(|w| *w != had_authorization) {
-        authz::set_enabled(&state, &admin, &realm, &updated, wanted, None).await?;
+    if wanted == Some(true) {
+        authz::set_enabled(&state, &admin, &realm, &updated, true, None).await?;
     }
     // Last: the client no longer authenticates with it.
     if !wants_secret && client.has_secret {

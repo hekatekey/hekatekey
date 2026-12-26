@@ -1086,6 +1086,26 @@ async fn authorization_settings_are_imported_whole_or_not_at_all() {
         );
         assert_eq!(count(&pool, kept).await, 115);
     }
+    // An export where it is public by now does not make it that.
+    let mut plan = with_policies(good.clone());
+    let library = (plan.clients.iter_mut())
+        .find(|client| client.keycloak_client_id == "library")
+        .unwrap();
+    library.metadata.token_endpoint_auth_method = Some("none".into());
+    library.metadata.grant_types = Some(vec!["authorization_code".into()]);
+    library.metadata.response_types = Some(vec!["code".into()]);
+    library.metadata.redirect_uris = vec!["https://books.example/cb".into()];
+    library.authorization = None;
+    let run = ImportRun::default();
+    let summary = import(&pool, &plan, &administrator_policy(), &run).await;
+    let findings = summary.unwrap().findings;
+    let mut refused = findings.iter().filter(|f| f.subject == "client:library");
+    assert!(
+        refused.any(|f| f.message.contains("confidential")),
+        "{findings:?}"
+    );
+    assert_eq!(count(&pool, kept).await, 115);
+
     let references = "SELECT count(*) FROM hekatekey_authz_policy_references \
                       WHERE num_nonnulls(role_id, group_id, user_id, client_id) = 1";
     assert_eq!(count(&pool, references).await, 5);

@@ -271,7 +271,10 @@ pub trait OAuthClientStore: Send + Sync {
 
     async fn list(&self, org_id: Uuid) -> Result<Vec<OAuthClient>, Error>;
 
-    /// Replace the metadata (RFC 7592 §2.2: replace, never merge).
+    /// Replace the metadata (RFC 7592 §2.2: replace, never merge). A client
+    /// with authorization services keeps metadata that allows them
+    /// ([`ClientMetadata::can_be_resource_server`]), also when they are
+    /// turned on at the same time: anything else is a validation error.
     async fn update_metadata(
         &self,
         client_id: &str,

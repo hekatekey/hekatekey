@@ -40,6 +40,14 @@ pub const MAX_LINKS: usize = 100_000;
 /// the next.
 pub const MAX_DEPTH: usize = 32;
 
+/// How many of its policies are regular expressions at most: each is
+/// compiled before it is matched.
+pub const MAX_PATTERNS: usize = 200;
+
+/// How much one evaluation reads at most: every request, its scopes, the
+/// permissions about it, and their scopes and policies count for one each.
+pub const MAX_WORK: usize = 100_000;
+
 /// What a client without a decision gets (`PolicyEnforcementMode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Enforcement {
@@ -271,16 +279,30 @@ impl Settings {
         self.policies.iter().find(|policy| policy.id == id)
     }
 
-    /// Whether there is more than is written or evaluated.
-    pub fn is_too_large(&self) -> bool {
+    /// What there is too much of to be evaluated, if anything.
+    pub fn excess(&self) -> Option<String> {
         let links = |policy: &Policy| {
             policy.references.len()
                 + policy.resources.len()
                 + policy.scopes.len()
                 + policy.policies.len()
         };
-        self.policies.len() > MAX_POLICIES
-            || self.policies.iter().map(links).sum::<usize>() > MAX_LINKS
+        let policies = || self.policies.iter();
+        let patterns = policies().filter(|policy| policy.kind == PolicyKind::Regex);
+        for (count, most, what) in [
+            (policies().count(), MAX_POLICIES, "policies and permissions"),
+            (
+                policies().map(links).sum(),
+                MAX_LINKS,
+                "links to what they are about or apply",
+            ),
+            (patterns.count(), MAX_PATTERNS, "regex policies"),
+        ] {
+            if count > most {
+                return Some(format!("A resource server can have at most {most} {what}"));
+            }
+        }
+        None
     }
 
     /// How many levels of policies each one is, itself included. One that is
@@ -381,12 +403,18 @@ pub enum Applied {
     Stale,
 }
 
+/// Why a client's metadata and its authorization services exclude each other.
+pub const NEEDS_CONFIDENTIAL: &str =
+    "a client with authorization services is confidential and has the client_credentials grant";
+
 /// Storage of the resource servers. Everything is found through its client,
 /// so one resource server never reads or changes another's.
 #[async_trait]
 pub trait AuthorizationServicesStore: Send + Sync {
     /// Make `client_id`, a client of `org_id`, a resource server. `false`:
-    /// it already is one, or is no client of the organization.
+    /// it already is one, or is no client of the organization. A validation
+    /// error: its metadata does not allow it, also when that changes at the
+    /// same time.
     async fn enable(&self, org_id: Uuid, server: &ResourceServer) -> Result<bool, Error>;
 
     /// Stop `client_id` being a resource server, with everything it kept.
@@ -394,6 +422,13 @@ pub trait AuthorizationServicesStore: Send + Sync {
 
     /// `None`: `client_id` is not a resource server.
     async fn settings(&self, client_id: &str) -> Result<Option<Settings>, Error>;
+
+    /// The settings, and what matches each query, all of the same moment.
+    async fn read(
+        &self,
+        client_id: &str,
+        queries: &[ResourceQuery],
+    ) -> Result<Option<(Settings, Vec<Vec<Resource>>)>, Error>;
 
     /// The resources, and the revision they are of. What `settings` says
     /// goes with them when it has the same revision.

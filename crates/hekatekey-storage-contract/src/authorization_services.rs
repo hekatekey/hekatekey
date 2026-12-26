@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use hekatekey_core::Error;
 use hekatekey_identity::authorization_services::{
     Applied, AuthorizationServicesStore, Change, Enforcement, Logic, Owner, Policy, PolicyKind,
     Reference, Resource, ResourceQuery, ResourceServer, Scope, Settings, Strategy, Target,
@@ -151,10 +152,13 @@ pub async fn a_client_of_the_realm_becomes_a_resource_server_once(
         scopes: Vec::new(),
         policies: Vec::new(),
     };
-    assert_eq!(read(stores, &api).await, empty(0, new.clone()));
+    let first = read(stores, &api).await.revision;
+    assert_eq!(read(stores, &api).await, empty(first, new.clone()));
     let applied = apply(stores, &api, &[Change::Server(changed.clone())]).await;
     assert_eq!(applied, Applied::Done);
-    assert_eq!(read(stores, &api).await, empty(1, changed));
+    let second = read(stores, &api).await.revision;
+    assert_ne!(second, first);
+    assert_eq!(read(stores, &api).await, empty(second, changed));
 
     let view = scope("view");
     let album = resource("album", &[&view]);
@@ -165,9 +169,13 @@ pub async fn a_client_of_the_realm_becomes_a_resource_server_once(
     assert_eq!(store.settings(&api).await.unwrap(), None);
     let applied = apply(stores, &api, &changes).await;
     assert_eq!(applied, Applied::Missing);
-    // Turned on again, it starts empty.
+    // Turned on again, it starts empty, and is not what anybody read before.
     assert!(store.enable(acme, &new).await.unwrap());
-    assert_eq!(read(stores, &api).await, empty(0, new));
+    let again = read(stores, &api).await.revision;
+    assert!(again != first && again != second);
+    assert_eq!(read(stores, &api).await, empty(again, new));
+    let late = store.apply(&api, first, &changes).await.unwrap();
+    assert_eq!(late, Applied::Stale);
     let left = resources(stores, &api, &ResourceQuery::default()).await;
     assert!(left.is_empty());
 
@@ -649,6 +657,54 @@ pub async fn a_policy_does_not_find_a_new_thing_under_an_old_id(
     assert_eq!(read(stores, &api).await.policies, expected);
 }
 
+/// A resource server is never public, whichever comes first.
+pub async fn a_resource_server_and_a_public_client_exclude_each_other(
+    stores: &AuthorizationServicesStores,
+) {
+    let store = &stores.authorization_services;
+    let clients = &stores.stores.oauth_clients;
+    let acme = org(&stores.stores, "Acme").await;
+    let metadata = |method: &str, grant: &str| {
+        ClientMetadata::from_json(&json!({
+            "redirect_uris": ["https://app.example.com/cb"],
+            "token_endpoint_auth_method": method,
+            "grant_types": ["authorization_code", grant],
+        }))
+        .unwrap()
+    };
+    let public = metadata("none", "refresh_token");
+    let no_account = metadata("client_secret_basic", "refresh_token");
+    let fits = metadata("client_secret_post", "client_credentials");
+    let refused = |done: Result<(), Error>| matches!(done, Err(Error::Validation { .. }));
+
+    let api = server(stores, acme).await;
+    for wrong in [&public, &no_account] {
+        let done = clients.update_metadata(&api, wrong).await;
+        assert!(refused(done.map(|_| ())));
+    }
+    clients.update_metadata(&api, &fits).await.unwrap();
+    assert_eq!(clients.get(&api).await.unwrap().unwrap().metadata, fits);
+    assert!(store.disable(&api).await.unwrap());
+    clients.update_metadata(&api, &public).await.unwrap();
+    let new = ResourceServer::new(&api);
+    assert!(refused(store.enable(acme, &new).await.map(|_| ())));
+    assert_eq!(store.settings(&api).await.unwrap(), None);
+
+    // Both at once: one of them, never both.
+    for _ in 0..20 {
+        let api = client(&stores.stores, acme).await;
+        let new = ResourceServer::new(&api);
+        let (enabled, updated) = tokio::join!(
+            store.enable(acme, &new),
+            clients.update_metadata(&api, &public)
+        );
+        assert_ne!(enabled.is_ok(), updated.is_ok(), "{enabled:?} {updated:?}");
+        let is_one = store.settings(&api).await.unwrap().is_some();
+        let kept = clients.get(&api).await.unwrap().unwrap().metadata;
+        assert_ne!(is_one, kept == public);
+    }
+}
+
 pub async fn a_change_is_made_to_what_was_read(stores: &AuthorizationServicesStores) {
     let store = &stores.authorization_services;
     let acme = org(&stores.stores, "Acme").await;
@@ -681,13 +737,47 @@ pub async fn a_change_is_made_to_what_was_read(stores: &AuthorizationServicesSto
     assert_eq!(late.unwrap(), Applied::Stale);
     let settings = read(stores, &api).await;
     assert_eq!(settings.policies.len(), 1);
-    assert_eq!(settings.revision, seen + 1);
+    assert_ne!(settings.revision, seen);
     // Resources say which one they are of, and a refused change is none.
     let all = ResourceQuery::default();
-    assert_eq!(store.resources(&api, &all).await.unwrap().0, seen + 1);
+    let found = store.resources(&api, &all).await.unwrap();
+    assert_eq!(found.0, settings.revision);
     let refused = [Change::SetPolicy(a)];
     assert_eq!(apply(stores, &api, &refused).await, Applied::Missing);
     assert_eq!(read(stores, &api).await, settings);
+}
+
+pub async fn settings_and_resources_are_read_at_one_moment(stores: &AuthorizationServicesStores) {
+    let store = &stores.authorization_services;
+    let acme = org(&stores.stores, "Acme").await;
+    let api = server(stores, acme).await;
+    let named = |name: &str| ResourceQuery {
+        name: Some(name.into()),
+        ..ResourceQuery::default()
+    };
+    // Every change adds a scope and a resource that has it.
+    let writer = async {
+        for i in 0..20 {
+            let view = scope(&format!("s{i}"));
+            let new = resource(&format!("r{i}"), &[&view]);
+            let changes = [Change::AddScope(view), Change::AddResource(new)];
+            assert_eq!(apply(stores, &api, &changes).await, Applied::Done);
+        }
+    };
+    let reader = async {
+        for _ in 0..40 {
+            let queries = [ResourceQuery::default(), named("r0")];
+            let read = store.read(&api, &queries).await.unwrap();
+            let (settings, found) = read.expect("a resource server");
+            assert_eq!(settings.scopes.len(), found[0].len());
+            assert_eq!(found[1].len(), found[0].len().min(1));
+        }
+    };
+    tokio::join!(writer, reader);
+    let (settings, found) = store.read(&api, &[named("r7")]).await.unwrap().unwrap();
+    assert_eq!(settings, read(stores, &api).await);
+    assert!(found.len() == 1 && found[0][0].name == "r7");
+    assert_eq!(store.read("nobody", &[named("r7")]).await.unwrap(), None);
 }
 
 pub async fn a_permission_goes_with_the_last_resource_it_was_about(

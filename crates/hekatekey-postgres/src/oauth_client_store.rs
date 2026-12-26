@@ -16,6 +16,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
+use hekatekey_identity::authorization_services::NEEDS_CONFIDENTIAL;
 use hekatekey_identity::oauth_client::{
     ClientMetadata, ClientSource, NewOAuthClient, OAuthClient, OAuthClientStore,
     GRANT_CLIENT_CREDENTIALS,
@@ -25,6 +26,8 @@ pub use hekatekey_identity::storage::InitialAccessToken;
 use sqlx::types::Json;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
+
+use crate::authorization_services_store::allows;
 
 fn db_err(e: sqlx::Error) -> Error {
     Error::Database(e.to_string())
@@ -256,6 +259,11 @@ impl OAuthClientStore for PgOAuthClientStore {
         .map_err(db_err)?;
         if updated.rows_affected() == 0 {
             return Err(Error::not_found("OAuth client", client_id));
+        }
+        // The update holds the client's row: it is no resource server, or
+        // becomes one after this and by this metadata.
+        if !allows(&mut tx, client_id, metadata).await? {
+            return Err(Error::bad_request(NEEDS_CONFIDENTIAL));
         }
         // Without the grant there is no service account: its roles must not
         // come back with the grant (`ClientManager.disableServiceAccount`).

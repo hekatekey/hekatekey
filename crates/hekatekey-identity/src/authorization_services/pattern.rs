@@ -5,10 +5,34 @@
 //! same here; one that has something else the two read differently, or that
 //! this engine lacks, is refused.
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
+
 use regex::{Regex, RegexBuilder};
 
 /// The longest pattern read.
 const MAX_LENGTH: usize = 1_000;
+
+/// How many compiled patterns are kept, of all resource servers together.
+const KEPT: usize = 400;
+
+static COMPILED: LazyLock<Mutex<HashMap<String, Regex>>> = LazyLock::new(Mutex::default);
+
+/// [`whole_match`] of a policy that is evaluated: compiled once, and again
+/// only after many others.
+pub(super) fn compiled(pattern: &str) -> Result<Regex, String> {
+    let kept = || COMPILED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(known) = kept().get(pattern) {
+        return Ok(known.clone());
+    }
+    let new = whole_match(pattern)?;
+    let mut kept = kept();
+    if kept.len() >= KEPT {
+        kept.clear();
+    }
+    kept.insert(pattern.to_string(), new.clone());
+    Ok(new)
+}
 
 /// `pattern`, which must match a whole value. The error says what of it
 /// cannot be evaluated here.
@@ -22,7 +46,8 @@ pub(super) fn whole_match(pattern: &str) -> Result<Regex, String> {
     }
     .whole()?;
     RegexBuilder::new(&format!(r"\A(?:{rust})\z"))
-        .size_limit(1 << 18)
+        .size_limit(1 << 19)
+        .dfa_size_limit(1 << 18)
         .build()
         .map_err(|e| match e {
             regex::Error::CompiledTooBig(_) => "it is too large".to_string(),
@@ -253,8 +278,7 @@ impl Reader {
         loop {
             let c = match self.rest.next() {
                 None => return Err("an unmatched [".into()),
-                Some(']') if empty => return no("a ] at the start of a class"),
-                Some(']') => {
+                Some(']') if !empty => {
                     self.out.push(']');
                     return Ok(());
                 }
@@ -264,10 +288,8 @@ impl Reader {
                     Some(letter) if ascii_class(letter.to_ascii_lowercase()).is_some() => {
                         self.rest.next();
                         self.perl(letter);
+                        // A `-` after it is one, or starts a range.
                         empty = false;
-                        if self.rest.peek() == Some(&'-') {
-                            return no("a - after a class");
-                        }
                         continue;
                     }
                     _ => self.escaped()?,
@@ -314,7 +336,18 @@ impl Reader {
 
 #[cfg(test)]
 mod tests {
-    use super::whole_match;
+    use super::{compiled, whole_match, COMPILED, KEPT};
+
+    #[test]
+    fn only_so_many_compiled_patterns_are_kept() {
+        for i in 0..KEPT + 10 {
+            assert!(compiled(&format!("a{i}"))
+                .unwrap()
+                .is_match(&format!("a{i}")));
+        }
+        assert!(COMPILED.lock().unwrap().len() <= KEPT);
+        assert!(compiled("(").is_err());
+    }
 
     #[test]
     fn a_pattern_means_what_it_means_in_java() {
@@ -340,6 +373,17 @@ mod tests {
                 &["a.b+c-d@x.org"],
                 &["a@x-org", "\u{e9}@x.org"],
             ),
+            (r"[\w-]+", &["a-b"], &["a.b"]),
+            (r"[\d-z]", &["1", "-", "z"], &["m"]),
+            (r"[\w-\d]", &["-", "5"], &["."]),
+            (r"[\s-_]", &["-", "_"], &["A"]),
+            (r"[\w--/]", &["a", "-", ".", "/"], &["+"]),
+            (r"[\w-\.]+@x", &["a-.b@x"], &["a+@x"]),
+            (r"[^\w-]", &["."], &["-", "a"]),
+            ("[a-c-e]", &["b", "-", "e"], &["d"]),
+            ("[]a]", &["]", "a"], &["[", "b"]),
+            ("[^]a]", &["b"], &["]", "a"]),
+            (".{1,500}", &["a", "\u{e9}"], &["", "\n"]),
             ("(?<name>a){2,3}", &["aa", "aaa"], &["a"]),
             ("a+?b*?", &["aab"], &["b"]),
             (r"\x41\u0042\t", &["AB\t"], &["ab\t"]),
@@ -376,8 +420,12 @@ mod tests {
             ("(a$)", "$"),
             ("[a[b]]", "class in a class"),
             ("[a&&b]", "&&"),
-            ("[]a]", "]"),
-            (r"[\d-x]", "-"),
+            ("[]", "["),
+            (r"[a-\w]", r"\w"),
+            (r"\h", r"\h"),
+            (r"\R", r"\R"),
+            (r"a\z", r"\z"),
+            (r"\0", r"\0"),
             ("[z-a]", "range"),
             ("a{,2}", "{"),
             ("(", "("),
