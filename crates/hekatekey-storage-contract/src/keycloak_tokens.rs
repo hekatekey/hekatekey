@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use hekatekey_identity::keycloak_storage::{
     BuiltinScope, ClientScopeRow, KeycloakRole, KeycloakStore, MapperContainer, MapperWrite,
-    RoleHolder,
+    RoleHolder, RoleName, ScopeMappings,
 };
 use hekatekey_identity::oauth_client::{
     generate_client_id, ClientMetadata, ClientSource, NewOAuthClient,
@@ -271,4 +271,95 @@ pub async fn a_tokens_subject_is_the_member_as_stored(stores: &Stores) {
     assert_eq!(paths, [("ops", "/staff/ops")]);
     assert_eq!(held.realm, ["reader", "writer"]);
     assert_eq!(json!(held.clients), json!({ "web": ["call"] }));
+}
+
+/// The roles mapped to a client scope's or a client's scope, and what a
+/// client without the full scope may put in its tokens.
+pub async fn role_scope_mappings_bound_a_clients_roles(stores: &Stores) {
+    let store = keycloak(stores);
+    let (acme, other) = (org(stores, "Acme").await, org(stores, "Other").await);
+    store.seed_client_scopes(acme, &builtins()).await.unwrap();
+    let web = client(stores, acme, "web").await;
+    let api = client(stores, acme, "api").await;
+    let role = |name: &str, client_id: Option<&String>| KeycloakRole {
+        role_id: Uuid::now_v7(),
+        client_id: client_id.cloned(),
+        name: name.into(),
+        description: None,
+        attributes: json!({}),
+    };
+    let (reader, writer) = (role("reader", None), role("writer", None));
+    let (call, own) = (role("call", Some(&api)), role("use", Some(&web)));
+    let foreign = role("foreign", None);
+    for role in [&reader, &writer, &call, &own] {
+        assert!(store.create_role(acme, role).await.unwrap());
+    }
+    assert!(store.create_role(other, &foreign).await.unwrap());
+    let nested = store.add_composite(writer.role_id, reader.role_id).await;
+    nested.unwrap();
+
+    let on_client = MapperContainer::Client(web.clone());
+    let scopes = store.client_scopes(acme).await.unwrap();
+    let profile = scopes.iter().find(|s| s.name == "profile").unwrap();
+    let on_scope = MapperContainer::Scope(profile.scope_id);
+    let all = ScopeMappings {
+        roles: vec![writer.role_id, foreign.role_id],
+        membership: vec![Role::Admin],
+    };
+    let calls = ScopeMappings {
+        roles: vec![call.role_id],
+        membership: Vec::new(),
+    };
+    for _ in 0..2 {
+        let added = store.change_scope_mappings(acme, &on_client, &all, true);
+        added.await.unwrap();
+        let added = store.change_scope_mappings(acme, &on_scope, &calls, true);
+        added.await.unwrap();
+    }
+    let found = store.scope_mappings(acme, &on_client).await.unwrap();
+    assert_eq!(found.roles, [writer.role_id], "only the realm's own roles");
+    assert_eq!(found.membership, [Role::Admin]);
+    let found = store.scope_mappings(acme, &on_scope).await.unwrap();
+    assert_eq!(found, calls);
+    let found = store.scope_mappings(other, &on_client).await.unwrap();
+    assert_eq!(found, ScopeMappings::default());
+
+    // A client scope's roles are always read; a client's bound it only
+    // without the full scope.
+    let named = |name: &str, client: Option<&str>| RoleName {
+        name: name.into(),
+        client: client.map(str::to_string),
+    };
+    let configuration = store.token_configuration(acme, &web).await.unwrap();
+    assert!(!configuration.restricted);
+    assert!(configuration.roles.is_empty());
+    let scope = |name: &str| {
+        let scopes = configuration.scopes.iter();
+        scopes
+            .clone()
+            .find(|s| s.name == name)
+            .unwrap()
+            .roles
+            .clone()
+    };
+    assert_eq!(scope("profile"), [named("call", Some("api"))]);
+    assert!(scope("phone").is_empty());
+    let extras = json!({ "fullScopeAllowed": false });
+    store.set_client_extras(&web, &extras).await.unwrap();
+    let configuration = store.token_configuration(acme, &web).await.unwrap();
+    assert!(configuration.restricted);
+    let mut names = configuration.roles;
+    names.sort_by(|a, b| a.name.cmp(&b.name));
+    let expected = [
+        named("admin", None),
+        named("reader", None),
+        named("use", Some("web")),
+        named("writer", None),
+    ];
+    assert_eq!(names, expected);
+
+    let removed = store.change_scope_mappings(acme, &on_client, &all, false);
+    removed.await.unwrap();
+    let found = store.scope_mappings(acme, &on_client).await.unwrap();
+    assert_eq!(found, ScopeMappings::default());
 }

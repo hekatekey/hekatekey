@@ -136,6 +136,7 @@ resource "keycloak_openid_client" "app" {
   access_type              = "CONFIDENTIAL"
   standard_flow_enabled    = true
   service_accounts_enabled = true
+  full_scope_allowed       = false
   valid_redirect_uris      = ["https://tf.example.test/callback"]
   web_origins              = ["https://tf.example.test"]
   client_secret            = "terraform-secret-0123456789abcdef01234567"
@@ -145,6 +146,18 @@ resource "keycloak_role" "reader" {
   realm_id    = keycloak_realm.realm.id
   name        = "tf-reader"
   description = "Reads"
+}
+
+resource "keycloak_generic_role_mapper" "reports_reader" {
+  realm_id        = keycloak_realm.realm.id
+  client_scope_id = keycloak_openid_client_scope.reports.id
+  role_id         = keycloak_role.reader.id
+}
+
+resource "keycloak_generic_role_mapper" "app_editor" {
+  realm_id  = keycloak_realm.realm.id
+  client_id = keycloak_openid_client.app.id
+  role_id   = keycloak_role.editor.id
 }
 
 resource "keycloak_role" "app_admin" {

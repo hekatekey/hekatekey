@@ -71,7 +71,7 @@ fn mapper(row: &PgRow) -> Result<ProtocolMapper, Error> {
 }
 
 /// The container as the two columns it is stored in.
-fn columns(container: &MapperContainer) -> (Option<Uuid>, Option<&str>) {
+pub(crate) fn columns(container: &MapperContainer) -> (Option<Uuid>, Option<&str>) {
     match container {
         MapperContainer::Scope(scope_id) => (Some(*scope_id), None),
         MapperContainer::Client(client_id) => (None, Some(client_id)),
@@ -79,7 +79,7 @@ fn columns(container: &MapperContainer) -> (Option<Uuid>, Option<&str>) {
 }
 
 /// `org_id = $1` and the container's columns as `$2` and `$3`.
-const IN_CONTAINER: &str = "org_id = $1 AND scope_id IS NOT DISTINCT FROM $2 \
+pub(crate) const IN_CONTAINER: &str = "org_id = $1 AND scope_id IS NOT DISTINCT FROM $2 \
                             AND client_id IS NOT DISTINCT FROM $3";
 
 pub async fn all(
@@ -282,7 +282,7 @@ pub async fn token_configuration(
     // (`keycloak_admin_store::client_scope_links`); until then, and for a
     // client of another organization, the realm's defaults are its scopes.
     let row = sqlx::query(&format!(
-        "WITH own AS ( \
+        "WITH RECURSIVE own AS ( \
              SELECT c.client_id FROM hekatekey_oauth_clients c \
              JOIN hekatekey_keycloak_client_scopes_initialized USING (client_id) \
              WHERE c.client_id = $2 AND c.org_id = $1 \
@@ -302,6 +302,31 @@ pub async fn token_configuration(
              SELECT m.* FROM hekatekey_keycloak_protocol_mappers m \
              WHERE m.org_id = $1 \
                AND (m.client_id = $2 OR m.scope_id IN (SELECT scope_id FROM links)) \
+         ), scope AS ( \
+             SELECT EXISTS (SELECT 1 FROM hekatekey_keycloak_client_extras e \
+                            WHERE e.client_id = $2 \
+                              AND e.extras ->> 'fullScopeAllowed' = 'false') AS restricted \
+         ), mapped AS ( \
+             SELECT m.scope_id, m.role_id, m.membership_role \
+             FROM hekatekey_keycloak_scope_mappings m CROSS JOIN scope \
+             WHERE m.org_id = $1 AND (m.scope_id IN (SELECT scope_id FROM links) \
+                                      OR (m.client_id = $2 AND scope.restricted)) \
+         ), reached AS ( \
+             SELECT scope_id, role_id FROM mapped WHERE role_id IS NOT NULL \
+             UNION \
+             SELECT NULL::uuid, r.role_id FROM hekatekey_keycloak_roles r CROSS JOIN scope \
+             WHERE r.org_id = $1 AND r.client_id = $2 AND scope.restricted \
+             UNION \
+             SELECT reached.scope_id, c.child_id FROM hekatekey_keycloak_role_composites c \
+             JOIN reached ON reached.role_id = c.parent_id \
+         ), lets AS ( \
+             SELECT reached.scope_id, jsonb_build_object( \
+                 'name', r.name, 'client', coalesce(k.keycloak_client_id, r.client_id)) AS role \
+             FROM reached JOIN hekatekey_keycloak_roles r USING (role_id) \
+             LEFT JOIN hekatekey_keycloak_clients k ON k.client_id = r.client_id \
+             UNION ALL \
+             SELECT scope_id, jsonb_build_object('name', membership_role) \
+             FROM mapped WHERE membership_role IS NOT NULL \
          ) \
          SELECT \
              coalesce((SELECT mappers FROM hekatekey_keycloak_client_scopes_seeded \
@@ -315,11 +340,16 @@ pub async fn token_configuration(
                   'scope_id', s.scope_id, 'name', s.name, 'optional', links.optional, \
                   'attributes', coalesce(s.representation -> 'attributes', '{{}}'::jsonb), \
                   'mappers', (SELECT coalesce(jsonb_agg({MAPPER_JSON} ORDER BY m.name), '[]'::jsonb) \
-                              FROM mappers m WHERE m.scope_id = s.scope_id)) ORDER BY s.name), \
+                              FROM mappers m WHERE m.scope_id = s.scope_id), \
+                  'roles', (SELECT coalesce(jsonb_agg(l.role), '[]'::jsonb) \
+                            FROM lets l WHERE l.scope_id = s.scope_id)) ORDER BY s.name), \
                   '[]'::jsonb) \
               FROM links JOIN hekatekey_keycloak_client_scopes s USING (scope_id)) AS scopes, \
              (SELECT coalesce(jsonb_agg({MAPPER_JSON} ORDER BY m.name), '[]'::jsonb) \
               FROM mappers m WHERE m.client_id = $2) AS mappers, \
+             (SELECT restricted FROM scope) AS restricted, \
+             (SELECT coalesce(jsonb_agg(l.role), '[]'::jsonb) \
+              FROM lets l WHERE l.scope_id IS NULL) AS roles, \
              ARRAY(SELECT coalesce(k.keycloak_client_id, c.client_id) \
                    FROM hekatekey_oauth_clients c \
                    LEFT JOIN hekatekey_keycloak_clients k USING (client_id) \
@@ -340,6 +370,7 @@ pub async fn token_configuration(
     let first_party: Option<bool> = row.try_get("first_party").map_err(db_err)?;
     let scopes: Json<_> = row.try_get("scopes").map_err(db_err)?;
     let mappers: Json<_> = row.try_get("mappers").map_err(db_err)?;
+    let roles: Json<_> = row.try_get("roles").map_err(db_err)?;
     Ok(TokenConfiguration {
         seeded: row.try_get("seeded").map_err(db_err)?,
         client_id: keycloak_id
@@ -347,6 +378,8 @@ pub async fn token_configuration(
             .unwrap_or_else(|| client_id.to_string()),
         scopes: scopes.0,
         mappers: mappers.0,
+        restricted: row.try_get("restricted").map_err(db_err)?,
+        roles: roles.0,
         redirect_uris: redirect_uris.map(|uris| uris.0).unwrap_or_default(),
         web_origins: web_origins.unwrap_or_default(),
         asks_consent: !first_party.unwrap_or(false),

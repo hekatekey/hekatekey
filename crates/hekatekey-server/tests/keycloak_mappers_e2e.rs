@@ -826,6 +826,29 @@ async fn a_mapped_role_does_not_administer() {
     assert_eq!(without.status, 403);
     grant("manage-realm").await;
     assert_eq!(limited.post(&models[1], hardcoded).await.status, 201);
+
+    // An example token is about a user: it takes seeing them.
+    let user = ada(&api, json!({})).await;
+    let example =
+        format!("/clients/{plain}/evaluate-scopes/generate-example-access-token?userId={user}");
+    assert_eq!(limited.try_get(&example).await.status, 403);
+    grant("view-users").await;
+    assert_eq!(limited.try_get(&example).await.status, 200);
+
+    // Without the full scope it administers with the roles in its scope.
+    let robot = format!("/clients/{robot}");
+    let narrowed = api.put(&robot, json!({ "fullScopeAllowed": false })).await;
+    assert_eq!(narrowed.status, 204, "{}", narrowed.text);
+    assert_eq!(limited.try_get(&path).await.status, 403);
+    let mapped = api
+        .post(
+            &format!("{robot}/scope-mappings/clients/{management}"),
+            json!([{ "name": "manage-clients" }]),
+        )
+        .await;
+    assert_eq!(mapped.status, 204, "{}", mapped.text);
+    assert_eq!(limited.try_get(&path).await.status, 200);
+    assert_eq!(limited.try_get("/users").await.status, 403);
     db.cleanup().await;
 }
 
@@ -1056,5 +1079,497 @@ async fn an_export_brings_its_scopes_and_mappers() {
     assert_eq!(scope_names(&seen.access), ["openid", "profile"]);
     // Older than Keycloak 25: the claims that had no scope then stay.
     assert!(seen.access["auth_time"].is_i64());
+    db.cleanup().await;
+}
+
+fn role_names(list: &Value) -> Vec<&str> {
+    let list = list.as_array().unwrap_or_else(|| panic!("a list: {list}"));
+    list.iter().map(|v| v["name"].as_str().unwrap()).collect()
+}
+
+fn sorted(list: &Value) -> Vec<&str> {
+    let mut all = strings(list);
+    all.sort_unstable();
+    all
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scope_mappings_are_managed_as_in_keycloak() {
+    let (app, db, _) = setup!("kc_scope_mappings_api");
+    let api = acme(&app).await;
+    let client = api.web("web", json!({ "fullScopeAllowed": false })).await;
+    let other = api.web("api", json!({})).await;
+    let scope = api
+        .create("/client-scopes", json!({ "name": "billing" }))
+        .await;
+    for name in ["reader", "writer"] {
+        api.create(
+            "/roles",
+            json!({ "name": name, "attributes": { "a": ["b"] } }),
+        )
+        .await;
+        let role = json!({ "name": format!("api-{name}") });
+        api.create(&format!("/clients/{other}/roles"), role).await;
+    }
+    let reader = api.get("/roles/reader").await;
+    let writer = api.get("/roles/writer").await;
+    let contained = api.post("/roles/writer/composites", json!([reader])).await;
+    assert_eq!(contained.status, 204, "{}", contained.text);
+
+    for base in [
+        format!("/clients/{client}/scope-mappings"),
+        format!("/client-scopes/{scope}/scope-mappings"),
+    ] {
+        assert_eq!(api.get(&base).await, json!({}), "{base}");
+        let realm = format!("{base}/realm");
+        assert_eq!(api.get(&realm).await, json!([]));
+        assert_eq!(
+            role_names(&api.get(&format!("{realm}/available")).await),
+            ["owner", "admin", "member", "viewer", "reader", "writer"]
+        );
+        let mapped = api.post(&realm, json!([{ "id": writer["id"] }])).await;
+        assert_eq!(mapped.status, 204, "{}", mapped.text);
+        // Twice is once.
+        assert_eq!(api.post(&realm, json!([writer])).await.status, 204);
+        let listed = api.get(&realm).await;
+        assert_eq!(role_names(&listed), ["writer"]);
+        assert!(listed[0].get("attributes").is_none(), "brief: {listed}");
+        assert_eq!(listed[0]["composite"], true);
+        assert!(!role_names(&api.get(&format!("{realm}/available")).await).contains(&"writer"));
+        let composite = api.get(&format!("{realm}/composite")).await;
+        assert_eq!(role_names(&composite), ["reader", "writer"]);
+        assert!(composite[0].get("attributes").is_none());
+        let full = format!("{realm}/composite?briefRepresentation=false");
+        assert_eq!(api.get(&full).await[0]["attributes"], json!({ "a": ["b"] }));
+
+        let of_client = format!("{base}/clients/{other}");
+        let mapped = api
+            .post(&of_client, json!([{ "name": "api-reader" }]))
+            .await;
+        assert_eq!(mapped.status, 204, "{}", mapped.text);
+        assert_eq!(role_names(&api.get(&of_client).await), ["api-reader"]);
+        assert_eq!(
+            role_names(&api.get(&format!("{of_client}/available")).await),
+            ["api-writer"]
+        );
+        assert_eq!(
+            role_names(&api.get(&format!("{of_client}/composite")).await),
+            ["api-reader"]
+        );
+
+        let all = api.get(&base).await;
+        assert_eq!(role_names(&all["realmMappings"]), ["writer"]);
+        assert_eq!(all["clientMappings"]["api"]["id"], json!(other));
+        assert_eq!(all["clientMappings"]["api"]["client"], "api");
+        assert_eq!(
+            role_names(&all["clientMappings"]["api"]["mappings"]),
+            ["api-reader"]
+        );
+
+        let missing = "6f1c3b0e-2d4a-4c8e-9b7f-1a2b3c4d5e6f";
+        let refused = api.post(&realm, json!([{ "id": missing }])).await;
+        assert_eq!(refused.status, 404);
+        assert_eq!(refused.body["error"], "Role not found", "{}", refused.text);
+        let refused = api.post(&of_client, json!([{ "name": "nope" }])).await;
+        assert_eq!(refused.status, 404);
+        let refused = api.try_get(&format!("{base}/clients/{missing}")).await;
+        assert_eq!(refused.status, 404);
+        assert_eq!(refused.body["error"], "Could not find client");
+
+        // One, then the rest without a body.
+        let gone = send(api.http.delete(api.url(&realm)).json(&json!([writer]))).await;
+        assert_eq!(gone.status, 204, "{}", gone.text);
+        assert_eq!(api.get(&realm).await, json!([]));
+        assert_eq!(api.delete(&of_client).await.status, 204);
+        assert_eq!(api.get(&base).await, json!({}));
+    }
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_without_the_full_scope_gets_only_the_roles_in_it() {
+    let (app, db, _) = setup!("kc_scope_mappings_tokens");
+    let api = acme(&app).await;
+    let user = ada(&api, json!({ "plan": ["gold"] })).await;
+    let other = api.web("api", json!({})).await;
+    let client = api.web("web", json!({ "fullScopeAllowed": false })).await;
+    let path = format!("/clients/{client}");
+    for name in ["auditor", "reader", "writer", "secret"] {
+        api.create("/roles", json!({ "name": name })).await;
+    }
+    for (owner, name) in [(&other, "call"), (&other, "admin-api"), (&client, "use")] {
+        api.create(&format!("/clients/{owner}/roles"), json!({ "name": name }))
+            .await;
+    }
+    let role = |path: String| {
+        let api = &api;
+        async move { api.get(&path).await }
+    };
+    let held = |to: String, roles: Value| {
+        let api = &api;
+        async move {
+            let answer = api.post(&to, roles).await;
+            assert_eq!(answer.status, 204, "{to}: {}", answer.text);
+        }
+    };
+    let reader = role("/roles/reader".into()).await;
+    held("/roles/writer/composites".into(), json!([reader])).await;
+    let mut all = Vec::new();
+    for name in ["auditor", "writer", "secret"] {
+        all.push(role(format!("/roles/{name}")).await);
+    }
+    let mappings = format!("/users/{user}/role-mappings");
+    held(format!("{mappings}/realm"), json!(all)).await;
+    let call = role(format!("/clients/{other}/roles/call")).await;
+    let admin_api = role(format!("/clients/{other}/roles/admin-api")).await;
+    held(
+        format!("{mappings}/clients/{other}"),
+        json!([call, admin_api]),
+    )
+    .await;
+    let own = role(format!("/clients/{client}/roles/use")).await;
+    held(format!("{mappings}/clients/{client}"), json!([own])).await;
+
+    // Its own roles, always; nothing else yet.
+    let seen = sign_in(&app, "web", "openid").await;
+    for claims in [&seen.access, &seen.introspection] {
+        assert!(claims.get("realm_access").is_none(), "{claims}");
+        assert_eq!(
+            claims["resource_access"],
+            json!({ "web": { "roles": ["use"] } })
+        );
+    }
+    assert!(!strings(&seen.access["aud"]).contains(&"account"));
+
+    // A mapping of the client, with what it contains; one the user does
+    // not hold adds nothing.
+    held(
+        format!("{path}/scope-mappings/realm"),
+        json!([role("/roles/writer".into()).await]),
+    )
+    .await;
+    held(
+        format!("{path}/scope-mappings/clients/{other}"),
+        json!([{ "name": "call" }]),
+    )
+    .await;
+    // And one of an optional scope, when it is asked for.
+    let scope = api
+        .create(
+            "/client-scopes",
+            json!({ "name": "audit", "protocolMappers":
+                    [attribute("plan", "plan", "plan", "String")] }),
+        )
+        .await;
+    held(
+        format!("/client-scopes/{scope}/scope-mappings/realm"),
+        json!([role("/roles/auditor".into()).await]),
+    )
+    .await;
+    let linked = api
+        .put(&format!("{path}/optional-client-scopes/{scope}"), json!({}))
+        .await;
+    assert_eq!(linked.status, 204, "{}", linked.text);
+    let seen = sign_in(&app, "web", "openid").await;
+    assert_eq!(
+        sorted(&seen.access["realm_access"]["roles"]),
+        ["reader", "writer"]
+    );
+    assert_eq!(
+        seen.access["resource_access"],
+        json!({ "api": { "roles": ["call"] }, "web": { "roles": ["use"] } })
+    );
+    // The clients whose roles are in the token are in its audience.
+    assert!(strings(&seen.access["aud"]).contains(&"api"));
+    let seen = sign_in(&app, "web", "openid audit").await;
+    assert_eq!(
+        sorted(&seen.access["realm_access"]["roles"]),
+        ["auditor", "reader", "writer"]
+    );
+    assert_eq!(seen.access["plan"], "gold");
+    assert!(scope_names(&seen.access).contains(&"audit"));
+
+    // A scope for some roles is not for a user with none of them: neither
+    // its name nor its claims, from the next token on.
+    let auditor = role("/roles/auditor".into()).await;
+    let taken = api
+        .http
+        .delete(api.url(&format!("{mappings}/realm")))
+        .json(&json!([auditor]));
+    assert_eq!(send(taken).await.status, 204);
+    let refresh = seen.raw["refresh_token"].as_str().unwrap();
+    let again = token_request(
+        &app,
+        "web",
+        &[("grant_type", "refresh_token"), ("refresh_token", refresh)],
+    )
+    .await;
+    assert_eq!(again.status, 200, "{}", again.text);
+    let again = see(&app, "web", again.body).await;
+    assert_eq!(
+        sorted(&again.access["realm_access"]["roles"]),
+        ["reader", "writer"]
+    );
+    assert!(!scope_names(&again.access).contains(&"audit"));
+    for claims in [
+        &again.access,
+        &again.id,
+        &again.userinfo,
+        &again.introspection,
+    ] {
+        assert!(claims.get("plan").is_none(), "{claims}");
+    }
+
+    // The full scope again: all of them, Hekatekey's own too.
+    let widened = api.put(&path, json!({ "fullScopeAllowed": true })).await;
+    assert_eq!(widened.status, 204, "{}", widened.text);
+    let seen = sign_in(&app, "web", "openid").await;
+    assert_eq!(
+        sorted(&seen.access["realm_access"]["roles"]),
+        [
+            "default-roles-acme",
+            "member",
+            "offline_access",
+            "reader",
+            "secret",
+            "uma_authorization",
+            "writer"
+        ]
+    );
+    assert_eq!(
+        sorted(&seen.access["resource_access"]["api"]["roles"]),
+        ["admin-api", "call"]
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clients_scopes_are_evaluated_without_a_sign_in() {
+    let (app, db, pool) = setup!("kc_evaluate_scopes");
+    let api = acme(&app).await;
+    let user = ada(&api, json!({ "plan": ["gold"] })).await;
+    let other = api.web("api", json!({})).await;
+    let client = api
+        .web(
+            "web",
+            json!({ "fullScopeAllowed": false,
+                    "defaultClientScopes": ["basic", "roles"], "optionalClientScopes": ["email"],
+                    "protocolMappers": [attribute("plan", "plan", "plan", "String")] }),
+        )
+        .await;
+    api.create("/roles", json!({ "name": "auditor" })).await;
+    let call = format!("/clients/{other}/roles");
+    api.create(&call, json!({ "name": "call" })).await;
+    api.create(&call, json!({ "name": "other" })).await;
+    let call = api.get(&format!("{call}/call")).await;
+    for path in [
+        format!("/users/{user}/role-mappings/clients/{other}"),
+        format!("/clients/{client}/scope-mappings/clients/{other}"),
+    ] {
+        assert_eq!(api.post(&path, json!([call])).await.status, 204);
+    }
+    let base = format!("/clients/{client}/evaluate-scopes");
+
+    let mappers = api
+        .get(&format!("{base}/protocol-mappers?scope=openid"))
+        .await;
+    let mappers = mappers.as_array().unwrap();
+    let from = |container: &str| {
+        let found = mappers.iter().filter(|m| m["containerName"] == container);
+        let mut names: Vec<&str> = found.map(|m| m["mapperName"].as_str().unwrap()).collect();
+        names.sort_unstable();
+        names
+    };
+    assert_eq!(
+        from("roles"),
+        ["audience resolve", "client roles", "realm roles"]
+    );
+    assert_eq!(from("basic"), ["auth_time", "sub"]);
+    assert_eq!(from(""), ["plan"]);
+    assert_eq!(mappers.len(), 6);
+    let own = mappers.iter().find(|m| m["mapperName"] == "plan").unwrap();
+    assert_eq!(own["containerType"], "client");
+    assert_eq!(own["containerId"], json!(client));
+    assert_eq!(own["protocolMapper"], "oidc-usermodel-attribute-mapper");
+    assert_eq!(mappers[0]["containerType"], "client-scope");
+    let more = api
+        .get(&format!("{base}/protocol-mappers?scope=email"))
+        .await;
+    assert_eq!(more.as_array().unwrap().len(), 8);
+
+    let roles = |container: &str, which: &str| {
+        let path = format!("{base}/scope-mappings/{container}/{which}?scope=openid");
+        let api = &api;
+        async move { api.get(&path).await }
+    };
+    assert_eq!(role_names(&roles(&other, "granted").await), ["call"]);
+    assert_eq!(role_names(&roles(&other, "not-granted").await), ["other"]);
+    assert_eq!(roles("acme", "granted").await, json!([]));
+    assert_eq!(
+        role_names(&roles("acme", "not-granted").await),
+        ["owner", "admin", "member", "viewer", "auditor"]
+    );
+    let unknown = api
+        .try_get(&format!("{base}/scope-mappings/nowhere/granted"))
+        .await;
+    assert_eq!(unknown.status, 404);
+    assert_eq!(unknown.body["error"], "Role Container not found");
+
+    // What the examples say is what a sign-in gives.
+    let example = |kind: &str, more: &str| {
+        format!("{base}/generate-example-{kind}?scope=openid%20email&userId={user}{more}")
+    };
+    let count = "SELECT count(*) FROM hekatekey_refresh_families";
+    let before: i64 = sqlx::query_scalar(count).fetch_one(&pool).await.unwrap();
+    let access = api.get(&example("access-token", "")).await;
+    let id = api.get(&example("id-token", "")).await;
+    let info = api.get(&example("userinfo", "")).await;
+    let after: i64 = sqlx::query_scalar(count).fetch_one(&pool).await.unwrap();
+    assert_eq!(before, after, "nobody signed in");
+    let seen = sign_in(&app, "web", "openid email").await;
+    for (example, real) in [
+        (&access, &seen.access),
+        (&id, &seen.id),
+        (&info, &seen.userinfo),
+    ] {
+        for name in [
+            "iss",
+            "sub",
+            "aud",
+            "azp",
+            "scope",
+            "plan",
+            "email",
+            "email_verified",
+            "client_id",
+            "realm_access",
+            "resource_access",
+            "typ",
+            "org_id",
+            "role",
+        ] {
+            assert_eq!(example.get(name), real.get(name), "{name}");
+        }
+    }
+    assert_eq!(
+        access["resource_access"],
+        json!({ "api": { "roles": ["call"] } })
+    );
+    assert_eq!(access["email"], EMAIL);
+
+    let narrowed = api
+        .get(&example("access-token", "&audience=api%20nobody"))
+        .await;
+    assert_eq!(narrowed["aud"], json!(["api"]));
+    for (path, message) in [
+        (
+            format!("{base}/generate-example-access-token"),
+            "No userId provided",
+        ),
+        (
+            format!("{base}/generate-example-userinfo?userId=6f1c3b0e-2d4a-4c8e-9b7f-1a2b3c4d5e6f"),
+            "No user found",
+        ),
+    ] {
+        let answer = api.try_get(&path).await;
+        assert_eq!(answer.status, 404, "{path}");
+        assert_eq!(answer.body["error"], message, "{path}");
+    }
+    api.web("third", json!({})).await;
+    let missing = api.try_get(&example("id-token", "&audience=third")).await;
+    assert_eq!(missing.status, 404);
+    assert_eq!(
+        missing.body["error"],
+        "Requested audience not available: third"
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_brings_its_scope_mappings() {
+    let (app, db, pool) = setup!("kc_scope_mappings_import");
+    let web = |id: &str, more: Value| {
+        let mut client = json!({
+            "clientId": id, "enabled": true, "publicClient": false,
+            "clientAuthenticatorType": "client-secret", "secret": SECRET,
+            "redirectUris": [REDIRECT], "standardFlowEnabled": true,
+            "defaultClientScopes": ["roles", "audit"], "optionalClientScopes": []
+        });
+        let more = more.as_object().unwrap().clone();
+        client.as_object_mut().unwrap().extend(more);
+        client
+    };
+    let export = json!({
+        "realm": "acme", "enabled": true,
+        "clientScopes": [
+            { "name": "roles", "protocol": "openid-connect", "protocolMappers": [
+                mapper("realm roles", "oidc-usermodel-realm-role-mapper",
+                       json!({ "claim.name": "realm_access.roles", "multivalued": "true",
+                               "jsonType.label": "String", "access.token.claim": "true" })),
+                mapper("client roles", "oidc-usermodel-client-role-mapper",
+                       json!({ "claim.name": "resource_access.${client_id}.roles",
+                               "multivalued": "true", "jsonType.label": "String",
+                               "access.token.claim": "true" })) ] },
+            { "name": "audit", "protocol": "openid-connect" },
+            { "name": "offline_access", "protocol": "openid-connect" }
+        ],
+        "scopeMappings": [
+            { "clientScope": "offline_access", "roles": ["offline_access"] },
+            { "clientScope": "audit", "roles": ["auditor"] },
+            { "client": "web", "roles": ["reader", "gone"] }
+        ],
+        "clientScopeMappings": { "api": [{ "client": "web", "roles": ["call"] }] },
+        "clients": [web("web", json!({ "fullScopeAllowed": false })), web("api", json!({}))],
+        "roles": {
+            "realm": [{ "name": "reader" }, { "name": "auditor" }, { "name": "secret" }],
+            "client": { "api": [{ "name": "call" }, { "name": "other" }] }
+        },
+        "users": [{
+            "username": "ada", "email": EMAIL, "emailVerified": true, "enabled": true,
+            "realmRoles": ["reader", "auditor", "secret"],
+            "clientRoles": { "api": ["call", "other"] }
+        }]
+    });
+    let parsed = parse_realm_export(export.to_string().as_bytes()).unwrap();
+    let plan = plan_import(&parsed, &ImportOptions::default(), &mut String::new);
+    for _ in 0..2 {
+        let summary = import(
+            &pool,
+            &plan,
+            &RegistrationPolicy::default(),
+            &ImportRun::default(),
+        )
+        .await
+        .unwrap();
+        let about: Vec<&str> = summary
+            .findings
+            .iter()
+            .filter(|f| f.message.contains("scope mapping"))
+            .map(|f| f.message.as_str())
+            .collect();
+        assert_eq!(about.len(), 1, "{about:?}");
+        assert!(about[0].contains("\"gone\""), "{about:?}");
+    }
+    let hash = hekatekey_identity::credential::hash_password(PASSWORD).unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_credentials (user_id, password_hash) \
+         SELECT user_id, $2 FROM hekatekey_users WHERE email = $1",
+    )
+    .bind(EMAIL)
+    .bind(&hash)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let seen = sign_in(&app, "web", "openid").await;
+    assert_eq!(
+        sorted(&seen.access["realm_access"]["roles"]),
+        ["auditor", "reader"]
+    );
+    assert_eq!(
+        seen.access["resource_access"],
+        json!({ "api": { "roles": ["call"] } })
+    );
+    let seen = sign_in(&app, "api", "openid").await;
+    assert!(strings(&seen.access["realm_access"]["roles"]).contains(&"secret"));
     db.cleanup().await;
 }

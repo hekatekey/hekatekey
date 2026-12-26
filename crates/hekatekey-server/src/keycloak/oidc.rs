@@ -84,7 +84,7 @@ fn no_realm() -> Response {
 
 /// The realm `name` and its issuer, when an organization has that slug and
 /// tokens are configured.
-async fn realm_named(
+pub(crate) async fn realm_named(
     state: &HekatekeyState,
     name: &str,
 ) -> Result<Option<(Realm, String)>, crate::ApiError> {

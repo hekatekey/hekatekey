@@ -10,7 +10,7 @@ Hekatekey binary, and against a real Keycloak to compare:
 |---|---|---|
 | `@keycloak/keycloak-admin-client` (npm) | `admin-client.mjs` | 78 steps: admin-cli sign-in, realm (unmapped fields kept, events config), clients and secrets, service account, realm and client roles with a composite, a group tree, users (CRUD, search, count, paging, reset password, credentials, user profile), group and role mappings, client scopes (CRUD, realm and client default/optional), attack detection, keys, events, admin events, sessions, logout, logout-all, push-revocation, deletes |
 | `python-keycloak` `KeycloakAdmin` (PyPI) | `python_keycloak_check.py` | 88 steps over the same ground, through python-keycloak's own calls |
-| `keycloak/keycloak` Terraform provider | `terraform/main.tf` | `apply` of a realm (with attributes), its events config, a client scope with a user attribute mapper, the realm's and a client's scope assignments, a confidential client with audience, group, role and hardcoded claim mappers, realm, client and composite roles, a group tree, group roles, a user with a password, groups and roles; then a `plan` that must be empty; then `destroy` |
+| `keycloak/keycloak` Terraform provider | `terraform/main.tf` | `apply` of a realm (with attributes), its events config, a client scope with a user attribute mapper and a role mapped to it, the realm's and a client's scope assignments, a confidential client without the full scope, with a role in its scope and audience, group, role and hardcoded claim mappers, realm, client and composite roles, a group tree, group roles, a user with a password, groups and roles; then a `plan` that must be empty; then `destroy` |
 
 ## Run
 

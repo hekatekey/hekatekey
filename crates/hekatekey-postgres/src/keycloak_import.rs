@@ -25,10 +25,11 @@ use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
 use hekatekey_identity::client_scope;
 use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, REALM_MANAGEMENT};
 use hekatekey_identity::keycloak_import::{
-    Finding, ImportPlan, PlannedClient, PlannedServiceAccount, PlannedUser, ScopeNames, Severity,
+    Finding, ImportPlan, PlannedClient, PlannedServiceAccount, PlannedUser, ScopeNames, ScopeOwner,
+    Severity,
 };
 use hekatekey_identity::keycloak_storage::{
-    service_account_username, MapperContainer, ServiceAccount,
+    service_account_username, MapperContainer, ScopeMappings, ServiceAccount,
 };
 use hekatekey_identity::oauth_client::{
     client_subject_uuid, validate_metadata, ClientSource, NewOAuthClient, RegistrationPolicy,
@@ -44,6 +45,7 @@ use uuid::Uuid;
 
 use crate::keycloak_admin_store;
 use crate::keycloak_mapper_store;
+use crate::keycloak_scope_mapping_store;
 use crate::keycloak_service_account_store;
 use crate::keycloak_store;
 use crate::oidc_store::{put_client_policy, StoredClientPolicy};
@@ -212,6 +214,16 @@ pub async fn import(
         plan,
         &clients,
         RoleIds::of_client(&clients[REALM_MANAGEMENT], admin_roles),
+        &mut summary,
+    )
+    .await?;
+    write_scope_mappings(
+        &mut tx,
+        org_id,
+        plan,
+        &scopes,
+        &clients,
+        &roles,
         &mut summary,
     )
     .await?;
@@ -479,7 +491,98 @@ async fn write_client_claims(
         &MapperContainer::Client(client_id.to_string()),
         &client.protocol_mappers,
     )
+    .await?;
+    sqlx::query(
+        "INSERT INTO hekatekey_keycloak_client_extras (client_id, extras) \
+         VALUES ($1, jsonb_build_object('fullScopeAllowed', $2::boolean)) \
+         ON CONFLICT (client_id) DO UPDATE \
+         SET extras = hekatekey_keycloak_client_extras.extras || EXCLUDED.extras",
+    )
+    .bind(client_id)
+    .bind(client.full_scope)
+    .execute(&mut **tx)
     .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+/// Make the export's role scope mappings the only ones of the clients and
+/// client scopes it brings; a role the realm does not have is reported.
+async fn write_scope_mappings(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    plan: &ImportPlan,
+    scopes: &HashMap<String, Uuid>,
+    clients: &BTreeMap<&str, String>,
+    roles: &RoleIds,
+    summary: &mut ImportSummary,
+) -> Result<(), Error> {
+    let owners = plan
+        .clients
+        .iter()
+        .map(|client| ScopeOwner::Client(client.keycloak_client_id.clone()))
+        .chain(
+            plan.client_scopes
+                .iter()
+                .map(|scope| ScopeOwner::ClientScope(scope.name.clone())),
+        );
+    for owner in owners {
+        let (container, subject) = match &owner {
+            ScopeOwner::Client(name) => match clients.get(name.as_str()) {
+                Some(id) => (
+                    MapperContainer::Client(id.clone()),
+                    format!("client:{name}"),
+                ),
+                None => continue,
+            },
+            ScopeOwner::ClientScope(name) => match scopes.get(name) {
+                Some(id) => (MapperContainer::Scope(*id), format!("client-scope:{name}")),
+                None => continue,
+            },
+        };
+        let mut mappings = ScopeMappings::default();
+        if let Some(planned) = plan.scope_mappings.iter().find(|m| m.owner == owner) {
+            let mut missing = Vec::new();
+            for name in &planned.realm_roles {
+                match roles.get(None, name) {
+                    Some(id) => mappings.roles.push(id),
+                    // `--map-role admin=admin`: the membership role is all
+                    // that is left of it.
+                    None if planned.membership.iter().any(|r| r.as_str() == name) => {}
+                    None => missing.push(format!("{name:?}")),
+                }
+            }
+            for (client, names) in &planned.client_roles {
+                let id = clients.get(client.as_str());
+                for name in names {
+                    match id.and_then(|id| roles.get(Some(id), name)) {
+                        Some(id) => mappings.roles.push(id),
+                        None => missing.push(format!("{name:?} of {client}")),
+                    }
+                }
+            }
+            mappings.membership = planned.membership.clone();
+            if !missing.is_empty() {
+                let left = match mappings == ScopeMappings::default() {
+                    true if matches!(owner, ScopeOwner::ClientScope(_)) => {
+                        "; with no role left, the scope is for every user"
+                    }
+                    _ => "",
+                };
+                finding(
+                    summary,
+                    Severity::Unmapped,
+                    subject,
+                    format!(
+                        "scope mapping of roles that are not imported left out: {}{left}",
+                        missing.join(", ")
+                    ),
+                );
+            }
+        }
+        keycloak_scope_mapping_store::replace_in(tx, org_id, &container, &mappings).await?;
+    }
+    Ok(())
 }
 
 async fn write_client(

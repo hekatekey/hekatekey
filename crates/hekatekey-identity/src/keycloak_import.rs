@@ -86,11 +86,23 @@ pub struct RealmExport {
     pub client_scopes: Vec<Value>,
     pub default_default_client_scopes: Option<Vec<String>>,
     pub default_optional_client_scopes: Option<Vec<String>>,
+    pub scope_mappings: Vec<ScopeMappingExport>,
+    /// By the `clientId` whose roles they map.
+    pub client_scope_mappings: BTreeMap<String, Vec<ScopeMappingExport>>,
     pub users: Vec<UserExport>,
     pub identity_providers: Vec<Value>,
     pub smtp_server: BTreeMap<String, Value>,
     pub authentication_flows: Vec<FlowExport>,
     pub components: BTreeMap<String, Vec<Value>>,
+}
+
+/// Roles in the scope of a client or of a client scope.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ScopeMappingExport {
+    pub client: Option<String>,
+    pub client_scope: Option<String>,
+    pub roles: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -154,6 +166,7 @@ pub struct ClientExport {
     pub default_client_scopes: Option<Vec<String>>,
     pub optional_client_scopes: Option<Vec<String>>,
     pub protocol_mappers: Vec<Value>,
+    pub full_scope_allowed: Option<bool>,
 }
 
 impl ClientExport {
@@ -333,6 +346,27 @@ pub struct PlannedClient {
     pub client_scopes: Option<ScopeNames>,
     /// Its own protocol mappers.
     pub protocol_mappers: Vec<ProtocolMapper>,
+    /// Whether its tokens carry every role of the user, or only those in
+    /// its scope.
+    pub full_scope: bool,
+}
+
+/// What roles are mapped to the scope of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScopeOwner {
+    /// By Keycloak `clientId`.
+    Client(String),
+    ClientScope(String),
+}
+
+/// The roles in the scope of a client or of a client scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedScopeMapping {
+    pub owner: ScopeOwner,
+    pub realm_roles: Vec<String>,
+    pub client_roles: BTreeMap<String, Vec<String>>,
+    /// The membership roles its realm roles became ([`ImportOptions::role_map`]).
+    pub membership: Vec<Role>,
 }
 
 /// The client scopes of a client, or the ones a realm gives new clients.
@@ -451,6 +485,7 @@ pub struct ImportPlan {
     pub client_scopes: Vec<PlannedClientScope>,
     /// The scopes of the realm's new clients, when the export says.
     pub default_client_scopes: Option<ScopeNames>,
+    pub scope_mappings: Vec<PlannedScopeMapping>,
     pub clients: Vec<PlannedClient>,
     pub users: Vec<PlannedUser>,
     pub service_accounts: Vec<PlannedServiceAccount>,
@@ -580,6 +615,7 @@ pub fn plan_import(
     }
     let client_scopes = plan_client_scopes(export, &mut report);
     let default_client_scopes = plan_default_scopes(export);
+    let scope_mappings = plan_scope_mappings(export, options);
     let clients = export
         .clients
         .iter()
@@ -604,6 +640,7 @@ pub fn plan_import(
         groups,
         client_scopes,
         default_client_scopes,
+        scope_mappings,
         clients,
         users,
         service_accounts,
@@ -612,6 +649,52 @@ pub fn plan_import(
 }
 
 // ── client scopes and protocol mappers ───────────────────────────────────
+
+/// The roles in the scope of each client and client scope. Those Keycloak
+/// ships are left out: everyone holds them, or they are of its own clients.
+fn plan_scope_mappings(export: &RealmExport, options: &ImportOptions) -> Vec<PlannedScopeMapping> {
+    let of_realm = export.scope_mappings.iter().map(|m| (None, m));
+    let of_clients = export
+        .client_scope_mappings
+        .iter()
+        .flat_map(|(client, all)| all.iter().map(move |m| (Some(client), m)));
+    let mut planned: Vec<PlannedScopeMapping> = Vec::new();
+    for (client, mapping) in of_realm.chain(of_clients) {
+        let owner = match (&mapping.client, &mapping.client_scope) {
+            (Some(client), _) if BUILT_IN_CLIENTS.contains(&client.as_str()) => continue,
+            (Some(client), _) => ScopeOwner::Client(client.clone()),
+            (None, Some(scope)) => ScopeOwner::ClientScope(scope.clone()),
+            (None, None) => continue,
+        };
+        let index = planned.iter().position(|p| p.owner == owner);
+        let index = index.unwrap_or_else(|| {
+            planned.push(PlannedScopeMapping {
+                owner,
+                realm_roles: Vec::new(),
+                client_roles: BTreeMap::new(),
+                membership: Vec::new(),
+            });
+            planned.len() - 1
+        });
+        let into = &mut planned[index];
+        match client {
+            Some(client) => into
+                .client_roles
+                .entry(client.clone())
+                .or_default()
+                .extend(mapping.roles.iter().cloned()),
+            None => {
+                for role in &mapping.roles {
+                    into.membership.extend(options.role_map.get(role));
+                    if !is_built_in_realm_role(&export.realm, role) {
+                        into.realm_roles.push(role.clone());
+                    }
+                }
+            }
+        }
+    }
+    planned
+}
 
 /// The mappers of `subject` the server honours; the others are reported.
 fn plan_mappers(mappers: &[Value], subject: &str, report: &mut Report) -> Vec<ProtocolMapper> {
@@ -1478,6 +1561,9 @@ fn plan_client(
         web_origins,
         client_scopes,
         protocol_mappers,
+        full_scope: client
+            .full_scope_allowed
+            .unwrap_or(!client.consent_required),
     })
 }
 

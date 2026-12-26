@@ -204,6 +204,7 @@ macro_rules! keycloak_contract {
             keycloak_tokens::protocol_mappers_are_kept_per_container,
             keycloak_tokens::a_clients_tokens_are_made_from_its_scopes,
             keycloak_tokens::a_tokens_subject_is_the_member_as_stored,
+            keycloak_tokens::role_scope_mappings_bound_a_clients_roles,
         }
     };
 }

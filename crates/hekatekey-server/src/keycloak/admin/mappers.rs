@@ -70,20 +70,20 @@ pub(super) fn show(representation: &mut Value, mappers: &[ProtocolMapper]) {
 
 /// Which of the two paths a request came by.
 #[derive(Clone, Copy)]
-enum On {
+pub(super) enum On {
     Client,
     Scope,
 }
 
 /// The scope or client a path names.
-struct Target {
-    realm: Realm,
-    container: MapperContainer,
+pub(super) struct Target {
+    pub realm: Realm,
+    pub container: MapperContainer,
     /// Its path under the realm.
     path: String,
 }
 
-async fn target(
+pub(super) async fn target(
     state: &HekatekeyState,
     admin: &Admin,
     on: On,

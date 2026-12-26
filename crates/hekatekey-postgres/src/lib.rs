@@ -57,6 +57,7 @@ pub mod keycloak_admin_store;
 pub mod keycloak_import;
 mod keycloak_mapper_store;
 mod keycloak_port;
+mod keycloak_scope_mapping_store;
 pub mod keycloak_service_account_store;
 pub mod keycloak_store;
 pub mod lockout_store;

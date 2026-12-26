@@ -25,6 +25,8 @@ use hekatekey_identity::protocol_mapper::ProtocolMapper;
 use hekatekey_identity::role::Role;
 use uuid::Uuid;
 
+use super::roles::AnyRole;
+use super::scope_mappings::client_scope;
 use super::{db, Admin, KcError, KcResult, Realm, ADMIN_SCOPE};
 use crate::{HekatekeyState, Principal};
 
@@ -100,6 +102,13 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         | "/clients/{id}/optional-client-scopes/{scope}" => {
             either(&[READ_CLIENTS], &[&[ManageClients]])
         }
+        _ if route.starts_with("/clients/{id}/scope-mappings")
+            || route.starts_with("/client-scopes/{id}/scope-mappings") =>
+        {
+            either(&[READ_CLIENTS], &[&[ManageClients]])
+        }
+        // An example token is about a user, whom the handler asks about.
+        _ if route.starts_with("/clients/{id}/evaluate-scopes/") => Need::Each(&[READ_CLIENTS]),
         // Changing what tokens say takes the realm's administration too
         // (`ProtocolMappersResource.requireManageProtocolMappers`).
         _ if route.starts_with("/clients/{id}/protocol-mappers/")
@@ -191,24 +200,41 @@ fn exceeds() -> KcError {
 impl Admin {
     /// What `principal` holds in its own organization. A user's token issued
     /// to an application (`delegated`) carries none of their admin roles:
-    /// signing in to an application is not handing it the realm.
+    /// signing in to an application is not handing it the realm. A client
+    /// without the full scope administers only with the roles in its scope
+    /// (`AdminAuth.hasAppRole`).
     pub(super) async fn access_of(
         state: &HekatekeyState,
         principal: &Principal,
         operator: bool,
-        delegated: bool,
+        delegated: Option<&str>,
     ) -> KcResult<Access> {
         let subject = match principal {
             _ if operator => return Ok(Access::Full),
-            Principal::User { role, .. } if role.can_manage() => return Ok(Access::Full),
+            Principal::User { role, .. } if role.can_manage() => {
+                let scope = match delegated {
+                    Some(client_id) => client_scope(state, principal.org_id(), client_id).await?,
+                    None => None,
+                };
+                let role = AnyRole::BuiltIn(*role).id(principal.org_id());
+                return Ok(match scope {
+                    Some(scope) if !scope.contains(&role) => Access::Limited(AdminRoles::default()),
+                    _ => Access::Full,
+                });
+            }
             Principal::ApiKey { .. } if principal.allows(ADMIN_SCOPE) => return Ok(Access::Full),
-            Principal::User { user_id, .. } if !delegated => *user_id,
+            Principal::User { user_id, .. } if delegated.is_none() => *user_id,
             Principal::ApiKey { client_id, .. } => *client_id,
             _ => return Ok(Access::Limited(AdminRoles::default())),
         };
-        Ok(Access::Limited(
-            admin_roles(state, principal.org_id(), subject).await?,
-        ))
+        let org_id = principal.org_id();
+        let mut held = state.keycloak().effective_roles(org_id, subject).await?;
+        if let Some(account) = state.keycloak().service_account(org_id, subject).await? {
+            if let Some(scope) = client_scope(state, org_id, &account.client_id).await? {
+                held.retain(|role| scope.contains(role));
+            }
+        }
+        Ok(Access::Limited(AdminRoles::among(org_id, &held)))
     }
 
     /// Whether the caller meets `need` in their own organization.

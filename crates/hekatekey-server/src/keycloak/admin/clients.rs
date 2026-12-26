@@ -262,7 +262,10 @@ async fn store_token_settings(
     Ok(())
 }
 
-async fn extras(state: &HekatekeyState, client_id: &str) -> KcResult<Map<String, Value>> {
+pub(super) async fn extras(
+    state: &HekatekeyState,
+    client_id: &str,
+) -> KcResult<Map<String, Value>> {
     let stored = state
         .keycloak()
         .client_extras(client_id)
@@ -654,6 +657,9 @@ fn apply(body: &Map<String, Value>, base: Parts) -> KcResult<Parts> {
             Some(Value::Null) => {
                 extras.remove(*key);
             }
+            Some(value) if *key == "fullScopeAllowed" && !value.is_boolean() => {
+                return Err(KcError::bad_request("fullScopeAllowed is true or false"));
+            }
             Some(value) => {
                 extras.insert((*key).to_string(), value.clone());
             }
@@ -780,7 +786,7 @@ pub(super) async fn create(
     let settings = state.org_settings(realm.org_id).await?;
     let Parts {
         metadata: wanted,
-        extras,
+        mut extras,
         policy,
     } = {
         let base = Parts::new(settings.fapi_profile.is_fapi());
@@ -794,6 +800,11 @@ pub(super) async fn create(
         )?;
         parts
     };
+    // A client that asks for consent starts without the full scope
+    // (`RepresentationToModel.createClient`).
+    if !extras.contains_key("fullScopeAllowed") && flag(&body, "consentRequired") == Some(true) {
+        extras.insert("fullScopeAllowed".into(), Value::Bool(false));
+    }
     let metadata = prepare_metadata(&state, &settings, &wanted)
         .await
         .map_err(|reply| KcError::raw(reply.into_response()))?;

@@ -69,6 +69,8 @@ errors, nothing was written), `1` any other failure.
 | `clientScopes` and their `protocolMappers` | The realm's client scopes with the same names, attributes and mappers. The built-in ones the export does not have are added with Keycloak's mappers. |
 | `defaultDefaultClientScopes`, `defaultOptionalClientScopes` | The scopes new clients of the realm get. |
 | A client's `defaultClientScopes`, `optionalClientScopes` and `protocolMappers` | The same assignment and mappers. They decide the client's tokens, UserInfo and introspection as in Keycloak. |
+| A client's `fullScopeAllowed` | The same. Without it the client's tokens carry only the roles in its scope, and it administers the realm only with those. |
+| `scopeMappings`, `clientScopeMappings` | The roles in the scope of clients and client scopes. A role that is not imported is left out and reported. |
 | User `email`, `firstName`, `lastName`, `enabled` | Account email, display name (`first last`), `disabled_at`. |
 | User `emailVerified` | The account's `email_verified`. |
 | User `username`, `firstName`, `lastName` | `hekatekey_keycloak_users` (per organization), how a re-run finds the account again. |

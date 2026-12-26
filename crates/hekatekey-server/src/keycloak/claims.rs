@@ -11,9 +11,14 @@
 //! | `name`, `given_name`, …, `email`, `email_verified` | `profile`, `email` | the account's |
 //! | `allowed-origins` | `web-origins` | the client's web origins: its redirect URIs' origins and its policy's `webOrigins` (Keycloak's `+` included); absent when none |
 //! | `realm_access.roles` | `roles` | the member's Hekatekey role in the organization (`owner`, `admin`, `member`, `viewer`, `super_admin`), then the realm roles they hold (directly, through a group or a parent group, and through composites), then Keycloak's default composite `default-roles-{realm}` and its members `offline_access` and `uma_authorization` |
-//! | `resource_access.{clientId}.roles` | `roles` | the client roles they hold the same way, by Keycloak `clientId`; and `account`: `manage-account`, `manage-account-links`, `view-profile` — what every Keycloak user holds on the built-in `account` client; a member manages their own account here too |
+//! | `resource_access.{clientId}.roles` | `roles` | the client roles they hold the same way, by Keycloak `clientId`; and `account`: `manage-account`, `manage-account-links`, `view-profile` — what every Keycloak user holds on the built-in `account` client; a member manages their own account here too (not in the tokens of a client without the full scope) |
 //! | `auth_time`, `acr` | `basic`, `acr` | the sign-in's |
 //! | `clientHost`, `clientAddress` | `service_account` | in a client's own token: the address it asked from |
+//!
+//! A client without the full scope (`fullScopeAllowed: false`) gets only the
+//! roles in its scope: its own, those mapped to it and those mapped to the
+//! client scopes that apply. A client scope with roles mapped applies only
+//! to who holds one of them.
 //!
 //! The server writes the rest itself, and no mapper may:
 //!
@@ -224,6 +229,18 @@ impl Source {
         all
     }
 
+    /// Every role the subject holds.
+    fn held(&self, realm: &Realm, role: Option<Role>, allows_account: bool) -> RoleClaims {
+        RoleClaims {
+            realm: realm_roles(&realm.name, role.map(|r| r.as_str()), &self.held.realm),
+            clients: client_roles(&self.held.clients, allows_account),
+        }
+    }
+
+    pub(crate) fn configuration(&self) -> &TokenConfiguration {
+        &self.configuration
+    }
+
     /// Run the mappers of the client and of the scopes that apply.
     fn mapped(
         &self,
@@ -235,8 +252,9 @@ impl Source {
         allows_account: bool,
     ) -> Mapped {
         let configuration = &self.configuration;
+        let held = self.held(realm, role, allows_account);
         let mappers: Vec<ProtocolMapper> = configuration
-            .applied(scopes.requested, scopes.granted)
+            .applied(scopes.requested, scopes.granted, &held)
             .flat_map(|scope| &scope.mappers)
             .chain(&configuration.mappers)
             .cloned()
@@ -246,10 +264,7 @@ impl Source {
             allowed_origins: allowed_origins(configuration),
             known_audiences: configuration.known_audiences.clone(),
         };
-        let roles = RoleClaims {
-            realm: realm_roles(&realm.name, role.map(|r| r.as_str()), &self.held.realm),
-            clients: client_roles(&self.held.clients, allows_account),
-        };
+        let roles = configuration.roles_in_scope(scopes.requested, scopes.granted, held);
         evaluate(&mappers, target, &client, &self.subject, sign_in, &roles)
     }
 }
@@ -281,7 +296,10 @@ pub(crate) async fn enrich_access_token(
         && for_the_realm
         // The one scope a client always asks for itself: `profile` may be
         // a default one, and a narrow token stays narrow.
-        && requested.iter().any(|s| s == "openid");
+        && requested.iter().any(|s| s == "openid")
+        // Nothing maps the roles of the built-in `account` client to a
+        // restricted client's scope.
+        && !source.configuration.restricted;
     let sign_in = SignIn {
         auth_time: claims.auth_time.take(),
         acr: claims.acr.take(),
@@ -296,9 +314,11 @@ pub(crate) async fn enrich_access_token(
         claims.role,
         allows_account,
     );
-    claims.scope = source
-        .configuration
-        .scope_claim(scopes.requested, scopes.granted);
+    claims.scope = source.configuration.scope_claim(
+        scopes.requested,
+        scopes.granted,
+        &source.held(realm, claims.role, allows_account),
+    );
     // Keycloak clients (keycloak-connect, Spring's audience validators)
     // expect their own client id in `aud`: added after the resource the
     // token is for, which stays first. Only direct interactive user tokens

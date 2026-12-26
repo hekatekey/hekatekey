@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::protocol_mapper::{ProtocolMapper, Subject};
+use crate::role::Role;
 
 /// The custom Keycloak roles a member holds, directly, through a group or
 /// one of its parent groups, and through composites, expanded.
@@ -43,7 +44,7 @@ pub struct BuiltinScope {
     pub mappers: Vec<ProtocolMapper>,
 }
 
-/// What protocol mappers hang on.
+/// What protocol mappers, and role scope mappings, hang on.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MapperContainer {
     /// A client scope, by its id.
@@ -61,6 +62,48 @@ pub enum MapperWrite {
     Missing,
 }
 
+/// The roles a client or a client scope lets into tokens, mapped directly.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScopeMappings {
+    /// Stored roles, by their ids.
+    pub roles: Vec<Uuid>,
+    /// Membership roles, which are not stored.
+    pub membership: Vec<Role>,
+}
+
+/// A role by its name, and its client's `clientId` for a client role.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct RoleName {
+    pub name: String,
+    #[serde(default)]
+    pub client: Option<String>,
+}
+
+impl RoleClaims {
+    /// Whether `role` is one of these.
+    pub fn holds(&self, role: &RoleName) -> bool {
+        let names = match &role.client {
+            None => Some(&self.realm),
+            Some(client) => self.clients.get(client),
+        };
+        names.is_some_and(|names| names.contains(&role.name))
+    }
+
+    /// Those that are among `allowed`.
+    pub fn within(mut self, allowed: &[RoleName]) -> Self {
+        let kept = |client: Option<&str>, name: &str| {
+            let found = |role: &RoleName| role.client.as_deref() == client && role.name == name;
+            allowed.iter().any(found)
+        };
+        self.realm.retain(|name| kept(None, name));
+        for (client, names) in &mut self.clients {
+            names.retain(|name| kept(Some(client), name));
+        }
+        self.clients.retain(|_, names| !names.is_empty());
+        self
+    }
+}
+
 /// A client scope a client has, with its mappers.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct TokenScope {
@@ -73,6 +116,10 @@ pub struct TokenScope {
     pub attributes: Map<String, Value>,
     #[serde(default)]
     pub mappers: Vec<ProtocolMapper>,
+    /// The roles mapped to it, with those they contain. A scope with any is
+    /// only for the users who hold one of them.
+    #[serde(default)]
+    pub roles: Vec<RoleName>,
     /// Its name is also an API scope's of the deployment's catalog, which
     /// only a client registered for it may have: the client scope brings
     /// its mappers, never the name.
@@ -118,6 +165,12 @@ pub struct TokenConfiguration {
     pub scopes: Vec<TokenScope>,
     /// The client's own mappers.
     pub mappers: Vec<ProtocolMapper>,
+    /// The client does not have the full scope (`fullScopeAllowed: false`):
+    /// its tokens carry only the roles in its scope.
+    pub restricted: bool,
+    /// Of a restricted client, its own roles and those mapped to it, with
+    /// those they contain.
+    pub roles: Vec<RoleName>,
     pub redirect_uris: Vec<String>,
     pub web_origins: Vec<String>,
     /// Whether the user is asked for consent.
@@ -127,8 +180,16 @@ pub struct TokenConfiguration {
 }
 
 impl TokenConfiguration {
-    /// The scopes a token has: the default ones, and the optional ones
-    /// `requested` names (`TokenManager.getRequestedClientScopes`). A
+    /// The scopes a request has: the default ones, and the optional ones
+    /// `requested` names (`TokenManager.getRequestedClientScopes`).
+    pub fn asked<'a>(&'a self, requested: &'a [String]) -> impl Iterator<Item = &'a TokenScope> {
+        let scopes = self.scopes.iter();
+        scopes.filter(|scope| !scope.optional || requested.contains(&scope.name))
+    }
+
+    /// Those of [`Self::asked`] a token of someone who holds `held` has. A
+    /// scope for some roles is only for who holds one of them
+    /// (`DefaultClientSessionContext.isClientScopePermittedForUser`). A
     /// default scope the user is asked about counts only when they granted
     /// it: `granted` is what they did, `None` for a token no user is asked
     /// about.
@@ -136,10 +197,14 @@ impl TokenConfiguration {
         &'a self,
         requested: &'a [String],
         granted: Option<&'a [String]>,
+        held: &'a RoleClaims,
     ) -> impl Iterator<Item = &'a TokenScope> {
-        self.scopes.iter().filter(move |scope| {
+        self.asked(requested).filter(move |scope| {
+            if !scope.roles.is_empty() && !scope.roles.iter().any(|role| held.holds(role)) {
+                return false;
+            }
             if scope.optional {
-                return requested.contains(&scope.name);
+                return true;
             }
             granted.is_none_or(|granted| {
                 !self.asks_consent || !scope.on_consent_screen() || granted.contains(&scope.name)
@@ -164,20 +229,52 @@ impl TokenConfiguration {
 
     /// The token's `scope`: what was requested, less the client scopes kept
     /// out of it, and the applied scopes that belong in it.
-    pub fn scope_claim(&self, requested: &[String], granted: Option<&[String]>) -> String {
+    pub fn scope_claim(
+        &self,
+        requested: &[String],
+        granted: Option<&[String]>,
+        held: &RoleClaims,
+    ) -> String {
         let mut names: Vec<&str> = requested
             .iter()
             .map(String::as_str)
             .filter(|name| !self.scopes.iter().any(|s| s.name == *name && !s.api))
             .collect();
         names.extend(
-            self.applied(requested, granted)
+            self.applied(requested, granted, held)
                 .filter(|s| s.in_token_scope() && !s.api)
                 .map(|s| s.name.as_str()),
         );
         names.sort_unstable();
         names.dedup();
         names.join(" ")
+    }
+
+    /// The roles of `held` a token may carry (`TokenManager.getAccess`):
+    /// all of them, or, for a restricted client, those in its scope and in
+    /// the scope of the client scopes that apply.
+    pub fn roles_in_scope(
+        &self,
+        requested: &[String],
+        granted: Option<&[String]>,
+        held: RoleClaims,
+    ) -> RoleClaims {
+        if !self.restricted {
+            return held;
+        }
+        let mut allowed = self.roles.clone();
+        for scope in self.applied(requested, granted, &held) {
+            allowed.extend(scope.roles.iter().cloned());
+            // Keycloak maps the role to its built-in scope; the role is
+            // everyone's here, and has no row to map.
+            if scope.name == "offline_access" {
+                allowed.push(RoleName {
+                    name: scope.name.clone(),
+                    client: None,
+                });
+            }
+        }
+        held.within(&allowed)
     }
 }
 
@@ -435,6 +532,23 @@ pub trait KeycloakStore: Send + Sync {
         org_id: Uuid,
         container: &MapperContainer,
         mappers: &[ProtocolMapper],
+    ) -> Result<(), Error>;
+
+    /// The roles mapped directly to a client scope's, or a client's, scope.
+    async fn scope_mappings(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+    ) -> Result<ScopeMappings, Error>;
+
+    /// Add (`add`) or remove role scope mappings. Repeating either changes
+    /// nothing.
+    async fn change_scope_mappings(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mappings: &ScopeMappings,
+        add: bool,
     ) -> Result<(), Error>;
 
     /// What the tokens of client `client_id` are made from in realm `org_id`.

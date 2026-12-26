@@ -8,7 +8,8 @@ use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::keycloak_storage::{
     BuiltinScope, ClientScopeRow, CredentialDates, KeycloakRealm, KeycloakRole, KeycloakStore,
-    MapperContainer, MapperWrite, RoleClaims, RoleHolder, ServiceAccount, TokenConfiguration,
+    MapperContainer, MapperWrite, RoleClaims, RoleHolder, ScopeMappings, ServiceAccount,
+    TokenConfiguration,
 };
 use hekatekey_identity::protocol_mapper::{ProtocolMapper, Subject};
 use serde_json::Value;
@@ -16,7 +17,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
-    keycloak_admin_store, keycloak_mapper_store, keycloak_service_account_store, keycloak_store,
+    keycloak_admin_store, keycloak_mapper_store, keycloak_scope_mapping_store,
+    keycloak_service_account_store, keycloak_store,
 };
 
 /// The Keycloak-compatible surface's storage.
@@ -281,6 +283,24 @@ impl KeycloakStore for PgKeycloakStore {
         mappers: &[ProtocolMapper],
     ) -> Result<(), Error> {
         keycloak_mapper_store::replace(&self.pool, org_id, container, mappers).await
+    }
+
+    async fn scope_mappings(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+    ) -> Result<ScopeMappings, Error> {
+        keycloak_scope_mapping_store::of(&self.pool, org_id, container).await
+    }
+
+    async fn change_scope_mappings(
+        &self,
+        org_id: Uuid,
+        container: &MapperContainer,
+        mappings: &ScopeMappings,
+        add: bool,
+    ) -> Result<(), Error> {
+        keycloak_scope_mapping_store::change(&self.pool, org_id, container, mappings, add).await
     }
 
     async fn token_configuration(
