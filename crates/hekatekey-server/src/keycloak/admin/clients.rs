@@ -26,6 +26,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use std::collections::HashMap;
 
+use crate::oauth::resources::ClientPolicy;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_client::{
     apply_attributes, attributes_of, post_logout_uris, set_grant, PKCE_METHOD,
@@ -179,6 +180,13 @@ fn origins(value: &Value) -> Result<Vec<String>, String> {
     Ok(origins)
 }
 
+/// The algorithms responses to a client are signed with.
+const RESPONSE_ALGORITHMS: [&str; 3] = [
+    "id_token_signed_response_alg",
+    "userinfo_signed_response_alg",
+    "authorization_signed_response_alg",
+];
+
 fn authenticator(method: TokenEndpointAuthMethod) -> &'static str {
     match method {
         TokenEndpointAuthMethod::PrivateKeyJwt => "client-jwt",
@@ -307,18 +315,55 @@ struct Parts {
 
 impl Parts {
     /// A client before its first representation: no consent page and no
-    /// demand for PKCE until asked for, as in Keycloak.
-    fn new() -> Self {
+    /// demand for PKCE until asked for, as in Keycloak. Under a FAPI profile
+    /// the user consents to each request.
+    fn new(fapi: bool) -> Self {
         Parts {
             metadata: Map::new(),
             extras: Map::new(),
             policy: StoredClientPolicy {
-                first_party: true,
+                first_party: !fapi,
                 require_pkce: false,
                 ..StoredClientPolicy::default()
             },
         }
     }
+}
+
+/// The strictest FAPI profile of the organization and the client.
+fn fapi_profile(
+    settings: &crate::settings::EffectiveSettings,
+    policy: &StoredClientPolicy,
+) -> crate::fapi::FapiProfile {
+    settings.fapi_profile.max(
+        ClientPolicy::from(policy.clone())
+            .fapi_profile
+            .unwrap_or_default(),
+    )
+}
+
+/// Whether `admin` may change a client's policy from `current` to `wanted`,
+/// and whether that policy holds together.
+fn check_policy(
+    admin: &Admin,
+    current: &StoredClientPolicy,
+    wanted: &StoredClientPolicy,
+    fapi: bool,
+) -> KcResult<()> {
+    if wanted == current {
+        return Ok(());
+    }
+    // Members of other organizations use a client open to all: its policy is
+    // the platform's. So is skipping the consent FAPI asks for each time.
+    let skips_consent = fapi && wanted.first_party && !current.first_party;
+    if !admin.operator && (current.all_organizations || skips_consent) {
+        return Err(KcError::forbidden());
+    }
+    let problems = ClientPolicy::from(wanted.clone()).problems();
+    if !problems.is_empty() {
+        return Err(KcError::bad_request(problems.join("; ")));
+    }
+    Ok(())
 }
 
 /// The client a representation asks for, over `base` (the current one on an
@@ -401,43 +446,47 @@ fn apply(body: &Map<String, Value>, base: Parts) -> KcResult<Parts> {
     if let Some(uris) = body.get("redirectUris") {
         metadata.insert("redirect_uris".into(), uris.clone());
     }
-    if !standard {
-        metadata.remove("redirect_uris");
-    }
-    let public = flag(body, "publicClient");
     let kind = body.get("clientAuthenticatorType").and_then(Value::as_str);
     let current_method = metadata
         .get("token_endpoint_auth_method")
         .and_then(Value::as_str)
         .unwrap_or("client_secret_basic")
         .to_string();
-    let method = match (public, kind) {
-        (Some(true), _) => "none".to_string(),
+    let was_public = current_method == "none";
+    let public = flag(body, "publicClient").unwrap_or(was_public);
+    // The authenticator of a public client says nothing: Keycloak shows one
+    // all the same, and it comes back in an update.
+    let method = match kind {
+        _ if public => "none".to_string(),
         // The same authenticator: basic or post, and the kind of
         // certificate, stay as they are.
-        (_, Some(kind))
+        Some(kind)
             if TokenEndpointAuthMethod::parse(&current_method).is_some_and(|m| {
                 m != TokenEndpointAuthMethod::None && authenticator(m) == kind
             }) =>
         {
             current_method
         }
-        (_, Some("client-jwt")) => "private_key_jwt".to_string(),
-        (_, Some("client-secret-jwt")) => "client_secret_jwt".to_string(),
-        (_, Some("client-x509")) => "tls_client_auth".to_string(),
-        (_, Some("client-secret")) => "client_secret_basic".to_string(),
-        (Some(false), None) if current_method == "none" => "client_secret_basic".to_string(),
-        _ => current_method,
+        Some("client-jwt") => "private_key_jwt".to_string(),
+        Some("client-secret-jwt") => "client_secret_jwt".to_string(),
+        Some("client-x509") => "tls_client_auth".to_string(),
+        Some("client-secret") => "client_secret_basic".to_string(),
+        Some(other) => {
+            return Err(KcError::bad_request(format!(
+                "clientAuthenticatorType: {other:?} is not supported"
+            )))
+        }
+        None if was_public => "client_secret_basic".to_string(),
+        None => current_method,
     };
-    if method == "none" && service {
+    if public && service {
         return Err(KcError::bad_request(
             "a public client cannot have service accounts enabled",
         ));
     }
-    let public = method == "none";
     metadata.insert("token_endpoint_auth_method".into(), method.into());
 
-    // Keycloak's attributes are strings; a null removes one.
+    // Keycloak's attributes are strings; a null or an empty one is removed.
     for (name, value) in body
         .get("attributes")
         .and_then(Value::as_object)
@@ -446,6 +495,7 @@ fn apply(body: &Map<String, Value>, base: Parts) -> KcResult<Parts> {
     {
         match value {
             Value::Null => attributes.remove(name),
+            Value::String(s) if s.trim().is_empty() => attributes.remove(name),
             Value::String(s) => attributes.insert(name.clone(), Value::String(s.clone())),
             other => attributes.insert(name.clone(), Value::String(other.to_string())),
         };
@@ -458,7 +508,14 @@ fn apply(body: &Map<String, Value>, base: Parts) -> KcResult<Parts> {
         ));
     }
 
-    policy.require_pkce = public || attributes.get(PKCE_METHOD) == Some(&json!("S256"));
+    let pkce_given = body
+        .get("attributes")
+        .and_then(Value::as_object)
+        .is_some_and(|a| a.contains_key(PKCE_METHOD));
+    // A client that becomes confidential keeps PKCE unless told otherwise.
+    policy.require_pkce = public
+        || attributes.get(PKCE_METHOD) == Some(&json!("S256"))
+        || (was_public && policy.require_pkce && !pkce_given);
     if let Some(required) = flag(body, "consentRequired") {
         policy.first_party = !required;
     }
@@ -585,12 +642,23 @@ pub(super) async fn create(
     {
         return Err(exists());
     }
+    let settings = state.org_settings(realm.org_id).await?;
     let Parts {
         metadata: wanted,
         extras,
         policy,
-    } = apply(&body, Parts::new())?;
-    let settings = state.org_settings(realm.org_id).await?;
+    } = {
+        let base = Parts::new(settings.fapi_profile.is_fapi());
+        let before = base.policy.clone();
+        let parts = apply(&body, base)?;
+        check_policy(
+            &admin,
+            &before,
+            &parts.policy,
+            settings.fapi_profile.is_fapi(),
+        )?;
+        parts
+    };
     let metadata = prepare_metadata(&state, &settings, &wanted)
         .await
         .map_err(|reply| KcError::raw(reply.into_response()))?;
@@ -634,21 +702,28 @@ pub(super) async fn create(
             409 => exists(),
             _ => KcError::internal("creating a client", e),
         })?;
-    if !state
-        .keycloak()
-        .set_keycloak_client_id(realm.org_id, &keycloak_id, &client.client_id)
-        .await?
-    {
-        // Created concurrently under the same clientId.
-        state.oauth.store.delete(&client.client_id).await?;
-        return Err(exists());
+    let finished = async {
+        if !state
+            .keycloak()
+            .set_keycloak_client_id(realm.org_id, &keycloak_id, &client.client_id)
+            .await?
+        {
+            // Created concurrently under the same clientId.
+            return Err(exists());
+        }
+        state
+            .provider
+            .oidc
+            .set_client_policy(&client.client_id, &policy, actor(&admin))
+            .await?;
+        store_extras(&state, &client.client_id, extras).await
     }
-    state
-        .provider
-        .oidc
-        .set_client_policy(&client.client_id, &policy, actor(&admin))
-        .await?;
-    store_extras(&state, &client.client_id, extras).await?;
+    .await;
+    if let Err(e) = finished {
+        // Half a client must not stay behind.
+        state.oauth.store.delete(&client.client_id).await?;
+        return Err(e);
+    }
     audit(
         &state,
         AuditEventType::ClientCreated,
@@ -701,12 +776,31 @@ pub(super) async fn update(
             policy: current_policy.clone(),
         },
     )?;
-    // Members of other organizations use this client: its policy is the
-    // platform's.
-    if current_policy.all_organizations && policy != current_policy && !admin.operator {
-        return Err(KcError::forbidden());
+    let mut settings = (*state.org_settings(realm.org_id).await?).clone();
+    settings.fapi_profile = fapi_profile(&settings, &current_policy);
+    check_policy(
+        &admin,
+        &current_policy,
+        &policy,
+        settings.fapi_profile.is_fapi(),
+    )?;
+    let mut wanted = wanted;
+    if settings.fapi_profile.is_fapi() {
+        // Registered before the profile applied: responses are signed with
+        // one FAPI allows (`fapi_signing_algorithm`), so it is not kept.
+        let before = client.metadata.to_json();
+        for member in RESPONSE_ALGORITHMS {
+            let kept = wanted
+                .get(member)
+                .filter(|alg| before.get(member) == Some(alg));
+            if kept
+                .and_then(Value::as_str)
+                .is_some_and(|alg| !crate::fapi::is_fapi_algorithm_name(alg))
+            {
+                wanted.remove(member);
+            }
+        }
     }
-    let settings = state.org_settings(realm.org_id).await?;
     let metadata = prepare_metadata(&state, &settings, &wanted)
         .await
         .map_err(|reply| KcError::raw(reply.into_response()))?;
@@ -715,7 +809,15 @@ pub(super) async fn update(
         .get("secret")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && !s.starts_with("**"));
-    if wants_secret && (!client.has_secret || given.is_some()) {
+    // A signed-JWT check reads the secret itself, which a client made
+    // elsewhere may have only as a hash.
+    let unreadable = metadata.auth_method() == TokenEndpointAuthMethod::ClientSecretJwt
+        && given.is_none()
+        && current_secret(&state, &client)
+            .await
+            .map_err(|reply| KcError::raw(reply.into_response()))?
+            .is_none();
+    if wants_secret && (!client.has_secret || given.is_some() || unreadable) {
         let plaintext = given
             .map(str::to_string)
             .unwrap_or_else(generate_client_secret);
@@ -729,12 +831,6 @@ pub(super) async fn update(
         if !same {
             set_secret(&state, &client.client_id, &settings, plaintext).await?;
         }
-    } else if !wants_secret && client.has_secret {
-        state
-            .oauth
-            .store
-            .set_secret(&client.client_id, None, None)
-            .await?;
     }
     state
         .oauth
@@ -749,6 +845,14 @@ pub(super) async fn update(
             .await?;
     }
     store_extras(&state, &client.client_id, extras).await?;
+    // Last: the client no longer authenticates with it.
+    if !wants_secret && client.has_secret {
+        state
+            .oauth
+            .store
+            .set_secret(&client.client_id, None, None)
+            .await?;
+    }
     audit(
         &state,
         AuditEventType::ClientUpdated,

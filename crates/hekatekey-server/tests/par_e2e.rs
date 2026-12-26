@@ -290,10 +290,7 @@ async fn pushed_requests_are_validated_like_authorization_requests() {
             "invalid_request",
         ),
         (base.clone().set("scope", "openid bogus"), "invalid_scope"),
-        (
-            base.clone().remove("code_challenge").remove("nonce"),
-            "invalid_request",
-        ),
+        (base.clone().remove("code_challenge"), "invalid_request"),
         (
             base.clone().set("code_challenge_method", "plain"),
             "invalid_request",

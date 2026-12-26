@@ -5,7 +5,8 @@
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
 use hekatekey_server::testing::oidc::{
-    decode_jwt, make_operator, set_policy, signup, Authorize, Browser, Landing, User, PASSWORD,
+    decode_jwt, make_operator, register, set_policy, signup, web_client, Authorize, Browser,
+    Landing, User, PASSWORD,
 };
 use hekatekey_server::testing::scim::{send, Resp};
 use hekatekey_server::testing::{isolated_pool, spawn, App, TestDb};
@@ -25,11 +26,15 @@ struct Realm {
 
 impl Realm {
     async fn new(label: &str) -> Option<Self> {
+        Self::with(label, json!({ "deviceAuthorization": { "enabled": true } })).await
+    }
+
+    async fn with(label: &str, settings: Value) -> Option<Self> {
         let Some((pool, db)) = isolated_pool(label).await else {
             eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
             return None;
         };
-        let app = spawn(&pool, json!({ "deviceAuthorization": { "enabled": true } })).await;
+        let app = spawn(&pool, settings).await;
         let owner = signup(&app, "owner@example.com", "Acme").await;
         let slug = send(
             owner
@@ -329,5 +334,153 @@ async fn a_setting_that_cannot_be_honoured_is_refused() {
         .await;
     assert_eq!(denied.status, 403, "{}", denied.text);
     realm.put(&path, json!({ "name": "Shared" })).await;
+    realm.db.cleanup().await;
+}
+
+/// The `id` of the client the Admin API lists as `client_id`.
+async fn path_of(realm: &Realm, client_id: &str) -> String {
+    let list = realm.get(CLIENTS).await;
+    let found = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["clientId"] == client_id)
+        .unwrap_or_else(|| panic!("{client_id} in {list}"));
+    format!("{CLIENTS}/{}", found["id"].as_str().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_made_elsewhere_survives_a_round_trip_and_a_change_of_method() {
+    let Some(realm) = Realm::new("kc_client_native").await else {
+        return;
+    };
+    let mut metadata = web_client(REDIRECT);
+    metadata["frontchannel_logout_uri"] = json!("https://app.example.test/fc");
+    let (native, _) = register(&realm.app, &realm.owner, metadata).await;
+    let path = path_of(&realm, &native).await;
+    let shown = realm.get(&path).await;
+    realm.put(&path, shown.clone()).await;
+    assert_eq!(realm.get(&path).await, shown);
+
+    // Only a hash of its secret is kept: signed JWTs need one that is read.
+    let secret = format!("{path}/client-secret");
+    assert_eq!(realm.get(&secret).await.get("value"), None);
+    realm
+        .put(
+            &path,
+            json!({ "clientAuthenticatorType": "client-secret-jwt" }),
+        )
+        .await;
+    assert!(realm.get(&secret).await["value"].is_string());
+
+    let refused = realm
+        .call(
+            "PUT",
+            &path,
+            json!({ "clientAuthenticatorType": "client-scret" }),
+        )
+        .await;
+    assert_eq!(refused.status, 400, "{}", refused.text);
+    realm.db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn public_and_confidential_change_only_when_asked() {
+    let Some(realm) = Realm::new("kc_client_public").await else {
+        return;
+    };
+    let path = realm
+        .client(json!({ "clientId": "spa", "publicClient": true, "redirectUris": [REDIRECT] }))
+        .await;
+    realm
+        .put(&path, json!({ "clientAuthenticatorType": "client-secret" }))
+        .await;
+    assert_eq!(realm.get(&path).await["publicClient"], true);
+
+    // Confidential from now on, and PKCE stays until it is taken away.
+    realm.put(&path, json!({ "publicClient": false })).await;
+    let shown = realm.get(&path).await;
+    assert_eq!(shown["publicClient"], false);
+    assert_eq!(shown["attributes"]["pkce.code.challenge.method"], "S256");
+    let (landing, _) = realm.sign_in("spa", false).await;
+    assert!(landing.param("code").is_none(), "{landing:?}");
+    realm
+        .put(
+            &path,
+            json!({ "attributes": { "pkce.code.challenge.method": "" } }),
+        )
+        .await;
+    let (landing, _) = realm.sign_in("spa", false).await;
+    assert!(landing.param("code").is_some(), "{landing:?}");
+
+    realm.put(&path, json!({ "publicClient": true })).await;
+    let (landing, _) = realm.sign_in("spa", false).await;
+    assert!(landing.param("code").is_none(), "{landing:?}");
+    realm.db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_platform_keeps_what_it_decided_for_a_client() {
+    let Some(realm) = Realm::new("kc_client_platform").await else {
+        return;
+    };
+    let operator = signup(&realm.app, "ops@example.com", "Platform").await;
+    make_operator(&realm.app, &operator).await;
+    let mut metadata = web_client(REDIRECT);
+    metadata["token_endpoint_auth_method"] = json!("private_key_jwt");
+    metadata["jwks_uri"] = json!("https://app.example.test/jwks");
+    let (strict, _) = register(&realm.app, &realm.owner, metadata).await;
+    set_policy(
+        &realm.app,
+        &operator,
+        &strict,
+        json!({ "fapiProfile": "fapi2-security" }),
+    )
+    .await;
+    let path = path_of(&realm, &strict).await;
+    for (change, status) in [
+        (json!({ "consentRequired": false }), 403),
+        (json!({ "publicClient": true }), 400),
+        (json!({ "clientAuthenticatorType": "client-secret" }), 400),
+        (json!({ "name": "Strict" }), 204),
+    ] {
+        let answer = realm.call("PUT", &path, change.clone()).await;
+        assert_eq!(answer.status, status, "{change}: {}", answer.text);
+    }
+
+    // A client that renders its own sign-in is a first-party one.
+    let (own, _) = register(&realm.app, &realm.owner, web_client(REDIRECT)).await;
+    set_policy(
+        &realm.app,
+        &operator,
+        &own,
+        json!({ "firstParty": true, "headlessLoginUri": "https://app.example.test/login" }),
+    )
+    .await;
+    let path = path_of(&realm, &own).await;
+    let refused = realm
+        .call("PUT", &path, json!({ "consentRequired": true }))
+        .await;
+    assert_eq!(refused.status, 400, "{}", refused.text);
+    realm.db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_of_a_fapi_realm_asks_for_consent() {
+    let settings = json!({ "fapiProfile": "fapi2-security" });
+    let Some(realm) = Realm::with("kc_client_fapi", settings).await else {
+        return;
+    };
+    let body = json!({
+        "clientId": "bank", "redirectUris": [REDIRECT],
+        "clientAuthenticatorType": "client-jwt",
+        "attributes": { "jwks.url": "https://app.example.test/jwks" }
+    });
+    let mut silent = body.clone();
+    silent["consentRequired"] = json!(false);
+    let refused = realm.call("POST", CLIENTS, silent).await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    let path = realm.client(body).await;
+    assert_eq!(realm.get(&path).await["consentRequired"], true);
     realm.db.cleanup().await;
 }

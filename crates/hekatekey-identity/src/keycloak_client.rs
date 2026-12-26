@@ -205,6 +205,12 @@ pub fn attributes_of(metadata: &Map<String, Value>) -> Map<String, Value> {
             set(name, if value { "true" } else { "false" });
         }
     }
+    // Absent means false here and true in Keycloak: say it.
+    if metadata.contains_key("frontchannel_logout_uri")
+        && !metadata.contains_key("frontchannel_logout_session_required")
+    {
+        set(FRONTCHANNEL_LOGOUT_SESSION, "false");
+    }
     for (name, member) in LISTS {
         let list = strings(metadata.get(*member));
         if !list.is_empty() {

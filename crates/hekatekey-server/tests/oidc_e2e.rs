@@ -304,11 +304,10 @@ async fn pkce_is_required_and_only_s256_is_accepted() {
         Authorize::new(&public, loopback).remove("code_challenge_method"),
         Authorize::new(&public, loopback).set("code_challenge", "too-short"),
         Authorize::new(&public, loopback).remove("code_challenge"),
-        // A confidential client without PKCE needs the OIDC nonce.
+        // Nor does a confidential one, unless its policy says so.
         Authorize::new(&confidential, REDIRECT)
             .remove("code_challenge")
-            .remove("code_challenge_method")
-            .remove("nonce"),
+            .remove("code_challenge_method"),
         Authorize::new(&confidential, REDIRECT)
             .remove("code_challenge")
             .remove("code_challenge_method")
@@ -323,7 +322,26 @@ async fn pkce_is_required_and_only_s256_is_accepted() {
             request.params
         );
     }
-    // The OAuth 2.1 §7.5.1.1 exception: confidential + openid + nonce.
+    // `requirePkce: false`: OpenID Connect requests only.
+    let operator = signup(&app, "ops@example.com", "Platform").await;
+    make_operator(&app, &operator).await;
+    set_policy(
+        &app,
+        &operator,
+        &confidential,
+        json!({ "requirePkce": false }),
+    )
+    .await;
+    let landing = browser
+        .open(
+            &Authorize::new(&confidential, REDIRECT)
+                .remove("code_challenge")
+                .remove("code_challenge_method")
+                .set("scope", "profile")
+                .url(&app.base),
+        )
+        .await;
+    assert_eq!(landing.param("error").as_deref(), Some("invalid_request"));
     let landing = browser
         .open(
             &Authorize::new(&confidential, REDIRECT)
@@ -440,6 +458,9 @@ async fn codes_are_single_use_short_lived_and_bound_to_client_redirect_and_verif
         assert_eq!(body["error"], "invalid_grant", "{body}");
     }
     // A verifier for a code issued without PKCE is refused too.
+    let operator = signup(&app, "ops@example.com", "Platform").await;
+    make_operator(&app, &operator).await;
+    set_policy(&app, &operator, &client_id, json!({ "requirePkce": false })).await;
     let no_pkce = Authorize::new(&client_id, REDIRECT)
         .remove("code_challenge")
         .remove("code_challenge_method");
