@@ -29,7 +29,9 @@ use std::collections::HashMap;
 
 use crate::oauth::resources::ClientPolicy;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, AdminRole};
+use hekatekey_identity::keycloak_admin_roles::{
+    broker_client_id, realm_management_client_id, AdminRole, BROKER,
+};
 use hekatekey_identity::keycloak_import::hekatekey_client_id;
 use hekatekey_identity::keycloak_realm;
 use hekatekey_identity::keycloak_representation::client::{
@@ -56,22 +58,30 @@ use crate::clients::registration::{audit, current_secret, issue_given_secret, pr
 use crate::saml::sign_in::client_id as saml_client_id;
 use crate::{HekatekeyState, Principal};
 
-/// The organization's clients, `realm-management` among them.
+/// The organization's clients, the built-in ones among them.
 pub(super) async fn org_clients(
     state: &HekatekeyState,
     realm: &Realm,
 ) -> KcResult<Vec<OAuthClient>> {
-    let clients = state.oauth.store.list(realm.org_id).await?;
-    let built_in = realm_management_client_id(realm.org_id);
-    if clients.iter().any(|c| c.client_id == built_in) {
+    let org_id = realm.org_id;
+    let clients = state.oauth.store.list(org_id).await?;
+    let missing = |id: String| !clients.iter().any(|c| c.client_id == id);
+    let management = missing(realm_management_client_id(org_id));
+    let broker = missing(broker_client_id(org_id))
+        // A client an administrator made may have the name.
+        && state.keycloak().hekatekey_client_id(org_id, BROKER).await?.is_none();
+    if management {
+        let seeded = state.keycloak().seed_realm_management(org_id).await;
+        seeded.map_err(db("creating the realm-management client"))?;
+    }
+    if broker {
+        let seeded = state.keycloak().seed_broker(org_id).await;
+        seeded.map_err(db("creating the broker client"))?;
+    }
+    if !(management || broker) {
         return Ok(clients);
     }
-    state
-        .keycloak()
-        .seed_realm_management(realm.org_id)
-        .await
-        .map_err(db("creating the realm-management client"))?;
-    Ok(state.oauth.store.list(realm.org_id).await?)
+    Ok(state.oauth.store.list(org_id).await?)
 }
 
 /// Hekatekey client id to Keycloak `clientId`, for the realm's clients of
@@ -413,6 +423,7 @@ pub(super) async fn create(
     } else {
         None
     };
+    service_accounts::check_name(&keycloak_id)?;
     service_accounts::check(&state, &realm, &keycloak_id, &metadata).await?;
     let client = state
         .oauth
@@ -554,6 +565,8 @@ pub(super) async fn update(
     )
     .await
     .map_err(|reply| KcError::raw(reply.into_response()))?;
+    // Before anything is written.
+    service_accounts::check(&state, &realm, ids.of(&client.client_id), &metadata).await?;
     let wants_secret = metadata.auth_method().uses_secret();
     let given = body
         .get("secret")
@@ -582,7 +595,6 @@ pub(super) async fn update(
             set_secret(&state, &client.client_id, &settings, plaintext).await?;
         }
     }
-    service_accounts::check(&state, &realm, ids.of(&client.client_id), &metadata).await?;
     let updated = state
         .oauth
         .store

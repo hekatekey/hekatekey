@@ -181,6 +181,11 @@ import never takes an email away.
   settings (an export masks the password: write the realm's `smtpServer` with
   the Admin API, see [Mail](configuration.md#mail-of-an-organization)), user required actions and linked
   identity-provider accounts.
+  When you create the [identity providers](configuration.md#identity-providers)
+  again: X needs OAuth 2.0 credentials, `private_key_jwt` is not offered, a
+  GitHub Enterprise Server or a GitLab of your own needs `confirmsEmails` for
+  its emails to link accounts, and applications that read stored tokens must be
+  named in `tokenReaders`.
 - Deployment-wide settings, unless `--apply-global-settings`.
 - Keycloak's `defaultSignatureAlgorithm` when set to an algorithm Hekatekey
   does not sign with (such as `RS512` or `ES384`); supported values (`RS256`,
@@ -241,8 +246,8 @@ TOTP enrollment is kept. Masked secrets are not regenerated on a re-run.
 
 Roles follow `--map-role` on each run. When no role
 of the realm makes an owner, the owners the organization already has stay
-owners, and the report says so. A run that disables all of them is refused and
-changes nothing.
+owners, also when they are suspended or disabled, and the report says so. A run
+that disables all of them is refused and changes nothing.
 
 ## Passwords
 

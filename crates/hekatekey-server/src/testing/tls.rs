@@ -14,6 +14,7 @@ use hekatekey_identity::ssrf::PrivateHosts;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Notify;
 
 /// One canned response.
 #[derive(Clone, Debug)]
@@ -22,6 +23,8 @@ pub struct Route {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub delay: Duration,
+    /// Answer only when told to.
+    pub hold: Option<Arc<Notify>>,
 }
 
 impl Route {
@@ -31,6 +34,7 @@ impl Route {
             headers: vec![("content-type".into(), "application/json".into())],
             body: value.to_string().into_bytes(),
             delay: Duration::ZERO,
+            hold: None,
         }
     }
 
@@ -41,6 +45,7 @@ impl Route {
             headers: vec![("content-type".into(), content_type.into())],
             body: body.as_bytes().to_vec(),
             delay: Duration::ZERO,
+            hold: None,
         }
     }
 
@@ -188,6 +193,9 @@ impl TestHttps {
                     ));
                     if !route.delay.is_zero() {
                         tokio::time::sleep(route.delay).await;
+                    }
+                    if let Some(told) = &route.hold {
+                        told.notified().await;
                     }
                     let mut response = format!("HTTP/1.1 {} X\r\n", route.status);
                     for (name, value) in &route.headers {

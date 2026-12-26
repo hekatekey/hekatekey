@@ -163,7 +163,7 @@ fn wants_json(headers: &HeaderMap) -> bool {
     has_json(header::ACCEPT) || has_json(header::CONTENT_TYPE)
 }
 
-fn error(status: StatusCode, description: &str) -> Response {
+pub(super) fn error(status: StatusCode, description: &str) -> Response {
     let mut response = (status, Json(json!({ "error": description }))).into_response();
     if status == StatusCode::UNAUTHORIZED {
         response.headers_mut().insert(
@@ -174,12 +174,13 @@ fn error(status: StatusCode, description: &str) -> Response {
     response
 }
 
-fn account_roles(claims: &AccessTokenClaims) -> Vec<String> {
+/// The roles of client `client` the token carries.
+pub(super) fn client_roles(claims: &AccessTokenClaims, client: &str) -> Vec<String> {
     claims
         .extra
         .get("resource_access")
-        .and_then(|access| access.get("account"))
-        .and_then(|account| account.get("roles"))
+        .and_then(|access| access.get(client))
+        .and_then(|client| client.get("roles"))
         .and_then(Value::as_array)
         .map(|roles| {
             roles
@@ -200,6 +201,35 @@ async fn authenticate(
     tail: &str,
     parts: &axum::http::request::Parts,
 ) -> Result<AccountUser, Response> {
+    let signed_in = signed_in(state, realm, &format!("/account{tail}"), parts).await?;
+    if !signed_in.claims.aud.contains("account") {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "Token is not authorized for the account service",
+        ));
+    }
+    Ok(AccountUser {
+        user_id: signed_in.user_id,
+        session_id: signed_in.session_id,
+        roles: client_roles(&signed_in.claims, "account"),
+    })
+}
+
+/// Whose access token of the realm a request brings.
+pub(super) struct SignedIn {
+    pub user_id: Uuid,
+    session_id: Uuid,
+    pub claims: AccessTokenClaims,
+}
+
+/// The user a request at `path` of the realm acts for, by an access token of
+/// theirs and of nobody acting for them.
+pub(super) async fn signed_in(
+    state: &HekatekeyState,
+    realm: &Realm,
+    path: &str,
+    parts: &axum::http::request::Parts,
+) -> Result<SignedIn, Response> {
     let Some((scheme, token)) = parts
         .headers
         .get(header::AUTHORIZATION)
@@ -226,10 +256,9 @@ async fn authenticate(
     let certificate = crate::mtls::presented_certificate(state, &parts.extensions, &parts.headers)
         .await
         .map_err(IntoResponse::into_response)?;
-    let dpop_path = format!("/account{tail}");
     let dpop = scheme.eq_ignore_ascii_case("dpop").then_some((
         parts.method.as_str(),
-        dpop_path.as_str(),
+        path,
         &parts.headers,
     ));
     let resolved =
@@ -260,16 +289,10 @@ async fn authenticate(
             "Delegated or agent tokens are not allowed to access this service",
         ));
     }
-    if !resolved.claims.aud.contains("account") {
-        return Err(error(
-            StatusCode::FORBIDDEN,
-            "Token is not authorized for the account service",
-        ));
-    }
-    Ok(AccountUser {
+    Ok(SignedIn {
         user_id,
         session_id,
-        roles: account_roles(&resolved.claims),
+        claims: resolved.claims,
     })
 }
 

@@ -1,14 +1,15 @@
 //! The scenarios of the storage contract whose stores exist here. It becomes
 //! `identity_contract!` with the last one.
 
-mod support;
-
 use std::sync::Arc;
 
+use crate::support::{migrated, TestDb};
 use hekatekey_identity::mfa::MfaStore;
 use hekatekey_mongodb::store::*;
+use hekatekey_storage_contract::configuration::ConfigurationStores;
+use hekatekey_storage_contract::installation::InstallationStores;
+use hekatekey_storage_contract::pages::PagesStores;
 use hekatekey_storage_contract::Stores;
-use support::{migrated, TestDb};
 
 struct Guard(TestDb);
 
@@ -18,14 +19,18 @@ impl Guard {
     }
 }
 
+/// What is missing here has no database behind it: a scenario that uses it
+/// fails.
+fn nowhere() -> sqlx::PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(100))
+        .connect_lazy("postgres://127.0.0.1:1/none")
+        .expect("pool")
+}
+
 async fn open() -> Option<(Stores, Guard)> {
     let test = migrated().await?;
     let db = || test.db.clone();
-    // What is missing has no database behind it: a scenario that uses it fails.
-    let nowhere = sqlx::postgres::PgPoolOptions::new()
-        .acquire_timeout(std::time::Duration::from_millis(100))
-        .connect_lazy("postgres://127.0.0.1:1/none")
-        .expect("pool");
     let mfa = Arc::new(MongoMfaStore::new(db()));
     mfa.install_seed_key(&[7; 32]);
     let stores = Stores {
@@ -44,7 +49,12 @@ async fn open() -> Option<(Stores, Guard)> {
         oauth_clients: Arc::new(MongoOAuthClientStore::new(db())),
         agents: Arc::new(MongoAgentStore::new(db())),
         initial_access_tokens: Arc::new(MongoInitialAccessTokenStore::new(db())),
-        ..hekatekey_postgres::storage(nowhere).into()
+        signing_keys: Arc::new(MongoSigningKeyStore::new(db())),
+        authorization: Arc::new(MongoAuthorizationStore::new(db())),
+        pushed_requests: Arc::new(MongoPushedRequestStore::new(db())),
+        device: Arc::new(MongoDeviceAuthorizationStore::new(db())),
+        backchannel: Arc::new(MongoBackchannelStore::new(db())),
+        ..hekatekey_postgres::storage(nowhere()).into()
     };
     Some((stores, Guard(test)))
 }
@@ -99,4 +109,53 @@ hekatekey_storage_contract::contract_tests! { open;
     clients::abandoned_registrations_are_swept,
     clients::initial_access_tokens_are_counted_atomically,
     clients::agents_are_disabled_once_and_go_with_their_client,
+    tokens::signing_keys_rotate_and_retire,
+    tokens::a_signing_key_is_published_before_it_signs,
+    grants::a_pushed_request_is_used_once,
+    grants::an_authorization_code_is_redeemed_once,
+    grants::a_code_and_its_replay_never_miss_each_other,
+    grants::consent_accumulates_scopes_until_it_is_revoked,
+    grants::an_organizations_resource_wins_over_a_global_one,
+    grants::a_device_is_approved_and_its_grant_used_once,
+    grants::polling_a_device_too_fast_slows_it_down,
+    grants::a_backchannel_request_is_decided_by_its_user,
+    grants::backchannel_deliveries_are_leased_retried_and_completed,
 }
+
+async fn open_configuration() -> Option<(ConfigurationStores, Guard)> {
+    let test = migrated().await?;
+    let stores = ConfigurationStores {
+        orgs: Arc::new(MongoOrganizationStore::new(test.db.clone())),
+        oidc: hekatekey_postgres::storage(nowhere()).oidc,
+        settings: Arc::new(MongoSettingsStore::new(test.db.clone())),
+    };
+    Some((stores, Guard(test)))
+}
+
+hekatekey_storage_contract::contract_tests! { open_configuration;
+    configuration::settings_are_replaced_only_at_the_version_that_was_read,
+    configuration::a_custom_domain_is_of_one_organization,
+    configuration::of_writes_at_once_one_has_the_custom_domain,
+}
+
+async fn open_installation() -> Option<(InstallationStores, Guard)> {
+    let test = migrated().await?;
+    let db = || test.db.clone();
+    let stores = InstallationStores {
+        installer: Arc::new(MongoInstaller::new(db())),
+        seal: Arc::new(MongoSealStore::new(db())),
+        settings: Arc::new(MongoSettingsStore::new(db())),
+        orgs: Arc::new(MongoOrganizationStore::new(db())),
+        credentials: Arc::new(MongoCredentialStore::new(db())),
+    };
+    Some((stores, Guard(test)))
+}
+
+async fn open_pages() -> Option<(PagesStores, Guard)> {
+    let test = migrated().await?;
+    let ui = Arc::new(MongoUiStore::new(test.db.clone()));
+    Some((PagesStores { ui }, Guard(test)))
+}
+
+hekatekey_storage_contract::installation_contract!(open_installation);
+hekatekey_storage_contract::pages_contract!(open_pages);

@@ -511,6 +511,29 @@ async fn a_re_import_never_takes_the_last_owner() {
         assert_eq!(written().await, as_it_was);
     }
 
+    // Owners who cannot act stay too: nobody else would be one.
+    let memberships = "SELECT string_agg(concat(user_id, role), '|' ORDER BY user_id) \
+                       FROM hekatekey_memberships";
+    let roles = async || -> String {
+        let all = sqlx::query_scalar(memberships).fetch_one(&pool).await;
+        all.unwrap()
+    };
+    let as_they_were = roles().await;
+    sqlx::query("UPDATE hekatekey_memberships SET suspended_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let kept = import(&pool, &plan(options()), &policy, &run).await;
+    let findings = kept.unwrap().findings;
+    assert!(findings.iter().any(said));
+    let none = |f: &Finding| f.message.contains("none of them can act");
+    assert!(findings.iter().any(none));
+    assert_eq!(roles().await, as_they_were);
+    sqlx::query("UPDATE hekatekey_memberships SET suspended_at = NULL")
+        .execute(&pool)
+        .await
+        .unwrap();
+
     // With another owner, the import does as its map says.
     let orgs = PgOrganizationStore::new(pool.clone());
     let another = orgs.upsert_user(Uuid::now_v7(), Some("another@example.com"), None);

@@ -34,14 +34,18 @@ use hekatekey_identity::storage::{
 };
 
 pub mod administration;
+pub mod broker;
 pub mod clients;
 pub mod configuration;
 pub mod directories;
 pub mod grants;
 pub mod identity;
+pub mod installation;
 pub mod keycloak;
 pub mod login_hardening;
+pub mod logout;
 pub mod member_names;
+pub mod pages;
 pub mod password_reset;
 pub mod provision;
 pub mod saml;
@@ -286,6 +290,7 @@ macro_rules! keycloak_contract {
             keycloak::a_service_account_holds_roles_and_groups,
             keycloak::what_a_realm_links_is_all_its_own,
             keycloak::a_realm_gets_its_admin_roles_once,
+            keycloak::a_realm_gets_its_broker_client_once,
             keycloak::a_realm_keeps_its_mail_server_and_password_together,
         }
     };
@@ -314,6 +319,26 @@ macro_rules! saml_contract {
     };
 }
 
+/// The same for OpenID Connect and OAuth 2.0 identity providers, which a
+/// backend may not have yet: `$open` returns
+/// `Option<(BrokerStores, Guard)>`.
+#[macro_export]
+macro_rules! broker_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            broker::a_provider_keeps_its_settings,
+            broker::an_organization_has_one_default_provider,
+            broker::links_go_when_the_provider_becomes_another,
+            broker::a_token_is_kept_with_its_link,
+            broker::a_sign_in_under_way_writes_nothing_to_a_changed_provider,
+            broker::a_token_is_replaced_by_who_read_it,
+            broker::a_link_takes_a_new_subject_once,
+            broker::a_broker_link_goes_with_the_membership,
+            broker::one_refreshes_a_token_at_a_time,
+        }
+    };
+}
+
 /// [`identity_contract!`] for settings and client policies; `$open` returns
 /// [`ConfigurationStores`](configuration::ConfigurationStores).
 #[macro_export]
@@ -324,6 +349,61 @@ macro_rules! configuration_contract {
             configuration::settings_are_replaced_only_at_the_version_that_was_read,
             configuration::a_custom_domain_is_of_one_organization,
             configuration::of_writes_at_once_one_has_the_custom_domain,
+        }
+    };
+}
+
+/// [`identity_contract!`] for what `init` writes; `$open` returns
+/// [`InstallationStores`](installation::InstallationStores).
+#[macro_export]
+macro_rules! installation_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            installation::an_installation_writes_everything_once,
+            installation::a_seed_is_written_with_the_installation,
+            installation::a_failed_installation_leaves_nothing,
+            installation::storage_with_accounts_is_not_initialized,
+        }
+    };
+}
+
+/// [`identity_contract!`] for the rights `init` gives; `$open` returns
+/// [`OperatorStores`](installation::OperatorStores).
+#[macro_export]
+macro_rules! operator_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            installation::only_the_operator_administers_the_platform,
+        }
+    };
+}
+
+/// [`identity_contract!`] for OpenID Connect logout; `$open` returns
+/// [`LogoutStores`](logout::LogoutStores).
+#[macro_export]
+macro_rules! logout_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            logout::a_grant_ends_with_its_session_and_is_handled_once,
+            logout::a_logout_request_is_leased_and_retried_until_it_is_finished,
+            logout::a_lease_that_ran_out_is_given_again,
+            logout::ending_offline_access_ends_the_sessions_offline_families_only,
+            logout::a_confirmation_is_of_one_browser_and_answered_once,
+            logout::housekeeping_drops_only_what_is_finished,
+        }
+    };
+}
+
+/// [`identity_contract!`] for the hosted pages; `$open` returns
+/// [`PagesStores`](pages::PagesStores).
+#[macro_export]
+macro_rules! pages_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            pages::an_asset_is_of_one_scope,
+            pages::one_stylesheet_of_a_scope_is_active,
+            pages::one_template_of_a_page_is_active,
+            pages::the_fingerprint_follows_what_is_active,
         }
     };
 }
