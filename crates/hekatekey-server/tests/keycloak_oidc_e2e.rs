@@ -399,3 +399,36 @@ async fn a_token_of_one_realm_is_refused_under_another() {
         .as_u16();
     assert_eq!(status, 404);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_realms_introspection_shows_the_scopes_the_role_holds_now() {
+    let Some((pool, db)) = isolated_pool("kc_introspect_role").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let user = signup(&app, "ada@example.com", "acme").await;
+    let slug = user.api.put(app.url("/organizations/current/slug"));
+    let slug = slug.json(&json!({ "slug": "acme" })).send().await.unwrap();
+    assert_eq!(slug.status().as_u16(), 200);
+    let mut metadata = web_client(REDIRECT);
+    let scope = "openid reports:read reports:write";
+    metadata["scope"] = json!(scope);
+    let (client_id, secret) = register(&app, &user, metadata).await;
+    let secret = secret.unwrap();
+    let tokens = sign_in_for(&app, "acme", &user, &client_id, &secret, scope).await;
+    let url = realm_url(&app, "acme") + "/protocol/openid-connect/token/introspect";
+    for (role, scope) in [("owner", scope), ("viewer", "openid reports:read")] {
+        sqlx::query("UPDATE hekatekey_memberships SET role = $1")
+            .bind(role)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for kind in ["access_token", "refresh_token"] {
+            let form = [("token", tokens[kind].as_str().unwrap())];
+            let (status, info) = post(&url, (&client_id, &secret), &form).await;
+            assert_eq!(status, 200, "{info}");
+            assert_eq!(info["scope"], scope, "{role} {kind}: {info}");
+        }
+    }
+    db.cleanup().await;
+}

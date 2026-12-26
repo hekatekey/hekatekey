@@ -228,6 +228,26 @@ async fn an_organization_customizes_its_pages_within_the_contract() {
         !login.body.contains("Welcome to"),
         "the built-in template again"
     );
+    // One that keeps the contract with the fixture and not with this client
+    // is stored, and the built-in page is shown in its place.
+    let depends = good.replace("<form", r#"{% if client.name == "Fixture App" %}<form"#);
+    let depends = depends.replace("</form>", "</form>{% endif %}");
+    let stored = http
+        .put(app.url(&format!("{scope}/templates/login.html")))
+        .body(depends)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stored.status().as_u16(), 200);
+    let other = Browser::new(&app);
+    let login = other
+        .open(&Authorize::new(&client_id, REDIRECT).url(&app.base))
+        .await
+        .page();
+    assert!(!login.body.contains("Welcome to"));
+    let consent = other.login(&login, &owner.email, PASSWORD).await.page();
+    assert!(consent.has("button#consent-approve"));
+
     let preview = http
         .get(app.url(&format!("{scope}/preview/consent")))
         .send()

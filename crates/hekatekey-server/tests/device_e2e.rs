@@ -641,3 +641,53 @@ async fn a_device_asks_for_authorization_details_and_its_tokens_carry_them() {
     );
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn a_devices_api_scopes_are_those_the_approvers_role_holds() {
+    let Some((pool, db)) = isolated_pool("device_role_scopes").await else {
+        return;
+    };
+    let patch = json!({ "roleScopes": { "owner": [], "admin": ["reports:read"] } });
+    let app = spawn(&pool, patch).await;
+    let user = signup(&app, "ada@example.com", "Acme").await;
+    let client_id = device_client(&app, &user, json!({})).await;
+    let form = [("scope", "openid reports:read")];
+    let started = post_form(
+        &app,
+        "/oauth/device_authorization",
+        &[("client_id", client_id.as_str()), form[0]],
+        None,
+    )
+    .await
+    .2;
+    let browser = Browser::new(&app);
+    let code = started["user_code"].as_str().unwrap();
+    let consent = to_consent(&app, &browser, &user, code).await;
+    assert!(!consent.body.contains("reports:read"), "{}", consent.body);
+    browser.approve(&consent).await.page();
+    let device_code = started["device_code"].as_str().unwrap();
+    let (status, tokens) = poll(&app, &client_id, device_code).await;
+    assert_eq!(status, 200, "{tokens}");
+    assert_eq!(tokens["scope"], "openid");
+    let (_, access) = decode_jwt(tokens["access_token"].as_str().unwrap());
+    assert_eq!(access["scope"], "openid");
+    // It was never approved, so a role that holds it does not add it.
+    sqlx::query("UPDATE hekatekey_memberships SET role = 'admin'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let renewed = post_form(
+        &app,
+        "/oauth/token",
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
+            ("client_id", &client_id),
+        ],
+        None,
+    )
+    .await
+    .2;
+    assert_eq!(renewed["scope"], "openid", "{renewed}");
+    db.cleanup().await;
+}
