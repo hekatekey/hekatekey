@@ -1041,6 +1041,18 @@ fn plan_settings(
                 export.identity_providers.len()
             ),
         );
+        for provider in &export.identity_providers {
+            let text = |name: &str| provider.get(name).and_then(Value::as_str);
+            if text("providerId") == Some("twitter") {
+                report.push(
+                    Severity::Unmapped,
+                    format!("identityProvider:{}", text("alias").unwrap_or("twitter")),
+                    "Keycloak signs in to X with OAuth 1.0a and Hekatekey with OAuth 2.0: its \
+                     consumer key and secret do not work here, so create an OAuth 2.0 client \
+                     id and secret for the application at X",
+                );
+            }
+        }
     }
     if !export.smtp_server.is_empty() {
         report.push(
@@ -2387,6 +2399,25 @@ mod tests {
             .map(|f| f.message.as_str())
             .collect();
         assert!(unmapped.iter().any(|m| m.contains("implicit")));
+    }
+
+    #[test]
+    fn an_x_provider_is_named_for_its_new_credentials() {
+        let e = export(serde_json::json!({
+            "realm": "test",
+            "identityProviders": [
+                {"alias": "birds", "providerId": "twitter"},
+                {"alias": "corp", "providerId": "oidc"},
+            ]
+        }));
+        let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
+        let named: Vec<&str> = plan
+            .findings
+            .iter()
+            .map(|f| f.subject.as_str())
+            .filter(|subject| subject.starts_with("identityProvider:"))
+            .collect();
+        assert_eq!(named, ["identityProvider:birds"]);
     }
 
     #[test]

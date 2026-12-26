@@ -3469,6 +3469,92 @@
         "security": [
           {}
         ]
+      },
+      "post": {
+        "tags": [
+          "broker"
+        ],
+        "summary": "[`broker_callback`] for a provider whose answer is a form that its page\nposts (`response_mode=form_post`: Apple). The browser goes on by a\nredirect, which carries the cookies a cross-site `POST` does not.",
+        "operationId": "broker_callback_form",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "alias",
+            "in": "path",
+            "description": "Identity provider alias",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "code, state, error, user",
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "303": {
+            "description": "Signed in and redirected to target or OAuth interaction"
+          },
+          "400": {
+            "description": "Invalid/replayed state, token exchange or ID token error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Account linking or JIT provisioning refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown organization or disabled/unknown provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "The provider answers with a redirect",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
       }
     },
     "/auth/broker/{org}/{alias}/login": {
@@ -11571,7 +11657,7 @@
           },
           "providerPreset": {
             "type": "string",
-            "description": "`google`, `github`, `microsoft`, `apple`, or `generic_oidc`."
+            "description": "`google`, `github`, `microsoft`, `apple`, `facebook`, `linkedin`, `gitlab`,\n`x`, `bitbucket`, `paypal`, `openshift`, `stack_overflow`,\n`generic_oidc` or `generic_oauth2`."
           },
           "scopes": {
             "type": [
@@ -11581,6 +11667,16 @@
             "items": {
               "type": "string"
             }
+          },
+          "settings": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IdentityProviderSettings"
+              }
+            ]
           },
           "tokenEndpoint": {
             "type": [
@@ -11594,7 +11690,8 @@
               "null"
             ]
           }
-        }
+        },
+        "additionalProperties": false
       },
       "CreateInvitationRequest": {
         "type": "object",
@@ -12797,6 +12894,234 @@
           }
         }
       },
+      "IdentityProviderClaimFilter": {
+        "type": "object",
+        "description": "Only users with this claim; `value` is a regular expression for the whole\nof it.",
+        "required": [
+          "name",
+          "value"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "IdentityProviderClaimNames": {
+        "type": "object",
+        "description": "Generic OAuth 2.0: the claims, or paths (`profile.email`), that describe\nthe user.",
+        "properties": {
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "familyName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "givenName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "IdentityProviderSettings": {
+        "type": "object",
+        "description": "What sets a provider apart beyond its endpoints. A setting that the\nprovider's kind does not have is refused.",
+        "properties": {
+          "apiUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "GitHub: the address of an installation's API."
+          },
+          "baseUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "GitHub, GitLab and OpenShift: an installation's address."
+          },
+          "claimFilter": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IdentityProviderClaimFilter"
+              }
+            ]
+          },
+          "claims": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IdentityProviderClaimNames"
+              }
+            ]
+          },
+          "clientAssertionAlg": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`client_secret_jwt`: `HS256`, `HS384` or `HS512`."
+          },
+          "clientAssertionAudience": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The token endpoint when absent."
+          },
+          "clientAuth": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`client_secret_post`, `client_secret_basic`,\n`client_secret_basic_unencoded` or `client_secret_jwt`."
+          },
+          "confirmsEmails": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "GitHub and GitLab: the installation confirms its users' emails, so\nthat one it marks verified counts as such."
+          },
+          "defaultProvider": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Sign-in goes straight to this provider."
+          },
+          "grantReadToken": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Give the users this provider creates the role that reads them."
+          },
+          "hideOnLogin": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "hostedDomain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Google: Workspace domains, comma-separated, or `*` for any."
+          },
+          "keyId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "offlineAccess": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Google: ask for a refresh token."
+          },
+          "profileFields": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Facebook: more fields of the profile, comma-separated."
+          },
+          "requestKey": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stack Overflow: the application's request key."
+          },
+          "sandbox": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "PayPal."
+          },
+          "shareRefreshToken": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Those applications get the refresh token too."
+          },
+          "storeTokens": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Keep the tokens the provider issues, for applications to read."
+          },
+          "teamId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Apple: with `keyId`, the client secret is the key's `.p8` file."
+          },
+          "tenantId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Microsoft: a directory's id or domain, `common`, `organizations` or\n`consumers`."
+          },
+          "tokenReaders": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The applications that may read them, by `clientId`. None unless named."
+          }
+        },
+        "additionalProperties": false
+      },
       "IdentityProviderView": {
         "type": "object",
         "description": "An upstream Identity Provider as returned by the API — never exposes the\n`clientSecret`.",
@@ -12815,6 +13140,7 @@
           "enabled",
           "jitProvisioning",
           "linkByVerifiedEmail",
+          "settings",
           "createdAt",
           "updatedAt"
         ],
@@ -12866,13 +13192,16 @@
           },
           "providerPreset": {
             "type": "string",
-            "description": "`google`, `github`, `microsoft`, `apple`, or `generic_oidc`."
+            "description": "`google`, `github`, `microsoft`, `apple`, `facebook`, `linkedin`, `gitlab`,\n`x`, `bitbucket`, `paypal`, `openshift`, `stack_overflow`,\n`generic_oidc` or `generic_oauth2`."
           },
           "scopes": {
             "type": "array",
             "items": {
               "type": "string"
             }
+          },
+          "settings": {
+            "$ref": "#/components/schemas/IdentityProviderSettings"
           },
           "tokenEndpoint": {
             "type": "string"
@@ -16406,6 +16735,13 @@
           "clientId"
         ],
         "properties": {
+          "alias": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The alias it has: an alias does not change."
+          },
           "authorizationEndpoint": {
             "type": [
               "string",
@@ -16467,6 +16803,17 @@
               "type": "string"
             }
           },
+          "settings": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IdentityProviderSettings",
+                "description": "Omit to keep the existing settings."
+              }
+            ]
+          },
           "tokenEndpoint": {
             "type": [
               "string",
@@ -16479,7 +16826,8 @@
               "null"
             ]
           }
-        }
+        },
+        "additionalProperties": false
       },
       "UpdateOrganizationRequest": {
         "type": "object",
