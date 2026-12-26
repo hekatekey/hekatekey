@@ -90,7 +90,8 @@ impl Cache {
             }
         }
         let (jwks, at, ttl) = self.jwks.as_ref()?;
-        (at.elapsed() < *ttl && (!refetch || throttled)).then(|| Ok(jwks.clone()))
+        let answers = *at >= asked || (at.elapsed() < *ttl && (!refetch || throttled));
+        answers.then(|| Ok(jwks.clone()))
     }
 }
 
@@ -204,18 +205,16 @@ impl Discovery {
     /// the error when that one copy could not be had.
     pub async fn jwks(&self, refetch: bool) -> Result<Arc<JwkSet>, DiscoveryError> {
         let asked = Instant::now();
-        if !refetch {
+        let known = || {
             let cache = self.cache.lock().expect("discovery cache");
-            if let Some(answer) = cache.answer(refetch, asked) {
-                return answer;
-            }
+            cache.answer(refetch, asked)
+        };
+        if let Some(answer) = known() {
+            return answer;
         }
         let _fetching = self.fetching.lock().await;
-        {
-            let cache = self.cache.lock().expect("discovery cache");
-            if let Some(answer) = cache.answer(refetch, asked) {
-                return answer;
-            }
+        if let Some(answer) = known() {
+            return answer;
         }
         let fetched = self.fetch_jwks().await;
         let mut cache = self.cache.lock().expect("discovery cache");
@@ -340,6 +339,25 @@ mod tests {
         }
         assert_eq!(discovery.jwks(true).await.unwrap().keys.len(), 2);
         assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn keys_newer_than_the_question_answer_it() {
+        let (base, served) = serving(|_| keys(&["a"])).await;
+        let discovery = discovery(&base);
+        let (first, refetched) = tokio::join!(discovery.jwks(false), discovery.jwks(true));
+        assert!(first.is_ok() && refetched.is_ok());
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refetch_too_soon_waits_for_no_other() {
+        let (base, _) = serving(|_| keys(&["a"])).await;
+        let discovery = discovery(&base);
+        discovery.jwks(true).await.unwrap();
+        let _fetching = discovery.fetching.lock().await;
+        let answer = tokio::time::timeout(Duration::from_secs(5), discovery.jwks(true));
+        answer.await.unwrap().unwrap();
     }
 
     #[tokio::test]

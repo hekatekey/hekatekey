@@ -27,11 +27,13 @@
 //! one page that carries a script (auto-submit) and posts to a client.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use minijinja::{AutoEscape, Environment, UndefinedBehavior};
 use scraper::{Html, Selector};
 use serde_json::{json, Value};
+
+use super::css::is_local_paint;
 
 /// Template instructions a page render may spend (loop iterations, calls);
 /// generous for any sane page, fatal for an accidental infinite loop.
@@ -229,6 +231,10 @@ pub fn serve(
     }
     Ok(html)
 }
+
+/// The built-in templates alone.
+pub static BUILT_IN_PAGES: LazyLock<PageTemplates> =
+    LazyLock::new(|| environment(&[]).expect("built-in templates compile"));
 
 /// Compiled environments per scope chain, keyed by a fingerprint of the
 /// customizations they were built from.
@@ -434,18 +440,303 @@ fn selector(raw: &str) -> Selector {
     Selector::parse(raw).expect("contract selectors parse")
 }
 
-/// Whether a browser on one of these pages resolves `value` to this origin
-/// (an absolute path) or to the page itself (nothing). A browser strips
-/// control characters and spaces around a URL and drops tabs and line breaks
-/// anywhere in it, and reads `\\` as `/`.
-fn same_origin(value: &str) -> bool {
-    let value: String = value
+/// `value` as a browser reads a URL: without the control characters and spaces
+/// around it, nor the tabs and line breaks anywhere in it.
+fn normalize_url(value: &str) -> String {
+    value
         .trim_matches(|c: char| c <= ' ')
         .chars()
         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect();
+        .collect()
+}
+
+/// Whether a browser on one of these pages resolves `value` to this origin
+/// (an absolute path) or to the page itself (nothing). It reads `\\` as `/`.
+fn same_origin(value: &str) -> bool {
+    let value = normalize_url(value);
     value.is_empty()
         || (value.starts_with('/') && !value.starts_with("//") && !value.contains('\\'))
+}
+
+/// Whether `value` may be the target of a link: a relative URL, or one of a
+/// scheme that opens a page, a message, a call or an authenticator.
+fn linkable(value: &str) -> bool {
+    let value = normalize_url(value);
+    let end = value.find([':', '/', '?', '#']).unwrap_or(value.len());
+    let scheme = &value[..end];
+    !value[end..].starts_with(':')
+        || ["https", "http", "mailto", "tel", "otpauth"]
+            .iter()
+            .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+}
+
+/// The elements a page may have: text, forms, images and still drawings.
+const ELEMENTS: &[&str] = &[
+    // The document.
+    "html",
+    "head",
+    "meta",
+    "title",
+    "link",
+    "body",
+    // Sections and text.
+    "header",
+    "footer",
+    "main",
+    "nav",
+    "aside",
+    "section",
+    "article",
+    "div",
+    "p",
+    "span",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hgroup",
+    "a",
+    "br",
+    "hr",
+    "wbr",
+    "strong",
+    "em",
+    "b",
+    "i",
+    "u",
+    "s",
+    "small",
+    "sub",
+    "sup",
+    "mark",
+    "abbr",
+    "cite",
+    "q",
+    "blockquote",
+    "code",
+    "pre",
+    "kbd",
+    "samp",
+    "var",
+    "time",
+    "del",
+    "ins",
+    "bdi",
+    "bdo",
+    "address",
+    "details",
+    "summary",
+    // Lists and tables.
+    "ul",
+    "ol",
+    "li",
+    "dl",
+    "dt",
+    "dd",
+    "table",
+    "caption",
+    "colgroup",
+    "col",
+    "thead",
+    "tbody",
+    "tfoot",
+    "tr",
+    "th",
+    "td",
+    // Forms.
+    "form",
+    "fieldset",
+    "legend",
+    "label",
+    "input",
+    "button",
+    "select",
+    "optgroup",
+    "option",
+    "datalist",
+    "textarea",
+    "output",
+    "progress",
+    "meter",
+    // Images.
+    "figure",
+    "figcaption",
+    "picture",
+    "source",
+    "img",
+    // SVG.
+    "svg",
+    "g",
+    "defs",
+    "symbol",
+    "use",
+    "desc",
+    "path",
+    "circle",
+    "ellipse",
+    "rect",
+    "line",
+    "polyline",
+    "polygon",
+    "text",
+    "tspan",
+    "lineargradient",
+    "radialgradient",
+    "stop",
+    "clippath",
+    "mask",
+    "pattern",
+];
+
+/// The attributes an element may have, besides `aria-*` and `data-*`. Those
+/// that hold a URL are checked further.
+const ATTRIBUTES: &[&str] = &[
+    "id",
+    "class",
+    "lang",
+    "dir",
+    "title",
+    "role",
+    "hidden",
+    "tabindex",
+    "translate",
+    // The head.
+    "charset",
+    "name",
+    "content",
+    "rel",
+    "type",
+    "media",
+    // Links and images.
+    "href",
+    "hreflang",
+    "target",
+    "src",
+    "srcset",
+    "sizes",
+    "alt",
+    "width",
+    "height",
+    "loading",
+    "decoding",
+    // Forms.
+    "action",
+    "method",
+    "novalidate",
+    "autocomplete",
+    "autocapitalize",
+    "autocorrect",
+    "spellcheck",
+    "inputmode",
+    "enterkeyhint",
+    "autofocus",
+    "required",
+    "readonly",
+    "disabled",
+    "checked",
+    "selected",
+    "multiple",
+    "placeholder",
+    "pattern",
+    "min",
+    "max",
+    "step",
+    "low",
+    "high",
+    "optimum",
+    "minlength",
+    "maxlength",
+    "size",
+    "rows",
+    "cols",
+    "wrap",
+    "list",
+    "label",
+    "value",
+    "for",
+    "form",
+    "formaction",
+    "formmethod",
+    "formnovalidate",
+    // Text and tables.
+    "open",
+    "datetime",
+    "start",
+    "reversed",
+    "colspan",
+    "rowspan",
+    "headers",
+    "scope",
+    "span",
+    // SVG.
+    "xmlns",
+    "xlink",
+    "version",
+    "viewbox",
+    "preserveaspectratio",
+    "focusable",
+    "d",
+    "cx",
+    "cy",
+    "r",
+    "rx",
+    "ry",
+    "x",
+    "y",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "dx",
+    "dy",
+    "fx",
+    "fy",
+    "points",
+    "pathlength",
+    "transform",
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "stroke",
+    "stroke-width",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-opacity",
+    "opacity",
+    "color",
+    "stop-color",
+    "stop-opacity",
+    "offset",
+    "gradientunits",
+    "gradienttransform",
+    "spreadmethod",
+    "clip-path",
+    "clip-rule",
+    "clippathunits",
+    "mask",
+    "maskunits",
+    "maskcontentunits",
+    "patternunits",
+    "patterncontentunits",
+    "patterntransform",
+    "text-anchor",
+    "dominant-baseline",
+    "font-family",
+    "font-size",
+    "font-weight",
+    "vector-effect",
+];
+
+/// The entry of `list` that `name` is.
+fn listed(list: &[&'static str], name: &str) -> Option<&'static str> {
+    list.iter()
+        .find(|entry| entry.eq_ignore_ascii_case(name))
+        .copied()
 }
 
 /// `text` with every run of white space as one space.
@@ -611,17 +902,22 @@ pub fn check_output(page: Page, html: &str, context: &Value) -> Vec<String> {
     problems
 }
 
-/// No script, no event handlers, no embedded or third-party resources.
+/// Only elements and attributes that show something or belong to a form, and
+/// nothing from elsewhere. A name that is not on the lists may come from a
+/// value, so a problem does not repeat it.
 fn safety_problems(page: Page, document: &Html) -> Vec<String> {
     let mut problems = Vec::new();
     for forbidden in [
-        "iframe", "frame", "object", "embed", "applet", "base", "style", "portal", "noscript",
+        "iframe", "object", "embed", "base", "style", "noscript", "template",
     ] {
         if document.select(&selector(forbidden)).next().is_some() {
             problems.push(format!("`<{forbidden}>` is not allowed"));
         }
     }
-    if page != Page::FormPost && document.select(&selector("script")).next().is_some() {
+    // The one page that has a script and posts to a client; it cannot be
+    // overridden.
+    let form_post = page == Page::FormPost;
+    if !form_post && document.select(&selector("script")).next().is_some() {
         problems.push("`<script>` is not allowed".to_string());
     }
     if document
@@ -632,47 +928,74 @@ fn safety_problems(page: Page, document: &Html) -> Vec<String> {
         problems.push("`<meta http-equiv>` is not allowed".to_string());
     }
     for element in document.select(&selector("*")) {
-        let name = element.value().name();
-        for (attr, value) in element.value().attrs() {
-            let attr = attr.to_ascii_lowercase();
-            let lower = value.trim().to_ascii_lowercase();
-            if attr.starts_with("on") {
-                problems.push("event handler attributes are not allowed".to_string());
-            }
-            if attr == "formmethod" && !value.eq_ignore_ascii_case("post") {
-                problems.push("a button may not change its form's method".to_string());
-            }
-            if attr == "style" {
+        let element = element.value();
+        let Some(name) = listed(ELEMENTS, element.name()) else {
+            if !(form_post && matches!(element.name(), "script" | "noscript")) {
                 problems.push(
-                    "inline `style` attributes are not allowed (use the custom stylesheet)"
-                        .to_string(),
+                    "only the elements listed in docs/ui-customization.md are allowed".to_string(),
                 );
             }
-            if lower.starts_with("javascript:") || lower.starts_with("vbscript:") {
-                problems.push(format!("`{attr}` may not be a script URL"));
+            continue;
+        };
+        if name == "meta"
+            && element
+                .attr("name")
+                .is_some_and(|name| name.trim().eq_ignore_ascii_case("referrer"))
+            && !element
+                .attr("content")
+                .is_some_and(|policy| policy.trim().eq_ignore_ascii_case("no-referrer"))
+        {
+            problems.push("`<meta name=referrer>` must say `no-referrer`".to_string());
+        }
+        for (attr, value) in element.attrs() {
+            let lower = attr.to_ascii_lowercase();
+            if lower.starts_with("aria-") || lower.starts_with("data-") {
+                continue;
             }
-            let loads = matches!(
-                attr.as_str(),
-                "src" | "poster" | "data" | "background" | "formaction" | "action" | "xlink:href"
-            ) || (attr == "href" && name == "link")
-                || (attr == "srcset");
-            if loads && page != Page::FormPost {
-                let urls: Vec<&str> = if attr == "srcset" {
-                    value
-                        .split(',')
-                        .filter_map(|candidate| candidate.split_whitespace().next())
-                        .collect()
-                } else {
-                    vec![value]
-                };
-                if urls.iter().any(|url| !same_origin(url)) {
-                    problems.push(format!(
-                        "`<{name} {attr}>` must load from this origin (a path like /ui/assets/...)"
-                    ));
+            let Some(attr) = listed(ATTRIBUTES, &lower) else {
+                problems.push(
+                    match lower.as_str() {
+                        "style" => {
+                            "inline `style` attributes are not allowed (use the custom stylesheet)"
+                        }
+                        "ping" => "links may not have a `ping`",
+                        _ if lower.starts_with("on") => "event handler attributes are not allowed",
+                        _ => "only the attributes listed in docs/ui-customization.md are allowed",
+                    }
+                    .to_string(),
+                );
+                continue;
+            };
+            let allowed = match (name, attr) {
+                _ if form_post => true,
+                ("a", "href") => {
+                    if !linkable(value) {
+                        problems.push(
+                            "links must be relative, http:, https:, mailto:, tel: or otpauth:"
+                                .to_string(),
+                        );
+                    }
+                    true
                 }
-            }
-            if attr == "href" && name == "a" && lower.starts_with("data:") {
-                problems.push("links may not be data: URLs".to_string());
+                (_, "href") => same_origin(value) || normalize_url(value).starts_with('#'),
+                (_, "src" | "action" | "formaction") => same_origin(value),
+                (_, "srcset") => value
+                    .split(',')
+                    .filter_map(|candidate| candidate.split_whitespace().next())
+                    .all(same_origin),
+                (_, "fill" | "stroke" | "clip-path" | "mask") => is_local_paint(value),
+                (_, "formmethod") => {
+                    if !value.eq_ignore_ascii_case("post") {
+                        problems.push("a button may not change its form's method".to_string());
+                    }
+                    true
+                }
+                _ => true,
+            };
+            if !allowed {
+                problems.push(format!(
+                    "`<{name} {attr}>` must load from this origin (a path like /ui/assets/...)"
+                ));
             }
         }
     }
@@ -855,13 +1178,9 @@ mod tests {
         assert_eq!(
             problems,
             [
+                "`<form action>` must load from this origin (a path like /ui/assets/...)",
                 "every form must post to this origin",
-                "`<form action>` must load from this origin (a path like /ui/assets/...)"
             ]
-            .map(String::from)
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
         );
     }
 
@@ -991,6 +1310,91 @@ mod tests {
         ] {
             assert!(checked(&form).is_err(), "accepted: {form}");
         }
+    }
+
+    #[test]
+    fn links_open_pages_and_nothing_else() {
+        let link = |url: &str| safety(&format!("<a href=\"{url}\">x</a>"));
+        for url in [
+            "https://other.example/a:b",
+            "HTTP://other.example",
+            "mailto:help@other.example",
+            "tel:+15550100",
+            "otpauth://totp/a:b",
+            "/login?a=b:c",
+            "?lang=en",
+            "#main",
+            "help/a:b",
+            "",
+        ] {
+            assert_eq!(link(url), Vec::<String>::new(), "{url}");
+        }
+        for url in [
+            "javascript:x",
+            "&#1;javascript:x",
+            "java&#9;script:x",
+            "java&#10;script&#13;:x",
+            " JavaScript:x",
+            "&#1;vbscript:x",
+            "da&#9;ta:text/html,x",
+            "blob:https://other.example/x",
+            "other-app:x",
+        ] {
+            assert_eq!(link(url).len(), 1, "accepted: {url}");
+            let in_a_drawing = format!("<svg><a xlink:href=\"{url}\"><text>x</text></a></svg>");
+            assert_eq!(safety(&in_a_drawing).len(), 1, "accepted: {url}");
+        }
+    }
+
+    #[test]
+    fn a_page_has_only_what_is_listed() {
+        for html in [
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><defs><linearGradient id="g"><stop offset="0" stop-color="#fff"/></linearGradient><path id="p" d="M0 0h9"/></defs><use href="#p" fill="url(#g)" stroke="rgb(1, 2, 3)"/><use xlink:href="/ui/assets/a#b"/></svg>"##,
+            r#"<table class="x"><tr><th scope="row" data-a="https://b.example" aria-label="c">d</th></tr></table>"#,
+            r#"<meta name="referrer" content="no-referrer">"#,
+        ] {
+            assert_eq!(safety(html), Vec::<String>::new(), "{html}");
+        }
+        for html in [
+            r#"<svg><image href="https://other.example/x.png"/></svg>"#,
+            r#"<svg><image href="/ui/assets/a"/></svg>"#,
+            r#"<svg><use href="https://other.example/x.svg#a"/></svg>"#,
+            r#"<svg><use xlink:href="//other.example/x.svg#a"/></svg>"#,
+            r#"<svg><pattern href="https://other.example/x.svg#a"/></svg>"#,
+            r#"<svg><linearGradient href="https://other.example/x.svg#a"/></svg>"#,
+            r#"<svg><filter><feImage href="https://other.example/x.png"/></filter></svg>"#,
+            r#"<svg><rect fill="url(https://other.example/x.svg#a)"/></svg>"#,
+            r#"<svg><rect mask="image-set('https://other.example/x.png' 1x)"/></svg>"#,
+            r#"<svg><rect clip-path="u\72l(//other.example/x.svg#a)"/></svg>"#,
+            r#"<svg><a href="/a"><set attributeName="href" to="/b"/></a></svg>"#,
+            r#"<svg><a href="/a"><animate attributeName="href" values="/b"/></a></svg>"#,
+            r#"<svg><animateTransform/></svg>"#,
+            r#"<svg><animateMotion/></svg>"#,
+            r#"<svg><foreignObject><p>x</p></foreignObject></svg>"#,
+            r#"<math><mi href="/a">x</mi></math>"#,
+            r#"<a href="/a" ping="/b">x</a>"#,
+            r#"<map><area href="/a"></map>"#,
+            r#"<video src="/a"></video>"#,
+            r#"<img src="/a" referrerpolicy="unsafe-url">"#,
+            r#"<meta name="referrer" content="unsafe-url">"#,
+            r#"<meta name=" Referrer" content="">"#,
+            r#"<meta name="referrer">"#,
+        ] {
+            assert!(!safety(html).is_empty(), "accepted: {html}");
+        }
+    }
+
+    #[test]
+    fn a_problem_does_not_repeat_a_name_from_the_page() {
+        let html = r#"<ada-example data-x="1">x</ada-example><p ada-example="javascript:x">x</p><p onada-example="x">x</p>"#;
+        let problems = safety(html);
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(!problems.concat().contains("ada-example"), "{problems:?}");
+    }
+
+    /// What is wrong with a page of `html`, whatever its contract.
+    fn safety(html: &str) -> Vec<String> {
+        safety_problems(Page::Result, &Html::parse_document(html))
     }
 
     #[test]

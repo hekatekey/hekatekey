@@ -103,10 +103,7 @@ fn walk(parser: &mut Parser<'_, '_>, depth: usize) -> Result<(), CssRejection> {
                 if name == "expression" {
                     return reject("expression() is not allowed");
                 }
-                let checks_urls = matches!(
-                    name.as_str(),
-                    "url" | "src" | "image-set" | "-webkit-image-set" | "image"
-                );
+                let checks_urls = loads(&name);
                 parser
                     .parse_nested_block(|inner| {
                         let result = if checks_urls {
@@ -148,8 +145,38 @@ fn unwrap_custom(error: cssparser::ParseError<'_, CssRejection>) -> CssRejection
     }
 }
 
+/// Whether a function names what to load, also by a plain string.
+fn loads(function: &str) -> bool {
+    matches!(
+        function,
+        "url" | "src" | "image" | "image-set" | "-webkit-image-set"
+    )
+}
+
+/// Whether the value of an SVG `fill`, `stroke`, `clip-path` or `mask`
+/// attribute is a color, a keyword or something of the page itself.
+pub fn is_local_paint(value: &str) -> bool {
+    let mut input = ParserInput::new(value);
+    let mut parser = Parser::new(&mut input);
+    while let Ok(token) = parser.next() {
+        let local = match token.clone() {
+            Token::Ident(_) | Token::Hash(_) | Token::IDHash(_) => true,
+            Token::UnquotedUrl(url) => url.starts_with('#'),
+            Token::Function(name) => ["rgb", "rgba", "hsl", "hsla"]
+                .iter()
+                .any(|color| name.eq_ignore_ascii_case(color)),
+            _ => false,
+        };
+        if !local {
+            return false;
+        }
+    }
+    true
+}
+
 /// Inside `url(`/`src(`/`image-set(`: every string or nested url must be
-/// an asset reference; nothing else that could name a location is allowed.
+/// an asset reference, and nothing else that could name a location is
+/// allowed, such as a `var()`, whose value is not known here.
 fn check_url_arguments(
     parser: &mut Parser<'_, '_>,
     function: &str,
@@ -171,6 +198,9 @@ fn check_url_arguments(
             }
             Token::Function(name) => {
                 let name = name.to_ascii_lowercase();
+                if !loads(&name) {
+                    return reject(format!("{function}() may not contain {name}()"));
+                }
                 parser
                     .parse_nested_block(|inner| {
                         check_url_arguments(inner, &name, depth + 1)
@@ -242,6 +272,55 @@ mod tests {
             "a { background: url(javascript:alert(1)) }",
         ] {
             assert!(validate_custom_css(css).is_err(), "accepted: {css}");
+        }
+    }
+
+    #[test]
+    fn what_is_loaded_is_named_where_it_is_loaded() {
+        let named = "a { --x: \"https://other.example/x.png\"; content: var(--x) }";
+        validate_custom_css(named).unwrap();
+        for load in ["src", "image", "image-set", "-webkit-image-set"] {
+            for from in [
+                "var(--x)",
+                "env(x)",
+                "attr(title)",
+                "--f()",
+                "if(else: \"x\")",
+            ] {
+                for css in [
+                    format!("a {{ background: {load}({from} 1x) }}"),
+                    format!("a {{ --y: {load}(src({from}) 1x) }}"),
+                ] {
+                    assert!(validate_custom_css(&css).is_err(), "accepted: {css}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_paint_is_a_color_or_of_the_page() {
+        for value in [
+            "",
+            "none",
+            "currentColor",
+            "#fff",
+            "#123456",
+            "rgb(1, 2, 3)",
+            "url(#a)",
+        ] {
+            assert!(is_local_paint(value), "{value}");
+        }
+        for value in [
+            "url(https://other.example/#a)",
+            "url('//other.example/#a')",
+            "\\75rl(/a)",
+            "url(#a) url(/b)",
+            "var(--x)",
+            "image-set('/a' 1x)",
+            "'a'",
+            "(url(/a))",
+        ] {
+            assert!(!is_local_paint(value), "accepted: {value}");
         }
     }
 

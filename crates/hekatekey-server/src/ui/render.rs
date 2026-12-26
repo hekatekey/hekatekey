@@ -376,8 +376,7 @@ async fn render_with(
                 ?problems,
                 "a customized page failed to render or breaks the contract; using the built-in one"
             );
-            let builtin = templates::environment(&[]).expect("built-in templates compile");
-            match templates::render(&builtin, page, &context) {
+            match templates::render(&templates::BUILT_IN_PAGES, page, &context) {
                 Ok(html) => html,
                 Err(e) => {
                     tracing::error!(error = %e, "the built-in template failed to render");
