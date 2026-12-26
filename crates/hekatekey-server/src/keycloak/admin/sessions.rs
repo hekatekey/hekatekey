@@ -26,7 +26,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{SubsecRound, Utc};
-use hekatekey_identity::admin::{find_by_ref, session_ref};
+use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_representation::client::client_uuid;
 use hekatekey_identity::keycloak_storage::{
@@ -67,15 +67,6 @@ async fn end(state: &HekatekeyState, session: &Session) -> KcResult<()> {
     Ok(())
 }
 
-async fn active(state: &HekatekeyState, realm: &Realm) -> KcResult<Vec<Session>> {
-    let sessions = state
-        .storage
-        .admin
-        .list_active_sessions_for_org(realm.org_id, None)
-        .await?;
-    Ok(crate::auth::active_sessions(state, sessions).await?)
-}
-
 // ── reading ──────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy)]
@@ -89,29 +80,28 @@ fn all(realm: &Realm) -> SessionQuery<'static> {
     SessionQuery {
         org_id: realm.org_id,
         user_id: None,
+        reference: None,
         client_id: None,
         now: Utc::now(),
     }
 }
 
-/// What is in force for the offline access of each client that may have any.
+/// What is in force for the offline access of each client `query` may find.
 async fn offline_policies(
     state: &HekatekeyState,
     realm: &Realm,
+    query: &SessionQuery<'_>,
 ) -> KcResult<Vec<ClientRefreshPolicy>> {
+    let clients = state.keycloak().offline_clients(query).await?;
     let settings = state.org_settings(realm.org_id).await?;
-    let mut policies = Vec::new();
-    for client_id in state.keycloak().offline_clients(realm.org_id).await? {
-        let own = state.provider.oidc.client_policy(&client_id).await?;
-        policies.push(ClientRefreshPolicy {
-            policy: settings
-                .tokens
-                .sessions
-                .refresh(true, false, &own.lifetimes),
+    let sessions = &settings.tokens.sessions;
+    Ok(clients
+        .into_iter()
+        .map(|(client_id, own)| ClientRefreshPolicy {
+            policy: sessions.refresh(true, false, &own),
             client_id,
-        });
-    }
-    Ok(policies)
+        })
+        .collect())
 }
 
 async fn sessions(
@@ -129,7 +119,12 @@ async fn sessions(
             store.online_sessions(query, &rule, page).await
         }
         Kind::Offline => {
-            let policies = offline_policies(state, realm).await?;
+            // A session is shown with every client it has.
+            let of_any_client = SessionQuery {
+                client_id: None,
+                ..*query
+            };
+            let policies = offline_policies(state, realm, &of_any_client).await?;
             store.offline_sessions(query, &policies, page).await
         }
     };
@@ -151,7 +146,7 @@ async fn counts(
             store.online_session_counts(query, &rule).await
         }
         Kind::Offline => {
-            let policies = offline_policies(state, realm).await?;
+            let policies = offline_policies(state, realm, query).await?;
             store.offline_session_counts(query, &policies).await
         }
     };
@@ -182,6 +177,9 @@ async fn representations(
     realm: &Realm,
     sessions: Vec<KeycloakSession>,
 ) -> KcResult<Json<Value>> {
+    if sessions.is_empty() {
+        return Ok(Json(json!([])));
+    }
     let clients = realm_clients(state, realm).await?;
     let shown = sessions.iter().map(|session| {
         let signed_in: Map<String, Value> = session
@@ -242,6 +240,12 @@ const DEFAULT_MAX: u32 = 100;
 
 /// The most sessions one answer lists.
 const LARGEST_PAGE: u32 = 1000;
+
+/// A user's sessions, which Keycloak gives without pages: the newest.
+const OF_USER: SessionPage = SessionPage {
+    first: 0,
+    max: Some(LARGEST_PAGE),
+};
 
 #[derive(Deserialize)]
 pub(super) struct PageQuery {
@@ -354,8 +358,7 @@ pub(super) async fn of_user(
         user_id: Some(user.user_id),
         ..all(&realm)
     };
-    let every = SessionPage::default();
-    let sessions = sessions(&state, &realm, &query, Kind::Online, every).await?;
+    let sessions = sessions(&state, &realm, &query, Kind::Online, OF_USER).await?;
     representations(&state, &realm, sessions).await
 }
 
@@ -377,8 +380,7 @@ pub(super) async fn offline_of_user(
         client_id: Some(&client.client_id),
         ..all(&realm)
     };
-    let every = SessionPage::default();
-    let sessions = sessions(&state, &realm, &query, Kind::Offline, every).await?;
+    let sessions = sessions(&state, &realm, &query, Kind::Offline, OF_USER).await?;
     representations(&state, &realm, sessions).await
 }
 
@@ -404,22 +406,30 @@ pub(super) async fn delete(
     // Keycloak's message, typo included (`RealmAdminResource.java:760`).
     let not_found = || KcError::not_found("Sesssion not found");
     let wanted = Uuid::parse_str(&session).map_err(|_| not_found())?;
-    let user_id = if query.offline {
-        let every = SessionPage::default();
-        let sessions = sessions(&state, &realm, &all(&realm), Kind::Offline, every).await?;
-        let mut sessions = sessions.iter();
-        let session = sessions
-            .find(|session| session_ref(session.session_id) == wanted)
-            .ok_or_else(not_found)?;
-        let grants = &state.logout.store;
-        grants.revoke_offline_families(session.session_id).await?;
-        session.user_id
-    } else {
-        let sessions = active(&state, &realm).await?;
-        let session = find_by_ref(&sessions, wanted).ok_or_else(not_found)?;
-        end(&state, session).await?;
-        session.user_id
+    let named = SessionQuery {
+        reference: Some(wanted),
+        ..all(&realm)
     };
+    let kind = if query.offline {
+        Kind::Offline
+    } else {
+        Kind::Online
+    };
+    let found = sessions(&state, &realm, &named, kind, SessionPage::default()).await?;
+    let session = found.first().ok_or_else(not_found)?;
+    match kind {
+        Kind::Offline => {
+            let grants = &state.logout.store;
+            if grants.revoke_offline_families(session.session_id).await? == 0 {
+                return Err(not_found());
+            }
+        }
+        Kind::Online => {
+            let session = state.sessions.get_session(session.session_id).await?;
+            end(&state, &session).await?;
+        }
+    }
+    let user_id = session.user_id;
     tracing::info!(org_id = %realm.org_id, offline = query.offline, actor = %admin.principal.audit_id(), "keycloak admin: session ended");
     admin
         .audit(

@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::refresh::RefreshPolicy;
 use crate::session::SessionRule;
+use crate::session_lifetimes::ClientLifetimes;
 use crate::signing_key::SealedPrivateKey;
 
 /// Which sessions of an organization to list or count, as of `now`.
@@ -22,6 +23,8 @@ pub struct SessionQuery<'a> {
     pub org_id: Uuid,
     /// Only this user's.
     pub user_id: Option<Uuid>,
+    /// Only the one with this [`crate::admin::session_ref`].
+    pub reference: Option<Uuid>,
     /// Only those this client signed in with.
     pub client_id: Option<&'a str>,
     pub now: DateTime<Utc>,
@@ -484,9 +487,13 @@ pub trait KeycloakStore: Send + Sync {
         rule: &SessionRule,
     ) -> Result<HashMap<String, u64>, Error>;
 
-    /// The clients that may have offline access in the organization: the ones
-    /// whose policies the two methods below need.
-    async fn offline_clients(&self, org_id: Uuid) -> Result<Vec<String>, Error>;
+    /// The clients with offline access `query` may ask for, by id, and the
+    /// lifetimes each has of its own: what the policies the two methods below
+    /// take come from.
+    async fn offline_clients(
+        &self,
+        query: &SessionQuery<'_>,
+    ) -> Result<Vec<(String, ClientLifetimes)>, Error>;
 
     /// The sessions some client of `policies` has usable offline access from
     /// ([`crate::refresh::is_refresh_token_active`]), newest first, whether

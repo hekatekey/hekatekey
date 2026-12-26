@@ -498,6 +498,21 @@ async fn sessions_are_listed_and_counted_by_client() {
     assert_eq!(get(of_app("offline-sessions")).await[0]["id"], id.as_str());
     assert_eq!(w.userinfo(&offline).await, 200);
 
+    // A client's own limit is the one that counts.
+    let limit = |seconds: &str| {
+        let attributes = json!({ "client.offline.session.max.lifespan": seconds });
+        let own = w.kc.put(w.realm(&format!("/clients/{app}")));
+        w.ok("limit", own.json(&json!({ "attributes": attributes })))
+    };
+    limit("1").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let count = get(of_app("offline-session-count")).await;
+    assert_eq!(count, json!({ "count": 0 }));
+    assert_eq!(get(of_app("offline-sessions")).await, json!([]));
+    limit("").await;
+    let count = get(of_app("offline-session-count")).await;
+    assert_eq!(count, json!({ "count": 1 }));
+
     // Whoever may see clients but not users has the numbers only.
     let clients_only = limited(&w, "clients-only", &["view-clients"]).await;
     let ask = |http: &reqwest::Client, path: String| call(http.get(w.realm(&path)));

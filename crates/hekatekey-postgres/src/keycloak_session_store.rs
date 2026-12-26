@@ -12,34 +12,60 @@ use hekatekey_identity::keycloak_storage::{
     ClientRefreshPolicy, KeycloakSession, SessionPage, SessionQuery,
 };
 use hekatekey_identity::session::{SessionLimits, SessionRule};
+use hekatekey_identity::session_lifetimes::ClientLifetimes;
+use sqlx::types::Json;
 use sqlx::{PgPool, Row};
-use uuid::Uuid;
 
 fn db_err(e: sqlx::Error) -> Error {
     Error::Database(e.to_string())
 }
 
+/// Whether the session `$column` has the reference `$parameter`, when one is
+/// asked for: `hekatekey_identity::admin::session_ref` in SQL.
+macro_rules! referenced {
+    ($column:literal, $parameter:literal) => {
+        concat!(
+            "($",
+            $parameter,
+            "::uuid IS NULL OR uuid_send($",
+            $parameter,
+            ") = substring(sha256(",
+            "'hekatekey-identity/session-ref/v1\\000'::bytea || uuid_send(",
+            $column,
+            ")",
+            ") FOR 16))"
+        )
+    };
+}
+
 /// Sessions still active at `$3`: `$1` the organization, `$2` a user, `$4`
 /// and `$5` when a regular session must have started and been used after,
-/// `$6` and `$7` the same for a remembered one (`$6` null: there are none).
-const ACTIVE: &str = "s.org_id = $1 AND ($2::uuid IS NULL OR s.user_id = $2) \
+/// `$6` and `$7` the same for a remembered one (`$6` null: there are none), `$8` a
+/// reference.
+const ACTIVE: &str = concat!(
+    "s.org_id = $1 AND ($2::uuid IS NULL OR s.user_id = $2) \
      AND s.revoked_at IS NULL AND s.expires_at > $3 \
      AND (s.idle_expires_at IS NULL OR s.idle_expires_at > $3) \
      AND CASE WHEN s.remember_me \
          THEN s.created_at > $6 AND ($7::timestamptz IS NULL OR s.last_seen_at > $7) \
-         ELSE s.created_at > $4 AND ($5::timestamptz IS NULL OR s.last_seen_at > $5) END";
+         ELSE s.created_at > $4 AND ($5::timestamptz IS NULL OR s.last_seen_at > $5) END AND ",
+    referenced!("s.session_id", "8")
+);
 
 /// Offline access still usable at `$3`: `$1` the organization, `$2` a user,
 /// `$4` the clients and, for each, `$5` when it must have been given and `$6`
-/// used after.
-const OFFLINE: &str = "hekatekey_refresh_families f \
+/// used after, `$7` a reference.
+const OFFLINE: &str = concat!(
+    "hekatekey_refresh_families f \
      JOIN hekatekey_refresh_tokens t ON t.family_id = f.family_id AND t.used_at IS NULL \
      JOIN unnest($4::text[], $5::timestamptz[], $6::timestamptz[]) \
           AS p (client_id, given_after, used_after) ON p.client_id = f.client_id \
      WHERE f.org_id = $1 AND ($2::uuid IS NULL OR f.user_id = $2) \
        AND f.offline AND f.revoked_at IS NULL \
        AND f.absolute_expires_at > $3 AND f.created_at > p.given_after \
-       AND t.idle_expires_at > $3 AND COALESCE(t.renewed_at, t.created_at) > p.used_after";
+       AND t.idle_expires_at > $3 AND COALESCE(t.renewed_at, t.created_at) > p.used_after AND ",
+    referenced!("f.session_id", "7")
+);
 
 /// The user's name in the organization (`ScimUserRecord::user_name`), for a
 /// row `x`.
@@ -99,11 +125,11 @@ pub(crate) async fn online_sessions(
          FROM (SELECT s.session_id, s.user_id, s.ip_address, s.created_at AS started_at, \
                       s.last_seen_at AS last_access_at, s.remember_me \
                FROM hekatekey_sessions s \
-               WHERE {ACTIVE} AND ($8::text IS NULL OR EXISTS ( \
+               WHERE {ACTIVE} AND ($9::text IS NULL OR EXISTS ( \
                    SELECT 1 FROM hekatekey_session_clients sc \
-                   WHERE sc.session_id = s.session_id AND sc.client_id = $8 \
+                   WHERE sc.session_id = s.session_id AND sc.client_id = $9 \
                      AND sc.ended_at IS NULL)) \
-               ORDER BY s.created_at DESC, s.session_id OFFSET $9 LIMIT $10) x \
+               ORDER BY s.created_at DESC, s.session_id OFFSET $10 LIMIT $11) x \
          ORDER BY x.started_at DESC, x.session_id"
     ))
     .bind(query.org_id)
@@ -113,6 +139,7 @@ pub(crate) async fn online_sessions(
     .bind(regular.1)
     .bind(remembered.0)
     .bind(remembered.1)
+    .bind(query.reference)
     .bind(query.client_id)
     .bind(first)
     .bind(max)
@@ -134,7 +161,7 @@ pub(crate) async fn online_session_counts(
     sqlx::query_as(&format!(
         "SELECT sc.client_id, count(*) FROM hekatekey_sessions s \
          JOIN hekatekey_session_clients sc ON sc.session_id = s.session_id \
-         WHERE {ACTIVE} AND sc.ended_at IS NULL AND ($8::text IS NULL OR sc.client_id = $8) \
+         WHERE {ACTIVE} AND sc.ended_at IS NULL AND ($9::text IS NULL OR sc.client_id = $9) \
          GROUP BY sc.client_id"
     ))
     .bind(query.org_id)
@@ -144,6 +171,7 @@ pub(crate) async fn online_session_counts(
     .bind(regular.1)
     .bind(remembered.0)
     .bind(remembered.1)
+    .bind(query.reference)
     .bind(query.client_id)
     .fetch_all(pool)
     .await
@@ -151,16 +179,33 @@ pub(crate) async fn online_session_counts(
     .map_err(db_err)
 }
 
-pub(crate) async fn offline_clients(pool: &PgPool, org_id: Uuid) -> Result<Vec<String>, Error> {
-    sqlx::query_scalar(
-        "SELECT DISTINCT client_id FROM hekatekey_refresh_families \
-         WHERE org_id = $1 AND offline AND revoked_at IS NULL AND absolute_expires_at > now() \
-         ORDER BY client_id",
-    )
-    .bind(org_id)
+pub(crate) async fn offline_clients(
+    pool: &PgPool,
+    query: &SessionQuery<'_>,
+) -> Result<Vec<(String, ClientLifetimes)>, Error> {
+    let rows: Vec<(String, Option<Json<ClientLifetimes>>)> = sqlx::query_as(concat!(
+        "SELECT c.client_id, p.lifetimes \
+         FROM (SELECT DISTINCT f.client_id FROM hekatekey_refresh_families f \
+               WHERE f.org_id = $1 AND ($2::uuid IS NULL OR f.user_id = $2) \
+                 AND f.offline AND f.revoked_at IS NULL AND f.absolute_expires_at > $3 \
+                 AND ($4::text IS NULL OR f.client_id = $4) AND ",
+        referenced!("f.session_id", "5"),
+        ") c LEFT JOIN hekatekey_oauth_client_policies p ON p.client_id = c.client_id \
+         ORDER BY c.client_id"
+    ))
+    .bind(query.org_id)
+    .bind(query.user_id)
+    .bind(query.now)
+    .bind(query.client_id)
+    .bind(query.reference)
     .fetch_all(pool)
     .await
-    .map_err(db_err)
+    .map_err(db_err)?;
+    let lifetimes = |own: Option<Json<_>>| own.map(|Json(own)| own).unwrap_or_default();
+    Ok(rows
+        .into_iter()
+        .map(|(client_id, own)| (client_id, lifetimes(own)))
+        .collect())
 }
 
 /// `$4`, `$5` and `$6` of [`OFFLINE`].
@@ -197,12 +242,12 @@ pub(crate) async fn offline_sessions(
                WHERE s.session_id = x.session_id) AS ip_address \
          FROM (SELECT f.session_id, f.user_id, min(f.created_at) AS started_at, \
                       max(COALESCE(t.renewed_at, t.created_at)) \
-                          FILTER (WHERE $7::text IS NULL OR f.client_id = $7) AS last_access_at, \
+                          FILTER (WHERE $8::text IS NULL OR f.client_id = $8) AS last_access_at, \
                       array_agg(DISTINCT f.client_id ORDER BY f.client_id) AS clients \
                FROM {OFFLINE} \
                GROUP BY f.session_id, f.user_id \
-               HAVING $7::text IS NULL OR bool_or(f.client_id = $7) \
-               ORDER BY min(f.created_at) DESC, f.session_id OFFSET $8 LIMIT $9) x \
+               HAVING $8::text IS NULL OR bool_or(f.client_id = $8) \
+               ORDER BY min(f.created_at) DESC, f.session_id OFFSET $9 LIMIT $10) x \
          ORDER BY x.started_at DESC, x.session_id"
     ))
     .bind(query.org_id)
@@ -211,6 +256,7 @@ pub(crate) async fn offline_sessions(
     .bind(cutoffs.clients)
     .bind(cutoffs.given_after)
     .bind(cutoffs.used_after)
+    .bind(query.reference)
     .bind(query.client_id)
     .bind(first)
     .bind(max)
@@ -228,7 +274,7 @@ pub(crate) async fn offline_session_counts(
     let cutoffs = OfflineCutoffs::new(policies, query.now);
     sqlx::query_as(&format!(
         "SELECT f.client_id, count(DISTINCT f.session_id) FROM {OFFLINE} \
-           AND ($7::text IS NULL OR f.client_id = $7) \
+           AND ($8::text IS NULL OR f.client_id = $8) \
          GROUP BY f.client_id"
     ))
     .bind(query.org_id)
@@ -237,6 +283,7 @@ pub(crate) async fn offline_session_counts(
     .bind(cutoffs.clients)
     .bind(cutoffs.given_after)
     .bind(cutoffs.used_after)
+    .bind(query.reference)
     .bind(query.client_id)
     .fetch_all(pool)
     .await

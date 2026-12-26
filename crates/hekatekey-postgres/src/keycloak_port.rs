@@ -13,6 +13,7 @@ use hekatekey_identity::keycloak_storage::{
 };
 use hekatekey_identity::saml::name_id::persistent_attribute;
 use hekatekey_identity::session::SessionRule;
+use hekatekey_identity::session_lifetimes::ClientLifetimes;
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -717,8 +718,11 @@ impl KeycloakStore for PgKeycloakStore {
         keycloak_session_store::online_session_counts(&self.pool, query, rule).await
     }
 
-    async fn offline_clients(&self, org_id: Uuid) -> Result<Vec<String>, Error> {
-        keycloak_session_store::offline_clients(&self.pool, org_id).await
+    async fn offline_clients(
+        &self,
+        query: &SessionQuery<'_>,
+    ) -> Result<Vec<(String, ClientLifetimes)>, Error> {
+        keycloak_session_store::offline_clients(&self.pool, query).await
     }
 
     async fn offline_sessions(
