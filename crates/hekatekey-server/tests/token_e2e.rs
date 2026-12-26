@@ -772,7 +772,8 @@ async fn rotating_keys_needs_an_operator_or_the_admin_org_and_keeps_earlier_toke
         })
         .build()
         .unwrap();
-    let (status, _, keys) = call(owner.post(app.url("/auth/signing-keys/rotate"))).await;
+    let rotate_now = app.url("/auth/signing-keys/rotate?immediate=true");
+    let (status, _, keys) = call(owner.post(rotate_now)).await;
     assert_eq!(status, 200, "{keys}");
     // Every algorithm rotates: new active ES256, RS256, PS256, ML-DSA-65 and
     // ML-DSA-87 keys; the keys that were active (here only ML-DSA-65, the
@@ -863,6 +864,87 @@ async fn rotating_keys_needs_an_operator_or_the_admin_org_and_keeps_earlier_toke
             .0,
         200
     );
+
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_publishes_the_next_keys_before_they_sign() {
+    let Some((pool, db)) = isolated_pool("next_keys").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, with_issuer()).await;
+    let (ops, me, _) = signup(&app, "ops@example.com", "Operators").await;
+    let user = me["user"]["userId"].as_str().unwrap().parse().unwrap();
+    hekatekey_postgres::PgAdminStore::new(pool.clone())
+        .grant_platform_admin(user)
+        .await
+        .unwrap();
+    let published = || async {
+        let (_, _, jwks) =
+            call(reqwest::Client::new().get(app.url("/.well-known/jwks.json"))).await;
+        let keys = jwks["keys"].as_array().unwrap().clone();
+        keys.iter().map(|k| k["kid"].clone()).collect::<Vec<_>>()
+    };
+    let signing_kid = || async {
+        use base64::Engine;
+        let (status, _, pair) = call(ops.post(app.url("/auth/token"))).await;
+        assert_eq!(status, 200, "{pair}");
+        let token = pair["access_token"].as_str().unwrap().to_string();
+        assert_eq!(call(bearer(&token).get(app.url("/auth/me"))).await.0, 200);
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(token.split('.').next().unwrap())
+            .unwrap();
+        serde_json::from_slice::<Value>(&header).unwrap()["kid"].clone()
+    };
+    let rotate = || async {
+        let (status, _, keys) = call(ops.post(app.url("/auth/signing-keys/rotate"))).await;
+        assert_eq!(status, 200, "{keys}");
+        let mut next: Vec<Value> = keys.as_array().unwrap().clone();
+        next.retain(|k| k["state"] == "next");
+        next
+    };
+    // Every algorithm has a key from here on.
+    assert_eq!(published().await.len(), 5);
+    let before = signing_kid().await;
+
+    // Published, not signing, and due when no cached key set can lack it.
+    let asked = chrono::Utc::now();
+    let next = rotate().await;
+    assert_eq!(next.len(), 5);
+    let kids = published().await;
+    for key in &next {
+        assert!(kids.contains(&key["kid"]), "{key}");
+        let due: chrono::DateTime<chrono::Utc> =
+            key["activateAfter"].as_str().unwrap().parse().unwrap();
+        assert!(due >= asked + chrono::Duration::seconds(60 + 300 + 30 - 1));
+        assert!(key["activatedAt"].is_null());
+    }
+    assert_eq!(signing_kid().await, before);
+    assert!(app
+        .state
+        .run_signing_key_worker_once()
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(signing_kid().await, before);
+    // Asking again does not start over.
+    assert_eq!(rotate().await, next);
+
+    // Their time comes.
+    sqlx::query("UPDATE hekatekey_signing_keys SET activate_after = now() WHERE state = 'next'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let activated = app.state.run_signing_key_worker_once().await.unwrap();
+    assert_eq!(activated.len(), 5);
+    let after = signing_kid().await;
+    assert_ne!(after, before);
+    assert!(next.iter().any(|k| k["kid"] == after));
+    let kids = published().await;
+    assert_eq!(kids.len(), 10, "the previous keys keep verifying");
+    assert!(kids.contains(&before));
 
     db.cleanup().await;
 }

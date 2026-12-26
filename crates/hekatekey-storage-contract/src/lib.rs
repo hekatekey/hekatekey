@@ -179,6 +179,7 @@ macro_rules! identity_contract {
             tokens::a_family_is_bound_to_one_key_and_certificate,
             tokens::revoking_a_token_revokes_all_exchanged_from_it,
             tokens::signing_keys_rotate_and_retire,
+            tokens::a_signing_key_is_published_before_it_signs,
         }
     };
 }

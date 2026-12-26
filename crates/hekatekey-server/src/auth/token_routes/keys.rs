@@ -49,13 +49,24 @@ pub async fn list_signing_keys(
     Ok(Json(keys.into_iter().map(signing_key_view).collect()))
 }
 
-/// Rotate the signing key: a new key starts signing now; the previous one
-/// keeps verifying until every token it signed has expired, then leaves the
-/// key set. Returns the key set after the rotation.
+#[derive(Deserialize)]
+pub struct RotateKeysQuery {
+    #[serde(default)]
+    immediate: bool,
+}
+
+/// Rotate the signing keys. The new keys are published now and start to sign
+/// at `activateAfter`, when no cached key set can lack them; until then
+/// another rotation changes nothing. The previous keys keep verifying until
+/// every token they signed has expired, then leave the key set. With
+/// `immediate=true` the new keys sign at once, for keys that must not sign any
+/// more: clients that cached the key set refuse new tokens until they fetch it
+/// again. Returns the key set after the rotation.
 #[utoipa::path(
     post,
     path = "/auth/signing-keys/rotate",
     tag = "tokens",
+    params(("immediate" = Option<bool>, Query, description = "Sign with the new keys at once")),
     responses(
         (status = 200, description = "Rotated; keys, newest first", body = [SigningKeyView]),
         (status = 403, description = "Not a signing-key administrator", body = ErrorResponse),
@@ -66,6 +77,7 @@ pub async fn list_signing_keys(
 pub async fn rotate_signing_keys(
     State(state): State<HekatekeyState>,
     user: CurrentUser,
+    Query(query): Query<RotateKeysQuery>,
 ) -> Result<Json<Vec<SigningKeyView>>, ApiError> {
     let config = configured(&state).await?;
     require_key_admin(&state, &config, &user).await?;
@@ -73,12 +85,14 @@ pub async fn rotate_signing_keys(
         return Err(sealed());
     }
     let service = &state.tokens;
-    let rotated = service
-        .rotate_signing_key(&config)
-        .await
-        .map_err(|e| internal_error("rotating the signing key", e))?;
+    let rotated = if query.immediate {
+        service.replace_signing_keys(&config).await
+    } else {
+        service.rotate_signing_keys(&config).await
+    }
+    .map_err(|e| internal_error("rotating the signing keys", e))?;
     for key in &rotated {
-        tracing::info!(kid = %key.kid, alg = key.alg.as_str(), actor = %format!("user:{}", user.user_id), "signing key rotated");
+        tracing::info!(kid = %key.kid, alg = key.alg.as_str(), state = key.state.as_str(), actor = %format!("user:{}", user.user_id), "signing key rotated");
     }
     let keys = service
         .list_signing_keys()

@@ -107,16 +107,21 @@ async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) ->
         Ok(None) => return no_realm(),
         Err(e) => return crate::internal_error("realm lookup", e).into_response(),
     };
-    let issuer = match realms.state.global_settings().await {
-        Ok(settings) => settings.issuer.clone(),
+    let settings = match realms.state.org_settings(org_id).await {
+        Ok(settings) => settings,
         Err(e) => return e.into_response(),
     };
-    let Some(issuer) = issuer else {
+    let Some(issuer) = settings.issuer.clone() else {
         return no_realm();
     };
+    let realm_issuer = format!("{}/realms/{name}", issuer.trim_end_matches('/'));
+    let default_audience = crate::auth::token_routes::TokenConfig::new(&realm_issuer)
+        .with_settings(settings.tokens.clone())
+        .audience();
     let realm = Realm {
         name: name.to_string(),
         org_id,
+        default_audience,
         storage: realms.state.storage.clone(),
     };
     let issuer = realm.issuer_under(&issuer);

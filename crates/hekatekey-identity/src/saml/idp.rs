@@ -22,7 +22,7 @@ use super::xmldsig::{
     sign_enveloped_xml, verify_enveloped_signature, SamlSigningAlgorithm, SamlXmlSigner,
     X509PublicKey,
 };
-use super::{SamlError, CM_BEARER, NS_DS, NS_SAML, NS_SAMLP, STATUS_SUCCESS};
+use super::{SamlError, CM_BEARER, NS_DS, NS_SAML, NS_SAMLP, STATUS_RESPONDER, STATUS_SUCCESS};
 
 /// Maximum decompressed size for an incoming HTTP-Redirect `SAMLRequest` (zip-bomb guard).
 const MAX_DEFLATED_REQUEST_BYTES: usize = 256 * 1024;
@@ -377,6 +377,42 @@ pub fn build_signed_saml_response(
         response_id,
         assertion_id,
         xml: final_xml,
+        base64,
+    })
+}
+
+/// Build and sign a SAML 2.0 Response that carries no assertion: `status` (a
+/// second-level status code) says why. Always signed, whatever the Service
+/// Provider's preferences: nothing else in it is.
+pub fn build_signed_status_response(
+    idp_entity_id: &str,
+    acs_url: &str,
+    in_response_to: &str,
+    status: &str,
+    now: DateTime<Utc>,
+    signer: &SamlXmlSigner,
+) -> Result<BuiltSamlResponse, SamlError> {
+    let response_id = generate_saml_id();
+    let issue_instant = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let unsigned = format!(
+        "<samlp:Response xmlns:samlp=\"{NS_SAMLP}\" xmlns:saml=\"{NS_SAML}\" \
+         ID=\"{response_id}\" Version=\"2.0\" IssueInstant=\"{issue_instant}\" \
+         Destination=\"{acs}\" InResponseTo=\"{irt}\">\
+         <saml:Issuer>{issuer}</saml:Issuer>\
+         <samlp:Status><samlp:StatusCode Value=\"{STATUS_RESPONDER}\">\
+         <samlp:StatusCode Value=\"{status}\"/></samlp:StatusCode></samlp:Status>\
+         </samlp:Response>",
+        acs = xml_escape(acs_url),
+        irt = xml_escape(in_response_to),
+        issuer = xml_escape(idp_entity_id),
+        status = xml_escape(status),
+    );
+    let xml = sign_enveloped_xml(&unsigned, &response_id, signer)?;
+    let base64 = STANDARD.encode(xml.as_bytes());
+    Ok(BuiltSamlResponse {
+        response_id: response_id.clone(),
+        assertion_id: response_id,
+        xml,
         base64,
     })
 }

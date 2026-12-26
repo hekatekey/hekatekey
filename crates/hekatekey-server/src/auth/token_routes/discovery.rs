@@ -27,8 +27,8 @@ pub async fn oauth_authorization_server(
     discovery_response(&state).await
 }
 
-/// The public keys access tokens are signed with: the active key and every
-/// retiring key whose window is still open. A verifier that meets an
+/// The public keys access tokens are signed with: the active key, the next
+/// one, and every retiring key whose window is still open. A verifier that meets an
 /// unknown `kid` should refetch this once before rejecting.
 #[utoipa::path(
     get,

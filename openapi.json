@@ -18,7 +18,7 @@
         "tags": [
           "tokens"
         ],
-        "summary": "The public keys access tokens are signed with: the active key and every\nretiring key whose window is still open. A verifier that meets an\nunknown `kid` should refetch this once before rejecting.",
+        "summary": "The public keys access tokens are signed with: the active key, the next\none, and every retiring key whose window is still open. A verifier that meets an\nunknown `kid` should refetch this once before rejecting.",
         "operationId": "jwks",
         "responses": {
           "200": {
@@ -4837,8 +4837,19 @@
         "tags": [
           "tokens"
         ],
-        "summary": "Rotate the signing key: a new key starts signing now; the previous one\nkeeps verifying until every token it signed has expired, then leaves the\nkey set. Returns the key set after the rotation.",
+        "summary": "Rotate the signing keys. The new keys are published now and start to sign\nat `activateAfter`, when no cached key set can lack them; until then\nanother rotation changes nothing. The previous keys keep verifying until\nevery token they signed has expired, then leave the key set. With\n`immediate=true` the new keys sign at once, for keys that must not sign any\nmore: clients that cached the key set refuse new tokens until they fetch it\nagain. Returns the key set after the rotation.",
         "operationId": "rotate_signing_keys",
+        "parameters": [
+          {
+            "name": "immediate",
+            "in": "query",
+            "description": "Sign with the new keys at once",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Rotated; keys, newest first",
@@ -8842,23 +8853,16 @@
         ],
         "responses": {
           "200": {
-            "description": "Auto-submit HTTP-POST form containing signed SAMLResponse",
+            "description": "Auto-submit HTTP-POST form containing signed SAMLResponse: an assertion, or why there is none",
             "content": {
               "text/html": {}
             }
           },
+          "303": {
+            "description": "To the sign-in pages, which end in the same form"
+          },
           "400": {
             "description": "Invalid AuthnRequest or unregistered SP",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Not signed in, or the request asks for a new sign-in",
             "content": {
               "application/json": {
                 "schema": {
@@ -8901,23 +8905,16 @@
         ],
         "responses": {
           "200": {
-            "description": "Auto-submit HTTP-POST form containing signed SAMLResponse",
+            "description": "Auto-submit HTTP-POST form containing signed SAMLResponse: an assertion, or why there is none",
             "content": {
               "text/html": {}
             }
           },
+          "303": {
+            "description": "To the sign-in pages, which end in the same form"
+          },
           "400": {
             "description": "Invalid AuthnRequest or unregistered SP",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Not signed in, or the request asks for a new sign-in",
             "content": {
               "application/json": {
                 "schema": {
@@ -14670,6 +14667,14 @@
           "createdAt"
         ],
         "properties": {
+          "activateAfter": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When a `next` key may start to sign."
+          },
           "activatedAt": {
             "type": [
               "string",
@@ -14703,7 +14708,7 @@
           },
           "state": {
             "type": "string",
-            "description": "`active`, `retiring` or `retired`."
+            "description": "`next`, `active`, `retiring` or `retired`."
           }
         }
       },

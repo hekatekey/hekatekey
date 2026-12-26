@@ -309,6 +309,24 @@ pub(crate) async fn run_interaction(
     }
 }
 
+/// The client a stored request belongs to.
+pub(crate) async fn client_of(
+    state: &HekatekeyState,
+    request: &AuthorizationRequest,
+) -> Result<OAuthClient, ApiError> {
+    if let Some(sign_in) = &request.saml {
+        return crate::saml::sign_in::client(state, sign_in).await;
+    }
+    crate::clients::lookup_client(state, &request.client_id, None)
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "the client is no longer registered",
+            )
+        })
+}
+
 /// A flow over a loaded interaction.
 pub(crate) async fn flow_for(
     state: &HekatekeyState,
@@ -322,7 +340,7 @@ pub(crate) async fn flow_for(
             "OAuth is not configured",
         ))
     })?;
-    let client = crate::clients::lookup_client(state, &interaction.state.request.client_id, None)
+    let client = client_of(state, &interaction.state.request)
         .await
         .map_err(|_| page("invalid_request", "error.invalid_client"))?;
     let policy = super::super::resources::client_policy(state, &client).await?;

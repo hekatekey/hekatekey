@@ -120,6 +120,8 @@ pub async fn serve(
     let _ssf_worker = state.spawn_ssf_worker();
     // Sends back-channel logouts for sessions that ended, however they ended.
     let _logout_worker = state.spawn_logout_worker();
+    // Switches to the next signing keys once they have been published long enough.
+    let _signing_key_worker = state.spawn_signing_key_worker();
     // Delivers queued CIBA ping/push callbacks with durable retries.
     let mut ciba_shutdown = shutdown.clone();
     let ciba_worker = state.spawn_ciba_worker_with_shutdown(async move {

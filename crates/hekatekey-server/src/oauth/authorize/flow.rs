@@ -201,6 +201,11 @@ pub(crate) async fn rejection_response(
             )
             .await
         }
+        Rejection::Saml { sign_in, refusal } => {
+            crate::saml::sign_in::refuse(state, client_ctx, &sign_in, refusal)
+                .await
+                .unwrap_or_else(IntoResponse::into_response)
+        }
         Rejection::Server(e) => e.into_response(),
     }
 }
@@ -278,6 +283,12 @@ pub(super) fn error(flow: &Flow, error: &'static str, description: &str) -> Reje
     if flow.request.approval.is_some() {
         return page(error, "approve.error.signin");
     }
+    if let Some(sign_in) = &flow.request.saml {
+        return Rejection::Saml {
+            sign_in: Box::new(sign_in.clone()),
+            refusal: crate::saml::sign_in::Refusal::of(sign_in),
+        };
+    }
     Rejection::Client(ClientError {
         redirect_uri: flow.request.effective_redirect_uri.clone(),
         mode: flow.request.response_mode,
@@ -311,6 +322,16 @@ pub(super) async fn needs_fresh_login(
         .is_some_and(|action| action.needs_recent_login(session.auth_time, Utc::now()))
     {
         return Ok(true);
+    }
+    // A Service Provider serves one organization: whoever is signed in
+    // without belonging to it can still sign in as someone who does.
+    if let Some(sign_in) = &request.saml {
+        if eligible_organizations(state, session.user_id, Some(sign_in.org_id))
+            .await?
+            .is_empty()
+        {
+            return Ok(true);
+        }
     }
     let subject = session.user_id.to_string();
     if request
@@ -505,6 +526,28 @@ pub(crate) async fn advance(
         return super::super::ciba::signed_in_for_approval(state, flow, approval)
             .await
             .map(Step::Done);
+    }
+
+    // A SAML sign-in ends here too: the Service Provider was registered by
+    // the organization, so there is no consent to ask for.
+    if let Some(sign_in) = &request.saml {
+        let Some(session_id) = session_id else {
+            return Ok(Step::Resume);
+        };
+        return crate::saml::sign_in::deliver(
+            state,
+            client_ctx,
+            flow,
+            sign_in,
+            crate::saml::sign_in::Subject {
+                user_id: identity.user_id,
+                auth_time: identity.auth_time,
+                amr: &identity.amr,
+                session_id,
+            },
+        )
+        .await
+        .map(Step::Done);
     }
 
     // Keycloak's application-initiated action, before consent

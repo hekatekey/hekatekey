@@ -3,10 +3,12 @@
 //!   and downstream SP clients (`/organizations/current/saml/clients`) ([`admin`])
 //! - Phase 1 — Service Provider (SP) endpoints: metadata, login, ACS ([`sp_routes`])
 //! - Phase 2 — Identity Provider (IdP) endpoints: metadata, SSO, SLO ([`idp_routes`])
+//!   with the sign-in between a request and its response ([`sign_in`])
 //!   and Keycloak realm aliases (`/realms/{realm}/protocol/saml[/descriptor]`)
 
 pub mod admin;
 pub mod idp_routes;
+pub(crate) mod sign_in;
 pub mod sp_routes;
 
 use std::collections::HashMap;

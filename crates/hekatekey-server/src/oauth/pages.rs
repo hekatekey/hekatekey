@@ -88,7 +88,7 @@ pub(crate) async fn login(
         .await
         .map_err(|e| crate::internal_error("reading MFA status", e))?;
     if mfa {
-        let client = client_of(state, interaction).await?;
+        let client = authorize::client_of(state, &interaction.state.request).await?;
         let policy = super::resources::client_policy(state, &client).await?;
         let client_org = client.org_id.filter(|_| !policy.all_organizations);
         let orgs = authorize::eligible_organizations(state, user.user_id, client_org).await?;
@@ -445,20 +445,6 @@ pub(crate) async fn load_or_expired(
     }
 }
 
-async fn client_of(
-    state: &HekatekeyState,
-    interaction: &Interaction,
-) -> Result<OAuthClient, ApiError> {
-    crate::clients::lookup_client(state, &interaction.state.request.client_id, None)
-        .await
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "the client is no longer registered",
-            )
-        })
-}
-
 /// Take the flash message (shown once).
 async fn take_flash(state: &HekatekeyState, interaction: &mut Interaction) -> Option<String> {
     let flash = interaction.state.flash.take();
@@ -477,7 +463,7 @@ pub(crate) async fn render_step_page(
     extra: impl FnOnce(&Interaction) -> Value,
     status: StatusCode,
 ) -> Response {
-    let client = match client_of(state, &interaction).await {
+    let client = match authorize::client_of(state, &interaction.state.request).await {
         Ok(client) => client,
         Err(e) => return e.into_response(),
     };
@@ -528,7 +514,9 @@ pub async fn login_page(
             .map(|u| u.email),
         _ => None,
     };
-    let client = client_of(&state, &interaction).await.ok();
+    let client = authorize::client_of(&state, &interaction.state.request)
+        .await
+        .ok();
     let org = theme_org(&state, &interaction, client.as_ref()).await;
     let base = render::base_path(&state).await;
     let identity_providers: Vec<Value> = match org {

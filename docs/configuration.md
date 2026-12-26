@@ -118,10 +118,34 @@ decide for all of them.
 | `tokens.refreshAbsoluteLifetimeSeconds` | integer ≥ idle timeout, ≤ 31536000 | `2592000` (30 days) | global | Hard limit of a refresh-token family; never past the session it came from. |
 | `tokens.signingAlgorithm` | string | `"ML-DSA-65"` | global | `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the algorithm access tokens are signed with. A key for each always exists and is published in the JWKS. |
 | `tokens.responseSigningAlgorithm` | string | `"ML-DSA-65"` | global | Same values: the algorithm of ID tokens, JARM responses, back-channel logout tokens and JWT introspection responses for a client that registered none, and what a newly registered client gets as `id_token_signed_response_alg`. A client whose library cannot verify ML-DSA registers `ES256`, `PS256` or `RS256` (OpenID Connect Registration and RFC 9701 name RS256 as the default; Hekatekey deliberately does not). FAPI 2.0 clients always get PS256 or ES256. |
-| `tokens.keyRetireGraceSeconds` | integer 0–86400 | `90` | global | How much longer than the access-token lifetime a rotated-out key stays in the JWKS. A safe floor (lifetime + key cache + clock leeway) always applies. |
+| `tokens.keyRetireGraceSeconds` | integer 0–86400 | `90` | global | How much longer than the access-token lifetime a rotated-out key stays in the JWKS. A safe floor (lifetime + key cache + clock leeway) always applies. A rotation publishes the new key before it signs: see [Rotating signing keys](#rotating-signing-keys). |
 | `tokens.clockLeewaySeconds` | integer 0–300 | `30` | global | Clock-skew tolerance on `exp`/`nbf`/`iat`. |
 | `tokens.keyAdminOrg` | UUID or `null` | `null` | global | Owners of this organization may list and rotate signing keys, besides platform operators. |
 | `tokens.resources` | — | — | — | Removed: resources live in the resource registry (see [Resources](#resources-rfc-8707)). A stored list is moved into the registry as global entries when the server migrates its schema; a settings document naming it is refused. |
+
+### Rotating signing keys
+
+`POST /auth/signing-keys/rotate` replaces the key of every algorithm, in two
+steps:
+
+1. The new keys are published in `/.well-known/jwks.json` with the state
+   `next`. They sign nothing yet: other instances keep the key set they loaded
+   for up to 60 seconds and clients for up to 300, and a client must not meet a
+   token whose `kid` it cannot find.
+2. At `activateAfter` (those times plus `tokens.clockLeewaySeconds`) a
+   background task of `hekatekey serve` makes them `active`. The previous keys
+   become `retiring`: they sign nothing, and stay published until every token
+   they signed has expired.
+
+Another rotation before `activateAfter` changes nothing. If no instance is
+running at that time, the previous keys keep signing until one is.
+
+For keys that must stop signing now, use
+`POST /auth/signing-keys/rotate?immediate=true`. Clients that cached the key
+set refuse new tokens until they fetch it again.
+
+Upgrade every instance before the first rotation: earlier versions do not know
+the state `next` and fail to load a key set that has one.
 
 ### DPoP (sender-constrained tokens)
 

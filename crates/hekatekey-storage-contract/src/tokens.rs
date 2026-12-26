@@ -9,7 +9,8 @@ use hekatekey_identity::refresh::{
     RefreshExchange, RefreshPolicy, RefreshRejection,
 };
 use hekatekey_identity::signing_key::{
-    generate_signing_key, publishable_jwks, KeyEncryptionKey, SigningAlgorithm, SigningKeyState,
+    generate_signing_key, generate_signing_key_for, publishable_jwks, KeyEncryptionKey,
+    SigningAlgorithm, SigningKeyState,
 };
 use uuid::Uuid;
 
@@ -411,4 +412,70 @@ pub async fn signing_keys_rotate_and_retire(stores: &Stores) {
     assert!(rotated.contains(&active[0]));
     let (material, _) = keys.active_key_material(alg).await.unwrap().unwrap();
     assert_eq!(material.kid, active[0]);
+}
+
+pub async fn a_signing_key_is_published_before_it_signs(stores: &Stores) {
+    let keys = &stores.signing_keys;
+    let kek = KeyEncryptionKey::from_bytes(&[42u8; 32]).unwrap();
+    let alg = SigningAlgorithm::Rs256;
+    let fresh = || generate_signing_key_for(alg, &kek).unwrap();
+    let now = Utc::now();
+    let due = now + Duration::minutes(6);
+    let delay = Duration::minutes(10);
+    let signing = || async { keys.active_key_material(alg).await.unwrap().unwrap() };
+    let state_of = |kid: String| async move {
+        let listed = keys.list_keys().await.unwrap();
+        listed.into_iter().find(|k| k.kid == kid).unwrap()
+    };
+
+    // Nothing signs yet, so there is nothing to wait for.
+    let first = keys.publish_next(fresh(), now, due).await.unwrap();
+    assert_eq!(first.state, SigningKeyState::Active);
+    assert_eq!(signing().await.0.kid, first.kid);
+    assert!(keys.activate_next(alg, due, delay).await.unwrap().is_none());
+
+    // The next key is published while the first one signs. Asking again, also
+    // at the same time, keeps the key and its date.
+    let candidate = fresh();
+    let sealed = candidate.sealed_private.clone();
+    let next = keys.publish_next(candidate, now, due).await.unwrap();
+    assert_eq!(next.state, SigningKeyState::Next);
+    assert_eq!(next.activated_at, None);
+    let later = due + Duration::hours(1);
+    let (a, b) = tokio::join!(
+        keys.publish_next(fresh(), now, later),
+        keys.publish_next(fresh(), now, later)
+    );
+    assert_eq!([&a.unwrap(), &b.unwrap()], [&next, &next]);
+    assert_eq!(signing().await.0.kid, first.kid);
+    let published = publishable_jwks(&keys.list_keys().await.unwrap(), now);
+    assert!(published.find(&first.kid).is_some() && published.find(&next.kid).is_some());
+
+    // It takes over when its time comes, once.
+    let early = due - Duration::seconds(1);
+    let activated = keys.activate_next(alg, early, delay).await.unwrap();
+    assert!(activated.is_none());
+    let (a, b) = tokio::join!(
+        keys.activate_next(alg, due, delay),
+        keys.activate_next(alg, due, delay)
+    );
+    let activated: Vec<_> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
+    assert_eq!(activated.len(), 1);
+    assert_eq!(activated[0].kid, next.kid);
+    assert_eq!(activated[0].state, SigningKeyState::Active);
+    let (active, material) = signing().await;
+    assert_eq!((active.kid, material), (next.kid.clone(), sealed));
+    let demoted = state_of(first.kid).await;
+    assert_eq!(demoted.state, SigningKeyState::Retiring);
+    let retire_after = demoted.retire_after.unwrap();
+    assert!((retire_after - (due + delay)).abs() < Duration::milliseconds(1));
+
+    // An immediate rotation also drops a key still waiting to sign.
+    let waiting = keys.publish_next(fresh(), now, due).await.unwrap();
+    let urgent = keys.rotate(fresh(), now, delay).await.unwrap();
+    assert_eq!(signing().await.0.kid, urgent.kid);
+    assert_eq!(state_of(waiting.kid).await.state, SigningKeyState::Retired);
+    assert!(keys.activate_next(alg, due, delay).await.unwrap().is_none());
+    let replacement = keys.publish_next(fresh(), now, due).await.unwrap();
+    assert_eq!(replacement.state, SigningKeyState::Next);
 }

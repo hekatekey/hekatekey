@@ -559,13 +559,38 @@ async fn enforce_registration_rate_limit(
     }
 }
 
-/// The organization a registration goes into (see the module doc
-/// comment).
+/// Non-interactive grant types that cannot be self-registered without an
+/// initial access token.
+const OPEN_REGISTRATION_FORBIDDEN_GRANTS: [&str; 2] = [
+    "client_credentials",
+    "urn:ietf:params:oauth:grant-type:jwt-bearer",
+];
+
+fn check_open_registration_grants(
+    metadata: &ClientMetadata,
+    existing: Option<&ClientMetadata>,
+) -> Result<(), Reply> {
+    for grant in OPEN_REGISTRATION_FORBIDDEN_GRANTS {
+        let requested = metadata.grant_types().iter().any(|g| g == grant);
+        let already_allowed =
+            existing.is_some_and(|prev| prev.grant_types().iter().any(|g| g == grant));
+        if requested && !already_allowed {
+            return Err(metadata_error(format!(
+                "the `{grant}` grant cannot be added through self-service registration; \
+                 an initial access token at registration or an administrator is required"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The organization a registration goes into and whether an initial access
+/// token authenticated the request (see the module doc comment).
 async fn registration_org(
     state: &HekatekeyState,
     headers: &HeaderMap,
     global: &EffectiveSettings,
-) -> Result<Uuid, Reply> {
+) -> Result<(Uuid, bool), Reply> {
     let (org_id, with_token) = match bearer(headers) {
         Some(token) => {
             let org = if token.starts_with("wsi_") {
@@ -618,7 +643,7 @@ async fn registration_org(
             "this organization is suspended",
         ));
     }
-    Ok(org_id)
+    Ok((org_id, with_token))
 }
 
 /// Register a client (RFC 7591 §3.1, OpenID Connect Registration §3.1).
@@ -669,9 +694,12 @@ async fn register(
     let global = state.global_settings().await.map_err(Reply::from)?;
     enforce_registration_rate_limit(state, &global, context).await?;
     let body = json_body(headers, body)?;
-    let org_id = registration_org(state, headers, &global).await?;
+    let (org_id, with_token) = registration_org(state, headers, &global).await?;
     let settings = state.org_settings(org_id).await.map_err(Reply::from)?;
     let metadata = prepare_metadata(state, &settings, &body).await?;
+    if !with_token {
+        check_open_registration_grants(&metadata, None)?;
+    }
     let client_id = generate_client_id();
     let secret = if metadata.auth_method().uses_secret() {
         Some(issue_secret(state, &client_id, true, settings.clients.secret_ttl).await?)
@@ -903,6 +931,7 @@ async fn update(
         .ok_or_else(|| server_error("updating a client", "client without organization"))?;
     let settings = state.org_settings(org_id).await.map_err(Reply::from)?;
     let metadata = prepare_metadata(state, &settings, &body).await?;
+    check_open_registration_grants(&metadata, Some(&client.metadata))?;
     let new_secret =
         reconcile_secret(state, &client, &metadata, settings.clients.secret_ttl).await?;
     let updated = state

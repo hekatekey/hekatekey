@@ -781,3 +781,134 @@ async fn keys_events_credentials_and_the_user_profile() {
 async fn realm_id(app: &App, api: &reqwest::Client, base: &str) -> Value {
     get(app, api, base).await.body["id"].clone()
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn brute_force_endpoints_isolate_shared_accounts_across_realms() {
+    let (app, db) = setup!("kc4_attack_isolation");
+    let ops = operator(&app).await;
+
+    let (_, _alice_me) = signup(&app, "alice@example.com", "Acme").await;
+    let (bob_browser, bob_me) = signup(&app, "bob@example.com", "Globex").await;
+    let acme = realm_of(&app, &ops, "Acme").await;
+    let globex = realm_of(&app, &ops, "Globex").await;
+    let globex_org_id: uuid::Uuid = bob_me["organization"]["organizationId"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Create a shared user in Acme and also make them a member of Globex,
+    // plus a user exclusive to Globex.
+    let shared_created = post(
+        &app,
+        &ops,
+        &format!("/admin/realms/{acme}/users"),
+        json!({
+            "username": "shared@example.com",
+            "email": "shared@example.com",
+            "enabled": true,
+            "credentials": [{ "type": "password", "value": PASSWORD, "temporary": false }]
+        }),
+    )
+    .await;
+    assert_eq!(shared_created.status, 201, "{}", shared_created.text);
+    let shared_id = id_from_location(&shared_created);
+    let shared_uuid: uuid::Uuid = shared_id.parse().unwrap();
+    app.state
+        .storage()
+        .orgs
+        .add_member(
+            globex_org_id,
+            shared_uuid,
+            hekatekey_identity::role::Role::Member,
+            hekatekey_identity::role::MemberStatus::Active,
+        )
+        .await
+        .unwrap();
+
+    let solo_created = post(
+        &app,
+        &ops,
+        &format!("/admin/realms/{globex}/users"),
+        json!({
+            "username": "solo@example.com",
+            "email": "solo@example.com",
+            "enabled": true,
+            "credentials": [{ "type": "password", "value": PASSWORD, "temporary": false }]
+        }),
+    )
+    .await;
+    assert_eq!(solo_created.status, 201, "{}", solo_created.text);
+    let solo_id = id_from_location(&solo_created);
+
+    for _ in 0..2 {
+        assert_eq!(
+            login(&app, "shared@example.com", "wrong password here")
+                .await
+                .status,
+            401
+        );
+        assert_eq!(
+            login(&app, "solo@example.com", "wrong password here")
+                .await
+                .status,
+            401
+        );
+    }
+
+    // Bob is the owner of Globex (realm admin, NOT a platform operator).
+    let bob_token = send(bob_browser.post(app.url("/auth/token"))).await;
+    assert_eq!(bob_token.status, 200, "{}", bob_token.text);
+    let bob_api = bearer(bob_token.body["access_token"].as_str().unwrap());
+    let base = format!("/admin/realms/{globex}/attack-detection/brute-force/users");
+
+    // For a Globex-only user, Globex's admin sees failure count and IP.
+    let solo_status = get(&app, &bob_api, &format!("{base}/{solo_id}")).await;
+    assert_eq!(solo_status.status, 200, "{}", solo_status.text);
+    assert_eq!(solo_status.body["numFailures"], 2);
+    assert_ne!(solo_status.body["lastIPFailure"], "n/a");
+
+    // For a user shared with Acme, Globex's admin does not receive global
+    // failure IPs and cannot clear the shared lockout.
+    let shared_status = get(&app, &bob_api, &format!("{base}/{shared_id}")).await;
+    assert_eq!(shared_status.status, 200, "{}", shared_status.text);
+    assert_eq!(shared_status.body["numFailures"], 2);
+    assert_eq!(shared_status.body["lastIPFailure"], "n/a");
+
+    let clear_shared = delete(&app, &bob_api, &format!("{base}/{shared_id}")).await;
+    assert_eq!(clear_shared.status, 403, "{}", clear_shared.text);
+    assert_eq!(
+        get(&app, &bob_api, &format!("{base}/{shared_id}"))
+            .await
+            .body["numFailures"],
+        2
+    );
+
+    // Clearing all in Globex clears the Globex-only member while skipping
+    // the shared account.
+    assert_eq!(delete(&app, &bob_api, &base).await.status, 204);
+    assert_eq!(
+        get(&app, &bob_api, &format!("{base}/{solo_id}")).await.body["numFailures"],
+        0
+    );
+    assert_eq!(
+        get(&app, &bob_api, &format!("{base}/{shared_id}"))
+            .await
+            .body["numFailures"],
+        2
+    );
+
+    // A platform operator may clear the shared account's lockout.
+    assert_eq!(
+        delete(&app, &ops, &format!("{base}/{shared_id}"))
+            .await
+            .status,
+        204
+    );
+    assert_eq!(
+        get(&app, &ops, &format!("{base}/{shared_id}")).await.body["numFailures"],
+        0
+    );
+
+    finish(db).await;
+}
