@@ -6,6 +6,8 @@
 //!
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use hekatekey_server::testing::scim::{browser, send, signup, Resp, PASSWORD};
 use hekatekey_server::testing::{isolated_pool, spawn, App, TestDb};
 use serde_json::{json, Value};
@@ -633,6 +635,8 @@ async fn keys_events_credentials_and_the_user_profile() {
         assert_eq!(&key["algorithm"], alg);
         assert_eq!(key["status"], "ACTIVE");
         assert_eq!(key["use"], "SIG");
+        let public_key = STANDARD.decode(key["publicKey"].as_str().unwrap());
+        assert_eq!(public_key.unwrap()[0], 0x30, "a DER sequence");
     }
 
     // Events from the audit log.

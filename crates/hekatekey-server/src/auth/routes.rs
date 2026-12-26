@@ -1516,6 +1516,15 @@ pub async fn remove_member(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn cannot_leave(e: Error) -> ApiError {
+    match rules::OrgRuleViolation::of(&e) {
+        Some(rules::OrgRuleViolation::LastActiveOwner) => {
+            bad_request(rules::OrgRuleViolation::LastActiveOwnerCannotLeave.to_string())
+        }
+        _ => platform("leaving the organization", e),
+    }
+}
+
 /// Leave the current organization. Continues in another organization of
 /// the user's when there is one (200 with the new session); otherwise signs
 /// out (204).
@@ -1542,10 +1551,7 @@ pub async fn leave_organization(
     auth.orgs
         .remove_member(user.org_id, user.user_id)
         .await
-        .map_err(|e| match rules::OrgRuleViolation::of(&e) {
-            Some(_) => bad_request(rules::OrgRuleViolation::LastActiveOwnerCannotLeave.to_string()),
-            None => platform("leaving the organization", e),
-        })?;
+        .map_err(cannot_leave)?;
     super::admin_routes::sign_out_in_org(
         auth,
         user.org_id,
@@ -2190,6 +2196,18 @@ pub async fn revoke_api_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaving_is_refused_with_the_rule_that_refused_it() {
+        use rules::OrgRuleViolation::*;
+        for (violation, told) in [
+            (LastActiveOwner, LastActiveOwnerCannotLeave),
+            (TargetNotActiveMember, TargetNotActiveMember),
+        ] {
+            let refused = cannot_leave(violation.into());
+            assert_eq!(refused.message(), told.to_string());
+        }
+    }
 
     #[test]
     fn emails_are_trimmed_lowercased_and_checked() {

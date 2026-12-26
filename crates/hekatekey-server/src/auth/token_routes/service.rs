@@ -1,5 +1,6 @@
 use super::*;
 use hekatekey_identity::oauth_client::{client_subject_uuid, GRANT_CLIENT_CREDENTIALS};
+use hekatekey_identity::oidc::OPENID_SCOPES;
 
 // ── the service ──────────────────────────────────────────────────────────
 
@@ -549,6 +550,28 @@ pub(crate) async fn role_scopes(
     Ok(auth.org_settings(org_id).await?.scopes_for_role(role))
 }
 
+/// `scopes` without the API scopes `role` does not hold in `org_id`: the
+/// OpenID Connect ones say what a client learns about the user, and any
+/// member may release them. What the role lacks is left out rather than
+/// refused, as Keycloak does with a client scope whose roles the user lacks
+/// (`DefaultClientSessionContext.isClientScopePermittedForUser`).
+pub(crate) async fn within_role(
+    auth: &HekatekeyState,
+    org_id: Uuid,
+    role: Option<Role>,
+    scopes: &[String],
+) -> Result<Vec<String>, ApiError> {
+    let held = match role {
+        Some(role) => role_scopes(auth, org_id, role).await?,
+        None => ScopeSet::empty(),
+    };
+    Ok(scopes
+        .iter()
+        .filter(|scope| OPENID_SCOPES.contains(&scope.as_str()) || held.allows(scope))
+        .cloned()
+        .collect())
+}
+
 // ── resolving a bearer access token (called by the middleware) ───────────
 
 /// The principal an access token speaks for, with every issuer-side check
@@ -641,32 +664,30 @@ async fn check_binding(
     let Some(config) = token_config(auth, None).await? else {
         return Err(ApiError::invalid_token());
     };
-    let proof = auth
-        .dpop
+    auth.dpop
         .verify(
             &config,
             headers,
             method,
             path,
             Some(token),
-            ProofSite::Resource,
+            ProofSite::Resource { bound_to: bound },
         )
         .await
         .map_err(|e| match e {
             hekatekey_resource::dpop::DpopError::Unavailable => {
                 internal_error("verifying a DPoP proof", e)
             }
+            hekatekey_resource::dpop::DpopError::KeyMismatch => ApiError::dpop_challenge(
+                "invalid_token",
+                "the DPoP proof is not signed by the key this token is bound to",
+            ),
             other => ApiError::dpop_challenge("invalid_dpop_proof", &other.to_string()),
         })?
         .ok_or_else(|| {
             ApiError::dpop_challenge("invalid_dpop_proof", "a DPoP proof is required")
         })?;
-    hekatekey_resource::dpop::check_bound_key(Some(bound), Some(&proof)).map_err(|_| {
-        ApiError::dpop_challenge(
-            "invalid_token",
-            "the DPoP proof is not signed by the key this token is bound to",
-        )
-    })
+    Ok(())
 }
 
 /// For a user token issued to an OAuth client rather than to the user's own

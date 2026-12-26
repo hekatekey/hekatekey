@@ -1,5 +1,6 @@
 use super::*;
 use hekatekey_identity::oauth_client::ClientSource;
+use hekatekey_identity::oidc::OPENID_SCOPES;
 
 // ── introspection + revocation ───────────────────────────────────────────
 
@@ -294,9 +295,9 @@ pub(super) async fn introspect_token(
         let standing = member_standing(auth, family.org_id, family.user_id)
             .await
             .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
-        if standing.role_for_token(record.created_at).is_none() {
+        let Some(role) = standing.role_for_token(record.created_at) else {
             return Ok(inactive());
-        }
+        };
         if let Some(agent_id) = family.context.as_ref().and_then(|ctx| ctx.agent_id) {
             let agent = live_agent(auth, family.org_id, agent_id)
                 .await
@@ -314,9 +315,13 @@ pub(super) async fn introspect_token(
             .family_x5t(family.family_id)
             .await
             .map_err(|e| OAuthError::server("introspecting a token", e))?;
+        let scopes = within_role(auth, family.org_id, Some(role), &family.scopes.to_stored())
+            .await
+            .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
         return Ok(IntrospectionResponse {
             active: true,
-            scope: Some(scope_string(&family.scopes)),
+            // What a refresh would issue now.
+            scope: Some(scopes.join(" ")),
             client_id: Some(published(&family.client_id).await?),
             exp: Some(judged.token_ends_at(family, &record).timestamp()),
             iat: Some(record.created_at.timestamp()),
@@ -334,8 +339,9 @@ pub(super) async fn introspect_token(
     }
     // Everything the middleware checks, so introspection and this server
     // agree on whether a token is live — for tokens of every audience.
-    let Ok(ResolvedToken { claims, .. }) =
-        resolve_access_token(auth, token, AudienceRule::Any).await
+    let Ok(ResolvedToken {
+        principal, claims, ..
+    }) = resolve_access_token(auth, token, AudienceRule::Any).await
     else {
         return Ok(inactive());
     };
@@ -357,9 +363,16 @@ pub(super) async fn introspect_token(
     if !authorized_caller {
         return Ok(inactive());
     }
+    // What the token may do now, as at this server's own API: the principal
+    // holds of its API scopes what the role, client or agent still has.
+    let scopes: Vec<&str> = claims
+        .scope
+        .split_whitespace()
+        .filter(|scope| OPENID_SCOPES.contains(scope) || principal.allows(scope))
+        .collect();
     Ok(IntrospectionResponse {
         active: true,
-        scope: Some(claims.scope.clone()),
+        scope: Some(scopes.join(" ")),
         client_id: Some(published(&claims.client_id).await?),
         token_type: Some(token_type_of(&claims)),
         exp: Some(claims.exp),

@@ -228,6 +228,26 @@ async fn an_organization_customizes_its_pages_within_the_contract() {
         !login.body.contains("Welcome to"),
         "the built-in template again"
     );
+    // One that keeps the contract with the fixture and not with this client
+    // is stored, and the built-in page is shown in its place.
+    let depends = good.replace("<form", r#"{% if client.name == "Fixture App" %}<form"#);
+    let depends = depends.replace("</form>", "</form>{% endif %}");
+    let stored = http
+        .put(app.url(&format!("{scope}/templates/login.html")))
+        .body(depends)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stored.status().as_u16(), 200);
+    let other = Browser::new(&app);
+    let login = other
+        .open(&Authorize::new(&client_id, REDIRECT).url(&app.base))
+        .await
+        .page();
+    assert!(!login.body.contains("Welcome to"));
+    let consent = other.login(&login, &owner.email, PASSWORD).await.page();
+    assert!(consent.has("button#consent-approve"));
+
     let preview = http
         .get(app.url(&format!("{scope}/preview/consent")))
         .send()
@@ -307,6 +327,44 @@ async fn a_custom_domain_selects_its_organization() {
     assert!(is_somebodys(&app, &elsewhere, "login.acme.test").await);
     assert!(is_somebodys(&app, &elsewhere, "Login.acme.test.:443").await);
     assert!(!is_somebodys(&app, &elsewhere, "login.other.test").await);
+    db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_theme_leaves_the_settings_written_at_the_same_time() {
+    use hekatekey_identity::storage::SettingsScope;
+    let Some((pool, db)) = isolated_pool("ui_theme_race").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let owner = signup(&app, "ada@example.com", "Acme").await;
+    let scope = SettingsScope::Organization(owner.org.parse().unwrap());
+    let store = hekatekey_postgres::storage(pool.clone()).settings;
+    for round in 0..20 {
+        let domain = format!("login{round}.acme.test");
+        let other_writer = async {
+            loop {
+                let row = store.get(scope).await.unwrap();
+                let version = row.as_ref().map(|row| row.version);
+                let mut document = row.map_or_else(|| json!({}), |row| row.document);
+                document["customDomain"] = json!(domain);
+                let written = store.replace(scope, &document, version, None).await;
+                if written.unwrap().is_some() {
+                    break;
+                }
+            }
+        };
+        let theme = owner
+            .api
+            .put(app.url(&format!("/admin/ui/{}/theme", owner.org)))
+            .json(&json!({ "displayName": format!("Acme {round}") }))
+            .send();
+        let (answer, ()) = tokio::join!(theme, other_writer);
+        assert_eq!(answer.unwrap().status().as_u16(), 200);
+        let kept = store.get(scope).await.unwrap().unwrap().document;
+        assert_eq!(kept["theme"]["displayName"], format!("Acme {round}"));
+        assert_eq!(kept["customDomain"], domain, "round {round}");
+    }
     db.cleanup().await;
 }
 

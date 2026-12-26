@@ -196,6 +196,33 @@ pub(super) async fn verify_signed_request(
     Ok(parameters)
 }
 
+/// The user `client` knows as `sub`. A pairwise `sub` is a hash, so it is
+/// compared with the one of each member of `org_id`.
+async fn user_of_subject(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    org_id: Uuid,
+    sub: &str,
+) -> Result<Option<Uuid>, OAuthError> {
+    let subjects = state
+        .oauth
+        .subject_resolver()
+        .await
+        .map_err(|e| OAuthError::server("subject identifiers", e))?;
+    if let Ok(user_id) = Uuid::parse_str(sub) {
+        return Ok(Some(user_id).filter(|id| subjects.subject_for(client, *id) == sub));
+    }
+    let members = state
+        .orgs
+        .list_members(org_id)
+        .await
+        .map_err(|e| OAuthError::server("listing the members", e))?;
+    Ok(members
+        .into_iter()
+        .map(|member| member.user_id)
+        .find(|id| subjects.subject_for(client, *id) == sub))
+}
+
 /// The user a hint names, as a member of `org_id` (§7.2).
 pub(super) async fn resolve_user(
     state: &HekatekeyState,
@@ -244,7 +271,9 @@ pub(super) async fn resolve_user(
                     "id_token_hint was not issued to this client",
                 ));
             }
-            Uuid::parse_str(&claims.sub).map_err(|_| unknown())?
+            user_of_subject(state, client, org_id, &claims.sub)
+                .await?
+                .ok_or_else(unknown)?
         }
         UserHint::LoginHintToken(_) => {
             return Err(ciba_error(
@@ -458,6 +487,13 @@ pub(super) async fn authenticate_request(
             ));
         }
     }
+    // The user is asked for only what their role holds.
+    let role = member_in_good_standing(state, org_id, user_id)
+        .await
+        .map_err(|_| OAuthError::server("checking access", "access check failed"))?;
+    let scopes = within_role(state, org_id, role, &scopes)
+        .await
+        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
     let binding_message = source.get("binding_message")?;
     if let Some(message) = &binding_message {
         if !is_valid_binding_message(message) {
