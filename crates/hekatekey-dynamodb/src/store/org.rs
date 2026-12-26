@@ -64,7 +64,7 @@ pub(crate) fn membership_from(item: &Item) -> Result<Membership, Error> {
 }
 
 /// How emails are compared.
-fn normalized(email: &str) -> String {
+pub(super) fn normalized(email: &str) -> String {
     email.to_lowercase()
 }
 
@@ -372,6 +372,7 @@ impl OrganizationStore for DynamoOrganizationStore {
             let put = tx.update(&self.table, user_key(user_id), update, Some(unchanged));
             let mut claim = None;
             if old != new {
+                super::password_reset::end_latest(&self.table, &mut tx, user_id).await?;
                 let owner = user_id.to_string();
                 if let Some(old) = &old {
                     email_sentinel(&[old]).release(&self.table, &mut tx, &owner);

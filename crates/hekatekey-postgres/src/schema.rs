@@ -1093,7 +1093,8 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: "0025_sign_ins",
-        description: "When the sign-ins in progress of a user or an organization ended",
+        description:
+            "When sign-ins in progress ended, and whom a password reset link was mailed to",
         sql: crate::session_store::SIGN_IN_MIGRATIONS,
     },
 ];

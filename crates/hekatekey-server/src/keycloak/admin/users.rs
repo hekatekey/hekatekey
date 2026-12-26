@@ -396,17 +396,25 @@ fn conflict(e: KcError) -> KcError {
     }
 }
 
-async fn set_email_verified(state: &HekatekeyState, user_id: Uuid, verified: bool) -> KcResult<()> {
+/// `address`: the one the caller speaks of, if they say.
+async fn set_email_verified(
+    state: &HekatekeyState,
+    user_id: Uuid,
+    address: Option<&str>,
+    verified: bool,
+) -> KcResult<()> {
     // A member whose account another organization shares keeps what that
     // account has: every organization's clients read this flag.
     if state.orgs.list_organizations_for_user(user_id).await?.len() > 1 {
         return Ok(());
     }
-    state
-        .storage
-        .oidc
-        .set_email_verified(user_id, verified)
-        .await?;
+    let oidc = &state.storage.oidc;
+    match address.filter(|_| verified) {
+        Some(address) => {
+            oidc.verify_email(user_id, address).await?;
+        }
+        None => oidc.set_email_verified(user_id, verified).await?,
+    }
     Ok(())
 }
 
@@ -444,7 +452,8 @@ async fn apply_extras(
     body: &Map<String, Value>,
 ) -> KcResult<()> {
     if let Some(verified) = body.get("emailVerified").and_then(Value::as_bool) {
-        set_email_verified(state, user_id, verified).await?;
+        let address = body.get("email").and_then(Value::as_str).map(str::trim);
+        set_email_verified(state, user_id, address, verified).await?;
     }
     if let Some(attributes) = body.get("attributes").filter(|v| !v.is_null()) {
         state

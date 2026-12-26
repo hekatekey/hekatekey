@@ -2215,7 +2215,10 @@ impl World {
         let hash = reset::hash_password_reset_token(&token);
         let resets = &self.app.state.storage().password_resets;
         let ttl = chrono::Duration::minutes(30);
-        let made = resets.create_password_reset(user, &hash, ttl).await;
+        let address = format!("{name}@directory.example");
+        let made = resets
+            .create_password_reset(user, &address, &hash, ttl)
+            .await;
         made.unwrap();
         token
     }

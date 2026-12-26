@@ -935,8 +935,11 @@ async fn verify_email(
     let Some(profile) = oidc.user_profile(link.user_id).await? else {
         return Ok(());
     };
-    if user.email.is_some() && profile.email == user.email && profile.email_verified != Some(true) {
-        oidc.set_email_verified(link.user_id, true).await?;
+    let Some(email) = &user.email else {
+        return Ok(());
+    };
+    if profile.email == user.email && profile.email_verified != Some(true) {
+        oidc.verify_email(link.user_id, email).await?;
     }
     Ok(())
 }

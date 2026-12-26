@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::password_reset::{PasswordReset, PasswordResetStore};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 pub struct PgPasswordResetStore {
@@ -25,13 +25,35 @@ fn db_err(e: sqlx::Error) -> Error {
     Error::Database(e.to_string())
 }
 
+/// End the links mailed to an address that is no longer the account's; part
+/// of every write that changes it. `stated`: what a directory gives an
+/// account without one.
+pub(crate) async fn end_links_to_other_addresses(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    stated: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    // A used one too: it may be given back.
+    sqlx::query(
+        "UPDATE hekatekey_password_resets r SET superseded_at = now() FROM hekatekey_users u \
+         WHERE r.user_id = $1 AND u.user_id = $1 AND r.superseded_at IS NULL \
+           AND lower(r.email) IS DISTINCT FROM lower(coalesce(u.email, $2))",
+    )
+    .bind(user_id)
+    .bind(stated)
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
 const COLUMNS: &str =
-    "reset_id, user_id, token_hash, created_at, expires_at, used_at, superseded_at";
+    "reset_id, user_id, email, token_hash, created_at, expires_at, used_at, superseded_at";
 
 fn reset_from_row(row: &sqlx::postgres::PgRow) -> Result<PasswordReset, Error> {
     Ok(PasswordReset {
         reset_id: row.try_get("reset_id").map_err(db_err)?,
         user_id: row.try_get("user_id").map_err(db_err)?,
+        email: row.try_get("email").map_err(db_err)?,
         token_hash: row.try_get("token_hash").map_err(db_err)?,
         created_at: row.try_get("created_at").map_err(db_err)?,
         expires_at: row.try_get("expires_at").map_err(db_err)?,
@@ -42,10 +64,11 @@ fn reset_from_row(row: &sqlx::postgres::PgRow) -> Result<PasswordReset, Error> {
 
 #[async_trait]
 impl PasswordResetStore for PgPasswordResetStore {
-    #[tracing::instrument(skip(self, token_hash), fields(%user_id))]
+    #[tracing::instrument(skip(self, email, token_hash), fields(%user_id))]
     async fn create_password_reset(
         &self,
         user_id: Uuid,
+        email: &str,
         token_hash: &str,
         ttl: Duration,
     ) -> Result<PasswordReset, Error> {
@@ -56,12 +79,18 @@ impl PasswordResetStore for PgPasswordResetStore {
         // per user. NO KEY UPDATE rather than UPDATE: it does not block
         // foreign-key checks (sessions, memberships) that other requests
         // take against this row in the meantime.
-        sqlx::query("SELECT 1 FROM hekatekey_users WHERE user_id = $1 FOR NO KEY UPDATE")
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_err)?
-            .ok_or_else(|| Error::not_found("User", user_id.to_string()))?;
+        let theirs: Option<bool> = sqlx::query_scalar(
+            "SELECT coalesce(lower(email) = lower($2), true) FROM hekatekey_users \
+             WHERE user_id = $1 FOR NO KEY UPDATE",
+        )
+        .bind(user_id)
+        .bind(email)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if theirs != Some(true) {
+            return Err(Error::not_found("User", user_id.to_string()));
+        }
 
         sqlx::query(
             "UPDATE hekatekey_password_resets SET superseded_at = now() \
@@ -76,14 +105,15 @@ impl PasswordResetStore for PgPasswordResetStore {
         let expires_at: DateTime<Utc> = Utc::now() + ttl;
         let row = sqlx::query(&format!(
             "INSERT INTO hekatekey_password_resets \
-                (reset_id, user_id, token_hash, expires_at) \
-             VALUES ($1, $2, $3, $4) \
+                (reset_id, user_id, token_hash, expires_at, email) \
+             VALUES ($1, $2, $3, $4, $5) \
              RETURNING {COLUMNS}"
         ))
         .bind(reset_id)
         .bind(user_id)
         .bind(token_hash)
         .bind(expires_at)
+        .bind(email)
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;

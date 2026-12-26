@@ -219,18 +219,31 @@ pub(crate) enum ResetMail {
     Pointless,
 }
 
+/// Where a link for `user` is mailed.
+async fn address_of(auth: &HekatekeyState, user: &User) -> Result<Option<String>, ApiError> {
+    if user.email.is_some() {
+        return Ok(user.email.clone());
+    }
+    super::sign_in_name::directory_email(&auth.storage, None, user.user_id)
+        .await
+        .map_err(|e| internal_error("password reset: reading the email", e))
+}
+
+/// Whether a link would still be mailed to where this one was.
+async fn is_theirs(auth: &HekatekeyState, reset: &PasswordReset) -> Result<bool, ApiError> {
+    let user = auth.orgs.get_user(reset.user_id).await;
+    let user = user.map_err(|e| internal_error("password reset: reading the account", e))?;
+    let address = address_of(auth, &user).await?;
+    Ok(address.is_some_and(|address| address.to_lowercase() == reset.email.to_lowercase()))
+}
+
 /// Everything `forgot` does after answering.
 pub(crate) async fn issue_password_reset(
     auth: &HekatekeyState,
     user: &User,
     lasting: Duration,
 ) -> Result<ResetMail, ApiError> {
-    let email = match &user.email {
-        Some(email) => Some(email.clone()),
-        None => super::sign_in_name::directory_email(&auth.storage, None, user.user_id)
-            .await
-            .map_err(|e| internal_error("password reset: reading the email", e))?,
-    };
+    let email = address_of(auth, user).await?;
     let Some(email) = email.as_deref() else {
         tracing::info!(user_id = %user.user_id, "no password reset: the account has no email");
         return Ok(ResetMail::Pointless);
@@ -274,7 +287,12 @@ pub(crate) async fn issue_password_reset(
 
     let token = generate_password_reset_token();
     auth.password_resets
-        .create_password_reset(user.user_id, &hash_password_reset_token(&token), lasting)
+        .create_password_reset(
+            user.user_id,
+            email,
+            &hash_password_reset_token(&token),
+            lasting,
+        )
         .await
         .map_err(|e| internal_error("password reset: creating the token", e))?;
 
@@ -356,6 +374,7 @@ pub async fn reset_password(
     if !password_reset_token_matches(token, &reset.token_hash)
         || password_reset_state(&reset, Utc::now()) != PasswordResetState::Pending
         || password_set_since(auth, &reset).await?
+        || !is_theirs(auth, &reset).await?
     {
         return Err(invalid_link());
     }
@@ -415,7 +434,7 @@ pub async fn reset_password(
     if let Err(e) = auth
         .provider
         .oidc
-        .set_email_verified(reset.user_id, true)
+        .verify_email(reset.user_id, &reset.email)
         .await
     {
         tracing::warn!(error = %e, "could not mark the email verified");

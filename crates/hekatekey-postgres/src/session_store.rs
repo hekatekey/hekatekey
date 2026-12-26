@@ -77,6 +77,10 @@ pub(crate) const SIGN_IN_MIGRATIONS: &str = "\
 ALTER TABLE hekatekey_users ADD COLUMN IF NOT EXISTS sign_ins_since TIMESTAMPTZ;
 ALTER TABLE hekatekey_memberships ADD COLUMN IF NOT EXISTS sign_ins_since TIMESTAMPTZ;
 ALTER TABLE hekatekey_organizations ADD COLUMN IF NOT EXISTS sign_ins_since TIMESTAMPTZ;
+-- Whom a reset link was mailed to. Those open before that was kept are over.
+UPDATE hekatekey_password_resets SET superseded_at = now()
+    WHERE used_at IS NULL AND superseded_at IS NULL;
+ALTER TABLE hekatekey_password_resets ADD COLUMN IF NOT EXISTS email TEXT NOT NULL DEFAULT '';
 ";
 
 /// End the sign-ins in progress of an account.

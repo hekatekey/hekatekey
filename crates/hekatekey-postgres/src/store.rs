@@ -20,6 +20,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::member_names;
+use crate::password_reset_store::end_links_to_other_addresses;
 
 pub struct PgOrganizationStore {
     pool: PgPool,
@@ -253,6 +254,9 @@ impl OrganizationStore for PgOrganizationStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
+        end_links_to_other_addresses(&mut tx, user_id, None)
+            .await
+            .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
 
         Ok(User {

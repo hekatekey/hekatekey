@@ -83,7 +83,7 @@ impl Ann {
         let hash = hash_password_reset_token(&token);
         let resets = &self.world.app.state.storage().password_resets;
         let user = self.id.parse().unwrap();
-        let made = resets.create_password_reset(user, &hash, Duration::hours(1));
+        let made = resets.create_password_reset(user, EMAIL, &hash, Duration::hours(1));
         made.await.unwrap();
         token
     }

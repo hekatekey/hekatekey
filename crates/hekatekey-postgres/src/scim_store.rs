@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use crate::credential_store::replace_password;
 use crate::member_names;
+use crate::password_reset_store::end_links_to_other_addresses;
 
 pub struct PgScimStore {
     pool: PgPool,
@@ -754,6 +755,13 @@ impl ScimStore for PgScimStore {
             write.external_id.as_deref(),
         )
         .await?;
+        let stated = write
+            .document
+            .get("emails")
+            .and_then(|emails| emails[0]["value"].as_str());
+        end_links_to_other_addresses(&mut tx, user_id, stated)
+            .await
+            .map_err(store_err)?;
         tx.commit().await.map_err(store_err)?;
         Ok(outcome)
     }
