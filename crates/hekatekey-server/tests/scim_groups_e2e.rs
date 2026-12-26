@@ -7,6 +7,7 @@
 
 use hekatekey_server::testing;
 
+use hekatekey_server::testing::Stored as _;
 use serde_json::json;
 use testing::scim::*;
 
@@ -273,21 +274,11 @@ async fn okta_style_group_requests() {
 async fn groups_created_outside_scim_are_visible_and_sub_groups_protect_their_parent() {
     let (scim, db) = scim_setup!("scim_group_native");
     let org = uuid::Uuid::parse_str(&scim.org).unwrap();
-    let parent = uuid::Uuid::now_v7();
-    let child = uuid::Uuid::now_v7();
-    for (id, name, parent_id) in [
-        (parent, "Engineering", None),
-        (child, "Backend", Some(parent)),
-    ] {
-        sqlx::query("INSERT INTO hekatekey_groups (group_id, org_id, name, parent_group_id) VALUES ($1, $2, $3, $4)")
-            .bind(id)
-            .bind(org)
-            .bind(name)
-            .bind(parent_id)
-            .execute(&scim.pool)
-            .await
-            .unwrap();
-    }
+    let groups = db.storage().groups;
+    let parent = groups.create_group(org, "Engineering", None).await;
+    let parent = parent.unwrap().group_id;
+    let child = groups.create_group(org, "Backend", Some(parent)).await;
+    let child = child.unwrap().group_id;
     let list = scim.get("/Groups?sortBy=displayName").await;
     assert_eq!(
         Scim::ids(&list.body),

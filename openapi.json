@@ -12303,7 +12303,7 @@
             "items": {
               "type": "string"
             },
-            "description": "JWS algorithms accepted on DPoP proofs, advertised as\n`dpop_signing_alg_values_supported`. Asymmetric only: RSA\n(`RS*`, `PS*`), `ES256`, `ES384`, `EdDSA`, `ML-DSA-65`, `ML-DSA-87`.",
+            "description": "JWS algorithms accepted on DPoP proofs, advertised as\n`dpop_signing_alg_values_supported`. Asymmetric only: RSA\n(`RS*`, `PS*`), `ES256`, `ES384`, `ES512`, `EdDSA`, `ML-DSA-65`,\n`ML-DSA-87`.",
             "default": [
               "RS256",
               "RS384",
@@ -12313,6 +12313,7 @@
               "PS512",
               "ES256",
               "ES384",
+              "ES512",
               "EdDSA",
               "ML-DSA-65",
               "ML-DSA-87"
@@ -12508,6 +12509,7 @@
                 "PS512",
                 "ES256",
                 "ES384",
+                "ES512",
                 "EdDSA",
                 "ML-DSA-65",
                 "ML-DSA-87"

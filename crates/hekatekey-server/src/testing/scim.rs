@@ -5,7 +5,7 @@
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{json, Value};
 
-use super::{isolated_pool, spawn, App, TestDb};
+use super::{database, spawn, App, TestDb};
 
 pub const PASSWORD: &str = "correct horse battery staple";
 pub const USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
@@ -93,7 +93,6 @@ pub fn bearer(token: &str) -> reqwest::Client {
 /// An organization with its owner, and a SCIM client for it.
 pub struct Scim {
     pub app: App,
-    pub pool: sqlx::PgPool,
     pub org: String,
     pub owner: reqwest::Client,
     pub owner_id: String,
@@ -149,8 +148,8 @@ pub async fn provision(
 
 /// A server with `settings` patched in, an owner and a SCIM token.
 pub async fn setup_with(label: &str, settings: Value) -> Option<(Scim, TestDb)> {
-    let (pool, db) = isolated_pool(label).await?;
-    let app = spawn(&pool, settings).await;
+    let db = database(label).await?;
+    let app = spawn(&db, settings).await;
     let (owner, me) = signup(&app, "owner@example.com", "Acme").await;
     let org = me["organization"]["organizationId"]
         .as_str()
@@ -163,7 +162,6 @@ pub async fn setup_with(label: &str, settings: Value) -> Option<(Scim, TestDb)> 
     Some((
         Scim {
             app,
-            pool,
             org,
             owner,
             owner_id,

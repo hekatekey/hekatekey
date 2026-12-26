@@ -13,6 +13,7 @@ use chrono::Utc;
 use hekatekey_identity::jose::{test_rsa_pkcs8, JwsAlgorithm, JwsSigningKey};
 use hekatekey_identity::mailer::{EmailMessage, Mailer};
 use hekatekey_identity::ssrf::PrivateHosts;
+use hekatekey_identity::storage::SettingsScope;
 use hekatekey_server::clients::fetch::{FetchError, FetchLimits, Fetcher, SafeFetcher};
 use hekatekey_server::outbound::{Outbound, OutboundConfig, ProxyMappings};
 use hekatekey_server::settings::GlobalSettings;
@@ -21,7 +22,7 @@ use serde_json::{json, Value};
 use testing::oidc::{make_operator, signup};
 use testing::smtp::{Relay, SmtpRelay};
 use testing::tls::{outbound, Route, TestHttps, TestProxy};
-use testing::{isolated_pool, spawn, spawn_with_outbound};
+use testing::{database, spawn, spawn_with_outbound, Stored as _};
 
 async fn get(outbound: Arc<Outbound>, url: &str) -> Result<u16, FetchError> {
     let limits = FetchLimits {
@@ -208,7 +209,7 @@ async fn a_private_jwks_uri_works_only_when_the_operator_allows_it() {
         ("outbound_jwks_ok", vec!["localhost"], 200),
         ("outbound_jwks_no", vec!["other.corp"], 401),
     ] {
-        let Some((pool, db)) = isolated_pool(label).await else {
+        let Some(db) = database(label).await else {
             return;
         };
         let web = TestHttps::start().await;
@@ -218,7 +219,7 @@ async fn a_private_jwks_uri_works_only_when_the_operator_allows_it() {
             Route::json(&json!({"keys": [key.public_jwk("k1").unwrap()]})),
         );
         let app = spawn_with_outbound(
-            &pool,
+            &db,
             json!({ "issuer": ISSUER }),
             outbound(&web.ca_der, &private_hosts),
         )
@@ -300,10 +301,10 @@ fn the_stored_settings_cannot_widen_what_is_reached() {
 /// the server keeps answering, and only what is submitted is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn stored_settings_of_another_version_do_not_stop_the_server() {
-    let Some((pool, db)) = isolated_pool("settings_unknown").await else {
+    let Some(db) = database("settings_unknown").await else {
         return;
     };
-    let app = spawn(&pool, json!({"sessionTtlHours": 5})).await;
+    let app = spawn(&db, json!({"sessionTtlHours": 5})).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     make_operator(&app, &user).await;
     let settings = app.url("/admin/settings");
@@ -317,24 +318,19 @@ async fn stored_settings_of_another_version_do_not_stop_the_server() {
         }
     };
 
-    sqlx::query(
-        "UPDATE hekatekey_settings SET document = document || $1::jsonb WHERE id = 'global'",
-    )
-    .bind(
-        r#"{"later": 1, "logout": {"backchannel": {"maxAttempts": 3,
-            "allowedPrivateHosts": ["rp.corp"]}}}"#,
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO hekatekey_settings (id, org_id, document) \
-         VALUES ('org:' || $1::text, $1::uuid, '{\"accessTokenTtlSeconds\": 120, \"later\": {}}')",
-    )
-    .bind(user.org.parse::<uuid::Uuid>().unwrap())
-    .execute(&pool)
-    .await
-    .unwrap();
+    let stored = db.storage().settings;
+    let global = stored.get(SettingsScope::Global).await.unwrap();
+    let mut later = global.unwrap().document;
+    later["later"] = json!(1);
+    later["logout"] = json!({ "backchannel": {
+        "maxAttempts": 3, "allowedPrivateHosts": ["rp.corp"]
+    } });
+    let put = async |scope, document| {
+        stored.put(scope, &document, None).await.unwrap();
+    };
+    put(SettingsScope::Global, later).await;
+    let own = SettingsScope::Organization(user.org.parse().unwrap());
+    put(own, json!({ "accessTokenTtlSeconds": 120, "later": {} })).await;
     app.state.reload_settings().await.unwrap();
 
     let (status, view) = get(settings.clone()).await;
@@ -361,10 +357,7 @@ async fn stored_settings_of_another_version_do_not_stop_the_server() {
     }
 
     // A known field with an invalid value is still an error.
-    sqlx::query("UPDATE hekatekey_settings SET document = '{\"signup\": 3}' WHERE id = 'global'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    put(SettingsScope::Global, json!({ "signup": 3 })).await;
     assert!(app.state.reload_settings().await.is_err());
     db.cleanup().await;
 }

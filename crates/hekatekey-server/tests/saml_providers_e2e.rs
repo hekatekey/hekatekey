@@ -553,6 +553,54 @@ async fn another_browser_neither_starts_nor_finishes_the_sign_in() {
     corp.realm.finish().await;
 }
 
+/// Neither an account nor a link, of somebody new or of a member the
+/// provider's email would link.
+#[tokio::test]
+async fn a_refused_sign_in_leaves_nothing() {
+    let Some(corp) = Corp::new("saml_idp_nothing").await else {
+        return;
+    };
+    corp.configure(json!({ "linkByEmail": true })).await;
+    let (app, owner) = (&corp.realm.app, &corp.realm.owner.api);
+    add_member(app, owner, "member@acme.test", "member").await;
+    let request = application(&corp.realm).await;
+    let left = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT (SELECT count(*) FROM hekatekey_users) \
+                  + (SELECT count(*) FROM hekatekey_saml_federated_identities)",
+        )
+        .fetch_one(&corp.realm.pool)
+        .await
+        .unwrap()
+    };
+    let before = left().await;
+    for email in ["ada@acme.test", "member@acme.test"] {
+        for old in [false, true] {
+            let request = match old {
+                true => request.clone().set("prompt", "login"),
+                false => request.clone(),
+            };
+            let browser = Browser::new(&corp.realm.app);
+            let page = browser.open(&request.url(&corp.realm.app.base)).await;
+            let href = page.page().attr("a#idp-corp", "href").unwrap();
+            let started = browser.get(&href).await;
+            let mut says = user(email);
+            if old {
+                says = says.ago(Duration::minutes(10));
+            } else {
+                sqlx::query("DELETE FROM hekatekey_interactions")
+                    .execute(&corp.realm.pool)
+                    .await
+                    .unwrap();
+            }
+            let answered = corp.answer(&browser, &started, says).await;
+            assert_eq!(answered.status, 400, "{email}, {old}: {}", answered.body);
+            assert_eq!(left().await, before, "{email}, {old}");
+        }
+    }
+    corp.realm.finish().await;
+}
+
 #[tokio::test]
 async fn a_response_nobody_asked_for_is_accepted_only_where_allowed() {
     let Some(corp) = Corp::new("saml_idp_initiated").await else {
