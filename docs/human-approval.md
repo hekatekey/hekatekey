@@ -73,6 +73,10 @@ organization's `authorizationDetailsTypes`. A schema using a keyword the
 validator does not enforce is refused when stored; an entry with a field
 the schema does not declare is refused when requested.
 
+`payments:initiate`, the scope of the example, must be in `scopeCatalog`, and in
+`roleScopes` for the roles that may approve payments: a token never has a scope
+that the role of the person approving does not hold.
+
 ## 2. Register the agent
 
 An owner, admin or member registers an agent they sponsor, with its public

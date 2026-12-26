@@ -111,7 +111,7 @@ use hekatekey_identity::signing_key::{
 };
 use hekatekey_identity::storage::{RefreshTokenStorage, Storage};
 use hekatekey_identity::token::{
-    is_subset, looks_like_jwt, mint_access_token, parse_scope_string, scope_string, sign_jws,
+    is_subset, looks_like_jwt, mint_access_token, parse_scope_string, sign_jws,
     verify_access_token, AccessTokenClaims, AccessTokenGrant, ActorClaim, Audience, Confirmation,
     MayAct, TokenError, TokenSubjectKind, VerifyOptions, DEFAULT_LEEWAY_SECONDS,
     FIRST_PARTY_CLIENT_ID,

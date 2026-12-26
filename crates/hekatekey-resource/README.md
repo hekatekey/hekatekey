@@ -71,6 +71,13 @@ crate types and return `Result<Authenticated, Rejection>`;
 `Rejection::to_http_response()` (or its `status`, `www_authenticate()`,
 `dpop_nonce` and `body()`) is the answer to send.
 
+## Fetching
+
+`ResourceServer::new` fetches the authorization server metadata, the JWKS and
+introspection answers with a client that times out after 10 seconds and
+follows no redirect: they come from the configured URLs or not at all. A
+client given to `with_http_client` should follow none either.
+
 ## Mutual TLS (RFC 8705)
 
 A certificate-bound token (`cnf.x5t#S256`) is accepted only from a request
