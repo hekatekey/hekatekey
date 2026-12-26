@@ -62,7 +62,7 @@ use super::interaction::{self, BrowserSession, Interaction};
 use super::params::Params;
 use super::resources::ClientPolicy;
 use crate::auth::login_hardening::{self, ClientContext};
-use crate::auth::token_routes::{token_config, TokenConfig};
+use crate::auth::token_routes::{member_in_good_standing, token_config, within_role, TokenConfig};
 use crate::auth::HekatekeyState;
 use crate::ui::i18n::Locale;
 use crate::ApiError;

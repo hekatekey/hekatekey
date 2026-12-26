@@ -205,11 +205,18 @@ async fn describe(
             "organizations": choices,
             "notMemberOfRequested": not_member,
         }),
-        Ok(Step::Consent { scopes, .. }) => json!({
-            "step": "consent",
-            "requiredInputs": ["decision"],
-            "scopes": authorize::scope_descriptions(&scopes, &strings),
-        }),
+        Ok(Step::Consent { scopes, .. }) => {
+            if let Some(interaction) = flow.interaction.as_mut() {
+                if let Err(e) = pages::offer_scopes(state, interaction, &scopes).await {
+                    return e.into_response();
+                }
+            }
+            json!({
+                "step": "consent",
+                "requiredInputs": ["decision"],
+                "scopes": authorize::scope_descriptions(&scopes, &strings),
+            })
+        }
         // An application-initiated action runs in the browser, after resume.
         Ok(Step::Resume) | Ok(Step::RequiredAction { .. }) | Ok(Step::Done(_)) => {
             json!({ "step": "complete", "redirectTo": resume })
