@@ -131,7 +131,7 @@ pub(crate) async fn login(
                     .await?
                     .hardening
                     .mfa_challenge_ttl,
-                evidence.proof().began_at,
+                evidence.began_at(),
                 evidence.password().0,
             )
             .await

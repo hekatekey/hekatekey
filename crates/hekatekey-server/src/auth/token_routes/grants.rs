@@ -997,15 +997,11 @@ pub(crate) async fn operator_password_grant(
         .map_err(|e| internal_error("reading a membership", e))?;
     let config = unsealed(auth, Some(org_id)).await?;
     // The password may have been replaced while it was being checked.
-    let before = match before {
-        Some(before) => before,
-        None => Evidence::since(auth, user.user_id, began_at).await?,
-    };
-    if !before.holds(auth, user.user_id, Some(org_id)).await? {
-        evidence::record_ended(auth, client, user.user_id, Some(org_id)).await;
+    let settled = evidence::settle(auth, client, user.user_id, org_id, before, began_at);
+    let Some((_, held)) = settled.await? else {
         return Err(OAuthError::invalid_grant("Invalid user credentials").into());
-    }
-    let signed_in = SignedIn::by_password(None, before.proof());
+    };
+    let signed_in = SignedIn::by_password(None, held);
     let session = start_session(auth, user.user_id, org_id, client, &signed_in).await?;
     login_hardening::record_sign_in(auth, user.user_id, org_id, client, "password").await;
     let session_row = auth

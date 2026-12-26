@@ -60,8 +60,8 @@ fn db_err(e: sqlx::Error) -> Error {
 
 /// Sign-ins begun up to then may not be finished: `AccessState::has_ended`.
 pub(crate) const SIGN_IN_MIGRATIONS: &str = "\
--- All at once, and what refers to an account before the account, as a sign-in
--- takes them.
+-- Before any of them changes, one by one in this order: what refers to an
+-- account before the account, as a sign-in takes them.
 LOCK TABLE hekatekey_sessions, hekatekey_mfa_challenges, hekatekey_mfa,
     hekatekey_password_resets,
     hekatekey_memberships, hekatekey_organizations, hekatekey_users

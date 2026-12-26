@@ -693,7 +693,6 @@ pub async fn login_passkey_finish(
 
     let user_id = credential.account_id;
     let wanted_org = body.organization_id.or(challenge.org_id);
-    let evidence = Evidence::since(auth, user_id, began_at).await?;
     let _turn = turn(auth, user_id).await;
     if is_account_locked(auth, user_id, wanted_org).await? {
         record(
@@ -821,6 +820,12 @@ pub async fn login_passkey_finish(
         return Err(unauthorized("invalid passkey assertion"));
     }
 
+    // Said only to whoever has the passkey, like the rest.
+    let settled = evidence::settle(auth, &client, user_id, chosen, None, began_at);
+    let Some((evidence, held)) = settled.await? else {
+        return Err(unauthorized("invalid passkey assertion"));
+    };
+
     // Without user verification the passkey is one factor, like a password.
     if !verified.user_verified {
         if let Some(challenge) =
@@ -837,7 +842,7 @@ pub async fn login_passkey_finish(
         auth_time: now,
         amr: amr.clone(),
         remember_me: false,
-        proof: evidence.proof(),
+        proof: held,
     };
     let session = start_session(auth, user_id, chosen, &client, &signed_in).await?;
     record_sign_in(auth, user_id, chosen, &client, "passkey").await;

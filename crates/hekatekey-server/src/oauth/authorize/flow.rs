@@ -294,7 +294,7 @@ pub(super) struct Identity {
     fresh: bool,
     /// The only organization a federated sign-in holds in.
     federated_org: Option<Uuid>,
-    proof: Proof,
+    proof: Held,
 }
 
 pub(super) fn error(flow: &Flow, error: &'static str, description: &str) -> Rejection {
@@ -432,18 +432,18 @@ pub(crate) async fn advance(
     }
 
     // 1. Who.
-    if forget_ended_sign_in(state, client_ctx, flow, None).await? {
-        return Ok(Step::Login);
-    }
+    let held = match forget_ended_sign_in(state, client_ctx, flow, None).await? {
+        InProgress::Ended => return Ok(Step::Login),
+        InProgress::Nothing => None,
+        InProgress::Held(held) => Some(held),
+    };
     let from_interaction = flow
         .interaction
         .as_ref()
         .and_then(|i| i.state.authenticated.clone());
-    let identity = if let Some((done, evidence)) =
-        from_interaction.and_then(|done| done.evidence.map(|evidence| (done, evidence)))
-    {
+    let identity = if let Some((done, proof)) = from_interaction.zip(held) {
         Identity {
-            proof: evidence.proof(),
+            proof,
             user_id: done.user_id,
             auth_time: done.auth_time,
             amr: done.amr,
@@ -597,7 +597,8 @@ pub(crate) async fn advance(
     if crate::auth::evidence::not_yet(state, org_id).await? {
         return Err(page("access_denied", "error.sign_in_not_yet"));
     }
-    if forget_ended_sign_in(state, client_ctx, flow, Some(org_id)).await? {
+    let in_progress = forget_ended_sign_in(state, client_ctx, flow, Some(org_id)).await?;
+    if matches!(in_progress, InProgress::Ended) {
         return Ok(Step::Login);
     }
 
@@ -936,17 +937,24 @@ pub(crate) async fn organizations_claim(
     ))
 }
 
+/// The sign-in an interaction is in the middle of.
+enum InProgress {
+    Nothing,
+    Ended,
+    Held(Held),
+}
+
 /// Undo the sign-in of this interaction when it may no longer be finished
 /// ([`crate::auth::evidence`]), in `org_id` once it is known, or when the
-/// session it started was ended. Whether it did.
+/// session it started was ended.
 async fn forget_ended_sign_in(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
     flow: &mut Flow,
     org_id: Option<Uuid>,
-) -> Result<bool, Rejection> {
+) -> Result<InProgress, Rejection> {
     let Some(interaction) = flow.interaction.as_ref() else {
-        return Ok(false);
+        return Ok(InProgress::Nothing);
     };
     let progress = &interaction.state;
     let authenticated = progress.authenticated.as_ref();
@@ -955,22 +963,24 @@ async fn forget_ended_sign_in(
         .map(|done| (done.user_id, done.evidence))
         .or_else(|| pending.map(|pending| (pending.user_id, pending.evidence)))
     else {
-        return Ok(false);
+        return Ok(InProgress::Nothing);
     };
-    let mut holds = match evidence {
-        Some(evidence) => evidence.holds(state, user_id, org_id).await?,
-        None => false,
+    let mut held = match evidence {
+        Some(evidence) => evidence.check(state, user_id, org_id).await?,
+        None => None,
     };
-    if let Some(session_id) = progress.session_id.filter(|_| holds) {
+    if let Some(session_id) = progress.session_id.filter(|_| held.is_some()) {
         let session = super::super::interaction::session_by_id(state, session_id);
-        holds = session.await?.is_some();
+        if session.await?.is_none() {
+            held = None;
+        }
     }
-    if holds {
-        return Ok(false);
+    if let Some(held) = held {
+        return Ok(InProgress::Held(held));
     }
     crate::auth::evidence::record_ended(state, client_ctx, user_id, org_id).await;
     sign_in_again(state, flow).await?;
-    Ok(true)
+    Ok(InProgress::Ended)
 }
 
 /// Start the sign-in of this interaction over: the session it started ends,

@@ -22,14 +22,13 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::authorization::constant_time_eq;
 use hekatekey_identity::role::MemberStatus;
-use hekatekey_identity::session::Proof;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::authorize::AuthorizationRequest;
-use crate::auth::evidence::Evidence;
+use crate::auth::evidence::{Evidence, Held};
 use crate::auth::routes::SignedIn;
 use crate::auth::{cookie_session_id, cookie_value, HekatekeyState};
 use crate::ui::required_action::RequiredAction;
@@ -298,7 +297,7 @@ pub struct BrowserSession {
     pub amr: Vec<String>,
     pub expires_at: DateTime<Utc>,
     pub remember_me: bool,
-    pub proof: Proof,
+    pub proof: Held,
 }
 
 impl BrowserSession {
@@ -396,7 +395,7 @@ async fn find_session(
         amr,
         expires_at: life.ends_at(&rule),
         remember_me: session.remember_me,
-        proof: Proof::by_session(&session),
+        proof: Held::by_session(&session),
     }))
 }
 

@@ -422,10 +422,15 @@ second factor added or removed, a passkey removed, new backup codes, signing
 out of the other devices. The browser it was done in stays signed in, and its
 applications go on. Before that session can lead to another one, its user signs
 in once more: to switch to or create an organization, accept an invitation, or
-approve a device or a decoupled request (CIBA).
+approve a device or a decoupled request (CIBA). The same before it changes how
+the account signs in: a password, an authenticator or a passkey from the page an
+application opens (`kc_action`), a passkey, or the email of the account. An
+authenticator that was being added when it happened is added again.
 
 - On the hosted pages the sign-in page appears, and what was asked for is there
   after it. A change made in the middle of a sign-in does not interrupt it.
+- The page of a `kc_action` also wants a sign-in of the last five minutes when it
+  opens; how long the user then takes at it does not matter.
 - The JSON routes answer 403 with `"code": "sign_in_again"`, always the same.
   The request is accepted after a new sign-in; an invitation stays open. A
   session older than the other organization allows gets the same answer, and one

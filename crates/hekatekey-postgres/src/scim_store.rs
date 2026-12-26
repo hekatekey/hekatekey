@@ -633,6 +633,12 @@ impl ScimStore for PgScimStore {
     ) -> Result<UserUpdate, ScimStoreError> {
         let mut tx = self.pool.begin().await.map_err(store_err)?;
         member_names::lock_org(&mut tx, org_id).await?;
+        if write.password_hash.is_some() {
+            // For the new password, and before the membership, as the sessions
+            // being started.
+            let account = SignInsOf::Account(user_id).lock(&mut tx).await;
+            account.map_err(store_err)?;
+        }
         let email = member_names::lock_account(&mut tx, user_id).await?;
         let role: Option<String> = sqlx::query_scalar(
             "SELECT role FROM hekatekey_memberships WHERE org_id = $1 AND user_id = $2 FOR UPDATE",

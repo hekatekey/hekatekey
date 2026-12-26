@@ -467,13 +467,22 @@ async fn accept(
     group_sync::apply(state, ctx, provider, user_id, &assertion.groups).await?;
 
     // 7. Start the session and go on by a navigation, which carries cookies.
-    let evidence = Evidence::since(state, user_id, began_at).await?;
-    let evidence = evidence.by_provider(org_id, provider.id, Protocol::Saml);
+    let by_provider = Evidence::since(state, user_id, began_at)
+        .await?
+        .map(|evidence| evidence.by_provider(org_id, provider.id, Protocol::Saml));
+    let held = match by_provider {
+        Some(evidence) => evidence.check(state, user_id, Some(org_id)).await?,
+        None => None,
+    };
+    let (Some(evidence), Some(held)) = (by_provider, held) else {
+        evidence::record_ended(state, ctx, user_id, Some(org_id)).await;
+        return Err(evidence::ended());
+    };
     let mut signed_in = SignedIn {
         auth_time: now,
         amr: vec![AMR_FEDERATED.to_string(), "saml".to_string()],
         remember_me: interaction.as_ref().is_some_and(|i| i.state.remember_me),
-        proof: evidence.proof(),
+        proof: held,
     };
     let session = start_session(state, user_id, org_id, ctx, &signed_in).await?;
     // The session lasts from now on, but the user may have signed in to the

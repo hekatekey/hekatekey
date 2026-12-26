@@ -4,6 +4,7 @@
 use std::str::FromStr;
 
 use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::scim::store::{AccountEmail, UserWrite};
 use hekatekey_identity::storage::Storage;
 use hekatekey_storage_contract::administration;
 use hekatekey_storage_contract::broker::BrokerStores;
@@ -338,7 +339,12 @@ async fn a_member_goes_with_the_account_while_signing_in() {
     let storage = hekatekey_postgres::storage(pool.clone());
     let org = storage.orgs.create_organization("Acme").await;
     let org = org.unwrap().org_id;
-    for by in ["an administrator", "provisioning"] {
+    for by in [
+        "an administrator",
+        "provisioning",
+        "a new password",
+        "its organization",
+    ] {
         let user = Uuid::now_v7();
         let created = storage.orgs.upsert_user(user, None, None).await;
         created.unwrap();
@@ -351,17 +357,42 @@ async fn a_member_goes_with_the_account_while_signing_in() {
         let named = sqlx::query(named).bind(org).bind(user);
         named.execute(&pool).await.unwrap();
 
-        // A session's own locks, in its order.
+        // A session's own locks, in its order: the others wait for the first
+        // that concerns them.
+        let locks = [
+            ("hekatekey_organizations WHERE org_id", org),
+            ("hekatekey_users WHERE user_id", user),
+            ("hekatekey_memberships WHERE user_id", user),
+        ]
+        .map(|(row, id)| (format!("SELECT 1 FROM {row} = $1 FOR KEY SHARE"), id));
         let mut starting = pool.begin().await.unwrap();
-        sqlx::query("SELECT 1 FROM hekatekey_users WHERE user_id = $1 FOR KEY SHARE")
-            .bind(user)
-            .execute(&mut *starting)
-            .await
-            .unwrap();
+        let first = if by == "its organization" { 1 } else { 2 };
+        for (lock, id) in &locks[..first] {
+            let lock = sqlx::query(lock).bind(id).execute(&mut *starting);
+            lock.await.unwrap();
+        }
         let stores = storage.clone();
         let removing = tokio::spawn(async move {
             match by {
                 "an administrator" => stores.orgs.remove_member(org, user).await.is_ok(),
+                "its organization" => stores.orgs.delete_organization(org).await.is_ok(),
+                "a new password" => {
+                    let name = user.to_string();
+                    let write = UserWrite {
+                        user_name: name.clone(),
+                        user_name_key: name,
+                        document: Default::default(),
+                        domain: String::new(),
+                        external_id: None,
+                        role: None,
+                        active: Some(false),
+                        password_hash: Some("new".into()),
+                        keep_passwords: 0,
+                        account_email: AccountEmail::Keep,
+                        account_display_name: None,
+                    };
+                    stores.scim.update_user(org, user, 1, &write).await.is_ok()
+                }
                 _ => stores.scim.delete_user(org, user).await.is_ok(),
             }
         });
@@ -369,14 +400,14 @@ async fn a_member_goes_with_the_account_while_signing_in() {
             assert!(!removing.is_finished(), "{by}");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        sqlx::query("SELECT 1 FROM hekatekey_memberships WHERE user_id = $1 FOR KEY SHARE")
-            .bind(user)
-            .execute(&mut *starting)
-            .await
-            .expect(by);
+        for (lock, id) in &locks[first..] {
+            let lock = sqlx::query(lock).bind(id).execute(&mut *starting);
+            lock.await.expect(by);
+        }
         starting.commit().await.unwrap();
         assert!(removing.await.unwrap(), "{by}");
-        assert!(storage.orgs.get_user(user).await.is_err(), "{by}");
+        let left = storage.orgs.get_user(user).await.is_ok();
+        assert_eq!(left, by == "a new password", "{by}");
     }
     db.cleanup().await;
 }

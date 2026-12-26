@@ -7,8 +7,8 @@
 //! while its epoch moves is born revoked. What ends an account's sign-ins in
 //! progress and leaves its sessions moves no epoch: creating one requires the
 //! account, the membership and the password to be as they were read. Nothing
-//! is required of the organization, on which every sign-in would contend: all
-//! it does is suspend, which blocks the session as well, or revoke.
+//! is required of the organization, on which every sign-in would contend: it is
+//! read again afterwards, and a session it no longer allows is taken back.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -287,6 +287,11 @@ pub(crate) async fn stamp_revoked(table: &Table, scope: Scope) -> Result<u64, Er
     .await
 }
 
+fn sign_ins_since(item: Option<&Item>) -> Result<Option<DateTime<Utc>>, Error> {
+    let since = item.map(|item| item.opt_time("sign_ins_since"));
+    Ok(since.transpose()?.flatten())
+}
+
 fn no_session(session_id: Uuid) -> Error {
     Error::not_found("Session", session_ref(session_id).to_string())
 }
@@ -356,6 +361,7 @@ impl SessionStore for DynamoSessionStore {
                 member_key(org_id, user_id),
                 same_mark(member.as_ref())?,
             );
+            let org_mark = sign_ins_since(org.as_ref())?;
             let same_password = match &password {
                 Some(item) => Expr::new("set_at = :set_at").value(":set_at", set_at(item)?),
                 None => Expr::absent(),
@@ -366,7 +372,16 @@ impl SessionStore for DynamoSessionStore {
                 Error::Database("a session needs an existing user and organization".to_string())
             })?;
             match self.table.commit(tx).await {
-                Ok(()) => return Ok(Some(session)),
+                Ok(()) => {
+                    // Suspended meanwhile, perhaps not any more: nobody has
+                    // the session yet.
+                    let org = self.table.get(org_key(org_id)).await?;
+                    if sign_ins_since(org.as_ref())? == org_mark {
+                        return Ok(Some(session));
+                    }
+                    self.revoke_session(session_id).await?;
+                    return Ok(None);
+                }
                 Err(e) if e.failed_at(own) => return Err(e.unexpected("create session")),
                 // Something changed since it was read: look again.
                 Err(TxError::Condition(_)) => backoff(attempt).await,

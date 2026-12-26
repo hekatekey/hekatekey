@@ -36,14 +36,14 @@ use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules;
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
-use hekatekey_identity::session::{self, Proof, SessionToken};
+use hekatekey_identity::session::{self, SessionToken};
 use hekatekey_identity::session_lifetimes::SessionLifetimes;
 use hekatekey_identity::storage::NewAccount;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::evidence::{self, Evidence};
+use super::evidence::{self, Evidence, Held};
 use super::login_hardening::{self, record_action, ClientContext};
 use super::new_password::{self, Holder};
 use super::{
@@ -465,13 +465,13 @@ pub(crate) struct SignedIn {
     pub amr: Vec<String>,
     /// The user asked for it; it counts only where the organization offers it.
     pub remember_me: bool,
-    pub proof: Proof,
+    pub proof: Held,
 }
 
 impl SignedIn {
     /// With a password, now, and the second factor used, if any (`totp`, or
     /// another method such as a backup code).
-    pub(crate) fn by_password(second_factor: Option<&str>, proof: Proof) -> Self {
+    pub(crate) fn by_password(second_factor: Option<&str>, proof: Held) -> Self {
         SignedIn {
             auth_time: Utc::now(),
             amr: amr_for(second_factor),
@@ -492,14 +492,14 @@ impl SignedIn {
             auth_time: authentication.auth_time,
             amr: authentication.amr,
             remember_me: session.remember_me,
-            proof: Proof::by_session(&session),
+            proof: Held::by_session(&session),
         })
     }
 
     /// When the user signed in here. At an identity provider it may have been
     /// long before, which `auth_time` tells and no session's end counts from.
     pub(crate) fn since(&self) -> DateTime<Utc> {
-        self.auth_time.max(self.proof.began_at)
+        self.auth_time.max(self.proof.proof().began_at)
     }
 
     /// Whether it can still start a session in `org_id`.
@@ -512,7 +512,7 @@ impl SignedIn {
         let lifetimes = &auth.org_settings(org_id).await?.tokens.sessions;
         let remember_me = lifetimes.remembers(self.remember_me);
         let limits = lifetimes.session_since(remember_me, self.since(), Utc::now());
-        Ok(limits.is_some() && evidence::holds(auth, user_id, Some(org_id), &self.proof).await?)
+        Ok(limits.is_some() && self.proof.holds(auth, user_id, Some(org_id)).await?)
     }
 
     /// 403 unless it can still start a session: under `lifetimes`, and in
@@ -529,7 +529,7 @@ impl SignedIn {
         lifetimes
             .session_since(remember_me, self.since(), Utc::now())
             .ok_or_else(sign_in_again)?;
-        if evidence::holds(auth, user_id, org_id, &self.proof).await? {
+        if self.proof.holds(auth, user_id, org_id).await? {
             return Ok(());
         }
         Err(match org_id {
@@ -583,6 +583,18 @@ pub(super) async fn me_response(
         organization: current,
         organizations,
     })
+}
+
+/// With the password of an account made just now.
+async fn first_sign_in(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Uuid,
+) -> Result<SignedIn, ApiError> {
+    let evidence = Evidence::of(auth, user_id).await?;
+    let held = evidence.check(auth, user_id, Some(org_id)).await?;
+    let held = held.ok_or_else(evidence::ended)?;
+    Ok(SignedIn::by_password(None, held))
 }
 
 /// A session just started, and the `Set-Cookie` value that hands it to the
@@ -644,7 +656,7 @@ pub(crate) async fn try_start_session(
         limits,
         ip_address: ip_address.as_deref(),
         user_agent: client.user_agent.as_deref(),
-        proof: signed_in.proof,
+        proof: signed_in.proof.proof(),
     });
     let session = session.await;
     let Some(session) = session.map_err(|e| platform("starting a session", e))? else {
@@ -853,9 +865,8 @@ pub async fn signup(
             .metadata(serde_json::json!({ "name": organization_name })),
     )
     .await;
-    let evidence = Evidence::of(auth, user.user_id).await?;
-    let signed_in = SignedIn::by_password(None, evidence.proof());
     let (user_id, org_id) = (user.user_id, organization.org_id);
+    let signed_in = first_sign_in(auth, user_id, org_id).await?;
     let session = start_session(auth, user_id, org_id, &client, &signed_in).await?;
     crate::ssf::events::session_established(
         auth,
@@ -939,21 +950,17 @@ pub async fn login(
         auth.metrics.record_auth_failure("login_failed");
         return Err(login_hardening::wrong_credentials());
     }
-    let before = match before {
-        Some(before) => before,
-        None => Evidence::since(auth, user.user_id, began_at).await?,
-    };
     // The password may have been replaced while it was being checked.
-    if !before.holds(auth, user.user_id, Some(chosen)).await? {
-        evidence::record_ended(auth, &client, user.user_id, Some(chosen)).await;
+    let settled = evidence::settle(auth, &client, user.user_id, chosen, before, began_at);
+    let Some((before, held)) = settled.await? else {
         return Err(login_hardening::wrong_credentials());
-    }
+    };
     let challenge =
         super::mfa_routes::begin_mfa_challenge(auth, user.user_id, chosen, &client, &before);
     if let Some(challenge) = challenge.await? {
         return Ok(challenge);
     }
-    let signed_in = SignedIn::by_password(None, before.proof());
+    let signed_in = SignedIn::by_password(None, held);
     let session = start_session(auth, user.user_id, chosen, &client, &signed_in).await?;
     login_hardening::record_sign_in(auth, user.user_id, chosen, &client, "password").await;
     crate::ssf::events::session_established(auth, user.user_id, chosen, session.session_id, None)
@@ -2001,10 +2008,10 @@ pub async fn accept_invitation(
             let wrong = || ApiError::new(StatusCode::UNAUTHORIZED, "wrong password".to_string());
             let account_id = checked.await?.ok_or_else(wrong)?.user_id;
             // It may have been replaced while it was being checked.
-            if !before.holds(auth, account_id, org_id).await? {
+            let Some(held) = before.check(auth, account_id, org_id).await? else {
                 evidence::record_ended(auth, &client, account_id, org_id).await;
                 return Err(wrong());
-            }
+            };
             super::admin_routes::refuse_disabled_account(auth, account_id).await?;
             auth.provisioner
                 .join_organization_from_invitation(account_id, &invitation)
@@ -2022,7 +2029,7 @@ pub async fn accept_invitation(
                 return Ok(challenge);
             }
             login_hardening::clear_failures(auth, account_id, org_id, Cleared::Password).await;
-            (account_id, SignedIn::by_password(None, before.proof()))
+            (account_id, SignedIn::by_password(None, held))
         }
         (None, None) => {
             let password = body
@@ -2049,8 +2056,7 @@ pub async fn accept_invitation(
                 .await
                 .map_err(|e| platform("accepting the invitation", e))?;
             joined(auth, &client, &invitation, user.user_id).await;
-            let evidence = Evidence::of(auth, user.user_id).await?;
-            let signed_in = SignedIn::by_password(None, evidence.proof());
+            let signed_in = first_sign_in(auth, user.user_id, invitation.org_id).await?;
             (user.user_id, signed_in)
         }
     };

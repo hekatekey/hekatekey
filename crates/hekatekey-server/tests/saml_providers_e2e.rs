@@ -372,6 +372,45 @@ async fn a_sign_in_waiting_at_a_page_ends_with_its_provider() {
     corp.realm.finish().await;
 }
 
+/// The provider is disabled while its answer is being read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_disabled_meanwhile_signs_nobody_in() {
+    let Some(corp) = Corp::new("saml_idp_meanwhile").await else {
+        return;
+    };
+    corp.sign_in(user("ada@acme.test")).await;
+    let request = application(&corp.realm).await;
+    let url = authorize_url(&corp.realm, &request, AUTHORIZE[1]);
+    let browser = Browser::new(&corp.realm.app);
+    let page = browser.open(&url).await.page();
+    let href = page.attr("a#idp-corp", "href").unwrap();
+    let started = browser.get(&href).await;
+
+    let mut held = corp.realm.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM hekatekey_saml_auth_requests FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let answered = corp.answer(&browser, &started, user("ada@acme.test"));
+    let disabled = async {
+        let blocked = "SELECT count(*) FROM pg_stat_activity \
+                       WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        while sqlx::query_scalar::<_, i64>(blocked)
+            .fetch_one(&corp.realm.pool)
+            .await
+            .unwrap()
+            == 0
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        corp.configure(json!({ "enabled": false })).await;
+        held.rollback().await.unwrap();
+    };
+    let (_, ()) = tokio::join!(answered, disabled);
+    assert!(signed_in_as(&browser).await.is_null());
+    corp.realm.finish().await;
+}
+
 /// `name=value` of the cookies `page` sets, and whether each is `Lax`.
 fn set_cookies(page: &Page) -> Vec<(String, bool)> {
     page.headers

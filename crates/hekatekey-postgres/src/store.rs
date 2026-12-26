@@ -240,6 +240,9 @@ impl OrganizationStore for PgOrganizationStore {
         // Nobody joins meanwhile, and the accounts that may go are locked
         // before the memberships, as whoever removes one member does.
         member_names::lock_org(&mut tx, org_id).await?;
+        // The organization before them all, as the sessions being started.
+        let ours = SignInsOf::Organization(org_id).lock(&mut tx).await;
+        ours.map_err(db_err)?;
         let unreachable: Vec<Uuid> = sqlx::query_scalar(
             "SELECT u.user_id FROM hekatekey_memberships m \
              JOIN hekatekey_users u ON u.user_id = m.user_id \

@@ -244,6 +244,11 @@ in Hekatekey since the last import: the import remembers a fingerprint of the
 hash it wrote and replaces only a credential still equal to it. An existing
 TOTP enrollment is kept. Masked secrets are not regenerated on a re-run.
 
+Who signs in does not wait for an import, however long it takes: until it ends
+they see the accounts as they were. Only as it ends do the accounts it disables
+or gives another password wait, and sign-ins to them still in progress start
+over. Changes to the members by other means wait for the whole import.
+
 Roles follow `--map-role` on each run. When no role
 of the realm makes an owner, the owners the organization already has stay
 owners, also when they are suspended or disabled, and the report says so. A run

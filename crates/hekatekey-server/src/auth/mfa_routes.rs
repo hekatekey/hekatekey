@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 use hekatekey_identity::lockout::FailedFactor;
 
-use super::evidence::{self, Evidence};
+use super::evidence::{self, Evidence, Held};
 use super::login_hardening::{
     enforce_rate_limit, is_account_locked, record, record_credential_failure, record_sign_in, turn,
     ClientContext,
@@ -270,7 +270,6 @@ pub(crate) async fn begin_mfa_challenge(
         return Ok(None);
     }
     let token = generate_challenge_token();
-    let proof = evidence.proof();
     let challenge = auth
         .hardening
         .challenges
@@ -279,7 +278,7 @@ pub(crate) async fn begin_mfa_challenge(
             org_id,
             &hash_challenge_token(&token),
             auth.org_settings(org_id).await?.hardening.mfa_challenge_ttl,
-            proof.began_at,
+            evidence.began_at(),
             evidence.password().0,
         )
         .await
@@ -339,11 +338,10 @@ pub async fn verify_mfa(
         return Err(invalid());
     };
     let user_id = challenge.user_id;
-    let (at, proof) = (Some(challenge.org_id), challenge.proof());
-    if !evidence::holds(auth, user_id, at, &proof).await? {
-        evidence::record_ended(auth, &client, user_id, at).await;
+    let Some(held) = Held::by_challenge(auth, &challenge).await? else {
+        evidence::record_ended(auth, &client, user_id, Some(challenge.org_id)).await;
         return Err(invalid());
-    }
+    };
 
     let _turn = turn(auth, user_id).await;
     if is_account_locked(auth, user_id, Some(challenge.org_id)).await? {
@@ -406,7 +404,7 @@ pub async fn verify_mfa(
             .metadata(serde_json::json!({ "method": method })),
     )
     .await;
-    let signed_in = SignedIn::by_password(Some(method), proof);
+    let signed_in = SignedIn::by_password(Some(method), held);
     let session = start_session(auth, user_id, org_id, &client, &signed_in).await?;
     record_sign_in(auth, user_id, org_id, &client, method).await;
     crate::ssf::events::session_established(

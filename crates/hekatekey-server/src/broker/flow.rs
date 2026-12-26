@@ -577,17 +577,22 @@ async fn complete(
             return Err(error);
         }
     };
-    let evidence = Evidence::since(state, user_id, began_at).await?;
-    let evidence = evidence.by_provider(org_id, provider.id, Protocol::Oidc);
-    if !evidence.holds(state, user_id, Some(org_id)).await? {
+    let by_provider = Evidence::since(state, user_id, began_at)
+        .await?
+        .map(|evidence| evidence.by_provider(org_id, provider.id, Protocol::Oidc));
+    let held = match by_provider {
+        Some(evidence) => evidence.check(state, user_id, Some(org_id)).await?,
+        None => None,
+    };
+    let (Some(evidence), Some(held)) = (by_provider, held) else {
         failed("sign_in_ended").await;
         return Err(evidence::ended());
-    }
+    };
     let mut signed_in = SignedIn {
         auth_time: now,
         amr: vec![AMR_FEDERATED.to_string()],
         remember_me: interaction.as_ref().is_some_and(|i| i.state.remember_me),
-        proof: evidence.proof(),
+        proof: held,
     };
     let session = start_session(state, user_id, org_id, client_ctx, &signed_in).await?;
     // The session lasts from now on, but the user may have signed in to the
