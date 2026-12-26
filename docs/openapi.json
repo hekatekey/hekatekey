@@ -1313,7 +1313,7 @@
             }
           },
           "400": {
-            "description": "Invalid overrides",
+            "description": "Invalid overrides, or the custom domain of another organization",
             "content": {
               "application/json": {
                 "schema": {

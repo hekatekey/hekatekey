@@ -198,12 +198,12 @@ The slug is set by an owner at `PUT /organizations/current/slug` with
 `{"slug": "acme"}` (2–63 characters of `a-z`, `0-9` and `-`; `null`
 removes it). Slugs are unique and compared case-insensitively.
 
-A request arriving on an organization's **custom domain** (the
-organization setting `customDomain`) behaves as if it named that
-organization, and the pages wear its theme. Hekatekey does not terminate
-TLS: point the name at the reverse proxy, give the proxy a certificate for
-it, and have the proxy pass the original `Host` header. The issuer, and so
-`iss` in tokens and responses, stays the configured one.
+A request arriving on an organization's **custom domain** (the organization
+setting `customDomain`) behaves as if it named that organization, and the
+pages wear its theme. A name is one organization's. Hekatekey does not
+terminate TLS: point the name at the reverse proxy, give the proxy a
+certificate for it, and have the proxy pass the original `Host` header. The
+issuer, and so `iss` in tokens and responses, stays the configured one.
 
 ## Resources (RFC 8707)
 

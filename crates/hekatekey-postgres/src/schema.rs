@@ -1076,6 +1076,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Previous passwords, and permanent account locks",
         sql: crate::credential_store::REALM_POLICY_MIGRATIONS,
     },
+    Migration {
+        version: crate::settings_store::DOMAIN_VERSION,
+        description: "One organization for each custom domain",
+        sql: crate::settings_store::DOMAIN_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.
@@ -1177,6 +1182,11 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
         }
         if migration.version == member_names::VERSION {
             for note in member_names::move_imported_names(&mut *conn).await? {
+                tracing::warn!("{note}");
+            }
+        }
+        if migration.version == crate::settings_store::DOMAIN_VERSION {
+            for note in crate::settings_store::mark_shared_domains(&mut *conn).await? {
                 tracing::warn!("{note}");
             }
         }

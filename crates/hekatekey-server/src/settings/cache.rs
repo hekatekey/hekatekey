@@ -8,6 +8,7 @@ use chrono::Duration;
 use hekatekey_core::Error;
 use hekatekey_identity::brute_force::BruteForce;
 use hekatekey_identity::client::{ScopeCatalog, ScopeSet};
+use hekatekey_identity::custom_domain::{host_name, CUSTOM_DOMAIN};
 use hekatekey_identity::lockout::LockoutPolicy;
 use hekatekey_identity::password_policy::PasswordPolicy;
 use hekatekey_identity::password_reset::DEFAULT_PASSWORD_RESET_TTL_MINUTES;
@@ -437,6 +438,8 @@ impl Default for EffectiveSettings {
 pub struct SettingsSnapshot {
     global: Arc<EffectiveSettings>,
     organizations: HashMap<Uuid, Arc<EffectiveSettings>>,
+    /// The one organization of each custom domain.
+    hosts: HashMap<String, Uuid>,
     /// Stored fields without effect.
     ignored: Vec<IgnoredField>,
 }
@@ -470,6 +473,7 @@ impl SettingsSnapshot {
         };
         let global = Arc::new(global_doc.to_effective());
         let mut by_org = HashMap::new();
+        let mut named: HashMap<String, Vec<Uuid>> = HashMap::new();
         for (org_id, document) in organizations {
             let (overrides, paths) =
                 load_stored::<OrganizationSettings>(document).map_err(|e| {
@@ -478,6 +482,9 @@ impl SettingsSnapshot {
                     ))
                 })?;
             ignore(Some(*org_id), paths);
+            if let Some(domain) = &overrides.custom_domain {
+                named.entry(host_name(domain)).or_default().push(*org_id);
+            }
             let policy = overrides.password_policy.as_deref();
             if let Some(Err(e)) = policy.map(PasswordRules::parse) {
                 tracing::error!(%org_id, error = %e, "the organization's password policy cannot be \
@@ -485,9 +492,20 @@ impl SettingsSnapshot {
             }
             by_org.insert(*org_id, Arc::new(overrides.apply(&global)));
         }
+        let mut hosts = HashMap::new();
+        for (domain, organizations) in named {
+            if let [only] = organizations[..] {
+                hosts.insert(domain, only);
+                continue;
+            }
+            for org_id in organizations {
+                ignore(Some(org_id), vec![CUSTOM_DOMAIN.to_string()]);
+            }
+        }
         Ok(SettingsSnapshot {
             global,
             organizations: by_org,
+            hosts,
             ignored,
         })
     }
@@ -496,21 +514,11 @@ impl SettingsSnapshot {
         self.global.clone()
     }
 
-    /// The organization whose custom domain is `host` (compared without a
-    /// port, case-insensitively). With several claiming it, the one with the
-    /// smallest id wins — deterministic, and the settings route refuses a
-    /// domain another organization already uses.
+    /// The organization whose custom domain is `host`, compared by
+    /// [`host_name`]. Nobody's, when several have it: only settings from
+    /// before the storage refused that can be so.
     pub fn org_for_host(&self, host: &str) -> Option<Uuid> {
-        let host = host
-            .rsplit_once(':')
-            .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
-            .map_or(host, |(name, _)| name)
-            .to_ascii_lowercase();
-        self.organizations
-            .iter()
-            .filter(|(_, settings)| settings.custom_domain.as_deref() == Some(host.as_str()))
-            .map(|(org_id, _)| *org_id)
-            .min()
+        self.hosts.get(&host_name(host)).copied()
     }
 
     /// Every organization with settings of its own.

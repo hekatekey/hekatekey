@@ -151,6 +151,7 @@ pub mod cimd;
 pub mod client;
 pub mod client_assertion;
 pub mod credential;
+pub mod custom_domain;
 pub mod delegation;
 pub mod device;
 pub mod group;
