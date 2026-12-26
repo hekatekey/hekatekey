@@ -204,7 +204,12 @@ struct Found {
 }
 
 impl Found {
+    /// Each permission once, also when it lists the same thing twice: one
+    /// after the other, as they are added permission by permission.
     fn add(&mut self, at: usize, rule: &Rule) {
+        if self.places.last() == Some(&at) {
+            return;
+        }
         self.places.push(at);
         self.links += 1 + rule.policies.len();
         match rule.kind {
@@ -1659,6 +1664,28 @@ mod tests {
         let decision = decide(&settings, &all_of(other));
         assert!(!decision.permitted && decision.asked.is_empty());
         assert!(decision.permissions.is_empty());
+    }
+
+    #[test]
+    fn a_permission_that_lists_a_resource_twice_counts_once() {
+        let album = Resource {
+            kind: Some("album".into()),
+            ..resource(10, &[21])
+        };
+        // A denial for the type does not outweigh a grant of the resource
+        // itself: only the first are about it directly.
+        let mut by_type = permission(300, PolicyKind::Resource, &[], &[], &[101]);
+        by_type.resource_type = Some("album".into());
+        for listed in [&[10][..], &[10, 10]] {
+            let directly = permission(200, PolicyKind::Resource, listed, &[], &[100]);
+            let policies = vec![user(100, ALICE), user(101, BOB), directly, by_type.clone()];
+            let decision = ask(&settings(policies), album.clone(), &[]);
+            assert_eq!(
+                (decision.permitted, decision.scopes),
+                (true, scopes(&[21])),
+                "{listed:?}"
+            );
+        }
     }
 
     #[test]
