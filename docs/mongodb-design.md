@@ -55,27 +55,51 @@ so no profile query can return them.
 
 ## 3. Uniqueness
 
-A primary key is unique by itself. Every other unique value is a document in
-the collection `unique`, whose `_id` is `<kind>:<value>` and which holds its
-owner. It is inserted in the transaction that writes the owner, and replaced in
-the transaction that changes the value. A duplicate key error on it names the
-broken rule.
+A primary key is unique by itself, and so is a composite one (a membership, a
+federated identity, a rate limit window). Every other unique value is a
+document in the collection `unique`, whose `_id` is `<kind>:<hash>` and which
+holds its owner. The hash is SHA-256 of the value's parts, each preceded by its
+length, so parts cannot run into each other, the size is fixed and no email is
+readable in a key. The document is inserted in the transaction that writes the
+owner, and replaced in the transaction that changes the value. A duplicate key
+error on it names the broken rule.
 
 This replaces all unique indexes. An optional value, such as the email of an
 account that has none, simply has no document, so no partial index is needed.
 
-| Rule | Value |
+| Area | Unique value |
 |---|---|
-| Account email, across the deployment | normalized email |
-| Organization slug | normalized slug |
-| SCIM and Keycloak user name | organization and normalized name |
-| SCIM group name | organization and normalized name |
-| Custom domain | host name |
-| Token hash of an invitation, password reset, MFA challenge, SCIM token or initial access token | hash |
-| Resource server | organization, or none, and URI |
-| One pending password reset per account | account |
-| One active and one next signing key per algorithm | state and algorithm |
-| One active template per page, one active stylesheet | scope and page |
+| Accounts | email, across the deployment |
+| Organizations | slug; custom domain; the settings document of an organization |
+| Members | user name per organization, for SCIM and for Keycloak; SCIM group name per organization |
+| Credentials found by hash | invitation, password reset, MFA challenge, WebAuthn challenge, SCIM token, initial access token, registration token |
+| WebAuthn | credential id |
+| Pending work | one password reset per account |
+| Grants | device user code; CIBA approval id |
+| Agents | one per client |
+| Resource servers | organization, or none, and URI |
+| Identity providers | alias per organization; provider and external subject |
+| SAML | alias and entity id of a provider, each per organization |
+| Signing keys | one active and one next: per algorithm for tokens, one pair for SAML; one active for security events |
+| Shared signals | event id; delivery `jti`; stream and event |
+| Hosted pages | one active template per scope and page; one active stylesheet per scope |
+| Keycloak | client; role name per organization and client; client scope name per organization; service account per client, and its user name per organization |
+
+The custom domain has no unique index on PostgreSQL. The settings route checks
+it against cached settings, so two writes at once can both take a domain there.
+Here the transaction that writes the settings decides.
+
+A store added later brings its unique values into this table, and a contract
+scenario that writes each of them twice.
+
+### Names and emails
+
+A user name may not be the email of another account of the deployment. Names
+and emails are different kinds above, so neither insertion would notice the
+other. Both transactions therefore also increment `rev` on one document per
+string, `login:<hash of the normalized string>`, before checking. Taking a name
+and taking the same string as an email then conflict, whichever organizations
+they are in.
 
 An account without an email belongs to one organization. The transaction that
 adds a member checks this after locking the account (section 4).
@@ -95,12 +119,14 @@ again and sees the first one's result.
 
 | PostgreSQL | Here |
 |---|---|
-| Row lock on a code, device, CIBA request or consent | one conditional `findOneAndUpdate`, or `rev` when the rule is in Rust |
+| Row lock on a device, CIBA request or consent | one conditional `findOneAndUpdate`, or `rev` when the rule is in Rust |
 | Row locks on a refresh token and its family | `rev` of the family |
 | Row lock on a lockout | `rev` of the lockout |
 | Row lock on an account or membership | `rev` of the account, or of the organization for the last-owner rule |
 | Advisory lock per organization (SCIM, user names) | `rev` of the organization's lock document |
-| Advisory lock for the installation, signing keys, SAML keys, a template | `rev` of a lock document of that name |
+| Advisory lock for the installation, token signing keys, SAML keys, security event keys, a template | `rev` of a lock document of that name |
+| Advisory lock per slug (Keycloak import) | `rev` of a lock document of that slug |
+| Advisory lock per receiver (limit of its event streams) | `rev` of a lock document of that receiver |
 | Advisory lock for migrations and pruning | a lease with an owner and an expiry |
 | `FOR UPDATE SKIP LOCKED` (outbox, deliveries, logouts) | a lease taken with `findOneAndUpdate` |
 
@@ -117,7 +143,14 @@ twice. PostgreSQL also sends again after a crash; receivers deduplicate by
   transaction is not run again, because it may have been applied.
 - A single write outside a transaction is not repeated when its answer is
   lost. The caller gets an error, as when a PostgreSQL connection drops.
-- A duplicate key or a failed condition is an answer, never retried.
+- A duplicate key in `unique`, or on the primary key of something the caller
+  creates, is an answer and is not retried. On a document that a transaction
+  creates only because it was missing (a first lockout, a lock document, a rate
+  limit window), it means another transaction created it first: this one runs
+  again and finds it. Otherwise the second of two simultaneous wrong passwords
+  would be an error, or would not be counted. Each such write is marked in the
+  code; the default is not to retry.
+- A failed condition is an answer, never retried.
 
 Random values (tokens, ids) are generated before the first attempt, so a
 repeated transaction writes the same ones.
@@ -138,14 +171,39 @@ by `_id`, with a time limit. If no majority answers in time, the request fails.
 | Read | Read concern |
 |---|---|
 | Session, refresh family, denied access token | `linearizable` |
-| Agent, sponsor's membership and account, organization | `linearizable` |
+| Any account signing in or acting: enabled, password hash, second factor, passkeys | `linearizable` |
+| Membership, organization, and its `tokens_not_before` | `linearizable` |
+| Agent, and its sponsor's account and membership | `linearizable` |
+| Client: enabled, and the hashes of its secrets | `linearizable` |
+| API key, SCIM token, initial access token, registration token | `linearizable` |
+| Roles that allow administration: platform administrators, realm and client roles, groups, service accounts | `linearizable` |
+| Identity provider, SAML provider: enabled | `linearizable` |
 | Code, refresh token, challenge, pushed request | none of its own: the write that consumes it needs a majority |
-| Client, resource server, settings, signing keys | `majority`; the server caches some of them already |
+| Resource server, settings, signing keys, hosted pages | `majority`: most are cached by the server, see below |
 | Lists for administration | `majority` |
+
+`linearizable` promises this only for a read of one document by a unique value.
+So the roles of a caller are not decided from a query over many documents: each
+change of roles or groups increments `authz_rev` on the membership or service
+account, and a reader compares it, read with `linearizable`, before and after
+collecting the roles.
 
 `linearizable` costs a round trip to the other members on each of these reads.
 The benchmark reports it separately. `linearizable` is not available inside a
 transaction, so a transaction that only reads never authorizes anything.
+
+### Caches in the server
+
+No read concern reaches a value the server already holds. This is the same on
+every backend:
+
+| Cached | For at most | Effect |
+|---|---|---|
+| Settings | 10 s | a changed policy applies late on other instances |
+| Signing keys | 60 s | a retired key is accepted that much longer by other instances |
+| Verified client secret | 300 s | none on revocation: it is used only if the stored hash, read for that request, is unchanged |
+
+### Revoking many things
 
 Revoking many things at once (all sessions of a user, all tokens of a client)
 is `updateMany` in one transaction, as in PostgreSQL. A session created by a
@@ -166,6 +224,23 @@ There are no foreign keys. Deleting an organization, account or client:
    is interrupted, the pruner continues from the `work` document.
 
 A read of a child that can grant access therefore also reads its parent.
+
+A child can be created while its parent is being deleted, after the last batch.
+Creating one does not touch the parent, because all sign-ins to an organization
+would then conflict with each other. Instead the `work` document stays, and the
+pruner deletes the children once more ten minutes later, which is longer than
+any transaction can last. Until then such a child grants nothing.
+
+Children with documents in `unique` (a client, an identity provider, a role, a
+token) release them in the transaction that deletes their batch.
+
+### Clocks
+
+Expiry is always compared with the clock of the instance. PostgreSQL uses the
+clock of the database in some queries and that of the instance in others.
+Instances must be synchronized (NTP). An expiry can be off by the difference
+between two instances. Revocation uses counters and does not depend on clocks,
+and leases last at least 60 s, much longer than the expected difference.
 
 TTL indexes only clean up, and late. Every read compares `expires_at` itself.
 
@@ -191,6 +266,9 @@ authorities configured for outbound connections are trusted here too.
   skipped locally and fail in CI.
 - Injected faults: a write conflict, a lost commit answer, an election between
   a revocation and the next read, a delete interrupted halfway.
+- Two transactions that create the same missing document at once: both count.
+- A child created during the deletion of its parent grants nothing and is gone
+  after the second pass.
 - A test records the commands sent and fails if a read listed as
   `linearizable` in section 5 is sent with another read concern.
 - The HTTP end-to-end tests, run on MongoDB.
