@@ -438,6 +438,12 @@ async fn write_client(
         None,
     )
     .await?;
+    sqlx::query("UPDATE hekatekey_oauth_clients SET enabled = $2 WHERE client_id = $1")
+        .bind(&client_id)
+        .bind(client.enabled)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
     if !keycloak_store::set_keycloak_client_id(
         &mut **tx,
         org_id,

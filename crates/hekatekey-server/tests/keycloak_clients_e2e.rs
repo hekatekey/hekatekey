@@ -484,3 +484,97 @@ async fn a_client_of_a_fapi_realm_asks_for_consent() {
     assert_eq!(realm.get(&path).await["consentRequired"], true);
     realm.db.cleanup().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disabled_client_can_do_nothing_until_it_is_enabled_again() {
+    let Some(realm) = Realm::new("kc_client_disabled").await else {
+        return;
+    };
+    let body = |name: &str| {
+        json!({
+            "clientId": name, "redirectUris": [REDIRECT], "secret": SECRET,
+            "serviceAccountsEnabled": true
+        })
+    };
+    let path = realm.client(body("web")).await;
+    realm.client(body("api")).await;
+    let endpoint = |name: &str| {
+        realm
+            .app
+            .url(&format!("/realms/acme/protocol/openid-connect/{name}"))
+    };
+    let form = async |name: &str, client: &str, fields: &[(&str, &str)]| {
+        send(
+            reqwest::Client::new()
+                .post(endpoint(name))
+                .basic_auth(client, Some(SECRET))
+                .form(fields),
+        )
+        .await
+    };
+    let (landing, request) = realm.sign_in("web", true).await;
+    let code = landing.param("code").expect("a code");
+    let tokens = form(
+        "token",
+        "web",
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", REDIRECT),
+            ("code_verifier", request.verifier.as_deref().unwrap()),
+        ],
+    )
+    .await;
+    assert_eq!(tokens.status, 200, "{}", tokens.text);
+    let access = tokens.body["access_token"].as_str().unwrap().to_string();
+    let refresh = tokens.body["refresh_token"].as_str().unwrap().to_string();
+    let userinfo = async || {
+        send(
+            reqwest::Client::new()
+                .get(endpoint("userinfo"))
+                .bearer_auth(&access),
+        )
+        .await
+        .status
+    };
+    let active = async || {
+        let found = form("token/introspect", "api", &[("token", &access)]).await;
+        assert_eq!(found.status, 200, "{}", found.text);
+        found.body["active"].clone()
+    };
+    assert_eq!((userinfo().await, active().await), (200, json!(true)));
+
+    realm.put(&path, json!({ "enabled": false })).await;
+    assert_eq!(realm.get(&path).await["enabled"], false);
+    assert_eq!((userinfo().await, active().await), (401, json!(false)));
+    for fields in [
+        vec![("grant_type", "client_credentials")],
+        vec![("grant_type", "refresh_token"), ("refresh_token", &refresh)],
+    ] {
+        let refused = form("token", "web", &fields).await;
+        assert_eq!(refused.status, 401, "{}", refused.text);
+        assert_eq!(refused.body["error"], "invalid_client");
+    }
+    let (landing, _) = realm.sign_in("web", true).await;
+    let page = landing.page();
+    assert_eq!(page.status, 400, "an error page, not the client");
+
+    // Other settings leave it disabled; enabled, it goes on where it was.
+    realm.put(&path, json!({ "name": "Web" })).await;
+    assert_eq!(realm.get(&path).await["enabled"], false);
+    realm.put(&path, json!({ "enabled": true })).await;
+    assert_eq!((userinfo().await, active().await), (200, json!(true)));
+    let again = form(
+        "token",
+        "web",
+        &[("grant_type", "refresh_token"), ("refresh_token", &refresh)],
+    )
+    .await;
+    assert_eq!(again.status, 200, "{}", again.text);
+
+    let made = realm
+        .client(json!({ "clientId": "off", "redirectUris": [REDIRECT], "enabled": false }))
+        .await;
+    assert_eq!(realm.get(&made).await["enabled"], false);
+    realm.db.cleanup().await;
+}

@@ -164,6 +164,13 @@ pub async fn oauth_clients_round_trip_and_deletion_removes_every_credential(stor
     let replaced = store.update_metadata(id, &new).await.unwrap();
     assert_eq!(replaced.metadata, new);
     assert!(replaced.updated_at > created.updated_at);
+    assert!(replaced.enabled);
+    store.set_enabled(id, false).await.unwrap();
+    assert!(!store.get(id).await.unwrap().unwrap().enabled);
+    store.set_enabled(id, true).await.unwrap();
+    assert!(store.get(id).await.unwrap().unwrap().enabled);
+    let nobody = store.set_enabled("nobody", false).await;
+    assert!(nobody.unwrap_err().is_not_found());
     let missing = store.update_metadata("nobody", &new).await;
     assert!(missing.unwrap_err().is_not_found());
 
