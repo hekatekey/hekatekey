@@ -385,6 +385,9 @@ without one, through the deployment's (`[smtp]` or `mailer`).
 - A password reset link opens the account in every organization it belongs to.
   For an account of several organizations, or of a platform operator, it goes
   through the deployment's server, never through one of theirs.
+- An account gets up to three password reset emails an hour. One the mail server
+  did not take counts too, unless the server could not even be looked for: a
+  forbidden address, a name that does not resolve.
 - A new password is written to the audit log as the change
   `smtpServer.password`, without its value.
 
@@ -399,10 +402,11 @@ there, with a warning in the log for each realm:
   realm could write it. A platform operator writes it again. If it had a
   password, change that password at the mail server too: it was stored in clear,
   and backups of the database still have it.
-- **Headers and languages take effect**: they become `securityHeaders` and
-  `languages` in the organization's settings, unless it has these already.
-  Read the warnings: they say which values are in force from now on. Values a
-  write would refuse are left out, and named.
+- **`browserSecurityHeaders` is forgotten** for the same reason. The warning
+  has the values, for a platform operator to write again those that are wanted.
+- **Languages take effect**: they become `languages` in the organization's
+  settings, unless it has these already. The warning has the values. What a
+  write would refuse is left out, and named with the reason.
 - `internationalizationEnabled: false` alone is not carried over: a realm that
   was read and written back had it without anyone asking for it.
 

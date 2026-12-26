@@ -1368,8 +1368,8 @@ mod tests {
             .unwrap();
     }
 
-    /// What realms had kept without effect: the mail server is forgotten, the
-    /// rest becomes settings, and an operator is told of each.
+    /// What realms had kept without effect: the mail server and the
+    /// headers are forgotten, the languages become a setting, and an operator is told of each.
     #[tokio::test]
     async fn what_a_realm_had_kept_is_settled_once() {
         use crate::keycloak_admin_store::{realm_mail_server, settle_realm_documents};
@@ -1398,6 +1398,7 @@ mod tests {
 
         const FORGOTTEN: &str = "smtpServer";
         const APPLIED: &str = "takes effect";
+        const HEADERS: &str = "\"xRobotsTag\":\"none\"";
         const INVALID: &str = "not valid";
         let smtp = json!({ "host": "m", "from": "a@b.test" });
         let mut login = smtp.clone();
@@ -1435,10 +1436,10 @@ mod tests {
                 }),
                 Some(json!({ "issuer": "https://a.test", "languages": null })),
                 Some(json!({
-                    "issuer": "https://a.test", "securityHeaders": { "xRobotsTag": "none" },
+                    "issuer": "https://a.test",
                     "languages": { "enabled": true, "supported": ["pt-BR"], "default": "pt-BR" }
                 })),
-                &[APPLIED, APPLIED],
+                &[HEADERS, APPLIED],
             ),
             (
                 json!({ "internationalizationEnabled": false, "supportedLocales": ["en"] }),
@@ -1450,23 +1451,29 @@ mod tests {
             ),
             // Settings of its own stay.
             (
+                json!({ "supportedLocales": ["en"] }),
+                Some(json!({ "languages": { "enabled": false } })),
+                Some(json!({ "languages": { "enabled": false } })),
+                &["settings have languages"],
+            ),
+            (
                 json!({ "browserSecurityHeaders": { "xRobotsTag": "none" } }),
                 Some(json!({ "securityHeaders": { "referrerPolicy": "" } })),
                 Some(json!({ "securityHeaders": { "referrerPolicy": "" } })),
-                &["have securityHeaders"],
+                &[HEADERS],
             ),
             // What a write would refuse.
             (
                 json!({ "browserSecurityHeaders": { "xFrameOptions": "ALLOWALL" } }),
                 None,
                 None,
-                &[INVALID],
+                &["ALLOWALL"],
             ),
             (
                 json!({ "browserSecurityHeaders": "none" }),
                 None,
                 None,
-                &[INVALID],
+                &["browserSecurityHeaders"],
             ),
             (json!({ "defaultLocale": "a b" }), None, None, &[INVALID]),
             // What every realm read and written back had, and the deployment's.

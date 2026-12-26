@@ -102,10 +102,11 @@ pub(crate) const MAIL_VERSION: &str = "0023_realm_mail";
 const HEADERS: &str = "browserSecurityHeaders";
 
 /// The rest of [`MAIL_VERSION`]: a realm's `smtpServer`, security headers and
-/// languages were kept and did nothing. The mail server is forgotten,
-/// because whoever administers a realm could write it; the others become
-/// settings of the organization, unless it has them already. Returns what an
-/// operator should look at.
+/// languages were kept and did nothing. The mail server and the headers are
+/// forgotten, because whoever administers a realm could write them, and only
+/// a platform operator may; the languages become settings of the
+/// organization, unless it has them already. Returns what an operator should
+/// look at.
 pub(crate) async fn settle_realm_documents(
     conn: &mut PgConnection,
 ) -> Result<Vec<String>, sqlx::Error> {
@@ -134,36 +135,36 @@ pub(crate) async fn settle_realm_documents(
                     .to_string(),
             );
         }
-        let has = |setting: &str| {
-            let own = settings.as_ref().and_then(|own| own.get(setting));
-            own.is_some_and(|own| !own.is_null())
-        };
+        if let Some(headers) = headers_of(realm) {
+            note(format!(
+                "the {HEADERS} of its realm never took effect and is forgotten; a platform \
+                 operator can write it again: {headers}"
+            ));
+        }
+        let own = settings.as_ref().and_then(|own| own.get("languages"));
+        let has_languages = own.is_some_and(|own| !own.is_null());
         let mut new = Map::new();
-        for (setting, field, read) in [
-            ("securityHeaders", HEADERS, headers_of(realm)),
-            ("languages", "supportedLocales", languages_of(realm)),
-        ] {
-            match read {
-                Ok(None) => {}
-                Ok(Some(_)) if has(setting) => note(format!(
-                    "the {field} of its realm was never used and is forgotten, because its \
-                     settings have {setting}"
-                )),
-                Ok(Some(mut value)) => {
-                    if let Some(own) = value.as_object_mut() {
-                        own.retain(|_, value| !value.is_null());
-                    }
-                    note(format!(
-                        "the {field} of its realm did nothing until now and takes effect, as \
-                         {setting} in its settings: {value}"
-                    ));
-                    new.insert(setting.to_string(), value);
+        match languages_of(realm) {
+            Ok(None) => {}
+            Ok(Some(_)) if has_languages => note(
+                "the supportedLocales of its realm was never used and is forgotten, because its \
+                 settings have languages"
+                    .to_string(),
+            ),
+            Ok(Some(mut value)) => {
+                if let Some(own) = value.as_object_mut() {
+                    own.retain(|_, value| !value.is_null());
                 }
-                Err(problem) => note(format!(
-                    "the {field} of its realm was never used and is forgotten, because it is \
-                     not valid: {problem}"
-                )),
+                note(format!(
+                    "the supportedLocales of its realm did nothing until now and takes effect, \
+                     as languages in its settings: {value}"
+                ));
+                new.insert("languages".to_string(), value);
             }
+            Err(problem) => note(format!(
+                "the supportedLocales of its realm was never used and is forgotten, because it \
+                 is not valid: {problem}"
+            )),
         }
         if !new.is_empty() {
             sqlx::query(
@@ -186,20 +187,14 @@ pub(crate) async fn settle_realm_documents(
     Ok(notes)
 }
 
-/// The security headers `realm` asks for, as a setting; `None` when they are
-/// the deployment's.
-fn headers_of(realm: &Map<String, Value>) -> Result<Option<Value>, String> {
-    let given = match realm.get(HEADERS) {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::Object(given)) => given,
-        Some(other) => return Err(format!("not an object: {other}")),
-    };
-    let told = |problem: String| format!("{problem}, in {}", Value::Object(given.clone()));
-    let own = BrowserHeaders::default().with(given).map_err(told)?;
-    if let Some((field, message)) = own.problems().first() {
-        return Err(told(format!("{field}: {message}")));
-    }
-    Ok((own != BrowserHeaders::default()).then(|| json!(own)))
+/// The security headers `realm` asks for, as they were written; `None` when
+/// they are the deployment's.
+fn headers_of(realm: &Map<String, Value>) -> Option<&Value> {
+    let given = realm.get(HEADERS).filter(|given| !given.is_null())?;
+    let own = given
+        .as_object()
+        .map(|given| BrowserHeaders::default().with(given));
+    (own != Some(Ok(BrowserHeaders::default()))).then_some(given)
 }
 
 /// The languages `realm` asks for, as a setting; `None` when they are the
