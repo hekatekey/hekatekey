@@ -286,6 +286,8 @@ Where PostgreSQL updates many rows, this backend adds a counter to the parent:
 | ... of an organization | `session_epoch` on the organization |
 | Revoke a session's families | `family_epoch` on the session; offline families ignore it |
 | Revoke a user's families | `family_epoch` on the user, with the session whose families stay, if any, and the epoch it is kept from; offline families too |
+| ... of a user in an organization | `family_epoch` on the activity item; offline families too |
+| ... of an organization | `family_epoch` on the organization; offline families too |
 | Revoke a client's families | `family_epoch` on an item of its own: a client known by its metadata document has no other |
 
 A session stores the three epochs, read just before it is created. `get_session`

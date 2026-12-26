@@ -347,6 +347,26 @@ pub(crate) async fn record(auth: &HekatekeyState, event: NewAuditEvent) {
     }
 }
 
+/// Record that `user` did something to an organization (`org_id`), to an
+/// account (`target`) or to the deployment (neither).
+pub(crate) async fn record_action(
+    auth: &HekatekeyState,
+    client: &ClientContext,
+    user: &super::CurrentUser,
+    event_type: AuditEventType,
+    org_id: Option<Uuid>,
+    target: Option<Uuid>,
+    metadata: serde_json::Value,
+) {
+    let event = client
+        .event(event_type)
+        .maybe_org(org_id)
+        .actor_user(user.user_id)
+        .maybe_target_user(target)
+        .metadata(metadata);
+    record(auth, event).await;
+}
+
 // ── lockout ──────────────────────────────────────────────────────────────
 
 /// Count a failed credential check (password or second factor) against

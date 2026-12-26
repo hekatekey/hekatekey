@@ -34,6 +34,7 @@ pub mod keycloak;
 pub mod logout;
 pub mod mtls;
 pub mod oauth;
+pub mod outbound;
 pub mod saml;
 pub mod scim;
 pub mod settings;
@@ -224,6 +225,10 @@ fn api_routes() -> OpenApiRouter<HekatekeyState> {
         .routes(routes!(token_routes::revoke))
         .routes(routes!(token_routes::list_signing_keys))
         .routes(routes!(token_routes::rotate_signing_keys))
+        .routes(routes!(saml::signing_keys::list_saml_signing_keys))
+        .routes(routes!(saml::signing_keys::prepare_saml_signing_key))
+        .routes(routes!(saml::signing_keys::activate_saml_signing_key))
+        .routes(routes!(saml::signing_keys::retire_saml_signing_key))
         .routes(routes!(mfa_routes::verify_mfa))
         .routes(routes!(mfa_routes::mfa_status))
         .routes(routes!(mfa_routes::enroll_mfa))

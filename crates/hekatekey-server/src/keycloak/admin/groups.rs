@@ -11,7 +11,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::roles::group_role_view;
+use super::clients::ClientIds;
+use super::roles::{group_grants, group_role_view};
+use super::service_accounts;
 use super::users::{all_records, representations};
 use super::{created, db, object, page, search_term, Admin, KcError, KcResult, Realm};
 use crate::auth::login_hardening::{record, ClientContext};
@@ -114,6 +116,10 @@ pub(super) async fn list(
     Query(q): Query<GroupQuery>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
+    // `query-groups` alone may ask, and sees none.
+    if !admin.sees_users() {
+        return Ok(Json(json!([])));
+    }
     let all = group_paths(&state, realm.org_id).await?;
     let term = q.search.as_deref().map(search_term);
     let exact = q.exact.unwrap_or(false);
@@ -154,6 +160,9 @@ pub(super) async fn count(
     Path(realm): Path<String>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
+    if !admin.sees_users() {
+        return Ok(Json(json!({ "count": 0 })));
+    }
     let all = group_paths(&state, realm.org_id).await?;
     Ok(Json(
         json!({ "count": all.iter().filter(|(_, g)| g.parent_group_id.is_none()).count() }),
@@ -340,6 +349,8 @@ pub(super) async fn update(
     if body.contains_key("name") {
         let name = group_name(&body)?;
         if name != group.name {
+            // Other systems put people in a group by its name.
+            admin.check_grants(&realm, &group_grants(&state, &realm, group.group_id).await?)?;
             if sibling_taken(
                 &state,
                 &realm,
@@ -408,7 +419,17 @@ pub(super) async fn members(
         .into_iter()
         .filter(|r| ids.contains(&r.user_id))
         .collect();
-    let users = representations(&state, realm.org_id, &records).await?;
+    let mut users = representations(&state, realm.org_id, &records).await?;
+    let client_ids = ClientIds::load(&state, &realm).await?;
+    for account in service_accounts::all(&state, &realm).await? {
+        let groups = state
+            .keycloak()
+            .service_account_groups(account.user_id)
+            .await?;
+        if groups.contains(&group.group_id) {
+            users.push(service_accounts::representation(&account, &client_ids));
+        }
+    }
     Ok(Json(Value::Array(page(
         users,
         q.first,

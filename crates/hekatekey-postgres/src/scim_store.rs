@@ -285,14 +285,16 @@ async fn user_name_taken(
     Ok(taken)
 }
 
-/// Whether the account belongs to any organization besides `org_id`.
-async fn member_elsewhere(
+/// Whether the account is more than `org_id`'s: a member of another
+/// organization, or a platform operator.
+async fn relied_on_elsewhere(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
     user_id: Uuid,
 ) -> Result<bool, ScimStoreError> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM hekatekey_memberships WHERE user_id = $1 AND org_id <> $2)",
+        "SELECT EXISTS (SELECT 1 FROM hekatekey_memberships WHERE user_id = $1 AND org_id <> $2) \
+             OR EXISTS (SELECT 1 FROM hekatekey_platform_admins WHERE user_id = $1)",
     )
     .bind(user_id)
     .bind(org_id)
@@ -637,11 +639,11 @@ impl ScimStore for PgScimStore {
                 "userName is already in use in this organization".into(),
             ));
         }
-        let exclusive = owns_account && !member_elsewhere(&mut tx, org_id, user_id).await?;
+        let exclusive = owns_account && !relied_on_elsewhere(&mut tx, org_id, user_id).await?;
         if write.password_hash.is_some() && !exclusive {
             return Err(ScimStoreError::Mutability(
                 "the password can only be set for an account this organization provisioned and \
-                 that belongs to no other organization"
+                 that nothing outside it relies on"
                     .into(),
             ));
         }
@@ -759,7 +761,7 @@ impl ScimStore for PgScimStore {
             .await
             .map_err(store_err)?;
         let account_deleted =
-            owns_account.unwrap_or(false) && !member_elsewhere(&mut tx, org_id, user_id).await?;
+            owns_account.unwrap_or(false) && !relied_on_elsewhere(&mut tx, org_id, user_id).await?;
         if account_deleted {
             sqlx::query("DELETE FROM hekatekey_users WHERE user_id = $1")
                 .bind(user_id)

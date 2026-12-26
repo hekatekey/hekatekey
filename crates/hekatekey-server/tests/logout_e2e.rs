@@ -15,11 +15,13 @@ use base64::Engine;
 use hekatekey_identity::seal::RootKey;
 use hekatekey_identity::security_event::{SecurityEvent, SecurityEventSink};
 use hekatekey_identity::signing_key::{open_signer, KeyEncryptionKeyRing, SigningAlgorithm};
+use hekatekey_server::outbound::Outbound;
 use hekatekey_server::HekatekeyState;
 use serde_json::{json, Value};
 use testing::oidc::*;
 use testing::{
-    default_test_settings, isolated_pool, serve, spawn, spawn_with, store_settings, App,
+    default_test_settings, isolated_pool, serve, spawn, spawn_with, spawn_with_outbound,
+    store_settings, App,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -46,7 +48,7 @@ impl Received {
 
 struct Rp {
     port: u16,
-    ca_pem: String,
+    ca_der: Vec<u8>,
     received: Arc<Mutex<Vec<Received>>>,
     /// Statuses to answer, in order; 200 once empty.
     answers: Arc<Mutex<VecDeque<u16>>>,
@@ -146,7 +148,7 @@ impl Rp {
         });
         Rp {
             port,
-            ca_pem: ca.pem(),
+            ca_der: ca.der().to_vec(),
             received,
             answers,
         }
@@ -165,21 +167,10 @@ impl Rp {
     }
 }
 
-/// Settings letting back-channel logout reach `rp` (a loopback host with a
-/// private CA: both need the operator's say-so).
-fn reaching(rp: &Rp, extra: Value) -> Value {
-    let mut logout = json!({
-        "backchannel": {
-            "trustedCertificates": [rp.ca_pem],
-            "allowedPrivateHosts": ["localhost"],
-        }
-    });
-    if let Some(extra) = extra.as_object() {
-        for (key, value) in extra {
-            logout[key] = value.clone();
-        }
-    }
-    json!({ "logout": logout })
+/// Outbound connections letting back-channel logout reach `rp` (a loopback
+/// host with a private CA: both need the operator's say-so).
+fn reaching(rp: &Rp) -> Arc<Outbound> {
+    testing::tls::outbound(&rp.ca_der, &["localhost"])
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────
@@ -1138,7 +1129,7 @@ async fn back_channel_logout_tokens_reach_every_rp_of_the_session_once() {
         return;
     };
     let rp = Rp::start().await;
-    let app = spawn(&pool, reaching(&rp, json!({}))).await;
+    let app = spawn_with_outbound(&pool, json!({}), reaching(&rp)).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let (a, a_secret) = register(
         &app,
@@ -1237,6 +1228,96 @@ async fn back_channel_logout_tokens_reach_every_rp_of_the_session_once() {
     db.cleanup().await;
 }
 
+/// A Logout Token answers the ID token its RP got: under a Keycloak realm it
+/// has the realm's issuer and the client's Keycloak `clientId`, whichever
+/// process sends it later.
+#[tokio::test]
+async fn a_realm_client_gets_logout_tokens_with_the_realms_names() {
+    let Some((pool, db)) = isolated_pool("logout_realm").await else {
+        return;
+    };
+    let rp = Rp::start().await;
+    let app = spawn_with_outbound(&pool, json!({}), reaching(&rp)).await;
+    let user = signup(&app, "ada@example.com", "Acme").await;
+    let slug = user.api.put(app.url("/organizations/current/slug"));
+    let response = slug.json(&json!({ "slug": "acme" })).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let metadata = |path: &str| logout_client(json!({ "backchannel_logout_uri": rp.url(path) }));
+    let (web, web_secret) = register(&app, &user, metadata("/realm")).await;
+    let (plain, plain_secret) = register(&app, &user, metadata("/plain")).await;
+    let keycloak = app.state.storage().keycloak.clone().unwrap();
+    let org = uuid::Uuid::parse_str(&user.org).unwrap();
+    for (name, id) in [("acme-web", &web), ("acme-plain", &plain)] {
+        assert!(keycloak
+            .set_keycloak_client_id(org, name, id)
+            .await
+            .unwrap());
+    }
+
+    // One browser session, one client under the realm and one not.
+    let browser = Browser::new(&app);
+    let base = app.url("/realms/acme");
+    let oidc = format!("{base}/protocol/openid-connect");
+    let request = Authorize::new("acme-web", REDIRECT);
+    let url = request
+        .url(&base)
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let login = browser.open(&url).await.page();
+    let consent = browser.login(&login, &user.email, PASSWORD).await.page();
+    let code = browser.approve(&consent).await.param("code").unwrap();
+    let tokens: Value = reqwest::Client::new()
+        .post(format!("{oidc}/token"))
+        .basic_auth("acme-web", web_secret.as_deref())
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", REDIRECT),
+            ("code_verifier", request.verifier.as_deref().unwrap()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id_token = tokens["id_token"].as_str().unwrap();
+    let id = verify_with_jwks(&app, id_token).await;
+    sign_in(
+        &app,
+        &browser,
+        &user,
+        &plain,
+        plain_secret.as_deref().unwrap(),
+        "openid",
+    )
+    .await;
+
+    let page = browser
+        .get(&format!("{oidc}/logout?id_token_hint={id_token}"))
+        .await;
+    answer(&browser, &page, "confirm").await.page();
+    let report = app.state.run_logout_worker_once().await.unwrap();
+    assert_eq!((report.queued, report.delivered), (2, 2));
+    let received = rp.received();
+    let token_at = |path: &str| {
+        let delivery = received.iter().find(|r| r.path == path).expect(path);
+        delivery.logout_token()
+    };
+    let claims = verify_with_jwks(&app, &token_at("/realm")).await;
+    assert_eq!(claims["iss"], base);
+    assert_eq!(claims["iss"], id["iss"]);
+    assert_eq!(claims["aud"], "acme-web");
+    assert_eq!(claims["aud"], id["aud"]);
+    assert_eq!(claims["sub"], id["sub"]);
+    assert_eq!(claims["sid"], id["sid"]);
+    assert_eq!(claims["typ"], "Logout");
+    let claims = verify_with_jwks(&app, &token_at("/plain")).await;
+    assert_eq!(claims["iss"], app.base);
+    assert_eq!(claims["aud"], plain.as_str(), "no realm, no clientId");
+    assert!(claims.get("typ").is_none());
+    db.cleanup().await;
+}
+
 // req: oidc-backchannel-logout-2.5-b, oidc-backchannel-logout-2.5-c, oidc-backchannel-logout-2.8-a
 #[tokio::test(flavor = "multi_thread")]
 async fn back_channel_logout_retries_only_recoverable_failures_with_backoff() {
@@ -1244,7 +1325,7 @@ async fn back_channel_logout_retries_only_recoverable_failures_with_backoff() {
         return;
     };
     let rp = Rp::start().await;
-    let app = spawn(&pool, reaching(&rp, json!({}))).await;
+    let app = spawn_with_outbound(&pool, json!({}), reaching(&rp)).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let (a, a_secret) = register(
         &app,
@@ -1385,7 +1466,7 @@ async fn every_way_a_session_ends_sends_back_channel_logout() {
         return;
     };
     let rp = Rp::start().await;
-    let app = spawn(&pool, reaching(&rp, json!({}))).await;
+    let app = spawn_with_outbound(&pool, json!({}), reaching(&rp)).await;
     let owner = signup(&app, "owner@example.com", "Acme").await;
     make_operator(&app, &owner).await;
     let (client_id, secret) = register(

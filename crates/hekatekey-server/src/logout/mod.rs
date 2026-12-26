@@ -44,12 +44,6 @@ pub struct LogoutService {
     pub(crate) store: Arc<dyn LogoutStore>,
     /// Woken whenever this process ends a session.
     pub(crate) wake: Notify,
-    client: Mutex<
-        Option<(
-            settings::LogoutSettings,
-            Arc<backchannel::BackchannelClient>,
-        )>,
-    >,
     pub(crate) last_prune: Mutex<Option<Instant>>,
 }
 
@@ -59,31 +53,8 @@ impl LogoutService {
         LogoutService {
             store: storage.logout.clone(),
             wake: Notify::new(),
-            client: Mutex::new(None),
             last_prune: Mutex::new(None),
         }
-    }
-
-    /// The back-channel HTTP client for `settings`, rebuilt when they
-    /// change.
-    pub(crate) fn client_for(
-        &self,
-        settings: &settings::LogoutSettings,
-    ) -> Result<Arc<backchannel::BackchannelClient>, String> {
-        let mut current = self.client.lock().expect("logout client lock");
-        if let Some((built_for, client)) = &*current {
-            if built_for.backchannel_timeout == settings.backchannel_timeout
-                && built_for.backchannel_trusted_certificates
-                    == settings.backchannel_trusted_certificates
-                && built_for.backchannel_allowed_private_hosts
-                    == settings.backchannel_allowed_private_hosts
-            {
-                return Ok(client.clone());
-            }
-        }
-        let client = Arc::new(backchannel::BackchannelClient::build(settings)?);
-        *current = Some((settings.clone(), client.clone()));
-        Ok(client)
     }
 }
 
@@ -102,10 +73,11 @@ pub async fn record_grant(
     user_id: Uuid,
     org_id: Uuid,
 ) {
+    let realm = crate::keycloak::current().map(|realm| realm.name);
     if let Err(e) = state
         .logout
         .store
-        .record_session_client(session_id, client_id, user_id, org_id)
+        .record_session_client(session_id, client_id, user_id, org_id, realm.as_deref())
         .await
     {
         tracing::error!(error = %e, %client_id, "could not record the session's client");

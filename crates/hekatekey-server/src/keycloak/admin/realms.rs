@@ -13,16 +13,25 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use chrono::{DateTime, Utc};
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_storage::KeycloakRealm;
+use hekatekey_identity::signing_key::SigningAlgorithm;
 use hekatekey_identity::storage::SettingsScope;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use super::identity_providers::MASKED_SECRET;
 use super::{
     created, db, find_realm, object, realm_name, Admin, KcError, KcResult, Realm, MASTER_REALM,
 };
+use crate::auth::admin_routes::sign_out_organization;
 use crate::oauth::resources::is_valid_slug;
+use crate::settings::{load_stored, OrganizationSettings};
 use crate::{HekatekeyState, Principal};
+
+/// The members of `smtpServer` that are never read back.
+const SMTP_SECRETS: [&str; 2] = ["password", "authTokenClientSecret"];
 
 async fn load(state: &HekatekeyState, org_id: Uuid) -> KcResult<KeycloakRealm> {
     state
@@ -34,7 +43,7 @@ async fn load(state: &HekatekeyState, org_id: Uuid) -> KcResult<KeycloakRealm> {
 }
 
 /// A RealmRepresentation, with the organization's effective token and
-/// session lifetimes.
+/// session lifetimes and any per-realm signing algorithm override.
 async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult<Value> {
     let mut realm = realm_json(
         &org.org_id.to_string(),
@@ -47,12 +56,48 @@ async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult
             realm[key] = value;
         }
     }
+    for secret in SMTP_SECRETS {
+        if let Some(value) = realm.pointer_mut(&format!("/smtpServer/{secret}")) {
+            *value = json!(MASKED_SECRET);
+        }
+    }
+    realm["notBefore"] = json!(org.tokens_not_before.map_or(0, |at| at.timestamp()));
     lifetimes(&mut realm, &*state.org_settings(org.org_id).await?);
+    if let Some(obj) = realm.as_object_mut() {
+        obj.remove(SIGNING_ALGORITHM);
+    }
+    if let Some(alg) = org_signing_algorithm_override(state, org.org_id).await? {
+        realm[SIGNING_ALGORITHM] = json!(alg);
+    }
     Ok(realm)
 }
 
+async fn org_signing_algorithm_override(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> KcResult<Option<String>> {
+    let Some(row) = state
+        .settings
+        .store
+        .get(SettingsScope::Organization(org_id))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let (settings, _) = load_stored::<OrganizationSettings>(&row.document)
+        .map_err(|e| KcError::internal("reading organization settings", e))?;
+    Ok(settings
+        .signing_algorithm
+        .as_deref()
+        .and_then(SigningAlgorithm::parse)
+        .map(|alg| alg.as_str().to_string()))
+}
+
 /// The fields that are the organization's or its settings', never kept.
-const LIVE: [&str; 4] = ["id", "realm", "displayName", "enabled"];
+const LIVE: [&str; 5] = ["id", "realm", "displayName", "enabled", "notBefore"];
+
+/// The realm signing algorithm, backed by `OrganizationSettings::signing_algorithm`.
+const SIGNING_ALGORITHM: &str = "defaultSignatureAlgorithm";
 
 /// Lifetimes, from the settings (see [`lifetimes`]).
 const LIFETIMES: [&str; 7] = [
@@ -91,19 +136,21 @@ const COLLECTIONS: [&str; 22] = [
     "keycloakVersion",
 ];
 
-/// Set the lifetimes `body` changes. Hekatekey has two per organization:
-/// `accessTokenLifespan` (60 seconds to the deployment's lifetime) and
-/// `ssoSessionMaxLifespan` (whole hours); the others are the
-/// deployment's and must be sent as they are. Changing settings is a
-/// platform operator's act, as at `PUT /admin/organizations/{id}/settings`.
+/// Set the per-organization settings `body` changes: `accessTokenLifespan`
+/// (60 seconds to the deployment's lifetime), `ssoSessionMaxLifespan` (whole
+/// hours) and `defaultSignatureAlgorithm` (`ML-DSA-65`, `ML-DSA-87`, `ES256`,
+/// `RS256` or `PS256`); the other lifetimes are the deployment's and must be
+/// sent as they are. Changing settings is a platform operator's act, as at
+/// `PUT /admin/organizations/{id}/settings`.
 async fn apply_lifetimes(
     state: &HekatekeyState,
     admin: &Admin,
     org_id: Uuid,
     body: &serde_json::Map<String, Value>,
 ) -> KcResult<()> {
+    let org_effective = state.org_settings(org_id).await?;
     let mut current = json!({});
-    lifetimes(&mut current, &*state.org_settings(org_id).await?);
+    lifetimes(&mut current, &org_effective);
     let global = state.global_settings().await?;
     let changed = |key: &str| {
         body.get(key)
@@ -137,6 +184,36 @@ async fn apply_lifetimes(
                 })?,
         );
     }
+    let mut signing_alg: Option<SigningAlgorithm> = None;
+    if let Some(value) = body.get(SIGNING_ALGORITHM).filter(|v| !v.is_null()) {
+        let raw = value.as_str().ok_or_else(|| {
+            KcError::bad_request(
+                "defaultSignatureAlgorithm: must be `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` \
+                 or `PS256`",
+            )
+        })?;
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let parsed = SigningAlgorithm::parse(trimmed).ok_or_else(|| {
+                KcError::bad_request(
+                    "defaultSignatureAlgorithm: must be `ML-DSA-65`, `ML-DSA-87`, `ES256`, \
+                     `RS256` or `PS256`",
+                )
+            })?;
+            if parsed != org_effective.tokens.signing_algorithm {
+                signing_alg = Some(parsed);
+            } else if admin.operator
+                && org_signing_algorithm_override(state, org_id)
+                    .await?
+                    .is_none()
+            {
+                // An operator explicitly declared the realm's algorithm (e.g.
+                // Terraform setting `default_signature_algorithm`): store the
+                // override so GET echoes it back without drift.
+                signing_alg = Some(parsed);
+            }
+        }
+    }
     for key in &LIFETIMES[2..] {
         if changed(key).is_some() {
             return Err(KcError::bad_request(format!(
@@ -146,20 +223,23 @@ async fn apply_lifetimes(
             )));
         }
     }
-    if access_token_ttl.is_none() && session_hours.is_none() {
+    if access_token_ttl.is_none() && session_hours.is_none() && signing_alg.is_none() {
         return Ok(());
     }
     if !admin.operator {
         return Err(KcError::forbidden());
     }
-    let mut settings: crate::settings::OrganizationSettings = match state
+    let mut settings: OrganizationSettings = match state
         .settings
         .store
         .get(SettingsScope::Organization(org_id))
         .await?
     {
-        Some(row) => serde_json::from_value(row.document)
-            .map_err(|e| KcError::internal("reading organization settings", e))?,
+        Some(row) => {
+            load_stored(&row.document)
+                .map_err(|e| KcError::internal("reading organization settings", e))?
+                .0
+        }
         None => Default::default(),
     };
     if access_token_ttl.is_some() {
@@ -167,6 +247,10 @@ async fn apply_lifetimes(
     }
     if session_hours.is_some() {
         settings.session_ttl_hours = session_hours;
+    }
+    if let Some(alg) = signing_alg {
+        settings.signing_algorithm = Some(alg.as_str().to_string());
+        settings.response_signing_algorithm = None;
     }
     settings
         .validate()
@@ -193,6 +277,23 @@ async fn apply_lifetimes(
     Ok(())
 }
 
+/// The `notBefore` of `body`, when it has one: whole seconds since the
+/// epoch, `0` for none (Keycloak's `int`).
+fn not_before(body: &serde_json::Map<String, Value>) -> KcResult<Option<Option<DateTime<Utc>>>> {
+    let Some(value) = body.get("notBefore").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let seconds = value
+        .as_i64()
+        .filter(|s| (0..=i64::from(i32::MAX)).contains(s))
+        .ok_or_else(|| {
+            KcError::bad_request("notBefore: seconds since the epoch, or 0 for no limit")
+        })?;
+    Ok(Some(
+        DateTime::from_timestamp(seconds, 0).filter(|_| seconds > 0),
+    ))
+}
+
 /// Keep the fields of `body` that are neither the organization's, its
 /// settings' nor a collection, over the ones kept before (a field left
 /// out or `null` stays as it was, as in Keycloak's `updateRealm`).
@@ -202,16 +303,29 @@ async fn keep_fields(
     body: &serde_json::Map<String, Value>,
 ) -> KcResult<()> {
     let mut document = state.keycloak().realm_document(org_id).await?;
+    if let Some(obj) = document.as_object_mut() {
+        obj.remove(SIGNING_ALGORITHM);
+    }
     for (key, value) in body {
         let key = key.as_str();
         if value.is_null()
+            || key == SIGNING_ALGORITHM
             || LIVE.contains(&key)
             || LIFETIMES.contains(&key)
             || COLLECTIONS.contains(&key)
         {
             continue;
         }
-        document[key] = value.clone();
+        let mut value = value.clone();
+        if key == "smtpServer" {
+            // A masked secret sent back is the one kept.
+            for secret in SMTP_SECRETS {
+                if value.get(secret).is_some_and(|v| v == MASKED_SECRET) {
+                    value[secret] = document[key][secret].clone();
+                }
+            }
+        }
+        document[key] = value;
     }
     state
         .keycloak()
@@ -229,9 +343,9 @@ fn lifetimes(realm: &mut Value, settings: &crate::settings::EffectiveSettings) {
     realm["clientSessionMaxLifespan"] = json!(0);
     realm["offlineSessionMaxLifespan"] = seconds(settings.tokens.refresh_absolute_lifetime);
     realm["offlineSessionMaxLifespanEnabled"] = json!(true);
-    // `defaultSignatureAlgorithm` is left out: the Terraform provider
-    // reads any value but its own default as drift. The algorithm is in
-    // the discovery document and the JWKS.
+    // `defaultSignatureAlgorithm` is added by `representation` only when the
+    // organization overrides it: when omitted, the Terraform provider sees no
+    // drift on realms that leave `default_signature_algorithm` unset.
 }
 
 fn realm_json(id: &str, realm: &str, display_name: &str, enabled: bool) -> Value {
@@ -279,7 +393,14 @@ pub(super) async fn list(
         realms.push(master());
     }
     for org in rows.into_iter().filter(|org| admin.lists(org.org_id)) {
-        realms.push(representation(&state, &org).await?);
+        realms.push(if admin.sees_realm() {
+            representation(&state, &org).await?
+        } else {
+            json!({ "realm": realm_name(org.org_id, org.slug) })
+        });
+    }
+    if realms.is_empty() {
+        return Err(KcError::forbidden());
     }
     Ok(Json(Value::Array(realms)))
 }
@@ -299,6 +420,16 @@ pub(super) async fn get(
         };
     }
     let realm = admin.realm(&state, &realm).await?;
+    if !admin.sees_realm() {
+        // What `RealmAdminResource.getRealm` shows any other administrator.
+        let org = load(&state, realm.org_id).await?;
+        return Ok(Json(json!({
+            "id": org.org_id,
+            "realm": realm.name,
+            "displayName": org.name,
+            "enabled": !org.suspended
+        })));
+    }
     Ok(Json(
         representation(&state, &load(&state, realm.org_id).await?).await?,
     ))
@@ -334,6 +465,7 @@ pub(super) async fn create(
         .and_then(Value::as_str)
         .ok_or_else(|| KcError::bad_request("realm is required"))?;
     let name = checked_name(name)?;
+    let not_before = not_before(&body)?;
     if find_realm(&state, &name).await?.is_some() {
         return Err(KcError::conflict("Conflict detected. See logs for details"));
     }
@@ -356,10 +488,29 @@ pub(super) async fn create(
             _ => KcError::internal("setting a realm name", e),
         });
     }
+    admin
+        .audit(
+            &state,
+            org.org_id,
+            AuditEventType::OrganizationCreated,
+            None,
+            json!({ "name": display }),
+        )
+        .await;
+    if let Some(at) = not_before {
+        state
+            .storage
+            .admin
+            .set_tokens_not_before(org.org_id, at)
+            .await?;
+    }
     if body.get("enabled") == Some(&Value::Bool(false)) {
         set_enabled(&state, &admin, org.org_id, false).await?;
     }
-    apply_lifetimes(&state, &admin, org.org_id, &body).await?;
+    if let Err(e) = apply_lifetimes(&state, &admin, org.org_id, &body).await {
+        let _ = state.orgs.delete_organization(org.org_id).await;
+        return Err(e);
+    }
     keep_fields(&state, org.org_id, &body).await?;
     tracing::info!(org_id = %org.org_id, actor = %admin.principal.audit_id(), "keycloak admin: realm created");
     Ok(created(&state, &format!("/admin/realms/{name}")).await)
@@ -379,15 +530,29 @@ async fn set_enabled(
     let store = &state.storage.admin;
     store.set_organization_suspended(org_id, !enabled).await?;
     if !enabled {
-        store.revoke_all_sessions_for_org(org_id).await?;
+        sign_out_organization(state, org_id).await?;
+        crate::ssf::events::organization_sessions_revoked(
+            state,
+            org_id,
+            "The organization was suspended by a platform operator",
+        )
+        .await;
     }
+    let event_type = if enabled {
+        AuditEventType::OrganizationReactivated
+    } else {
+        AuditEventType::OrganizationSuspended
+    };
+    admin
+        .audit(state, org_id, event_type, None, json!({}))
+        .await;
     Ok(())
 }
 
 /// Update a realm: `displayName` renames the organization, `realm` changes
 /// its slug, `enabled` suspends or reactivates it (operators), the
-/// lifetimes change its settings (see [`apply_lifetimes`]) and every other
-/// field is kept (see [`keep_fields`]).
+/// lifetimes change its settings (see [`apply_lifetimes`]), `notBefore`
+/// refuses what was issued earlier, and every other field is kept (see [`keep_fields`]).
 pub(super) async fn update(
     State(state): State<HekatekeyState>,
     admin: Admin,
@@ -402,7 +567,16 @@ pub(super) async fn update(
     let realm: Realm = admin.realm(&state, &realm).await?;
     let body = object(body)?;
     let current = load(&state, realm.org_id).await?;
+    let before = representation(&state, &current).await?;
+    let not_before = not_before(&body)?;
     apply_lifetimes(&state, &admin, realm.org_id, &body).await?;
+    if let Some(at) = not_before.filter(|at| *at != current.tokens_not_before) {
+        state
+            .storage
+            .admin
+            .set_tokens_not_before(realm.org_id, at)
+            .await?;
+    }
     if let Some(display) = body.get("displayName").and_then(Value::as_str) {
         if !display.trim().is_empty() && display != current.name {
             state
@@ -431,6 +605,23 @@ pub(super) async fn update(
         }
     }
     keep_fields(&state, realm.org_id, &body).await?;
+    let after = representation(&state, &load(&state, realm.org_id).await?).await?;
+    let changes: Vec<&String> = after
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, value)| before.get(key.as_str()) != Some(*value))
+        .map(|(key, _)| key)
+        .collect();
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::OrganizationUpdated,
+            None,
+            json!({ "changes": changes }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -463,6 +654,15 @@ pub(super) async fn delete(
         .delete_orphaned_accounts(&owned)
         .await
         .map_err(db("deleting a realm's accounts"))?;
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::OrganizationDeleted,
+            None,
+            json!({}),
+        )
+        .await;
     tracing::warn!(org_id = %realm.org_id, actor = %admin.principal.audit_id(), "keycloak admin: realm deleted");
     Ok(StatusCode::NO_CONTENT.into_response())
 }

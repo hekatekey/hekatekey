@@ -41,7 +41,7 @@ pub async fn oauth_authorization_server(
     )
 )]
 pub async fn jwks(State(state): State<HekatekeyState>) -> Result<Response, ApiError> {
-    configured(&state).await?;
+    let config = configured(&state).await?;
     let service = &state.tokens;
     // Bootstraps the first key, so a verifier fetching the JWKS before any
     // token was minted still gets a usable key set. Sealed, it serves the
@@ -54,34 +54,60 @@ pub async fn jwks(State(state): State<HekatekeyState>) -> Result<Response, ApiEr
                 .map_err(|e| internal_error("loading the signing key", e))?;
         }
     }
-    let jwks = service
-        .jwks()
+    let (jwks, active_count) = service
+        .jwks_with_active_count()
         .await
         .map_err(|e| internal_error("loading the key set", e))?;
-    let body = JwksDocument {
-        keys: jwks
-            .keys
-            .iter()
-            .map(|jwk| JwkView {
-                kty: jwk.kty.clone(),
-                crv: jwk.crv.clone(),
-                x: jwk.x.clone(),
-                y: jwk.y.clone(),
-                n: jwk.n.clone(),
-                e: jwk.e.clone(),
-                akp_pub: jwk.akp_pub.clone(),
-                kid: jwk.kid.clone(),
-                alg: jwk.alg.clone(),
-                use_: jwk.use_.clone(),
-            })
-            .collect(),
-    };
+    let mut keys: Vec<JwkView> = jwks
+        .keys
+        .iter()
+        .map(|jwk| JwkView {
+            kty: jwk.kty.clone(),
+            crv: jwk.crv.clone(),
+            x: jwk.x.clone(),
+            y: jwk.y.clone(),
+            n: jwk.n.clone(),
+            e: jwk.e.clone(),
+            akp_pub: jwk.akp_pub.clone(),
+            kid: jwk.kid.clone(),
+            alg: jwk.alg.clone(),
+            use_: jwk.use_.clone(),
+        })
+        .collect();
+    let active_len = active_count.min(keys.len());
+    prioritize_active_keys(
+        &mut keys[..active_len],
+        config.settings.signing_algorithm,
+        config.settings.response_signing_algorithm,
+    );
+    let body = JwksDocument { keys };
     let mut response = Json(body).into_response();
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_str(&format!("public, max-age={JWKS_MAX_AGE_SECONDS}")).expect("ascii"),
     );
     Ok(response)
+}
+
+/// Put the active key of `signing` first (then `response` if distinct) without
+/// moving any `Next`/`Retiring` key ahead of `Active` keys. Legacy clients that
+/// pick the first JWKS key get the realm's configured signing key.
+fn prioritize_active_keys(
+    active: &mut [JwkView],
+    signing: SigningAlgorithm,
+    response: SigningAlgorithm,
+) {
+    let mut slot = 0;
+    for preferred in [signing, response] {
+        let name = preferred.as_str();
+        if let Some(rel) = active[slot..].iter().position(|jwk| jwk.alg == name) {
+            let idx = slot + rel;
+            if idx != slot {
+                active[slot..=idx].rotate_right(1);
+            }
+            slot += 1;
+        }
+    }
 }
 
 /// The path component of `issuer` (`/tenant` for
@@ -108,4 +134,48 @@ pub async fn oauth_authorization_server_for_issuer_path(
         ));
     }
     discovery_response(&state).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn jwk(alg: &str, kid: &str) -> JwkView {
+        JwkView {
+            kty: "RSA".to_string(),
+            crv: None,
+            x: None,
+            y: None,
+            n: None,
+            e: None,
+            akp_pub: None,
+            kid: kid.to_string(),
+            alg: alg.to_string(),
+            use_: "sig".to_string(),
+        }
+    }
+
+    #[test]
+    fn prioritize_active_keys_orders_realm_algorithms_first_without_touching_tail() {
+        let mut keys = [
+            jwk("ES256", "act-es"),
+            jwk("RS256", "act-rs"),
+            jwk("PS256", "act-ps"),
+            jwk("ML-DSA-65", "act-ml65"),
+            jwk("RS256", "retiring-rs"),
+        ];
+        prioritize_active_keys(
+            &mut keys[..4],
+            SigningAlgorithm::Rs256,
+            SigningAlgorithm::Ps256,
+        );
+        let kids: Vec<&str> = keys.iter().map(|k| k.kid.as_str()).collect();
+        assert_eq!(
+            kids,
+            vec!["act-rs", "act-ps", "act-es", "act-ml65", "retiring-rs"]
+        );
+
+        let mut empty: Vec<JwkView> = Vec::new();
+        prioritize_active_keys(&mut empty, SigningAlgorithm::Rs256, SigningAlgorithm::Rs256);
+    }
 }

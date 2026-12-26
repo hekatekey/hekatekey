@@ -7,7 +7,7 @@
 //! key published before it signs or while it retires is `PASSIVE`. `publicKey` and
 //! `certificate` (base64 DER and X.509) are left out: the public keys are
 //! in the realm's JWKS (`/protocol/openid-connect/certs`), and Hekatekey
-//! issues no certificates for its keys. Keys are managed with Hekatekey's key
+//! issues no certificates for its token keys. Keys are managed with Hekatekey's key
 //! rotation, not through Keycloak key provider components.
 
 use std::collections::BTreeMap;
@@ -30,8 +30,18 @@ pub(super) async fn list(
     admin: Admin,
     Path(realm): Path<String>,
 ) -> KcResult<Json<Value>> {
-    if realm != super::MASTER_REALM || !admin.operator {
-        admin.realm(&state, &realm).await?;
+    let signing_alg = if realm == super::MASTER_REALM && admin.operator {
+        state.global_settings().await?.tokens.signing_algorithm
+    } else {
+        let realm = admin.realm(&state, &realm).await?;
+        state
+            .org_settings(realm.org_id)
+            .await?
+            .tokens
+            .signing_algorithm
+    };
+    if !state.tokens.is_sealed() {
+        let _ = state.tokens.signer(signing_alg).await;
     }
     let now = Utc::now();
     let keys = state.storage.signing_keys.list_keys().await?;

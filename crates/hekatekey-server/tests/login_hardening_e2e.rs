@@ -600,7 +600,12 @@ async fn owners_and_admins_read_their_own_organizations_audit_log_only() {
         .collect();
     assert_eq!(
         types,
-        ["logout", "login_succeeded", "password_changed"],
+        [
+            "logout",
+            "login_succeeded",
+            "password_changed",
+            "organization_created"
+        ],
         "newest first, only this organization's"
     );
     let login = &events[1];
@@ -628,7 +633,7 @@ async fn owners_and_admins_read_their_own_organizations_audit_log_only() {
         "/organizations/current/audit-events?limit=2&cursor={cursor}"
     ))))
     .await;
-    assert_eq!(second["events"].as_array().unwrap().len(), 1);
+    assert_eq!(second["events"].as_array().unwrap().len(), 2);
     assert!(second["nextCursor"].is_null());
 
     // Bob sees his organization's events, none of Ada's.

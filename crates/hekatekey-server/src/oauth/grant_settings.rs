@@ -66,22 +66,11 @@ impl Default for DeviceSettingsDocument {
 pub struct CibaNotificationDocument {
     /// Timeout of one callback (100 to 30000 ms).
     pub timeout_ms: i64,
-    /// Host names (exact, lower case) whose notification endpoints may
-    /// resolve to private, loopback or other special-use addresses. Empty:
-    /// none may — a client cannot point this server at its own network.
-    pub allowed_private_hosts: Vec<String>,
-    /// Extra certificate authorities (PEM) endpoints may chain to, besides
-    /// the public Web PKI.
-    pub trusted_certificates: Vec<String>,
 }
 
 impl Default for CibaNotificationDocument {
     fn default() -> Self {
-        CibaNotificationDocument {
-            timeout_ms: 5000,
-            allowed_private_hosts: Vec::new(),
-            trusted_certificates: Vec::new(),
-        }
+        CibaNotificationDocument { timeout_ms: 5000 }
     }
 }
 
@@ -145,8 +134,6 @@ pub struct GrantSettings {
     pub ciba_interval: i64,
     pub ciba_notify_by_email: bool,
     pub ciba_notification_timeout: std::time::Duration,
-    pub ciba_notification_private_hosts: Vec<String>,
-    pub ciba_notification_trusted_certificates: Vec<String>,
     /// The authorization details types in force (for an organization: its
     /// own over the global ones).
     pub details: Registry,
@@ -184,8 +171,6 @@ pub fn to_effective(
         ciba_notification_timeout: std::time::Duration::from_millis(
             ciba.notification.timeout_ms.max(0) as u64,
         ),
-        ciba_notification_private_hosts: ciba.notification.allowed_private_hosts.clone(),
-        ciba_notification_trusted_certificates: ciba.notification.trusted_certificates.clone(),
         details: Registry::new(details.types.clone()),
     }
 }
@@ -333,29 +318,6 @@ impl CibaSettingsDocument {
             100,
             30000,
         );
-        for (index, pem) in self.notification.trusted_certificates.iter().enumerate() {
-            if reqwest::Certificate::from_pem(pem.as_bytes()).is_err()
-                || !pem.contains("-----BEGIN CERTIFICATE-----")
-            {
-                errors.push(
-                    &format!("ciba.notification.trustedCertificates[{index}]"),
-                    "is not a PEM certificate",
-                );
-            }
-        }
-        for (index, host) in self.notification.allowed_private_hosts.iter().enumerate() {
-            let valid = !host.is_empty()
-                && host.len() <= 253
-                && host
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.');
-            if !valid {
-                errors.push(
-                    &format!("ciba.notification.allowedPrivateHosts[{index}]"),
-                    "must be a lower-case host name",
-                );
-            }
-        }
     }
 }
 

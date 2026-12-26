@@ -2,7 +2,10 @@
 //! `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
 use std::str::FromStr;
+use std::sync::Arc;
 
+use hekatekey_identity::saml::store::SamlStorage;
+use hekatekey_identity::storage::Storage;
 use hekatekey_storage_contract::Stores;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
@@ -27,7 +30,7 @@ impl TestDb {
     }
 }
 
-async fn open() -> Option<(Stores, TestDb)> {
+async fn scratch() -> Option<(Storage, TestDb)> {
     let base_url = std::env::var("HEKATEKEY_TEST_DATABASE_URL").ok()?;
     let opts = PgConnectOptions::from_str(&base_url).expect("valid HEKATEKEY_TEST_DATABASE_URL");
     let admin_opts = opts.clone().database("postgres");
@@ -43,9 +46,8 @@ async fn open() -> Option<(Stores, TestDb)> {
     )
     .await
     .expect("connect + migrate scratch database");
-    let stores = hekatekey_postgres::storage(pool).into();
     Some((
-        stores,
+        hekatekey_postgres::storage(pool),
         TestDb {
             admin_opts,
             db_name,
@@ -53,4 +55,16 @@ async fn open() -> Option<(Stores, TestDb)> {
     ))
 }
 
+async fn open() -> Option<(Stores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    Some((storage.into(), db))
+}
+
+async fn open_saml() -> Option<(Arc<dyn SamlStorage>, TestDb)> {
+    let (storage, db) = scratch().await?;
+    Some((storage.saml, db))
+}
+
 hekatekey_storage_contract::identity_contract!(open);
+hekatekey_storage_contract::keycloak_contract!(open);
+hekatekey_storage_contract::saml_contract!(open_saml);

@@ -153,6 +153,24 @@ async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed()
     assert_eq!(summary.users_created, 5, "alice, bob, carol, dave, erin");
     assert_eq!(summary.passwords_imported, 4);
     assert_eq!(summary.totp_imported, 1);
+    assert_eq!(summary.service_accounts, 1, "webapp");
+    let (id, username): (uuid::Uuid, String) =
+        sqlx::query_as("SELECT user_id, username FROM hekatekey_keycloak_service_accounts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(id.to_string(), "78838b69-e5d4-4735-9528-070f357715ad");
+    assert_eq!(username, "service-account-webapp");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM hekatekey_users WHERE user_id = \
+             (SELECT user_id FROM hekatekey_keycloak_service_accounts)"
+        )
+        .await,
+        0,
+        "not an account that can sign in"
+    );
 
     // The hashes are Keycloak's, as PHC strings.
     assert!(stored_hash(&pool, "alice@acme.example.test")
@@ -317,6 +335,10 @@ async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed()
         metadata["post_logout_redirect_uris"][0],
         "https://app.example.test/bye"
     );
+    assert_eq!(
+        metadata["id_token_signed_response_alg"], "RS256",
+        "follows the imported realm's defaultSignatureAlgorithm"
+    );
     let grants: Vec<String> = serde_json::from_value(metadata["grant_types"].clone()).unwrap();
     assert!(grants.contains(&"client_credentials".to_string()));
     let spa = hekatekey_client_id(&pool, org_id, "spa")
@@ -342,6 +364,7 @@ async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed()
             .unwrap();
     assert_eq!(settings["accessTokenTtlSeconds"], 600);
     assert_eq!(settings["sessionTtlHours"], 10);
+    assert_eq!(settings["signingAlgorithm"], "RS256");
 
     db.cleanup().await;
 }
@@ -385,6 +408,8 @@ async fn re_import_is_idempotent_and_keeps_changed_passwords() {
         "hekatekey_oauth_clients",
         "hekatekey_keycloak_roles",
         "hekatekey_mfa",
+        "hekatekey_keycloak_service_accounts",
+        "hekatekey_keycloak_service_account_roles",
     ];
     let mut before = Vec::new();
     for t in tables {
@@ -445,6 +470,7 @@ async fn dry_run_reports_real_counts_and_writes_nothing() {
         "hekatekey_users",
         "hekatekey_oauth_clients",
         "hekatekey_credentials",
+        "hekatekey_keycloak_service_accounts",
     ] {
         assert_eq!(
             count(&pool, &format!("SELECT count(*) FROM {t}")).await,

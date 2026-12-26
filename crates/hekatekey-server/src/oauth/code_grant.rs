@@ -56,8 +56,8 @@ use uuid::Uuid;
 
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::token_routes::{
-    org_config, token_response, token_type_of, ClaimExtras, OAuthError, TokenConfig, TokenRequest,
-    TokenResponse,
+    member_standing, org_config, token_response, token_type_of, ClaimExtras, OAuthError,
+    TokenConfig, TokenRequest, TokenResponse,
 };
 use crate::auth::HekatekeyState;
 use crate::clients::authenticator::AuthenticatedClient;
@@ -770,11 +770,14 @@ pub(crate) async fn id_token_with(
         .subject_resolver()
         .await
         .map_err(|e| crate::internal_error("subject identifiers", e))?;
+    let client_id = crate::keycloak::client_ids::published(&client.client_id)
+        .await
+        .map_err(|e| crate::internal_error("client lookup", e))?;
     let claims = IdTokenClaims::new(
         IdTokenGrant {
             issuer: config.issuer.clone(),
             subject: subjects.subject_for(client, family.user_id),
-            client_id: client.client_id.clone(),
+            client_id,
             auth_time: context.auth_time.unwrap_or(family.created_at),
             nonce,
             acr: context.acr.clone(),
@@ -792,6 +795,69 @@ pub(crate) async fn id_token_with(
         .sign(alg, Some(ID_TOKEN_TYP), &claims)
         .await
         .map_err(|e| crate::internal_error("signing the ID token", e))
+}
+
+/// The ID token of a client's own (`client_credentials`) token: its
+/// service account is the subject, and there is no sign-in to describe.
+/// Under a realm it repeats the claims Keycloak's mappers put in both.
+pub(crate) async fn service_account_id_token(
+    auth: &HekatekeyState,
+    authenticated: &AuthenticatedClient,
+    config: &TokenConfig,
+    access: &hekatekey_identity::token::AccessTokenClaims,
+    access_token: &str,
+) -> Result<String, OAuthError> {
+    let settings = auth
+        .org_settings(access.org_id)
+        .await
+        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
+    let client_id = crate::keycloak::client_ids::published(&authenticated.client.client_id)
+        .await
+        .map_err(|e| OAuthError::server("client lookup", e))?;
+    let mut extra = Map::new();
+    extra.insert("org_id".into(), Value::String(access.org_id.to_string()));
+    for name in [
+        "preferred_username",
+        "clientId",
+        "clientHost",
+        "clientAddress",
+    ] {
+        if let Some(value) = access.extra.get(name) {
+            extra.insert(name.into(), value.clone());
+        }
+    }
+    if crate::keycloak::current().is_some() {
+        extra.insert("typ".into(), "ID".into());
+        extra.insert("jti".into(), uuid::Uuid::new_v4().to_string().into());
+    }
+    let alg = id_token_algorithm(
+        authenticated.profile,
+        &authenticated.client,
+        config.settings.response_signing_algorithm,
+    );
+    let now = Utc::now();
+    let claims = IdTokenClaims::new(
+        IdTokenGrant {
+            issuer: config.issuer.clone(),
+            subject: access.sub.clone(),
+            client_id,
+            auth_time: now,
+            nonce: None,
+            acr: None,
+            amr: Vec::new(),
+            sid: None,
+            access_token: Some(access_token.to_string()),
+            code: None,
+            alg,
+            ttl: settings.oauth.id_token_ttl,
+            extra,
+        },
+        now,
+    );
+    auth.tokens
+        .sign(alg, Some(ID_TOKEN_TYP), &claims)
+        .await
+        .map_err(|e| OAuthError::server("signing the ID token", e))
 }
 
 /// `grant_type=refresh_token` from an authenticated OAuth client: the
@@ -936,7 +1002,15 @@ pub(crate) async fn oauth_client_refresh(
     // that the rotation and its `token_issued` audit event commit in one
     // transaction; they are handed out only if the rotation commits. The
     // family fields they are minted from never change.
-    let role = active_role(auth, status.family.user_id, status.family.org_id).await?;
+    let family = &status.family;
+    let standing = member_standing(auth, family.org_id, family.user_id)
+        .await
+        .map_err(|_| OAuthError::server("checking access", "access check failed"))?;
+    // A used token goes on, to be recognized as reused.
+    if inspected.token.used_at.is_none() && standing.is_stale(inspected.token.created_at) {
+        return Err(OAuthError::stale_refresh_token());
+    }
+    let role = standing.role;
     let config = org_config(auth, status.family.org_id).await?;
     let mut issuing = context.clone();
     issuing.authorization_details =
@@ -1009,6 +1083,13 @@ pub(crate) async fn oauth_client_refresh(
                             "familyId": family.family_id,
                             "clientId": family.client_id,
                         })),
+                )
+                .await;
+                crate::ssf::events::refresh_reuse_detected(
+                    auth,
+                    family.user_id,
+                    family.org_id,
+                    family.session_id,
                 )
                 .await;
             }

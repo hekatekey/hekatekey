@@ -56,6 +56,7 @@ pub mod invitation_store;
 pub mod keycloak_admin_store;
 pub mod keycloak_import;
 mod keycloak_port;
+pub mod keycloak_service_account_store;
 pub mod keycloak_store;
 pub mod lockout_store;
 pub mod logout_store;
@@ -128,7 +129,7 @@ pub use token_binding_store::{ClientTokenSettings, PgTokenBindingStore};
 pub use ui_store::{PgUiStore, UiAsset, UiVersion};
 pub use webauthn_store::PgWebAuthnStore;
 
-pub use sqlx::postgres::PgPoolOptions;
+pub use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 pub use sqlx::PgPool;
 
 /// Connect to Postgres and run [`schema::migrate`].

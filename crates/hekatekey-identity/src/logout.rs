@@ -42,6 +42,10 @@ pub const DEFAULT_LOGOUT_TOKEN_TTL_SECONDS: i64 = 120;
 /// A Logout Token's claims (Back-Channel Logout §2.4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LogoutTokenClaims {
+    /// `Logout` under a Keycloak realm (`LogoutToken.java:37`); absent
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typ: Option<String>,
     pub iss: String,
     /// The RP's client id (a single audience).
     pub aud: String,
@@ -79,6 +83,7 @@ impl LogoutTokenClaims {
         let mut events = Map::new();
         events.insert(BACKCHANNEL_LOGOUT_EVENT.to_string(), json!({}));
         LogoutTokenClaims {
+            typ: None,
             iss: logout.issuer.clone(),
             aud: logout.client_id.clone(),
             iat: now.timestamp(),

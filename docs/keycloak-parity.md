@@ -9,13 +9,13 @@ a row updates it and the counts here.
 
 | Area | Rows | Implemented | Different | Partial | Missing | Open P0 | Open P1 | Open P2 |
 |---|---|---|---|---|---|---|---|---|
-| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 221 | 28 | 31 | 71 | 91 | 19 | 52 | 91 |
-| [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 15 | 7 | 103 | 97 | 38 | 91 | 71 |
-| [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 6 | 17 | 48 | 106 | 40 | 79 | 35 |
-| [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 9 | 17 | 42 | 116 | 45 | 52 | 61 |
-| [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 10 | 12 | 18 | 83 | 25 | 46 | 30 |
-| [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 190 | 11 | 38 | 67 | 74 | 5 | 83 | 53 |
-| **Total** | 1117 | 79 | 122 | 349 | 567 | 172 | 403 | 341 |
+| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 222 | 38 | 31 | 67 | 86 | 12 | 51 | 90 |
+| [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 19 | 6 | 101 | 96 | 37 | 89 | 71 |
+| [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 5 | 17 | 50 | 105 | 40 | 79 | 36 |
+| [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 9 | 17 | 43 | 115 | 45 | 52 | 61 |
+| [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 8 | 12 | 22 | 81 | 25 | 46 | 32 |
+| [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 191 | 12 | 38 | 70 | 71 | 3 | 83 | 55 |
+| **Total** | 1119 | 91 | 121 | 353 | 554 | 162 | 400 | 345 |
 
 A row is a feature or a tight group of them, so the counts measure work and not
 a percentage of Keycloak. A feature that two areas touch (service accounts,
@@ -34,7 +34,7 @@ client scopes) has a row in each. Open means partial or missing.
 
 1. **An application keeps working.** Settings take effect and tokens carry what
    the application reads: [#103](https://github.com/hekatekey/hekatekey/issues/103) client settings, [#104](https://github.com/hekatekey/hekatekey/issues/104) service accounts,
-   [#3](https://github.com/hekatekey/hekatekey/issues/3), [#2](https://github.com/hekatekey/hekatekey/issues/2), [#105](https://github.com/hekatekey/hekatekey/issues/105) client ids, [#39](https://github.com/hekatekey/hekatekey/issues/39), [#40](https://github.com/hekatekey/hekatekey/issues/40) client scopes and mappers, [#120](https://github.com/hekatekey/hekatekey/issues/120)
+   [#39](https://github.com/hekatekey/hekatekey/issues/39), [#40](https://github.com/hekatekey/hekatekey/issues/40) client scopes and mappers, [#120](https://github.com/hekatekey/hekatekey/issues/120)
    outbound trust, [#32](https://github.com/hekatekey/hekatekey/issues/32) signing algorithm per realm, [#34](https://github.com/hekatekey/hekatekey/issues/34) password grant.
 2. **A person signs in and looks after the account.** [#106](https://github.com/hekatekey/hekatekey/issues/106) username,
    [#107](https://github.com/hekatekey/hekatekey/issues/107) registration, password reset and verification, [#42](https://github.com/hekatekey/hekatekey/issues/42) required
@@ -59,9 +59,11 @@ P2 rows have no issue of their own; [#26](https://github.com/hekatekey/hekatekey
 - Default signing is **ML-DSA-65** (`kty: AKP`). Keycloak client libraries that
   pick the first JWKS key or only understand RSA/EC (older keycloak-js
   `public_key` use, keycloak-connect, `python-jose`) fail to verify tokens
-  unless the deployment signs with RS256/ES256. Treat as **P0 for
-  compatibility**: `tokens.signingAlgorithm` (`RS256`, `ES256`, `PS256`)
-  switches the whole deployment; a per-realm switch is open.
+  unless the deployment or the realm switches to RS256, ES256 or PS256:
+  `tokens.signingAlgorithm` switches the whole deployment, and per-organization
+  `signingAlgorithm` / `responseSigningAlgorithm` (or the Keycloak realm's
+  `defaultSignatureAlgorithm`) switches one realm while other realms keep
+  ML-DSA-65.
 - OAuth 2.1: no implicit, no password grant, no `plain` PKCE, no wildcard
   redirect URIs.
 
@@ -108,5 +110,5 @@ P2 rows have no issue of their own; [#26](https://github.com/hekatekey/hekatekey
 | SCIM 2.0 RFC 7643/7644 | Users, Groups, Bulk, filter, PATCH, discovery | `implemented`; `/Me` answers 501 | `scim_*_e2e` (6 suites) | — | — | — |
 | SSF 1.0 / CAEP / RISC | transmitter, streams, verification, push/poll | `implemented` | `ssf_e2e` | — | — | — |
 | UMA 2.0 Grant / Federated Authorization | | `missing` | — | — | P1 (Keycloak Authorization Services users) | XL |
-| SAML 2.0 Web SSO | | `partial` (service provider and identity provider) | `saml2_e2e` | — | P1 | L |
+| SAML 2.0 Web SSO | | `partial` (service provider and identity provider) | `saml2_e2e`, `saml_signing_key_e2e` | — | P1 | L |
 | OpenID4VCI | | `missing` | — | — | P2 | XL |

@@ -38,6 +38,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::credential::MAX_PBKDF2_ITERATIONS;
+use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
 use crate::oauth_client::{
     ClientMetadata, RegistrationPolicy, CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE,
     GRANT_CLIENT_CREDENTIALS, GRANT_REFRESH_TOKEN,
@@ -76,6 +77,7 @@ pub struct ImportSummary {
     /// Passwords left alone because they changed since the last import.
     pub passwords_kept: usize,
     pub totp_imported: usize,
+    pub service_accounts: usize,
     pub groups: usize,
     pub roles: usize,
     /// Secrets generated for clients the export masked. Shown once.
@@ -347,6 +349,8 @@ pub struct OrganizationSettingsPatch {
     pub session_ttl_hours: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_token_ttl_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signing_algorithm: Option<String>,
 }
 
 /// Settings that are deployment-wide in Hekatekey (`GlobalSettings`). The
@@ -463,6 +467,22 @@ impl std::fmt::Debug for PlannedUser {
     }
 }
 
+/// The service account of an imported client, as the export has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedServiceAccount {
+    /// The Keycloak `clientId` of its client.
+    pub client: String,
+    pub keycloak_id: Option<String>,
+    pub enabled: bool,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub attributes: BTreeMap<String, Vec<String>>,
+    pub realm_roles: Vec<String>,
+    pub client_roles: BTreeMap<String, Vec<String>>,
+    /// Group paths.
+    pub groups: Vec<String>,
+}
+
 /// Everything the import writes, and everything it reports.
 #[derive(Clone, Debug)]
 pub struct ImportPlan {
@@ -478,7 +498,23 @@ pub struct ImportPlan {
     pub groups: Vec<PlannedGroup>,
     pub clients: Vec<PlannedClient>,
     pub users: Vec<PlannedUser>,
+    pub service_accounts: Vec<PlannedServiceAccount>,
     pub findings: Vec<Finding>,
+}
+
+/// A Keycloak user id as a UUID, when it is one (Keycloak's default).
+fn uuid_of(keycloak_id: Option<&str>) -> Option<uuid::Uuid> {
+    keycloak_id
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .filter(|id| !id.is_nil())
+}
+
+impl PlannedServiceAccount {
+    /// The id an import creates it with, kept for the `sub` of its tokens as
+    /// [`PlannedUser::account_id`] is.
+    pub fn account_id(&self) -> Option<uuid::Uuid> {
+        uuid_of(self.keycloak_id.as_deref())
+    }
 }
 
 impl PlannedUser {
@@ -488,10 +524,7 @@ impl PlannedUser {
     /// same (Keycloak `DefaultTokenManager` sets `sub` to the user id).
     /// `None` for any other id: the account gets a fresh one.
     pub fn account_id(&self) -> Option<uuid::Uuid> {
-        self.keycloak_id
-            .as_deref()
-            .and_then(|id| uuid::Uuid::parse_str(id).ok())
-            .filter(|id| !id.is_nil())
+        uuid_of(self.keycloak_id.as_deref())
     }
 }
 
@@ -595,7 +628,15 @@ pub fn plan_import(
         .iter()
         .filter_map(|client| plan_client(&realm, client, options, generate_secret, &mut report))
         .collect();
+    for group in &groups {
+        report_admin_roles(
+            &format!("group:{}", group.path),
+            &group.client_roles,
+            &mut report,
+        );
+    }
     let users = plan_users(export, options, &groups, &mut report);
+    let service_accounts = plan_service_accounts(export, &groups, &mut report);
     ImportPlan {
         realm,
         slug,
@@ -606,6 +647,7 @@ pub fn plan_import(
         groups,
         clients,
         users,
+        service_accounts,
         findings: report.0,
     }
 }
@@ -800,15 +842,34 @@ fn plan_settings(
             report.push(Severity::Unmapped, format!("realm.{flag}"), message);
         }
     }
-    if let Some(alg) = &export.default_signature_algorithm {
-        report.push(
-            Severity::Info,
-            "realm.defaultSignatureAlgorithm",
-            format!(
-                "Keycloak signed with {alg}; Hekatekey signs with its deployment's \
-                 tokens.signingAlgorithm"
-            ),
-        );
+    if let Some(raw) = export
+        .default_signature_algorithm
+        .as_deref()
+        .map(str::trim)
+        .filter(|alg| !alg.is_empty())
+    {
+        if let Some(alg) = crate::signing_key::SigningAlgorithm::parse(raw) {
+            org.signing_algorithm = Some(alg.as_str().to_string());
+            report.push(
+                Severity::Info,
+                "realm.defaultSignatureAlgorithm",
+                format!(
+                    "imported as this organization's signingAlgorithm ({}); clear the override to \
+                     use the deployment default",
+                    alg.as_str()
+                ),
+            );
+        } else {
+            report.push(
+                Severity::Unmapped,
+                "realm.defaultSignatureAlgorithm",
+                format!(
+                    "Keycloak signed with {raw}, which Hekatekey does not sign with; tokens will \
+                     use the deployment's tokens.signingAlgorithm (supported per-realm values: \
+                     ML-DSA-65, ML-DSA-87, ES256, RS256, PS256)"
+                ),
+            );
+        }
     }
     if !export.identity_providers.is_empty() {
         report.push(
@@ -866,6 +927,24 @@ fn plan_roles(
     report: &mut Report,
 ) -> Vec<PlannedRole> {
     let mut roles = Vec::new();
+    let custom = export
+        .roles
+        .client
+        .iter()
+        .filter(|(client, _)| !BUILT_IN_CLIENTS.contains(&client.as_str()));
+    for role in export
+        .roles
+        .realm
+        .iter()
+        .chain(custom.flat_map(|(_, roles)| roles))
+    {
+        let admin_roles = role
+            .composites
+            .as_ref()
+            .and_then(|c| serde_json::from_value(c.get("client")?.clone()).ok())
+            .unwrap_or_default();
+        report_admin_roles(&format!("role:{}", role.name), &admin_roles, report);
+    }
     for role in &export.roles.realm {
         if is_built_in_realm_role(&export.realm, &role.name) {
             continue;
@@ -1019,7 +1098,11 @@ fn plan_client(
         report.push(
             Severity::Info,
             subject,
-            "Keycloak built-in client, not imported (Hekatekey has its own console and APIs)",
+            if client.client_id == REALM_MANAGEMENT {
+                "Keycloak built-in client: every realm has its own already"
+            } else {
+                "Keycloak built-in client, not imported (Hekatekey has its own console and APIs)"
+            },
         );
         return None;
     }
@@ -1367,6 +1450,99 @@ fn role_rank(role: Role) -> u8 {
     }
 }
 
+/// The user's groups that the export has.
+fn known_groups(
+    user: &UserExport,
+    subject: &str,
+    group_paths: &BTreeSet<&str>,
+    report: &mut Report,
+) -> Vec<String> {
+    user.groups
+        .iter()
+        .filter(|path| {
+            let known = group_paths.contains(path.as_str());
+            if !known {
+                report.push(
+                    Severity::Skipped,
+                    subject,
+                    format!("group {path} is not in the export"),
+                );
+            }
+            known
+        })
+        .cloned()
+        .collect()
+}
+
+/// The user's realm roles besides Keycloak's built-in ones.
+fn mapped_realm_roles(export: &RealmExport, user: &UserExport) -> Vec<String> {
+    user.realm_roles
+        .iter()
+        .filter(|r| !is_built_in_realm_role(&export.realm, r))
+        .cloned()
+        .collect()
+}
+
+/// Name the `realm-management` roles held that open nothing here.
+fn report_admin_roles(
+    subject: &str,
+    client_roles: &BTreeMap<String, Vec<String>>,
+    report: &mut Report,
+) {
+    let unknown: Vec<&str> = client_roles
+        .get(REALM_MANAGEMENT)
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .filter(|name| !AdminRole::ALL.iter().any(|r| r.name() == *name))
+        .collect();
+    if !unknown.is_empty() {
+        report.push(
+            Severity::Unmapped,
+            subject,
+            format!(
+                "realm-management roles without a counterpart in Hekatekey: {}",
+                unknown.join(", ")
+            ),
+        );
+    }
+}
+
+fn plan_service_accounts(
+    export: &RealmExport,
+    groups: &[PlannedGroup],
+    report: &mut Report,
+) -> Vec<PlannedServiceAccount> {
+    let group_paths: BTreeSet<&str> = groups.iter().map(|g| g.path.as_str()).collect();
+    let mut accounts = Vec::new();
+    for user in &export.users {
+        let Some(client) = &user.service_account_client_id else {
+            continue;
+        };
+        let subject = format!("user:{}", user.username);
+        if !user.credentials.is_empty() || user.email.is_some() {
+            report.push(
+                Severity::Unmapped,
+                subject.clone(),
+                "a service account has no email and no credential of its own: they are not imported",
+            );
+        }
+        report_admin_roles(&subject, &user.client_roles, report);
+        accounts.push(PlannedServiceAccount {
+            client: client.clone(),
+            keycloak_id: user.id.clone(),
+            enabled: user.enabled.unwrap_or(true),
+            first_name: user.first_name.clone(),
+            last_name: user.last_name.clone(),
+            attributes: user.attributes.clone(),
+            realm_roles: mapped_realm_roles(export, user),
+            client_roles: user.client_roles.clone(),
+            groups: known_groups(user, &subject, &group_paths, report),
+        });
+    }
+    accounts
+}
+
 fn plan_users(
     export: &RealmExport,
     options: &ImportOptions,
@@ -1378,15 +1554,8 @@ fn plan_users(
     let group_paths: BTreeSet<&str> = groups.iter().map(|g| g.path.as_str()).collect();
     for user in &export.users {
         let subject = format!("user:{}", user.username);
-        if let Some(client) = &user.service_account_client_id {
-            report.push(
-                Severity::Info,
-                subject,
-                format!(
-                    "service account of {client}: Hekatekey clients use client_credentials directly"
-                ),
-            );
-            continue;
+        if user.service_account_client_id.is_some() {
+            continue; // plan_service_accounts
         }
         let Some(email) = user
             .email
@@ -1494,22 +1663,8 @@ fn plan_users(
                 }
             }
         }
-        let user_groups: Vec<String> = user
-            .groups
-            .iter()
-            .filter(|path| {
-                let known = group_paths.contains(path.as_str());
-                if !known {
-                    report.push(
-                        Severity::Skipped,
-                        subject.clone(),
-                        format!("group {path} is not in the export"),
-                    );
-                }
-                known
-            })
-            .cloned()
-            .collect();
+        let user_groups = known_groups(user, &subject, &group_paths, report);
+        report_admin_roles(&subject, &user.client_roles, report);
         let display_name = match (&user.first_name, &user.last_name) {
             (Some(f), Some(l)) => Some(format!("{f} {l}")),
             (Some(n), None) | (None, Some(n)) => Some(n.clone()),
@@ -1525,12 +1680,7 @@ fn plan_users(
             last_name: user.last_name.clone(),
             display_name,
             attributes: user.attributes.clone(),
-            realm_roles: user
-                .realm_roles
-                .iter()
-                .filter(|r| !is_built_in_realm_role(&export.realm, r))
-                .cloned()
-                .collect(),
+            realm_roles: mapped_realm_roles(export, user),
             client_roles: user.client_roles.clone(),
             groups: user_groups,
             role,
@@ -1892,6 +2042,7 @@ mod tests {
     fn realm_settings_map_or_are_reported() {
         let e = export(serde_json::json!({
             "realm": "test", "accessTokenLifespan": 30, "ssoSessionMaxLifespan": 36000,
+            "defaultSignatureAlgorithm": "RS256",
             "bruteForceProtected": true, "failureFactor": 5, "maxFailureWaitSeconds": 900,
             "registrationAllowed": true, "sslRequired": "external",
             "passwordPolicy": "length(12) and digits(1)"
@@ -1902,6 +2053,10 @@ mod tests {
             Some(60)
         );
         assert_eq!(plan.organization_settings.session_ttl_hours, Some(10));
+        assert_eq!(
+            plan.organization_settings.signing_algorithm.as_deref(),
+            Some("RS256")
+        );
         let lockout = plan.global_settings.lockout.as_ref().unwrap();
         assert_eq!((lockout.max_failures, lockout.lock_seconds), (5, 900));
         assert_eq!(plan.global_settings.signup.as_deref(), Some("open"));
@@ -1909,6 +2064,58 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.subject == "realm.passwordPolicy.digits"));
+
+        let unsupported = export(serde_json::json!({
+            "realm": "test", "defaultSignatureAlgorithm": "RS512"
+        }));
+        let plan = plan_import(&unsupported, &ImportOptions::default(), &mut || {
+            "x".to_string()
+        });
+        assert_eq!(plan.organization_settings.signing_algorithm, None);
+        assert!(plan.findings.iter().any(|f| {
+            f.severity == Severity::Unmapped && f.subject == "realm.defaultSignatureAlgorithm"
+        }));
+    }
+
+    #[test]
+    fn a_service_account_is_planned_with_its_roles_and_never_as_a_user() {
+        let e = export(serde_json::json!({
+            "realm": "test",
+            "roles": { "realm": [
+                { "name": "auditor" },
+                { "name": "chief", "composites":
+                    { "client": { "realm-management": ["impersonation", "view-users"] } } }
+            ] },
+            "clients": [{"clientId": "job", "secret": "s", "serviceAccountsEnabled": true,
+                         "standardFlowEnabled": false}],
+            "users": [{
+                "id": "0b7d5a52-6f0e-4a53-8d0a-3f0c2f6f7a11",
+                "username": "service-account-job", "email": "job@example.test",
+                "serviceAccountClientId": "job", "enabled": false,
+                "realmRoles": ["auditor"],
+                "clientRoles": { "realm-management": ["view-users", "create-client"] },
+                "groups": ["/gone"]
+            }]
+        }));
+        let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
+        assert!(!plan.is_blocked(), "{:?}", plan.findings);
+        assert!(plan.users.is_empty());
+        let [account] = &plan.service_accounts[..] else {
+            panic!("{:?}", plan.service_accounts)
+        };
+        assert_eq!(account.client, "job");
+        assert!(!account.enabled);
+        assert_eq!(account.realm_roles, ["auditor"]);
+        assert!(account.groups.is_empty());
+        let said = |subject: &str, what: &str| {
+            plan.findings
+                .iter()
+                .any(|f| f.subject == subject && f.message.contains(what))
+        };
+        assert!(said("user:service-account-job", "no email"));
+        assert!(said("user:service-account-job", "create-client"));
+        assert!(said("user:service-account-job", "/gone"));
+        assert!(said("role:chief", "impersonation"));
     }
 
     #[test]

@@ -16,7 +16,7 @@ use std::time::Duration as StdDuration;
 use axum::http::StatusCode;
 use hekatekey_identity::broker::{
     broker_secret_label, discovery_url_for_issuer, parse_discovery_document, validate_alias,
-    validate_provider_fields, ProviderConfigValidation, ProviderPreset,
+    validate_provider_fields, IdentityProvider, ProviderConfigValidation, ProviderPreset,
 };
 use hekatekey_identity::signing_key::SealedPrivateKey;
 use uuid::Uuid;
@@ -85,7 +85,7 @@ pub(crate) async fn prepare_provider(
     org_id: Uuid,
     provider_id: Uuid,
     input: ProviderInput,
-    existing_secret: Option<SealedPrivateKey>,
+    existing: Option<&IdentityProvider>,
 ) -> Result<PreparedProvider, ApiError> {
     let alias = validate_alias(&input.alias)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -174,7 +174,22 @@ pub(crate) async fn prepare_provider(
     .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     let encrypted_client_secret = match input.client_secret {
-        None => existing_secret,
+        None => match existing {
+            // The kept secret goes only where it was meant to go.
+            Some(before)
+                if before.encrypted_client_secret.is_some()
+                    && (before.token_endpoint != token_endpoint
+                        || before.client_id != client_id) =>
+            {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "the client secret must be entered again when the token endpoint or the \
+                     client id changes",
+                ))
+            }
+            Some(before) => before.encrypted_client_secret.clone(),
+            None => None,
+        },
         Some(raw) if raw.is_empty() => None,
         Some(raw) => {
             if state.is_sealed() {

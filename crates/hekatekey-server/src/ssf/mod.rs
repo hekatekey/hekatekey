@@ -93,7 +93,6 @@ pub struct SsfService {
     /// delivers at once instead of at the next tick.
     pub(crate) wake: Notify,
     signer: Mutex<Option<(Arc<SetSigner>, Instant)>>,
-    pub(crate) push: push::PushClients,
     pub(crate) last_prune: Mutex<Option<Instant>>,
 }
 
@@ -115,7 +114,6 @@ impl SsfService {
             outbox: storage.security_events.clone(),
             wake: Notify::new(),
             signer: Mutex::new(None),
-            push: push::PushClients::default(),
             last_prune: Mutex::new(None),
         }
     }

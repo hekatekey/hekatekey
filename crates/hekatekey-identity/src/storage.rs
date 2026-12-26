@@ -43,7 +43,8 @@ use crate::par::PushedRequestStore;
 use crate::password_reset::PasswordResetStore;
 use crate::rate_limit::RateLimitStore;
 use crate::refresh::{
-    AccessTokenDenylist, FamilyStatus, RefreshExchange, RefreshTokenRecord, RefreshTokenStore,
+    AccessTokenDenylist, FamilyRevocationReason, FamilyStatus, RefreshExchange, RefreshTokenRecord,
+    RefreshTokenStore,
 };
 use crate::saml::store::SamlStorage;
 use crate::scim::store::{ScimStore, ScimTokenStore};
@@ -112,6 +113,9 @@ pub struct EndedGrant {
     pub client_id: String,
     pub user_id: Uuid,
     pub org_id: Uuid,
+    /// The Keycloak realm the client signed in under, `None` for a sign-in
+    /// under the deployment's own issuer.
+    pub realm: Option<String>,
 }
 
 /// A back-channel logout request to send.
@@ -122,6 +126,9 @@ pub struct BackchannelLogout {
     pub user_id: Uuid,
     pub org_id: Uuid,
     pub session_id: Uuid,
+    /// The Keycloak realm whose issuer and client ids the Logout Token
+    /// carries (see [`EndedGrant::realm`]).
+    pub realm: Option<String>,
     pub uri: String,
     pub attempts: i32,
     pub status: String,
@@ -348,13 +355,15 @@ pub trait OidcStore: Send + Sync {
 /// back-channel outbox and pending logout confirmations.
 #[async_trait]
 pub trait LogoutStore: Send + Sync {
-    /// Record that `client_id` got a grant in `session_id` (idempotent).
+    /// Record that `client_id` got a grant in `session_id` (idempotent),
+    /// under Keycloak realm `realm` if any (the latest sign-in's).
     async fn record_session_client(
         &self,
         session_id: Uuid,
         client_id: &str,
         user_id: Uuid,
         org_id: Uuid,
+        realm: Option<&str>,
     ) -> Result<(), Error>;
 
     /// The clients that got a grant in `session_id`, oldest first.
@@ -745,6 +754,19 @@ pub trait RefreshTokenStorage: RefreshTokenStore + AccessTokenDenylist + Send + 
         &self,
         user_id: Uuid,
         except_session: Option<Uuid>,
+    ) -> Result<(), Error>;
+
+    /// Revoke every live refresh family in organization `org_id`, or only
+    /// those of `user_id` there, offline ones included, whatever session
+    /// they came from. The user's families in other organizations stay. For
+    /// when an administrator signs a member, or everyone, out of the
+    /// organization: ending one session leaves offline access
+    /// (`revoke_families_for_session`), this does not.
+    async fn revoke_families_in_org(
+        &self,
+        org_id: Uuid,
+        user_id: Option<Uuid>,
+        reason: FamilyRevocationReason,
     ) -> Result<(), Error>;
 
     /// The organization a client (service account) belongs to, or `None`

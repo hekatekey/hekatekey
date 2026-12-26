@@ -519,6 +519,19 @@ impl OrganizationSettings {
         if let Some(seconds) = self.access_token_ttl_seconds {
             errors.range("accessTokenTtlSeconds", seconds, 60, 3600);
         }
+        for (field, value) in [
+            ("signingAlgorithm", &self.signing_algorithm),
+            ("responseSigningAlgorithm", &self.response_signing_algorithm),
+        ] {
+            if let Some(alg) = value {
+                if SigningAlgorithm::parse(alg).is_none() {
+                    errors.push(
+                        field,
+                        "must be `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`",
+                    );
+                }
+            }
+        }
         if let Some(theme) = &self.theme {
             push_theme_violations(&mut errors, "theme", theme);
         }

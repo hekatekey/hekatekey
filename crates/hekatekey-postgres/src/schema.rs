@@ -1033,6 +1033,27 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "OAuth clients that can be disabled",
         sql: crate::oauth_client_store::MIGRATIONS,
     },
+    Migration {
+        version: "0014_logout_realm",
+        description: "The Keycloak realm a session signed in under, for its Logout Tokens",
+        sql: crate::logout_store::REALM_MIGRATIONS,
+    },
+    Migration {
+        version: "0015_not_before",
+        description: "Tokens and sessions of an organization refused by age",
+        sql: "ALTER TABLE hekatekey_organizations \
+              ADD COLUMN IF NOT EXISTS tokens_not_before TIMESTAMPTZ",
+    },
+    Migration {
+        version: "0016_saml_signing_keys",
+        description: "SAML signing keys and several certificates per SAML identity provider",
+        sql: crate::saml_store::SIGNING_KEY_MIGRATIONS,
+    },
+    Migration {
+        version: "0017_keycloak_service_accounts",
+        description: "Keycloak service accounts, their roles and groups",
+        sql: crate::keycloak_service_account_store::MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

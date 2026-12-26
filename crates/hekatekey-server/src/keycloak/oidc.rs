@@ -3,15 +3,15 @@
 //! by the API itself in the realm's scope. What Keycloak's clients read
 //! beyond the standard is added on the way out:
 //!
-//! - token responses: the refresh token as a signed JWT (`typ: Refresh`)
-//!   that wraps Hekatekey's opaque one — keycloak-js and the Keycloak
-//!   adapters decode the refresh token — with `refresh_expires_in`,
-//!   `not-before-policy` and `session_state`; a wrapped token presented
-//!   back (refresh, revocation, introspection, logout) is unwrapped after
-//!   its signature, issuer and `typ` are checked;
+//! - token responses: the refresh token as a signed JWT (`typ: Refresh`,
+//!   or `Offline` with `offline_access`) that wraps Hekatekey's opaque one —
+//!   keycloak-js and the Keycloak adapters decode the refresh token — with
+//!   `refresh_expires_in`, `not-before-policy` and `session_state`; a wrapped
+//!   token presented back (refresh, revocation, introspection, logout) is
+//!   unwrapped after its signature, issuer and `typ` are checked;
 //! - UserInfo: `preferred_username`;
-//! - introspection of an access token: its claims and `username`, as
-//!   Keycloak answers;
+//! - introspection of an access or refresh token: its claims, `username` and
+//!   `token_type`, as Keycloak answers;
 //! - `POST …/logout` with a `refresh_token` and no `id_token_hint`
 //!   (Keycloak's back-channel logout, as python-keycloak and the adapters
 //!   send it): the refresh token is revoked, `204`.
@@ -35,14 +35,12 @@ use serde_json::{json, Map, Value};
 use tower_service::Service as _;
 use uuid::Uuid;
 
-use super::{route_for, scoped, Realm};
+use super::claims::{refresh_token_typ, OFFLINE_TYP, REFRESH_TYP};
+use super::{client_ids, route_for, scoped, Realm};
 use crate::HekatekeyState;
 
 /// Largest request body read here (the API's own limit).
 const MAX_BODY: usize = 1024 * 1024;
-
-/// The `typ` of a wrapped refresh token.
-const REFRESH_TYP: &str = "Refresh";
 
 #[derive(Clone)]
 struct Realms {
@@ -80,6 +78,62 @@ fn no_realm() -> Response {
     )
 }
 
+/// The realm `name` and its issuer, when an organization has that slug and
+/// tokens are configured.
+async fn realm_named(
+    state: &HekatekeyState,
+    name: &str,
+) -> Result<Option<(Realm, String)>, crate::ApiError> {
+    let Some(org_id) = state
+        .provider
+        .oidc
+        .organization_by_slug(name)
+        .await
+        .map_err(|e| crate::internal_error("realm lookup", e))?
+    else {
+        return Ok(None);
+    };
+    Realm::load(state, name, org_id).await
+}
+
+/// The realm that says it issued `token`, when `path` is the Keycloak Admin
+/// API's: the one place outside a realm that takes a realm's token
+/// (Keycloak `AdminRoot.authenticateRealmAdminRequest`). Nothing is
+/// verified here; the caller does, in that realm.
+pub(crate) async fn issuing_realm(
+    state: &HekatekeyState,
+    path: &str,
+    token: &str,
+) -> Result<Option<Realm>, crate::ApiError> {
+    let path = path.trim_end_matches('/');
+    let admin = path == "/admin/serverinfo"
+        || path == "/admin/realms"
+        || path.starts_with("/admin/realms/");
+    if !admin || state.storage.keycloak.is_none() {
+        return Ok(None);
+    }
+    let Some(claims) = hekatekey_identity::token::looks_like_jwt(token)
+        .then(|| payload(token))
+        .flatten()
+    else {
+        return Ok(None);
+    };
+    let issuer = claims
+        .get("iss")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some((_, name)) = issuer.rsplit_once("/realms/") else {
+        return Ok(None);
+    };
+    if !crate::oauth::resources::is_valid_slug(name) {
+        return Ok(None);
+    }
+    Ok(realm_named(state, name)
+        .await?
+        .filter(|(_, realm_issuer)| realm_issuer == issuer)
+        .map(|(realm, _)| realm))
+}
+
 async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
     let rest = match path.strip_prefix("/realms/") {
@@ -102,29 +156,11 @@ async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) ->
     if !crate::oauth::resources::is_valid_slug(name) {
         return no_realm();
     }
-    let org_id = match realms.state.provider.oidc.organization_by_slug(name).await {
-        Ok(Some(org_id)) => org_id,
+    let (realm, issuer) = match realm_named(&realms.state, name).await {
+        Ok(Some(found)) => found,
         Ok(None) => return no_realm(),
-        Err(e) => return crate::internal_error("realm lookup", e).into_response(),
-    };
-    let settings = match realms.state.org_settings(org_id).await {
-        Ok(settings) => settings,
         Err(e) => return e.into_response(),
     };
-    let Some(issuer) = settings.issuer.clone() else {
-        return no_realm();
-    };
-    let realm_issuer = format!("{}/realms/{name}", issuer.trim_end_matches('/'));
-    let default_audience = crate::auth::token_routes::TokenConfig::new(&realm_issuer)
-        .with_settings(settings.tokens.clone())
-        .audience();
-    let realm = Realm {
-        name: name.to_string(),
-        org_id,
-        default_audience,
-        storage: realms.state.storage.clone(),
-    };
-    let issuer = realm.issuer_under(&issuer);
     let state = realms.state.clone();
     let api = realms.api.clone();
     scoped(realm.clone(), async move {
@@ -168,7 +204,7 @@ async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) ->
             let query = parts.uri.query();
             return match tail.as_str() {
                 LOGIN_STATUS_IFRAME => super::login_status::iframe(query),
-                LOGIN_STATUS_INIT => login_status_init(&state, &realm, &issuer, query).await,
+                LOGIN_STATUS_INIT => login_status_init(&state, &issuer, query).await,
                 LOGIN_STATUS_SESSION => {
                     let sid = query_param(query, "sid");
                     super::login_status::session_of(&state, realm.org_id, sid.as_deref()).await
@@ -214,14 +250,9 @@ fn query_param(query: Option<&str>, name: &str) -> Option<String> {
 }
 
 /// The iframe's origin check, with Keycloak's `clientId` resolved.
-async fn login_status_init(
-    state: &HekatekeyState,
-    realm: &Realm,
-    issuer: &str,
-    query: Option<&str>,
-) -> Response {
+async fn login_status_init(state: &HekatekeyState, issuer: &str, query: Option<&str>) -> Response {
     let client_id = match query_param(query, "client_id") {
-        Some(raw) => Some(resolve_client_id(state, realm, &raw).await.unwrap_or(raw)),
+        Some(raw) => Some(resolve_client_id(&raw).await.unwrap_or(raw)),
         None => None,
     };
     let origin = query_param(query, "origin");
@@ -255,7 +286,7 @@ async fn handle(
     request: Request,
 ) -> Response {
     let (mut parts, body) = request.into_parts();
-    resolve_basic_client_id(state, realm, &mut parts).await;
+    resolve_basic_client_id(&mut parts).await;
     // The endpoints a client calls itself read no browser session, as
     // Keycloak's do not: keycloak-js calls them with `credentials:
     // 'include'`, and the session cookie that comes along would make the
@@ -272,12 +303,27 @@ async fn handle(
         parts.headers.remove(header::COOKIE);
     }
     let mut route = route.to_string();
-    let form_route = matches!(
+    // Only a form is read and written again; any other body reaches the
+    // route as sent, for it to refuse.
+    let form_route = parts.method == Method::POST
+        && is_form(&parts.headers)
+        && matches!(
+            route.as_str(),
+            "/oauth/authorize"
+                | "/oauth/token"
+                | "/oauth/revoke"
+                | "/oauth/introspect"
+                | "/oauth/logout"
+                | "/oauth/par"
+                | "/oauth/device_authorization"
+                | "/oauth/bc-authorize"
+        );
+    let takes_refresh_token = matches!(
         route.as_str(),
         "/oauth/token" | "/oauth/revoke" | "/oauth/introspect" | "/oauth/logout"
-    ) && parts.method == Method::POST;
+    );
     let mut back_channel_logout = false;
-    let mut presented_access_token = None;
+    let mut presented = None;
     let body = if form_route {
         let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
             return error(
@@ -290,13 +336,14 @@ async fn handle(
             form_urlencoded::parse(&bytes).into_owned().collect();
         for (name, value) in fields.iter_mut() {
             if name == "client_id" {
-                if let Some(id) = resolve_client_id(state, realm, value).await {
+                if let Some(id) = resolve_client_id(value).await {
                     *value = id;
                 }
             }
-            if matches!(name.as_str(), "refresh_token" | "token") {
-                if let Some(inner) = unwrap_refresh_token(state, issuer, value).await {
+            if takes_refresh_token && matches!(name.as_str(), "refresh_token" | "token") {
+                if let Some((inner, claims)) = unwrap_refresh_token(state, issuer, value).await {
                     *value = inner;
+                    presented = Some(claims);
                 }
             }
         }
@@ -319,12 +366,11 @@ async fn handle(
                 .collect();
             fields.push(("token_type_hint".into(), "refresh_token".into()));
         }
-        if route == "/oauth/introspect" {
-            presented_access_token = fields
+        if route == "/oauth/introspect" && presented.is_none() {
+            presented = fields
                 .iter()
                 .find(|(name, _)| name == "token")
-                .map(|(_, value)| value.clone())
-                .filter(|token| hekatekey_identity::token::looks_like_jwt(token));
+                .and_then(|(_, value)| payload(value));
         }
         let encoded = form_urlencoded::Serializer::new(String::new())
             .extend_pairs(&fields)
@@ -355,7 +401,7 @@ async fn handle(
         let mut changed = false;
         for (name, value) in pairs.iter_mut() {
             if name == "client_id" {
-                if let Some(id) = resolve_client_id(state, realm, value).await {
+                if let Some(id) = resolve_client_id(value).await {
                     *value = id;
                     changed = true;
                 }
@@ -403,7 +449,7 @@ async fn handle(
         }
         "/oauth/introspect" => {
             edit_json(response, |body| async move {
-                introspection_response(presented_access_token.as_deref(), body)
+                introspection_response(realm, presented, body).await
             })
             .await
         }
@@ -437,19 +483,10 @@ where
     Response::from_parts(parts, Body::from(edited))
 }
 
-/// The Hekatekey client id (`wsc_…`) of the realm's client whose Keycloak
-/// `clientId` is `raw` (imported, or created through the Admin API), for
-/// `client_id` parameters and the HTTP Basic user name under this realm;
-/// `None` keeps the value as sent.
-async fn resolve_client_id(_state: &HekatekeyState, realm: &Realm, raw: &str) -> Option<String> {
-    if raw.starts_with("wsc_") {
-        return None;
-    }
-    match realm
-        .keycloak()
-        .hekatekey_client_id(realm.org_id, raw)
-        .await
-    {
+/// [`client_ids::resolve`] for `client_id` parameters and the HTTP Basic user
+/// name; `None` keeps the value as sent.
+async fn resolve_client_id(raw: &str) -> Option<String> {
+    match client_ids::resolve(raw).await {
         Ok(found) => found,
         Err(err) => {
             tracing::warn!(error = %err, "keycloak clientId lookup failed");
@@ -458,13 +495,21 @@ async fn resolve_client_id(_state: &HekatekeyState, realm: &Realm, raw: &str) ->
     }
 }
 
+fn is_form(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| {
+            media
+                .trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        })
+}
+
 /// `Authorization: Basic` with its user name (RFC 6749 §2.3.1: form-encoded
 /// client id) resolved through [`resolve_client_id`].
-async fn resolve_basic_client_id(
-    state: &HekatekeyState,
-    realm: &Realm,
-    parts: &mut axum::http::request::Parts,
-) {
+async fn resolve_basic_client_id(parts: &mut axum::http::request::Parts) {
     let Some(value) = parts
         .headers
         .get(header::AUTHORIZATION)
@@ -491,7 +536,7 @@ async fn resolve_basic_client_id(
         .next()
         .map(|(_, v)| v.into_owned())
         .unwrap_or_default();
-    let Some(id) = resolve_client_id(state, realm, &user).await else {
+    let Some(id) = resolve_client_id(&user).await else {
         return;
     };
     let rebuilt = format!(
@@ -546,7 +591,10 @@ async fn token_response(
     } else {
         body.insert("refresh_expires_in".into(), json!(0));
     }
-    body.insert("not-before-policy".into(), json!(0));
+    body.insert(
+        "not-before-policy".into(),
+        json!(not_before(state, realm.org_id).await),
+    );
     if let Some(session) = session {
         body.insert("session_state".into(), session);
     }
@@ -579,7 +627,17 @@ async fn wrap_refresh_token(
             claims.insert(name.into(), value.clone());
         }
     }
-    claims.insert("typ".into(), json!(REFRESH_TYP));
+    // The access token's `sid` is the refresh family. Its scope does not
+    // tell: a refresh may ask for less than `offline_access`.
+    let family = access.get("sid").and_then(Value::as_str);
+    let offline = match family.and_then(|sid| Uuid::parse_str(sid).ok()) {
+        Some(family) => {
+            let status = state.tokens.refresh.family_status(family).await?;
+            status.is_some_and(|status| status.family.offline)
+        }
+        None => false,
+    };
+    claims.insert("typ".into(), json!(refresh_token_typ(offline)));
     claims.insert("rt".into(), json!(opaque));
     let token = state
         .tokens
@@ -588,19 +646,27 @@ async fn wrap_refresh_token(
     Ok((token, lifetime))
 }
 
-/// The opaque refresh token a wrapped one carries — when `token` is a
-/// refresh token of this realm with a valid signature; else `None`.
-async fn unwrap_refresh_token(state: &HekatekeyState, issuer: &str, token: &str) -> Option<String> {
+/// The opaque refresh token a wrapped one carries, and the other claims of
+/// the wrapping — when `token` is a refresh token of this realm with a valid
+/// signature; else `None`.
+async fn unwrap_refresh_token(
+    state: &HekatekeyState,
+    issuer: &str,
+    token: &str,
+) -> Option<(String, Map<String, Value>)> {
     if !hekatekey_identity::token::looks_like_jwt(token) {
         return None;
     }
     let jwks = state.tokens.jwks().await.ok()?;
     let verified = hekatekey_identity::token::verify_jws(token, &jwks).ok()?;
-    let claims: Map<String, Value> = serde_json::from_slice(&verified.payload).ok()?;
-    let ours = claims.get("typ").and_then(Value::as_str) == Some(REFRESH_TYP)
+    let mut claims: Map<String, Value> = serde_json::from_slice(&verified.payload).ok()?;
+    let typ = claims.get("typ").and_then(Value::as_str);
+    let ours = matches!(typ, Some(REFRESH_TYP | OFFLINE_TYP))
         && claims.get("iss").and_then(Value::as_str) == Some(issuer);
-    ours.then(|| claims.get("rt")?.as_str().map(str::to_string))
-        .flatten()
+    match claims.remove("rt") {
+        Some(Value::String(opaque)) if ours => Some((opaque, claims)),
+        _ => None,
+    }
 }
 
 fn userinfo_response(bearer: Option<&str>, mut body: Map<String, Value>) -> Map<String, Value> {
@@ -613,32 +679,74 @@ fn userinfo_response(bearer: Option<&str>, mut body: Map<String, Value>) -> Map<
     body
 }
 
-fn introspection_response(token: Option<&str>, mut body: Map<String, Value>) -> Map<String, Value> {
+/// What Keycloak adds to an active answer: the claims of the token presented
+/// (`claims`), its `typ` as the `token_type` when the answer has none, and
+/// the user's `username` (`AccessTokenIntrospectionProvider.java`).
+async fn introspection_response(
+    realm: &Realm,
+    claims: Option<Map<String, Value>>,
+    mut body: Map<String, Value>,
+) -> Map<String, Value> {
     if body.get("active") != Some(&Value::Bool(true)) {
         return body;
     }
-    if let Some(claims) = token.and_then(payload) {
-        if let Some(username) = claims.get("preferred_username") {
-            body.entry("username").or_insert(username.clone());
-        }
-        for (name, value) in claims {
-            body.entry(name).or_insert(value);
-        }
+    let Some(claims) = claims else {
+        return body;
+    };
+    let user_id = (body.get("kind") == Some(&json!("user")))
+        .then(|| Uuid::parse_str(body.get("sub")?.as_str()?).ok())
+        .flatten();
+    let username = match user_id {
+        Some(user_id) => match super::claims::username(realm, user_id).await {
+            Ok(username) => username.map(Value::from),
+            Err(err) => {
+                tracing::warn!(error = %err, "looking up a username");
+                None
+            }
+        },
+        None => claims.get("preferred_username").cloned(),
+    };
+    if let Some(username) = username {
+        body.insert("username".into(), username);
+    }
+    if let Some(typ) = claims.get("typ") {
+        body.entry("token_type").or_insert(typ.clone());
+    }
+    for (name, value) in claims {
+        body.entry(name).or_insert(value);
     }
     body
 }
 
+/// The realm's `notBefore`, in epoch seconds; 0 when it has none. It is only
+/// told here: tokens are checked where they are read, so failing to read it
+/// does not fail the response.
+async fn not_before(state: &HekatekeyState, org_id: Uuid) -> i64 {
+    match state.storage.admin.access_state(None, org_id).await {
+        Ok(access) => access.tokens_not_before.map_or(0, |at| at.timestamp()),
+        Err(e) => {
+            tracing::error!(error = %e, "reading a realm's notBefore");
+            0
+        }
+    }
+}
+
 /// Keycloak's `GET /realms/{realm}`.
+///
+/// Matches Keycloak's `PublicRealmResource.realmRep`: `public_key` always
+/// carries the active `RS256` RSA SubjectPublicKeyInfo DER (legacy clients
+/// assume RSA here; realms signing with `ES256`, `PS256` or `ML-DSA-*` are
+/// verified through the realm's JWKS at `/protocol/openid-connect/certs`).
 async fn realm_info(state: &HekatekeyState, realm: &Realm, issuer: &str) -> Response {
     let mut public_key = Value::Null;
     if !state.tokens.is_sealed() {
         // The RS256 key, bootstrapped like the JWKS route does.
         let _ = state.tokens.signer(SigningAlgorithm::Rs256).await;
     }
-    if let Ok(jwks) = state.tokens.jwks().await {
-        if let Some((n, e)) = jwks.keys.iter().find_map(|key| {
-            // RS256 and PS256 each have an RSA key of their own.
-            (key.alg == SigningAlgorithm::Rs256.as_str())
+    if let Ok((jwks, active_count)) = state.tokens.jwks_with_active_count().await {
+        let active = &jwks.keys[..active_count.min(jwks.keys.len())];
+        if let Some((n, e)) = active.iter().find_map(|key| {
+            (key.alg == SigningAlgorithm::Rs256.as_str() && key.kty == "RSA")
                 .then(|| key.n.as_deref().zip(key.e.as_deref()))
                 .flatten()
         }) {
@@ -652,7 +760,7 @@ async fn realm_info(state: &HekatekeyState, realm: &Realm, issuer: &str) -> Resp
         "public_key": public_key,
         "token-service": format!("{issuer}/protocol/openid-connect"),
         "account-service": format!("{issuer}/account"),
-        "tokens-not-before": 0,
+        "tokens-not-before": not_before(state, realm.org_id).await,
     }))
     .into_response();
     response
@@ -738,22 +846,31 @@ mod tests {
         assert_eq!(long, [0x82, 0x01, 0x2c]);
     }
 
-    #[test]
-    fn introspection_adds_the_tokens_claims_only_when_active() {
-        let token = format!(
-            "e30.{}.sig",
-            URL_SAFE_NO_PAD.encode(br#"{"preferred_username":"ada@example.com","typ":"Bearer"}"#)
-        );
+    #[tokio::test]
+    async fn introspection_adds_the_tokens_claims_only_when_active() {
+        let realm = Realm {
+            name: "acme".into(),
+            org_id: Uuid::nil(),
+            default_audience: "https://id.example.test/realms/acme".into(),
+            storage: std::sync::Arc::new(hekatekey_postgres::storage(
+                sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap(),
+            )),
+        };
+        let object = |value: Value| value.as_object().unwrap().clone();
+        let claims =
+            || object(json!({"preferred_username": "service-account-acme-web", "typ": "Bearer"}));
+        // A client's own token: no user to look up.
         let active = introspection_response(
-            Some(&token),
-            json!({"active": true}).as_object().unwrap().clone(),
-        );
-        assert_eq!(active["username"], "ada@example.com");
+            &realm,
+            Some(claims()),
+            object(json!({"active": true, "kind": "client", "token_type": "DPoP"})),
+        )
+        .await;
+        assert_eq!(active["username"], "service-account-acme-web");
         assert_eq!(active["typ"], "Bearer");
-        let inactive = introspection_response(
-            Some(&token),
-            json!({"active": false}).as_object().unwrap().clone(),
-        );
-        assert_eq!(inactive.len(), 1);
+        assert_eq!(active["token_type"], "DPoP", "the answer's own value stays");
+        let inactive =
+            introspection_response(&realm, Some(claims()), object(json!({"active": false}))).await;
+        assert_eq!(inactive, object(json!({"active": false})));
     }
 }

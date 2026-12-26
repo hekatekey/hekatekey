@@ -86,11 +86,19 @@ CREATE INDEX IF NOT EXISTS hekatekey_logout_requests_expires_idx
     ON hekatekey_logout_requests (expires_at)
 "#;
 
+/// The Keycloak realm each sign-in came through: a Logout Token carries the
+/// issuer and the client id of the ID token it answers (Back-Channel Logout
+/// §2.4), and only the sign-in knows which.
+pub const REALM_MIGRATIONS: &str = r#"
+ALTER TABLE hekatekey_session_clients ADD COLUMN IF NOT EXISTS realm TEXT;
+ALTER TABLE hekatekey_backchannel_logouts ADD COLUMN IF NOT EXISTS realm TEXT
+"#;
+
 fn db_err(e: sqlx::Error) -> Error {
     Error::Database(e.to_string())
 }
 
-const BACKCHANNEL_COLUMNS: &str = "logout_id, client_id, user_id, org_id, session_id, uri, \
+const BACKCHANNEL_COLUMNS: &str = "logout_id, client_id, user_id, org_id, session_id, realm, uri, \
      attempts, status, last_error";
 
 fn backchannel_from_row(row: &sqlx::postgres::PgRow) -> Result<BackchannelLogout, Error> {
@@ -100,6 +108,7 @@ fn backchannel_from_row(row: &sqlx::postgres::PgRow) -> Result<BackchannelLogout
         user_id: row.try_get("user_id").map_err(db_err)?,
         org_id: row.try_get("org_id").map_err(db_err)?,
         session_id: row.try_get("session_id").map_err(db_err)?,
+        realm: row.try_get("realm").map_err(db_err)?,
         uri: row.try_get("uri").map_err(db_err)?,
         attempts: row.try_get("attempts").map_err(db_err)?,
         status: row.try_get("status").map_err(db_err)?,
@@ -120,23 +129,28 @@ impl PgLogoutStore {
 
     // ── sessions and their RPs ──────────────────────────────────────────
 
-    /// Record that `client_id` got a grant in `session_id` (idempotent).
+    /// Record that `client_id` got a grant in `session_id` (idempotent),
+    /// under Keycloak realm `realm` if any (the latest sign-in's).
     pub async fn record_session_client(
         &self,
         session_id: Uuid,
         client_id: &str,
         user_id: Uuid,
         org_id: Uuid,
+        realm: Option<&str>,
     ) -> Result<(), Error> {
         sqlx::query(
-            "INSERT INTO hekatekey_session_clients (session_id, client_id, user_id, org_id) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (session_id, client_id) DO UPDATE SET last_at = now()",
+            "INSERT INTO hekatekey_session_clients \
+                (session_id, client_id, user_id, org_id, realm) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (session_id, client_id) DO UPDATE \
+             SET last_at = now(), realm = EXCLUDED.realm",
         )
         .bind(session_id)
         .bind(client_id)
         .bind(user_id)
         .bind(org_id)
+        .bind(realm)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -159,7 +173,7 @@ impl PgLogoutStore {
     /// were not handled yet.
     pub async fn ended_grants(&self, limit: u32) -> Result<Vec<EndedGrant>, Error> {
         let rows = sqlx::query(
-            "SELECT sc.session_id, sc.client_id, sc.user_id, sc.org_id \
+            "SELECT sc.session_id, sc.client_id, sc.user_id, sc.org_id, sc.realm \
              FROM hekatekey_session_clients sc \
              LEFT JOIN hekatekey_sessions s ON s.session_id = sc.session_id \
              WHERE sc.ended_at IS NULL \
@@ -177,6 +191,7 @@ impl PgLogoutStore {
                     client_id: row.try_get("client_id").map_err(db_err)?,
                     user_id: row.try_get("user_id").map_err(db_err)?,
                     org_id: row.try_get("org_id").map_err(db_err)?,
+                    realm: row.try_get("realm").map_err(db_err)?,
                 })
             })
             .collect()
@@ -206,14 +221,15 @@ impl PgLogoutStore {
             if let Some(uri) = backchannel_uri {
                 sqlx::query(
                     "INSERT INTO hekatekey_backchannel_logouts \
-                        (logout_id, client_id, user_id, org_id, session_id, uri) \
-                     VALUES ($1, $2, $3, $4, $5, $6)",
+                        (logout_id, client_id, user_id, org_id, session_id, realm, uri) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
                 )
                 .bind(Uuid::new_v4())
                 .bind(&grant.client_id)
                 .bind(grant.user_id)
                 .bind(grant.org_id)
                 .bind(grant.session_id)
+                .bind(&grant.realm)
                 .bind(uri)
                 .execute(&mut *tx)
                 .await

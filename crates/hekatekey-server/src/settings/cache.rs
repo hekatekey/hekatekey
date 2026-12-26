@@ -16,6 +16,7 @@ use hekatekey_identity::storage::SettingsScope;
 use hekatekey_identity::storage::{SettingsStore, Storage};
 use uuid::Uuid;
 
+use super::stored::{load_stored, IgnoredField, IgnoredFields};
 use super::types::{GlobalSettings, OrganizationSettings, WebAuthnConfig};
 use super::validate::{parse_role_name, valid_audience};
 use crate::auth::client_ip::{Cidr, TrustedProxies};
@@ -213,6 +214,23 @@ impl OrganizationSettings {
             effective.tokens.access_token_ttl =
                 Duration::seconds(seconds).min(global.tokens.access_token_ttl);
         }
+        if let Some(alg) = self
+            .signing_algorithm
+            .as_deref()
+            .and_then(SigningAlgorithm::parse)
+        {
+            effective.tokens.signing_algorithm = alg;
+            if self.response_signing_algorithm.is_none() {
+                effective.tokens.response_signing_algorithm = alg;
+            }
+        }
+        if let Some(alg) = self
+            .response_signing_algorithm
+            .as_deref()
+            .and_then(SigningAlgorithm::parse)
+        {
+            effective.tokens.response_signing_algorithm = alg;
+        }
         if let Some(theme) = &self.theme {
             effective.theme = theme.over(&global.theme);
         }
@@ -346,37 +364,53 @@ impl Default for EffectiveSettings {
 pub struct SettingsSnapshot {
     global: Arc<EffectiveSettings>,
     organizations: HashMap<Uuid, Arc<EffectiveSettings>>,
+    /// Stored fields without effect.
+    ignored: Vec<IgnoredField>,
 }
 
 impl SettingsSnapshot {
     /// Build from raw documents: `global` (`None` = all defaults) and each
-    /// organization's overrides. A document that does not parse is an
-    /// error — the server must not silently run on defaults when the
+    /// organization's overrides. A field this version does not know is
+    /// ignored; a document that does not parse otherwise is an error — the server must not silently run on defaults when the
     /// operator configured something else.
     pub fn from_documents(
         global: Option<&serde_json::Value>,
         organizations: &[(Uuid, serde_json::Value)],
     ) -> Result<Self, Error> {
+        let mut ignored = Vec::new();
+        let mut ignore = |organization, paths: Vec<String>| {
+            ignored.extend(
+                paths
+                    .into_iter()
+                    .map(|path| IgnoredField { organization, path }),
+            );
+        };
         let global_doc: GlobalSettings = match global {
             None => GlobalSettings::default(),
-            Some(document) => serde_json::from_value(document.clone()).map_err(|e| {
-                Error::Internal(format!("the stored global settings do not parse: {e}"))
-            })?,
+            Some(document) => {
+                let (parsed, paths) = load_stored(document).map_err(|e| {
+                    Error::Internal(format!("the stored global settings do not parse: {e}"))
+                })?;
+                ignore(None, paths);
+                parsed
+            }
         };
         let global = Arc::new(global_doc.to_effective());
         let mut by_org = HashMap::new();
         for (org_id, document) in organizations {
-            let overrides: OrganizationSettings = serde_json::from_value(document.clone())
-                .map_err(|e| {
+            let (overrides, paths) =
+                load_stored::<OrganizationSettings>(document).map_err(|e| {
                     Error::Internal(format!(
                         "the stored settings of organization {org_id} do not parse: {e}"
                     ))
                 })?;
+            ignore(Some(*org_id), paths);
             by_org.insert(*org_id, Arc::new(overrides.apply(&global)));
         }
         Ok(SettingsSnapshot {
             global,
             organizations: by_org,
+            ignored,
         })
     }
 
@@ -416,6 +450,7 @@ pub struct SettingsCache {
     pub(crate) store: Arc<dyn SettingsStore>,
     cached: RwLock<Option<(Arc<SettingsSnapshot>, Instant)>>,
     refresh: StdDuration,
+    ignored: IgnoredFields,
 }
 
 impl SettingsCache {
@@ -425,6 +460,7 @@ impl SettingsCache {
             store: storage.settings.clone(),
             cached: RwLock::new(None),
             refresh: SETTINGS_REFRESH,
+            ignored: IgnoredFields::default(),
         }
     }
 
@@ -460,6 +496,7 @@ impl SettingsCache {
             global.as_ref(),
             &organizations,
         )?);
+        self.ignored.warn_about(&snapshot.ignored);
         *self.cached.write().expect("settings lock") = Some((snapshot.clone(), Instant::now()));
         Ok(snapshot)
     }

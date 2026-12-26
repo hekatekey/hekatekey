@@ -23,9 +23,10 @@ use crate::auth::dpop::DpopService;
 
 use crate::auth::login_hardening::LoginHardening;
 use crate::auth::token_routes::TokenService;
-use crate::clients::fetch::Fetcher;
+use crate::clients::fetch::{Fetcher, SafeFetcher};
 use crate::clients::OAuthClients;
 use crate::oauth::OAuthService;
+use crate::outbound::Outbound;
 use crate::settings::{EffectiveSettings, SettingsCache, SettingsSnapshot};
 use crate::{internal_error, ApiError};
 
@@ -57,6 +58,8 @@ pub struct HekatekeyState {
     /// The OpenID Provider: codes, consent, interactions, hosted-UI
     /// customization, and its extension seams (see [`crate::oauth`]).
     pub(crate) provider: Arc<OAuthService>,
+    /// Connections to other servers (see [`crate::outbound`]).
+    pub(crate) outbound: Arc<Outbound>,
     /// OAuth / OpenID Connect clients (see [`crate::clients`]).
     pub(crate) oauth: Arc<OAuthClients>,
     /// The Shared Signals transmitter (see [`crate::ssf`]).
@@ -105,6 +108,7 @@ impl HekatekeyState {
     /// State over a backend's stores, sealed, with settings read from
     /// them.
     pub fn with_storage(storage: Storage) -> Self {
+        let outbound = Arc::new(Outbound::default());
         HekatekeyState {
             orgs: storage.orgs.clone(),
             sessions: storage.sessions.clone(),
@@ -120,7 +124,11 @@ impl HekatekeyState {
             hardening: Arc::new(LoginHardening::with_storage(&storage)),
             settings: Arc::new(SettingsCache::with_storage(&storage)),
             provider: Arc::new(OAuthService::with_storage(&storage)),
-            oauth: Arc::new(OAuthClients::with_storage(&storage)),
+            oauth: Arc::new(
+                OAuthClients::with_storage(&storage)
+                    .with_fetcher(Arc::new(SafeFetcher::new(outbound.clone()))),
+            ),
+            outbound,
             ssf: Arc::new(crate::ssf::SsfService::with_storage(&storage)),
             logout: Arc::new(crate::logout::LogoutService::with_storage(&storage)),
             saml: Arc::new(crate::saml::SamlService::with_storage(&storage)),
@@ -169,10 +177,19 @@ impl HekatekeyState {
         self
     }
 
+    /// Open every connection to another server as `outbound` says: extra
+    /// certificate authorities, private destinations, proxies. An email
+    /// relay is the mailer's own ([`Self::with_mailer`]).
+    pub fn with_outbound(mut self, outbound: Arc<Outbound>) -> Self {
+        self.outbound = outbound.clone();
+        self.with_fetcher(Arc::new(SafeFetcher::new(outbound)))
+    }
+
     /// Fetch client-supplied URLs (metadata documents, `jwks_uri`,
     /// `request_uri`, `sector_identifier_uri`) with `fetcher` instead of the
     /// SSRF-safe default (`clients::fetch::SafeFetcher`). For tests, or a
-    /// deployment that routes egress through its own proxy.
+    /// deployment with an egress path of its own. After
+    /// [`Self::with_outbound`], which sets the default one.
     pub fn with_fetcher(mut self, fetcher: Arc<dyn Fetcher>) -> Self {
         self.oauth = Arc::new(OAuthClients::with_storage(&self.storage).with_fetcher(fetcher));
         self

@@ -9,6 +9,7 @@ database are:
 |---|---|---|
 | Database connection | `--database-url <url>` or `database_url` in `hekatekey.toml` | `--config <path>` points at another file. The flag wins over the file. The scheme of the URL chooses the storage backend; PostgreSQL (`postgres://`) is the only one so far. |
 | SMTP mailer | `[smtp]` in `hekatekey.toml` | Optional built-in SMTP mailer (STARTTLS, implicit TLS via `aws-lc-rs`, or plain local relay). |
+| Connections to other servers | `[outbound]` in `hekatekey.toml` | Optional: private certificate authorities, private hosts and proxies. See [Outbound connections](#outbound-connections). |
 | Listen address | `hekatekey serve --bind <addr:port>` | Default `127.0.0.1:8080`. |
 | TLS | `hekatekey serve --tls-cert <pem> --tls-key <pem> [--tls-client-ca <pem>]` | Terminate TLS 1.3 (AWS-LC with post-quantum hybrid `X25519MLKEM768` key exchange) in hekatekey itself, requesting (never requiring) client certificates for mutual TLS; `--tls-client-ca` adds CAs for `tls_client_auth`. Without these flags hekatekey speaks HTTP to a TLS-terminating proxy. See [mtls.md](mtls.md). |
 | Unseal passphrase | `--unseal-passphrase-file <path>`, or `POST /admin/unseal` | See [Sealing](#sealing). |
@@ -19,7 +20,8 @@ database are:
 
 `hekatekey.toml` (in the working directory, or `--config <path>`) holds only
 what cannot live in the database: how to reach PostgreSQL, the optional
-SMTP relay and the optional telemetry export. Any other key is refused, and so is an unknown key inside a
+SMTP relay, how connections to other servers are made, and optional
+telemetry. Any other key is refused, and so is an unknown key inside a
 section.
 
 ```toml
@@ -38,9 +40,94 @@ otlp_endpoint = "https://otel.example.com/v1/traces"  # OTLP/HTTP; without it, n
 service_name = "hekatekey"             # default
 sample_ratio = 1.0                     # default; 0.0 to 1.0
 metrics_enabled = true                 # default; serves GET /metrics
+
+[outbound]                             # optional; see "Outbound connections"
+trusted_ca_paths = ["corporate-ca.pem", "ca.d"]           # relative to this file
+allowed_private_hosts = ["idp.corp.example", "10.20.0.0/16"]
+proxy_mappings = ['.*\.corp\.example;NO_PROXY', '.*;http://proxy.corp.example:3128']
 ```
 
 The binary also clears libpq's `PG*` variables (`PGHOST`, `PGPASSWORD`, …) at start, so the driver cannot fill in what the URL leaves out: put host, user, password, database and `sslmode` in the URL.
+
+## Outbound connections
+
+Hekatekey connects to other servers for client metadata documents,
+`jwks_uri`, `request_uri`, `sector_identifier_uri`, trusted issuers'
+`jwksUri`, identity providers, Shared Signals push, CIBA notifications and
+back-channel logout, and also for email, the breached-password check, the
+telemetry collector and PostgreSQL. The `[outbound]` section says how. It is
+read when the process starts, on every instance; it is not a setting, so no
+API can show or change it, and no administrator of a realm or an
+organization can widen it.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `trusted_ca_paths` | `[]` | PEM files, or directories searched with their subdirectories for `.pem`, `.crt` and `.cer` files, holding certificate authorities trusted **besides** the public Web PKI roots. A relative path is relative to `hekatekey.toml`. A path without a certificate stops the start. PKCS#12 and JKS files are not read. |
+| `allowed_private_hosts` | `[]` | Host names (exact, no wildcard), IP addresses and networks in CIDR notation that URLs chosen by other parties may reach although they are not public. |
+| `proxy_mappings` | `[]` | `<host pattern>;<proxy URL>` or `<host pattern>;NO_PROXY`, as Keycloak's `spi-connections-http-client-default-proxy-mappings`. The pattern is a regular expression matched against the whole host name, ignoring case; the first match wins, and a host no pattern matches is reached directly. The proxy URL is `http://` or `https://`, with `user:password@` (percent-encoded) when the proxy asks for it. |
+
+The certificate and the host name are always checked; no key turns that
+off. The proxy variables of the environment (`HTTP_PROXY`, `HTTPS_PROXY`,
+`ALL_PROXY`, `NO_PROXY`) are ignored.
+
+What applies to which connection:
+
+| Connection | `trusted_ca_paths` | `proxy_mappings` | Private addresses |
+|---|---|---|---|
+| URLs chosen by other parties (all those listed first above) | yes | yes | refused unless in `allowed_private_hosts`; `https` only, no redirects |
+| Breached-password check, telemetry collector | yes | yes | allowed: the operator chose the URL |
+| SMTP relay | yes | no | allowed |
+| PostgreSQL | yes, added to the URL's own `sslrootcert`; the URL's `sslmode` decides whether the certificate is checked (`verify-ca`, `verify-full`) | no | allowed |
+
+### Upgrading: the fields that moved here
+
+Six settings were replaced by this section. Their stored values are **not**
+carried over: they are ignored, with a warning in the log that names the
+key to use, and can still be read in the `hekatekey_settings` table until
+the settings are next saved.
+
+| Stored setting, no longer used | Key in `[outbound]` |
+|---|---|
+| `ssf.push.trustedCertificates`, `logout.backchannel.trustedCertificates`, `ciba.notification.trustedCertificates` | `trusted_ca_paths`: write the PEM certificates to files |
+| `ssf.push.allowedPrivateHosts`, `logout.backchannel.allowedPrivateHosts`, `ciba.notification.allowedPrivateHosts` | `allowed_private_hosts` |
+
+**The new keys reach further than the old settings.** A host that was
+allowed for one feature, say back-channel logout, is now open to every URL
+an organization or a client chooses: identity providers, `jwks_uri`,
+`request_uri`, push receivers and the rest. Before you copy a host over,
+check that it is safe to be reached by all of them, and prefer one exact
+host name to a network. The same goes for a certificate authority: it is
+trusted on every connection.
+
+### Private addresses
+
+A direct connection to a URL another party chose resolves the name once,
+checks **every** address it gives, and connects to one of the addresses
+checked. Loopback, private, link-local and every other special-use address,
+IPv4 and IPv6, is refused unless `allowed_private_hosts` has the host name,
+the address, or a network that contains it.
+
+Link-local addresses, the metadata addresses of the cloud providers, and
+unspecified, multicast and reserved addresses are stricter: only an entry
+that is that very address opens them. A host name that resolves to one, or a
+network that contains one (`0.0.0.0/0`, `169.254.0.0/16`), does not.
+
+### Through a proxy
+
+With a proxy, it is the proxy that resolves the name and connects, so
+Hekatekey cannot check the address that is reached. It refuses what it can
+before asking the proxy:
+
+- an IP address in the URL is checked as above;
+- a name that resolves on this machine is checked as above;
+- a name that does not resolve here goes to the proxy, unless it can only be
+  private (a single label, or under `.localhost`, `.local`, `.internal` or
+  `.home.arpa`) and `allowed_private_hosts` does not name it.
+
+The rest is up to the proxy: **a proxy that serves Hekatekey should itself
+refuse private and metadata destinations.** The proxy's own address needs no
+entry in `allowed_private_hosts`, and having one mapped does not let a URL
+reach it.
 
 ## How settings are stored
 
@@ -57,9 +144,12 @@ The binary also clears libpq's `PG*` variables (`PGHOST`, `PGPASSWORD`, …) at 
 - Every server keeps the parsed settings in memory and re-reads them at most
   every **10 seconds**, and immediately after a write it handled itself. A
   change made through one instance reaches the others within that interval.
-- A stored document that no longer parses is an error, never a silent
-  fallback to defaults: requests needing settings answer 500 and
-  `hekatekey serve` refuses to start.
+- A **stored** document may come from another version of Hekatekey. A field
+  this version does not know is ignored, and the log warns once with its
+  path (never its value) until the server restarts; the next time that
+  document is saved, the field is gone. A field it does know with an
+  invalid value is an error, never a silent fallback to defaults: requests
+  needing settings answer 500 and `hekatekey serve` refuses to start.
 
 ## API
 
@@ -151,11 +241,11 @@ APIs. Imported hashes are kept as they are.
 | `tokens.accessTokenTtlSeconds` | integer 60–3600 | `600` | global, **organization** (`accessTokenTtlSeconds`) | Access-token lifetime. An organization may shorten it, never lengthen it: a longer override is capped at the global value, because signing keys are retired on the global lifetime's schedule. |
 | `tokens.refreshIdleTimeoutSeconds` | integer 300–31536000 | `1209600` (14 days) | global | A refresh token unused this long expires. |
 | `tokens.refreshAbsoluteLifetimeSeconds` | integer ≥ idle timeout, ≤ 31536000 | `2592000` (30 days) | global | Hard limit of a refresh-token family; never past the session it came from. |
-| `tokens.signingAlgorithm` | string | `"ML-DSA-65"` | global | `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the algorithm access tokens are signed with. A key for each always exists and is published in the JWKS. |
-| `tokens.responseSigningAlgorithm` | string | `"ML-DSA-65"` | global | Same values: the algorithm of ID tokens, JARM responses, back-channel logout tokens and JWT introspection responses for a client that registered none, and what a newly registered client gets as `id_token_signed_response_alg`. A client whose library cannot verify ML-DSA registers `ES256`, `PS256` or `RS256` (OpenID Connect Registration and RFC 9701 name RS256 as the default; Hekatekey deliberately does not). FAPI 2.0 clients always get PS256 or ES256. |
+| `tokens.signingAlgorithm` | string | `"ML-DSA-65"` | global, **organization** (`signingAlgorithm`) | `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the algorithm access tokens are signed with. A key for each always exists and is published in the JWKS (the organization's active key is listed first). On an organization, setting `signingAlgorithm` also sets its default for signed responses unless `responseSigningAlgorithm` is set; through the Keycloak Admin API it is exposed as the realm's `defaultSignatureAlgorithm`. |
+| `tokens.responseSigningAlgorithm` | string | `"ML-DSA-65"` | global, **organization** (`responseSigningAlgorithm`) | Same values: the algorithm of ID tokens, JARM responses, back-channel logout tokens and JWT introspection responses for a client that registered none, and what a newly registered client gets as `id_token_signed_response_alg`. On an organization, omitting it follows the organization's `signingAlgorithm` when set, otherwise the global value. A client whose library cannot verify ML-DSA registers `ES256`, `PS256` or `RS256` (OpenID Connect Registration and RFC 9701 name RS256 as the default; Hekatekey deliberately does not). FAPI 2.0 clients always get PS256 or ES256. |
 | `tokens.keyRetireGraceSeconds` | integer 0–86400 | `90` | global | How much longer than the access-token lifetime a rotated-out key stays in the JWKS. A safe floor (lifetime + key cache + clock leeway) always applies. A rotation publishes the new key before it signs: see [Rotating signing keys](#rotating-signing-keys). |
 | `tokens.clockLeewaySeconds` | integer 0–300 | `30` | global | Clock-skew tolerance on `exp`/`nbf`/`iat`. |
-| `tokens.keyAdminOrg` | UUID or `null` | `null` | global | Owners of this organization may list and rotate signing keys, besides platform operators. |
+| `tokens.keyAdminOrg` | UUID or `null` | `null` | global | Owners of this organization may list and rotate signing keys, the SAML ones included, besides platform operators. |
 | `tokens.resources` | — | — | — | Removed: resources live in the resource registry (see [Resources](#resources-rfc-8707)). A stored list is moved into the registry as global entries when the server migrates its schema; a settings document naming it is refused. |
 
 ### Rotating signing keys
@@ -181,6 +271,51 @@ set refuse new tokens until they fetch it again.
 
 Upgrade every instance before the first rotation: earlier versions do not know
 the state `next` and fail to load a key set that has one.
+
+### Rolling over the SAML signing key
+
+SAML responses are signed with an RSA key of their own, made on first use and
+the same for every organization, realm and instance.
+`POST /auth/signing-keys/rotate` does not touch it: Service Providers keep the
+certificate, or the metadata they read, for days, and only an operator can know
+when all of them have a new one. The certificate is valid for ten years and is
+stored as it was made, so it never changes by itself.
+
+A deployment that signed SAML responses before it had this key signed them with
+its RS256 token key. Its certificate changes once, with the upgrade: give every
+Service Provider the new one, from the metadata.
+
+The same administrators as for the token keys replace it in three steps:
+
+1. `POST /auth/saml-signing-keys/prepare` makes the next key. The identity
+   provider metadata (`/saml/{org}/idp/metadata` and
+   `/realms/{realm}/protocol/saml/descriptor`) now has two signing
+   `KeyDescriptor`s, the current one first; the next key signs nothing. The
+   answer has its `kid` and `certificatePem`, for the Service Providers that
+   take a certificate by hand.
+2. `POST /auth/saml-signing-keys/{kid}/activate`, once every Service Provider
+   trusts the new certificate. All instances sign with it from that moment, and
+   one that does not trust it refuses sign-ins. The previous key is `retiring`:
+   its private half is destroyed, so there is no way back to it, and its
+   certificate stays in the metadata.
+3. `POST /auth/saml-signing-keys/{kid}/retire` with the previous `kid` takes
+   that certificate out of the metadata.
+
+`GET /auth/saml-signing-keys` lists every key and its state. A repeated request
+changes nothing. A key that was not prepared cannot be activated and the key
+that signs cannot be retired (`409`); a prepared key that is not wanted can.
+Each change is an audit event of the administrator's organization:
+`saml_signing_key_prepared`, `saml_signing_key_activated` and
+`saml_signing_key_retired`. For a key that must stop signing now, take the three
+steps in a row; Service Providers refuse sign-ins until they have the new
+certificate.
+
+In the other direction, a SAML identity provider of an organization
+(`/organizations/current/saml/providers`) has a list of certificates,
+`x509CertsPem`, at most ten, and a response signed by any of them is accepted.
+Importing `metadataXml` keeps every certificate marked for signing or not marked
+at all. The metadata is not read again by itself: import it again when the
+identity provider publishes a new certificate.
 
 ### DPoP (sender-constrained tokens)
 
@@ -251,8 +386,6 @@ agent asking a person to approve a payment with the three together.
 | `ciba.intervalSeconds` | integer 1–60 | `5` | global | `interval` for poll and ping clients. |
 | `ciba.notifyByEmail` | bool | `true` | global | Email the user a link to the approval page (through the mailer, like password resets). A host plugs in other notifiers — a push to its own app — with `HekatekeyState::with_approval_notifier`; the inbox API works either way. |
 | `ciba.notification.timeoutMs` | integer 100–30000 | `5000` | global | Timeout of a ping or push callback to a client. Callbacks go only to the `https` endpoint the client registered, with its certificate verified, never follow redirects and never reach a private or special-use address unless its host is allowed below. |
-| `ciba.notification.allowedPrivateHosts` | list of host names | `[]` | global | Notification endpoint hosts (exact, lower case) allowed to resolve to private, loopback or other special-use addresses — clients inside the deployment's own network. Empty: none. |
-| `ciba.notification.trustedCertificates` | list of PEM certificates | `[]` | global | Certificate authorities notification endpoints may chain to besides the public Web PKI. |
 | `authorizationDetails.types` | list | `[]` | global | The `authorization_details` types every organization accepts (see below). Advertised as `authorization_details_types_supported`. |
 
 Organizations add their own types with `authorizationDetailsTypes` in their
@@ -325,11 +458,10 @@ Global only.
 | `logout.backchannel.timeoutMs` | integer 100–60000 | `5000` | Timeout of one back-channel logout request, response included. |
 | `logout.backchannel.maxAttempts` | integer 1–50 | `5` | Attempts per logout (exponential backoff from 2 s) when the RP does not answer, or answers 5xx or 429. A 400, or any other status, is final. |
 | `logout.backchannel.tokenTtlSeconds` | integer 30–600 | `120` | Lifetime of a Logout Token (signed anew at each attempt). |
-| `logout.backchannel.trustedCertificates` | list of PEM certificates | `[]` | Certificate authorities RPs' logout endpoints may chain to, besides the public Web PKI. The certificate is always verified. |
-| `logout.backchannel.allowedPrivateHosts` | list of host names | `[]` | Logout endpoint hosts (exact, lower case) allowed to resolve to private, loopback, link-local or other special-use addresses. Empty: none is. |
 
-Back-channel logout requests are sent over `https` only, never through a
-proxy, never following redirects. Every instance runs the delivery worker;
+Back-channel logout requests are sent over `https` only, never following
+redirects, to the hosts [Outbound connections](#outbound-connections)
+allows. Every instance runs the delivery worker;
 a session ended through any instance is noticed within two seconds.
 
 ### Scopes
@@ -407,11 +539,9 @@ ask for. A pairwise poll or ping CIBA client without redirect URIs needs a
 
 Every URL a client supplies (metadata documents, `jwks_uri`, `request_uri`,
 `sector_identifier_uri`, trusted issuers' `jwksUri`) is fetched over `https`
-only, never through a proxy, never following redirects, and never to a
-special-use address (loopback, private, link-local and cloud-metadata
-addresses, IPv4 and IPv6): the name is resolved once, every address checked,
-and the connection made to a checked address. There is no setting that
-relaxes this.
+only, never following redirects, and never to a loopback, private,
+link-local or cloud-metadata address unless the operator allows it in
+`hekatekey.toml`: see [Outbound connections](#outbound-connections).
 
 ### SCIM provisioning
 
@@ -444,8 +574,6 @@ overrides.
 | `ssf.maxStreamsPerReceiver` | integer 1–100 | `5` | Streams one receiver credential may hold; one more answers 409. |
 | `ssf.push.timeoutMs` | integer 100–60000 | `10000` | Timeout of one push attempt, response included. |
 | `ssf.push.maxAttempts` | integer 1–100 | `10` | Attempts per SET (exponential backoff from 2 s, up to 10 min between attempts) before it is given up. |
-| `ssf.push.trustedCertificates` | list of PEM certificates | `[]` | Certificate authorities push receivers' certificates may chain to, besides the public Web PKI. The certificate is always verified; this only adds trust anchors. |
-| `ssf.push.allowedPrivateHosts` | list of host names | `[]` | Push endpoint hosts (exact, lower case) allowed to resolve to private, loopback, link-local or other special-use addresses. Empty: none is — a receiver cannot point the transmitter at this deployment's own network. |
 | `ssf.poll.maxEvents` | integer 1–1000 | `100` | Most SETs one poll returns, whatever `maxEvents` asks. |
 | `ssf.poll.maxWaitSeconds` | integer 0–60 | `20` | How long a poll with `"returnImmediately": false` waits for a SET before answering empty. |
 
@@ -463,8 +591,9 @@ are in `hekatekey_seal`, the passphrase is nowhere.
 
 A server starts **sealed**: sign-in, sessions, API keys, the metadata
 document, the JWKS, introspection and revocation work, but minting tokens
-(`POST /auth/token`, `POST /oauth/token`), rotating signing keys, enrolling
-in TOTP and checking a TOTP code answer **503** until it is unsealed, with `--unseal-passphrase-file` at start or
+(`POST /auth/token`, `POST /oauth/token`), rotating signing keys, preparing a
+SAML signing key, signing SAML responses, the SAML identity provider metadata,
+enrolling in TOTP and checking a TOTP code answer **503** until it is unsealed, with `--unseal-passphrase-file` at start or
 `POST /admin/unseal` by a platform operator. Every instance is unsealed
 separately. A wrong passphrase is refused (403); unseal attempts share the
 per-address sign-in rate limit.

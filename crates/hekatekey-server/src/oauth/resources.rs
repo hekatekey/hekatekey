@@ -16,6 +16,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
 use hekatekey_core::Error;
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::authorization::{validate_resource_indicator, ResourceServer};
 use hekatekey_identity::oauth_client::{validate_redirect_uri, ApplicationType, OAuthClient};
 use hekatekey_identity::role::Role;
@@ -24,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::auth::login_hardening::{record_action, ClientContext};
 use crate::auth::{CurrentUser, HekatekeyState};
 use crate::{internal_error, ApiError, ErrorResponse};
 
@@ -209,6 +211,7 @@ pub async fn get_client_policy(
               (status = 404, description = "No such client", body = ErrorResponse)))]
 pub async fn put_client_policy(
     State(state): State<HekatekeyState>,
+    context: ClientContext,
     user: CurrentUser,
     Path(client_id): Path<String>,
     Json(policy): Json<ClientPolicy>,
@@ -225,6 +228,16 @@ pub async fn put_client_policy(
         .set_client_policy(&client.client_id, &policy.stored(), Some(user.user_id))
         .await
         .map_err(|e| internal_error("storing the client policy", e))?;
+    record_action(
+        &state,
+        &context,
+        &user,
+        AuditEventType::ClientPolicyUpdated,
+        client.org_id,
+        None,
+        serde_json::json!({ "clientId": client.client_id }),
+    )
+    .await;
     Ok(Json(client_policy(&state, &client).await?))
 }
 
@@ -357,6 +370,8 @@ fn require_manager(user: &CurrentUser) -> Result<(), ApiError> {
 
 async fn create_resource(
     state: &HekatekeyState,
+    client: &ClientContext,
+    user: &CurrentUser,
     org: Option<Uuid>,
     request: ResourceRequest,
 ) -> Result<ResourceView, ApiError> {
@@ -388,6 +403,16 @@ async fn create_resource(
         })
         .await
         .map_err(platform)?;
+    record_action(
+        state,
+        client,
+        user,
+        AuditEventType::ResourceCreated,
+        org,
+        None,
+        serde_json::json!({ "resource": created.resource }),
+    )
+    .await;
     Ok(resource_view(created))
 }
 
@@ -397,6 +422,7 @@ async fn create_resource(
               (status = 400, description = "Invalid or already registered", body = ErrorResponse)))]
 pub async fn admin_create_resource(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Json(request): Json<ResourceRequest>,
 ) -> Result<(StatusCode, Json<ResourceView>), ApiError> {
@@ -407,7 +433,7 @@ pub async fn admin_create_resource(
     }
     Ok((
         StatusCode::CREATED,
-        Json(create_resource(&state, org, request).await?),
+        Json(create_resource(&state, &client, &user, org, request).await?),
     ))
 }
 
@@ -417,13 +443,14 @@ pub async fn admin_create_resource(
               (status = 400, description = "Invalid or already registered", body = ErrorResponse)))]
 pub async fn org_create_resource(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Json(request): Json<ResourceRequest>,
 ) -> Result<(StatusCode, Json<ResourceView>), ApiError> {
     require_manager(&user)?;
     Ok((
         StatusCode::CREATED,
-        Json(create_resource(&state, Some(user.org_id), request).await?),
+        Json(create_resource(&state, &client, &user, Some(user.org_id), request).await?),
     ))
 }
 
@@ -467,6 +494,7 @@ pub async fn org_list_resources(
     responses((status = 204, description = "Deleted"), (status = 404, description = "Not registered", body = ErrorResponse)))]
 pub async fn admin_delete_resource(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Query(query): Query<ResourceQuery>,
 ) -> Result<StatusCode, ApiError> {
@@ -480,6 +508,16 @@ pub async fn admin_delete_resource(
         .delete_resource(&resource, query.organization_id)
         .await
         .map_err(platform)?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::ResourceDeleted,
+        query.organization_id,
+        None,
+        serde_json::json!({ "resource": resource }),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -488,6 +526,7 @@ pub async fn admin_delete_resource(
     responses((status = 204, description = "Deleted"), (status = 404, description = "Not registered", body = ErrorResponse)))]
 pub async fn org_delete_resource(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Query(query): Query<ResourceQuery>,
 ) -> Result<StatusCode, ApiError> {
@@ -501,6 +540,16 @@ pub async fn org_delete_resource(
         .delete_resource(&resource, Some(user.org_id))
         .await
         .map_err(platform)?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::ResourceDeleted,
+        Some(user.org_id),
+        None,
+        serde_json::json!({ "resource": resource }),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -533,6 +582,7 @@ pub fn is_valid_slug(slug: &str) -> bool {
               (status = 400, description = "Invalid or taken", body = ErrorResponse)))]
 pub async fn put_organization_slug(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Json(document): Json<SlugDocument>,
 ) -> Result<Json<SlugDocument>, ApiError> {
@@ -555,6 +605,16 @@ pub async fn put_organization_slug(
         .set_organization_slug(user.org_id, slug.as_deref())
         .await
         .map_err(platform)?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::OrganizationUpdated,
+        Some(user.org_id),
+        None,
+        serde_json::json!({ "changes": ["slug"] }),
+    )
+    .await;
     Ok(Json(SlugDocument { slug }))
 }
 

@@ -267,6 +267,10 @@ pub struct AccessState {
     pub membership_suspended_at: Option<DateTime<Utc>>,
     /// The organization itself was suspended by a platform operator.
     pub organization_suspended_at: Option<DateTime<Utc>>,
+    /// Tokens and sessions of the organization from before this moment are
+    /// refused (a Keycloak realm's `notBefore`). It blocks nobody: signing
+    /// in again is enough.
+    pub tokens_not_before: Option<DateTime<Utc>>,
 }
 
 impl AccessState {
@@ -275,6 +279,15 @@ impl AccessState {
         self.user_disabled_at.is_some()
             || self.membership_suspended_at.is_some()
             || self.organization_suspended_at.is_some()
+    }
+
+    /// Whether a token or session from `issued_at` is older than the
+    /// organization accepts. In whole seconds, the resolution of `iat`: one
+    /// issued in the same second is accepted, as in Keycloak
+    /// (`TokenManager.java:1605`).
+    pub fn is_stale(&self, issued_at: DateTime<Utc>) -> bool {
+        self.tokens_not_before
+            .is_some_and(|not_before| issued_at.timestamp() < not_before.timestamp())
     }
 }
 
@@ -371,8 +384,18 @@ pub trait UserAdminStore: Send + Sync {
     /// organization.
     async fn set_organization_suspended(&self, org_id: Uuid, suspended: bool) -> Result<(), Error>;
 
+    /// Refuse the organization's tokens and sessions from before
+    /// `not_before`, or none for their age (`None`).
+    /// [`Error::NotFound`] when there is no such organization.
+    async fn set_tokens_not_before(
+        &self,
+        org_id: Uuid,
+        not_before: Option<DateTime<Utc>>,
+    ) -> Result<(), Error>;
+
     /// What blocks `user_id` in `org_id`, or — with `user_id == None`, for
-    /// an API key — only the organization's suspension. A missing user,
+    /// an API key — only the organization's suspension and not-before time.
+    /// A missing user,
     /// membership or organization reads as "not blocked" here; the host's
     /// session and membership checks already refuse those.
     async fn access_state(&self, user_id: Option<Uuid>, org_id: Uuid)

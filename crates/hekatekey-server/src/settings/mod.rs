@@ -21,13 +21,19 @@
 //! at most every [`SETTINGS_REFRESH`], and immediately after a write through
 //! this process; another instance picks a write up within that interval.
 //!
+//! A stored document may come from another version of the server: a field
+//! this one does not know is ignored with a warning, while a submitted
+//! document with one is refused.
+//!
 //! `docs/configuration.md` documents every field.
 
 mod cache;
+mod stored;
 mod types;
 mod validate;
 
 pub use cache::{EffectiveSettings, SettingsCache, SettingsSnapshot, SETTINGS_REFRESH};
+pub(crate) use stored::load_stored;
 pub use types::{
     DpopSettings, GlobalSettings, LockoutSettings, MfaSettings, OAuthRateLimitSettings,
     OAuthSettings, OrganizationSettings, PasswordPolicySettings, RateLimitSettings,
@@ -451,5 +457,90 @@ mod tests {
         assert_eq!(good.password_policy.max_length, 128);
         assert!(good.password_policy.block_common_passwords);
         assert!(good.password_policy.hibp_check_enabled);
+    }
+
+    #[test]
+    fn organization_signing_algorithms_are_validated_and_applied() {
+        use hekatekey_identity::signing_key::SigningAlgorithm;
+
+        let bad = parse_organization(&json!({
+            "signingAlgorithm": "HS256",
+            "responseSigningAlgorithm": "none"
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(bad.contains("signingAlgorithm"), "{bad}");
+        assert!(bad.contains("responseSigningAlgorithm"), "{bad}");
+        assert!(parse_organization(&json!({ "signingAlgorithm": "rs256" })).is_err());
+
+        let rsa_org = Uuid::now_v7();
+        let split_org = Uuid::now_v7();
+        let resp_only_org = Uuid::now_v7();
+        let default_org = Uuid::now_v7();
+        let snapshot = SettingsSnapshot::from_documents(
+            None,
+            &[
+                (rsa_org, json!({ "signingAlgorithm": "RS256" })),
+                (
+                    split_org,
+                    json!({ "signingAlgorithm": "ES256", "responseSigningAlgorithm": "PS256" }),
+                ),
+                (
+                    resp_only_org,
+                    json!({ "responseSigningAlgorithm": "ES256" }),
+                ),
+            ],
+        )
+        .unwrap();
+
+        // Global and other organizations keep ML-DSA-65.
+        assert_eq!(
+            snapshot.global().tokens.signing_algorithm,
+            SigningAlgorithm::MlDsa65
+        );
+        assert_eq!(
+            snapshot.for_org(default_org).tokens.signing_algorithm,
+            SigningAlgorithm::MlDsa65
+        );
+        assert_eq!(
+            snapshot
+                .for_org(default_org)
+                .tokens
+                .response_signing_algorithm,
+            SigningAlgorithm::MlDsa65
+        );
+        // Setting signingAlgorithm alone switches both access tokens and default responses.
+        assert_eq!(
+            snapshot.for_org(rsa_org).tokens.signing_algorithm,
+            SigningAlgorithm::Rs256
+        );
+        assert_eq!(
+            snapshot.for_org(rsa_org).tokens.response_signing_algorithm,
+            SigningAlgorithm::Rs256
+        );
+        // Both can be chosen independently.
+        assert_eq!(
+            snapshot.for_org(split_org).tokens.signing_algorithm,
+            SigningAlgorithm::Es256
+        );
+        assert_eq!(
+            snapshot
+                .for_org(split_org)
+                .tokens
+                .response_signing_algorithm,
+            SigningAlgorithm::Ps256
+        );
+        // Setting only responseSigningAlgorithm keeps global access-token signing.
+        assert_eq!(
+            snapshot.for_org(resp_only_org).tokens.signing_algorithm,
+            SigningAlgorithm::MlDsa65
+        );
+        assert_eq!(
+            snapshot
+                .for_org(resp_only_org)
+                .tokens
+                .response_signing_algorithm,
+            SigningAlgorithm::Es256
+        );
     }
 }

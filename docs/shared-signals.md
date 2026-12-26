@@ -44,8 +44,10 @@ The ones that matter most:
 |---|---|---|
 | `ssf.defaultSubjects` | `ALL` | `NONE` makes a stream carry nothing until the receiver adds subjects. |
 | `ssf.subjectFormat` | `iss_sub` | `email` for receivers that key accounts by email; `complex` to name the session and the organization too. |
-| `ssf.push.allowedPrivateHosts` | `[]` | A receiver on your own network (the push client refuses private and loopback addresses otherwise). |
-| `ssf.push.trustedCertificates` | `[]` | A receiver whose TLS certificate is issued by a private CA. |
+
+A receiver on your own network, or one whose certificate a private CA
+issued, is allowed in `hekatekey.toml`: see
+[Outbound connections](configuration.md#outbound-connections).
 
 The delivery worker runs inside every `hekatekey serve` process; several
 instances share the work safely. SETs are signed with the transmitter's own
@@ -247,7 +249,7 @@ Hekatekey its endpoint and the `authorization_header` to present.
 
 | Event type | Sent when | Organizations told |
 |---|---|---|
-| CAEP [`session-revoked`](https://openid.net/specs/openid-caep-1_0-final.html#section-3.1) | a user signs out or ends one of their sessions; an owner/admin ends a session or signs a member out; a member is suspended or removed; the password is changed (the other sessions) or reset (all); a platform operator disables the account; the organization is suspended (subject: the organization); a refresh token is reused (the grant is revoked, `initiating_entity: policy`) or revoked by its application (RFC 7009); an access token is revoked together with tokens exchanged from it (a delegation ended); switching organization ends the previous session; a new sign-in at the authorization endpoint (e.g. `prompt=login`) replaces the browser's session; SCIM deactivates, deletes or sets the password of a member; an agent's kill switch or the deletion of its client (subject: the agent) | the session's (or the member's, or the agent's) organization; every organization of the account when it is account-wide |
+| CAEP [`session-revoked`](https://openid.net/specs/openid-caep-1_0-final.html#section-3.1) | a user signs out or ends one of their sessions; an owner/admin ends a session or signs a member out; a member is suspended, removed or leaves; the password is changed (the other sessions) or reset (all); a platform operator disables the account; the organization is suspended, or a realm administrator signs everyone out (subject: the organization); a refresh token is reused (the grant is revoked, `initiating_entity: policy`) or revoked by its application (RFC 7009); an access token is revoked together with tokens exchanged from it (a delegation ended); switching organization ends the previous session; a new sign-in at the authorization endpoint (e.g. `prompt=login`) replaces the browser's session; SCIM deactivates, deletes or sets the password of a member; an agent's kill switch or the deletion of its client (subject: the agent) | the session's (or the member's, or the agent's) organization; every organization of the account when it is account-wide |
 | CAEP [`session-established`](https://openid.net/specs/openid-caep-1_0-final.html#section-3.6) | sign-in (with `amr` `["pwd"]`, or `["pwd", "otp", "mfa"]` after a TOTP code; also with a passkey, on a device, through an identity provider or CIBA), also on the hosted pages of the authorization endpoint; sign-up, accepting an invitation | the session's organization |
 | CAEP [`credential-change`](https://openid.net/specs/openid-caep-1_0-final.html#section-3.3) | password changed, reset or set through SCIM (`password`, `update`); authenticator app enrolled (`app`, `create`) or removed (`app`, `delete`); a passkey added or removed | every organization of the account |
 | CAEP [`assurance-level-change`](https://openid.net/specs/openid-caep-1_0-final.html#section-3.4) | authenticator app enrolled (`NIST-AAL` `nist-aal1` → `nist-aal2`, `increase`) or removed (`decrease`) | every organization of the account |
@@ -321,9 +323,11 @@ backlog from before.
 - A receiver only ever gets events about its own organization, and only on
   its own streams; stream ids cannot be probed (404, never 403).
 - The push client verifies the receiver's TLS certificate (no setting turns
-  that off), follows no redirects, uses no proxy, and never connects to a
-  private, loopback, link-local or metadata address unless the operator
-  named that host in `ssf.push.allowedPrivateHosts`.
+  that off), follows no redirects, and never connects to a private, loopback,
+  link-local or metadata address the operator did not allow in
+  `[outbound]` (see
+  [Outbound connections](configuration.md#outbound-connections), also for
+  what a proxy changes).
 - The push `authorization_header` is sealed at rest under the
   key-encryption key and never returned by the API or logged.
 - No SET carries a credential: sessions are named by their public

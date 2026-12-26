@@ -1,11 +1,12 @@
 use super::*;
+use hekatekey_identity::oauth_client::{client_subject_uuid, GRANT_CLIENT_CREDENTIALS};
 
 // ── the service ──────────────────────────────────────────────────────────
 
 #[derive(Default)]
 pub(super) struct KeyCache {
     signers: std::collections::HashMap<SigningAlgorithm, (Arc<dyn TokenSigner>, Instant)>,
-    jwks: Option<(Arc<Jwks>, Instant)>,
+    jwks: Option<(Arc<Jwks>, usize, Instant)>,
     last_forced_refresh: Option<Instant>,
 }
 
@@ -154,28 +155,6 @@ impl TokenService {
         open_private_key(self.keks()?.as_ref(), label, sealed)
     }
 
-    /// Active signing key's `(kid, created_at, pkcs8_der)` for `alg` (used by
-    /// SAML 2.0 XMLDSig and self-signed X.509 metadata generation), bootstrapping
-    /// the key on demand. Fails while sealed.
-    pub(crate) async fn saml_signing_material(
-        &self,
-        alg: SigningAlgorithm,
-    ) -> Result<(String, DateTime<Utc>, zeroize::Zeroizing<Vec<u8>>), Error> {
-        let keks = self.keks()?;
-        let (key, sealed) = match self.keys.active_key_material(alg).await? {
-            Some(material) => material,
-            None => {
-                let candidate = keks.current_key_generate(alg)?;
-                self.keys.ensure_active(candidate).await?;
-                self.keys.active_key_material(alg).await?.ok_or_else(|| {
-                    Error::Internal("no active signing key after bootstrap".to_string())
-                })?
-            }
-        };
-        let pkcs8 = open_private_key(&keks, &key.kid, &sealed)?;
-        Ok((key.kid, key.created_at, pkcs8))
-    }
-
     /// The signer for new tokens under `alg`, bootstrapping that
     /// algorithm's first key on a fresh deployment. Fails while sealed.
     pub(crate) async fn signer(
@@ -208,7 +187,7 @@ impl TokenService {
         if cache
             .jwks
             .as_ref()
-            .is_some_and(|(jwks, _)| jwks.find(&key.kid).is_none())
+            .is_some_and(|(jwks, _, _)| jwks.find(&key.kid).is_none())
         {
             cache.jwks = None;
         }
@@ -217,27 +196,39 @@ impl TokenService {
 
     /// The published key set.
     pub async fn jwks(&self) -> Result<Arc<Jwks>, Error> {
+        self.load_jwks(false).await.map(|(jwks, _)| jwks)
+    }
+
+    /// The published key set together with how many leading entries are
+    /// `Active` (the rest are `Next` or `Retiring`).
+    pub(crate) async fn jwks_with_active_count(&self) -> Result<(Arc<Jwks>, usize), Error> {
         self.load_jwks(false).await
     }
 
-    async fn load_jwks(&self, force: bool) -> Result<Arc<Jwks>, Error> {
+    async fn load_jwks(&self, force: bool) -> Result<(Arc<Jwks>, usize), Error> {
         {
             let mut cache = self.cache.lock().expect("key cache lock");
-            if let Some((jwks, loaded)) = &cache.jwks {
+            if let Some((jwks, active_count, loaded)) = &cache.jwks {
                 let throttled = cache
                     .last_forced_refresh
                     .is_some_and(|at| at.elapsed().as_secs() < FORCED_REFRESH_MIN_INTERVAL_SECONDS);
                 if fresh(*loaded) && (!force || throttled) {
-                    return Ok(jwks.clone());
+                    return Ok((jwks.clone(), *active_count));
                 }
             }
             if force {
                 cache.last_forced_refresh = Some(Instant::now());
             }
         }
-        let jwks = Arc::new(publishable_jwks(&self.keys.list_keys().await?, Utc::now()));
-        self.cache.lock().expect("key cache lock").jwks = Some((jwks.clone(), Instant::now()));
-        Ok(jwks)
+        let keys = self.keys.list_keys().await?;
+        let active_count = keys
+            .iter()
+            .filter(|key| key.state == hekatekey_identity::signing_key::SigningKeyState::Active)
+            .count();
+        let jwks = Arc::new(publishable_jwks(&keys, Utc::now()));
+        self.cache.lock().expect("key cache lock").jwks =
+            Some((jwks.clone(), active_count, Instant::now()));
+        Ok((jwks, active_count))
     }
 
     /// Offline verification against this deployment's own key set,
@@ -249,13 +240,14 @@ impl TokenService {
         token: &str,
     ) -> Result<AccessTokenClaims, TokenVerifyError> {
         let jwks = self.jwks().await?;
-        match verify_access_token(token, &jwks, &config.verify_options()) {
+        let claims = match verify_access_token(token, &jwks, &config.verify_options()) {
             Err(TokenError::UnknownKey(_)) => {
-                let jwks = self.load_jwks(true).await?;
-                Ok(verify_access_token(token, &jwks, &config.verify_options())?)
+                let (jwks, _) = self.load_jwks(true).await?;
+                verify_access_token(token, &jwks, &config.verify_options())?
             }
-            other => Ok(other?),
-        }
+            other => other?,
+        };
+        with_hekatekey_client_id(claims).await
     }
 
     /// Mint a token for `grant`, signed under `alg`, with the claims of
@@ -277,9 +269,17 @@ impl TokenService {
             claims.aud = audience;
         }
         if let Some(realm) = crate::keycloak::current() {
+            claims.extra.extend(extras.realm_claims);
             crate::keycloak::claims::enrich_access_token(&realm, &mut claims).await?;
         }
-        let token = mint_access_token(signer.as_ref(), &claims).await?;
+        // The token names the client as the client knows itself; the claims
+        // returned keep Hekatekey's id, as `verify` gives them back.
+        let client_id = crate::keycloak::client_ids::claim(&claims.client_id).await?;
+        let signed = AccessTokenClaims {
+            client_id,
+            ..claims.clone()
+        };
+        let token = mint_access_token(signer.as_ref(), &signed).await?;
         Ok((token, claims))
     }
 
@@ -332,7 +332,7 @@ impl TokenService {
             let mut options = config.verify_options();
             options.audience = audience;
             if let Ok(claims) = verify_access_token(token, &jwks, &options) {
-                return Ok(claims);
+                return with_hekatekey_client_id(claims).await;
             }
         }
         Err(TokenVerifyError::Token(TokenError::WrongAudience))
@@ -341,6 +341,17 @@ impl TokenService {
     pub(crate) fn refresh_store(&self) -> &dyn RefreshTokenStorage {
         self.refresh.as_ref()
     }
+}
+
+/// The claims of a verified token with `client_id` as Hekatekey's own id (a
+/// token of a Keycloak realm carries the `clientId`).
+async fn with_hekatekey_client_id(
+    mut claims: AccessTokenClaims,
+) -> Result<AccessTokenClaims, TokenVerifyError> {
+    claims.client_id = crate::keycloak::client_ids::from_claim(&claims.client_id)
+        .await?
+        .ok_or(TokenError::UnknownClient)?;
+    Ok(claims)
 }
 
 /// Key generation through the ring's current key-encryption key.
@@ -495,7 +506,7 @@ pub(super) fn sealed() -> ApiError {
 
 /// The global configuration, 404 when tokens are not configured. Works
 /// while sealed.
-pub(super) async fn configured(auth: &HekatekeyState) -> Result<TokenConfig, ApiError> {
+pub(crate) async fn configured(auth: &HekatekeyState) -> Result<TokenConfig, ApiError> {
     token_config(auth, None).await?.ok_or_else(not_configured)
 }
 
@@ -559,7 +570,43 @@ pub(crate) async fn principal_from_presented_token(
     certificate: &PresentedCertificate,
 ) -> Result<ResolvedToken, ApiError> {
     let resolved = resolve_access_token(auth, token, AudienceRule::Default).await?;
-    let claims = &resolved.claims;
+    check_binding(auth, &resolved.claims, token, dpop, certificate).await?;
+    Ok(resolved)
+}
+
+/// [`principal_from_presented_token`] for a client's own token issued under
+/// `realm` (`{issuer}/realms/{realm}`) and presented outside it: at the
+/// Keycloak Admin API, whose clients get their token from their realm. A
+/// user's token stays inside the realm that issued it.
+pub(crate) async fn client_from_realm_token(
+    auth: &HekatekeyState,
+    realm: crate::keycloak::Realm,
+    token: &str,
+    dpop: Option<(&str, &str, &HeaderMap)>,
+    certificate: &PresentedCertificate,
+) -> Result<ResolvedToken, ApiError> {
+    let org_id = realm.org_id;
+    let resolved = crate::keycloak::scoped(
+        realm,
+        resolve_access_token(auth, token, AudienceRule::Default),
+    )
+    .await?;
+    if resolved.claims.kind != TokenSubjectKind::Client || resolved.claims.org_id != org_id {
+        return Err(ApiError::invalid_token());
+    }
+    check_binding(auth, &resolved.claims, token, dpop, certificate).await?;
+    Ok(resolved)
+}
+
+/// The proof of possession a bound token needs (the TLS client certificate
+/// or the DPoP key it names), and that an unbound one came with none.
+async fn check_binding(
+    auth: &HekatekeyState,
+    claims: &AccessTokenClaims,
+    token: &str,
+    dpop: Option<(&str, &str, &HeaderMap)>,
+    certificate: &PresentedCertificate,
+) -> Result<(), ApiError> {
     if let Some(x5t) = claims.bound_x5t() {
         if !certificate
             .thumbprint()
@@ -581,7 +628,7 @@ pub(crate) async fn principal_from_presented_token(
                 "this access token is DPoP-bound: present it with the DPoP scheme and a proof",
             ));
         }
-        return Ok(resolved);
+        return Ok(());
     };
     let Some(bound) = bound else {
         return Err(ApiError::dpop_challenge(
@@ -617,8 +664,7 @@ pub(crate) async fn principal_from_presented_token(
             "invalid_token",
             "the DPoP proof is not signed by the key this token is bound to",
         )
-    })?;
-    Ok(resolved)
+    })
 }
 
 /// For a user token issued to an OAuth client rather than to the user's own
@@ -680,13 +726,20 @@ pub(crate) async fn resolve_access_token(
     };
     let (principal, family) = live_principal(auth, &claims).await?;
     // Disabled accounts, suspended memberships and suspended organizations
-    // stop their tokens at once, as they stop sessions and API keys. A
-    // user principal is only ever resolved through
-    // `member_in_good_standing`, which has just checked all three.
+    // stop their tokens at once, as they stop sessions and API keys, and an
+    // organization can refuse its tokens by age. A user principal is only
+    // ever resolved through `member_standing`, which has just checked all
+    // four.
     match &principal {
         Principal::User { .. } => {}
         Principal::ApiKey { .. } | Principal::Agent { .. } => {
-            if super::super::admin_routes::access_blocked(auth, None, principal.org_id()).await? {
+            let access = auth
+                .storage
+                .admin
+                .access_state(None, principal.org_id())
+                .await
+                .map_err(|e| internal_error("checking account access", e))?;
+            if access.is_blocked() || access.is_stale(issued_at(claims.iat)) {
                 return Err(ApiError::invalid_token());
             }
         }
@@ -698,23 +751,55 @@ pub(crate) async fn resolve_access_token(
     })
 }
 
-/// `user_id`'s role in `org_id` when they are an active, unsuspended member
-/// of an unsuspended organization with an enabled account; `None`
-/// otherwise.
-pub(crate) async fn member_in_good_standing(
+/// The moment an `iat` names. One no clock can name is older than any.
+pub(crate) fn issued_at(iat: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(iat, 0).unwrap_or(DateTime::<Utc>::MIN_UTC)
+}
+
+/// Whether a user may act in an organization, and with tokens from when.
+pub(crate) struct Standing {
+    /// Their role, when they are an active, unsuspended member of an
+    /// unsuspended organization with an enabled account.
+    pub(crate) role: Option<Role>,
+    access: AccessState,
+}
+
+impl Standing {
+    /// Whether the organization refuses tokens from `issued_at`.
+    pub(crate) fn is_stale(&self, issued_at: DateTime<Utc>) -> bool {
+        self.access.is_stale(issued_at)
+    }
+
+    /// The role a token from `issued_at` still speaks with.
+    pub(crate) fn role_for_token(&self, issued_at: DateTime<Utc>) -> Option<Role> {
+        self.role.filter(|_| !self.is_stale(issued_at))
+    }
+}
+
+pub(crate) async fn member_standing(
     auth: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
-) -> Result<Option<Role>, ApiError> {
+) -> Result<Standing, ApiError> {
     let (membership, access) = auth
         .storage
         .admin
         .member_standing(org_id, user_id)
         .await
         .map_err(|e| internal_error("checking account access", e))?;
-    Ok(membership
+    let role = membership
         .filter(|membership| membership.status == MemberStatus::Active && !access.is_blocked())
-        .map(|membership| membership.role))
+        .map(|membership| membership.role);
+    Ok(Standing { role, access })
+}
+
+/// [`Standing::role`], for a caller that holds no token of the user's.
+pub(crate) async fn member_in_good_standing(
+    auth: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<Role>, ApiError> {
+    Ok(member_standing(auth, org_id, user_id).await?.role)
 }
 
 /// Agent `agent_id` of `org_id`, when it is active and its sponsor is a
@@ -789,8 +874,9 @@ pub(super) async fn live_principal(
                 // Every user token belongs to a grant.
                 None => return Err(ApiError::invalid_token()),
             };
-            let role = member_in_good_standing(auth, org_id, subject)
+            let role = member_standing(auth, org_id, subject)
                 .await?
+                .role_for_token(issued_at(claims.iat))
                 .ok_or_else(ApiError::invalid_token)?;
             // The role as of now, not as of issue: a demotion applies to
             // live tokens immediately on this server, and the scopes are
@@ -813,8 +899,8 @@ pub(super) async fn live_principal(
             if hekatekey_identity::oauth_client::looks_like_client_id(&claims.client_id) =>
         {
             // A client-credentials token of an OAuth client: the client
-            // must still exist in the token's organization, and never
-            // holds more than it is registered for.
+            // must still exist in the token's organization, enabled and with
+            // the grant, and never holds more than it is registered for.
             let client = match auth
                 .oauth
                 .store
@@ -825,7 +911,24 @@ pub(super) async fn live_principal(
                 Err(e) if e.is_not_found() => return Err(ApiError::invalid_token()),
                 Err(e) => return Err(internal_error("token client lookup", e)),
             };
-            if subject != crate::clients::client_subject_uuid(&client.client_id) {
+            if !client.enabled || !client.allows_grant(GRANT_CLIENT_CREDENTIALS) {
+                return Err(ApiError::invalid_token());
+            }
+            let expected = match auth.storage.keycloak.as_deref() {
+                None => client_subject_uuid(&client.client_id),
+                // Disabling the service account ends its tokens at once,
+                // and one made anew is not the one an older token is of.
+                Some(store) => {
+                    store
+                        .client_service_account(&client.client_id)
+                        .await
+                        .map_err(|e| internal_error("reading a service account", e))?
+                        .filter(|a| a.enabled && a.created_at.timestamp() <= claims.iat)
+                        .ok_or_else(ApiError::invalid_token)?
+                        .user_id
+                }
+            };
+            if subject != expected {
                 return Err(ApiError::invalid_token());
             }
             Ok((

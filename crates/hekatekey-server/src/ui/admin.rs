@@ -12,6 +12,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::storage::{SettingsScope, UiAsset, UiVersion};
 use serde::{Deserialize, Serialize};
@@ -23,8 +24,11 @@ use super::css::validate_custom_css;
 use super::render::{render_page, scope_key, theme_for};
 use super::templates::{self, overridable_template, Overrides, Page};
 use super::theme::ThemeSettings;
+use crate::auth::login_hardening::{record_action, ClientContext};
 use crate::auth::{CurrentUser, HekatekeyState};
-use crate::settings::{parse_global, parse_organization};
+use crate::settings::{
+    load_stored, parse_global, parse_organization, GlobalSettings, OrganizationSettings,
+};
 use crate::{internal_error, ApiError, ErrorResponse};
 
 /// Resolve the `{scope}` path segment and check the caller may manage it.
@@ -183,6 +187,7 @@ pub async fn overview(
               (status = 400, description = "Invalid theme", body = ErrorResponse)))]
 pub async fn put_theme(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(scope): Path<String>,
     Json(theme): Json<serde_json::Value>,
@@ -193,12 +198,20 @@ pub async fn put_theme(
         Some(org) => SettingsScope::Organization(org),
         None => SettingsScope::Global,
     };
-    let mut document = store
+    let stored = store
         .get(settings_scope)
         .await
         .map_err(storage)?
         .map(|row| row.document)
         .unwrap_or_else(|| serde_json::json!({}));
+    // Only the theme was submitted: what else is stored is read as such.
+    let mut document = match org {
+        Some(_) => load_stored::<OrganizationSettings>(&stored)
+            .and_then(|(settings, _)| serde_json::to_value(settings)),
+        None => load_stored::<GlobalSettings>(&stored)
+            .and_then(|(settings, _)| serde_json::to_value(settings)),
+    }
+    .map_err(|e| internal_error("the stored settings do not parse", e))?;
     document["theme"] = theme;
     let validated = match org {
         Some(_) => parse_organization(&document).and_then(|parsed| {
@@ -214,6 +227,16 @@ pub async fn put_theme(
         .await
         .map_err(storage)?;
     state.reload_settings().await?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::AppearanceUpdated,
+        org,
+        None,
+        serde_json::json!({ "part": "theme", "action": "updated" }),
+    )
+    .await;
     Ok(Json(theme_for(&state, org).await))
 }
 
@@ -254,6 +277,7 @@ pub async fn get_css(
               (status = 400, description = "Refused by the validator", body = ErrorResponse)))]
 pub async fn put_css(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(scope): Path<String>,
     css: String,
@@ -266,6 +290,16 @@ pub async fn put_css(
         .put_stylesheet(&scope_key(org), &css, Some(user.user_id))
         .await
         .map_err(storage)?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::AppearanceUpdated,
+        org,
+        None,
+        serde_json::json!({ "part": "stylesheet", "action": "updated", "version": version.version }),
+    )
+    .await;
     Ok(Json(version_view(&version)))
 }
 
@@ -275,6 +309,7 @@ pub async fn put_css(
     responses((status = 204, description = "Back to no custom stylesheet")))]
 pub async fn reset_css(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(scope): Path<String>,
 ) -> Result<StatusCode, ApiError> {
@@ -285,6 +320,16 @@ pub async fn reset_css(
         .activate_stylesheet(&scope_key(org), None)
         .await
         .map_err(storage)?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::AppearanceUpdated,
+        org,
+        None,
+        serde_json::json!({ "part": "stylesheet", "action": "reset" }),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -314,6 +359,7 @@ pub async fn css_versions(
     responses((status = 204, description = "Restored"), (status = 404, description = "No such version", body = ErrorResponse)))]
 pub async fn restore_css(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path((scope, version)): Path<(String, i32)>,
 ) -> Result<StatusCode, ApiError> {
@@ -336,6 +382,16 @@ pub async fn restore_css(
         .activate_stylesheet(&key, Some(version))
         .await
         .map_err(storage)?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::AppearanceUpdated,
+        org,
+        None,
+        serde_json::json!({ "part": "stylesheet", "action": "restored", "version": version }),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -402,6 +458,7 @@ pub struct TemplateRejection {
               (status = 400, description = "Refused", body = TemplateRejection)))]
 pub async fn put_template(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path((scope, name)): Path<(String, String)>,
     source: String,
@@ -425,6 +482,16 @@ pub async fn put_template(
         .put_template(&scope_key(org), &name, &source, Some(user.user_id))
         .await
         .map_err(storage)?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::AppearanceUpdated,
+        org,
+        None,
+        serde_json::json!({ "part": name, "action": "updated", "version": version.version }),
+    )
+    .await;
     Ok(Json(version_view(&version)).into_response())
 }
 
@@ -474,6 +541,7 @@ pub async fn get_template(
     responses((status = 204, description = "Back to the layer below")))]
 pub async fn reset_template(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path((scope, name)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
@@ -485,6 +553,16 @@ pub async fn reset_template(
         .activate_template(&scope_key(org), &name, None)
         .await
         .map_err(storage)?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::AppearanceUpdated,
+        org,
+        None,
+        serde_json::json!({ "part": name, "action": "reset" }),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -518,6 +596,7 @@ pub async fn template_versions(
     responses((status = 204, description = "Restored"), (status = 400, description = "No longer valid", body = TemplateRejection)))]
 pub async fn restore_template(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path((scope, name, version)): Path<(String, String, i32)>,
 ) -> Result<Response, ApiError> {
@@ -550,6 +629,16 @@ pub async fn restore_template(
         .activate_template(&key, &name, Some(version))
         .await
         .map_err(storage)?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::AppearanceUpdated,
+        org,
+        None,
+        serde_json::json!({ "part": name, "action": "restored", "version": version }),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -603,6 +692,7 @@ pub struct AssetQuery {
               (status = 400, description = "Refused", body = ErrorResponse)))]
 pub async fn upload_asset(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(scope): Path<String>,
     Query(query): Query<AssetQuery>,
@@ -628,6 +718,16 @@ pub async fn upload_asset(
         )
         .await
         .map_err(storage)?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::AppearanceUpdated,
+        org,
+        None,
+        serde_json::json!({ "part": "asset", "action": "created", "assetId": asset.asset_id }),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(asset_view(asset))))
 }
 
@@ -657,6 +757,7 @@ pub async fn list_assets(
     responses((status = 204, description = "Deleted"), (status = 404, description = "No such asset", body = ErrorResponse)))]
 pub async fn delete_asset(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path((scope, asset_id)): Path<(String, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
@@ -667,5 +768,15 @@ pub async fn delete_asset(
         .delete_asset(&scope_key(org), asset_id)
         .await
         .map_err(storage)?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::AppearanceUpdated,
+        org,
+        None,
+        serde_json::json!({ "part": "asset", "action": "deleted", "assetId": asset_id }),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }

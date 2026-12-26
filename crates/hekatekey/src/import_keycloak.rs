@@ -113,6 +113,7 @@ fn print_summary(summary: &ImportSummary) {
         summary.passwords_imported, summary.passwords_kept
     );
     println!("  TOTP: {} imported", summary.totp_imported);
+    println!("  service accounts: {}", summary.service_accounts);
     println!("  groups: {}, roles: {}", summary.groups, summary.roles);
     if summary.dry_run {
         println!("Dry run: nothing was written.");
@@ -136,9 +137,10 @@ pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, Strin
     };
     let plan = plan_import(&export, &options, &mut generate_secret);
 
-    let (_, config) = crate::config::load(args.database.config.as_deref())?;
+    let (config_path, config) = crate::config::load(args.database.config.as_deref())?;
     let url = database_url(args.database.database_url.as_deref(), &config)?;
-    let storage = backend::open(&url, 2).await?;
+    let outbound = config.outbound.build(config_path.as_deref())?;
+    let storage = backend::open(&url, 2, &outbound).await?;
     let Some(importer) = storage.keycloak_importer.clone() else {
         return Err("this storage backend cannot import a Keycloak realm".to_string());
     };

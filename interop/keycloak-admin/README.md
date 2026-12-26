@@ -50,6 +50,13 @@ with the `realm-admin` scope, need no setting.
   may delete it. A member or viewer gets 403.
 - An API key needs the `realm-admin` scope and reaches only its own
   organization.
+- A client's service account, or a member, with roles of the realm's
+  `realm-management` client does what those roles allow and no more:
+  `view-users` reads users, `manage-clients` writes clients, `realm-admin`
+  manages the whole realm but cannot delete it. Get the token from the realm with
+  `client_credentials`; a member uses their own session. They cannot grant a
+  role they do not hold, directly or through a group or a composite, nor
+  change a user or client that holds more than they do.
 - Another organization's realm, and `master`, answer 404 to anyone who is
   not an operator. Agents get 403.
 
@@ -90,7 +97,7 @@ Hekatekey's real ones: 600 s access tokens, refresh families that rotate
   as OAuth 2.1 removes them), `bearerOnly` and disabled clients (501),
   required actions other than `UPDATE_PASSWORD` in
   `execute-actions-email`, `send-verify-email` and temporary passwords
-  (501), service-account role mappings, and moving a group by id (501).
+  (501), and moving a group by id (501).
 - Keycloak 26 drops user attributes the user profile does not declare.
   Hekatekey keeps them.
 - Realm fields Hekatekey has no model for (themes, SMTP, registration
@@ -103,6 +110,8 @@ Hekatekey's real ones: 600 s access tokens, refresh families that rotate
   token side and their protocol mappers are not there yet. The user
   profile is stored, not enforced. Keys have no `publicKey` or
   `certificate` (the JWKS has the keys).
-- `defaultSignatureAlgorithm` is not in the realm representation (the
-  provider reads anything but its own default as drift). The algorithm is
-  in the discovery document and the JWKS.
+- `defaultSignatureAlgorithm` accepts `ML-DSA-65`, `ML-DSA-87`, `ES256`,
+  `RS256` and `PS256` per realm (platform operators only) and switches that
+  realm's signing algorithm without affecting other realms. It is omitted from
+  the realm representation while unset so Terraform sees no drift when
+  `default_signature_algorithm` is omitted.
