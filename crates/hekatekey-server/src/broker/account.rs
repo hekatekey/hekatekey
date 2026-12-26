@@ -110,7 +110,7 @@ impl Voucher<'_> {
         let subject = &identity.subject;
         if let Some(former) = &identity.former_subject {
             let links = self.links(state);
-            let renamed = links.rename_subject(self.provider.id, former, subject);
+            let renamed = links.rename_subject(self.provider, former, subject);
             let renamed = renamed
                 .await
                 .map_err(|e| internal_error("renaming a federated identity", e))?;
@@ -170,7 +170,7 @@ impl Voucher<'_> {
     }
 }
 
-fn provider_changed() -> Refusal {
+pub(super) fn provider_changed() -> Refusal {
     refuse(
         "provider_changed",
         StatusCode::CONFLICT,
@@ -286,6 +286,22 @@ async fn remove_provisioned(
     }
 }
 
+/// [`remove_provisioned`] once the account is in the audit log.
+pub(super) async fn undo_provisioned(
+    state: &HekatekeyState,
+    ctx: &ClientContext,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), ApiError> {
+    let undone = remove_provisioned(state, org_id, user_id).await;
+    undone.map_err(|e| internal_error("removing a provisioned user", e))?;
+    let event = ctx.event(AuditEventType::MemberRemoved).org(org_id);
+    let event = event.target_user(user_id);
+    let event = event.metadata(json!({ "reason": "sign_in_not_completed" }));
+    login_hardening::record(state, event).await;
+    Ok(())
+}
+
 /// Find the account of `identity`, or link or create one as the provider's
 /// policy allows, and check that it may sign in.
 pub(crate) async fn resolve(
@@ -390,8 +406,21 @@ pub(crate) async fn resolve(
         let user_id = resolved.user_id;
         voucher.record(state, ctx, event, user_id, json!({})).await;
     }
-    if !is_active_member(state, org_id, resolved.user_id).await
-        || crate::auth::admin_routes::access_blocked(state, Some(resolved.user_id), org_id).await?
+    let allowed = may_sign_in(state, ctx, org_id, resolved.user_id).await;
+    if allowed.is_err() && resolved.provisioned {
+        undo_provisioned(state, ctx, org_id, resolved.user_id).await?;
+    }
+    allowed.map(|()| resolved)
+}
+
+async fn may_sign_in(
+    state: &HekatekeyState,
+    ctx: &ClientContext,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), Refusal> {
+    if !is_active_member(state, org_id, user_id).await
+        || crate::auth::admin_routes::access_blocked(state, Some(user_id), org_id).await?
     {
         return Err(refuse(
             "account_blocked",
@@ -400,14 +429,14 @@ pub(crate) async fn resolve(
         ));
     }
     // `IdentityBrokerService.validateUser`: a lockout holds here too.
-    if login_hardening::is_locked_at(state, resolved.user_id, org_id, ctx).await? {
+    if login_hardening::is_locked_at(state, user_id, org_id, ctx).await? {
         return Err(refuse(
             "locked",
             StatusCode::FORBIDDEN,
             "this account cannot sign in to this organization now",
         ));
     }
-    Ok(resolved)
+    Ok(())
 }
 
 /// Whether a sign-in through `org_id`'s provider can continue `interaction`:

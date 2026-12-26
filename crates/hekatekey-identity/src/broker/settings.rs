@@ -278,6 +278,27 @@ impl ProviderSettings {
                 return Err(refuse(field, format!("means nothing to a {name} provider")));
             }
         }
+        let claims = &self.claims;
+        for (field, text) in [
+            ("team_id", &self.team_id),
+            ("key_id", &self.key_id),
+            ("tenant_id", &self.tenant_id),
+            ("hosted_domain", &self.hosted_domain),
+            ("base_url", &self.base_url),
+            ("api_url", &self.api_url),
+            ("request_key", &self.request_key),
+            ("profile_fields", &self.profile_fields),
+            ("claims", &claims.subject),
+            ("claims", &claims.username),
+            ("claims", &claims.name),
+            ("claims", &claims.given_name),
+            ("claims", &claims.family_name),
+            ("claims", &claims.email),
+        ] {
+            if text.as_ref().is_some_and(|t| t.len() > MAX_SETTING_LEN) {
+                return Err(refuse(field, "is too long"));
+            }
+        }
         if preset == P::StackOverflow && self.request_key.is_none() {
             return Err(refuse("request_key", "is required for Stack Overflow"));
         }
@@ -551,6 +572,47 @@ mod tests {
             ),
         ] {
             assert_eq!(settings(given).validate(preset), Ok(()));
+        }
+    }
+
+    #[test]
+    fn every_text_has_a_longest() {
+        use ProviderPreset as P;
+        let claims = |name: &str, value: &str| json!({ "claims": { name: value } });
+        type Given = fn(&str) -> Value;
+        let texts: [(P, Given); 6] = [
+            (P::Apple, |t| json!({"teamId": t, "keyId": "k"})),
+            (P::Apple, |t| json!({"teamId": "t", "keyId": t})),
+            (P::StackOverflow, |t| json!({ "requestKey": t })),
+            (P::Facebook, |t| json!({ "profileFields": t })),
+            (
+                P::Google,
+                |t| json!({"hostedDomain": format!("{t}, a.com")}),
+            ),
+            (
+                P::Github,
+                |t| json!({"baseUrl": format!("https://a.com/{t}")}),
+            ),
+        ];
+        let long = "a".repeat(MAX_SETTING_LEN + 1);
+        for (preset, given) in texts {
+            let refused = settings(given(&long)).validate(preset);
+            let Err(BrokerError::InvalidConfig { reason, .. }) = refused else {
+                panic!("{preset}: {refused:?}");
+            };
+            assert_eq!(reason, "is too long", "{preset}");
+        }
+        for name in [
+            "subject",
+            "username",
+            "name",
+            "givenName",
+            "familyName",
+            "email",
+        ] {
+            let validate = |value: &str| settings(claims(name, value)).validate(P::GenericOauth2);
+            assert!(validate(&long).is_err(), "{name}");
+            assert_eq!(validate(&long[1..]), Ok(()), "{name}");
         }
     }
 

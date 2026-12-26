@@ -1148,6 +1148,20 @@ async fn a_narrow_role_does_not_lead_to_the_rest() {
     let made = acme.post(instances, provider("corp", scopes)).await;
     assert_eq!(made.status, 201, "{}", made.text);
 
+    // It lets nobody new in.
+    let closed = |more: Value| {
+        let mut closed = provider("closed", json!({}));
+        closed["linkOnly"] = json!(true);
+        closed["enabled"] = json!(false);
+        for (key, value) in more.as_object().unwrap() {
+            closed[key] = value.clone();
+        }
+        closed
+    };
+    let made = acme.post(instances, closed(json!({}))).await;
+    assert_eq!(made.status, 201, "{}", made.text);
+    let shut = format!("{instances}/closed");
+
     let corp = format!("{instances}/corp");
     let (idp, _) = acme.signed_in("idp", &["manage-identity-providers"]).await;
     let masked = json!({ "clientSecret": "**********" });
@@ -1205,6 +1219,18 @@ async fn a_narrow_role_does_not_lead_to_the_rest() {
             .await,
         ),
         (
+            "let anyone in",
+            idp.put(&shut, closed(json!({ "linkOnly": false }))).await,
+        ),
+        (
+            "let anyone in by leaving it out",
+            idp.put(&shut, closed(json!({ "linkOnly": null }))).await,
+        ),
+        (
+            "turn it on",
+            idp.put(&shut, closed(json!({ "enabled": true }))).await,
+        ),
+        (
             "move the keys",
             idp.put(
                 &corp,
@@ -1225,6 +1251,10 @@ async fn a_narrow_role_does_not_lead_to_the_rest() {
     assert_eq!(idp.get(&corp).await.body["displayName"], "Corporate");
 
     // Less is not more.
+    let open = closed(json!({ "linkOnly": false, "enabled": true }));
+    assert_eq!(acme.put(&shut, open).await.status, 204);
+    let fewer = idp.put(&shut, closed(json!({}))).await;
+    assert_eq!(fewer.status, 204, "{}", fewer.text);
     let fewer = json!({ "clientSecret": "**********", "defaultScope": "openid email" });
     let fewer = idp.put(&corp, provider("corp", fewer)).await;
     assert_eq!(fewer.status, 204, "{}", fewer.text);

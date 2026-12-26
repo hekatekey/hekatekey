@@ -1118,6 +1118,22 @@ async fn groups_and_roles_come_from_the_directory_but_no_administration() {
             ],
         )
         .await;
+    // The built-in clients' roles are not a directory's.
+    let clients = world.get("/clients?clientId=broker").await;
+    let broker = clients[0]["id"].as_str().unwrap().to_string();
+    world
+        .mapper(
+            &directory,
+            "role-ldap-mapper",
+            &[
+                ("roles.dn", GROUPS),
+                ("mode", "READ_ONLY"),
+                ("roles.ldap.filter", "(cn=seller)"),
+                ("use.realm.roles.mapping", "false"),
+                ("client.id", "broker"),
+            ],
+        )
+        .await;
     world
         .mapper(
             &directory,
@@ -1142,6 +1158,9 @@ async fn groups_and_roles_come_from_the_directory_but_no_administration() {
     assert!(names.contains(&"seller"), "{mappings}");
     assert!(!names.contains(&"owner"), "{mappings}");
     assert!(!mappings.to_string().contains("realm-admin"), "{mappings}");
+    let of_broker = world.get(&format!("/clients/{broker}/roles")).await;
+    assert_eq!(of_broker.as_array().unwrap().len(), 1, "{of_broker}");
+    assert_eq!(of_broker[0]["name"], "read-token");
 
     // What the directory takes away goes; what was given here stays.
     let path = format!("/users/{ana_id}/groups/{by_hand}");

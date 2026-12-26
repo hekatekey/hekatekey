@@ -230,10 +230,15 @@ impl ProviderPreset {
             .userinfo("https://openidconnect.googleapis.com/v1/userinfo"),
             ProviderPreset::Github => {
                 let base = base("https://github.com");
-                let api = settings.api_url.as_deref();
-                let api = api
-                    .unwrap_or("https://api.github.com")
-                    .trim_end_matches('/');
+                // The token goes to the API: one of a server of one's own
+                // never to the public one, unless told.
+                let api = match settings.api_url.as_deref() {
+                    Some(api) => api.trim_end_matches('/').to_string(),
+                    None if base.eq_ignore_ascii_case("https://github.com") => {
+                        "https://api.github.com".to_string()
+                    }
+                    None => format!("{base}/api/v3"),
+                };
                 endpoints(
                     &base,
                     &format!("{base}/login/oauth/authorize"),
@@ -389,6 +394,21 @@ mod tests {
             github.userinfo.as_deref(),
             Some("https://git.example.com/api/v3/user")
         );
+        for (base, user) in [
+            (None, "https://api.github.com/user"),
+            (Some("https://github.com/"), "https://api.github.com/user"),
+            (
+                Some("https://git.example.com/"),
+                "https://git.example.com/api/v3/user",
+            ),
+        ] {
+            let settings = ProviderSettings {
+                base_url: base.map(Into::into),
+                ..ProviderSettings::default()
+            };
+            let github = ProviderPreset::Github.endpoints(&settings);
+            assert_eq!(github.userinfo.as_deref(), Some(user), "{base:?}");
+        }
         let sandbox = ProviderSettings {
             sandbox: true,
             ..ProviderSettings::default()

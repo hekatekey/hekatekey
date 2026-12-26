@@ -527,6 +527,26 @@ async fn complete(
         }
     };
     let user_id = resolved.user_id;
+    // Before anything else that may end the sign-in: the account is new, and
+    // gets the role, only once.
+    if provider.settings.store_tokens {
+        let kept = token::keep(state, &provider, user_id, resolved.link_id, tokens).await;
+        if resolved.provisioned && provider.settings.grant_read_token {
+            let given = match kept {
+                Ok(true) => allow_reading_tokens(state, org_id, user_id).await,
+                Ok(false) => Err(account::provider_changed().error),
+                Err(e) => Err(e),
+            };
+            if let Err(error) = given {
+                // The next sign-in is the first one again.
+                failed("tokens_not_kept").await;
+                account::undo_provisioned(state, client_ctx, org_id, user_id).await?;
+                return Err(error);
+            }
+        } else {
+            kept?;
+        }
+    }
 
     // The authorization request this sign-in was for must still be this
     // browser's before a session starts.
@@ -535,13 +555,6 @@ async fn complete(
         return Err(refused(
             "the sign-in request has expired: start again from the application".into(),
         ));
-    }
-
-    if provider.settings.store_tokens {
-        token::keep(state, &provider, resolved.link_id, tokens).await?;
-        if resolved.provisioned && provider.settings.grant_read_token {
-            allow_reading_tokens(state, org_id, user_id).await?;
-        }
     }
 
     let auth_time = Utc::now();

@@ -205,8 +205,8 @@ impl IdentityProvider {
             && self.client_id == update.client_id
     }
 
-    /// Whether `update` changes who answers for the users or whom they become
-    /// here, asks more of the provider, or gives its tokens to more: that is
+    /// Whether `update` lets in who was kept out, changes who answers for the
+    /// users or whom they become here, asks more of the provider, or gives its tokens to more: that is
     /// for who administers everything.
     pub fn widened_by(&self, update: &UpdateIdentityProvider) -> bool {
         self.provider_preset != update.provider_preset
@@ -216,6 +216,8 @@ impl IdentityProvider {
             || self.jwks_uri != update.jwks_uri
             || self.userinfo_endpoint != update.userinfo_endpoint
             || self.client_id != update.client_id
+            || (update.enabled && !self.enabled)
+            || (update.jit_provisioning && !self.jit_provisioning)
             || (update.link_by_verified_email && !self.link_by_verified_email)
             || update.scopes.iter().any(|s| !self.scopes.contains(s))
             || self.settings.widened_by(&update.settings)
@@ -1163,10 +1165,10 @@ pub trait FederatedIdentityStore: Send + Sync {
 
     /// Give the link with the subject `from` the subject `to`, or remove it
     /// when a link has that one already. `None` when there is none with
-    /// `from`.
+    /// `from`, or when `provider` changed since it was read, or is gone.
     async fn rename_subject(
         &self,
-        provider_id: Uuid,
+        provider: ProviderVersion,
         from: &str,
         to: &str,
     ) -> Result<Option<RenamedLink>, Error>;
@@ -1191,9 +1193,15 @@ pub struct StoredBrokerToken {
     pub sealed: SealedPrivateKey,
 }
 
-/// Envelope-encryption AAD label binding a stored token to its link.
-pub fn broker_token_label(org_id: Uuid, link_id: Uuid) -> String {
-    format!("broker-token:{org_id}:{link_id}")
+/// Envelope-encryption AAD label binding a stored token to its link, and to
+/// the provider and the account the link is between.
+pub fn broker_token_label(
+    org_id: Uuid,
+    provider_id: Uuid,
+    account_id: Uuid,
+    link_id: Uuid,
+) -> String {
+    format!("broker-token:{org_id}:{provider_id}:{account_id}:{link_id}")
 }
 
 /// Storage for the tokens of [`ProviderSettings::store_tokens`], one per link
@@ -1287,6 +1295,55 @@ mod tests {
             settings,
             created_at: now,
             updated_at: now,
+        }
+    }
+
+    #[test]
+    fn a_token_label_names_all_it_is_bound_to() {
+        let ids = [1, 2, 3, 4].map(Uuid::from_u128);
+        let label = |[org, provider, account, link]: [Uuid; 4]| {
+            broker_token_label(org, provider, account, link)
+        };
+        for changed in 0..ids.len() {
+            let mut others = ids;
+            others[changed] = Uuid::from_u128(9);
+            assert_ne!(label(others), label(ids), "{changed}");
+        }
+    }
+
+    #[test]
+    fn letting_more_people_in_widens_and_fewer_does_not() {
+        let mut closed = sample_provider(ProviderPreset::GenericOidc);
+        closed.enabled = false;
+        closed.jit_provisioning = false;
+        closed.link_by_verified_email = false;
+        let update = |of: &IdentityProvider| UpdateIdentityProvider {
+            display_name: of.display_name.clone(),
+            provider_preset: of.provider_preset,
+            issuer_url: of.issuer_url.clone(),
+            authorization_endpoint: of.authorization_endpoint.clone(),
+            token_endpoint: of.token_endpoint.clone(),
+            jwks_uri: of.jwks_uri.clone(),
+            userinfo_endpoint: of.userinfo_endpoint.clone(),
+            client_id: of.client_id.clone(),
+            encrypted_client_secret: None,
+            scopes: of.scopes.clone(),
+            enabled: of.enabled,
+            jit_provisioning: of.jit_provisioning,
+            link_by_verified_email: of.link_by_verified_email,
+            settings: of.settings.clone(),
+        };
+        assert!(!closed.widened_by(&update(&closed)));
+        let opens: [fn(&mut IdentityProvider); 3] = [
+            |p| p.enabled = true,
+            |p| p.jit_provisioning = true,
+            |p| p.link_by_verified_email = true,
+        ];
+        for (index, open) in opens.into_iter().enumerate() {
+            let mut opened = closed.clone();
+            open(&mut opened);
+            assert!(closed.widened_by(&update(&opened)), "{index}");
+            assert!(!opened.widened_by(&update(&closed)), "{index}");
         }
     }
 

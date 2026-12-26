@@ -691,22 +691,28 @@ impl FederatedIdentityStore for PgBrokerFederatedIdentityStore {
 
     async fn rename_subject(
         &self,
-        provider_id: Uuid,
+        provider: ProviderVersion,
         from: &str,
         to: &str,
     ) -> Result<Option<RenamedLink>, Error> {
-        let table = self.table;
+        let (table, providers) = (self.table, self.providers);
+        // The lock waits for a change of the provider under way.
+        let as_read = format!(
+            "WITH provider AS MATERIALIZED (SELECT id FROM {providers} \
+                 WHERE id = $1 AND updated_at = $4 FOR SHARE)"
+        );
         let sql = format!(
-            "UPDATE {table} SET external_subject = $3 \
-             WHERE provider_id = $1 AND external_subject = $2 \
+            "{as_read} UPDATE {table} SET external_subject = $3 FROM provider \
+             WHERE provider_id = provider.id AND external_subject = $2 \
                AND NOT EXISTS (SELECT 1 FROM {table} \
                                WHERE provider_id = $1 AND external_subject = $3) \
              RETURNING account_id"
         );
         let renamed = sqlx::query_scalar(&sql)
-            .bind(provider_id)
+            .bind(provider.id)
             .bind(from)
             .bind(to)
+            .bind(provider.updated_at)
             .fetch_optional(&self.pool)
             .await;
         let renamed = match renamed {
@@ -722,16 +728,17 @@ impl FederatedIdentityStore for PgBrokerFederatedIdentityStore {
             }));
         }
         let sql = format!(
-            "DELETE FROM {table} \
-             WHERE provider_id = $1 AND external_subject = $2 \
+            "{as_read} DELETE FROM {table} USING provider \
+             WHERE provider_id = provider.id AND external_subject = $2 \
                AND EXISTS (SELECT 1 FROM {table} \
                            WHERE provider_id = $1 AND external_subject = $3) \
              RETURNING account_id"
         );
         let removed = sqlx::query_scalar(&sql)
-            .bind(provider_id)
+            .bind(provider.id)
             .bind(from)
             .bind(to)
+            .bind(provider.updated_at)
             .fetch_optional(&self.pool)
             .await
             .map_err(db_err)?;

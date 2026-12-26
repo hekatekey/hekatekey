@@ -186,14 +186,14 @@ pub(crate) async fn prepare_provider(
         moved_from.map(|e| e.issuer_url.as_str()),
         known.issuer.is_some(),
     );
-    // Asked for again as it was at first: the document's way to write it
-    // stays, as it is the one in the tokens.
-    if let Some(stored) = existing.filter(|_| input.discover && moved_from.is_none()) {
-        if issuer_url
-            .as_deref()
-            .is_some_and(|given| same_issuer(given, &stored.issuer_url))
-        {
-            issuer_url = Some(stored.issuer_url.clone());
+    let mut discover = input.discover && preset.signs_id_tokens();
+    // Only a slash apart: the document says which is the one in the tokens.
+    let mut respelled = false;
+    if let Some(stored) = existing.filter(|_| discover && moved_from.is_none()) {
+        let written = issuer_url.as_mut();
+        if let Some(given) = written.filter(|given| same_issuer(given, &stored.issuer_url)) {
+            respelled = *given != stored.issuer_url;
+            given.clone_from(&stored.issuer_url);
         }
     }
     let mut authorization_endpoint = given(
@@ -226,7 +226,6 @@ pub(crate) async fn prepare_provider(
         issuer_url = issuer_url.filter(|given| stood_for.is_none_or(|e| &e.issuer_url != given));
     }
 
-    let mut discover = input.discover && preset.signs_id_tokens();
     if preset == ProviderPreset::Microsoft {
         // The tenant decides who may sign in, so nothing contradicts it.
         let stored = existing.filter(|_| moved_from.is_none());
@@ -249,7 +248,7 @@ pub(crate) async fn prepare_provider(
 
     // Optional OIDC Discovery via SSRF-safe fetcher.
     let missing = authorization_endpoint.is_none() || token_endpoint.is_none();
-    if discover && (missing || jwks_uri.is_none()) {
+    if discover && (missing || jwks_uri.is_none() || respelled) {
         let issuer = issuer_url.clone().or_else(|| known.issuer.clone());
         let issuer = issuer.ok_or_else(|| refused("issuerUrl is required"))?;
         let url = discovery_url_for_issuer(&issuer).map_err(refused)?;

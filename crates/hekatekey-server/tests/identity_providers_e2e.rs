@@ -1015,6 +1015,58 @@ impl Net {
     }
 }
 
+/// The account is made, and the application's request is gone.
+#[tokio::test]
+async fn an_interrupted_first_sign_in_still_gives_the_role() {
+    let Some(net) = Net::new("idp_interrupted").await else {
+        return;
+    };
+    let settings = json!({"storeTokens": true, "grantReadToken": true, "tokenReaders": ["web"]});
+    net.create("generic_oidc", json!({ "settings": settings }))
+        .await;
+    let ada = json!({"sub": "ada", "email": "ada@acme.test"});
+    let made = "SELECT count(*) FROM hekatekey_users WHERE email = 'ada@acme.test'";
+    let run = async |sql: &str| {
+        let done = sqlx::raw_sql(sql).execute(&net.world.pool).await;
+        done.unwrap();
+    };
+    // Nothing is kept, so there is nothing to read, and no account yet.
+    for (instead, status) in [("RETURN NULL", 409), ("RAISE EXCEPTION 'no'", 500)] {
+        run(&format!(
+            "CREATE FUNCTION not_kept() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN {instead}; END $$; \
+             CREATE TRIGGER not_kept BEFORE INSERT ON hekatekey_broker_tokens \
+             FOR EACH ROW EXECUTE FUNCTION not_kept()"
+        ))
+        .await;
+        let (browser, page) = net.with_claims(ada.clone()).await;
+        refused(&browser, &page, status).await;
+        assert_eq!(net.world.number(made).await, 0, "{instead}");
+        run("DROP FUNCTION not_kept CASCADE").await;
+    }
+    run("UPDATE hekatekey_organizations SET suspended_at = now()").await;
+    let (browser, page) = net.with_claims(ada.clone()).await;
+    refused(&browser, &page, 403).await;
+    assert_eq!(net.world.number(made).await, 0);
+    run("UPDATE hekatekey_organizations SET suspended_at = NULL").await;
+
+    let browser = Browser::new(&net.world.app);
+    let (login, _) = net.world.authorize(&browser, "openid").await;
+    let href = login.page().attr("a#idp-up", "href").unwrap();
+    let asked = asked(&browser.get(&href).await);
+    let id_token = net.id_token(&asked, ada.clone());
+    net.issues(json!({ "access_token": "upstream-1", "id_token": id_token }));
+    run("DELETE FROM hekatekey_interactions").await;
+    refused(&browser, &net.answer(&browser, &asked).await, 400).await;
+    assert_eq!(net.world.number(made).await, 1);
+
+    let issued = json!({"access_token": "upstream-2", "token_type": "Bearer"});
+    let token = net.application_token(ada, issued).await;
+    let stored = net.stored(&token).await;
+    assert_eq!(stored.status, 200, "{}", stored.text);
+    net.done().await;
+}
+
 #[tokio::test]
 async fn applications_read_the_tokens_a_provider_issued() {
     let Some(net) = Net::new("idp_tokens").await else {
@@ -1320,9 +1372,34 @@ async fn the_keycloak_api_reads_and_writes_the_settings() {
         .await;
     assert_eq!(taken.status, 409, "{}", taken.text);
     let built_in = format!("/clients/{id}");
-    let change = world.admin(Method::PUT, &built_in, json!({"name": "x"}));
-    let change = change.await;
-    assert!((400..500).contains(&change.status), "{}", change.text);
+    let role = format!("{built_in}/roles/read-token");
+    let read_token = world.admin(Method::GET, &role, Value::Null).await.body;
+    let by_id = format!("/roles-by-id/{}", read_token["id"].as_str().unwrap());
+    let more = json!({"name": "more"});
+    let created = world.admin(Method::POST, "/roles", more.clone()).await;
+    assert_eq!(created.status, 201, "{}", created.text);
+    let other = world.admin(Method::GET, "/roles/more", Value::Null).await;
+    let renamed = json!({"clientId": "broker", "name": "x"});
+    for (method, path, body) in [
+        (Method::PUT, built_in.clone(), renamed),
+        (Method::DELETE, built_in.clone(), Value::Null),
+        (Method::POST, format!("{built_in}/roles"), more.clone()),
+        (Method::PUT, role.clone(), more.clone()),
+        (Method::PUT, by_id.clone(), more.clone()),
+        (
+            Method::POST,
+            format!("{role}/composites"),
+            json!([other.body]),
+        ),
+        (Method::DELETE, role.clone(), Value::Null),
+        (Method::DELETE, by_id, Value::Null),
+    ] {
+        let refused = world.admin(method.clone(), &path, body).await;
+        assert_eq!(refused.status, 400, "{method} {path}: {}", refused.text);
+        assert!(refused.text.contains("built in"), "{}", refused.text);
+    }
+    let same = world.admin(Method::GET, &role, Value::Null).await;
+    assert_eq!(same.body, read_token);
 
     // One an administrator made, before there was that, stays theirs.
     let ours = json!({"clientId": "ours", "secret": "before", "redirectUris": ["https://a.test/"]});
@@ -1345,6 +1422,11 @@ async fn the_keycloak_api_reads_and_writes_the_settings() {
         (&read["clientId"], &read["name"], &read["secret"]),
         (&json!("broker"), &json!("Ours"), &json!("after"))
     );
+    let roles = format!("{ours}/roles");
+    let role = world.admin(Method::POST, &roles, more).await;
+    assert_eq!(role.status, 201, "{}", role.text);
+    let gone = world.admin(Method::DELETE, &ours, Value::Null).await;
+    assert_eq!(gone.status, 204, "{}", gone.text);
     net.done().await;
 }
 
@@ -1494,6 +1576,36 @@ async fn a_creation_repeated_keeps_the_links() {
         assert_eq!(dropped().await, told);
         net.delete().await;
     }
+    net.done().await;
+}
+
+/// The endpoints are given, so only the slash is asked about.
+#[tokio::test]
+async fn discovery_corrects_the_slash_of_an_issuer() {
+    let Some(net) = Net::new("idp_slash").await else {
+        return;
+    };
+    let document = json!({
+        "issuer": net.up.url("/"), "authorization_endpoint": net.up.url("/other"),
+        "token_endpoint": net.up.url("/other"), "jwks_uri": net.up.url("/other"),
+    });
+    let well_known = "/.well-known/openid-configuration";
+    net.up.set(well_known, Route::json(&document));
+    let ada = json!({"iss": net.up.url("/"), "sub": "ada", "email": "ada@acme.test"});
+    net.create("generic_oidc", json!({})).await;
+    let (browser, page) = net.with_claims(ada.clone()).await;
+    refused(&browser, &page, 400).await;
+
+    let given = json!({"issuerUrl": net.up.url("/"), "discover": true});
+    net.change("generic_oidc", given).await;
+    assert_eq!(net.up.hits(well_known), 1);
+    let (_, page) = net.with_claims(ada.clone()).await;
+    signed_in(&page);
+    // Written the wrong way again, it stays as the document has it.
+    net.change("generic_oidc", json!({ "discover": true }))
+        .await;
+    let (_, page) = net.with_claims(ada).await;
+    signed_in(&page);
     net.done().await;
 }
 

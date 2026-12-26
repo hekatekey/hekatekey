@@ -628,7 +628,7 @@ filter) and names the others in the `Hekatekey-Without-Effect` header.
 | `offlineAccess` | Google: ask for a refresh token. |
 | `claims` | `generic_oauth2`: the claim, or path (`profile.email`), with the `subject`, `username`, `name`, `givenName`, `familyName` and `email`. |
 | `claimFilter` | `{"name", "value"}`: only users who have the claim, with a value that the regular expression matches whole. |
-| `baseUrl`, `apiUrl` | The address of a GitHub Enterprise Server, a GitLab or an OpenShift; `apiUrl` is GitHub's. |
+| `baseUrl`, `apiUrl` | The address of a GitHub Enterprise Server, a GitLab or an OpenShift; `apiUrl` is GitHub's, `{baseUrl}/api/v3` unless given. |
 | `confirmsEmails` | GitHub Enterprise Server and a GitLab of one's own: the installation confirms the emails of its accounts. |
 | `sandbox` | PayPal. |
 | `requestKey` | Stack Overflow, which requires it. |

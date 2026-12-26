@@ -211,7 +211,7 @@ pub async fn a_link_takes_a_new_subject_once(
     let old = link(ada, first, "old").await.unwrap().unwrap();
     link(eve, second, "old").await.unwrap().unwrap();
 
-    let rename = |from, to| links.rename_subject(one, from, to);
+    let rename = |from, to| links.rename_subject(first, from, to);
     let (left, right) = tokio::join!(rename("old", "new"), rename("old", "new"));
     let (left, right) = (left.unwrap(), right.unwrap());
     assert!(left.is_some() ^ right.is_some());
@@ -341,6 +341,14 @@ pub async fn a_sign_in_under_way_writes_nothing_to_a_changed_provider(
     update.token_endpoint = "https://op.test/new".into();
     let now = providers.update(org, "one", update).await.unwrap().provider;
     assert!(link(read.version(), "2").await.unwrap().is_none());
+    // Nor does it rename a link, or remove one.
+    link(now.version(), "newer").await.unwrap().unwrap();
+    for to in ["renamed", "newer"] {
+        let renamed = links.rename_subject(read.version(), "1", to).await;
+        assert!(renamed.unwrap().is_none(), "{to}");
+        let still = links.find_by_subject(read.id, "1").await.unwrap();
+        assert_eq!(still.unwrap().id, before);
+    }
     assert!(links.find_by_subject(read.id, "2").await.unwrap().is_none());
     let kept = sealed("token");
     assert!(!tokens.put(read.version(), before, &kept).await.unwrap());

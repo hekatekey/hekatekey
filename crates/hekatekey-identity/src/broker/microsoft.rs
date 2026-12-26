@@ -85,6 +85,7 @@ pub(super) fn subject(iss: &str, claims: &Map<String, Value>) -> Result<String, 
 /// Whether both issuers are of one Microsoft, whatever their tenants: a
 /// [`subject`] of one is the same person at the other.
 pub(super) fn same_cloud(one: &str, other: &str) -> bool {
+    let [one, other] = [one, other].map(|issuer| issuer.trim_end_matches('/'));
     match (split(one), split(other)) {
         (Some((host, _, rest)), Some((other_host, _, other_rest))) => {
             (host, rest) == (other_host, other_rest)
@@ -212,6 +213,7 @@ mod tests {
             assert!(of_token(tid.clone(), oid.clone()).is_err(), "{tid} {oid}");
         }
         assert!(same_cloud(&of("common"), &of(CONTOSO)));
+        assert!(same_cloud(&of("common"), &format!("{}/", of(CONTOSO))));
         assert!(!same_cloud(
             &of(CONTOSO),
             &format!("https://login.microsoftonline.us/{CONTOSO}/v2.0")
