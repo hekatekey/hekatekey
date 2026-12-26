@@ -24,6 +24,7 @@ use hekatekey_identity::keycloak_contents::partial::{
 use hekatekey_identity::keycloak_contents::LeftOut;
 use hekatekey_identity::keycloak_import::{ImportPlan, ImportRun, ImportSummary, PartialRun};
 use hekatekey_identity::keycloak_representation::client::client_uuid;
+use hekatekey_identity::keycloak_representation::identity_provider::MASKED_SECRET;
 use hekatekey_identity::keycloak_storage::RoleHolder;
 use hekatekey_identity::security_event::InitiatingEntity;
 use serde::Deserialize;
@@ -31,7 +32,6 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::clients::{actor, org_clients, ClientIds};
-use super::identity_providers::MASKED_SECRET;
 use super::{
     clients, components, contents, groups, identity_providers, object, profile, realms, roles,
     saml_clients, scopes, service_accounts, users, Admin, KcError, KcResult, Realm,
