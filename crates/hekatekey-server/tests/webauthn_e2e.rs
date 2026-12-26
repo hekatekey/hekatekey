@@ -673,7 +673,7 @@ async fn passkey_login_rejects_rollback_wrong_origin_replay_and_locked_accounts(
 }
 
 #[tokio::test]
-async fn passkey_login_supports_email_hint_and_lookup_without_challenge_id() {
+async fn a_passkey_sign_in_starts_the_same_for_everyone_and_needs_no_challenge_id() {
     let Some((pool, db)) = isolated_pool("srv_webauthn_hint").await else {
         eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
         return;
@@ -709,6 +709,8 @@ async fn passkey_login_supports_email_hint_and_lookup_without_challenge_id() {
         .json()
         .await
         .unwrap();
+    let selection = &start["options"]["authenticatorSelection"];
+    assert_eq!(selection["residentKey"], "required", "{start}");
     let (cred_id, reg_cdj, reg_att) = passkey.build_registration(
         &rp_id,
         &origin,
@@ -729,7 +731,7 @@ async fn passkey_login_supports_email_hint_and_lookup_without_challenge_id() {
         .unwrap();
     assert_eq!(reg_res.status().as_u16(), 201);
 
-    // Login start with email hint populates allowCredentials.
+    // Whoever is about to sign in, the start names no credential.
     let anon = cookie_client();
     let login_start: Value = anon
         .post(app.url("/auth/passkeys/login/start"))
@@ -740,11 +742,8 @@ async fn passkey_login_supports_email_hint_and_lookup_without_challenge_id() {
         .json()
         .await
         .unwrap();
-    let allow = login_start["options"]["allowCredentials"]
-        .as_array()
-        .expect("allowCredentials populated");
-    assert_eq!(allow.len(), 1);
-    assert_eq!(allow[0]["id"], cred_id);
+    let allowed = login_start["options"].get("allowCredentials");
+    assert!(allowed.is_none_or(|allowed| allowed == &json!([])));
 
     // Login finish WITHOUT challengeId.
     let (id, cdj, ad, sig) = passkey.build_assertion(
@@ -783,7 +782,7 @@ async fn passkey_login_supports_email_hint_and_lookup_without_challenge_id() {
         let browser = cookie_client();
         let start: Value = browser
             .post(app.url("/auth/passkeys/login/start"))
-            .json(&json!({ "email": "alice@example.com" }))
+            .json(&json!({}))
             .send()
             .await
             .unwrap()
