@@ -433,6 +433,24 @@ async fn an_account_is_never_taken_by_a_new_realm() {
     world.done().await;
 }
 
+/// The answer names what has no effect in the new realm's own settings.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_has_no_effect_in_a_new_realm_is_named() {
+    let Some(world) = world("wr_without_effect").await else {
+        return;
+    };
+    let admin = Admin::of(&world).await;
+    let realm = json!({ "realm": "bakery",
+        "browserSecurityHeaders": { "xFrameOptions": "SAMEORIGIN" } });
+    let created = admin.create(&realm).await;
+    assert_eq!(created.status, 201, "{}", created.text);
+    assert_eq!(
+        created.header("hekatekey-without-effect").as_deref(),
+        Some("browserSecurityHeaders.xFrameOptions")
+    );
+    world.done().await;
+}
+
 /// A provider is what its own route makes of the same representation.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_realm_has_its_identity_providers() {
@@ -483,7 +501,34 @@ async fn a_new_realm_has_its_identity_providers() {
     let mut filtered = corp.clone();
     filtered["config"]["wantAssertionsEncrypted"] = json!("true");
     assert_eq!(admin.send(Method::POST, &path, &filtered).await.status, 501);
-    assert_eq!(admin.send(Method::POST, &path, &corp).await.status, 201);
+    // Neither on nor off is not off, here or there.
+    let mut unclear = corp.clone();
+    unclear["config"]["wantAssertionsSigned"] = json!("hidden");
+    let whole = json!({ "realm": "other", "identityProviders": [unclear] });
+    for refused in [
+        admin.send(Method::POST, &path, &unclear).await,
+        admin.create(&whole).await,
+    ] {
+        assert_eq!(refused.status, 400, "{}", refused.text);
+        assert!(refused.text.contains("config.wantAssertionsSigned"));
+        assert!(!refused.text.contains("hidden"), "{}", refused.text);
+    }
+    let mut more = corp.clone();
+    let without_effect = [
+        "addReadTokenRoleOnCreate",
+        "authenticateByDefault",
+        "hideOnLogin",
+        "storeToken",
+    ];
+    for field in without_effect {
+        more[field] = json!(true);
+    }
+    let made = admin.send(Method::POST, &path, &more).await;
+    assert_eq!(made.status, 201, "{}", made.text);
+    let named = made.header("hekatekey-without-effect").unwrap();
+    for field in without_effect {
+        assert!(named.contains(field), "{named}");
+    }
     assert_eq!(admin.send(Method::POST, &path, &corp).await.status, 409);
     let mut again = admin.read(&format!("{instances}/corp")).await;
     let mut read = read;

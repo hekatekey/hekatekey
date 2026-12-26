@@ -808,6 +808,10 @@ async fn write_new(state: HekatekeyState, admin: Admin, new: NewContents) -> KcR
     let (org_id, enabled, name) = (new.realm.org_id, new.realm.enabled, &plan.slug);
     let summary = contents::write(&state, &new.settings, &plan, new.realm).await?;
 
+    // What follows reads the settings of the new realm.
+    if let Err(e) = state.settings.reload().await {
+        tracing::error!(%org_id, error = %e, "keycloak admin: reloading the settings of a new realm");
+    }
     let failed = |what: &str, e: KcError| {
         tracing::error!(%org_id, error = e.message(), "keycloak admin: {what} of a new realm");
     };
@@ -848,9 +852,6 @@ async fn write_new(state: HekatekeyState, admin: Admin, new: NewContents) -> KcR
             ?left_out,
             "keycloak admin: not in the new realm"
         );
-    }
-    if let Err(e) = state.settings.reload().await {
-        tracing::error!(%org_id, error = %e, "keycloak admin: reloading the settings of a new realm");
     }
     log_without_effect("realm", name, &inert);
     Ok(inert)
