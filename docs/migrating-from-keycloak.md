@@ -78,8 +78,11 @@ errors, nothing was written), `1` any other failure.
 
 ## Refused, skipped and unmapped
 
-Every item below appears in the report with its severity; nothing is dropped
-silently.
+Every item below appears in the report with its severity. The report does not
+yet mention everything it leaves out, such as organizations, authorization
+settings, event settings, client descriptions and role attributes: see the
+import rows of the
+[parity matrix](keycloak-parity/admin-api.md) before relying on it.
 
 **Refused (blocks the import, nothing written)**
 
@@ -117,9 +120,11 @@ silently.
 - `ssoSessionIdleTimeout`, client and offline session lifetimes: refresh token
   lifetimes are deployment-wide (`tokens.refreshIdleTimeoutSeconds`,
   `tokens.refreshAbsoluteLifetimeSeconds`).
-- Password policy rules (Hekatekey enforces its own 8-character minimum on new
-  passwords; hash algorithm rules do not apply since imported hashes are
-  verified as they are), `verifyEmail`, `rememberMe`, `permanentLockout`,
+- Password policy rules. Set `passwordPolicy.minLength` and
+  `passwordPolicy.maxLength` instead: they hold for every realm of the
+  deployment, and common passwords are refused by default. Hash algorithm rules
+  do not apply, since imported hashes are verified as they are.
+- `verifyEmail`, `rememberMe`, `permanentLockout`,
   `loginWithEmailAllowed: false` (users sign in with their email),
   `duplicateEmailsAllowed`.
 - Keycloak-specific client scopes (`roles`, `web-origins`, `acr`, `basic`,
