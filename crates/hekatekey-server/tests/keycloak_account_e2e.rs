@@ -733,3 +733,92 @@ async fn the_account_api_refuses_delegated_agent_and_non_account_tokens() {
 
     db.cleanup().await;
 }
+
+// req: keycloak-account-api
+#[tokio::test(flavor = "multi_thread")]
+async fn the_account_api_honors_custom_default_audience_and_excludes_resource_tokens() {
+    let Some((pool, db)) = isolated_pool("kc_account_custom_aud").await else {
+        return;
+    };
+    let custom_audience = "https://api.acme.test";
+    let other_resource = "https://reports.acme.test";
+    let app = spawn(
+        &pool,
+        json!({
+            "tokens": {
+                "audience": custom_audience,
+                "resources": [other_resource]
+            }
+        }),
+    )
+    .await;
+    let (user, client_id, secret) = realm(&app, "ada@example.com", "acme").await;
+    let http = reqwest::Client::new();
+    let account_url = account(&app, "acme", "/");
+
+    // 1. A standard OpenID token carries the configured default audience plus
+    //    `account`, and opens the Account REST API.
+    let openid_at = access_token(&app, "acme", &user, (&client_id, &secret)).await;
+    let openid_claims = verify_with_jwks(&app, &openid_at).await;
+    let openid_aud = openid_claims["aud"].as_array().unwrap();
+    assert!(
+        openid_aud.contains(&json!(custom_audience)),
+        "{openid_claims}"
+    );
+    assert!(openid_aud.contains(&json!("account")), "{openid_claims}");
+    assert!(
+        openid_claims["resource_access"]["account"]["roles"]
+            .as_array()
+            .is_some_and(|roles| roles.contains(&json!("manage-account"))),
+        "{openid_claims}"
+    );
+    let (status, me) = get_json(&account_url, &openid_at).await;
+    assert_eq!(status, 200, "{me}");
+    assert_eq!(me["email"], "ada@example.com");
+
+    // 2. An OpenID token requested for another resource does not receive the
+    //    `account` audience or roles and is refused by the Account REST API.
+    let browser = Browser::new(&app);
+    let (landing, request) = start(
+        &app,
+        &browser,
+        "acme",
+        &user.email,
+        PASSWORD,
+        &client_id,
+        &[("resource", other_resource)],
+    )
+    .await;
+    let landing = to_client(&browser, landing).await;
+    let resource_tokens = token(&app, "acme", (&client_id, &secret), &landing, &request).await;
+    let resource_at = resource_tokens["access_token"].as_str().unwrap();
+    let resource_claims = verify_with_jwks(&app, resource_at).await;
+    let resource_aud = resource_claims["aud"].as_array().unwrap();
+    assert!(
+        resource_aud.contains(&json!(other_resource)),
+        "{resource_claims}"
+    );
+    assert!(
+        !resource_aud.contains(&json!("account")),
+        "{resource_claims}"
+    );
+    assert!(
+        resource_claims
+            .get("resource_access")
+            .and_then(|r| r.get("account"))
+            .is_none(),
+        "{resource_claims}"
+    );
+    let (status, _) = get_json(&account_url, resource_at).await;
+    assert_eq!(status, 403);
+    let update = http
+        .post(&account_url)
+        .bearer_auth(resource_at)
+        .json(&json!({ "email": "ada@example.com", "firstName": "Ada", "lastName": "Lovelace" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update.status().as_u16(), 403);
+
+    db.cleanup().await;
+}
