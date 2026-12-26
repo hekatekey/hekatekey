@@ -963,7 +963,7 @@ async fn a_new_sign_in_is_one_the_provider_dates() {
         ["prompt", "max_age", "claims"].map(|name| params.get(name).cloned().unwrap_or_default())
     };
     let essential = r#"{"id_token":{"auth_time":{"essential":true}}}"#;
-    let tenant = json!({ "tid": CONTOSO, "oid": "o-1",
+    let tenant = json!({ "tid": CONTOSO, "oid": CONTOSO,
                          "iss": format!("https://login.microsoftonline.com/{CONTOSO}/v2.0") });
 
     for (preset, login, max_age) in [
@@ -973,7 +973,12 @@ async fn a_new_sign_in_is_one_the_provider_dates() {
         ("apple", ["", "", ""], ["", "", ""]),
     ] {
         let microsoft = preset == "microsoft";
-        net.create(preset, json!({})).await;
+        let patch = if microsoft {
+            json!({ "issuerUrl": "https://login.microsoftonline.com/common/v2.0" })
+        } else {
+            json!({})
+        };
+        net.create(preset, patch).await;
         for (wanted, sent, ago, accepted) in [
             ("", ["", "", ""], None, true),
             ("&prompt=login", login, Some(0), true),
@@ -991,7 +996,10 @@ async fn a_new_sign_in_is_one_the_provider_dates() {
             };
             let asked: HashMap<String, String> = params.into_iter().collect();
             assert_eq!(of(&asked), sent, "{case}");
-            let mut claims = json!({ "sub": preset, "auth_time": ago.map(|ago| now() - ago) });
+            let mut claims = json!({
+                "sub": preset, "email": format!("{preset}@acme.test"), "email_verified": true,
+                "auth_time": ago.map(|ago| now() - ago),
+            });
             if microsoft {
                 claims = merge(claims, tenant.clone());
             }
@@ -1061,7 +1069,7 @@ async fn a_new_sign_in_is_one_the_provider_dates() {
     // An `auth_time` in the description of a user is no ID token's.
     net.up.set(
         "/user",
-        Route::json(&json!({ "id": 7, "auth_time": "never" })),
+        Route::json(&json!({ "id": 7, "email": "seven@acme.test", "auth_time": "never" })),
     );
     let settings = json!({ "claims": { "subject": "id", "username": "id" } });
     let userinfo = net.up.url("/user");
