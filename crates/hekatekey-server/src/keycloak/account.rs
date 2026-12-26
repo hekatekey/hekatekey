@@ -5,13 +5,15 @@
 //! Keycloak's API.
 //!
 //! As Keycloak (`AccountLoader.getAccountService`), the REST API answers a
-//! request that accepts or sends JSON, authenticated by a bearer access
-//! token of the realm (`401` without one; a service account's token is
-//! refused). Keycloak also requires the `account` audience and the
-//! `manage-account` / `view-profile` roles; Hekatekey's realm tokens carry
-//! neither yet, so any user token of the realm is accepted for its own
-//! account. A browser request (no JSON) gets `404`: Hekatekey has no account
-//! console under the realm.
+//! request that accepts or sends JSON, authenticated by a direct user bearer
+//! or DPoP access token of the realm (`401` without one; service accounts
+//! and agents are refused; delegated or handoff tokens are refused with
+//! `403`). Following Keycloak (`AccountLoader` / `AccountRestService`), the
+//! token must carry the `account` audience and the required `account` client
+//! role (`view-profile` or `manage-account` to read the profile;
+//! `manage-account` to update the profile or inspect/manage credentials,
+//! sessions and applications). A browser request (no JSON) gets `404`:
+//! Hekatekey has no account console under the realm.
 //!
 //! | Keycloak                                  | Here                                            |
 //! |-------------------------------------------|-------------------------------------------------|
@@ -38,6 +40,7 @@ use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::scim::store::ScimUserRecord;
 use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
 use hekatekey_identity::session::Session;
+use hekatekey_identity::token::{looks_like_jwt, AccessTokenClaims};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
@@ -56,6 +59,15 @@ const MAX_BODY: usize = 64 * 1024;
 struct AccountUser {
     user_id: Uuid,
     session_id: Uuid,
+    roles: Vec<String>,
+}
+
+impl AccountUser {
+    fn has_any_role(&self, required: &[&str]) -> bool {
+        required
+            .iter()
+            .any(|role| self.roles.iter().any(|held| held == role))
+    }
 }
 
 /// Serve `/realms/{realm}/account{tail}`.
@@ -69,7 +81,7 @@ pub(crate) async fn handle(
     if !wants_json(&parts.headers) {
         return error(StatusCode::NOT_FOUND, "no account console under the realm");
     }
-    let user = match authenticate(state, realm, &parts).await {
+    let user = match authenticate(state, realm, tail, &parts).await {
         Ok(user) => user,
         Err(response) => return response,
     };
@@ -79,6 +91,21 @@ pub(crate) async fn handle(
     };
     let query = parts.uri.query().unwrap_or_default().to_string();
     let path = tail.trim_end_matches('/');
+    let required_roles: &[&str] = match (&parts.method, path) {
+        (&Method::GET, "") => &["manage-account", "view-profile"],
+        (&Method::POST, "")
+        | (&Method::GET, "/credentials")
+        | (&Method::GET, "/sessions")
+        | (&Method::GET, "/sessions/devices")
+        | (&Method::DELETE, "/sessions")
+        | (&Method::GET, "/applications")
+        | (&Method::GET, "/linked-accounts") => &["manage-account"],
+        (&Method::DELETE, rest) if rest.starts_with("/sessions/") => &["manage-account"],
+        _ => return error(StatusCode::NOT_FOUND, "no such account resource"),
+    };
+    if !user.has_any_role(required_roles) {
+        return error(StatusCode::FORBIDDEN, "Insufficient account role");
+    }
     let result = match (&parts.method, path) {
         (&Method::GET, "") => account(state, realm, &user, &query).await,
         (&Method::POST, "") => {
@@ -145,42 +172,103 @@ fn error(status: StatusCode, description: &str) -> Response {
     response
 }
 
-/// `AccountLoader.getAccountRestService`: a bearer token of the realm's
-/// user (never a session cookie, never a service account).
+fn account_roles(claims: &AccessTokenClaims) -> Vec<String> {
+    claims
+        .extra
+        .get("resource_access")
+        .and_then(|access| access.get("account"))
+        .and_then(|account| account.get("roles"))
+        .and_then(Value::as_array)
+        .map(|roles| {
+            roles
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `AccountLoader.getAccountRestService`: a direct bearer/DPoP user access
+/// token of the realm carrying the `account` audience (never a session
+/// cookie, never a service account, never a delegated or agent token).
 async fn authenticate(
     state: &HekatekeyState,
     realm: &Realm,
+    tail: &str,
     parts: &axum::http::request::Parts,
 ) -> Result<AccountUser, Response> {
-    let bearer = parts
+    let Some((scheme, token)) = parts
         .headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split_once(' '))
-        .is_some_and(|(scheme, token)| {
+        .map(|(scheme, token)| (scheme, token.trim()))
+        .filter(|(scheme, token)| {
             (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("dpop"))
-                && !token.trim().is_empty()
-        });
-    if !bearer {
+                && !token.is_empty()
+        })
+    else {
         return Err(error(StatusCode::UNAUTHORIZED, "Bearer token required"));
+    };
+    if !looks_like_jwt(token) {
+        return match crate::auth::authenticate(state, parts).await {
+            Ok(Some(Principal::ApiKey { .. })) | Ok(Some(Principal::Agent { .. })) => Err(error(
+                StatusCode::UNAUTHORIZED,
+                "Service accounts are not allowed to access this service",
+            )),
+            Ok(_) => Err(error(StatusCode::UNAUTHORIZED, "Bearer token required")),
+            Err(e) => Err(e.into_response()),
+        };
     }
-    match crate::auth::authenticate(state, parts).await {
-        Ok(Some(Principal::User {
+    let certificate = crate::mtls::presented_certificate(state, &parts.extensions, &parts.headers)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let dpop_path = format!("/account{tail}");
+    let dpop = scheme.eq_ignore_ascii_case("dpop").then_some((
+        parts.method.as_str(),
+        dpop_path.as_str(),
+        &parts.headers,
+    ));
+    let resolved =
+        crate::auth::token_routes::principal_from_presented_token(state, token, dpop, &certificate)
+            .await
+            .map_err(IntoResponse::into_response)?;
+    let (user_id, session_id) = match resolved.principal {
+        Principal::User {
             user_id,
             org_id,
             session_id,
             ..
-        })) if org_id == realm.org_id => Ok(AccountUser {
-            user_id,
-            session_id,
-        }),
-        Ok(Some(Principal::ApiKey { .. })) | Ok(Some(Principal::Agent { .. })) => Err(error(
-            StatusCode::UNAUTHORIZED,
-            "Service accounts are not allowed to access this service",
-        )),
-        Ok(_) => Err(error(StatusCode::UNAUTHORIZED, "Bearer token required")),
-        Err(e) => Err(e.into_response()),
+        } if org_id == realm.org_id => (user_id, session_id),
+        Principal::ApiKey { .. } | Principal::Agent { .. } => {
+            return Err(error(
+                StatusCode::UNAUTHORIZED,
+                "Service accounts are not allowed to access this service",
+            ))
+        }
+        _ => return Err(error(StatusCode::UNAUTHORIZED, "Bearer token required")),
+    };
+    if resolved.claims.act.is_some()
+        || resolved.claims.agent_id.is_some()
+        || resolved.claims.may_act.is_some()
+    {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "Delegated or agent tokens are not allowed to access this service",
+        ));
     }
+    if !resolved.claims.aud.contains("account") {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "Token is not authorized for the account service",
+        ));
+    }
+    Ok(AccountUser {
+        user_id,
+        session_id,
+        roles: account_roles(&resolved.claims),
+    })
 }
 
 fn millis(at: DateTime<Utc>) -> i64 {
@@ -765,5 +853,23 @@ mod tests {
             (browser.as_str(), os.as_str(), mobile),
             ("Safari", "Mac OS X", false)
         );
+    }
+
+    #[test]
+    fn account_roles_check_matches_required_roles() {
+        let viewer = AccountUser {
+            user_id: Uuid::nil(),
+            session_id: Uuid::nil(),
+            roles: vec!["view-profile".to_string()],
+        };
+        assert!(viewer.has_any_role(&["manage-account", "view-profile"]));
+        assert!(!viewer.has_any_role(&["manage-account"]));
+
+        let empty = AccountUser {
+            user_id: Uuid::nil(),
+            session_id: Uuid::nil(),
+            roles: Vec::new(),
+        };
+        assert!(!empty.has_any_role(&["manage-account", "view-profile"]));
     }
 }
