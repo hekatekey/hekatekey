@@ -22,6 +22,7 @@
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine;
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 
 use super::error::ScimError;
 use super::filter::parse_datetime;
@@ -178,23 +179,28 @@ fn normalize_value(
         Value::Array(items) => items.iter().collect(),
         other => vec![other],
     };
+    if kind == ResourceKind::User && items.len() > MAX_USER_VALUES {
+        return Err(ScimError::invalid_value(format!(
+            "{} has at most {MAX_USER_VALUES} values",
+            def.name
+        )));
+    }
     let mut out: Vec<Value> = Vec::new();
+    let mut positions: HashMap<Identity, usize> = HashMap::new();
     for item in items {
         let Some(item) = normalize_single(kind, def, None, item)? else {
             continue;
         };
-        if let Some(existing) = out
-            .iter_mut()
-            .find(|existing| same_value(def, existing, &item))
-        {
+        if let Some(index) = positions.get(&identity(def, &item)) {
             // A repeat: keep one, and keep its primary flag.
             if item.get("primary") == Some(&Value::Bool(true)) {
-                if let Some(existing) = existing.as_object_mut() {
+                if let Some(existing) = out[*index].as_object_mut() {
                     existing.insert("primary".into(), Value::Bool(true));
                 }
             }
             continue;
         }
+        positions.insert(identity(def, &item), out.len());
         out.push(item);
     }
     let primaries = out
@@ -210,32 +216,36 @@ fn normalize_value(
     Ok((!out.is_empty()).then_some(Value::Array(out)))
 }
 
+/// Most values of one attribute of a User. A Group has as many members as
+/// it has.
+const MAX_USER_VALUES: usize = 1000;
+
 /// Two values of one multi-valued attribute are the same when their
 /// `value` (compared per its case exactness) and `type` agree, or, for
 /// attributes without a `value`, when they are the same JSON apart from
 /// `primary`.
-fn same_value(def: &AttrDef, a: &Value, b: &Value) -> bool {
+#[derive(PartialEq, Eq, Hash)]
+enum Identity {
+    Value(String, Option<String>),
+    Whole(Value),
+}
+
+fn identity(def: &AttrDef, item: &Value) -> Identity {
     if !def.is_complex() {
-        return a == b;
+        return Identity::Whole(item.clone());
     }
-    let value_def = def.sub("value");
-    match (value_def, a.get("value"), b.get("value")) {
-        (Some(value_def), Some(Value::String(x)), Some(Value::String(y))) => {
-            let type_of = |v: &Value| v.get("type").and_then(Value::as_str).map(str::to_lowercase);
-            fold(x, value_def.case_exact) == fold(y, value_def.case_exact)
-                && type_of(a) == type_of(b)
-        }
-        _ => {
-            let strip = |v: &Value| {
-                let mut v = v.clone();
-                if let Some(object) = v.as_object_mut() {
-                    object.remove("primary");
-                }
-                v
-            };
-            strip(a) == strip(b)
-        }
+    if let (Some(value_def), Some(Value::String(value))) = (def.sub("value"), item.get("value")) {
+        let kind = item.get("type").and_then(Value::as_str);
+        return Identity::Value(
+            fold(value, value_def.case_exact),
+            kind.map(str::to_lowercase),
+        );
     }
+    let mut whole = item.clone();
+    if let Some(object) = whole.as_object_mut() {
+        object.remove("primary");
+    }
+    Identity::Whole(whole)
 }
 
 fn normalize_single(

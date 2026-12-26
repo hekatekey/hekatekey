@@ -28,6 +28,14 @@ fn width_map(input: &str) -> String {
 /// The form a string is compared in: NFC, and for case-insensitive
 /// attributes also width-mapped and lowercased.
 pub fn fold(input: &str, case_exact: bool) -> String {
+    // Most values compared are ASCII, which the rest leaves as it is.
+    if input.is_ascii() {
+        return if case_exact {
+            input.to_string()
+        } else {
+            input.to_ascii_lowercase()
+        };
+    }
     if case_exact {
         input.nfc().collect()
     } else {
