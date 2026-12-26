@@ -16,8 +16,10 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::brute_force::{is_brute_force, BruteForce};
 use hekatekey_identity::keycloak_realm::{self, REALM_COLLECTIONS};
 use hekatekey_identity::keycloak_storage::KeycloakRealm;
+use hekatekey_identity::password_rules::PasswordRules;
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use hekatekey_identity::storage::SettingsScope;
 use serde_json::{json, Map, Value};
@@ -55,7 +57,9 @@ async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult
         !org.suspended,
     );
     if let Value::Object(stored) = state.keycloak().realm_document(org.org_id).await? {
-        for (key, value) in stored {
+        // One kept before it was a setting is not in force.
+        let kept = stored.into_iter().filter(|(key, _)| !is_setting(key));
+        for (key, value) in kept {
             realm[key] = value;
         }
     }
@@ -70,6 +74,7 @@ async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult
     let deployment = state.global_settings().await?;
     lifetimes(&mut realm, &settings, &own, &deployment);
     sign_in(&mut realm, &settings);
+    policies(&mut realm, &settings, &own);
     if let Some(obj) = realm.as_object_mut() {
         obj.remove(SIGNING_ALGORITHM);
     }
@@ -201,8 +206,88 @@ fn set_lifetimes(
     Ok(())
 }
 
+const PASSWORD_POLICY: &str = "passwordPolicy";
+
+/// `own` with the password rules and the brute-force settings `body`
+/// changes. As with the lifetimes, what repeats what is in force changes
+/// nothing.
+fn set_policies(
+    body: &Map<String, Value>,
+    own: &mut OrganizationSettings,
+    in_force: &EffectiveSettings,
+) -> KcResult<()> {
+    match body.get(PASSWORD_POLICY) {
+        None | Some(Value::Null) => {}
+        Some(Value::String(policy)) => {
+            PasswordRules::parse(policy).map_err(KcError::bad_request)?;
+            own.password_policy = Some(policy.trim().to_string()).filter(|p| !p.is_empty());
+        }
+        Some(_) => {
+            return Err(KcError::bad_request(format!("{PASSWORD_POLICY}: a string")));
+        }
+    }
+    let current = brute_force(in_force);
+    let wanted = current.with(body).map_err(KcError::bad_request)?;
+    if wanted != current {
+        own.brute_force = Some(wanted);
+    }
+    Ok(())
+}
+
+/// The brute-force settings in force: with the protection off, its numbers
+/// are still the realm's.
+fn brute_force(settings: &EffectiveSettings) -> BruteForce {
+    let own = settings.brute_force.clone();
+    own.unwrap_or_else(|| BruteForce::of(settings.hardening.lockout.as_ref()))
+}
+
+/// What a new `passwordPolicy` of `org_id` cannot be met together with: an
+/// account has one password, which follows the deployment's policy and the
+/// rules of every organization it belongs to.
+async fn contradictions(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    body: &Map<String, Value>,
+) -> KcResult<Vec<String>> {
+    if !body.get(PASSWORD_POLICY).is_some_and(Value::is_string) {
+        return Ok(Vec::new());
+    }
+    let snapshot = state.settings().await?;
+    let settings = snapshot.for_org(org_id);
+    let rules = &settings.password_rules;
+    let told = |with: &str| format!("{PASSWORD_POLICY} (no password also meets {with})");
+    let mut found = Vec::new();
+    let deployment = &snapshot.global().password_policy;
+    if rules.contradicts(&PasswordRules::between(
+        deployment.min_length,
+        deployment.max_length,
+    )) {
+        found.push(told("the deployment's policy"));
+    }
+    for (other, settings) in snapshot.organizations() {
+        if other == org_id || !rules.contradicts(&settings.password_rules) {
+            continue;
+        }
+        let slug = state.keycloak().realm(other).await?.and_then(|o| o.slug);
+        found.push(told(&format!("that of realm {}", realm_name(other, slug))));
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// The realm's password rules and brute-force settings.
+fn policies(realm: &mut Value, settings: &EffectiveSettings, own: &OrganizationSettings) {
+    for (field, value) in brute_force(settings).fields() {
+        realm[field] = value;
+    }
+    if let Some(policy) = &own.password_policy {
+        realm[PASSWORD_POLICY] = json!(policy);
+    }
+}
+
 /// Set the per-organization settings `body` changes: the lifetimes (see
-/// [`set_lifetimes`]), `defaultSignatureAlgorithm` (`ML-DSA-65`,
+/// [`set_lifetimes`]), the password rules and brute-force settings (see
+/// [`set_policies`]), `defaultSignatureAlgorithm` (`ML-DSA-65`,
 /// `ML-DSA-87`, `ES256`, `RS256` or `PS256`) and the sign-in switches (see
 /// [`sign_in_switches`]). Changing settings is a platform operator's act, as
 /// at `PUT /admin/organizations/{id}/settings`.
@@ -242,6 +327,7 @@ async fn try_settings(
     let in_force = before.apply(&deployment);
     let mut settings = before.clone();
     set_lifetimes(body, &mut settings, &in_force, &deployment)?;
+    set_policies(body, &mut settings, &in_force)?;
     let algorithm = body
         .get(SIGNING_ALGORITHM)
         .filter(|v| !v.is_null() && v.as_str().is_none_or(|raw| !raw.trim().is_empty()));
@@ -362,15 +448,13 @@ async fn keep_fields(
 ) -> KcResult<()> {
     let mut document = state.keycloak().realm_document(org_id).await?;
     if let Some(obj) = document.as_object_mut() {
-        obj.remove(SIGNING_ALGORITHM);
+        obj.retain(|key, _| !is_setting(key));
     }
     for (key, value) in body {
         let key = key.as_str();
         if value.is_null()
-            || key == SIGNING_ALGORITHM
             || LIVE.contains(&key)
-            || in_settings(key)
-            || SIGN_IN.contains(&key)
+            || is_setting(key)
             || REALM_COLLECTIONS.contains(&key)
         {
             continue;
@@ -393,9 +477,14 @@ async fn keep_fields(
     Ok(())
 }
 
-/// Whether `field` is one of [`lifetimes`].
-fn in_settings(field: &str) -> bool {
+/// Whether `field` is a setting of the organization's: one of
+/// [`lifetimes`], [`policies`] or [`sign_in`], or its signing algorithm.
+fn is_setting(field: &str) -> bool {
     field == ACCESS_TOKEN_LIFESPAN
+        || field == SIGNING_ALGORITHM
+        || SIGN_IN.contains(&field)
+        || field == PASSWORD_POLICY
+        || is_brute_force(field)
         || LIFETIMES.iter().any(|own| own.field == field)
         || keycloak_realm::is_lifetime(field)
 }
@@ -438,7 +527,6 @@ fn realm_json(id: &str, realm: &str, display_name: &str, enabled: bool) -> Value
         "duplicateEmailsAllowed": false,
         "resetPasswordAllowed": true,
         "editUsernameAllowed": false,
-        "bruteForceProtected": true,
         "revokeRefreshToken": true,
         "refreshTokenMaxReuse": 0,
         "notBefore": 0,
@@ -491,6 +579,7 @@ pub(super) async fn get(
             let settings = state.global_settings().await?;
             let own = OrganizationSettings::default();
             lifetimes(&mut realm, &settings, &own, &settings);
+            policies(&mut realm, &settings, &own);
             Ok(Json(realm).into_response())
         } else {
             Err(KcError::not_found("Realm not found."))
@@ -613,6 +702,7 @@ pub(super) async fn create(
     // endpoints, and `hekatekey import`.
     let mut inert = keycloak_realm::realm_without_effect(&body);
     inert.extend(keycloak_realm::realm_contents(&body));
+    inert.extend(contradictions(&state, org.org_id, &body).await?);
     log_without_effect("realm", &name, &inert);
     let response = created(&state, &format!("/admin/realms/{name}")).await;
     Ok(without_effect(response, &inert))
@@ -726,7 +816,8 @@ pub(super) async fn update(
             json!({ "changes": changes }),
         )
         .await;
-    let inert = keycloak_realm::realm_without_effect(&body);
+    let mut inert = keycloak_realm::realm_without_effect(&body);
+    inert.extend(contradictions(&state, realm.org_id, &body).await?);
     log_without_effect("realm", &realm.name, &inert);
     let response = StatusCode::NO_CONTENT.into_response();
     Ok(without_effect(response, &inert))

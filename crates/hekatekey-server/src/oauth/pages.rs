@@ -73,8 +73,8 @@ pub(crate) async fn login(
     let client = authorize::client_of(state, &interaction.state.request).await?;
     let org = sign_in_name::organization_of(state, &client).await?;
     let known = sign_in_name::resolve(state, org, &name).await?;
-    let Some(user) = login_hardening::check_password(state, known, password, client_ctx).await?
-    else {
+    let checked = login_hardening::check_password(state, &name, known, org, password, client_ctx);
+    let Some(user) = checked.await? else {
         interaction::save(state, interaction).await?;
         return Ok(Outcome::Refused("login.error.credentials"));
     };
@@ -174,7 +174,9 @@ pub(crate) async fn second_factor(
         interaction::save(state, interaction).await?;
         return Ok(Outcome::Refused("mfa.error.expired"));
     };
-    if login_hardening::is_account_locked(state, pending.user_id).await? {
+    let _turn = login_hardening::turn(state, pending.user_id).await;
+    let at = Some(challenge.org_id);
+    if login_hardening::is_account_locked(state, pending.user_id, at).await? {
         let _ = challenges
             .consume_challenge(challenge.challenge_id, Utc::now())
             .await;
@@ -192,6 +194,7 @@ pub(crate) async fn second_factor(
             state,
             pending.user_id,
             Some(challenge.org_id),
+            hekatekey_identity::lockout::FailedFactor::Second,
             client_ctx,
         )
         .await;

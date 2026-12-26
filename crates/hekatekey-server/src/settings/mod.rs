@@ -36,8 +36,9 @@ pub use cache::{EffectiveSettings, SettingsCache, SettingsSnapshot, SETTINGS_REF
 pub(crate) use stored::load_stored;
 pub use types::{
     DpopSettings, GlobalSettings, LockoutSettings, MfaSettings, OAuthRateLimitSettings,
-    OAuthSettings, OrganizationSettings, PasswordPolicySettings, RateLimitSettings,
-    TokenExchangeSettings, TokenSettingsDocument, WebAuthnConfig, WebAuthnSettings,
+    OAuthSettings, OrganizationSettings, PasswordGrantRateLimitSettings, PasswordPolicySettings,
+    RateLimitSettings, TokenExchangeSettings, TokenSettingsDocument, WebAuthnConfig,
+    WebAuthnSettings,
 };
 #[allow(unused_imports)]
 pub(crate) use validate::is_secure_issuer;
@@ -70,7 +71,7 @@ mod tests {
         assert_eq!(effective.auth.signup, auth.signup);
         assert_eq!(effective.auth.mailer, auth.mailer);
         assert!(!effective.auth.secure_cookies);
-        assert_eq!(effective.hardening.lockout, LockoutPolicy::default());
+        assert_eq!(effective.hardening.lockout, Some(LockoutPolicy::default()));
         assert_eq!(
             effective.hardening.rate_limit,
             LoginHardeningConfig::default().rate_limit

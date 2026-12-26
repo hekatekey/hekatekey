@@ -293,6 +293,26 @@ impl Default for OAuthRateLimitSettings {
     }
 }
 
+/// Password grants per confidential client per window, on top of the limit
+/// each user name has (`rateLimit`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct PasswordGrantRateLimitSettings {
+    /// Requests allowed per window (1 to 1000000).
+    pub max_requests: u32,
+    /// Window length (1 to 86400 seconds).
+    pub window_seconds: i64,
+}
+
+impl Default for PasswordGrantRateLimitSettings {
+    fn default() -> Self {
+        PasswordGrantRateLimitSettings {
+            max_requests: 600,
+            window_seconds: 60,
+        }
+    }
+}
+
 /// NIST SP 800-63B-4 password policy and breached-password defense.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
@@ -364,6 +384,8 @@ pub struct GlobalSettings {
     pub dpop: DpopSettings,
     pub token_exchange: TokenExchangeSettings,
     pub oauth_rate_limit: OAuthRateLimitSettings,
+    /// Limit of a confidential client on the password grant.
+    pub password_grant_rate_limit: PasswordGrantRateLimitSettings,
     /// Scope names API keys may be minted with. Empty: none.
     pub scope_catalog: Vec<String>,
     /// Scopes a signed-in member holds, by role (`owner`, `admin`,
@@ -427,6 +449,7 @@ impl Default for GlobalSettings {
             dpop: DpopSettings::default(),
             token_exchange: TokenExchangeSettings::default(),
             oauth_rate_limit: OAuthRateLimitSettings::default(),
+            password_grant_rate_limit: PasswordGrantRateLimitSettings::default(),
             scope_catalog: Vec::new(),
             role_scopes: BTreeMap::new(),
             oauth: OAuthSettings::default(),
@@ -483,6 +506,19 @@ pub struct OrganizationSettings {
     /// longer value is capped at the global one when used, because signing
     /// keys are retired on the global lifetime's schedule.
     pub access_token_ttl_seconds: Option<i64>,
+    /// Password rules of this organization, on top of the deployment's
+    /// `passwordPolicy`, in Keycloak's syntax: `length(12) and digits(1)`
+    /// (see docs/configuration.md).
+    pub password_policy: Option<String>,
+    /// The account lockout of this organization's members, instead of the
+    /// deployment's `lockout`: `protected`, `failureFactor`, `strategy`
+    /// (`MULTIPLE` or `LINEAR`), `waitIncrementSeconds`,
+    /// `maxFailureWaitSeconds`, `maxDeltaTimeSeconds`,
+    /// `quickLoginCheckMilliseconds`, `minimumQuickLoginWaitSeconds`,
+    /// `permanentLockout`, `maxTemporaryLockouts` and
+    /// `maxSecondaryAuthFailures` (see docs/configuration.md).
+    #[schema(value_type = Option<Object>)]
+    pub brute_force: Option<hekatekey_identity::brute_force::BruteForce>,
     /// `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the
     /// algorithm access tokens of this organization are signed with. Also
     /// becomes this organization's default for signed responses unless

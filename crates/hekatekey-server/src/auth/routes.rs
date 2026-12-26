@@ -25,6 +25,7 @@ use hekatekey_identity::invitation::{
     generate_invitation_token, hash_invitation_token, invitation_state, validate_invitation_role,
     Invitation, InvitationState, DEFAULT_INVITATION_TTL_DAYS,
 };
+use hekatekey_identity::lockout::{Cleared, FailedFactor};
 use hekatekey_identity::oidc::amr_for;
 use hekatekey_identity::org_store::{usable_email, Membership};
 use hekatekey_identity::password_policy::{
@@ -44,6 +45,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::login_hardening::{self, record_action, ClientContext};
+use super::new_password::{self, Holder};
 use super::{
     clear_session_cookie, cookie_session_id, format_api_key, is_same_origin, session_cookie,
     CurrentUser, HekatekeyState, Principal, SignupPolicy,
@@ -281,7 +283,7 @@ fn parse_requested_scopes(
         .map_err(|e| bad_request(e.to_string()))
 }
 
-fn bad_request(message: impl Into<String>) -> ApiError {
+pub(crate) fn bad_request(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, message.into())
 }
 
@@ -891,8 +893,10 @@ pub async fn login(
         return Ok(refused);
     }
     let known = super::sign_in_name::resolve(auth, None, &body.email).await?;
-    let Some(user) = login_hardening::check_password(auth, known, &body.password, &client).await?
-    else {
+    let (name, wanted) = (&body.email, body.organization_id);
+    let checked =
+        login_hardening::check_password(auth, name, known, wanted, &body.password, &client);
+    let Some(user) = checked.await? else {
         auth.metrics.record_auth_failure("login_failed");
         return Err(login_hardening::wrong_credentials());
     };
@@ -911,6 +915,10 @@ pub async fn login(
         .or_else(|| organizations.first())
         .map(|organization| organization.organization_id)
         .ok_or_else(|| forbidden("this account does not belong to any organization"))?;
+    if login_hardening::is_locked_at(auth, user.user_id, chosen, &client).await? {
+        auth.metrics.record_auth_failure("login_failed");
+        return Err(login_hardening::wrong_credentials());
+    }
     if let Some(challenge) =
         super::mfa_routes::begin_mfa_challenge(auth, user.user_id, chosen, &client).await?
     {
@@ -1091,7 +1099,8 @@ pub async fn switch_organization(
         (status = 400, description = "The new password is invalid or the same as the current one", body = ErrorResponse),
         (status = 401, description = "Not signed in, or wrong current password", body = ErrorResponse),
         (status = 403, description = "Called with an API key, or cross-site", body = ErrorResponse),
-        (status = 429, description = "Too many failed attempts; try again later", body = ErrorResponse),
+        (status = 429, description = "Too many failed attempts, or requests from this address; try again later", body = ErrorResponse),
+        (status = 503, description = "The rate limiter is unavailable; nothing was checked", body = ErrorResponse),
     )
 )]
 pub async fn change_password(
@@ -1099,7 +1108,7 @@ pub async fn change_password(
     user: CurrentUser,
     client: ClientContext,
     Json(body): Json<ChangePasswordRequest>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     // Same-origin is already enforced: `CurrentUser` only exists for a
     // cookie session, and `authenticate` refuses cross-site writes carrying
     // one before this handler runs.
@@ -1109,9 +1118,13 @@ pub async fn change_password(
         .get_user(user.user_id)
         .await
         .map_err(|e| platform("loading the user", e))?;
+    if let Some(refused) = login_hardening::enforce_rate_limit(auth, "password", &client).await {
+        return Ok(refused);
+    }
     // The account lockout, not a separate counter: a wrong current password
     // here is a password guess like any other.
-    if login_hardening::is_account_locked(auth, user.user_id).await? {
+    let _turn = login_hardening::turn(auth, user.user_id).await;
+    if login_hardening::is_account_locked(auth, user.user_id, Some(user.org_id)).await? {
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "too many failed sign-in attempts; try again in a few minutes".to_string(),
@@ -1125,32 +1138,30 @@ pub async fn change_password(
     .await
     .is_none()
     {
-        login_hardening::record_credential_failure(auth, user.user_id, Some(user.org_id), &client)
-            .await;
+        login_hardening::record_credential_failure(
+            auth,
+            user.user_id,
+            Some(user.org_id),
+            FailedFactor::Password,
+            &client,
+        )
+        .await;
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "wrong current password".to_string(),
         ));
     }
-    login_hardening::clear_failures(auth, user.user_id).await;
+    login_hardening::clear_failures(auth, user.user_id, Some(user.org_id), Cleared::Password).await;
 
-    let has_mfa = auth
-        .hardening
-        .mfa
-        .is_totp_enabled(user.user_id)
-        .await
-        .unwrap_or(false);
-    validate_password_for_policy(auth, &body.new_password, has_mfa).await?;
+    let account = Holder::Account(user.user_id);
+    new_password::check(auth, account, &body.new_password).await?;
     if body.new_password == body.current_password {
         return Err(bad_request(
             "the new password must be different from the current one",
         ));
     }
     let password_hash = hash_secret(body.new_password, false).await?;
-    auth.credentials
-        .set_password_hash(user.user_id, &password_hash)
-        .await
-        .map_err(|e| platform("changing the password", e))?;
+    new_password::store(auth, user.user_id, &password_hash).await?;
 
     // The password has changed; a failure from here on is a 500 rather than
     // a silent success, because other sessions might still be alive.
@@ -1213,7 +1224,7 @@ pub async fn change_password(
         "The password was changed",
     )
     .await;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 // ── organizations ────────────────────────────────────────────────────────
@@ -1970,9 +1981,11 @@ pub async fn accept_invitation(
             {
                 return Ok(refused);
             }
-            let Some(verified) =
-                login_hardening::check_password(auth, Some(account), password, &client).await?
-            else {
+            let (name, org_id) = (&invitation.email, Some(invitation.org_id));
+            let known = Some(account);
+            let checked =
+                login_hardening::check_password(auth, name, known, org_id, password, &client);
+            let Some(verified) = checked.await? else {
                 return Err(ApiError::new(
                     StatusCode::UNAUTHORIZED,
                     "wrong password".to_string(),
@@ -1992,14 +2005,19 @@ pub async fn accept_invitation(
                 email_proved(auth, account_id).await;
                 return Ok(challenge);
             }
-            login_hardening::clear_failures(auth, account_id).await;
+            login_hardening::clear_failures(auth, account_id, org_id, Cleared::Password).await;
             account_id
         }
         (None, None) => {
             let password = body
                 .password
                 .ok_or_else(|| bad_request("choose a password"))?;
-            validate_password_for_policy(auth, &password, false).await?;
+            let member = Holder::Member {
+                org_id: invitation.org_id,
+                user_name: None,
+                email: Some(&invitation.email),
+            };
+            new_password::check(auth, member, &password).await?;
             let display_name = optional_display_name(body.display_name.as_deref())?;
             let password_hash = hash_secret(password, false).await?;
             let (user, _) = auth

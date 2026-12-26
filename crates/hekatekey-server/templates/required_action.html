@@ -11,6 +11,7 @@
   <input type="hidden" name="interaction" value="{{ interaction }}">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   {% if action.alias == "UPDATE_PASSWORD" %}
+  {% if not action.initiated %}<p class="ws-subtitle" id="password-expired">{{ t["action.password_expired"] }}</p>{% endif %}
   <div class="ws-field">
     <label class="ws-label" for="password-new">{{ t["action.password_new"] }}</label>
     <input class="ws-input" id="password-new" name="password-new" type="password" autocomplete="new-password" required autofocus>
@@ -63,7 +64,7 @@
     <button class="ws-button ws-button-secondary" id="kc-decline" type="submit" name="cancel" value="on" formnovalidate>{{ t["action.decline"] }}</button>
     <button class="ws-button" id="kc-accept" type="submit" name="accept" value="on">{{ t["action.accept"] }}</button>
   {% else %}
-    <button class="ws-button ws-button-secondary" id="cancel-aia" type="submit" name="cancel-aia" value="true" formnovalidate>{{ t["action.cancel"] }}</button>
+    {% if action.initiated %}<button class="ws-button ws-button-secondary" id="cancel-aia" type="submit" name="cancel-aia" value="true" formnovalidate>{{ t["action.cancel"] }}</button>{% endif %}
     <button class="ws-button" id="kc-submit" type="submit">{% if action.alias == "delete_account" %}{{ t["action.delete_confirm"] }}{% else %}{{ t["action.submit"] }}{% endif %}</button>
   {% endif %}
   </div>

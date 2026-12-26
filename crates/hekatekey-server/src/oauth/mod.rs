@@ -55,6 +55,7 @@ pub mod interaction;
 pub mod pages;
 pub mod par;
 pub mod params;
+pub(crate) mod password_grant;
 pub mod profile;
 pub mod rar;
 pub mod resources;

@@ -33,8 +33,8 @@ use serde_json::{Map, Value};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::administrator_policy;
 use super::registration::{audit, issue_secret, prepare_metadata, reconcile_secret, Reply};
-use super::registration_policy;
 use crate::auth::login_hardening::{record_action, ClientContext};
 use crate::auth::CurrentUser;
 use crate::state::HekatekeyState;
@@ -274,7 +274,7 @@ pub async fn create_client(
     require_client_admin(&state, &user, org_id).await?;
     let body = body_object(body)?;
     let settings = state.org_settings(org_id).await?;
-    let metadata = prepare_metadata(&state, &settings, &registration_policy(&settings), &body)
+    let metadata = prepare_metadata(&state, &settings, &administrator_policy(&settings), &body)
         .await
         .map_err(AdminError::Response)?;
     let client_id = generate_client_id();
@@ -374,7 +374,7 @@ pub async fn update_client(
     let client = load_to_change(&state, org_id, &client_id).await?;
     let body = body_object(body)?;
     let settings = state.org_settings(org_id).await?;
-    let metadata = prepare_metadata(&state, &settings, &registration_policy(&settings), &body)
+    let metadata = prepare_metadata(&state, &settings, &administrator_policy(&settings), &body)
         .await
         .map_err(AdminError::Response)?;
     let secret = reconcile_secret(&state, &client, &metadata, settings.clients.secret_ttl)
