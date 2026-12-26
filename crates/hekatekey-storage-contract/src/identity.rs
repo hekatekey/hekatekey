@@ -8,7 +8,7 @@ use hekatekey_identity::rules;
 use hekatekey_identity::session::{is_session_active, SessionLimits, SessionRule};
 use uuid::Uuid;
 
-use crate::Stores;
+use crate::{last_owner, Stores};
 
 /// End-to-end shape of "create an org, add members at different roles,
 /// list them back" — the basic use case everything else in this suite
@@ -156,167 +156,137 @@ pub async fn add_member_rejects_super_admin(stores: &Stores) {
     );
 }
 
-/// The core invariant this whole crate exists to protect: the sole active
-/// owner of an organization can neither be removed nor demoted. This test
-/// exercises the REAL round trip — `count_active_owners` read from
-/// the database, fed into the pure `rules.rs` guard, which is what a host's
-/// service layer is expected to do before calling a mutating store method.
-pub async fn last_active_owner_guard_blocks_removal_and_demotion(stores: &Stores) {
-    let store = stores.orgs.clone();
-    let org = store.create_organization("Solo Owner Co").await.unwrap();
-    let owner = store
-        .upsert_user(Uuid::now_v7(), Some("solo@co.test"), None)
-        .await
-        .unwrap();
-    let admin = store
-        .upsert_user(Uuid::now_v7(), Some("admin@co.test"), None)
-        .await
-        .unwrap();
-
-    store
-        .add_member(org.org_id, owner.user_id, Role::Owner, MemberStatus::Active)
-        .await
-        .unwrap();
-    store
-        .add_member(org.org_id, admin.user_id, Role::Admin, MemberStatus::Active)
-        .await
-        .unwrap();
-
-    // Exactly one active owner right now.
-    let active_owners = store.count_active_owners(org.org_id).await.unwrap();
-    assert_eq!(active_owners, 1);
-
-    let owner_membership = store
-        .get_membership(org.org_id, owner.user_id)
-        .await
-        .unwrap();
-
-    // Guard rejects removing the sole active owner...
-    let removal = rules::validate_member_removal(
-        owner_membership.role,
-        owner_membership.status,
-        active_owners,
-    );
-    assert!(
-        removal.is_err(),
-        "removing the last active owner must be rejected by the guard"
-    );
-    // ...and a caller that actually respects the guard never issues the
-    // DELETE. (A caller that ignored the guard could still delete the row
-    // directly — the guard is a service-layer precondition, not a DB
-    // constraint — so this test only proves the guard itself says no.)
-
-    // Guard rejects demoting the sole active owner to Admin...
-    let demotion = rules::validate_role_change(
-        owner_membership.role,
-        owner_membership.status,
-        Role::Admin,
-        active_owners,
-    );
-    assert!(
-        demotion.is_err(),
-        "demoting the last active owner must be rejected by the guard"
-    );
-
-    // ...and rejects the owner leaving voluntarily.
-    let leaving = rules::validate_leave(
-        owner_membership.role,
-        owner_membership.status,
-        active_owners,
-    );
-    assert!(leaving.is_err(), "the last active owner cannot leave");
-
-    // Promote the admin to a second active owner — now removing/demoting
-    // the ORIGINAL owner is fine, proving the guard tracks the real count,
-    // not a fixed "owner" identity.
-    store
-        .change_member_role(org.org_id, admin.user_id, Role::Owner)
-        .await
-        .unwrap();
-    let active_owners_after = store.count_active_owners(org.org_id).await.unwrap();
-    assert_eq!(active_owners_after, 2);
-
-    let removal_after = rules::validate_member_removal(
-        owner_membership.role,
-        owner_membership.status,
-        active_owners_after,
-    );
-    assert!(
-        removal_after.is_ok(),
-        "removal is fine once a second active owner exists"
-    );
-
-    // And it actually works end-to-end against real storage.
-    store
-        .remove_member(org.org_id, owner.user_id)
-        .await
-        .unwrap();
-    let remaining = store.list_members(org.org_id).await.unwrap();
-    assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].user_id, admin.user_id);
-    assert_eq!(remaining[0].role, Role::Owner);
+/// An organization with an owner per `emails`, active: its id and theirs.
+async fn owned(stores: &Stores, name: &str, emails: &[String]) -> (Uuid, Vec<Uuid>) {
+    let org = stores.orgs.create_organization(name).await.unwrap().org_id;
+    let mut owners = Vec::new();
+    for email in emails {
+        owners.push(member(stores, org, email, Role::Owner, MemberStatus::Active).await);
+    }
+    (org, owners)
 }
 
-/// A `Pending` owner invite must never count toward `active_owner_count` —
-/// otherwise inviting a second owner who hasn't accepted yet would
-/// silently let the guard release its grip on the real (sole, active)
-/// owner.
-pub async fn pending_owner_invite_does_not_count_as_an_active_owner(stores: &Stores) {
-    let store = stores.orgs.clone();
-    let org = store
-        .create_organization("Pending Invite Co")
-        .await
-        .unwrap();
-    let owner = store
-        .upsert_user(Uuid::now_v7(), Some("owner@pending.test"), None)
-        .await
-        .unwrap();
-    let invitee = store
-        .upsert_user(Uuid::now_v7(), Some("invitee@pending.test"), None)
-        .await
-        .unwrap();
+async fn member(stores: &Stores, org: Uuid, email: &str, role: Role, status: MemberStatus) -> Uuid {
+    let user = stores.orgs.upsert_user(Uuid::now_v7(), Some(email), None);
+    let user = user.await.unwrap().user_id;
+    let added = stores.orgs.add_member(org, user, role, status).await;
+    added.unwrap();
+    user
+}
 
-    store
-        .add_member(org.org_id, owner.user_id, Role::Owner, MemberStatus::Active)
-        .await
-        .unwrap();
-    store
-        .add_member(
-            org.org_id,
-            invitee.user_id,
-            Role::Owner,
-            MemberStatus::Pending,
-        )
-        .await
-        .unwrap();
+/// The owners who can act.
+async fn usable_owners(stores: &Stores, org: Uuid) -> Vec<Uuid> {
+    let mut owners = Vec::new();
+    for membership in stores.orgs.list_members(org).await.unwrap() {
+        let record = stores.admin.get_member_record(org, membership.user_id);
+        if record.await.unwrap().standing().is_usable_owner() {
+            owners.push(membership.user_id);
+        }
+    }
+    owners
+}
 
-    let active_owners = store.count_active_owners(org.org_id).await.unwrap();
-    assert_eq!(
-        active_owners, 1,
-        "a Pending owner invite must not count as active"
-    );
+/// The last owner is refused, with nothing changed, until there is another
+/// who accepted.
+pub async fn the_last_owner_is_neither_removed_nor_demoted(stores: &Stores) {
+    let (orgs, active) = (&stores.orgs, MemberStatus::Active);
+    let (org, owners) = owned(stores, "Solo Owner Co", &["solo@co.test".into()]).await;
+    let owner = owners[0];
+    let admin = member(stores, org, "admin@co.test", Role::Admin, active).await;
+    let (invited, pending) = ("invited@co.test", MemberStatus::Pending);
+    let invited = member(stores, org, invited, Role::Owner, pending).await;
 
-    let owner_membership = store
-        .get_membership(org.org_id, owner.user_id)
+    let before = orgs.get_membership(org, owner).await.unwrap();
+    last_owner(orgs.remove_member(org, owner).await);
+    last_owner(orgs.change_member_role(org, owner, Role::Admin).await);
+    last_owner(orgs.set_member_status(org, owner, pending).await);
+    last_owner(stores.admin.set_member_suspended(org, owner, true).await);
+    assert_eq!(orgs.get_membership(org, owner).await.unwrap(), before);
+    assert_eq!(usable_owners(stores, org).await, [owner]);
+    // Owner again, or active again, is no loss.
+    let again = orgs.change_member_role(org, owner, Role::Owner).await;
+    assert_eq!(again.unwrap(), before);
+    orgs.set_member_status(org, owner, active).await.unwrap();
+
+    // Accepting makes the invited one count.
+    orgs.set_member_status(org, invited, active).await.unwrap();
+    orgs.remove_member(org, owner).await.unwrap();
+    last_owner(orgs.remove_member(org, invited).await);
+    orgs.change_member_role(org, admin, Role::Owner)
         .await
         .unwrap();
-    let removal = rules::validate_member_removal(
-        owner_membership.role,
-        owner_membership.status,
-        active_owners,
-    );
-    assert!(
-        removal.is_err(),
-        "the real active owner is still the sole one until the invite is accepted"
-    );
+    let demoted = orgs.change_member_role(org, invited, Role::Member).await;
+    assert_eq!(demoted.unwrap().role, Role::Member);
+    assert_eq!(usable_owners(stores, org).await, [admin]);
+    let nobody = orgs.remove_member(org, Uuid::now_v7()).await.unwrap_err();
+    assert_eq!(nobody.status_code(), 404);
+}
 
-    // Once accepted, it DOES count.
-    store
-        .set_member_status(org.org_id, invitee.user_id, MemberStatus::Active)
-        .await
-        .unwrap();
-    let active_owners_after_accept = store.count_active_owners(org.org_id).await.unwrap();
-    assert_eq!(active_owners_after_accept, 2);
+/// Every owner goes at the same time, each in another way: one is refused,
+/// and stays.
+pub async fn owners_going_at_once_leave_one(stores: &Stores) {
+    for round in 0..4 {
+        let emails: Vec<String> = (0..6).map(|n| format!("o{n}@r{round}.test")).collect();
+        let (org, owners) = owned(stores, "Everybody Out", &emails).await;
+        let going = owners.iter().enumerate().map(|(n, &owner)| {
+            let stores = stores.clone();
+            tokio::spawn(async move {
+                match n % 3 {
+                    0 => stores.orgs.remove_member(org, owner).await,
+                    1 => {
+                        let demoted = stores.orgs.change_member_role(org, owner, Role::Admin);
+                        demoted.await.map(|_| ())
+                    }
+                    _ => stores.admin.set_member_suspended(org, owner, true).await,
+                }
+            })
+        });
+        let mut stayed = Vec::new();
+        for (owner, gone) in owners.iter().zip(going.collect::<Vec<_>>()) {
+            if let Err(refused) = gone.await.unwrap() {
+                last_owner(Err::<(), _>(refused));
+                stayed.push(*owner);
+            }
+        }
+        assert_eq!(stayed.len(), 1);
+        assert_eq!(usable_owners(stores, org).await, stayed);
+    }
+}
+
+/// An owner hands over to two at once, while one of them is being removed.
+pub async fn ownership_goes_to_one_who_is_still_there(stores: &Stores) {
+    for round in 0..4 {
+        let (org, owners) = owned(stores, "Heirs", &[format!("o@h{round}.test")]).await;
+        let mut heirs = Vec::new();
+        for n in 0..2 {
+            let email = format!("heir{n}@h{round}.test");
+            let active = MemberStatus::Active;
+            heirs.push(member(stores, org, &email, Role::Admin, active).await);
+        }
+        let to = |heir: Uuid| {
+            let (orgs, owner) = (stores.orgs.clone(), owners[0]);
+            tokio::spawn(async move { orgs.transfer_ownership(org, owner, heir).await })
+        };
+        let orgs = stores.orgs.clone();
+        let first = heirs[0];
+        let (one, other, removed) = (
+            to(heirs[0]),
+            to(heirs[1]),
+            tokio::spawn(async move { orgs.remove_member(org, first).await }),
+        );
+        let transferred = [one.await.unwrap().is_ok(), other.await.unwrap().is_ok()];
+        let removed = removed.await.unwrap().is_ok();
+        // Whoever lost found an owner no more, or an heir no more.
+        let heir = match transferred {
+            [true, false] => heirs[0],
+            [false, true] => heirs[1],
+            _ => panic!("round {round}: {transferred:?}"),
+        };
+        assert_eq!(usable_owners(stores, org).await, [heir]);
+        assert_eq!(removed, heir == heirs[1]);
+        let was = stores.orgs.get_membership(org, owners[0]).await.unwrap();
+        assert_eq!(was.role, Role::Admin);
+    }
 }
 
 /// Invite-lifecycle guards: cancel/resend only make sense while an invite
@@ -358,74 +328,43 @@ pub async fn invite_lifecycle_guards(stores: &Stores) {
     assert!(rules::validate_resend_invite(accepted.status).is_err());
 }
 
-/// Ownership transfer preconditions: only the current owner may transfer,
-/// and only to an already-active member.
-pub async fn transfer_ownership_guard(stores: &Stores) {
-    let store = stores.orgs.clone();
-    let org = store.create_organization("Transfer Co").await.unwrap();
-    let owner = store
-        .upsert_user(Uuid::now_v7(), Some("owner@transfer.test"), None)
-        .await
-        .unwrap();
-    let pending_admin = store
-        .upsert_user(Uuid::now_v7(), Some("pending@transfer.test"), None)
-        .await
-        .unwrap();
-    let active_admin = store
-        .upsert_user(Uuid::now_v7(), Some("active@transfer.test"), None)
-        .await
-        .unwrap();
+/// Only an owner hands over, and only to an active member who can act in
+/// their place.
+pub async fn ownership_goes_from_an_owner_to_an_active_member(stores: &Stores) {
+    let (orgs, active) = (&stores.orgs, MemberStatus::Active);
+    let (org, owners) = owned(stores, "Transfer Co", &["owner@transfer.test".into()]).await;
+    let owner = owners[0];
+    let (pending, admin) = (MemberStatus::Pending, Role::Admin);
+    let invited = member(stores, org, "invited@transfer.test", admin, pending).await;
+    let suspended = member(stores, org, "suspended@transfer.test", admin, active).await;
+    let suspend = stores.admin.set_member_suspended(org, suspended, true);
+    suspend.await.unwrap();
+    let heir = member(stores, org, "heir@transfer.test", admin, active).await;
 
-    store
-        .add_member(org.org_id, owner.user_id, Role::Owner, MemberStatus::Active)
-        .await
-        .unwrap();
-    store
-        .add_member(
-            org.org_id,
-            pending_admin.user_id,
-            Role::Admin,
-            MemberStatus::Pending,
-        )
-        .await
-        .unwrap();
-    store
-        .add_member(
-            org.org_id,
-            active_admin.user_id,
-            Role::Admin,
-            MemberStatus::Active,
-        )
-        .await
-        .unwrap();
+    let transfer = async |from, to| {
+        let refused = orgs.transfer_ownership(org, from, to).await.err()?;
+        rules::OrgRuleViolation::of(&refused)
+    };
+    use rules::OrgRuleViolation as V;
+    assert_eq!(
+        transfer(owner, invited).await,
+        Some(V::TargetNotActiveMember)
+    );
+    assert_eq!(
+        transfer(heir, owner).await,
+        Some(V::OnlyOwnerCanTransferOwnership)
+    );
+    assert_eq!(transfer(owner, suspended).await, Some(V::LastActiveOwner));
+    let nobody = orgs.transfer_ownership(org, owner, Uuid::now_v7()).await;
+    assert_eq!(nobody.unwrap_err().status_code(), 404);
+    assert_eq!(usable_owners(stores, org).await, [owner]);
+    let kept = orgs.get_membership(org, suspended).await.unwrap();
+    assert_eq!(kept.role, Role::Admin);
 
-    let owner_membership = store
-        .get_membership(org.org_id, owner.user_id)
-        .await
-        .unwrap();
-    let pending_membership = store
-        .get_membership(org.org_id, pending_admin.user_id)
-        .await
-        .unwrap();
-    let active_membership = store
-        .get_membership(org.org_id, active_admin.user_id)
-        .await
-        .unwrap();
-
-    // Can't transfer to a still-pending invite.
-    assert!(
-        rules::validate_transfer_ownership(owner_membership.role, pending_membership.status)
-            .is_err()
-    );
-    // Can transfer to an active member.
-    assert!(
-        rules::validate_transfer_ownership(owner_membership.role, active_membership.status).is_ok()
-    );
-    // A non-owner (even an Admin) can't initiate a transfer at all.
-    assert!(
-        rules::validate_transfer_ownership(active_membership.role, active_membership.status)
-            .is_err()
-    );
+    orgs.transfer_ownership(org, owner, heir).await.unwrap();
+    assert_eq!(usable_owners(stores, org).await, [heir]);
+    let was = orgs.get_membership(org, owner).await.unwrap();
+    assert_eq!(was.role, Role::Admin);
 }
 
 /// Hierarchical groups: a parent/child pair within one org, membership

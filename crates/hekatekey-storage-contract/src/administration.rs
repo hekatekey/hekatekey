@@ -7,7 +7,7 @@ use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::session::SessionLimits;
 use uuid::Uuid;
 
-use crate::Stores;
+use crate::{last_owner, Stores};
 
 async fn user(
     orgs: &std::sync::Arc<dyn OrganizationStore>,
@@ -179,7 +179,7 @@ pub async fn member_directory_searches_filters_pages_and_reports_activity(stores
         .unwrap();
     assert_eq!(record.last_sign_in_at, Some(s.created_at));
     assert!(record.last_seen_at.is_some());
-    assert!(record.is_usable_owner());
+    assert!(record.standing().is_usable_owner());
     let elsewhere = admin_store
         .get_member_record(other.org_id, owner.user_id)
         .await
@@ -203,7 +203,7 @@ pub async fn member_directory_searches_filters_pages_and_reports_activity(stores
     assert_eq!(err.status_code(), 404);
 }
 
-pub async fn suspension_disable_and_org_suspension_drive_access_state_and_owner_count(
+pub async fn suspension_disable_and_org_suspension_drive_access_state_and_the_last_owner(
     stores: &Stores,
 ) {
     let orgs = stores.orgs.clone();
@@ -215,10 +215,6 @@ pub async fn suspension_disable_and_org_suspension_drive_access_state_and_owner_
         .await
         .unwrap()
         .is_blocked());
-    assert_eq!(
-        admin_store.count_usable_owners(org.org_id).await.unwrap(),
-        1
-    );
 
     // Member suspension: timestamp is sticky, then cleared.
     admin_store
@@ -258,38 +254,24 @@ pub async fn suspension_disable_and_org_suspension_drive_access_state_and_owner_
         404
     );
 
-    // Owner count excludes suspended owners and disabled accounts.
-    let second_owner = user(&orgs, "second@blocky.test", None).await;
-    orgs.add_member(
-        org.org_id,
-        second_owner.user_id,
-        Role::Owner,
-        MemberStatus::Active,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        admin_store.count_usable_owners(org.org_id).await.unwrap(),
-        2
-    );
-    admin_store
-        .set_member_suspended(org.org_id, second_owner.user_id, true)
+    // An owner suspended, or whose account is disabled, does not stand in
+    // for the last who can act.
+    let second = user(&orgs, "second@blocky.test", None).await.user_id;
+    orgs.add_member(org.org_id, second, Role::Owner, MemberStatus::Active)
         .await
         .unwrap();
-    assert_eq!(
-        admin_store.count_usable_owners(org.org_id).await.unwrap(),
-        1
-    );
+    let suspend = |id, on| admin_store.set_member_suspended(org.org_id, id, on);
+    suspend(second, true).await.unwrap();
+    last_owner(suspend(owner.user_id, true).await);
+    suspend(second, false).await.unwrap();
+    admin_store.set_user_disabled(second, true).await.unwrap();
+    last_owner(suspend(owner.user_id, true).await);
+    last_owner(orgs.remove_member(org.org_id, owner.user_id).await);
+    // An operator may disable the account all the same.
     admin_store
         .set_user_disabled(owner.user_id, true)
         .await
         .unwrap();
-    assert_eq!(
-        admin_store.count_usable_owners(org.org_id).await.unwrap(),
-        0
-    );
-    // ...while the pre-existing active-owner count is unchanged.
-    assert_eq!(orgs.count_active_owners(org.org_id).await.unwrap(), 2);
 
     // Account disable blocks the user in every organization.
     let state = admin_store

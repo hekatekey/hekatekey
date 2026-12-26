@@ -11,6 +11,7 @@
 //! its own scratch database; skipped when `HEKATEKEY_TEST_DATABASE_URL` is
 //! not set.
 
+use hekatekey_identity::rules::OrgRuleViolation;
 use hekatekey_server::testing;
 
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, COOKIE, ORIGIN, SET_COOKIE};
@@ -862,6 +863,38 @@ async fn members_roles_removal_leave_and_transfer_respect_the_last_owner() {
     let (_, members) = call(admin.get(&members_url)).await;
     assert_eq!(members.as_array().unwrap().len(), 1);
 
+    test_db.cleanup().await;
+}
+
+/// Of two owners who leave at once, or remove each other, one stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_owners_going_at_once_leave_one() {
+    let Some((pool, test_db)) = isolated_pool("owners").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let cannot_leave = OrgRuleViolation::LastActiveOwnerCannotLeave.to_string();
+    for round in 0..4 {
+        let (one, _, _) = signup(&app, &format!("one{round}@example.com"), "Acme").await;
+        let (token, _) = invite(&app, &one, &format!("two{round}@example.com"), "admin").await;
+        let (two, me) = accept_as_new_account(&app, &token).await;
+        let id = me["user"]["userId"].as_str().unwrap();
+        let url = app.url(&format!("/organizations/current/members/{id}"));
+        let promoted = call(one.patch(url).json(&json!({ "role": "owner" }))).await;
+        assert_eq!(promoted.0, 204, "{}", promoted.1);
+
+        let leave = |who: &reqwest::Client| call(who.post(app.url("/organizations/current/leave")));
+        let answers = tokio::join!(leave(&one), leave(&two));
+        let (stayed, refused) = match (answers.0, answers.1) {
+            ((204, _), (400, body)) => (two, body),
+            ((400, body), (204, _)) => (one, body),
+            other => panic!("round {round}: {other:?}"),
+        };
+        assert_eq!(refused["error"], cannot_leave);
+        let (_, me) = call(stayed.get(app.url("/auth/me"))).await;
+        assert_eq!(me["organization"]["role"], "owner");
+    }
     test_db.cleanup().await;
 }
 

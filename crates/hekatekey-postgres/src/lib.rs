@@ -67,6 +67,7 @@ pub mod mfa_challenge_store;
 pub mod mfa_store;
 pub mod oauth_client_store;
 pub mod oidc_store;
+mod owners;
 pub mod par_store;
 pub mod password_reset_store;
 pub mod permission;

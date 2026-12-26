@@ -37,8 +37,8 @@ use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::{
     authorize_admin_read, authorize_member_action, authorize_platform_action, effective_admin_role,
-    find_by_ref, session_ref, validate_owner_loss, MemberAction, MemberQuery, MemberRecord,
-    PlatformAction, MAX_MEMBER_PAGE,
+    find_by_ref, session_ref, MemberAction, MemberQuery, MemberRecord, PlatformAction,
+    MAX_MEMBER_PAGE,
 };
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::refresh::FamilyRevocationReason;
@@ -144,7 +144,20 @@ fn admin_store(auth: &HekatekeyState) -> &dyn AdminStorage {
 
 /// A `Error` as a response: 400/403/404 keep their message, the
 /// rest is a logged 500.
+/// The answer to a change an organization rule refused, if one did.
+pub(super) fn refused_by_rule(e: &Error) -> Option<ApiError> {
+    let violation = rules::OrgRuleViolation::of(e)?;
+    let status = match violation {
+        rules::OrgRuleViolation::OnlyOwnerCanTransferOwnership => StatusCode::FORBIDDEN,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    Some(ApiError::new(status, violation.to_string()))
+}
+
 fn platform(context: &str, e: Error) -> ApiError {
+    if let Some(refused) = refused_by_rule(&e) {
+        return refused;
+    }
     match e.status_code() {
         400 => ApiError::new(StatusCode::BAD_REQUEST, e.to_string()),
         403 => ApiError::new(StatusCode::FORBIDDEN, e.to_string()),
@@ -279,20 +292,6 @@ async fn authorize_on_member(
     )
     .map_err(|denied| platform("authorizing", denied.into()))?;
     Ok(target)
-}
-
-/// The organization would be left without a usable owner.
-async fn guard_owner_loss(
-    auth: &HekatekeyState,
-    org_id: Uuid,
-    target: &MemberRecord,
-) -> Result<(), ApiError> {
-    let usable = admin_store(auth)
-        .count_usable_owners(org_id)
-        .await
-        .map_err(|e| internal_error("counting owners", e))?;
-    validate_owner_loss(target.is_usable_owner(), usable)
-        .map_err(|violation| ApiError::new(StatusCode::BAD_REQUEST, violation.to_string()))
 }
 
 /// End `user_id`'s access to `org_id`: their sessions there, then their
@@ -582,8 +581,7 @@ pub async fn suspend_member(
     Path((org_id, user_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<RevokedSessions>, ApiError> {
     let auth = &state;
-    let target = authorize_on_member(auth, &user, org_id, user_id, MemberAction::Suspend).await?;
-    guard_owner_loss(auth, org_id, &target).await?;
+    authorize_on_member(auth, &user, org_id, user_id, MemberAction::Suspend).await?;
     admin_store(auth)
         .set_member_suspended(org_id, user_id, true)
         .await
@@ -743,19 +741,7 @@ pub async fn remove_org_member(
     Path((org_id, user_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     let auth = &state;
-    let target = authorize_on_member(auth, &user, org_id, user_id, MemberAction::Remove).await?;
-    let active_owners = auth
-        .orgs
-        .count_active_owners(org_id)
-        .await
-        .map_err(|e| internal_error("counting owners", e))?;
-    rules::validate_member_removal(
-        target.membership.role,
-        target.membership.status,
-        active_owners,
-    )
-    .map_err(|violation| ApiError::new(StatusCode::BAD_REQUEST, violation.to_string()))?;
-    guard_owner_loss(auth, org_id, &target).await?;
+    authorize_on_member(auth, &user, org_id, user_id, MemberAction::Remove).await?;
     let leaving = crate::ssf::events::LeavingMember::read(auth, user_id, org_id).await;
     auth.orgs
         .remove_member(org_id, user_id)

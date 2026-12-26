@@ -51,6 +51,7 @@ use crate::keycloak_service_account_store;
 use crate::keycloak_store;
 use crate::member_names;
 use crate::oidc_store::{put_client_policy, StoredClientPolicy};
+use crate::owners;
 use crate::saml_store::{insert_service_provider, replace_service_provider, set_realm_key};
 
 /// Hekatekey's membership roles, realm roles of every realm already.
@@ -162,6 +163,7 @@ pub async fn import(
         write_saml_key(&mut tx, org_id, key, run, &mut summary).await?;
     }
     member_names::lock_org(&mut tx, org_id).await?;
+    let had_owner = owners::has_usable_owner(&mut tx, org_id).await?;
     // Every realm's own admin roles, for the mappings that name them.
     let admin_roles =
         keycloak_service_account_store::seed_realm_management(&mut tx, org_id).await?;
@@ -239,14 +241,13 @@ pub async fn import(
         }
     }
 
-    let owners: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM hekatekey_memberships WHERE org_id = $1 AND role = 'owner' AND status = 'active'",
-    )
-    .bind(org_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(db_err)?;
-    if owners == 0 {
+    if !owners::has_usable_owner(&mut tx, org_id).await? {
+        if had_owner {
+            return Err(Error::bad_request(
+                "the import would leave the organization without an owner who can act: map a \
+                 realm role to owner (--map-role) that one of its owners has",
+            ));
+        }
         finding(
             &mut summary,
             Severity::Info,

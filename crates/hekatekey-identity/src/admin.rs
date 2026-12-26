@@ -56,7 +56,7 @@ use uuid::Uuid;
 
 use crate::org_store::{Membership, User};
 use crate::role::{MemberStatus, Role};
-use crate::rules::OrgRuleViolation;
+use crate::rules::MemberStanding;
 use crate::session::Session;
 
 // ── session refs ─────────────────────────────────────────────────────────
@@ -235,25 +235,6 @@ pub fn authorize_platform_action(
     Ok(())
 }
 
-/// Guard for suspending or removing a member, on top of
-/// [`crate::rules::validate_member_removal`]: the organization must keep
-/// at least one **usable** owner — active, not suspended, account not
-/// disabled.
-///
-/// `target_is_usable_owner` is whether the target currently counts toward
-/// `usable_owner_count` (an active owner who is neither suspended nor
-/// disabled). Taking out an owner who is already unusable never lowers the
-/// count, so it is always fine as far as this rule goes.
-pub fn validate_owner_loss(
-    target_is_usable_owner: bool,
-    usable_owner_count: u32,
-) -> Result<(), OrgRuleViolation> {
-    if target_is_usable_owner && usable_owner_count <= 1 {
-        return Err(OrgRuleViolation::LastActiveOwner);
-    }
-    Ok(())
-}
-
 // ── access state ─────────────────────────────────────────────────────────
 
 /// Everything that can stop a user (or an organization's API key) from
@@ -314,13 +295,15 @@ pub struct MemberRecord {
 }
 
 impl MemberRecord {
-    /// Whether this member counts toward [`validate_owner_loss`]'s usable
-    /// owner count.
-    pub fn is_usable_owner(&self) -> bool {
-        self.membership.role == Role::Owner
-            && self.membership.status == MemberStatus::Active
-            && self.suspended_at.is_none()
-            && self.disabled_at.is_none()
+    /// What the last-owner rule
+    /// ([`validate_owner_loss`](crate::rules::validate_owner_loss)) sees.
+    pub fn standing(&self) -> MemberStanding {
+        MemberStanding {
+            role: self.membership.role,
+            status: self.membership.status,
+            suspended: self.suspended_at.is_some(),
+            disabled: self.disabled_at.is_some(),
+        }
     }
 }
 
@@ -365,7 +348,9 @@ pub trait UserAdminStore: Send + Sync {
     async fn get_member_record(&self, org_id: Uuid, user_id: Uuid) -> Result<MemberRecord, Error>;
 
     /// Suspend (`true`) or reactivate (`false`) a membership. Suspending an
-    /// already-suspended one keeps its first timestamp.
+    /// already-suspended one keeps its first timestamp. The last usable
+    /// owner is refused, as in
+    /// [`OrganizationStore::remove_member`](crate::org_store::OrganizationStore::remove_member).
     /// [`Error::NotFound`] when there is no such membership.
     async fn set_member_suspended(
         &self,
@@ -374,11 +359,9 @@ pub trait UserAdminStore: Send + Sync {
         suspended: bool,
     ) -> Result<(), Error>;
 
-    /// Owners of `org_id` that are active, not suspended and whose account
-    /// is not disabled — the count [`validate_owner_loss`] takes.
-    async fn count_usable_owners(&self, org_id: Uuid) -> Result<u32, Error>;
-
-    /// Disable (`true`) or re-enable (`false`) an account platform-wide.
+    /// Disable (`true`) or re-enable (`false`) an account platform-wide,
+    /// the last usable owner of an organization too: a platform operator
+    /// closes an account whatever it owns.
     /// [`Error::NotFound`] when there is no such user.
     async fn set_user_disabled(&self, user_id: Uuid, disabled: bool) -> Result<(), Error>;
 
@@ -616,18 +599,6 @@ mod tests {
     }
 
     #[test]
-    fn the_last_usable_owner_cannot_be_taken_out() {
-        assert_eq!(
-            validate_owner_loss(true, 1),
-            Err(OrgRuleViolation::LastActiveOwner)
-        );
-        assert!(validate_owner_loss(true, 2).is_ok());
-        // Already suspended/disabled: taking them out loses nothing.
-        assert!(validate_owner_loss(false, 1).is_ok());
-        assert!(validate_owner_loss(false, 0).is_ok());
-    }
-
-    #[test]
     fn any_of_the_three_blocks_blocks_access() {
         let now = Some(Utc::now());
         assert!(!AccessState::default().is_blocked());
@@ -673,10 +644,20 @@ mod tests {
             last_sign_in_at: None,
             last_seen_at: None,
         };
-        assert!(record(Role::Owner, MemberStatus::Active, None, None).is_usable_owner());
-        assert!(!record(Role::Owner, MemberStatus::Pending, None, None).is_usable_owner());
-        assert!(!record(Role::Owner, MemberStatus::Active, Some(now), None).is_usable_owner());
-        assert!(!record(Role::Owner, MemberStatus::Active, None, Some(now)).is_usable_owner());
-        assert!(!record(Role::Admin, MemberStatus::Active, None, None).is_usable_owner());
+        assert!(record(Role::Owner, MemberStatus::Active, None, None)
+            .standing()
+            .is_usable_owner());
+        assert!(!record(Role::Owner, MemberStatus::Pending, None, None)
+            .standing()
+            .is_usable_owner());
+        assert!(!record(Role::Owner, MemberStatus::Active, Some(now), None)
+            .standing()
+            .is_usable_owner());
+        assert!(!record(Role::Owner, MemberStatus::Active, None, Some(now))
+            .standing()
+            .is_usable_owner());
+        assert!(!record(Role::Admin, MemberStatus::Active, None, None)
+            .standing()
+            .is_usable_owner());
     }
 }

@@ -303,6 +303,13 @@ no check of its parents in the transaction: that check would make the sign-ins
 to one organization conflict with each other. Counters are used and not
 timestamps, because Lambda instances' clocks differ.
 
+An organization keeps an owner who can act: active, not suspended, account not
+disabled. A change that ends or lowers an ownership reads all owners and writes
+one, so its transaction also adds to `owners_rev` on the organization, on
+condition that it has not moved since the read. Of two owners who leave at
+once, one starts again and is refused. Other changes to members do not touch
+the counter.
+
 The epoch of a user in an organization is not on the membership. A session can
 exist without one, and removing and adding a member again would reset it and
 revive revoked sessions.

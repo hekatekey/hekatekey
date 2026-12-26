@@ -11,6 +11,7 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::ldap::config::EditMode;
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::role::Role;
+use hekatekey_identity::rules::OrgRuleViolation;
 use hekatekey_identity::scim::patch;
 use hekatekey_identity::scim::precis::{prepare_password, user_name_key};
 use hekatekey_identity::scim::projection::Projection;
@@ -636,9 +637,10 @@ async fn update_user(
                 if sets_active {
                     let admin = &ctx.state.storage.admin;
                     let pinned = admin.set_member_suspended(ctx.caller.org_id, id, true);
-                    pinned
-                        .await
-                        .map_err(|e| internal("suspending a member", e))?;
+                    pinned.await.map_err(|e| match OrgRuleViolation::of(&e) {
+                        Some(violation) => ScimError::forbidden(violation.to_string()),
+                        None => internal("suspending a member", e),
+                    })?;
                 }
                 end_member_access(ctx, id).await?;
             }

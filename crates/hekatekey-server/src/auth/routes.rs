@@ -294,6 +294,9 @@ fn forbidden(message: impl Into<String>) -> ApiError {
 /// A `Error` from the identity stores: its own 400/403/404 message
 /// for those, a logged generic 500 for anything else.
 fn platform(context: &str, e: Error) -> ApiError {
+    if let Some(refused) = super::admin_routes::refused_by_rule(&e) {
+        return refused;
+    }
     match e.status_code() {
         400 => bad_request(e.to_string()),
         403 => forbidden(e.to_string()),
@@ -696,13 +699,6 @@ async fn membership_of(
         .get_membership(org_id, user_id)
         .await
         .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, format!("no member {user_id}")))
-}
-
-async fn active_owner_count(auth: &HekatekeyState, org_id: Uuid) -> Result<u32, ApiError> {
-    auth.orgs
-        .count_active_owners(org_id)
-        .await
-        .map_err(|e| platform("counting owners", e))
 }
 
 fn invitation_view(invitation: &Invitation, now: DateTime<Utc>) -> InvitationView {
@@ -1427,9 +1423,6 @@ pub async fn change_member_role(
     if (target.role == Role::Owner || new_role == Role::Owner) && user.role != Role::Owner {
         return Err(forbidden("only an owner can grant or change ownership"));
     }
-    let owners = active_owner_count(auth, user.org_id).await?;
-    rules::validate_role_change(target.role, target.status, new_role, owners)
-        .map_err(|violation| bad_request(violation.to_string()))?;
     auth.orgs
         .change_member_role(user.org_id, user_id, new_role)
         .await
@@ -1484,9 +1477,6 @@ pub async fn remove_member(
     if target.role == Role::Owner && user.role != Role::Owner {
         return Err(forbidden("only an owner can remove an owner"));
     }
-    let owners = active_owner_count(auth, user.org_id).await?;
-    rules::validate_member_removal(target.role, target.status, owners)
-        .map_err(|violation| bad_request(violation.to_string()))?;
     let leaving = crate::ssf::events::LeavingMember::read(auth, user_id, user.org_id).await;
     auth.orgs
         .remove_member(user.org_id, user_id)
@@ -1542,15 +1532,14 @@ pub async fn leave_organization(
     let auth = &state;
     let authentication = session_authentication(auth, user.session_id).await?;
     let remembered = remembered(auth, user.session_id).await?;
-    let membership = membership_of(auth, user.org_id, user.user_id).await?;
-    let owners = active_owner_count(auth, user.org_id).await?;
-    rules::validate_leave(membership.role, membership.status, owners)
-        .map_err(|violation| bad_request(violation.to_string()))?;
     let leaving = crate::ssf::events::LeavingMember::read(auth, user.user_id, user.org_id).await;
     auth.orgs
         .remove_member(user.org_id, user.user_id)
         .await
-        .map_err(|e| platform("leaving the organization", e))?;
+        .map_err(|e| match rules::OrgRuleViolation::of(&e) {
+            Some(_) => bad_request(rules::OrgRuleViolation::LastActiveOwnerCannotLeave.to_string()),
+            None => platform("leaving the organization", e),
+        })?;
     super::admin_routes::sign_out_in_org(
         auth,
         user.org_id,
@@ -1635,22 +1624,10 @@ pub async fn transfer_ownership(
         return Err(bad_request("you already own this organization"));
     }
     let target = membership_of(auth, user.org_id, body.user_id).await?;
-    rules::validate_transfer_ownership(user.role, target.status).map_err(|violation| {
-        match violation {
-            rules::OrgRuleViolation::OnlyOwnerCanTransferOwnership => {
-                forbidden(violation.to_string())
-            }
-            _ => bad_request(violation.to_string()),
-        }
-    })?;
     auth.orgs
-        .change_member_role(user.org_id, body.user_id, Role::Owner)
+        .transfer_ownership(user.org_id, user.user_id, body.user_id)
         .await
-        .map_err(|e| platform("granting ownership", e))?;
-    auth.orgs
-        .change_member_role(user.org_id, user.user_id, Role::Admin)
-        .await
-        .map_err(|e| platform("stepping down as owner", e))?;
+        .map_err(|e| platform("transferring ownership", e))?;
     if target.role != Role::Owner {
         record_action(
             auth,

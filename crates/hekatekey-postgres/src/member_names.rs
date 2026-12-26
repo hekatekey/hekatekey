@@ -6,6 +6,11 @@
 //! email. Names are unique per organization by their key
 //! ([`user_name_key`]), and a name may not be the email of another member:
 //! at sign-in the email would win and shut the name's owner out.
+//!
+//! **Lock order** of every write to an organization's members: the
+//! organization ([`lock_org`]), the account ([`lock_account`]), the
+//! membership's row, the directory link's row. A write takes those it needs
+//! and skips the others.
 
 use hekatekey_core::Error;
 use hekatekey_identity::org_store::one_organization_only;
@@ -139,7 +144,8 @@ fn db_err(e: sqlx::Error) -> Error {
 }
 
 /// Serialize the writes that name an organization's members (uniqueness
-/// spans two tables, so no index alone can hold it).
+/// spans two tables, so no index alone can hold it), and those that could
+/// leave it without an owner (see [`crate::owners`]).
 pub(crate) async fn lock_org(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
