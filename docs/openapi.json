@@ -15998,7 +15998,7 @@
           "maxWaitSeconds": {
             "type": "integer",
             "format": "int64",
-            "description": "How long a poll with `returnImmediately: false` waits for a SET\n(0 to 60 seconds).",
+            "description": "How long a poll with `returnImmediately: false` waits for a SET\n(0 to 25 seconds).",
             "default": 20
           }
         },
