@@ -27,10 +27,12 @@ use hekatekey_identity::signing_key::{
     SigningAlgorithm,
 };
 use hekatekey_postgres::broker_store::duplicated_aliases;
+use hekatekey_postgres::saml_store::ambiguous_links;
 use hekatekey_postgres::{
     PgBrokerFederatedIdentityStore, PgFederatedIdentityStore, PgOrganizationStore, PgSamlStore,
-    PgSessionStore,
+    PgSessionStore, PgSettingsStore, SettingsScope,
 };
+use serde_json::json;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use uuid::Uuid;
@@ -662,6 +664,18 @@ async fn a_provider_without_settings_trusts_nothing_more() {
     .await
     .unwrap();
 
+    // Only a trusted issuer of the provider's name makes them ambiguous.
+    let mut conn = pool.acquire().await.unwrap();
+    let settings = PgSettingsStore::new(pool.clone());
+    let scope = SettingsScope::Organization(org);
+    let mut trusted = vec![json!({"issuer": "https://jwt.test"})];
+    for expected in [vec![], vec![(org, "https://idp.test".to_string())]] {
+        let document = json!({ "jwtBearerIssuers": trusted });
+        settings.put(scope, &document, None).await.unwrap();
+        assert_eq!(ambiguous_links(&mut conn).await.unwrap(), expected);
+        trusted.push(json!({"issuer": "https://idp.test", "linkByEmail": false}));
+    }
+
     let saml = PgSamlStore::new(pool.clone());
     let links = PgBrokerFederatedIdentityStore::saml(pool.clone());
     // The second time as if the bundle had changed: it runs again.
@@ -696,7 +710,6 @@ async fn a_provider_without_settings_trusts_nothing_more() {
         .execute(&pool)
         .await
         .unwrap();
-        let mut conn = pool.acquire().await.unwrap();
         let twice = duplicated_aliases(&mut conn).await.unwrap();
         assert_eq!(twice, [(org, "corp".to_string())]);
         sqlx::query("UPDATE hekatekey_schema_migrations SET checksum_sha256 = 'stale'")

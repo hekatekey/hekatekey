@@ -1188,6 +1188,15 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
         }
         if migration.version == saml_store::PROVIDER_VERSION {
             if !recorded.contains_key(migration.version) {
+                for (org, issuer) in saml_store::ambiguous_links(&mut *conn).await? {
+                    tracing::warn!(
+                        %org,
+                        issuer,
+                        "a SAML identity provider and a trusted JWT grant issuer have the same \
+                         name: their linked accounts stay with the SAML provider, and the issuer \
+                         links its subjects again"
+                    );
+                }
                 saml_store::separate_links(&mut *conn).await?;
             }
             for (org, alias) in crate::broker_store::duplicated_aliases(&mut *conn).await? {

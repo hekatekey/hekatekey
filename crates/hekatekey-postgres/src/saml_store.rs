@@ -165,6 +165,23 @@ CREATE INDEX IF NOT EXISTS hekatekey_saml_federated_identities_account_idx
 
 pub(crate) const PROVIDER_VERSION: &str = "0025_saml_providers";
 
+/// Organizations with links under a name that is both a SAML provider's
+/// entity id and a trusted JWT grant issuer: whose links they are, nothing
+/// tells.
+pub async fn ambiguous_links(conn: &mut PgConnection) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.org_id, p.entity_id FROM hekatekey_saml_identity_providers p \
+           JOIN hekatekey_settings s ON s.org_id = p.org_id \
+          WHERE s.document -> 'jwtBearerIssuers' \
+                @> jsonb_build_array(jsonb_build_object('issuer', p.entity_id)) \
+            AND EXISTS (SELECT 1 FROM hekatekey_federated_identities f \
+                         WHERE f.org_id = p.org_id AND f.issuer = p.entity_id) \
+          ORDER BY p.org_id, p.entity_id",
+    )
+    .fetch_all(conn)
+    .await
+}
+
 /// The rest of [`PROVIDER_VERSION`], the first time only: the links of SAML
 /// providers were among those of the JWT grant issuers, under the entity id,
 /// and leave them. A platform operator's is dropped.

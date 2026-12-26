@@ -11,6 +11,7 @@ use hekatekey_server::testing;
 use chrono::Utc;
 use hekatekey_identity::jose::{test_rsa_pkcs8, JwsAlgorithm, JwsSigningKey};
 use hekatekey_identity::request_object::JarError;
+use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_server::clients::lookup_client;
 use hekatekey_server::clients::request_object::verify_authorization_request;
 use reqwest::header::{HeaderMap, WWW_AUTHENTICATE};
@@ -986,6 +987,76 @@ async fn a_trusted_assertion_becomes_a_user_token() {
     let (status, body) = jwt_grant(&app, &other_id, &other_secret.unwrap(), &fresh).await;
     assert_eq!(status, 400);
     assert_eq!(body["error"], "unauthorized_client");
+    db.cleanup().await;
+}
+
+/// The links of SAML providers left those of the JWT grant issuers: an issuer
+/// that has a provider's name starts again, under its own rules.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_issuer_named_like_a_saml_provider_links_again() {
+    let Some((pool, db)) = isolated_pool("jwt_same_name").await else {
+        return;
+    };
+    let app = spawn(&pool, issuer_patch()).await;
+    let ada = owner(&app, "ada@example.com").await;
+    let bob = owner(&app, "bob@example.com").await;
+    let (org, ada_id): (Uuid, Uuid) = (ada.org.parse().unwrap(), ada.user_id.parse().unwrap());
+    let bob_id: Uuid = bob.user_id.parse().unwrap();
+    let storage = app.state.storage();
+    storage
+        .orgs
+        .add_member(org, bob_id, Role::Member, MemberStatus::Active)
+        .await
+        .unwrap();
+    let idp = JwsSigningKey::generate_ec(JwsAlgorithm::Es256).unwrap();
+    let issuer = json!({"issuer": "https://idp.example",
+                        "jwks": {"keys": [idp.public_jwk("idp").unwrap()]}});
+    trust_issuer(&pool, &app, &ada.org, issuer).await;
+    let metadata = json!({"grant_types": [JWT_BEARER], "response_types": []});
+    let (id, secret) = create_client(&app, &ada, metadata).await;
+    let secret = secret.unwrap();
+
+    // As before the migration: `user-1` is Ada's.
+    sqlx::query(
+        "INSERT INTO hekatekey_saml_identity_providers \
+            (id, org_id, alias, display_name, entity_id, sso_url, x509_certs_pem) \
+         VALUES ($1, $2, 'corp', 'Corp', 'https://idp.example', 'https://idp.example/sso', '{one}')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(org)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let links = &storage.federated_identities;
+    links
+        .link(org, "https://idp.example", "user-1", ada_id)
+        .await
+        .unwrap();
+    sqlx::query(
+        "DELETE FROM hekatekey_schema_migrations WHERE version LIKE '%\\_saml\\_providers'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+
+    let present = async |email| {
+        let assertion = idp
+            .sign(&json!({"kid": "idp"}), &grant_claims("user-1", email))
+            .unwrap();
+        jwt_grant(&app, &id, &secret, &assertion).await
+    };
+    // The subject alone names nobody, not Ada either.
+    let (status, body) = present(None).await;
+    assert_eq!((status, &body["error"]), (400, &json!("invalid_grant")));
+    // The account whose verified email it presents, now and from then on.
+    for email in [Some("bob@example.com"), None] {
+        let (status, body) = present(email).await;
+        assert_eq!(status, 200, "{body}");
+        let token = body["access_token"].as_str().unwrap();
+        let (_, _, who) = call(bearer(token).get(app.url("/whoami"))).await;
+        assert_eq!(who["userId"], bob.user_id.as_str());
+    }
     db.cleanup().await;
 }
 
