@@ -1,0 +1,176 @@
+//! Connecting. The guarantees of this crate depend on how the driver reads and
+//! writes, so a URL that asks for something else is refused, and so is a
+//! server without transactions.
+
+use std::time::Duration;
+
+use hekatekey_core::Error;
+use mongodb::bson::{doc, Document};
+use mongodb::options::{
+    Acknowledgment, ClientOptions, ReadConcern, ReadPreference, SelectionCriteria, WriteConcern,
+};
+use mongodb::Client;
+
+use crate::db::{db_error, Db};
+
+/// How long a write waits for a majority. Without a limit it would wait for as
+/// long as the majority is gone.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long an operation waits for a primary, unless the URL says otherwise:
+/// longer than an election normally takes.
+const SELECTION_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn refused(message: impl Into<String>) -> Error {
+    Error::bad_request(message)
+}
+
+/// The driver's options for `url`, with this crate's own settings. Connects to
+/// nothing, except that `mongodb+srv://` is looked up in DNS.
+pub async fn options(url: &str, max_connections: u32) -> Result<ClientOptions, Error> {
+    // The driver's message may repeat parts of the URL, and with it the
+    // password.
+    let mut options = ClientOptions::parse(url).await.map_err(|_| {
+        refused(
+            "the database URL is not a valid mongodb:// URL, or its mongodb+srv:// name \
+             could not be looked up",
+        )
+    })?;
+
+    if options.default_database.is_none() {
+        return Err(refused(
+            "the database URL must name a database: mongodb://host/name",
+        ));
+    }
+    let conflict = |option: &str, only: &str| {
+        Err(refused(format!(
+            "the database URL sets {option}: remove it, Hekatekey always uses {only}"
+        )))
+    };
+    if options.retry_writes == Some(true) {
+        return conflict("retryWrites", "retryWrites=false");
+    }
+    if let Some(concern) = &options.write_concern {
+        if !matches!(concern.w, None | Some(Acknowledgment::Majority)) {
+            return conflict("w", "w=majority");
+        }
+        if concern.journal == Some(false) {
+            return conflict("journal", "the journal");
+        }
+    }
+    if options.read_concern.is_some() && options.read_concern != Some(ReadConcern::majority()) {
+        return conflict("readConcernLevel", "its own read concerns");
+    }
+    if !matches!(
+        options.selection_criteria,
+        None | Some(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+    ) {
+        return conflict("readPreference", "the primary");
+    }
+
+    options.retry_writes = Some(false);
+    options.read_concern = Some(ReadConcern::majority());
+    options.selection_criteria = Some(ReadPreference::Primary.into());
+    options.write_concern = Some(
+        WriteConcern::builder()
+            .w(Acknowledgment::Majority)
+            .w_timeout(WRITE_TIMEOUT)
+            .build(),
+    );
+    options.max_pool_size = Some(max_connections);
+    options
+        .server_selection_timeout
+        .get_or_insert(SELECTION_TIMEOUT);
+    options.app_name.get_or_insert_with(|| "hekatekey".into());
+    Ok(options)
+}
+
+/// Connect with what [`options`] returned. Writes nothing.
+pub async fn open(options: ClientOptions) -> Result<Db, Error> {
+    let balanced = options.load_balanced == Some(true);
+    let client = Client::with_options(options).map_err(db_error)?;
+    let database = client
+        .default_database()
+        .ok_or_else(|| refused("the database URL must name a database"))?;
+    let hello = client
+        .database("admin")
+        .run_command(doc! { "hello": 1 })
+        .await
+        .map_err(db_error)?;
+    if !balanced && !has_transactions(&hello) {
+        return Err(refused(
+            "the MongoDB server is standalone, which has no transactions: use a replica set \
+             (one member is enough for development) or a sharded cluster",
+        ));
+    }
+    Ok(Db::new(client, database))
+}
+
+/// Whether the server that answered `hello` belongs to a replica set or a
+/// sharded cluster.
+fn has_transactions(hello: &Document) -> bool {
+    hello.contains_key("setName") || matches!(hello.get_str("msg"), Ok("isdbgrid"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn error(url: &str) -> String {
+        options(url, 1).await.unwrap_err().to_string()
+    }
+
+    #[tokio::test]
+    async fn the_url_cannot_weaken_the_guarantees() {
+        for option in [
+            "retryWrites=true",
+            "w=1",
+            "w=0",
+            "w=majority&journal=false",
+            "readConcernLevel=local",
+            "readPreference=secondaryPreferred",
+            "readPreference=primaryPreferred",
+        ] {
+            let message = error(&format!("mongodb://u:hunter2@localhost/db?{option}")).await;
+            assert!(message.contains("remove it"), "{option}: {message}");
+            assert!(!message.contains("hunter2"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_is_not_said_is_set() {
+        for query in ["", "?retryWrites=false&w=majority&readPreference=primary"] {
+            let options = options(&format!("mongodb://localhost/db{query}"), 7)
+                .await
+                .unwrap();
+            assert_eq!(options.retry_writes, Some(false));
+            assert_eq!(options.read_concern, Some(ReadConcern::majority()));
+            assert_eq!(options.max_pool_size, Some(7));
+            let concern = options.write_concern.unwrap();
+            assert_eq!(concern.w, Some(Acknowledgment::Majority));
+            assert_eq!(concern.w_timeout, Some(WRITE_TIMEOUT));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bad_url_is_refused_without_showing_it() {
+        assert!(error("mongodb://localhost")
+            .await
+            .contains("name a database"));
+        for url in [
+            "mongodb://u:hunter2@/db",
+            "mongodb://u:hun@ter2@localhost/db",
+        ] {
+            let message = error(url).await;
+            assert!(message.contains("not a valid"), "{message}");
+            assert!(!message.contains("ter2"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_standalone_server_has_no_transactions() {
+        assert!(!has_transactions(&doc! { "isWritablePrimary": true }));
+        assert!(has_transactions(&doc! { "setName": "rs0" }));
+        assert!(has_transactions(&doc! { "msg": "isdbgrid" }));
+    }
+}

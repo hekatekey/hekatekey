@@ -5,6 +5,7 @@ members = [
     "crates/hekatekey-identity",
     "crates/hekatekey-postgres",
     "crates/hekatekey-dynamodb",
+    "crates/hekatekey-mongodb",
     "crates/hekatekey-storage-contract",
     "crates/hekatekey-server",
     "crates/hekatekey-resource",
@@ -135,6 +136,10 @@ tower-service = "0.3"
 # The DynamoDB backend. The default HTTPS client is rustls over aws-lc-rs, as
 # everywhere else here.
 aws-sdk-dynamodb = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+# The MongoDB backend. `bson` 2, the driver's default, turns on serde_json's
+# `preserve_order` for the whole workspace, which changes the documents other
+# crates write; `bson` 3 does not.
+mongodb = { version = "3.11", default-features = false, features = ["bson-3", "compat-3-3-0", "dns-resolver", "rustls-tls"] }
 # Tests: certificates for the fetcher's local HTTPS server and for mTLS.
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12", "logging"] }

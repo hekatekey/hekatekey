@@ -40,6 +40,16 @@ AWS_REGION=us-east-1 HEKATEKEY_TEST_DYNAMODB_ENDPOINT=aws \
 It takes about five minutes from another continent. A test that fails leaves
 its table behind.
 
+The tests of `hekatekey-mongodb` need a MongoDB replica set that allows test
+commands, for the failures they inject, and are skipped without it. They
+initiate the set themselves:
+
+```sh
+mongod --dbpath "$(mktemp -d)" --bind_ip 127.0.0.1 --replSet rs0 \
+  --setParameter enableTestCommands=1
+export HEKATEKEY_TEST_MONGODB_URL='mongodb://127.0.0.1:27017/?replicaSet=rs0'
+```
+
 ## CLI & binary tests
 
 - `crates/hekatekey/tests/cli.rs` starts the `hekatekey` binary, verifying

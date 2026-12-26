@@ -1,6 +1,6 @@
 # MongoDB storage backend: design
 
-Status: proposed. Nothing here is implemented yet. Issues: #137 (MongoDB),
+Status: being built. Step 1 of section 9 is implemented. Issues: #137 (MongoDB),
 #138 (Firestore through its MongoDB compatibility).
 
 `crates/hekatekey-mongodb` builds a `hekatekey_identity::storage::Storage`, as
@@ -85,9 +85,8 @@ account that has none, simply has no document, so no partial index is needed.
 | Hosted pages | one active template per scope and page; one active stylesheet per scope |
 | Keycloak | client; role name per organization and client; client scope name per organization; service account per client, and its user name per organization |
 
-The custom domain has no unique index on PostgreSQL. The settings route checks
-it against cached settings, so two writes at once can both take a domain there.
-Here the transaction that writes the settings decides.
+The custom domain is compared as `custom_domain::host_name` normalizes it, as
+on PostgreSQL. The transaction that writes the settings takes it.
 
 A store added later brings its unique values into this table, and a contract
 scenario that writes each of them twice.
@@ -139,8 +138,10 @@ twice. PostgreSQL also sends again after a crash; receivers deduplicate by
 
 - `TransientTransactionError`: the whole transaction runs again, from its first
   read, with jittered backoff, at most 8 times. Then `Error::Database`.
-- `UnknownTransactionCommitResult`: only the commit is repeated. The
-  transaction is not run again, because it may have been applied.
+- `UnknownTransactionCommitResult`: only the commit is repeated, at most 4
+  times and for about 15 s. The transaction is not run again, because it may
+  have been applied. If no commit reached the server, it keeps the documents
+  locked until it gives the transaction up, after 60 s by default.
 - A single write outside a transaction is not repeated when its answer is
   lost. The caller gets an error, as when a PostgreSQL connection drops.
 - A duplicate key in `unique`, or on the primary key of something the caller
@@ -254,8 +255,9 @@ inserts the installation document: of two concurrent runs, one gets a duplicate
 key and reports that the deployment is already initialized.
 
 The URL is `mongodb://` or `mongodb+srv://` and must name a database. A URL
-that sets `retryWrites`, `readPreference`, `readConcernLevel` or `w` is
-refused, because the guarantees above depend on them. The certificate
+that sets `retryWrites`, `readPreference`, `readConcernLevel`, `w` or `journal`
+to anything but what this backend uses is refused, because the guarantees above
+depend on them. The certificate
 authorities configured for outbound connections are trusted here too.
 
 ## 8. Tests
@@ -278,9 +280,11 @@ authorities configured for outbound connections are trusted here too.
 
 Each is one pull request and leaves the main branch working.
 
-1. Crate, connection, transactions with retries, `unique`, leases, installer.
+1. Done: crate, connection, transactions with retries, `unique`, leases,
+   `migrate`.
 2. Accounts, organizations, groups, sessions, second factor, lockout, audit.
-3. OAuth clients, codes, refresh tokens, agents, CIBA, devices, signing keys.
+3. OAuth clients, codes, refresh tokens, agents, CIBA, devices, signing keys;
+   `initialize`, which writes accounts and clients.
 4. OpenID Connect, logout, settings, hosted pages, SAML, SCIM, shared signals.
 5. Keycloak API and import. `hekatekey init` and `serve` accept the URL from
    step 4 on, without the Keycloak routes until this one.
@@ -290,6 +294,7 @@ The Firestore spike (#138) comes after step 1, before the stores are written.
 
 ## 10. Limitations
 
+- LDAP: `directories` is `None` until step 5.
 - Two backends hold no data in common. There is no migration from PostgreSQL.
 - Emails are lowercased by Rust, not by the database's `lower()`. For some
   non-ASCII addresses the two differ.
