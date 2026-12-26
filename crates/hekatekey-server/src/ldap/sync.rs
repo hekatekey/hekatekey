@@ -110,6 +110,11 @@ where
                 }
             }
         }
+        // Abort any in-flight runs rather than waiting for a long read (up to
+        // USERS_LIMIT + GRACE). Each task holds a directory lease that is
+        // renewed every RENEW_EVERY and expires after LEASE_MINUTES (5 min), so
+        // another instance resumes the directory once the lease lapses.
+        worker.tasks.abort_all();
         while let Some(ended) = worker.tasks.join_next_with_id().await {
             worker.ended(ended);
         }
@@ -137,7 +142,9 @@ struct Due {
 impl Worker {
     fn ended(&mut self, ended: Result<(Id, bool), JoinError>) -> bool {
         let (id, done) = ended.unwrap_or_else(|error| {
-            tracing::error!(%error, "synchronizing a directory ended abnormally");
+            if !error.is_cancelled() {
+                tracing::error!(%error, "synchronizing a directory ended abnormally");
+            }
             (error.id(), false)
         });
         self.running.remove(&id);

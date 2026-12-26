@@ -27,6 +27,12 @@ const PRUNE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// replicas booted together do not contend on the same prune window.
 const PRUNE_JITTER_MAX: Duration = Duration::from_secs(60);
 
+/// Total time allowed from SIGINT/SIGTERM for listener drain plus all
+/// background workers to exit cleanly before remaining workers are aborted.
+/// Leaves headroom below the Helm chart's 45s `terminationGracePeriodSeconds`
+/// (including its 5s `preStop` sleep).
+const SHUTDOWN_DRAIN_DEADLINE: Duration = Duration::from_secs(30);
+
 pub async fn serve(
     args: ServeArgs,
     config_path: Option<PathBuf>,
@@ -170,25 +176,79 @@ pub async fn serve(
             .is_some(),
         "hekatekey listening"
     );
-    let serve_result = listen(listener, app, tls, shutdown).await;
-    let workers = [
-        ssf_worker,
-        logout_worker,
-        signing_key_worker,
-        directory_worker,
-        ciba_worker,
-        prune_worker,
+    let serve_result = listen(listener, app, tls, shutdown.clone()).await;
+    let workers = vec![
+        ("ssf", ssf_worker),
+        ("logout", logout_worker),
+        ("signing_key", signing_key_worker),
+        ("directory_sync", directory_worker),
+        ("ciba", ciba_worker),
+        ("storage_prune", prune_worker),
     ];
     if serve_result.is_err() {
-        for worker in &workers {
+        for (_, worker) in &workers {
             worker.abort();
         }
-    }
-    for worker in workers {
-        let _ = worker.await;
+        for (_, worker) in workers {
+            let _ = worker.await;
+        }
+    } else {
+        let remaining = shutdown
+            .triggered_at()
+            .map(|started| SHUTDOWN_DRAIN_DEADLINE.saturating_sub(started.elapsed()))
+            .unwrap_or(SHUTDOWN_DRAIN_DEADLINE);
+        drain_workers(workers, remaining).await;
     }
     serve_result?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Wait for all background workers to exit within one shared `budget`. Any
+/// worker still running when the budget expires is aborted and logged by name.
+async fn drain_workers(
+    workers: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
+    budget: Duration,
+) {
+    let abort_handles: Vec<(&'static str, tokio::task::AbortHandle)> = workers
+        .iter()
+        .map(|(name, handle)| (*name, handle.abort_handle()))
+        .collect();
+    let mut join_all = tokio::task::JoinSet::new();
+    for (idx, (_, handle)) in workers.into_iter().enumerate() {
+        join_all.spawn(async move {
+            let _ = handle.await;
+            idx
+        });
+    }
+    let mut finished = vec![false; abort_handles.len()];
+    let deadline = tokio::time::sleep(budget);
+    tokio::pin!(deadline);
+    loop {
+        if finished.iter().all(|done| *done) {
+            return;
+        }
+        tokio::select! {
+            biased;
+            Some(res) = join_all.join_next() => {
+                if let Ok(idx) = res {
+                    finished[idx] = true;
+                }
+            }
+            _ = &mut deadline => {
+                for (idx, (name, abort_handle)) in abort_handles.iter().enumerate() {
+                    if !finished[idx] {
+                        tracing::warn!(
+                            worker = *name,
+                            "background worker did not exit before shutdown deadline; aborting"
+                        );
+                        abort_handle.abort();
+                    }
+                }
+                while join_all.join_next().await.is_some() {}
+                return;
+            }
+        }
+    }
 }
 
 fn prune_startup_jitter() -> Duration {
@@ -295,5 +355,28 @@ mod tests {
             }
         }
         assert!(saw_nonzero);
+    }
+
+    #[tokio::test]
+    async fn drain_workers_aborts_stuck_worker_at_deadline() {
+        let fast = tokio::spawn(async {});
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        let stuck_abort = stuck.abort_handle();
+
+        let started = tokio::time::Instant::now();
+        drain_workers(
+            vec![("fast", fast), ("stuck", stuck)],
+            Duration::from_millis(50),
+        )
+        .await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "shutdown should not hang on stuck worker"
+        );
+        assert!(
+            stuck_abort.is_finished(),
+            "stuck worker must be aborted when the shutdown deadline expires"
+        );
     }
 }
