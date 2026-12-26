@@ -347,6 +347,7 @@ mod tests {
         let claim = MayAct {
             sub: "agent-a".to_string(),
             kind: Some(TokenSubjectKind::Agent),
+            aud: None,
         };
         assert_eq!(may_act_permits(None, "x", TokenSubjectKind::Agent), None);
         assert_eq!(
