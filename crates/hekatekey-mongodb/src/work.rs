@@ -147,7 +147,7 @@ impl Pending {
                 settings::delete_settings(db, *org_id, self).await?;
                 saml::delete_saml(db, *org_id, self).await?;
                 let pages = doc! { "scope": SettingsScope::Organization(*org_id).id() };
-                for collection in [UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS] {
+                for collection in [UI_ASSETS, UI_VERSIONS, UI_CUSTOMIZATIONS] {
                     self.delete_all(db, collection, &pages).await?;
                 }
                 for collection in [

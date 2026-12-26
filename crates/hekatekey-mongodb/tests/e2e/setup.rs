@@ -105,9 +105,11 @@ async fn a_seed_is_written_whole_or_not_at_all() {
     stranger
         .memberships
         .push((org, "eve@acme.test", Role::Admin));
+    let mut twice = seed();
+    twice.memberships.push((org, "ops@acme.test", Role::Member));
     let mut nowhere = seed();
     nowhere.clients[0].0.org_id = Uuid::now_v7();
-    for (wrong, status) in [(again, 400), (stranger, 400), (nowhere, 404)] {
+    for (wrong, status) in [(again, 400), (stranger, 400), (twice, 400), (nowhere, 404)] {
         let mut install = installation(org);
         install.provisioning = wrong;
         let refused = installer.initialize(install).await.unwrap_err();
@@ -243,5 +245,16 @@ async fn a_page_has_one_active_version_however_many_change_it() {
     let current = ui.active_templates("global").await.unwrap();
     let expected = ("login".to_string(), active.version, active.source.clone());
     assert_eq!(current, [expected]);
+
+    // What a cache compares tells a page from the stylesheet, and from nothing.
+    let print = async || ui.customization_fingerprint("global").await.unwrap();
+    let login = format!("login:{}|", active.version);
+    assert_eq!(print().await, login);
+    ui.put_stylesheet("global", "a { }", None).await.unwrap();
+    assert_eq!(print().await, format!("{login}1"));
+    ui.activate_template("global", "login", None).await.unwrap();
+    assert_eq!(print().await, "|1");
+    ui.activate_stylesheet("global", None).await.unwrap();
+    assert_eq!(print().await, "|");
     test.drop().await;
 }
