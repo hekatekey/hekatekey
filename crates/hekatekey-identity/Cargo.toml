@@ -31,6 +31,7 @@ tracing = { workspace = true }
 # private half encrypted at rest.
 base64 = { workspace = true }
 serde_json = { workspace = true }
+aes = { workspace = true }
 aes-gcm = { workspace = true }
 zeroize = { workspace = true }
 # Signature backend (AWS-LC): JWS signing and verification for every

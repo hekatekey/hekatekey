@@ -8,7 +8,7 @@
 //!   of the deployment [`RootKey`].
 
 use aes_gcm::aead::{Aead, Payload};
-use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use argon2::{Algorithm, Argon2, Version};
 use async_trait::async_trait;
 use aws_lc_rs::signature::{
@@ -26,7 +26,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-use crate::seal::{bounded_argon2_params, KeyProvider, RootKey, SealError, SealedRootKey};
+use crate::seal::{
+    bounded_argon2_params, run_kdf_blocking, KeyProvider, RootKey, SealError, SealedRootKey,
+};
 
 // ── ML-DSA (FIPS 204) ────────────────────────────────────────────────────
 
@@ -277,7 +279,7 @@ impl HybridMlKem768KeyProvider {
         self
     }
 
-    fn derive_hybrid_wrapping_key(
+    async fn derive_hybrid_wrapping_key(
         &self,
         salt: &[u8],
         m_kib: u32,
@@ -286,16 +288,22 @@ impl HybridMlKem768KeyProvider {
         kem_shared: &[u8],
     ) -> Result<Zeroizing<[u8; 32]>, SealError> {
         let params = bounded_argon2_params(m_kib, t_cost, p_cost)?;
-        let mut argon_out = Zeroizing::new([0u8; 32]);
-        Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-            .hash_password_into(self.passphrase.as_bytes(), salt, argon_out.as_mut())
-            .map_err(|e| SealError::Malformed(format!("argon2: {e}")))?;
+        let passphrase = self.passphrase.clone();
+        let salt = salt.to_vec();
+        let kem_shared = Zeroizing::new(kem_shared.to_vec());
+        run_kdf_blocking(move || {
+            let mut argon_out = Zeroizing::new([0u8; 32]);
+            Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+                .hash_password_into(passphrase.as_bytes(), &salt, argon_out.as_mut())
+                .map_err(|e| SealError::Malformed(format!("argon2: {e}")))?;
 
-        let mut combiner = Sha256::new();
-        combiner.update(b"hekatekey-hybrid-seal:v1:");
-        combiner.update(argon_out.as_ref());
-        combiner.update(kem_shared);
-        Ok(Zeroizing::new(combiner.finalize().into()))
+            let mut combiner = Sha256::new();
+            combiner.update(b"hekatekey-hybrid-seal:v1:");
+            combiner.update(argon_out.as_ref());
+            combiner.update(kem_shared.as_ref());
+            Ok(Zeroizing::new(combiner.finalize().into()))
+        })
+        .await
     }
 
     fn aad(salt: &[u8], kem_ct: &[u8]) -> Vec<u8> {
@@ -335,16 +343,20 @@ impl KeyProvider for HybridMlKem768KeyProvider {
         OsRng.fill_bytes(&mut nonce_bytes);
 
         let (ct, shared) = self.keypair.encapsulation_key().encapsulate();
+        let wrapping = self
+            .derive_hybrid_wrapping_key(
+                &salt,
+                self.m_kib,
+                self.t_cost,
+                self.p_cost,
+                shared.as_ref(),
+            )
+            .await?;
+        drop(shared);
         let ct_bytes: &[u8] = ct.as_ref();
-        let wrapping = self.derive_hybrid_wrapping_key(
-            &salt,
-            self.m_kib,
-            self.t_cost,
-            self.p_cost,
-            shared.as_ref(),
-        )?;
 
-        let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*wrapping));
+        let cipher = Aes256Gcm::new_from_slice(wrapping.as_ref())
+            .map_err(|_| SealError::Malformed("invalid wrapping key length".into()))?;
         let aad = Self::aad(&salt, ct_bytes);
         let nonce = Nonce::from(nonce_bytes);
         let wrapped_key = cipher
@@ -397,15 +409,19 @@ impl KeyProvider for HybridMlKem768KeyProvider {
             .map_err(|_| SealError::Malformed("wrong ML-KEM-768 ciphertext length".into()))?;
 
         let shared = self.keypair.decapsulation_key().decapsulate(&ct);
-        let wrapping = self.derive_hybrid_wrapping_key(
-            &sealed.salt,
-            params.m_kib,
-            params.t_cost,
-            params.p_cost,
-            shared.as_ref(),
-        )?;
+        let wrapping = self
+            .derive_hybrid_wrapping_key(
+                &sealed.salt,
+                params.m_kib,
+                params.t_cost,
+                params.p_cost,
+                shared.as_ref(),
+            )
+            .await?;
+        drop(shared);
 
-        let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*wrapping));
+        let cipher = Aes256Gcm::new_from_slice(wrapping.as_ref())
+            .map_err(|_| SealError::Malformed("invalid wrapping key length".into()))?;
         let aad = Self::aad(&sealed.salt, &ct_vec);
         let nonce_arr: [u8; HYBRID_NONCE_LEN] = sealed
             .nonce
