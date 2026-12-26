@@ -179,7 +179,7 @@ pub(crate) async fn client_policy(
 }
 
 async fn existing_client(state: &HekatekeyState, client_id: &str) -> Result<OAuthClient, ApiError> {
-    crate::clients::lookup_client(state, client_id, None)
+    crate::clients::lookup_client_even_disabled(state, client_id)
         .await
         .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "no such client"))
 }

@@ -62,6 +62,8 @@ fn client_from(item: &Item) -> Result<OAuthClient, Error> {
             "metadata_document" => ClientSource::MetadataDocument,
             _ => ClientSource::Admin,
         },
+        // Written only once it changes.
+        enabled: !item.flag("disabled")?,
         created_at: item.time("created_at")?,
         updated_at: item.time("updated_at")?,
         has_secret: item.flag("has_secret")?,
@@ -271,6 +273,17 @@ impl OAuthClientStore for DynamoOAuthClientStore {
             .table
             .update(client_key(client_id), update, Some(Expr::exists()));
         client_from(&updated.await?.ok_or_else(|| no_client(client_id))?)
+    }
+
+    async fn set_enabled(&self, client_id: &str, enabled: bool) -> Result<(), Error> {
+        let update = Expr::new("SET disabled = :disabled, updated_at = :now")
+            .value(":disabled", !enabled)
+            .value(":now", now());
+        self.table
+            .update(client_key(client_id), update, Some(Expr::exists()))
+            .await?
+            .ok_or_else(|| no_client(client_id))?;
+        Ok(())
     }
 
     async fn set_secret(

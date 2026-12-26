@@ -268,7 +268,7 @@ pub(super) fn representation(
     let mut value = json!({
         "id": client_uuid(&client.client_id),
         "clientId": keycloak_id,
-        "enabled": true,
+        "enabled": client.enabled,
         "protocol": "openid-connect",
         "publicClient": method == TokenEndpointAuthMethod::None,
         "bearerOnly": false,
@@ -398,11 +398,6 @@ fn apply(body: &Map<String, Value>, base: Parts) -> KcResult<Parts> {
     if flag(body, "bearerOnly") == Some(true) {
         return Err(KcError::not_implemented(
             "bearer-only clients are not supported: register the API as a resource instead",
-        ));
-    }
-    if flag(body, "enabled") == Some(false) {
-        return Err(KcError::not_implemented(
-            "a client cannot be disabled: delete it, or remove its grants",
         ));
     }
     let mut metadata = base;
@@ -716,6 +711,13 @@ pub(super) async fn create(
             .oidc
             .set_client_policy(&client.client_id, &policy, actor(&admin))
             .await?;
+        if flag(&body, "enabled") == Some(false) {
+            state
+                .oauth
+                .store
+                .set_enabled(&client.client_id, false)
+                .await?;
+        }
         store_extras(&state, &client.client_id, extras).await
     }
     .await;
@@ -763,6 +765,7 @@ pub(super) async fn update(
             ));
         }
     }
+    let enabled = flag(&body, "enabled").unwrap_or(client.enabled);
     let current_policy = policy(&state, &client.client_id).await?;
     let Parts {
         metadata: wanted,
@@ -845,6 +848,13 @@ pub(super) async fn update(
             .await?;
     }
     store_extras(&state, &client.client_id, extras).await?;
+    if enabled != client.enabled {
+        state
+            .oauth
+            .store
+            .set_enabled(&client.client_id, enabled)
+            .await?;
+    }
     // Last: the client no longer authenticates with it.
     if !wants_secret && client.has_secret {
         state

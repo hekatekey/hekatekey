@@ -1028,6 +1028,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "SAML 2.0 Web SSO Service Provider and Identity Provider tables",
         sql: crate::saml_store::MIGRATIONS,
     },
+    Migration {
+        version: "0013_client_enabled",
+        description: "OAuth clients that can be disabled",
+        sql: crate::oauth_client_store::MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.
@@ -1203,26 +1208,16 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn migration_registry_has_12_unique_ordered_versions_with_sha256_checksums() {
-        assert_eq!(ALL_MIGRATIONS.len(), 12);
-        let versions: Vec<&str> = ALL_MIGRATIONS.iter().map(|m| m.version).collect();
-        assert_eq!(
-            versions,
-            vec![
-                "0001_core",
-                "0002_delegation",
-                "0003_ssf",
-                "0004_par",
-                "0005_fapi",
-                "0006_logout",
-                "0007_grants",
-                "0008_keycloak",
-                "0009_keycloak_admin",
-                "0010_webauthn",
-                "0011_broker",
-                "0012_saml",
-            ]
-        );
+    fn migration_registry_has_unique_ordered_versions_with_sha256_checksums() {
+        // Numbered in the order they run, without a gap or a repeat.
+        for (index, migration) in ALL_MIGRATIONS.iter().enumerate() {
+            let number = format!("{:04}_", index + 1);
+            assert!(
+                migration.version.starts_with(&number),
+                "{}",
+                migration.version
+            );
+        }
         for migration in ALL_MIGRATIONS {
             assert!(!migration.description.is_empty());
             assert!(!migration.sql.trim().is_empty());

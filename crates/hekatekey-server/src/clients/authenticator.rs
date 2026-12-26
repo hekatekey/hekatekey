@@ -374,7 +374,7 @@ pub async fn authenticate(
         Err(ClientLookupError::MetadataDocument(e)) => {
             return Err(ClientAuthError::client(e.to_string(), via_basic))
         }
-        Err(ClientLookupError::Unknown) => {
+        Err(ClientLookupError::Unknown | ClientLookupError::Disabled) => {
             if let Some(secret) = credentials
                 .client_secret
                 .as_deref()

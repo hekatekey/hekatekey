@@ -800,7 +800,7 @@ async fn applications(
         .map_err(|e| crate::internal_error("reading client ids", e))?;
     let mut body = Vec::new();
     for consent in consents.iter().filter(|c| c.org_id == realm.org_id) {
-        let client = crate::clients::lookup_client(state, &consent.client_id, None)
+        let client = crate::clients::lookup_client_even_disabled(state, &consent.client_id)
             .await
             .ok();
         body.push(json!({
