@@ -9,7 +9,7 @@
 use std::sync::{Arc, Mutex};
 
 use hekatekey_mongodb::bson::{doc, Document};
-use hekatekey_mongodb::{connect, Db};
+use hekatekey_mongodb::{connect, schema, Db};
 use mongodb::event::command::{CommandEvent, CommandStartedEvent};
 use mongodb::event::EventHandler;
 use mongodb::options::ClientOptions;
@@ -37,6 +37,13 @@ pub async fn test_db() -> Option<TestDb> {
     let (db, sent) = open(&url).await;
     let app = name;
     Some(TestDb { db, sent, url, app })
+}
+
+/// [`test_db`] with its collections and indexes.
+pub async fn migrated() -> Option<TestDb> {
+    let test = test_db().await?;
+    schema::migrate(&test.db).await.expect("migrate");
+    Some(test)
 }
 
 async fn open(url: &str) -> (Db, Sent) {

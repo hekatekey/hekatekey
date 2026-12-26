@@ -192,8 +192,7 @@ again and sees the first one's result.
 | Row lock on a membership | `rev` of the membership, also when the transaction leaves it as it was |
 | Row lock on a password | `rev` of the password document |
 | Advisory lock on an organization's client names, provider aliases | none: one kind in `unique` |
-| Advisory lock on an organization's group names | `rev` of a lock document of that organization, taken by every write that creates, renames, moves or deletes a group |
-| Advisory lock per organization (SCIM, user names) | `rev` of the organization's lock document |
+| Advisory lock on an organization's group names; advisory lock per organization (SCIM, user names) | `authz_rev` of the organization, which every write to a membership, a group or a member of a group changes (section 5) |
 | Advisory lock for the installation, token signing keys, SAML keys, security event keys, a template | `rev` of a lock document of that name |
 | Advisory lock per slug (Keycloak import) | `rev` of a lock document of that slug |
 | Advisory lock per receiver (limit of its event streams) | `rev` of a lock document of that receiver |
@@ -332,8 +331,9 @@ lease each with `findOneAndUpdate`.
 
 There are no foreign keys. Deleting an organization, account or client:
 
-1. One transaction marks the parent as deleted, releases its `unique`
-   documents and adds a `work` document. The parent now reads as not found.
+1. One transaction deletes the parent, releases its `unique` documents and adds
+   a `work` document. The parent now reads as not found. Its id cannot be used
+   again until the `work` document is gone.
 2. The children are deleted in batches of 500, normally in the same call. If it
    is interrupted, the pruner continues from the `work` document.
 
@@ -344,6 +344,9 @@ Creating one does not touch the parent, because all sign-ins to an organization
 would then conflict with each other. Instead the `work` document stays, and the
 pruner deletes the children once more ten minutes later, which is longer than
 any transaction can last. Until then such a child grants nothing.
+
+Memberships and groups are the exception: creating one changes the
+organization's `authz_rev`, and so conflicts with the deletion.
 
 Children with documents in `unique` (a client, an identity provider, a role, a
 token) release them in the transaction that deletes their batch. A service
@@ -398,14 +401,13 @@ Each is one pull request and leaves the main branch working.
 1. Done: crate, connection, transactions with retries, `unique`, leases,
    `migrate`.
 2. Accounts, organizations, groups, sessions, second factor, lockout, audit.
+   Done so far: accounts, organizations, groups, lockout, rate limits, audit.
 3. OAuth clients, codes, refresh tokens, agents, CIBA, devices, signing keys;
    `initialize`, which writes accounts and clients.
 4. OpenID Connect, logout, settings, hosted pages, SAML, SCIM, shared signals.
 5. Keycloak API and import. `hekatekey init` and `serve` accept the URL from
    step 4 on, without the Keycloak routes until this one.
 6. Benchmark against PostgreSQL, with its method, in `performance.md`.
-
-The Firestore spike (#138) comes after step 1, before the stores are written.
 
 ## 10. Limitations
 

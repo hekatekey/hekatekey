@@ -1,0 +1,247 @@
+//! Groups of an organization and their members.
+
+use std::collections::HashMap;
+
+use async_trait::async_trait;
+use hekatekey_core::Error;
+use hekatekey_identity::group::{Group, GroupStore};
+use mongodb::bson::{doc, Document};
+use uuid::Uuid;
+
+use super::org::authorization_changed;
+use super::{GROUPS, GROUP_MEMBERS, MEMBERSHIPS};
+use crate::db::{micros, Db};
+use crate::transaction;
+use crate::value::{now, uuid, uuids, Fields};
+use crate::work::Job;
+
+#[derive(Clone, Debug)]
+pub struct MongoGroupStore {
+    db: Db,
+}
+
+impl MongoGroupStore {
+    pub fn new(db: Db) -> Self {
+        Self { db }
+    }
+
+    async fn groups(&self, filter: Document) -> Result<Vec<Group>, Error> {
+        let found = self.db.list(GROUPS, filter).await?;
+        let groups: Result<Vec<_>, _> = found.iter().map(group_from).collect();
+        let mut groups = groups?;
+        groups.sort_by_key(|group| (group.created_at, group.group_id));
+        Ok(groups)
+    }
+}
+
+fn group_from(document: &Document) -> Result<Group, Error> {
+    Ok(Group {
+        group_id: document.uuid("_id")?,
+        org_id: document.uuid("org_id")?,
+        name: document.text("name")?,
+        parent_group_id: document.opt_uuid("parent_group_id")?,
+        created_at: document.at("created_at")?,
+    })
+}
+
+fn no_group(group_id: Uuid) -> Error {
+    Error::not_found("Group", group_id.to_string())
+}
+
+fn of_org(org_id: Uuid, group_id: Uuid) -> Document {
+    doc! { "_id": uuid(group_id), "org_id": uuid(org_id) }
+}
+
+/// `root` and every group below it, `root` first.
+fn subtree(groups: &[Group], root: Uuid) -> Vec<Uuid> {
+    let mut children: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for group in groups {
+        if let Some(parent) = group.parent_group_id {
+            children.entry(parent).or_default().push(group.group_id);
+        }
+    }
+    let mut found = vec![root];
+    let mut next = 0;
+    while let Some(group) = found.get(next) {
+        // Removed when visited, so that not even a cycle is walked twice.
+        found.extend(children.remove(group).unwrap_or_default());
+        next += 1;
+    }
+    found
+}
+
+#[async_trait]
+impl GroupStore for MongoGroupStore {
+    #[tracing::instrument(skip(self, name), fields(%org_id, ?parent_group_id))]
+    async fn create_group(
+        &self,
+        org_id: Uuid,
+        name: &str,
+        parent_group_id: Option<Uuid>,
+    ) -> Result<Group, Error> {
+        let group = Group {
+            group_id: Uuid::now_v7(),
+            org_id,
+            name: name.to_string(),
+            parent_group_id,
+            created_at: now(),
+        };
+        transaction!(&self.db, |tx| {
+            authorization_changed(tx, org_id).await?;
+            if let Some(parent) = parent_group_id {
+                if tx.find(GROUPS, of_org(org_id, parent)).await?.is_none() {
+                    return Err(no_group(parent).into());
+                }
+            }
+            let document = doc! {
+                "_id": uuid(group.group_id),
+                "org_id": uuid(org_id),
+                "name": name,
+                "parent_group_id": parent_group_id.map(uuid),
+                "created_at": micros(group.created_at),
+            };
+            tx.insert_missing(GROUPS, document).await
+        })?;
+        Ok(group)
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %group_id))]
+    async fn get_group(&self, org_id: Uuid, group_id: Uuid) -> Result<Group, Error> {
+        let found = self.db.read(GROUPS, of_org(org_id, group_id)).await?;
+        group_from(&found.ok_or_else(|| no_group(group_id))?)
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %group_id))]
+    async fn delete_group(&self, org_id: Uuid, group_id: Uuid) -> Result<(), Error> {
+        let job = transaction!(&self.db, |tx| {
+            if tx.find(GROUPS, of_org(org_id, group_id)).await?.is_none() {
+                return Err(no_group(group_id).into());
+            }
+            authorization_changed(tx, org_id).await?;
+            let found = tx.list(GROUPS, doc! { "org_id": uuid(org_id) }).await?;
+            let groups: Result<Vec<_>, _> = found.iter().map(group_from).collect();
+            let deleted = subtree(&groups?, group_id);
+            let ids = uuids(deleted.iter().copied());
+            tx.delete(GROUPS, doc! { "_id": { "$in": ids } }).await?;
+            let job = Job::Groups(deleted);
+            job.leave(tx).await?;
+            Ok(job)
+        })?;
+        job.start(&self.db).await;
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %group_id, %user_id))]
+    async fn add_group_member(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<(), Error> {
+        let id = format!("{group_id}:{user_id}");
+        let member = doc! { "org_id": uuid(org_id), "user_id": uuid(user_id) };
+        transaction!(&self.db, |tx| {
+            if tx.find(GROUPS, of_org(org_id, group_id)).await?.is_none() {
+                return Err(no_group(group_id).into());
+            }
+            if tx.find(MEMBERSHIPS, member.clone()).await?.is_none() {
+                return Err(Error::not_found("Membership", user_id.to_string()).into());
+            }
+            if tx.find(GROUP_MEMBERS, doc! { "_id": &id }).await?.is_some() {
+                return Ok(());
+            }
+            authorization_changed(tx, org_id).await?;
+            let document = doc! {
+                "_id": &id,
+                "org_id": uuid(org_id),
+                "group_id": uuid(group_id),
+                "user_id": uuid(user_id),
+                "added_at": micros(now()),
+            };
+            tx.insert_missing(GROUP_MEMBERS, document).await
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %group_id, %user_id))]
+    async fn remove_group_member(
+        &self,
+        org_id: Uuid,
+        group_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<(), Error> {
+        let member = doc! {
+            "_id": format!("{group_id}:{user_id}"),
+            "org_id": uuid(org_id),
+        };
+        transaction!(&self.db, |tx| {
+            if tx.delete(GROUP_MEMBERS, member.clone()).await? == 0 {
+                return Ok(());
+            }
+            authorization_changed(tx, org_id).await
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %group_id))]
+    async fn list_group_members(&self, org_id: Uuid, group_id: Uuid) -> Result<Vec<Uuid>, Error> {
+        // Members go after their group.
+        if self
+            .db
+            .read(GROUPS, of_org(org_id, group_id))
+            .await?
+            .is_none()
+        {
+            return Ok(Vec::new());
+        }
+        let of_group = doc! { "group_id": uuid(group_id), "org_id": uuid(org_id) };
+        let found = self.db.list(GROUP_MEMBERS, of_group).await?;
+        let mut members = found
+            .iter()
+            .map(|member| Ok((member.at("added_at")?, member.uuid("user_id")?)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        members.sort_unstable();
+        Ok(members.into_iter().map(|(_, user_id)| user_id).collect())
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn list_groups_for_org(&self, org_id: Uuid) -> Result<Vec<Group>, Error> {
+        self.groups(doc! { "org_id": uuid(org_id) }).await
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
+    async fn list_groups_for_user(&self, org_id: Uuid, user_id: Uuid) -> Result<Vec<Group>, Error> {
+        let of_user = doc! { "org_id": uuid(org_id), "user_id": uuid(user_id) };
+        let found = self.db.list(GROUP_MEMBERS, of_user).await?;
+        let ids: Result<Vec<_>, _> = found.iter().map(|member| member.uuid("group_id")).collect();
+        self.groups(doc! { "_id": { "$in": uuids(ids?) }, "org_id": uuid(org_id) })
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_subtree_has_every_descendant_and_nothing_else() {
+        let ids: Vec<Uuid> = (0..5).map(|_| Uuid::new_v4()).collect();
+        let group = |id: usize, parent: Option<usize>| Group {
+            group_id: ids[id],
+            org_id: Uuid::nil(),
+            name: String::new(),
+            parent_group_id: parent.map(|parent| ids[parent]),
+            created_at: now(),
+        };
+        let groups = [
+            group(4, Some(2)),
+            group(2, Some(1)),
+            group(1, Some(0)),
+            group(0, None),
+            group(3, Some(0)),
+        ];
+        assert_eq!(subtree(&groups, ids[1]), [ids[1], ids[2], ids[4]]);
+        assert_eq!(subtree(&groups, ids[0]).len(), 5);
+        assert_eq!(subtree(&groups, ids[3]), [ids[3]]);
+        let cycle = [group(0, Some(1)), group(1, Some(0))];
+        assert_eq!(subtree(&cycle, ids[0]).len(), 3);
+    }
+}
