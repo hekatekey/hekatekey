@@ -4,9 +4,12 @@
 //!
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
+use chrono::{Duration, Utc};
+use hekatekey_identity::storage::SettingsScope;
 use hekatekey_server::testing::oidc::*;
 use hekatekey_server::testing::realm::{world, world_with, World, REDIRECT};
 use hekatekey_server::testing::scim::{bearer, send};
+use hekatekey_server::testing::{Record, Stored as _};
 use reqwest::Method;
 use serde_json::{json, Value};
 
@@ -50,12 +53,12 @@ async fn a_realms_lifetimes_are_its_sessions_and_tokens() {
     let tokens = world.sign_in(&browser, "openid").await;
     assert_eq!(tokens["expires_in"], 120);
     about(&tokens["refresh_expires_in"], 1800);
-    let limits = "SELECT extract(epoch FROM expires_at - created_at)::bigint \
-                  FROM hekatekey_sessions ORDER BY created_at DESC LIMIT 1";
-    assert_eq!(world.number(limits).await, 5400);
-    let code = "SELECT extract(epoch FROM expires_at - created_at)::bigint \
-                FROM hekatekey_authorization_codes";
-    assert!((44..=45).contains(&world.number(code).await));
+    let session = world.newest_session().await;
+    // Its end is worked out a moment before it is created.
+    let lasts = (session.expires_at - session.created_at).num_seconds();
+    assert!((5340..=5400).contains(&lasts), "{lasts}");
+    let code = world.db.lifetimes(Record::AuthorizationCodes).await[0];
+    assert!((44..=45).contains(&code.num_seconds()), "{code}");
 
     // Offline access has its own.
     let offline = world.authorize(&browser, "openid offline_access").await;
@@ -63,29 +66,22 @@ async fn a_realms_lifetimes_are_its_sessions_and_tokens() {
     about(&offline["refresh_expires_in"], 3600);
 
     // Used before its limit, a session starts over; the refresh token too.
-    world
-        .sql(
-            "UPDATE hekatekey_sessions SET last_seen_at = now() - interval '20 minutes', \
-              idle_expires_at = now() + interval '10 minutes' WHERE created_at = \
-              (SELECT max(created_at) FROM hekatekey_sessions)",
-        )
-        .await;
+    let mut used = world.newest_session().await;
+    used.last_seen_at = Utc::now() - Duration::minutes(20);
+    used.idle_expires_at = Some(Utc::now() + Duration::minutes(10));
+    world.db.set_session_times(&used).await;
     let (reused, _) = world.authorize(&browser, "openid").await;
     assert!(reused.param("code").is_some());
-    let idle = "SELECT extract(epoch FROM idle_expires_at - now())::bigint \
-                FROM hekatekey_sessions ORDER BY created_at DESC LIMIT 1";
-    assert!(world.number(idle).await > 1700);
+    let idle = world.newest_session().await.idle_expires_at.unwrap();
+    assert!((idle - Utc::now()).num_seconds() > 1700);
     let refreshed = world.refresh(&tokens).await;
     assert_eq!(refreshed.status, 200, "{}", refreshed.text);
 
     // Past it, the browser signs in again and the refresh token is dead.
     // Offline access is not.
-    world
-        .sql(
-            "UPDATE hekatekey_sessions SET idle_expires_at = now() - interval '1 second' WHERE \
-              created_at = (SELECT max(created_at) FROM hekatekey_sessions)",
-        )
-        .await;
+    let mut unused = world.newest_session().await;
+    unused.idle_expires_at = Some(Utc::now() - Duration::seconds(1));
+    world.db.set_session_times(&unused).await;
     let (login, _) = world.authorize(&browser, "openid").await;
     assert!(login.page().has("input[name=password]"));
     let dead = world.refresh(&refreshed.body).await;
@@ -138,9 +134,9 @@ async fn a_client_has_lifetimes_of_its_own() {
     let (landing, request) = world.authorize(&browser, "openid offline_access").await;
     let offline = world.redeem(&landing, &request).await;
     about(&offline["refresh_expires_in"], 700);
-    let families = "SELECT count(*) FROM hekatekey_refresh_families \
-                    WHERE absolute_expires_at <= created_at + interval '1300 seconds'";
-    assert_eq!(world.number(families).await, 2);
+    let lasts = world.db.lifetimes(Record::RefreshTokens).await;
+    let shorter = lasts.iter().filter(|l| l.num_seconds() <= 1300);
+    assert_eq!(shorter.count(), 2, "{lasts:?}");
 
     // Removed with an empty value; beyond the deployment's, refused.
     let set = world
@@ -233,9 +229,15 @@ async fn remember_me_is_offered_and_kept_by_the_browser() {
     let (browser, login) = open(Browser::new(&world.app)).await;
     let kept = cookie(&post(browser, login, true).await);
     assert!(kept.contains("Max-Age=86400"), "{kept}");
-    let remembered = "SELECT count(*) FROM hekatekey_sessions WHERE remember_me \
-                      AND expires_at > now() + interval '23 hours'";
-    assert_eq!(world.number(remembered).await, 1);
+    let remembered = async || {
+        let until = Utc::now() + Duration::hours(23);
+        let open = world.sessions().await;
+        let kept = open
+            .iter()
+            .filter(|s| s.remember_me && s.expires_at > until);
+        kept.count()
+    };
+    assert_eq!(remembered().await, 1);
 
     // Switched off: not asked, and one that asks anyway is not remembered.
     world.set(json!({ "rememberMe": false })).await;
@@ -243,7 +245,7 @@ async fn remember_me_is_offered_and_kept_by_the_browser() {
     assert!(!login.has("#remember-me"));
     let closes = cookie(&post(browser, login, true).await);
     assert!(!closes.contains("Max-Age"), "{closes}");
-    assert_eq!(world.number(remembered).await, 1);
+    assert_eq!(remembered().await, 1);
     world.done().await;
 }
 
@@ -284,8 +286,11 @@ async fn a_field_without_effect_is_reported_and_an_unknown_one_refused() {
     world.done().await;
 }
 
-const LIMIT: &str = "SELECT extract(epoch FROM expires_at - now())::bigint \
-                     FROM hekatekey_sessions ORDER BY created_at DESC LIMIT 1";
+/// The seconds the owner's newest session has left.
+async fn left(world: &World) -> i64 {
+    let ends = world.newest_session().await.expires_at;
+    (ends - Utc::now()).num_seconds()
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_is_held_to_its_realm_when_its_lifetimes_change() {
@@ -327,12 +332,13 @@ async fn a_client_is_held_to_its_realm_when_its_lifetimes_change() {
 
     // One the deployment no longer reaches is shown as it is in force, and
     // does not stop another change; nor does a realm that became shorter.
-    world
-        .sql(
-            "UPDATE hekatekey_oauth_client_policies \
-             SET lifetimes = lifetimes || '{\"accessTokenSeconds\": 3600}'",
-        )
-        .await;
+    let oidc = world.db.storage().oidc;
+    let clients = world.db.storage().oauth_clients;
+    let org = world.owner.org.parse().unwrap();
+    let web = clients.list(org).await.unwrap().remove(0).client_id;
+    let mut policy = oidc.client_policy(&web).await.unwrap();
+    policy.lifetimes.access_token_seconds = Some(3600);
+    oidc.set_client_policy(&web, &policy, None).await.unwrap();
     world.set(json!({ "rememberMe": false })).await;
     let named = world.set_client(json!({ "name": "The web" })).await;
     assert_eq!(named.status, 204, "{}", named.text);
@@ -352,18 +358,15 @@ async fn what_a_realm_changes_is_compared_with_what_is_stored() {
     };
     world.set(json!({ "ssoSessionMaxLifespan": 5400 })).await;
     // As another instance would, unseen by this one.
-    world
-        .sql(
-            "UPDATE hekatekey_settings SET version = version + 1, \
-             document = jsonb_set(document, '{sessions,maxSeconds}', '1000') \
-             WHERE org_id IS NOT NULL",
-        )
-        .await;
+    let settings = world.db.storage().settings;
+    let scope = SettingsScope::Organization(world.owner.org.parse().unwrap());
+    let mut other = settings.get(scope).await.unwrap().unwrap().document;
+    other["sessions"]["maxSeconds"] = json!(1000);
+    settings.put(scope, &other, None).await.unwrap();
     world.set(json!({ "ssoSessionMaxLifespan": 5400 })).await;
     assert_eq!(world.realm().await["ssoSessionMaxLifespan"], 5400);
-    let stored = "SELECT (document #>> '{sessions,maxSeconds}')::bigint \
-                  FROM hekatekey_settings WHERE org_id IS NOT NULL";
-    assert_eq!(world.number(stored).await, 5400);
+    let stored = settings.get(scope).await.unwrap().unwrap().document;
+    assert_eq!(stored["sessions"]["maxSeconds"], 5400);
     world.done().await;
 }
 
@@ -384,21 +387,13 @@ async fn a_shorter_limit_ends_what_is_already_running() {
     let offline = world.redeem(&landing, &request).await;
     // Everything above happened two hours ago; the owner's own session, which
     // the test administers with, did not.
-    world
-        .sql(
-            "UPDATE hekatekey_sessions SET created_at = created_at - interval '2 hours', \
-             auth_time = auth_time - interval '2 hours', \
-             proved_at = proved_at - interval '2 hours', \
-             last_seen_at = last_seen_at - interval '2 hours' \
-             WHERE created_at = (SELECT max(created_at) FROM hekatekey_sessions)",
-        )
-        .await;
-    world
-        .sql(
-            "UPDATE hekatekey_refresh_tokens SET created_at = created_at - interval '2 hours', \
-             renewed_at = renewed_at - interval '2 hours'",
-        )
-        .await;
+    let earlier = Duration::hours(2);
+    let mut session = world.newest_session().await;
+    session.created_at -= earlier;
+    session.last_seen_at -= earlier;
+    world.db.set_session_times(&session).await;
+    world.signed_in_ago(&session, earlier).await;
+    world.db.age(Record::RefreshTokens, earlier).await;
     let userinfo = |tokens: &Value| {
         let api = bearer(tokens["access_token"].as_str().unwrap());
         let url = "/realms/acme/protocol/openid-connect/userinfo";
@@ -430,9 +425,7 @@ async fn a_shorter_limit_ends_what_is_already_running() {
     // Offline access has its own limits.
     let offline = world.refresh(&offline).await;
     assert_eq!(offline.status, 200, "{}", offline.text);
-    world
-        .sql("UPDATE hekatekey_refresh_tokens SET created_at = created_at - interval '2 hours'")
-        .await;
+    world.db.age(Record::RefreshTokens, earlier).await;
     world
         .set(json!({ "offlineSessionIdleTimeout": 3600 }))
         .await;
@@ -448,12 +441,9 @@ async fn an_access_token_ends_with_its_session() {
     let browser = Browser::new(&world.app);
     let tokens = world.sign_in(&browser, "openid").await;
     assert_eq!(tokens["expires_in"], 600);
-    world
-        .sql(
-            "UPDATE hekatekey_sessions SET expires_at = now() + interval '300 seconds' \
-             WHERE created_at = (SELECT max(created_at) FROM hekatekey_sessions)",
-        )
-        .await;
+    let mut session = world.newest_session().await;
+    session.expires_at = Utc::now() + Duration::seconds(300);
+    world.db.set_session_times(&session).await;
     let (landing, request) = world.authorize(&browser, "openid").await;
     let again = world.redeem(&landing, &request).await;
     let refreshed = world.refresh(&tokens).await.body;
@@ -490,19 +480,17 @@ async fn a_remembered_session_has_limits_of_its_own() {
         .await;
     let browser = Browser::new(&world.app);
     let tokens = remembered(&world, &browser).await;
-    let idle = "SELECT extract(epoch FROM idle_expires_at - now())::bigint \
-                FROM hekatekey_sessions ORDER BY created_at DESC LIMIT 1";
-    assert!(world.number(idle).await > 699_000);
-    assert!(world.number(LIMIT).await > 7_999_000);
+    let mut session = world.newest_session().await;
+    let idle = session.idle_expires_at.unwrap() - Utc::now();
+    assert!(idle.num_seconds() > 699_000);
+    assert!(left(&world).await > 7_999_000);
     // Its refresh tokens last with it.
     about(&tokens["refresh_expires_in"], 700_000);
-    let family = "SELECT extract(epoch FROM absolute_expires_at - now())::bigint \
-                  FROM hekatekey_refresh_families ORDER BY created_at DESC LIMIT 1";
-    assert!(world.number(family).await > 7_999_000);
+    let family = world.db.lifetimes(Record::RefreshTokens).await[0];
+    assert!(family.num_seconds() > 7_999_000);
     // Unused for longer than another session may be.
-    world
-        .sql("UPDATE hekatekey_sessions SET last_seen_at = last_seen_at - interval '1 day' WHERE remember_me")
-        .await;
+    session.last_seen_at -= Duration::days(1);
+    world.db.set_session_times(&session).await;
     let refreshed = world.refresh(&tokens).await;
     assert_eq!(refreshed.status, 200, "{}", refreshed.text);
 
@@ -559,20 +547,10 @@ async fn a_session_enters_another_realm_with_the_age_of_its_sign_in() {
             .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
         async move { (browser.open(&url).await, browser) }
     };
-    let pool = &world.pool;
-    let age = |hours: i64| {
-        let sql = format!(
-            "UPDATE hekatekey_sessions SET auth_time = now() - interval '{hours} hours', \
-             proved_at = now() - interval '{hours} hours' \
-             WHERE created_at = (SELECT max(created_at) FROM hekatekey_sessions)"
-        );
-        async move { sqlx::query(&sql).execute(pool).await.unwrap() }
+    let age = async |hours: i64| {
+        let session = world.newest_session().await;
+        world.signed_in_ago(&session, Duration::hours(hours)).await;
     };
-
-    // The password is older than every sign-in below.
-    world
-        .sql("UPDATE hekatekey_credentials SET updated_at = now() - interval '1 day'")
-        .await;
 
     // Recent enough: a session for the rest of the time.
     let browser = Browser::new(app);
@@ -580,7 +558,7 @@ async fn a_session_enters_another_realm_with_the_age_of_its_sign_in() {
     age(1).await;
     let (landing, _) = enter(browser, "none").await;
     assert!(landing.param("code").is_some());
-    let rest = world.number(LIMIT).await;
+    let rest = left(&world).await;
     assert!((3000..=3600).contains(&rest), "{rest}");
 
     // Too long ago for this realm, though not for the other.
@@ -594,7 +572,7 @@ async fn a_session_enters_another_realm_with_the_age_of_its_sign_in() {
         .login(&login.page(), "owner@example.com", PASSWORD)
         .await;
     assert!(landing.param("code").is_some());
-    assert!(world.number(LIMIT).await > 7000);
+    assert!(left(&world).await > 7000);
 
     // A remembered session stays one, with this realm's limits.
     let browser = Browser::new(app);
@@ -602,10 +580,11 @@ async fn a_session_enters_another_realm_with_the_age_of_its_sign_in() {
     age(3).await;
     let (landing, _) = enter(browser, "none").await;
     assert!(landing.param("code").is_some());
-    let kept = "SELECT count(*) FROM hekatekey_sessions s JOIN hekatekey_organizations o \
-                USING (org_id) WHERE o.name = 'Beta' AND s.remember_me";
-    assert_eq!(world.number(kept).await, 1);
-    let rest = world.number(LIMIT).await;
+    let org = beta.as_str().unwrap().parse().unwrap();
+    let there = world.db.storage().admin;
+    let there = there.list_active_sessions_for_org(org, None).await.unwrap();
+    assert_eq!(there.iter().filter(|s| s.remember_me).count(), 1);
+    let rest = left(&world).await;
     assert!((60_000..=61_200).contains(&rest), "{rest}");
 
     // The API's switch follows the same rule.
@@ -619,7 +598,7 @@ async fn a_session_enters_another_realm_with_the_age_of_its_sign_in() {
     age(1).await;
     let switched = switch(json!({ "organizationId": beta })).await;
     assert_eq!(switched.status, 200, "{}", switched.text);
-    let rest = world.number(LIMIT).await;
+    let rest = left(&world).await;
     assert!((3000..=3600).contains(&rest), "{rest}");
     world.done().await;
 }
@@ -654,9 +633,8 @@ async fn a_device_follows_its_realm() {
     let page = browser.open(page).await.page();
     let code = started.body["user_code"].as_str().unwrap();
     let login = browser.submit(&page, &[("user_code", code)], None).await;
-    let allowed = "SELECT extract(epoch FROM expires_at - created_at)::bigint \
-                   FROM hekatekey_interactions ORDER BY created_at DESC LIMIT 1";
-    let seconds = world.number(allowed).await;
+    let allowed = world.db.lifetimes(Record::Interactions).await[0];
+    let seconds = allowed.num_seconds();
     assert!((60..=120).contains(&seconds), "{seconds}");
     let fields = [
         ("email", "owner@example.com"),
@@ -666,8 +644,8 @@ async fn a_device_follows_its_realm() {
     let consent = browser.submit(&login.page(), &fields, None).await.page();
     browser.approve(&consent).await;
     // The session signed in with, and the device's.
-    let remembered = "SELECT count(*) FROM hekatekey_sessions WHERE remember_me";
-    assert_eq!(world.number(remembered).await, 2);
+    let open = world.sessions().await;
+    assert_eq!(open.iter().filter(|s| s.remember_me).count(), 2);
     let tokens = world
         .token(&[
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
@@ -692,27 +670,32 @@ async fn a_sign_in_and_a_link_last_as_the_realm_says() {
         )
         .await;
     world.authorize(&Browser::new(&world.app), "openid").await;
-    let allowed = "SELECT extract(epoch FROM expires_at - created_at)::bigint \
-                   FROM hekatekey_interactions ORDER BY created_at DESC LIMIT 1";
-    let seconds = world.number(allowed).await;
+    let allowed = world.db.lifetimes(Record::Interactions).await[0];
+    let seconds = allowed.num_seconds();
     assert!((60..=120).contains(&seconds), "{seconds}");
 
-    let link = "SELECT COALESCE(max(extract(epoch FROM expires_at - created_at)), 0)::bigint \
-                FROM hekatekey_password_resets";
+    let seen = std::cell::Cell::new(0);
     let sent = |most: i64| {
-        let world = &world;
+        let (world, seen) = (&world, &seen);
         async move {
             // A link the user asks for is sent in the background.
-            let mut seconds = 0;
+            let mut links = Vec::new();
             for _ in 0..200 {
-                seconds = world.number(link).await;
-                if seconds > 0 {
+                links = world.db.lifetimes(Record::PasswordResets).await;
+                if links.len() > seen.get() {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
+            assert_eq!(links.len(), seen.get() + 1);
+            let seconds = links[0].num_seconds();
             assert!((most - 60..=most).contains(&seconds), "{most}: {seconds}");
-            world.sql("DELETE FROM hekatekey_password_resets").await;
+            seen.set(links.len());
+            // An account may ask for a few in an hour.
+            world
+                .db
+                .age(Record::PasswordResets, Duration::days(1))
+                .await;
         }
     };
     let forgot = |body: Value| {

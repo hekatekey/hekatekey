@@ -4,14 +4,15 @@
 use std::str::FromStr;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use hekatekey_identity::session::Session;
 use hekatekey_identity::storage::Storage;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{ConnectOptions, PgPool};
 use uuid::Uuid;
 
-use super::database::{scheme, skipping, url, Stored, TestBackend, TestDb};
+use super::database::{is_postgres, test_file, url, Record, Stored, TestBackend, TestDb};
 
-#[derive(Clone)]
 pub(super) struct Postgres {
     admin: PgConnectOptions,
     name: String,
@@ -51,6 +52,179 @@ impl TestBackend for Postgres {
         let drop = format!("DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)", self.name);
         let _ = sqlx::query(&drop).execute(&mut connection).await;
     }
+
+    async fn age(&self, record: Record, by: Duration) {
+        for (table, times) in times_of(record) {
+            let set: Vec<String> = times.iter().map(|t| format!("{t} = {t} - $1")).collect();
+            sqlx::query(&format!("UPDATE {table} SET {}", set.join(", ")))
+                .bind(by)
+                .execute(&self.pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn set_session_times(&self, session: &Session) {
+        let set = "UPDATE hekatekey_sessions SET created_at = $2, last_seen_at = $3, \
+                   expires_at = $4, idle_expires_at = $5 WHERE session_id = $1";
+        let set = sqlx::query(set)
+            .bind(session.session_id)
+            .bind(session.created_at)
+            .bind(session.last_seen_at)
+            .bind(session.expires_at)
+            .bind(session.idle_expires_at)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        assert_eq!(set.rows_affected(), 1);
+    }
+
+    async fn lifetimes(&self, record: Record) -> Vec<Duration> {
+        let (table, end) = match record {
+            Record::AuthorizationCodes => ("hekatekey_authorization_codes", "expires_at"),
+            Record::Interactions => ("hekatekey_interactions", "expires_at"),
+            Record::PasswordResets => ("hekatekey_password_resets", "expires_at"),
+            Record::PushedRequests => ("hekatekey_pushed_requests", "expires_at"),
+            Record::RefreshTokens => ("hekatekey_refresh_families", "absolute_expires_at"),
+            Record::ScimTokens => ("hekatekey_scim_tokens", "expires_at"),
+            Record::LogoutDeliveries | Record::SamlLogoutDeliveries => {
+                panic!("{record:?} have no end")
+            }
+        };
+        let times = format!("SELECT created_at, {end} FROM {table} ORDER BY created_at DESC");
+        let times: Vec<(DateTime<Utc>, DateTime<Utc>)> =
+            sqlx::query_as(&times).fetch_all(&self.pool).await.unwrap();
+        times.into_iter().map(|(from, to)| to - from).collect()
+    }
+
+    async fn saml_logout_errors(&self) -> Vec<String> {
+        let errors = "SELECT last_error FROM hekatekey_saml_session_participants \
+                      WHERE last_error IS NOT NULL ORDER BY created_at DESC";
+        sqlx::query_scalar(errors)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn saml_keys_with_private_half(&self) -> Vec<String> {
+        let kids = "SELECT kid FROM hekatekey_saml_signing_keys \
+                    WHERE coalesce(private_ciphertext, wrapped_dek) IS NOT NULL";
+        sqlx::query_scalar(kids)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn holds_text(&self, text: &str) -> bool {
+        // A row as text shows bytes in hexadecimal.
+        self.any_row(
+            "position($1 in t::text) > 0 \
+             OR position(encode(convert_to($1, 'UTF8'), 'hex') in t::text) > 0",
+            text,
+        )
+        .await
+    }
+
+    async fn store_plain_totp_seed(&self, user_id: Uuid, seed: &str) -> bool {
+        let set = sqlx::query("UPDATE hekatekey_mfa SET secret_base32 = $2 WHERE user_id = $1")
+            .bind(user_id)
+            .bind(seed)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        assert_eq!(set.rows_affected(), 1);
+        true
+    }
+
+    async fn is_untouched(&self) -> bool {
+        !self.any_row("$1 = ''", "").await
+    }
+
+    fn pool(&self) -> Option<PgPool> {
+        Some(self.pool.clone())
+    }
+}
+
+impl Postgres {
+    /// Whether a row `t` of any table is as `condition` says of `$1`. The
+    /// list of applied migrations is part of the schema.
+    async fn any_row(&self, condition: &str, value: &str) -> bool {
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT tablename::text FROM pg_tables WHERE schemaname = current_schema() \
+             AND tablename <> 'hekatekey_schema_migrations'",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap();
+        for table in tables {
+            let found = format!("SELECT EXISTS (SELECT 1 FROM \"{table}\" t WHERE {condition})");
+            let found = sqlx::query_scalar(&found).bind(value);
+            if found.fetch_one(&self.pool).await.unwrap() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// The tables of `record`, and the times in them.
+fn times_of(record: Record) -> &'static [(&'static str, &'static [&'static str])] {
+    match record {
+        Record::AuthorizationCodes => &[(
+            "hekatekey_authorization_codes",
+            &["created_at", "expires_at", "consumed_at"],
+        )],
+        Record::Interactions => &[(
+            "hekatekey_interactions",
+            &["created_at", "expires_at", "completed_at"],
+        )],
+        Record::LogoutDeliveries => &[(
+            "hekatekey_backchannel_logouts",
+            &[
+                "created_at",
+                "next_attempt_at",
+                "lease_until",
+                "finished_at",
+            ],
+        )],
+        Record::PasswordResets => &[(
+            "hekatekey_password_resets",
+            &["created_at", "expires_at", "used_at", "superseded_at"],
+        )],
+        Record::PushedRequests => &[(
+            "hekatekey_pushed_requests",
+            &["created_at", "expires_at", "consumed_at"],
+        )],
+        Record::RefreshTokens => &[
+            (
+                "hekatekey_refresh_tokens",
+                &["created_at", "renewed_at", "idle_expires_at", "used_at"],
+            ),
+            (
+                "hekatekey_refresh_families",
+                &["created_at", "absolute_expires_at", "revoked_at"],
+            ),
+        ],
+        Record::SamlLogoutDeliveries => &[(
+            "hekatekey_saml_session_participants",
+            &[
+                "created_at",
+                "next_attempt_at",
+                "lease_until",
+                "finished_at",
+            ],
+        )],
+        Record::ScimTokens => &[(
+            "hekatekey_scim_tokens",
+            &["created_at", "expires_at", "last_used_at", "revoked_at"],
+        )],
+    }
+}
+
+/// A pool whose first use fails.
+pub(super) fn unreachable() -> PgPool {
+    PgPool::connect_lazy("postgres://this-test-still-uses-sql.invalid/")
+        .expect("a pool that connects when used")
 }
 
 impl Stored for PgPool {
@@ -59,26 +233,16 @@ impl Stored for PgPool {
     }
 }
 
-/// An empty database, not migrated, for the tests that still use SQL.
-pub async fn empty_database(label: &str) -> Option<(PgConnectOptions, TestDb)> {
-    let created = for_sql(label).await?;
-    let options = created.admin.clone().database(&created.name);
-    Some((options, TestDb::new(created)))
-}
-
 /// A migrated database and its pool, for the tests that still use SQL.
 pub async fn isolated_pool(label: &str) -> Option<(PgPool, TestDb)> {
-    let created = for_sql(label).await?;
+    let url = url(label)?;
+    let file = test_file();
+    assert!(
+        is_postgres(&url),
+        "{file} uses SQL, and is not in `STILL_SQL` of `testing/database.rs`"
+    );
+    let created = create(&url, label).await;
     let migrated = hekatekey_postgres::schema::migrate(&created.pool).await;
     migrated.expect("migrate the scratch database");
     Some((created.pool.clone(), TestDb::new(created)))
-}
-
-async fn for_sql(label: &str) -> Option<Postgres> {
-    let url = url(label)?;
-    if !matches!(scheme(&url), "postgres" | "postgresql") {
-        skipping(label, "it still uses SQL, and the backend is another");
-        return None;
-    }
-    Some(create(&url, label).await)
 }
