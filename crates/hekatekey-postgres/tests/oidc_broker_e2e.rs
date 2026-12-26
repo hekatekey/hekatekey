@@ -12,6 +12,7 @@
 //! - Verified-email account linking vs. unverified-email link refusal
 //! - `nonce` mismatch rejection, `state` mismatch rejection, replay rejection
 //! - Hosted `/login` Zero-JS social login buttons & `kc_idp_hint` direct redirect
+//! - What a callback refuses, the userinfo endpoint, and GitHub's OAuth 2.0
 //!
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
@@ -22,6 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -114,6 +116,13 @@ struct MockIdpInner {
     next_user: Mutex<MockUserSpec>,
     codes: Mutex<HashMap<String, IssuedCode>>,
     last_token_form: Mutex<Option<HashMap<String, String>>>,
+    /// Sign ID tokens with a key the JWKS does not have.
+    unpublished_key: Mutex<bool>,
+    /// What the token endpoint answers instead of tokens.
+    token_answer: Mutex<Option<(StatusCode, String)>>,
+    /// What `/user` and `/user/emails` answer.
+    userinfo: Mutex<(StatusCode, Value)>,
+    emails: Mutex<(StatusCode, Value)>,
 }
 
 #[derive(Clone)]
@@ -169,6 +178,10 @@ impl MockUpstreamIdp {
             }),
             codes: Mutex::new(HashMap::new()),
             last_token_form: Mutex::new(None),
+            unpublished_key: Mutex::new(false),
+            token_answer: Mutex::new(None),
+            userinfo: Mutex::new((StatusCode::NOT_FOUND, Value::Null)),
+            emails: Mutex::new((StatusCode::NOT_FOUND, Value::Null)),
         });
 
         let app = Router::new()
@@ -176,6 +189,8 @@ impl MockUpstreamIdp {
             .route("/jwks", get(mock_jwks))
             .route("/authorize", get(mock_authorize))
             .route("/token", post(mock_token))
+            .route("/user", get(mock_userinfo))
+            .route("/user/emails", get(mock_emails))
             .with_state(inner.clone());
 
         tokio::spawn(async move {
@@ -267,6 +282,16 @@ async fn mock_jwks(State(idp): State<Arc<MockIdpInner>>) -> Json<Value> {
     Json(json!({ "keys": [jwk] }))
 }
 
+async fn mock_userinfo(State(idp): State<Arc<MockIdpInner>>) -> (StatusCode, Json<Value>) {
+    let (status, body) = idp.userinfo.lock().unwrap().clone();
+    (status, Json(body))
+}
+
+async fn mock_emails(State(idp): State<Arc<MockIdpInner>>) -> (StatusCode, Json<Value>) {
+    let (status, body) = idp.emails.lock().unwrap().clone();
+    (status, Json(body))
+}
+
 async fn mock_authorize(
     State(idp): State<Arc<MockIdpInner>>,
     Query(params): Query<HashMap<String, String>>,
@@ -284,10 +309,15 @@ async fn mock_authorize(
     (StatusCode::OK, Json(json!({ "code": code })))
 }
 
-async fn mock_token(
-    State(idp): State<Arc<MockIdpInner>>,
-    body: String,
-) -> (StatusCode, Json<Value>) {
+async fn mock_token(State(idp): State<Arc<MockIdpInner>>, body: String) -> Response {
+    let answer = idp.token_answer.lock().unwrap().clone();
+    if let Some(answer) = answer {
+        return answer.into_response();
+    }
+    issue_tokens(&idp, &body).into_response()
+}
+
+fn issue_tokens(idp: &MockIdpInner, body: &str) -> (StatusCode, Json<Value>) {
     let form: HashMap<String, String> = form_urlencoded::parse(body.as_bytes())
         .into_owned()
         .collect();
@@ -345,17 +375,25 @@ async fn mock_token(
         "aud": issued.client_id,
         "exp": now + 300,
         "iat": now,
-        "email": user.email,
-        "email_verified": user.email_verified,
-        "name": user.name,
     });
+    // An empty email or name is one the provider does not say.
+    if !user.email.is_empty() {
+        claims["email"] = json!(user.email);
+        claims["email_verified"] = json!(user.email_verified);
+    }
+    if !user.name.is_empty() {
+        claims["name"] = json!(user.name);
+    }
     if let Some(n) = nonce {
         claims["nonce"] = Value::String(n);
     }
-    let id_token = idp
-        .signing_key
-        .sign(&json!({ "kid": idp.kid }), &claims)
-        .unwrap();
+    let unpublished = JwsSigningKey::generate_ec(JwsAlgorithm::Es256).unwrap();
+    let key = if *idp.unpublished_key.lock().unwrap() {
+        &unpublished
+    } else {
+        &idp.signing_key
+    };
+    let id_token = key.sign(&json!({ "kid": idp.kid }), &claims).unwrap();
 
     (
         StatusCode::OK,
@@ -1161,6 +1199,438 @@ async fn a_federated_sign_in_stays_in_its_organization_and_its_browser() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+
+    server.db.cleanup().await;
+}
+
+fn someone(sub: &str, email: &str, name: &str) -> MockUserSpec {
+    MockUserSpec {
+        sub: sub.to_string(),
+        email: email.to_string(),
+        email_verified: true,
+        name: name.to_string(),
+        override_nonce: None,
+    }
+}
+
+/// An organization with the provider `corp`, `extra`'s members over the
+/// defaults: its owner's browser and its id.
+async fn corp(
+    server: &BrokerServer,
+    upstream: &MockUpstreamIdp,
+    extra: Value,
+) -> (reqwest::Client, String) {
+    let owner = server.client();
+    let (_, org_id) = server
+        .signup_owner(&owner, "owner@corp.test", "Corp Org")
+        .await;
+    let mut body = json!({
+        "alias": "corp",
+        "displayName": "Corp",
+        "providerPreset": "generic_oidc",
+        "issuerUrl": upstream.issuer(),
+        "clientId": "corp-client",
+        "clientSecret": upstream.inner.expected_secret,
+        "discover": true,
+        "jitProvisioning": true,
+    });
+    for (name, value) in extra.as_object().unwrap() {
+        body[name] = value.clone();
+    }
+    let created = owner
+        .post(server.url("/organizations/current/identity-providers"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    (owner, org_id.to_string())
+}
+
+async fn configure(server: &BrokerServer, owner: &reqwest::Client, change: Value) {
+    let updated = owner
+        .put(server.url("/organizations/current/identity-providers/corp"))
+        .json(&change)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), StatusCode::OK);
+}
+
+/// A whole sign-in of `user` in a new browser: the browser and the
+/// callback's status.
+async fn sign_in(
+    server: &BrokerServer,
+    upstream: &MockUpstreamIdp,
+    org_id: &str,
+    user: MockUserSpec,
+) -> (reqwest::Client, StatusCode) {
+    let browser = server.client();
+    let callback = started_sign_in(server, upstream, &browser, org_id, user).await;
+    let response = browser.get(&callback).send().await.unwrap();
+    (browser, response.status())
+}
+
+async fn status_of(browser: &reqwest::Client, url: String) -> StatusCode {
+    browser.get(url).send().await.unwrap().status()
+}
+
+async fn me(server: &BrokerServer, browser: &reqwest::Client) -> Value {
+    let response = browser.get(server.url("/auth/me")).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn a_callback_that_fails_starts_no_session() {
+    let upstream = MockUpstreamIdp::start("refusal-secret").await;
+    let Some(server) = BrokerServer::start("broker_refusals", &upstream).await else {
+        return;
+    };
+    let (owner, org_id) = corp(&server, &upstream, json!({})).await;
+    let ada = || someone("ada", "ada@corp.test", "Ada");
+    let callback = format!("/auth/broker/{org_id}/corp/callback");
+
+    // The provider refused, or its answer is not one.
+    let browser = server.client();
+    for query in [
+        "error=access_denied&error_description=no",
+        "state=abc",
+        "code=abc",
+        "code=abc&state=never-issued",
+    ] {
+        let status = status_of(&browser, server.url(&format!("{callback}?{query}"))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
+
+    // The token endpoint fails, or gives no ID token.
+    for (status, body, expected) in [
+        (StatusCode::BAD_REQUEST, "{}", StatusCode::BAD_GATEWAY),
+        (StatusCode::OK, "not json", StatusCode::BAD_GATEWAY),
+        (StatusCode::OK, "{}", StatusCode::BAD_REQUEST),
+    ] {
+        *upstream.inner.token_answer.lock().unwrap() = Some((status, body.to_string()));
+        let (browser, answered) = sign_in(&server, &upstream, &org_id, ada()).await;
+        assert_eq!(answered, expected, "{status} {body}");
+        let session = status_of(&browser, server.url("/auth/me")).await;
+        assert_eq!(session, StatusCode::UNAUTHORIZED);
+    }
+    *upstream.inner.token_answer.lock().unwrap() = None;
+
+    // The ID token's key is not the provider's.
+    *upstream.inner.unpublished_key.lock().unwrap() = true;
+    let (_, status) = sign_in(&server, &upstream, &org_id, ada()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    *upstream.inner.unpublished_key.lock().unwrap() = false;
+
+    // The sign-in took too long.
+    let browser = server.client();
+    let late = started_sign_in(&server, &upstream, &browser, &org_id, ada()).await;
+    sqlx::query("UPDATE hekatekey_broker_auth_states SET expires_at = now() - interval '1 minute'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(status_of(&browser, late).await, StatusCode::BAD_REQUEST);
+
+    // No account can be made without an email, nor with provisioning off.
+    let (_, status) = sign_in(&server, &upstream, &org_id, someone("x", "", "X")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let settings = |enabled: bool, jit: bool| json!({ "clientId": "corp-client", "enabled": enabled, "jitProvisioning": jit });
+    configure(&server, &owner, settings(true, false)).await;
+    let (_, status) = sign_in(&server, &upstream, &org_id, ada()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Whoever signed in before is known, until the membership is suspended.
+    configure(&server, &owner, settings(true, true)).await;
+    for _ in 0..2 {
+        let (browser, status) = sign_in(&server, &upstream, &org_id, ada()).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            me(&server, &browser).await["user"]["email"],
+            "ada@corp.test"
+        );
+    }
+    sqlx::query("UPDATE hekatekey_memberships SET status = 'suspended' WHERE role = 'member'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let (_, status) = sign_in(&server, &upstream, &org_id, ada()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // The provider was disabled during the sign-in; others never existed.
+    let browser = server.client();
+    let late = started_sign_in(&server, &upstream, &browser, &org_id, ada()).await;
+    configure(&server, &owner, settings(false, true)).await;
+    assert_eq!(status_of(&browser, late).await, StatusCode::NOT_FOUND);
+    for path in [
+        format!("/auth/broker/{org_id}/corp/login"),
+        format!("/auth/broker/{}/corp/login", Uuid::new_v4()),
+        format!(
+            "/auth/broker/{}/corp/callback?code=a&state=b",
+            Uuid::new_v4()
+        ),
+    ] {
+        let status = status_of(&browser, server.url(&path)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+
+    server.db.cleanup().await;
+}
+
+#[tokio::test]
+async fn userinfo_completes_an_id_token_about_the_same_user() {
+    let upstream = MockUpstreamIdp::start("userinfo-secret").await;
+    let Some(server) = BrokerServer::start("broker_userinfo", &upstream).await else {
+        return;
+    };
+    let userinfo = json!({ "userinfoEndpoint": format!("{}/user", upstream.issuer()) });
+    let (_, org_id) = corp(&server, &upstream, userinfo).await;
+    let answer = |body: Value| {
+        *upstream.inner.userinfo.lock().unwrap() = (StatusCode::OK, body);
+    };
+
+    let about_ada = json!({
+        "sub": "ada", "email": "Ada@Corp.test", "email_verified": true, "name": "Ada Lovelace"
+    });
+    answer(about_ada.clone());
+    let (browser, status) = sign_in(&server, &upstream, &org_id, someone("ada", "", "")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let user = &me(&server, &browser).await["user"];
+    assert_eq!(user["email"], "ada@corp.test");
+    assert_eq!(user["displayName"], "Ada Lovelace");
+
+    // Claims about someone else, or no claims at all, add nothing.
+    for body in [about_ada, json!([])] {
+        answer(body);
+        let (_, status) = sign_in(&server, &upstream, &org_id, someone("bob", "", "")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    server.db.cleanup().await;
+}
+
+#[tokio::test]
+async fn github_signs_in_with_the_verified_primary_email() {
+    let upstream = MockUpstreamIdp::start("github-secret").await;
+    let Some(server) = BrokerServer::start("broker_github", &upstream).await else {
+        return;
+    };
+    let base = upstream.issuer();
+    let (_, org_id) = corp(
+        &server,
+        &upstream,
+        json!({
+            "providerPreset": "github",
+            "issuerUrl": base,
+            "authorizationEndpoint": format!("{base}/authorize"),
+            "tokenEndpoint": format!("{base}/token"),
+            "userinfoEndpoint": format!("{base}/user"),
+            "discover": false,
+            "linkByVerifiedEmail": true,
+        }),
+    )
+    .await;
+    let answers = |user: (StatusCode, Value), emails: (StatusCode, Value)| {
+        *upstream.inner.userinfo.lock().unwrap() = user;
+        *upstream.inner.emails.lock().unwrap() = emails;
+    };
+    let unused = || someone("unused", "", "");
+
+    // The verified primary address counts, not the profile's.
+    answers(
+        (
+            StatusCode::OK,
+            json!({ "id": 42, "login": "ada", "email": "public@corp.test" }),
+        ),
+        (
+            StatusCode::OK,
+            json!([
+                { "email": "old@corp.test", "primary": false, "verified": true },
+                { "email": "Ada@Corp.test", "primary": true, "verified": true },
+            ]),
+        ),
+    );
+    let (browser, status) = sign_in(&server, &upstream, &org_id, unused()).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let ada = me(&server, &browser).await["user"].clone();
+    assert_eq!(ada["email"], "ada@corp.test");
+    assert_eq!(ada["displayName"], "ada");
+
+    // The id is the account, whatever the email becomes.
+    let no_emails = || (StatusCode::NOT_FOUND, Value::Null);
+    answers(
+        (StatusCode::OK, json!({ "id": "42", "login": "renamed" })),
+        no_emails(),
+    );
+    let (browser, status) = sign_in(&server, &upstream, &org_id, unused()).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(me(&server, &browser).await["user"]["userId"], ada["userId"]);
+
+    // An address GitHub did not verify links to no account.
+    answers(
+        (
+            StatusCode::OK,
+            json!({ "id": 7, "login": "other", "email": "owner@corp.test" }),
+        ),
+        (
+            StatusCode::OK,
+            json!([{ "email": "owner@corp.test", "primary": true, "verified": false }]),
+        ),
+    );
+    let (_, status) = sign_in(&server, &upstream, &org_id, unused()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // No user, or none that can be read.
+    for (user, expected) in [
+        (
+            (StatusCode::UNAUTHORIZED, json!({})),
+            StatusCode::BAD_GATEWAY,
+        ),
+        ((StatusCode::OK, json!([])), StatusCode::BAD_GATEWAY),
+        (
+            (StatusCode::OK, json!({ "login": "no-id" })),
+            StatusCode::BAD_GATEWAY,
+        ),
+    ] {
+        answers(user.clone(), no_emails());
+        let (_, status) = sign_in(&server, &upstream, &org_id, unused()).await;
+        assert_eq!(status, expected, "{user:?}");
+    }
+    *upstream.inner.token_answer.lock().unwrap() = Some((StatusCode::OK, "{}".to_string()));
+    let (_, status) = sign_in(&server, &upstream, &org_id, unused()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    server.db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_keycloak_admin_api_manages_identity_providers() {
+    let upstream = MockUpstreamIdp::start("keycloak-secret").await;
+    let Some(server) = BrokerServer::start("broker_kc_admin", &upstream).await else {
+        return;
+    };
+    let owner = server.client();
+    server.signup_owner(&owner, "owner@acme.test", "Acme").await;
+    let slug = owner
+        .put(server.url("/organizations/current/slug"))
+        .json(&json!({ "slug": "acme" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(slug.status(), StatusCode::OK);
+    let instances = server.url("/admin/realms/acme/identity-provider/instances");
+    let one = format!("{instances}/corp");
+    let send = |request: reqwest::RequestBuilder| async move {
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        (status, response.json::<Value>().await.unwrap_or_default())
+    };
+
+    let base = upstream.issuer();
+    let corp = json!({
+        "alias": "corp",
+        "displayName": "Corp",
+        "providerId": "oidc",
+        "linkOnly": true,
+        "config": {
+            "issuer": base,
+            "authorizationUrl": format!("{base}/authorize"),
+            "tokenUrl": format!("{base}/token"),
+            "jwksUrl": format!("{base}/jwks"),
+            "userInfoUrl": format!("{base}/user"),
+            "clientId": "kc-client",
+            "clientSecret": "keycloak-secret",
+            "defaultScope": "openid email",
+            "linkByVerifiedEmail": "true",
+        }
+    });
+    for (case, body) in [
+        ("no alias", json!({ "config": { "clientId": "x" } })),
+        (
+            "no client id",
+            json!({ "alias": "a", "providerId": "google" }),
+        ),
+        (
+            "an unknown kind",
+            json!({ "alias": "a", "providerId": "nope", "config": { "clientId": "x" } }),
+        ),
+        (
+            "no endpoints",
+            json!({ "alias": "a", "config": { "clientId": "x" } }),
+        ),
+        ("not an object", json!([])),
+    ] {
+        let (status, answer) = send(owner.post(&instances).json(&body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {answer}");
+    }
+    let (status, _) = send(owner.post(&instances).json(&corp)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = send(owner.post(&instances).json(&corp)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, listed) = send(owner.get(&instances)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let (_, read) = send(owner.get(&one)).await;
+    assert_eq!(listed[0], read);
+    assert_eq!(read["linkOnly"], true);
+    assert_eq!(read["trustEmail"], true);
+    assert_eq!(read["config"]["jitProvisioning"], "false");
+    assert_eq!(read["config"]["clientSecret"], "**********");
+    assert_eq!(read["config"]["userInfoUrl"], format!("{base}/user"));
+
+    // What a console read can be sent back with one change: the masked
+    // secret keeps the stored one.
+    let sealed = || {
+        sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT secret_ciphertext FROM hekatekey_identity_providers",
+        )
+        .fetch_one(&server.pool)
+    };
+    let before = sealed().await.unwrap();
+    let mut changed = read.clone();
+    changed["displayName"] = json!("Corp SSO");
+    changed["enabled"] = json!(false);
+    let (status, _) = send(owner.put(&one).json(&changed)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, after) = send(owner.get(&one)).await;
+    assert_eq!(after, changed);
+    assert_eq!(sealed().await.unwrap(), before);
+
+    // What a change leaves out stays; a new secret replaces the old one.
+    let (status, _) = send(
+        owner
+            .put(&one)
+            .json(&json!({ "trustEmail": false, "config": {
+                "clientSecret": "another", "jitProvisioning": true, "linkByVerifiedEmail": "?" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, last) = send(owner.get(&one)).await;
+    assert_eq!(last["displayName"], "Corp SSO");
+    assert_eq!(last["linkOnly"], false);
+    assert_eq!(last["trustEmail"], false);
+    assert_eq!(last["config"]["tokenUrl"], format!("{base}/token"));
+    assert_ne!(sealed().await.unwrap(), before);
+
+    // Each kind keeps its Keycloak name.
+    for kind in ["google", "github", "microsoft", "apple"] {
+        let body = json!({ "alias": kind, "providerId": kind, "config": { "clientId": "x" } });
+        let (status, answer) = send(owner.post(&instances).json(&body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{kind}: {answer}");
+        let (_, read) = send(owner.get(format!("{instances}/{kind}"))).await;
+        assert_eq!(read["providerId"], kind);
+        assert!(read["config"].get("clientSecret").is_none());
+    }
+
+    assert_eq!(send(owner.delete(&one)).await.0, StatusCode::NO_CONTENT);
+    for request in [
+        owner.get(&one),
+        owner.put(&one).json(&corp),
+        owner.delete(&one),
+    ] {
+        assert_eq!(send(request).await.0, StatusCode::NOT_FOUND);
     }
 
     server.db.cleanup().await;

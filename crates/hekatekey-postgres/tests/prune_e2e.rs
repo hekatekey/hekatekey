@@ -340,3 +340,394 @@ async fn pruner_deletes_expired_rows_and_preserves_active_rows() {
     pool.close().await;
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn pruner_cleans_sessions_refresh_families_resets_and_invitations_safely() {
+    let Some((pool, db)) = isolated_pool("prune_lifecycle").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+
+    let now = Utc::now();
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let org = orgs.create_organization("Lifecycle Org").await.unwrap();
+    let user = orgs
+        .upsert_user(
+            Uuid::now_v7(),
+            "lifecycle@example.com",
+            Some("Lifecycle User"),
+        )
+        .await
+        .unwrap();
+
+    // 1. Password resets: one older than 2d (deleted), one expired 1h ago
+    //    (retained so the 24h per-account cap stays accurate).
+    sqlx::query(
+        "INSERT INTO hekatekey_password_resets \
+         (reset_id, user_id, token_hash, created_at, expires_at, used_at) \
+         VALUES ($1, $2, 'reset-old', $3, $4, $4)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(user.user_id)
+    .bind(now - Duration::days(3))
+    .bind(now - Duration::days(3) + Duration::hours(1))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_password_resets \
+         (reset_id, user_id, token_hash, created_at, expires_at, superseded_at) \
+         VALUES ($1, $2, 'reset-recent', $3, $4, $4)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(user.user_id)
+    .bind(now - Duration::hours(2))
+    .bind(now - Duration::hours(1))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 2. Invitations: old expired + old accepted (deleted), recent expired +
+    //    active pending (retained).
+    for (hash, exp, accepted) in [
+        ("inv-old-exp", now - Duration::days(35), None),
+        (
+            "inv-old-acc",
+            now + Duration::days(1),
+            Some(now - Duration::days(35)),
+        ),
+        ("inv-recent-exp", now - Duration::days(5), None),
+        ("inv-active", now + Duration::days(7), None),
+    ] {
+        sqlx::query(
+            "INSERT INTO hekatekey_invitations \
+             (invitation_id, org_id, email, role, invited_by, token_hash, expires_at, accepted_at) \
+             VALUES ($1, $2, 'invitee@example.com', 'member', $3, $4, $5, $6)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(org.org_id)
+        .bind(user.user_id)
+        .bind(hash)
+        .bind(exp)
+        .bind(accepted)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // 3. Sessions + refresh families:
+    //    a) Dead expired session (>7d) with dead expired refresh family -> BOTH deleted
+    //       (refresh tokens cascade).
+    let dead_session = Uuid::now_v7();
+    let dead_family = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO hekatekey_sessions \
+         (session_id, user_id, org_id, created_at, expires_at) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(dead_session)
+    .bind(user.user_id)
+    .bind(org.org_id)
+    .bind(now - Duration::days(20))
+    .bind(now - Duration::days(10))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_refresh_families \
+         (family_id, org_id, user_id, session_id, scopes, created_at, absolute_expires_at) \
+         VALUES ($1, $2, $3, $4, ARRAY['openid'], $5, $6)",
+    )
+    .bind(dead_family)
+    .bind(org.org_id)
+    .bind(user.user_id)
+    .bind(dead_session)
+    .bind(now - Duration::days(20))
+    .bind(now - Duration::days(10))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_refresh_tokens \
+         (token_hash, family_id, generation, created_at, idle_expires_at) \
+         VALUES ('rt-dead', $1, 1, $2, $3)",
+    )
+    .bind(dead_family)
+    .bind(now - Duration::days(20))
+    .bind(now - Duration::days(10))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    //    b) Expired session (>7d) backing a LIVE offline_access refresh family ->
+    //       BOTH session and refresh family MUST be preserved.
+    let offline_session = Uuid::now_v7();
+    let offline_family = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO hekatekey_sessions \
+         (session_id, user_id, org_id, created_at, expires_at) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(offline_session)
+    .bind(user.user_id)
+    .bind(org.org_id)
+    .bind(now - Duration::days(20))
+    .bind(now - Duration::days(10))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_refresh_families \
+         (family_id, org_id, user_id, session_id, scopes, created_at, absolute_expires_at, offline) \
+         VALUES ($1, $2, $3, $4, ARRAY['openid', 'offline_access'], $5, $6, true)",
+    )
+    .bind(offline_family)
+    .bind(org.org_id)
+    .bind(user.user_id)
+    .bind(offline_session)
+    .bind(now - Duration::days(20))
+    .bind(now + Duration::days(60))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_refresh_tokens \
+         (token_hash, family_id, generation, created_at, idle_expires_at) \
+         VALUES ('rt-live-offline', $1, 1, $2, $3)",
+    )
+    .bind(offline_family)
+    .bind(now - Duration::days(1))
+    .bind(now + Duration::days(13))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    //    c) Recently revoked session (1 day ago) -> retained within 7d window.
+    let recent_revoked_session = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO hekatekey_sessions \
+         (session_id, user_id, org_id, created_at, expires_at, revoked_at) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(recent_revoked_session)
+    .bind(user.user_id)
+    .bind(org.org_id)
+    .bind(now - Duration::days(2))
+    .bind(now + Duration::days(5))
+    .bind(now - Duration::days(1))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    //    d) Revoked session (>7d) with an unhandled back-channel logout grant ->
+    //       preserved until the logout worker finishes handling it.
+    let pending_logout_session = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO hekatekey_sessions \
+         (session_id, user_id, org_id, created_at, expires_at, revoked_at) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(pending_logout_session)
+    .bind(user.user_id)
+    .bind(org.org_id)
+    .bind(now - Duration::days(20))
+    .bind(now - Duration::days(10))
+    .bind(now - Duration::days(10))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_session_clients (session_id, client_id, user_id, org_id) \
+         VALUES ($1, 'rp-1', $2, $3)",
+    )
+    .bind(pending_logout_session)
+    .bind(user.user_id)
+    .bind(org.org_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    //    e) Naturally expired (non-revoked) session (>7d) with an open
+    //       session_clients record -> stale session_clients row is dropped
+    //       first, then the expired session is deleted cleanly.
+    let expired_rp_session = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO hekatekey_sessions \
+         (session_id, user_id, org_id, created_at, expires_at) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(expired_rp_session)
+    .bind(user.user_id)
+    .bind(org.org_id)
+    .bind(now - Duration::days(20))
+    .bind(now - Duration::days(10))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_session_clients (session_id, client_id, user_id, org_id) \
+         VALUES ($1, 'rp-expired', $2, $3)",
+    )
+    .bind(expired_rp_session)
+    .bind(user.user_id)
+    .bind(org.org_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let pruner = PgPruner::new(pool.clone());
+
+    // While another replica holds the transaction advisory lock, a concurrent
+    // prune pass returns 0 immediately without deleting anything.
+    let mut lock_tx = pool.begin().await.unwrap();
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(PgPruner::LOCK_KEY)
+        .fetch_one(&mut *lock_tx)
+        .await
+        .unwrap();
+    assert!(locked);
+    let skipped = pruner.prune_expired(now).await.expect("locked prune pass");
+    assert_eq!(skipped.total_deleted, 0);
+    lock_tx.rollback().await.unwrap();
+
+    // Once the lock is free, the prune pass cleans dead rows and preserves all
+    // active, retained, offline-backed, and logout-pending rows.
+    let report = pruner.prune_expired(now).await.expect("lifecycle prune");
+    // 1 reset + 2 invitations + 1 refresh family + 1 stale session_client + 2 dead sessions = 7
+    assert_eq!(report.total_deleted, 7);
+    assert_eq!(count(&pool, "hekatekey_password_resets").await, 1);
+    assert_eq!(count(&pool, "hekatekey_invitations").await, 2);
+    assert_eq!(count(&pool, "hekatekey_refresh_families").await, 1);
+    assert_eq!(count(&pool, "hekatekey_refresh_tokens").await, 1);
+    assert_eq!(count(&pool, "hekatekey_session_clients").await, 1);
+    assert_eq!(count(&pool, "hekatekey_sessions").await, 3);
+
+    pool.close().await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn pruner_works_on_single_connection_pool_and_does_not_rollback_prior_tables_on_error() {
+    let Some((pool, db)) = isolated_pool("prune_isolation").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+
+    let now = Utc::now();
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let org = orgs.create_organization("Isolation Org").await.unwrap();
+    let user = orgs
+        .upsert_user(Uuid::now_v7(), "isolation@example.com", None)
+        .await
+        .unwrap();
+
+    // 1. A 1-connection pool must complete without deadlocking on the lock.
+    sqlx::query(
+        "INSERT INTO hekatekey_rate_limits (bucket_key, window_start, hits, expires_at) \
+         VALUES ('single-conn-expired', $1, 1, $2)",
+    )
+    .bind(now)
+    .bind(now - Duration::minutes(5))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let single_pool = hekatekey_postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(db.admin_opts.clone().database(&db.db_name))
+        .await
+        .unwrap();
+    let single_report = PgPruner::new(single_pool.clone())
+        .prune_expired(now)
+        .await
+        .expect("single-connection prune succeeds");
+    assert_eq!(single_report.total_deleted, 1);
+    assert_eq!(count(&pool, "hekatekey_rate_limits").await, 0);
+    single_pool.close().await;
+
+    // 2. An error on a later table (hekatekey_sessions) must NOT roll back
+    //    earlier tables already pruned in autocommit.
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION fail_session_delete() RETURNS trigger AS $$ \
+         BEGIN RAISE EXCEPTION 'simulated session delete error'; END; \
+         $$ LANGUAGE plpgsql",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_session_delete_trg \
+         BEFORE DELETE ON hekatekey_sessions \
+         FOR EACH ROW EXECUTE FUNCTION fail_session_delete()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO hekatekey_rate_limits (bucket_key, window_start, hits, expires_at) \
+         VALUES ('before-err', $1, 1, $2)",
+    )
+    .bind(now)
+    .bind(now - Duration::minutes(5))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_password_resets \
+         (reset_id, user_id, token_hash, created_at, expires_at, used_at) \
+         VALUES ($1, $2, 'reset-before-err', $3, $4, $4)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(user.user_id)
+    .bind(now - Duration::days(3))
+    .bind(now - Duration::days(3) + Duration::hours(1))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_sessions \
+         (session_id, user_id, org_id, created_at, expires_at) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(user.user_id)
+    .bind(org.org_id)
+    .bind(now - Duration::days(20))
+    .bind(now - Duration::days(10))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let pruner = PgPruner::new(pool.clone());
+    let err = pruner
+        .prune_expired(now)
+        .await
+        .expect_err("trigger failure propagates");
+    assert!(err.to_string().contains("hekatekey_sessions"), "{err}");
+    assert_eq!(
+        count(&pool, "hekatekey_rate_limits").await,
+        0,
+        "prior table deletes stay committed"
+    );
+    assert_eq!(
+        count(&pool, "hekatekey_password_resets").await,
+        0,
+        "prior lifecycle table deletes stay committed"
+    );
+    assert_eq!(count(&pool, "hekatekey_sessions").await, 1);
+
+    // Dropping the trigger allows the next pass to finish cleanly (lock was released).
+    sqlx::query("DROP TRIGGER fail_session_delete_trg ON hekatekey_sessions")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let recovered = pruner
+        .prune_expired(now)
+        .await
+        .expect("subsequent pass acquires lock and succeeds");
+    assert_eq!(recovered.total_deleted, 1);
+    assert_eq!(count(&pool, "hekatekey_sessions").await, 0);
+
+    pool.close().await;
+    db.cleanup().await;
+}

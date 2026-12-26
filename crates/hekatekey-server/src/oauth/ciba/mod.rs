@@ -150,6 +150,28 @@ const REQUEST_JWT_CLAIMS: [&str; 6] = ["iss", "aud", "exp", "iat", "nbf", "jti"]
 
 // ── notifiers ────────────────────────────────────────────────────────────
 
+/// Why a CIBA client notification could not be sent before receiving an HTTP
+/// status code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotificationSendError {
+    /// Invalid URL, non-HTTPS scheme, or disallowed destination address.
+    Permanent(String),
+    /// Network, connection, TLS, or timeout error that may succeed on retry.
+    Transient(String),
+}
+
+impl std::fmt::Display for NotificationSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotificationSendError::Permanent(msg) | NotificationSendError::Transient(msg) => {
+                f.write_str(msg)
+            }
+        }
+    }
+}
+
+impl std::error::Error for NotificationSendError {}
+
 /// Delivers ping and push callbacks to clients (CIBA §10.2, §10.3).
 #[async_trait]
 pub trait ClientNotificationSender: Send + Sync {
@@ -161,7 +183,7 @@ pub trait ClientNotificationSender: Send + Sync {
         bearer: &str,
         body: &Value,
         timeout: StdDuration,
-    ) -> Result<u16, String>;
+    ) -> Result<u16, NotificationSendError>;
 }
 
 /// The production sender: `https` only, the certificate checked (against
@@ -289,6 +311,17 @@ impl Default for SafeNotificationSender {
     }
 }
 
+fn is_forbidden_destination(err: &dyn std::error::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = err.source();
+    while let Some(source) = current {
+        if source.is::<ForbiddenDestination>() {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
+
 #[async_trait]
 impl ClientNotificationSender for SafeNotificationSender {
     async fn send(
@@ -297,10 +330,13 @@ impl ClientNotificationSender for SafeNotificationSender {
         bearer: &str,
         body: &Value,
         timeout: StdDuration,
-    ) -> Result<u16, String> {
-        let url = url::Url::parse(endpoint).map_err(|_| "the endpoint does not parse")?;
+    ) -> Result<u16, NotificationSendError> {
+        let url = url::Url::parse(endpoint)
+            .map_err(|_| NotificationSendError::Permanent("the endpoint does not parse".into()))?;
         if url.scheme() != "https" {
-            return Err("the endpoint is not https".into());
+            return Err(NotificationSendError::Permanent(
+                "the endpoint is not https".into(),
+            ));
         }
         let literal = match url.host() {
             Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
@@ -310,7 +346,9 @@ impl ClientNotificationSender for SafeNotificationSender {
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
         if let Some(ip) = literal {
             if forbidden(ip, self.allow_loopback) && !self.allowed_private.contains(&host) {
-                return Err("the endpoint is a special-use address".into());
+                return Err(NotificationSendError::Permanent(
+                    "the endpoint is a special-use address".into(),
+                ));
             }
         }
         let request = crate::telemetry::inject_trace_headers(
@@ -322,12 +360,15 @@ impl ClientNotificationSender for SafeNotificationSender {
         );
         let exchange = request.send();
         match tokio::time::timeout(timeout, exchange).await {
-            Err(_) => Err("timed out".into()),
-            Ok(Err(e)) => Err(if e.is_connect() {
+            Err(_) => Err(NotificationSendError::Transient("timed out".into())),
+            Ok(Err(e)) if is_forbidden_destination(&e) => Err(NotificationSendError::Permanent(
+                "the endpoint resolves to a forbidden destination".into(),
+            )),
+            Ok(Err(e)) => Err(NotificationSendError::Transient(if e.is_connect() {
                 "could not connect".to_string()
             } else {
                 "the request failed".to_string()
-            }),
+            })),
             // §10.2: 200 and 204 alike; the body is ignored.
             Ok(Ok(response)) => Ok(response.status().as_u16()),
         }
@@ -346,6 +387,9 @@ pub struct Notifiers {
     client: RwLock<Option<Arc<dyn ClientNotificationSender>>>,
     /// The default sender, rebuilt when its settings change.
     configured: std::sync::Mutex<Option<ConfiguredSender>>,
+    /// Wakes the background ping/push delivery worker immediately after a
+    /// decision is stored.
+    pub(super) wake: tokio::sync::Notify,
 }
 
 impl Notifiers {

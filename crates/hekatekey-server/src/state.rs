@@ -292,6 +292,29 @@ impl HekatekeyState {
         crate::logout::backchannel::run_once(self).await
     }
 
+    /// Start the CIBA ping/push delivery worker on the current runtime (see
+    /// [`crate::oauth::ciba`]). `hekatekey serve` starts one per process.
+    pub fn spawn_ciba_worker(&self) -> tokio::task::JoinHandle<()> {
+        crate::oauth::ciba::spawn(self.clone())
+    }
+
+    /// Start the CIBA ping/push delivery worker and exit cleanly when
+    /// `shutdown` resolves.
+    pub fn spawn_ciba_worker_with_shutdown<F>(&self, shutdown: F) -> tokio::task::JoinHandle<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        crate::oauth::ciba::spawn_with_shutdown(self.clone(), shutdown)
+    }
+
+    /// One pass of the CIBA ping/push delivery worker, now — for tests and
+    /// tools that do not run [`Self::spawn_ciba_worker`].
+    pub async fn run_ciba_worker_once(
+        &self,
+    ) -> Result<crate::oauth::ciba::CibaDeliveryReport, hekatekey_core::Error> {
+        crate::oauth::ciba::run_once(self).await
+    }
+
     /// OAuth / OpenID Connect clients: lookup, authentication, request
     /// objects, subjects (see [`crate::clients`]).
     pub fn oauth_clients(&self) -> &OAuthClients {

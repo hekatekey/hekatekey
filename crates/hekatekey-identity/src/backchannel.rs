@@ -21,7 +21,7 @@
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -277,6 +277,14 @@ pub enum BackchannelPoll {
     },
 }
 
+/// One pending ping or push callback claimed by a delivery worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackchannelDelivery {
+    pub request: BackchannelRequest,
+    /// Number of previous failed delivery attempts.
+    pub attempts: u32,
+}
+
 /// Backchannel request storage.
 #[async_trait]
 pub trait BackchannelStore: Send + Sync {
@@ -320,6 +328,46 @@ pub trait BackchannelStore: Send + Sync {
         auth_req_id_hash: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<ApprovedGrant>, Error>;
+
+    /// Atomically claim up to `limit` due ping/push deliveries and lease them
+    /// until `now + lease`. When `only_approval` is `Some(id)`, claims only
+    /// that request.
+    async fn claim_pending_deliveries(
+        &self,
+        limit: u32,
+        now: DateTime<Utc>,
+        lease: Duration,
+        only_approval: Option<Uuid>,
+    ) -> Result<Vec<BackchannelDelivery>, Error>;
+
+    /// Mark a claimed delivery finished. When `consume` is `true` and the
+    /// request is still `approved`, atomically transitions it to `consumed`
+    /// at `now`.
+    async fn complete_delivery(
+        &self,
+        auth_req_id_hash: &str,
+        now: DateTime<Utc>,
+        consume: bool,
+    ) -> Result<(), Error>;
+
+    /// Record a transient delivery failure, releasing the lease and
+    /// scheduling the next attempt at `next_attempt_at`.
+    async fn retry_delivery(
+        &self,
+        auth_req_id_hash: &str,
+        attempts: u32,
+        next_attempt_at: DateTime<Utc>,
+        error: &str,
+    ) -> Result<(), Error>;
+
+    /// Record a permanent delivery failure or exhausted retries, releasing
+    /// the lease and removing the request from the pending delivery queue.
+    async fn fail_delivery(
+        &self,
+        auth_req_id_hash: &str,
+        attempts: u32,
+        error: &str,
+    ) -> Result<(), Error>;
 }
 
 // ── telling the user ─────────────────────────────────────────────────────

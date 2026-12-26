@@ -168,6 +168,7 @@ macro_rules! identity_contract {
             grants::a_device_is_approved_and_its_grant_used_once,
             grants::polling_a_device_too_fast_slows_it_down,
             grants::a_backchannel_request_is_decided_by_its_user,
+            grants::backchannel_deliveries_are_leased_retried_and_completed,
             tokens::replaying_an_old_refresh_token_revokes_the_whole_family,
             tokens::concurrent_exchanges_rotate_once_and_burn_the_family,
             tokens::renewing_keeps_the_refresh_token,
