@@ -9,7 +9,7 @@ use hekatekey_identity::authorization_services::representation::{
 use hekatekey_identity::authorization_services::{
     Applied, ResourceQuery, ResourceServer, Target, NEEDS_CONFIDENTIAL,
 };
-use hekatekey_identity::keycloak_storage::client_uuid;
+use hekatekey_identity::keycloak_representation::client::client_uuid;
 use serde_json::Value;
 use sqlx::{Acquire, PgConnection, Postgres, Transaction};
 use uuid::Uuid;
@@ -52,6 +52,7 @@ pub(crate) async fn import(
         Applied::Conflict => Ok(Some("an id is another resource server's already".into())),
         Applied::Missing => Ok(Some("it refers to something that does not exist".into())),
         Applied::Stale => Ok(Some("it was changed at the same time".into())),
+        Applied::InUse => Ok(Some("a policy it removes is applied by another".into())),
     }
 }
 

@@ -21,10 +21,14 @@ use axum::Json;
 use base64::Engine as _;
 use chrono::{Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::authorization_services::evaluate::{Decision, Evaluator, Request, TooMuch};
+use hekatekey_identity::authorization_services::evaluate::{
+    Budget, Decision, Evaluator, Questions, TooMuch,
+};
 use hekatekey_identity::authorization_services::uma::{permission_json, NewTicket, Wanted};
+use hekatekey_identity::authorization_services::{MAX_RESOURCES, MAX_WORK};
 use hekatekey_identity::client::ScopeSet;
 use hekatekey_identity::oauth_client::TokenEndpointAuthMethod;
+use hekatekey_identity::oidc::OPENID_SCOPES;
 use hekatekey_identity::token::{
     parse_scope_string, AccessTokenClaims, AccessTokenGrant, Audience, TokenSubjectKind,
 };
@@ -83,8 +87,11 @@ fn too_much(limit: TooMuch) -> OAuthError {
     OAuthError::invalid_request(limit.to_string())
 }
 
+/// The longest `permissions` of a token, in bytes.
+const MAX_PERMISSIONS: usize = 1 << 20;
+
 /// What is asked for.
-struct Question<'a> {
+struct Wish<'a> {
     request: &'a TokenRequest,
     identity: &'a Identity,
     wanted: &'a [Wanted],
@@ -175,6 +182,9 @@ pub(crate) async fn grant(
             pushed.entry(name).or_insert(values);
         }
     }
+    let context =
+        (pushed.iter()).map(|(name, values)| (name, values.iter().map(String::len).sum()));
+    evaluation::is_small(context).map_err(OAuthError::invalid_request)?;
     if wanted.len() + request.permission.len() > evaluation::MAX_NAMED {
         return Err(too_much(TooMuch));
     }
@@ -187,6 +197,10 @@ pub(crate) async fn grant(
         .into_iter()
         .flat_map(|scopes| scopes.to_stored())
         .collect();
+    let named = (wanted.iter()).map(|wanted| wanted.scopes.len() + more.len());
+    if named.sum::<usize>() > evaluation::MAX_SCOPES {
+        return Err(too_much(TooMuch));
+    }
     for wanted in &mut wanted {
         wanted.scopes.extend(more.iter().cloned());
     }
@@ -213,7 +227,7 @@ pub(crate) async fn grant(
         attributes.insert("kc.client.network.ip_address".into(), vec![address]);
     }
     attributes.insert("kc.realm.name".into(), vec![realm.name.clone()]);
-    let question = Question {
+    let wish = Wish {
         request,
         identity: &identity,
         wanted: &wanted,
@@ -221,68 +235,74 @@ pub(crate) async fn grant(
         limit,
     };
     let moment = Moment::default();
-    let (server, caller, requests) = while_changing(|| async {
+    let (server, caller, questions, asked) = while_changing(|| async {
         let client = resource_server.clone();
         let mut server = (Server::deciding(state, &realm, client, &moment).await)
             .map_err(failed("reading a resource server"))?
             .ok_or_else(|| OAuthError::invalid_request("Client does not support permissions"))?;
+        let (questions, asked) = questions(state, &server, &wish).await?;
+        let about = questions.resources.iter().map(|r| r.id).collect();
+        (server.share(state, about, Some(identity.subject)).await)
+            .map_err(failed("reading what was shared"))?;
+        (server.learn(state).await).map_err(failed("reading the realm"))?;
         let mut caller = caller(state, &server, &asking.claims, &identity)
             .await
             .map_err(failed("reading who asks"))?;
         caller.attributes = attributes.clone();
-        let requests = requests(state, &server, &question).await?;
-        let about: Vec<Uuid> = (requests.iter())
-            .filter_map(|(request, _)| Some(request.resource.as_ref()?.id))
-            .collect();
-        (server.share(state, about).await).map_err(failed("reading what was shared"))?;
-        Ok::<_, OAuthError>((server, caller, requests))
+        Ok::<_, OAuthError>((server, caller, questions, asked))
     })
     .await?;
-    // At the limits it would hold up what else this thread serves.
-    let decision = tokio::task::spawn_blocking(move || {
-        let (requests, asked): (Vec<Request>, Vec<bool>) = requests.into_iter().unzip();
-        let evaluator = Evaluator::new(&server.settings, &server.directory.groups, &caller);
-        let decisions = evaluator.decide(&requests).map_err(too_much)?;
+    let submits = ticket.is_some() && flag(request.submit_request.as_deref(), true);
+    let shown = Shown {
+        limit,
+        most: match mode {
+            Some("decision") => None,
+            Some(_) => Some(evaluation::MAX_ANSWER),
+            None => Some(MAX_PERMISSIONS),
+        },
+        with_name: flag(request.response_include_resource_name.as_deref(), true),
+        claims: pushed,
+    };
+    let client_id = resource_server.client_id.clone();
+    let renews = request.rpt.is_some();
+    let decided = evaluation::off_thread(move || {
+        let budget = Budget::default();
+        let (settings, groups) = (&server.settings, &server.directory.groups);
+        let evaluator = Evaluator::new(settings, groups, &caller, &budget);
+        let decisions = evaluator.decide(&questions).map_err(too_much)?;
         // An RPT is made better by all that is asked for, or stays as it is.
-        let refused = (asked.iter().zip(&decisions)).any(|(asked, one)| *asked && !one.permitted);
-        let decided: Vec<(Request, Decision)> = requests.into_iter().zip(decisions).collect();
-        Ok::<_, OAuthError>((server, decided, refused))
+        let refused = renews && lacks(&questions, &asked, &decisions, &budget).map_err(too_much)?;
+        let missing = match submits {
+            true => to_ask(&questions, &decisions, &identity)?,
+            false => Vec::new(),
+        };
+        let permissions = shown.permissions(settings, &questions, &decisions)?;
+        Ok::<_, OAuthError>((permissions, missing, refused))
     });
-    let (server, decided, refused_one) = decision
+    let (permissions, missing, refused_one) = decided
         .await
         .map_err(|e| OAuthError::server("a decision", e))??;
-    let worse = request.rpt.is_some() && refused_one;
-
-    let submitted = ticket.is_some() && flag(request.submit_request.as_deref(), true);
-    if submitted {
-        ask_owners(state, &server, &identity, &decided).await?;
+    if !missing.is_empty() {
+        // Leave with the owners what was asked of them and is not granted.
+        let store = store(state).map_err(failed("keeping permission tickets"))?;
+        (store.add_tickets(&client_id, &missing).await)
+            .map_err(|e| OAuthError::server("keeping permission tickets", e))?;
     }
-    let granted: Vec<&(Request, Decision)> = (decided.iter())
-        .filter(|(_, decision)| decision.permitted)
-        .take(limit.unwrap_or(usize::MAX))
-        .collect();
-    if granted.is_empty() || worse {
+    let Some(permissions) = permissions.filter(|_| !refused_one) else {
         return Err(refused(
             StatusCode::FORBIDDEN,
             "access_denied",
-            if submitted {
+            if submits {
                 "request_submitted"
             } else {
                 "not_authorized"
             },
         ));
-    }
-    if mode == Some("decision") {
-        return Ok(answer(json!({ "result": true })));
-    }
-    let with_name = flag(request.response_include_resource_name.as_deref(), true);
-    let permissions: Vec<Value> = (granted.into_iter())
-        .map(|(request, decision)| {
-            permission_json(request, decision, &server.settings, with_name, &pushed)
-        })
-        .collect();
-    if mode == Some("permissions") {
-        return Ok(answer(Value::Array(permissions)));
+    };
+    match mode {
+        Some("decision") => return Ok(answer(json!({ "result": true }))),
+        Some(_) => return Ok(answer(Value::Array(permissions))),
+        None => {}
     }
     issue(
         state,
@@ -292,9 +312,69 @@ pub(crate) async fn grant(
         asking,
         name,
         permissions,
-        request.rpt.is_some(),
+        renews,
     )
     .await
+}
+
+/// How what is granted is said.
+struct Shown {
+    limit: Option<usize>,
+    /// In bytes; `None`: only whether anything is.
+    most: Option<usize>,
+    with_name: bool,
+    claims: BTreeMap<String, Vec<String>>,
+}
+
+impl Shown {
+    /// `None`: nothing is granted.
+    fn permissions(
+        &self,
+        settings: &Settings,
+        questions: &Questions,
+        decisions: &[Decision],
+    ) -> Result<Option<Vec<Value>>, OAuthError> {
+        let mut granted = (decisions.iter())
+            .filter(|decision| decision.permitted)
+            .take(self.limit.unwrap_or(usize::MAX))
+            .peekable();
+        if granted.peek().is_none() {
+            return Ok(None);
+        }
+        let Some(mut left) = self.most else {
+            return Ok(Some(Vec::new()));
+        };
+        let names: HashMap<Uuid, &str> = (settings.scopes.iter())
+            .map(|scope| (scope.id, scope.name.as_str()))
+            .collect();
+        // Every permission repeats the claims.
+        let claims: usize = (self.claims.iter())
+            .map(|(name, values)| name.len() + values.iter().map(|v| v.len() + 3).sum::<usize>())
+            .sum();
+        let mut permissions = Vec::new();
+        for decision in granted {
+            let resource = decision.resource.map(|place| &questions.resources[place]);
+            let scopes: Vec<&str> = (decision.scopes.iter())
+                .filter_map(|id| names.get(id).copied())
+                .collect();
+            let size = claims
+                + resource.map_or(0, |resource| 60 + resource.name.len())
+                + scopes.iter().map(|scope| scope.len() + 3).sum::<usize>();
+            left = left.checked_sub(size).ok_or_else(|| {
+                OAuthError::invalid_request(
+                    "The permissions are too many for one answer: ask for fewer, or set \
+                     response_permissions_limit",
+                )
+            })?;
+            permissions.push(permission_json(
+                resource,
+                &scopes,
+                self.with_name,
+                &self.claims,
+            ));
+        }
+        Ok(Some(permissions))
+    }
 }
 
 fn answer(body: Value) -> Response {
@@ -440,7 +520,12 @@ async fn who_asks(
         client
     };
     let (scopes, role) = match resolved.principal {
-        Principal::User { scopes, role, .. } => (scopes, Some(role)),
+        // OpenID Connect's are of no role, and stay.
+        Principal::User { scopes, role, .. } => {
+            let kept = (claims.scopes().to_stored().into_iter())
+                .filter(|scope| scopes.allows(scope) || OPENID_SCOPES.contains(&scope.as_str()));
+            (ScopeSet::from_stored(&kept.collect::<Vec<_>>()), Some(role))
+        }
         Principal::ApiKey { .. } => (claims.scopes(), None),
         Principal::Agent { .. } => return Err(invalid("")),
     };
@@ -582,125 +667,182 @@ async fn earlier(
     Ok(Wanted::listed(permissions.unwrap_or(&Value::Null)))
 }
 
+/// The sets of scopes a question is wanted with; `None` when it is only what
+/// an RPT had.
+type Wants = Option<Vec<usize>>;
+
+/// Whether something that is wanted is not granted.
+fn lacks(
+    questions: &Questions,
+    wanted: &[Wants],
+    decisions: &[Decision],
+    budget: &Budget,
+) -> Result<bool, TooMuch> {
+    for one in budget.each(wanted.iter().zip(decisions)) {
+        let (Some(sets), decision) = one? else {
+            continue;
+        };
+        if !decision.permitted {
+            return Ok(true);
+        }
+        for set in budget.each(sets) {
+            for scope in budget.each(&questions.scopes[*set?]) {
+                if !decision.scopes.contains(scope?) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Asks once about each resource, with all the scopes it is asked for with.
+struct Asker<'a> {
+    reader: evaluation::Reader<'a>,
+    asked: Vec<Wants>,
+    /// The question about the resource at a place.
+    at: HashMap<usize, usize>,
+}
+
+impl Asker<'_> {
+    async fn read(&mut self, query: ResourceQuery) -> Result<Vec<usize>, OAuthError> {
+        (self.reader.read(query).await).map_err(failed("reading resources"))
+    }
+
+    async fn search(&mut self, query: ResourceQuery) -> Result<Vec<usize>, OAuthError> {
+        (self.reader.search(query).await).map_err(failed("reading resources"))
+    }
+
+    fn ask(&mut self, places: &[usize], scopes: usize, asked: bool) -> Result<(), OAuthError> {
+        let questions = &mut self.reader.questions;
+        for place in places {
+            let at = if let Some(at) = self.at.get(place) {
+                questions.ask_too(*at, scopes).map_err(too_much)?
+            } else {
+                let at = questions.ask(Some(*place), scopes).map_err(too_much)?;
+                self.at.insert(*place, at);
+                self.asked.push(None);
+                at
+            };
+            if asked {
+                self.asked[at].get_or_insert_default().push(scopes);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// What to decide: what is wanted and what an RPT had, or everything the
 /// caller could have (`Permissions.all`); and whether it is wanted, not only
 /// had.
-async fn requests(
+async fn questions(
     state: &HekatekeyState,
     server: &Server,
-    question: &Question<'_>,
-) -> Result<Vec<(Request, bool)>, OAuthError> {
-    let Question {
+    wish: &Wish<'_>,
+) -> Result<(Questions, Vec<Wants>), OAuthError> {
+    let Wish {
         request,
         identity,
         wanted,
         upgraded,
         limit,
-    } = *question;
-    let find = |query: ResourceQuery| async move {
-        (server.find(state, &query).await).map_err(failed("reading resources"))
+    } = *wish;
+    let mut asker = Asker {
+        reader: evaluation::Reader::new(state, server),
+        asked: Vec::new(),
+        at: HashMap::new(),
     };
-    let mut found: Vec<(Resource, BTreeSet<Uuid>, bool)> = Vec::new();
-    let mut requests: Vec<(Request, bool)> = Vec::new();
+    let own = Some(identity.owns).filter(|owner| *owner != Owner::Server);
     if wanted.is_empty() && upgraded.is_empty() {
-        let mut owners = vec![Owner::Server];
-        if identity.owns != Owner::Server {
-            owners.push(identity.owns);
-        }
-        for owner in owners {
+        let all = asker.reader.set(BTreeSet::new());
+        let mut found: Vec<(usize, usize)> = Vec::new();
+        for owner in [Some(Owner::Server), own].into_iter().flatten() {
             let query = ResourceQuery {
                 owner: Some(owner),
                 ..ResourceQuery::default()
             };
-            found.extend(
-                find(query)
-                    .await?
-                    .into_iter()
-                    .map(|r| (r, BTreeSet::new(), false)),
-            );
+            found.extend(asker.read(query).await?.into_iter().map(|at| (at, all)));
         }
         let given = (server.given_to(state, identity.subject).await)
             .map_err(failed("reading what was shared"))?;
-        let query = ResourceQuery {
-            ids: Some(given.keys().copied().collect()),
-            ..ResourceQuery::default()
-        };
         if !given.is_empty() {
-            for resource in find(query).await? {
-                let scopes = given.get(&resource.id).cloned().unwrap_or_default();
-                found.push((resource, scopes, false));
+            let query = ResourceQuery {
+                ids: Some(given.keys().copied().collect()),
+                ..ResourceQuery::default()
+            };
+            for place in asker.read(query).await? {
+                let id = asker.reader.questions.resources[place].id;
+                let scopes = given.get(&id).cloned().unwrap_or_default();
+                found.push((place, asker.reader.set(scopes)));
             }
         }
         found.truncate(limit.unwrap_or(usize::MAX));
+        for (place, scopes) in found {
+            asker.ask(&[place], scopes, false)?;
+        }
+        return finish(asker).await;
     }
 
-    // Every id and name at once: one request can hold many.
     let by_uri = match request.permission_resource_format.as_deref() {
-        None => false,
+        None | Some("id") => false,
         Some("uri") => true,
-        Some("id") => false,
         Some(_) => {
             return Err(OAuthError::invalid_request(
                 "permission_resource_format must be id or uri",
             ))
         }
     };
-    let names: HashSet<String> = (wanted.iter().chain(upgraded))
-        .filter_map(|wanted| wanted.resource.clone())
+    // Every id and name at once: one request can hold many.
+    let names: BTreeSet<&str> = (wanted.iter().chain(upgraded))
+        .filter_map(|wanted| wanted.resource.as_deref())
         .filter(|name| !name.starts_with("resource-type"))
         .collect();
-    let mut named: Vec<Resource> = Vec::new();
+    let mut called: HashMap<&str, Vec<usize>> = HashMap::new();
     if !names.is_empty() {
-        named = find(ResourceQuery {
-            mentioned: Some(names.iter().cloned().collect()),
-            ..ResourceQuery::default()
-        })
-        .await?;
-        let owned = ResourceQuery {
-            owner: Some(identity.owns),
-            ..ResourceQuery::default()
-        };
-        let mut of_others = Vec::new();
-        if identity.owns != Owner::Server {
-            of_others.extend(find(owned).await?);
-        }
+        let mentioned: Vec<String> = names.iter().map(|name| name.to_string()).collect();
         let given = (server.given_to(state, identity.subject).await)
             .map_err(failed("reading what was shared"))?;
+        let mentioned = |owner: Option<Owner>, ids: Option<Vec<Uuid>>| ResourceQuery {
+            mentioned: Some(mentioned.clone()),
+            owner,
+            ids,
+            ..ResourceQuery::default()
+        };
+        let mut queries = vec![mentioned(None, None)];
+        queries.extend(own.map(|own| mentioned(Some(own), None)));
         if !given.is_empty() {
-            of_others.extend(
-                find(ResourceQuery {
-                    ids: Some(given.keys().copied().collect()),
-                    ..ResourceQuery::default()
-                })
-                .await?,
-            );
+            queries.push(mentioned(None, Some(given.keys().copied().collect())));
         }
-        let mut known: HashSet<Uuid> = named.iter().map(|resource| resource.id).collect();
-        for resource in of_others {
-            if names.contains(&resource.name) && known.insert(resource.id) {
-                named.push(resource);
+        let mut seen = HashSet::new();
+        for query in queries {
+            for place in asker.read(query).await? {
+                if !seen.insert(place) {
+                    continue;
+                }
+                let resource = &asker.reader.questions.resources[place];
+                for text in BTreeSet::from([resource.id.to_string(), resource.name.clone()]) {
+                    if let Some(name) = names.get(text.as_str()) {
+                        called.entry(name).or_default().push(place);
+                    }
+                }
             }
-        }
-    }
-    let mut called: HashMap<String, Vec<&Resource>> = HashMap::new();
-    for resource in &named {
-        for text in BTreeSet::from([resource.id.to_string(), resource.name.clone()]) {
-            called.entry(text).or_default().push(resource);
         }
     }
     let scope_ids: HashMap<&str, Uuid> = (server.settings.scopes.iter())
         .map(|scope| (scope.name.as_str(), scope.id))
         .collect();
-    let of_permission = wanted.iter().map(|wanted| (wanted, false));
-    for (wanted, earlier) in of_permission.chain(upgraded.iter().map(|wanted| (wanted, true))) {
-        if found.len() + requests.len() > MAX_WORK {
-            return Err(too_much(TooMuch));
-        }
+    // Of a type, at a URI and with a scope: read once each.
+    let mut of_kind: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut at_uri: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut having: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut patterns: Option<Patterns> = None;
+    let of_permission = wanted.iter().map(|wanted| (wanted, true));
+    for (wanted, asked) in of_permission.chain(upgraded.iter().map(|wanted| (wanted, false))) {
         let scopes: BTreeSet<Uuid> = (wanted.scopes.iter())
             .filter_map(|name| scope_ids.get(name.as_str()).copied())
             .collect();
         if scopes.is_empty() && !wanted.scopes.is_empty() {
-            if earlier {
+            if !asked {
                 continue;
             }
             return Err(OAuthError::invalid_scope(format!(
@@ -708,57 +850,81 @@ async fn requests(
                 wanted.scopes
             )));
         }
-        let Some(name) = &wanted.resource else {
-            let having = find(ResourceQuery {
-                any_scope: Some(scopes.iter().copied().collect()),
-                ..ResourceQuery::default()
-            })
-            .await?;
-            if having.is_empty() {
-                requests.extend(
-                    scopes
-                        .iter()
-                        .map(|scope| (Request::for_scope(*scope), !earlier)),
-                );
+        let set = asker.reader.set(scopes.clone());
+        let Some(name) = wanted.resource.as_deref() else {
+            if !having.contains_key(&set) {
+                let query = ResourceQuery {
+                    any_scope: Some(scopes.iter().copied().collect()),
+                    ..ResourceQuery::default()
+                };
+                let places = asker.search(query).await?;
+                having.insert(set, places);
             }
-            found.extend(having.into_iter().map(|r| (r, scopes.clone(), !earlier)));
+            let places = &having[&set];
+            if places.is_empty() {
+                for scope in scopes {
+                    let alone = asker.reader.set(BTreeSet::from([scope]));
+                    (asker.reader.questions.ask(None, alone)).map_err(too_much)?;
+                    asker.asked.push(asked.then(|| vec![alone]));
+                }
+            } else {
+                asker.ask(places, set, asked)?;
+            }
             continue;
         };
-        let matching: Vec<Resource> = if let Some((prefix, kind)) =
+        if let Some((prefix, kind)) =
             (name.split_once(':')).filter(|(prefix, _)| prefix.starts_with("resource-type"))
         {
-            let of_kind = ResourceQuery {
-                kind: Some(kind.to_string()),
-                ..ResourceQuery::default()
-            };
-            let of_kind = find(of_kind).await?;
-            of_kind
-                .into_iter()
-                .filter(|resource| match prefix {
-                    "resource-type" => resource.owner == Owner::Server,
-                    "resource-type-instance" => resource.owner != Owner::Server,
-                    "resource-type-owner" => resource.owner == identity.owns,
-                    _ => prefix == "resource-type-any",
-                })
-                .collect()
-        } else if by_uri && !earlier {
-            let same = ResourceQuery {
-                uri: Some(name.clone()),
-                ..ResourceQuery::default()
-            };
-            let mut same = find(same).await?;
-            let matching = request.permission_resource_matching_uri.as_deref();
-            if same.is_empty() && flag(matching, false) {
-                let best = server.by_pattern(state, name).await;
-                same.extend(best.map_err(failed("reading resources"))?);
+            if !of_kind.contains_key(kind) {
+                let query = ResourceQuery {
+                    kinds: Some(vec![kind.to_string()]),
+                    ..ResourceQuery::default()
+                };
+                of_kind.insert(kind, asker.search(query).await?);
             }
-            same
+            let resources = &asker.reader.questions.resources;
+            let matching: Vec<usize> = (of_kind[kind].iter().copied())
+                .filter(|place| {
+                    let owner = resources[*place].owner;
+                    match prefix {
+                        "resource-type" => owner == Owner::Server,
+                        "resource-type-instance" => owner != Owner::Server,
+                        "resource-type-owner" => owner == identity.owns,
+                        _ => prefix == "resource-type-any",
+                    }
+                })
+                .collect();
+            asker.ask(&matching, set, asked)?;
+            continue;
+        }
+        let matching = if by_uri && asked {
+            if !at_uri.contains_key(name) {
+                let query = ResourceQuery {
+                    uri: Some(name.to_string()),
+                    ..ResourceQuery::default()
+                };
+                let mut same = asker.search(query).await?;
+                let matching = request.permission_resource_matching_uri.as_deref();
+                if same.is_empty() && flag(matching, false) {
+                    if patterns.is_none() {
+                        patterns = Some(Patterns::read(state, server).await?);
+                    }
+                    if let Some(id) = patterns.as_mut().map_or(Ok(None), |all| all.best(name))? {
+                        let query = ResourceQuery {
+                            ids: Some(vec![id]),
+                            ..ResourceQuery::default()
+                        };
+                        same = asker.read(query).await?;
+                    }
+                }
+                at_uri.insert(name, same);
+            }
+            at_uri.get(name)
         } else {
-            (called.get(name).into_iter().flatten())
-                .map(|resource| (*resource).clone())
-                .collect()
+            called.get(name)
         };
-        if matching.is_empty() && !earlier && !name.starts_with("resource-type") {
+        let matching = matching.map_or(&[][..], Vec::as_slice);
+        if matching.is_empty() && asked {
             return Err(refused(
                 StatusCode::BAD_REQUEST,
                 "invalid_resource",
@@ -768,52 +934,65 @@ async fn requests(
                 },
             ));
         }
-        found.extend(matching.into_iter().map(|r| (r, scopes.clone(), !earlier)));
+        asker.ask(matching, set, asked)?;
     }
-
-    let resources: Vec<Resource> = found
-        .iter()
-        .map(|(resource, ..)| resource.clone())
-        .collect();
-    let known = (server.with_types(state, resources).await).map_err(failed("reading resources"))?;
-    let asked: Vec<bool> = found.iter().map(|(.., asked)| *asked).collect();
-    let found = found
-        .into_iter()
-        .map(|(resource, scopes, _)| (resource, scopes));
-    let found = Request::for_resources(found.collect(), &known).map_err(too_much)?;
-    // Asked for twice, a resource is decided on once.
-    let mut at: HashMap<Uuid, usize> = HashMap::new();
-    for (request, asked) in found.into_iter().zip(asked) {
-        let id = request
-            .resource
-            .as_ref()
-            .map(|resource| resource.id)
-            .unwrap_or_default();
-        match at.get(&id) {
-            Some(at) => {
-                let (known, was_asked) = &mut requests[*at];
-                known.scopes.extend(request.scopes);
-                *was_asked |= asked;
-            }
-            None => {
-                at.insert(id, requests.len());
-                requests.push((request, asked));
-            }
-        }
-    }
-    Ok(requests)
+    finish(asker).await
 }
 
-/// Leave with the owners what was asked of them and is not granted.
-async fn ask_owners(
-    state: &HekatekeyState,
-    server: &Server,
+async fn finish(asker: Asker<'_>) -> Result<(Questions, Vec<Wants>), OAuthError> {
+    let questions = (asker.reader.finish().await).map_err(failed("reading resources"))?;
+    Ok((questions, asker.asked))
+}
+
+/// The resource server's own URIs, to find the one that fits best.
+struct Patterns {
+    uris: Vec<(String, Uuid)>,
+    /// How many comparisons there can still be.
+    left: usize,
+}
+
+impl Patterns {
+    async fn read(state: &HekatekeyState, server: &Server) -> Result<Self, OAuthError> {
+        let query = ResourceQuery {
+            owner: Some(Owner::Server),
+            with_uris: true,
+            max: Some(MAX_RESOURCES as i64 + 1),
+            ..ResourceQuery::default()
+        };
+        let found = (server.find(state, &query).await).map_err(failed("reading resources"))?;
+        if found.len() > MAX_RESOURCES {
+            return Err(too_much(TooMuch));
+        }
+        let uris = (found.into_iter())
+            .flat_map(|resource| {
+                let id = resource.id;
+                resource.uris.into_iter().map(move |uri| (uri, id))
+            })
+            .collect();
+        Ok(Self {
+            uris,
+            left: MAX_WORK,
+        })
+    }
+
+    fn best(&mut self, target: &str) -> Result<Option<Uuid>, OAuthError> {
+        self.left = (self.left.checked_sub(self.uris.len())).ok_or_else(|| too_much(TooMuch))?;
+        let best = uri::best_match(self.uris.iter().map(|(uri, _)| uri.as_str()), target);
+        let of = best.and_then(|best| self.uris.iter().find(|(uri, _)| uri == best));
+        Ok(of.map(|(_, id)| *id))
+    }
+}
+
+/// What the owners are asked for: what was, and is not granted.
+fn to_ask(
+    questions: &Questions,
+    decisions: &[Decision],
     identity: &Identity,
-    decided: &[(Request, Decision)],
-) -> Result<(), OAuthError> {
+) -> Result<Vec<NewTicket>, OAuthError> {
     let mut tickets = Vec::new();
-    for (request, decision) in decided {
-        let Some(resource) = (request.resource.as_ref()).filter(|resource| {
+    for decision in decisions {
+        let resource = decision.resource.map(|place| &questions.resources[place]);
+        let Some(resource) = resource.filter(|resource| {
             resource.owner_managed_access
                 && resource.owner != Owner::Server
                 && resource.owner != identity.owns
@@ -826,26 +1005,17 @@ async fn ask_owners(
             requester: identity.subject,
             granted: false,
         };
-        if resource.scopes.is_empty() {
-            if !decision.permitted {
-                tickets.push(new(None));
-            }
-        } else {
-            tickets.extend(
-                request
-                    .scopes
-                    .difference(&decision.scopes)
-                    .map(|scope| new(Some(*scope))),
-            );
+        if !resource.scopes.is_empty() {
+            let missing = decision.asked.difference(&decision.scopes);
+            tickets.extend(missing.map(|scope| new(Some(*scope))));
+        } else if !decision.permitted {
+            tickets.push(new(None));
+        }
+        if tickets.len() > MAX_RESOURCES {
+            return Err(too_much(TooMuch));
         }
     }
-    if tickets.is_empty() {
-        return Ok(());
-    }
-    let store = store(state).map_err(failed("keeping permission tickets"))?;
-    (store.add_tickets(&server.client.client_id, &tickets).await)
-        .map_err(|e| OAuthError::server("keeping permission tickets", e))?;
-    Ok(())
+    Ok(tickets)
 }
 
 #[allow(clippy::too_many_arguments)]

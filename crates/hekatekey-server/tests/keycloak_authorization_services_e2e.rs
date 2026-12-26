@@ -7,7 +7,7 @@
 use hekatekey_server::testing::scim::{send, signup, Resp, PASSWORD};
 use hekatekey_server::testing::{isolated_pool, spawn, App};
 use reqwest::Client;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 const SECRET: &str = "robot-secret-0123456789abcdef0123456789ab";
 const MASTER_TOKEN: &str = "/realms/master/protocol/openid-connect/token";
@@ -474,6 +474,17 @@ async fn resources_and_scopes_are_kept_as_in_keycloak() {
         ("?uri=/album/7", vec![]),
         ("?uri=/album/7&matchingUri=true", vec!["Album"]),
         ("?uri=/other/7&matchingUri=true", vec![]),
+        // The other filters still hold.
+        (
+            "?uri=/album/7&matchingUri=true&name=lb&scope=view",
+            vec!["Album"],
+        ),
+        ("?uri=/album/7&matchingUri=true&name=song", vec![]),
+        ("?uri=/album/7&matchingUri=true&scope=none", vec![]),
+        ("?uri=/album/7&matchingUri=true&type=song", vec![]),
+        ("?uri=/album/7&matchingUri=true&owner=alice", vec![]),
+        ("?max=-1", vec!["Album", "Album"]),
+        ("?max=2147483647", vec!["Album", "Album"]),
         ("?_id=not-an-id", vec![]),
     ] {
         let found = acme.get(&format!("{resources}{query}")).await;
@@ -617,6 +628,17 @@ async fn an_evaluation_says_what_each_one_would_be_granted() {
         let (status, answer) = acme.evaluate(&server, book(user, scope)).await;
         assert_eq!(status, expected, "{user} {scope}: {answer}");
     }
+
+    // A scope that is there, and that the resource does not have; and
+    // nothing at all.
+    let scopes = format!("{server}/scope");
+    acme.add(&scopes, json!({ "name": "lend" })).await;
+    let (status, answer) = acme.evaluate(&server, book(&ana, "lend")).await;
+    assert_eq!(status, "DENY", "{answer}");
+    assert_eq!(result(&answer, "Book")["scopes"], json!([]));
+    let none = json!({ "userId": ana, "resources": [{ "type": "none" }] });
+    let (status, answer) = acme.evaluate(&server, none).await;
+    assert_eq!((status.as_str(), &answer["results"]), ("DENY", &json!([])));
 
     // Why, permission by permission.
     let (_, answer) = acme.evaluate(&server, book(&bob, "burn")).await;
@@ -840,11 +862,16 @@ async fn each_kind_of_policy_is_written_read_and_decides() {
                 assert_eq!(status, expected, "{kind} {body}: {answer}");
             }
         }
-        // Without its policy the permission grants nobody.
-        assert_eq!(
-            acme.delete(&format!("{policies}/{kind}/{id}")).await.status,
-            204
-        );
+        // What is applied stays: a permission without its denial could grant
+        // more. Without any policy it grants nobody.
+        let one = format!("{policies}/{kind}/{id}");
+        let kept = acme.delete(&one).await;
+        assert_eq!(kept.status, 409, "{}", kept.text);
+        assert!(kept.text.contains("[cellar]"), "{}", kept.text);
+        assert_eq!(acme.get(&one).await.status, 200);
+        let without = json!({ "name": "cellar", "resources": ["Cellar"], "policies": [] });
+        assert_eq!(acme.put(&cellar, without).await.status, 201);
+        assert_eq!(acme.delete(&one).await.status, 204);
         assert_eq!(
             acme.evaluate(&server, ask.clone()).await.0,
             "DENY",
@@ -1048,6 +1075,11 @@ async fn only_the_authorization_roles_open_it_and_changes_are_recorded() {
             writes
         );
         assert_eq!(who.post(&evaluate, json!({})).await.status, reads);
+    }
+    // Which clients there are is for those who see them.
+    for client in ["elsewhere", "nobody"] {
+        let about = json!({ "clientId": client });
+        assert_eq!(viewer.post(&evaluate, about).await.status, 403);
     }
     // Evaluating somebody takes seeing users.
     let about = json!({ "userId": ana });
@@ -1480,7 +1512,7 @@ async fn a_resource_server_has_only_so_many_policies_and_levels() {
     assert_eq!(applied.as_array().unwrap().len(), 2_000);
     // Too long an answer, then too much to read at all, also as `{}`.
     for (count, said) in [
-        (49, "longer than 16 MiB"),
+        (45, "longer than 16 MiB"),
         (50, "Too much"),
         (0, "Too much"),
     ] {
@@ -1490,6 +1522,40 @@ async fn a_resource_server_has_only_so_many_policies_and_levels() {
     }
     let answer = evaluate(1_001).await;
     assert!(answer.status == 400 && answer.text.contains("at most 1000"));
+
+    // Scopes and what is said of the request are bounded too, and scopes
+    // that no resource has cost nothing.
+    let named = |count: usize| -> Vec<String> { (0..count).map(|i| format!("s{i}")).collect() };
+    let fourth = acme.resource_server("scopes", json!({})).await;
+    let all = json!({
+        "scopes": named(2_000).iter().map(|name| json!({ "name": name })).collect::<Vec<_>>(),
+        "resources": (0..2_000)
+            .map(|i| json!({ "name": format!("r{i}"), "type": "album" }))
+            .collect::<Vec<_>>(),
+    });
+    let done = acme.post(&format!("{fourth}/import"), all).await;
+    assert_eq!(done.status, 204, "{}", done.text);
+    let path = format!("{fourth}/policy/evaluate");
+    let every = json!({ "type": "album", "scopes": named(2_000) });
+    let started = std::time::Instant::now();
+    let answer = acme.post(&path, json!({ "resources": [every] })).await;
+    assert_eq!(answer.status, 200, "{}", answer.text);
+    assert_eq!(answer.body["results"].as_array().unwrap().len(), 2_000);
+    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    let one = json!({ "name": "r0", "scopes": named(2_000) });
+    let attributes = |count: usize, length: usize| {
+        let one = |i| (format!("a{i}"), json!("x".repeat(length)));
+        json!({ "context": { "attributes": (0..count).map(one).collect::<Map<_, _>>() } })
+    };
+    for (body, said) in [
+        (json!({ "resources": vec![one; 6] }), "at most 10000 scopes"),
+        (attributes(101, 1), "at most 100 attributes"),
+        (attributes(2, 40_000), "65536 bytes"),
+    ] {
+        let answer = acme.post(&path, body).await;
+        assert_eq!(answer.status, 400);
+        assert!(answer.text.contains(said), "{}", answer.text);
+    }
     db.cleanup().await;
 }
 
@@ -1555,6 +1621,30 @@ async fn a_resource_server_stays_confidential_by_every_way_in() {
     }
     let on = json!({ "authorizationServicesEnabled": true });
     assert_eq!(native.put(&path, on).await.status, 204);
+
+    // Turned off with metadata that cannot be written: nothing is gone.
+    let kept = json!({ "name": "kept" });
+    let server = format!("{path}/authz/resource-server");
+    assert_eq!(
+        native.post(&format!("{server}/scope"), kept).await.status,
+        201
+    );
+    for sql in [
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
+        "CREATE TRIGGER refuse BEFORE UPDATE OF metadata ON hekatekey_oauth_clients \
+         FOR EACH ROW EXECUTE FUNCTION refuse()",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    let off = json!({ "authorizationServicesEnabled": false });
+    assert_eq!(native.put(&path, off).await.status, 500);
+    let scopes = native.get(&format!("{server}/scope")).await;
+    assert_eq!(scopes.body[0]["name"], "kept", "{}", scopes.text);
+    sqlx::query("DROP FUNCTION refuse() CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
 
     let itself = bearer(made.body["registration_access_token"].as_str().unwrap());
     let own = app.url(&format!("/oauth/register/{client}"));

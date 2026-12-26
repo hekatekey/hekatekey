@@ -325,10 +325,14 @@ macro_rules! authorization_services_contract {
             authorization_services::changes_are_made_together_or_not_at_all,
             authorization_services::a_policy_does_not_find_a_new_thing_under_an_old_id,
             authorization_services::a_permission_goes_with_the_last_resource_it_was_about,
+            authorization_services::what_owners_share_is_read_for_the_resources_asked_for,
+            authorization_services::a_user_resource_is_found_by_name_with_its_owner_or_id,
+            authorization_services::tickets_of_others_are_told_from_one,
             authorization_services::a_ticket_is_made_once_and_granted_or_removed,
             authorization_services::a_ticket_stays_in_its_resource_server_and_goes_with_what_it_names,
             authorization_services::a_change_is_made_to_what_was_read,
             authorization_services::settings_and_resources_are_read_at_one_moment,
+            authorization_services::a_change_and_a_deletion_of_what_it_is_about_both_end,
             authorization_services::a_resource_server_and_a_public_client_exclude_each_other,
         }
     };

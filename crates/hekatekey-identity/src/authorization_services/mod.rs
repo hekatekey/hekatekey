@@ -17,6 +17,7 @@
 //! and that never makes a grant. The same holds for what the caller brings:
 //! a group nobody knows or a claim that cannot be read is not a "no".
 
+mod budget;
 pub mod evaluate;
 mod pattern;
 pub mod representation;
@@ -29,9 +30,10 @@ use async_trait::async_trait;
 use hekatekey_core::Error;
 use uuid::Uuid;
 
+use crate::oauth_client::ClientMetadata;
 use crate::role::Role;
 
-use uma::{NewTicket, Ticket, TicketQuery};
+use uma::{NewTicket, ShareQuery, Ticket, TicketQuery};
 
 /// How many policies and permissions a resource server has at most. Every
 /// decision reads all of them. Keycloak has no limit.
@@ -39,6 +41,9 @@ pub const MAX_POLICIES: usize = 5_000;
 
 /// How many things they name or link to at most, all together.
 pub const MAX_LINKS: usize = 100_000;
+
+/// How many scopes a resource server has at most. Keycloak has no limit.
+pub const MAX_SCOPES: usize = 10_000;
 
 /// How many levels of policies a permission applies at most, one applying
 /// the next.
@@ -48,9 +53,26 @@ pub const MAX_DEPTH: usize = 32;
 /// compiled before it is matched.
 pub const MAX_PATTERNS: usize = 200;
 
-/// How much one evaluation reads at most: every request, its scopes, the
-/// permissions about it, and their scopes and policies count for one each.
+/// How many steps one evaluation takes at most: see [`evaluate`].
 pub const MAX_WORK: usize = 100_000;
+
+/// How many resources one evaluation reads at most.
+pub const MAX_RESOURCES: usize = 10_000;
+
+/// The longest name, type, URI, description or attribute, in characters, as
+/// the columns of Keycloak's database.
+pub const MAX_TEXT: usize = 255;
+
+/// The longest setting of a policy, in characters. In Keycloak it has none.
+pub const MAX_SETTING: usize = 1_000;
+
+/// How many URIs, scopes and values of attributes a resource has at most.
+/// Keycloak has no limit.
+pub const MAX_PER_RESOURCE: usize = 500;
+
+/// How many permissions of owners, and how many tickets, one evaluation reads
+/// at most.
+pub const MAX_SHARES: usize = 2_000;
 
 /// What a client without a decision gets (`PolicyEnforcementMode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -306,6 +328,7 @@ impl Settings {
         let policies = || (self.policies.iter()).filter(|policy| policy.kind != PolicyKind::Uma);
         let patterns = policies().filter(|policy| policy.kind == PolicyKind::Regex);
         for (count, most, what) in [
+            (self.scopes.len(), MAX_SCOPES, "scopes"),
             (policies().count(), MAX_POLICIES, "policies and permissions"),
             (
                 policies().map(links).sum(),
@@ -366,7 +389,8 @@ impl Settings {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResourceQuery {
     pub ids: Option<Vec<Uuid>>,
-    /// The id, or the whole name of one the resource server owns.
+    /// The id, or the whole name: of one the resource server owns, or of
+    /// whichever `owner` or `ids` say.
     pub mentioned: Option<Vec<String>>,
     /// Part of the name, without case; `*` stands for anything.
     pub name_like: Option<String>,
@@ -374,8 +398,8 @@ pub struct ResourceQuery {
     pub name: Option<String>,
     /// Part of the type, without case; `*` stands for anything.
     pub kind_like: Option<String>,
-    /// The whole type, as it is written.
-    pub kind: Option<String>,
+    /// One of these types, as they are written.
+    pub kinds: Option<Vec<String>>,
     /// One of the URIs, without case.
     pub uri: Option<String>,
     pub owner: Option<Owner>,
@@ -383,6 +407,8 @@ pub struct ResourceQuery {
     pub any_scope: Option<Vec<Uuid>>,
     /// Having at least one URI.
     pub with_uris: bool,
+    /// Leave out the URIs, the attributes and what is only shown.
+    pub brief: bool,
     pub first: i64,
     pub max: Option<i64>,
 }
@@ -402,6 +428,7 @@ pub enum Change {
     DeleteResource(Uuid),
     AddPolicy(Policy),
     SetPolicy(Policy),
+    /// Not of one that another still applies ([`Applied::InUse`]).
     DeletePolicy(Uuid),
 }
 
@@ -417,6 +444,9 @@ pub enum Applied {
     Missing,
     /// Somebody else changed the resource server since it was read.
     Stale,
+    /// A policy to delete is applied by another one. Without it that one
+    /// could grant what it does not now.
+    InUse,
 }
 
 /// Why a client's metadata and its authorization services exclude each other.
@@ -433,8 +463,14 @@ pub trait AuthorizationServicesStore: Send + Sync {
     /// same time.
     async fn enable(&self, org_id: Uuid, server: &ResourceServer) -> Result<bool, Error>;
 
-    /// Stop `client_id` being a resource server, with everything it kept.
-    async fn disable(&self, client_id: &str) -> Result<bool, Error>;
+    /// Stop `client_id` being a resource server, with everything it kept,
+    /// and give the client the metadata that this allows it, if any: both, or
+    /// neither. `false`: it was none.
+    async fn disable(
+        &self,
+        client_id: &str,
+        metadata: Option<&ClientMetadata>,
+    ) -> Result<bool, Error>;
 
     /// `None`: `client_id` is not a resource server.
     async fn settings(&self, client_id: &str) -> Result<Option<Settings>, Error>;
@@ -463,6 +499,10 @@ pub trait AuthorizationServicesStore: Send + Sync {
         revision: i64,
         changes: &[Change],
     ) -> Result<Applied, Error>;
+
+    /// What owners share. [`settings`](Self::settings) does not have it: it
+    /// is only about the resources somebody asks for.
+    async fn shares(&self, client_id: &str, query: &ShareQuery) -> Result<Vec<Policy>, Error>;
 
     /// In the order they were made.
     async fn tickets(&self, client_id: &str, query: &TicketQuery) -> Result<Vec<Ticket>, Error>;

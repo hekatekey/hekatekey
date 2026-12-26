@@ -9,9 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::evaluate::{Decision, Request};
 use super::representation::Directory;
-use super::{Logic, Owner, Policy, PolicyKind, Reference, Settings, Strategy, Target};
+use super::{Logic, Owner, Policy, PolicyKind, Reference, Resource, Settings, Strategy, Target};
 
 /// The grant that answers with what is permitted.
 pub const GRANT_UMA_TICKET: &str = "urn:ietf:params:oauth:grant-type:uma-ticket";
@@ -54,6 +53,21 @@ pub struct TicketQuery {
     pub owner: Option<Owner>,
     pub requester: Option<Uuid>,
     pub granted: Option<bool>,
+    /// Of those of everybody but this requester, only one for each resource
+    /// and scope: enough to know that others were given it.
+    pub apart: Option<Uuid>,
+    pub max: Option<i64>,
+}
+
+/// Which permissions of owners to read. Every condition given must hold; the
+/// answer is in the order of their names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShareQuery {
+    pub id: Option<Uuid>,
+    pub resources: Option<Vec<Uuid>>,
+    /// The resource's.
+    pub owner: Option<Owner>,
+    pub max: Option<i64>,
 }
 
 /// The owners' permissions that granted tickets are: one for each resource
@@ -132,24 +146,20 @@ impl Wanted {
 
 /// A granted permission as a token and the token endpoint show it.
 pub fn permission_json(
-    request: &Request,
-    decision: &Decision,
-    settings: &Settings,
+    resource: Option<&Resource>,
+    scopes: &[&str],
     with_name: bool,
     claims: &BTreeMap<String, Vec<String>>,
 ) -> Value {
     let mut permission = json!({});
-    if let Some(resource) = &request.resource {
+    if let Some(resource) = resource {
         permission["rsid"] = json!(resource.id);
         if with_name {
             permission["rsname"] = json!(resource.name);
         }
     }
-    if !decision.scopes.is_empty() {
-        permission["scopes"] = (decision.scopes.iter())
-            .filter_map(|id| settings.scope(*id))
-            .map(|scope| scope.name.clone())
-            .collect();
+    if !scopes.is_empty() {
+        permission["scopes"] = json!(scopes);
     }
     if !claims.is_empty() {
         permission["claims"] = json!(claims);

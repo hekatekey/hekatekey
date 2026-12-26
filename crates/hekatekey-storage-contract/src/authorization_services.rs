@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hekatekey_core::Error;
-use hekatekey_identity::authorization_services::uma::{NewTicket, Ticket, TicketQuery};
+use hekatekey_identity::authorization_services::uma::{NewTicket, ShareQuery, Ticket, TicketQuery};
 use hekatekey_identity::authorization_services::{
     Applied, AuthorizationServicesStore, Change, Enforcement, Logic, Owner, Policy, PolicyKind,
     Reference, Resource, ResourceQuery, ResourceServer, Scope, Settings, Strategy, Target,
@@ -165,8 +165,8 @@ pub async fn a_client_of_the_realm_becomes_a_resource_server_once(
     let album = resource("album", &[&view]);
     let changes = [Change::AddScope(view), Change::AddResource(album)];
     assert_eq!(apply(stores, &api, &changes).await, Applied::Done);
-    assert!(store.disable(&api).await.unwrap());
-    assert!(!store.disable(&api).await.unwrap());
+    assert!(store.disable(&api, None).await.unwrap());
+    assert!(!store.disable(&api, None).await.unwrap());
     assert_eq!(store.settings(&api).await.unwrap(), None);
     let applied = apply(stores, &api, &changes).await;
     assert_eq!(applied, Applied::Missing);
@@ -345,14 +345,14 @@ pub async fn a_resource_server_reads_back_what_was_written(stores: &Authorizatio
         ),
         (
             ResourceQuery {
-                kind: text("urn:album"),
+                kinds: Some(vec!["urn:album".into(), "none".into()]),
                 ..all.clone()
             },
             vec![album.id],
         ),
         (
             ResourceQuery {
-                kind: text("urn"),
+                kinds: Some(vec!["urn".into()]),
                 ..all.clone()
             },
             vec![],
@@ -685,11 +685,20 @@ pub async fn a_resource_server_and_a_public_client_exclude_each_other(
     }
     clients.update_metadata(&api, &fits).await.unwrap();
     assert_eq!(clients.get(&api).await.unwrap().unwrap().metadata, fits);
-    assert!(store.disable(&api).await.unwrap());
+    assert!(store.disable(&api, None).await.unwrap());
     clients.update_metadata(&api, &public).await.unwrap();
     let new = ResourceServer::new(&api);
     assert!(refused(store.enable(acme, &new).await.map(|_| ())));
     assert_eq!(store.settings(&api).await.unwrap(), None);
+
+    // Turned off with the metadata that allows, or neither.
+    let api = server(stores, acme).await;
+    assert!(store.disable(&api, Some(&public)).await.unwrap());
+    assert_eq!(store.settings(&api).await.unwrap(), None);
+    assert_eq!(clients.get(&api).await.unwrap().unwrap().metadata, public);
+    assert!(!store.disable(&api, Some(&fits)).await.unwrap());
+    assert_eq!(clients.get(&api).await.unwrap().unwrap().metadata, fits);
+    assert!(store.disable("nobody", Some(&fits)).await.is_err());
 
     // Both at once: one of them, never both.
     for _ in 0..20 {
@@ -731,9 +740,19 @@ pub async fn a_change_is_made_to_what_was_read(stores: &AuthorizationServicesSto
 
     // What was deleted meanwhile does not come back.
     let seen = read(stores, &api).await.revision;
-    let gone = [Change::DeletePolicy(a.id)];
+    let settings = read(stores, &api).await;
+    let top = settings.policies.iter().find(|p| !p.policies.is_empty());
+    let top = top.unwrap().clone();
+    // What it applies stays as long as it does, and all of a change with it.
+    let below = [
+        Change::DeletePolicy(top.policies[0]),
+        Change::AddPolicy(aggregate("c")),
+    ];
+    assert_eq!(apply(stores, &api, &below).await, Applied::InUse);
+    assert_eq!(read(stores, &api).await, settings);
+    let gone = [Change::DeletePolicy(top.id)];
     assert_eq!(apply(stores, &api, &gone).await, Applied::Done);
-    let late = [Change::SetPolicy(a.clone())];
+    let late = [Change::SetPolicy(top.clone())];
     let late = store.apply(&api, seen, &late).await;
     assert_eq!(late.unwrap(), Applied::Stale);
     let settings = read(stores, &api).await;
@@ -743,9 +762,60 @@ pub async fn a_change_is_made_to_what_was_read(stores: &AuthorizationServicesSto
     let all = ResourceQuery::default();
     let found = store.resources(&api, &all).await.unwrap();
     assert_eq!(found.0, settings.revision);
-    let refused = [Change::SetPolicy(a)];
+    let refused = [Change::SetPolicy(top.clone())];
     assert_eq!(apply(stores, &api, &refused).await, Applied::Missing);
     assert_eq!(read(stores, &api).await, settings);
+
+    // A whole resource server goes with what its policies apply.
+    let again = [Change::AddPolicy(top)];
+    assert_eq!(apply(stores, &api, &again).await, Applied::Done);
+    assert!(store.disable(&api, None).await.unwrap());
+    assert_eq!(store.settings(&api).await.unwrap(), None);
+}
+
+/// A deletion waits for a change, or the change for it: neither fails.
+pub async fn a_change_and_a_deletion_of_what_it_is_about_both_end(
+    stores: &AuthorizationServicesStores,
+) {
+    let store = &stores.authorization_services;
+    let acme = org(&stores.stores, "Acme").await;
+    for round in 0..20 {
+        let api = server(stores, acme).await;
+        let member = member(&stores.stores, acme).await;
+        let who = naming("who", PolicyKind::User, Target::User(member));
+        let above = Policy {
+            policies: vec![who.id],
+            ..policy("above", PolicyKind::Aggregate)
+        };
+        let named = [Change::AddPolicy(who.clone()), Change::AddPolicy(above)];
+        assert_eq!(apply(stores, &api, &named).await, Applied::Done);
+        let revision = read(stores, &api).await.revision;
+        // What names the member first, and then the member.
+        let too = Policy {
+            id: Uuid::new_v4(),
+            name: "too".into(),
+            ..who.clone()
+        };
+        let changes = [Change::SetPolicy(who), Change::AddPolicy(too)];
+        let changed = store.apply(&api, revision, &changes);
+        let changed = if round % 2 == 0 {
+            let (changed, removed) =
+                tokio::join!(changed, stores.stores.orgs.remove_member(acme, member));
+            removed.unwrap();
+            let policies = read(stores, &api).await.policies;
+            let named = policies.iter().flat_map(|policy| &policy.references);
+            assert!(named.into_iter().all(|named| named.target.is_none()));
+            changed
+        } else {
+            let (changed, deleted) =
+                tokio::join!(changed, stores.stores.oauth_clients.delete(&api));
+            assert!(deleted.unwrap());
+            assert_eq!(store.settings(&api).await.unwrap(), None);
+            changed
+        };
+        let changed = changed.unwrap();
+        assert!(matches!(changed, Applied::Done | Applied::Missing));
+    }
 }
 
 pub async fn settings_and_resources_are_read_at_one_moment(stores: &AuthorizationServicesStores) {
@@ -779,6 +849,29 @@ pub async fn settings_and_resources_are_read_at_one_moment(stores: &Authorizatio
     assert_eq!(settings, read(stores, &api).await);
     assert!(found.len() == 1 && found[0][0].name == "r7");
     assert_eq!(store.read("nobody", &[named("r7")]).await.unwrap(), None);
+    // Without what is only shown.
+    let full = Resource {
+        kind: Some("album".into()),
+        uris: vec!["/a".into()],
+        attributes: BTreeMap::from([("a".into(), vec!["b".into()])]),
+        display_name: Some("Full".into()),
+        icon_uri: Some("/i".into()),
+        ..resource("full", &[&settings.scopes[0]])
+    };
+    let added = [Change::AddResource(full.clone())];
+    assert_eq!(apply(stores, &api, &added).await, Applied::Done);
+    let brief = ResourceQuery {
+        brief: true,
+        ..named("full")
+    };
+    let short = Resource {
+        uris: Vec::new(),
+        attributes: BTreeMap::new(),
+        display_name: None,
+        icon_uri: None,
+        ..full
+    };
+    assert_eq!(resources(stores, &api, &brief).await, [short]);
 }
 
 pub async fn a_permission_goes_with_the_last_resource_it_was_about(
@@ -1030,4 +1123,161 @@ pub async fn a_ticket_stays_in_its_resource_server_and_goes_with_what_it_names(
     let gone = [Change::DeleteResource(album.id)];
     assert_eq!(apply(stores, &api, &gone).await, Applied::Done);
     assert!(left().await.is_empty());
+}
+
+pub async fn what_owners_share_is_read_for_the_resources_asked_for(
+    stores: &AuthorizationServicesStores,
+) {
+    let store = &stores.authorization_services;
+    let acme = org(&stores.stores, "Acme").await;
+    let alice = member(&stores.stores, acme).await;
+    let bob = member(&stores.stores, acme).await;
+    let (api, album) = album_of(stores, acme, alice).await;
+    let own = resource("own", &[]);
+    let share = |name: &str, about: &Resource| Policy {
+        resources: vec![about.id],
+        scopes: about.scopes.clone(),
+        ..naming(name, PolicyKind::Uma, Target::User(bob))
+    };
+    let (a, b, c) = (share("a", &album), share("b", &album), share("c", &own));
+    let changes = [
+        Change::AddResource(own.clone()),
+        Change::AddPolicy(b.clone()),
+        Change::AddPolicy(a.clone()),
+        Change::AddPolicy(c.clone()),
+        Change::AddPolicy(policy("any", PolicyKind::Aggregate)),
+    ];
+    assert_eq!(apply(stores, &api, &changes).await, Applied::Done);
+    let settings = read(stores, &api).await;
+    let names: Vec<&str> = settings.policies.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["any"], "owners' are apart");
+
+    let all = ShareQuery::default();
+    for (query, expected) in [
+        (all.clone(), vec![&a, &b, &c]),
+        (
+            ShareQuery {
+                id: Some(b.id),
+                ..all.clone()
+            },
+            vec![&b],
+        ),
+        (
+            ShareQuery {
+                resources: Some(vec![album.id]),
+                max: Some(1),
+                ..all.clone()
+            },
+            vec![&a],
+        ),
+        (
+            ShareQuery {
+                owner: Some(Owner::User(alice)),
+                ..all.clone()
+            },
+            vec![&a, &b],
+        ),
+        (
+            ShareQuery {
+                owner: Some(Owner::Server),
+                ..all.clone()
+            },
+            vec![&c],
+        ),
+        (
+            ShareQuery {
+                owner: Some(Owner::User(bob)),
+                ..all.clone()
+            },
+            vec![],
+        ),
+    ] {
+        let found = store.shares(&api, &query).await.unwrap();
+        assert_eq!(found.iter().collect::<Vec<_>>(), expected, "{query:?}");
+    }
+    let (other, _) = album_of(stores, acme, alice).await;
+    assert!(store.shares(&other, &all).await.unwrap().is_empty());
+    let gone = [Change::DeleteResource(album.id)];
+    assert_eq!(apply(stores, &api, &gone).await, Applied::Done);
+    assert_eq!(store.shares(&api, &all).await.unwrap(), [c]);
+}
+
+pub async fn a_user_resource_is_found_by_name_with_its_owner_or_id(
+    stores: &AuthorizationServicesStores,
+) {
+    let acme = org(&stores.stores, "Acme").await;
+    let alice = member(&stores.stores, acme).await;
+    let (api, album) = album_of(stores, acme, alice).await;
+    let named = ResourceQuery {
+        mentioned: Some(vec!["album".into()]),
+        ..ResourceQuery::default()
+    };
+    assert!(resources(stores, &api, &named).await.is_empty());
+    for (query, found) in [
+        (
+            ResourceQuery {
+                owner: Some(Owner::User(alice)),
+                ..named.clone()
+            },
+            true,
+        ),
+        (
+            ResourceQuery {
+                owner: Some(Owner::Server),
+                ..named.clone()
+            },
+            false,
+        ),
+        (
+            ResourceQuery {
+                ids: Some(vec![album.id]),
+                ..named.clone()
+            },
+            true,
+        ),
+        (
+            ResourceQuery {
+                ids: Some(vec![Uuid::new_v4()]),
+                ..named.clone()
+            },
+            false,
+        ),
+    ] {
+        let read = resources(stores, &api, &query).await;
+        assert_eq!(!read.is_empty(), found, "{query:?}");
+    }
+}
+
+pub async fn tickets_of_others_are_told_from_one(stores: &AuthorizationServicesStores) {
+    let store = &stores.authorization_services;
+    let acme = org(&stores.stores, "Acme").await;
+    let alice = member(&stores.stores, acme).await;
+    let (api, album) = album_of(stores, acme, alice).await;
+    let bob = member(&stores.stores, acme).await;
+    let mut tickets = Vec::new();
+    for requester in [
+        bob,
+        member(&stores.stores, acme).await,
+        member(&stores.stores, acme).await,
+    ] {
+        tickets.extend(album.scopes.iter().map(|scope| NewTicket {
+            resource: album.id,
+            scope: Some(*scope),
+            requester,
+            granted: true,
+        }));
+    }
+    assert_eq!(store.add_tickets(&api, &tickets).await.unwrap().len(), 6);
+    let apart = TicketQuery {
+        apart: Some(bob),
+        ..TicketQuery::default()
+    };
+    let found = store.tickets(&api, &apart).await.unwrap();
+    let of_bob = found.iter().filter(|ticket| ticket.requester == bob);
+    assert_eq!((found.len(), of_bob.count()), (4, 2));
+    let few = TicketQuery {
+        max: Some(3),
+        ..apart
+    };
+    assert_eq!(store.tickets(&api, &few).await.unwrap().len(), 3);
 }

@@ -17,7 +17,8 @@ use super::pattern::whole_match;
 use super::uri::invalid_template;
 use super::{
     Change, Enforcement, Logic, Owner, Policy, PolicyKind, Reference, Resource, ResourceServer,
-    Scope, Settings, Strategy, Target, MAX_DEPTH,
+    Scope, Settings, Strategy, Target, MAX_DEPTH, MAX_PER_RESOURCE, MAX_SCOPES, MAX_SETTING,
+    MAX_TEXT,
 };
 
 /// A role by the names it is written with.
@@ -133,7 +134,7 @@ impl Directory {
 /// Why a representation is refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
-    /// A name is taken: 409. Otherwise 400.
+    /// A name is taken, or what is to be deleted is in use: 409. Otherwise 400.
     pub conflict: bool,
     /// Keycloak's `error`, where it answers with one and a description.
     pub error: Option<String>,
@@ -149,6 +150,9 @@ fn invalid<T>(message: impl Into<String>) -> Result<T, Refusal> {
 }
 
 type Body = Map<String, Value>;
+
+/// How many names a refusal has at most.
+const MAX_SHOWN: usize = 10;
 
 /// The JSON names of the parts of a representation this server knows. An
 /// unknown one is refused, as Keycloak's own reader does.
@@ -217,6 +221,17 @@ fn strings(values: &[Value], name: &str) -> Result<Vec<String>, Refusal> {
         }
     }
     Ok(out)
+}
+
+/// Texts that fit the columns of Keycloak's database.
+fn short<'t>(texts: impl IntoIterator<Item = &'t String>) -> Result<(), Refusal> {
+    for text in texts {
+        if text.chars().count() > MAX_TEXT {
+            let start: String = text.chars().take(20).collect();
+            return invalid(format!("[{start}...] is longer than {MAX_TEXT} characters"));
+        }
+    }
+    Ok(())
 }
 
 fn object<'v>(value: &'v Value, what: &str) -> Result<&'v Body, Refusal> {
@@ -620,6 +635,8 @@ impl<'a> Draft<'a> {
             display_name: text(body, "displayName")?,
             icon_uri: text(body, "iconUri")?,
         };
+        short([&scope.name].into_iter().chain(&scope.display_name))?;
+        short(&scope.icon_uri)?;
         let id = scope.id;
         let scopes = &mut self.settings.scopes;
         let before = self
@@ -630,6 +647,11 @@ impl<'a> Draft<'a> {
         let name = (Owner::Server, scope.name.as_str());
         let (at, new) = (self.scopes_at).put(id, name, before.as_deref(), scopes.len());
         set(scopes, at, scope.clone());
+        if scopes.len() > MAX_SCOPES {
+            return invalid(format!(
+                "A resource server can have at most {MAX_SCOPES} scopes"
+            ));
+        }
         self.changes.push(if new {
             Change::AddScope(scope)
         } else {
@@ -753,6 +775,23 @@ impl<'a> Draft<'a> {
             attributes,
             scopes,
         };
+        let texts = [&resource.name].into_iter().chain(&resource.uris);
+        short(texts.chain(&resource.display_name))?;
+        short(resource.kind.iter().chain(&resource.icon_uri))?;
+        short(resource.attributes.keys())?;
+        short(resource.attributes.values().flatten())?;
+        let attributes = resource.attributes.values().map(|values| 1 + values.len());
+        for (count, what) in [
+            (resource.uris.len(), "URIs"),
+            (resource.scopes.len(), "scopes"),
+            (attributes.sum(), "attributes and their values"),
+        ] {
+            if count > MAX_PER_RESOURCE {
+                return invalid(format!(
+                    "A resource can have at most {MAX_PER_RESOURCE} {what}"
+                ));
+            }
+        }
         let before = existing.map(|r| r.name);
         let name = (owner, resource.name.as_str());
         let length = self.resources.len();
@@ -829,10 +868,27 @@ impl<'a> Draft<'a> {
         self.changes.push(Change::DeleteScope(id));
     }
 
-    /// Remove a policy. What applied it goes on without it, and without any
-    /// other denies.
-    pub fn delete_policy(&mut self, id: Uuid) {
+    /// Remove a policy that no other applies: one that did would go on
+    /// without its denial. In Keycloak a foreign key stops it.
+    pub fn delete_policy(&mut self, id: Uuid) -> Result<(), Refusal> {
+        let applying: Vec<&str> = (self.settings.policies.iter())
+            .filter(|policy| policy.policies.contains(&id))
+            .map(|policy| policy.name.as_str())
+            .collect();
+        if !applying.is_empty() {
+            let more = match applying.len().saturating_sub(MAX_SHOWN) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            let shown = applying[..applying.len().min(MAX_SHOWN)].join(", ");
+            return Err(Refusal {
+                conflict: true,
+                error: None,
+                message: format!("The policy is applied by [{shown}]{more}: change them first"),
+            });
+        }
         self.changes.push(Change::DeletePolicy(id));
+        Ok(())
     }
 
     /// Write a policy or permission: over `target`, over the one with its
@@ -964,6 +1020,13 @@ impl<'a> Draft<'a> {
             .map(|reference| reference.id.as_str())
             .collect();
         self.details(body, config, form, &gone, &mut policy)?;
+        short([&policy.name].into_iter().chain(&policy.description))?;
+        short(&policy.resource_type)?;
+        for (name, value) in &policy.settings {
+            if value.chars().count() > MAX_SETTING {
+                return invalid(format!("{name} is longer than {MAX_SETTING} characters"));
+            }
+        }
         self.check(&policy)?;
 
         let before = existing.map(|policy| policy.name);
@@ -2149,6 +2212,10 @@ mod tests {
             ("[script-x.js]", json!({ "type": "script-x.js" })),
             ("must have a type", json!({})),
             (
+                "targetClaim is longer than 1000",
+                json!({ "type": "regex", "config": { "targetClaim": "c".repeat(1_001), "pattern": "a" } }),
+            ),
+            (
                 "Role [nobody]",
                 json!({ "type": "role", "config": { "roles": "[{\"id\":\"nobody\"}]" } }),
             ),
@@ -2278,6 +2345,31 @@ mod tests {
             ("must have a name", json!({ "uris": ["/a"] })),
             ("not a UUID", json!({ "name": "r", "_id": "x" })),
             ("Unrecognized field", json!({ "name": "r", "url": "/a" })),
+            ("longer than 255", json!({ "name": "\u{e9}".repeat(256) })),
+            (
+                "longer than 255",
+                json!({ "name": "r", "type": "t".repeat(256) }),
+            ),
+            (
+                "longer than 255",
+                json!({ "name": "r", "uris": [format!("/{}", "u".repeat(255))] }),
+            ),
+            (
+                "longer than 255",
+                json!({ "name": "r", "attributes": { "a": ["v".repeat(256)] } }),
+            ),
+            (
+                "at most 500 URIs",
+                json!({ "name": "r", "uris": (0..501).map(|i| format!("/{i}")).collect::<Vec<_>>() }),
+            ),
+            (
+                "at most 500 attributes",
+                json!({ "name": "r", "attributes": { "a": (0..500).map(|i| i.to_string()).collect::<Vec<_>>() } }),
+            ),
+            (
+                "at most 500 scopes",
+                json!({ "name": "r", "scopes": (0..501).map(|i| i.to_string()).collect::<Vec<_>>() }),
+            ),
         ] {
             let mut draft = Draft::new(empty(), Vec::new(), &directory);
             let refusal = draft.create_resource(&body(resource)).unwrap_err();
@@ -2322,6 +2414,37 @@ mod tests {
         let closing = body(json!({ "name": "a", "policies": ["b"] }));
         let refusal = draft.policy(&closing, Form::Typed(PolicyKind::Aggregate), Some(a));
         assert!(refusal.unwrap_err().message.contains("Circular"));
+    }
+
+    #[test]
+    fn a_policy_that_another_applies_is_not_deleted() {
+        let directory = directory();
+        let mut draft = Draft::new(empty(), Vec::new(), &directory);
+        let who = json!({ "name": "u", "type": "user", "config": { "users": "[\"alice\"]" } });
+        let above =
+            |i: u32| json!({ "name": format!("a{i:02}"), "type": "aggregate", "policies": ["u"] });
+        let all: Vec<Value> = [who].into_iter().chain((0..12).map(above)).collect();
+        draft.import(&json!({ "policies": all })).unwrap();
+        draft.changes.clear();
+        let id = |name: &str| {
+            let mut policies = draft.settings.policies.iter();
+            policies.find(|policy| policy.name == name).unwrap().id
+        };
+        let (below, top) = (id("u"), id("a00"));
+        let refusal = draft.delete_policy(below).unwrap_err();
+        assert!(refusal.conflict && draft.changes.is_empty());
+        assert!(
+            refusal.message.contains("[a00, a01, a02"),
+            "{}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains("a09] and 2 more"),
+            "{}",
+            refusal.message
+        );
+        draft.delete_policy(top).unwrap();
+        assert_eq!(draft.changes, [Change::DeletePolicy(top)]);
     }
 
     #[test]

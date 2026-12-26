@@ -3,18 +3,20 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
+use std::sync::{Arc, LazyLock};
 
 use axum::extract::{Path, State};
 use axum::Json;
 use chrono::{Duration, Utc};
 use hekatekey_identity::authorization_services::evaluate::{
-    Caller, Decision, Effect, Evaluator, Request, TooMuch,
+    Budget, Caller, Decision, Effect, Evaluator, Questions, TooMuch,
 };
 use hekatekey_identity::client::ScopeSet;
 use hekatekey_identity::token::{AccessTokenClaims, AccessTokenGrant, TokenSubjectKind};
 
 use serde::Serialize;
 use serde_json::value::RawValue;
+use tokio::sync::Semaphore;
 
 use super::*;
 use crate::keycloak::{claims, scoped};
@@ -22,9 +24,20 @@ use crate::keycloak::{claims, scoped};
 /// How many resources, types and sets of scopes can be asked for by name.
 pub(super) const MAX_NAMED: usize = 1_000;
 
+/// How many scopes they can name, all together.
+pub(super) const MAX_SCOPES: usize = 10_000;
+
+/// How many different sets of scopes can be asked for of whatever has them:
+/// each is a search of its own.
+const MAX_SEARCHES: usize = 100;
+
+/// How many attributes a context can have, and how many bytes in all.
+const MAX_ATTRIBUTES: usize = 100;
+const MAX_CONTEXT: usize = 64 * 1024;
+
 /// How long an answer can be, in bytes: it repeats every policy at every
 /// resource it was applied to.
-const MAX_ANSWER: usize = 16 << 20;
+pub(super) const MAX_ANSWER: usize = 16 << 20;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -69,23 +82,64 @@ pub(in crate::keycloak::admin) async fn evaluate(
         let error = format!("resources: at most {MAX_NAMED} can be asked for at once");
         return Err(KcError::bad_request(error));
     }
+    let attributes = asked.context.iter().flat_map(|context| &context.attributes);
+    let attributes = attributes.map(|(name, value)| (name, value.as_ref().map_or(0, String::len)));
+    is_small(attributes).map_err(KcError::bad_request)?;
     let moment = Moment::default();
-    let (server, caller, requests, known) =
+    let (server, caller, questions) =
         consistently(|| read(&state, &admin, &realm, &id, &asked, &moment)).await?;
-    // Long enough at the limits to hold up what else this thread serves.
-    let answer = tokio::task::spawn_blocking(move || {
-        let evaluator = Evaluator::new(&server.settings, &server.directory.groups, &caller);
-        let decisions = evaluator.decide(&requests).map_err(too_much)?;
-        let decided = requests.iter().zip(&decisions).collect();
-        answer(&server.settings, &caller, &known, decided)
-    });
-    let answer = answer
-        .await
-        .map_err(|e| KcError::internal("an evaluation", e))??;
+    let answer = off_thread(move || {
+        let (settings, groups) = (&server.settings, &server.directory.groups);
+        let budget = Budget::default();
+        let evaluator = Evaluator::new(settings, groups, &caller, &budget);
+        let decisions = evaluator.decide(&questions).map_err(too_much)?;
+        answer(settings, &caller, &questions.resources, &decisions)
+    })
+    .await
+    .map_err(|e| KcError::internal("an evaluation", e))??;
     Ok(([(header::CONTENT_TYPE, "application/json")], answer).into_response())
 }
 
-fn too_much(limit: TooMuch) -> KcError {
+/// Whether as much can be said of a request, in attributes each with the
+/// bytes of its values.
+pub(super) fn is_small<'n>(
+    attributes: impl Iterator<Item = (&'n String, usize)>,
+) -> Result<(), String> {
+    let (mut count, mut bytes) = (0, 0);
+    for (name, length) in attributes {
+        count += 1;
+        bytes += name.len() + length;
+    }
+    if count > MAX_ATTRIBUTES || bytes > MAX_CONTEXT {
+        return Err(format!(
+            "context: at most {MAX_ATTRIBUTES} attributes and {MAX_CONTEXT} bytes"
+        ));
+    }
+    Ok(())
+}
+
+/// Evaluations at once in this process: fewer than there are processors, as
+/// the same threads check passwords.
+static EVALUATING: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
+    Arc::new(Semaphore::new((processors / 2).clamp(1, 4)))
+});
+
+/// Do `work`, an evaluation, where it holds up nothing else. It keeps its
+/// place until it ends, also when nobody waits for the answer any more.
+pub(super) async fn off_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let place = (EVALUATING.clone().acquire_owned().await).map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let _place = place;
+        work()
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+pub(super) fn too_much(limit: TooMuch) -> KcError {
     KcError::bad_request(limit.to_string())
 }
 
@@ -98,7 +152,7 @@ async fn read(
     id: &str,
     asked: &Asked,
     moment: &Moment,
-) -> KcResult<(Server, Caller, Vec<Request>, Vec<Resource>)> {
+) -> KcResult<(Server, Caller, Questions)> {
     let mut server = load(state, admin, realm, id, moment).await?;
     if asked.entitlements {
         return Err(KcError::bad_request(
@@ -106,10 +160,10 @@ async fn read(
         ));
     }
     let caller = caller(state, admin, &mut server, asked).await?;
-    let (requests, known) = requests(state, &server, &caller, asked).await?;
-    let about = known.iter().map(|resource| resource.id).collect();
-    server.share(state, about).await?;
-    Ok((server, caller, requests, known))
+    let questions = questions(state, &server, &caller, asked).await?;
+    let about = questions.resources.iter().map(|r| r.id).collect();
+    server.share(state, about, caller.subject).await?;
+    Ok((server, caller, questions))
 }
 
 /// The caller an evaluation is about: the claims are those of a token the
@@ -138,14 +192,17 @@ async fn caller(
     let mut client = server.client.client_id.clone();
     if let Some(id) = given(&asked.client_id) {
         let named = server.directory.client(&id);
-        let named = named
-            .ok_or_else(|| KcError::bad_request(format!("Client [{id}] could not be found")))?;
-        if named.client_id != client && !admin.sees_clients() {
+        // The same for one there is not: whether there is, is for those who
+        // see clients.
+        let own = named.is_some_and(|named| named.client_id == client);
+        if !own && !admin.sees_clients() {
             return Err(KcError::new(
                 StatusCode::FORBIDDEN,
                 "You have no access to this client",
             ));
         }
+        let named = named
+            .ok_or_else(|| KcError::bad_request(format!("Client [{id}] could not be found")))?;
         client = named.client_id.clone();
     }
     let org_id = server.realm.org_id;
@@ -288,102 +345,247 @@ async fn token_claims(
     }
 }
 
-/// What to decide, and the resources that took: everything the caller could
-/// ask for when nothing is named (`Permissions.all`).
-async fn requests(
+/// Puts [`Questions`] together from what it reads: every resource and every
+/// set of scopes once.
+pub(super) struct Reader<'a> {
+    state: &'a HekatekeyState,
+    server: &'a Server,
+    /// How many resources can still be read, and searched for.
+    left: usize,
+    searches: usize,
+    places: HashMap<Uuid, usize>,
+    sets: HashMap<BTreeSet<Uuid>, usize>,
+    pub questions: Questions,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(state: &'a HekatekeyState, server: &'a Server) -> Self {
+        Self {
+            state,
+            server,
+            left: MAX_RESOURCES,
+            searches: MAX_SEARCHES,
+            places: HashMap::new(),
+            sets: HashMap::new(),
+            questions: Questions::default(),
+        }
+    }
+
+    /// The places of what matches.
+    pub async fn read(&mut self, query: ResourceQuery) -> KcResult<Vec<usize>> {
+        let found = (self.server)
+            .some(self.state, query, &mut self.left)
+            .await?;
+        let resources = &mut self.questions.resources;
+        let places = found.into_iter().map(|resource| {
+            *self.places.entry(resource.id).or_insert_with(|| {
+                resources.push(resource);
+                resources.len() - 1
+            })
+        });
+        Ok(places.collect())
+    }
+
+    /// The places of what matches one of many things a request names: only
+    /// so many are looked for one by one.
+    pub async fn search(&mut self, query: ResourceQuery) -> KcResult<Vec<usize>> {
+        self.searches = (self.searches.checked_sub(1)).ok_or_else(|| {
+            KcError::bad_request(format!(
+                "At most {MAX_SEARCHES} searches for resources can be asked for at once"
+            ))
+        })?;
+        self.read(query).await
+    }
+
+    /// The place of a set of scopes.
+    pub fn set(&mut self, scopes: BTreeSet<Uuid>) -> usize {
+        let sets = &mut self.questions.scopes;
+        *self.sets.entry(scopes).or_insert_with_key(|scopes| {
+            sets.push(scopes.clone());
+            sets.len() - 1
+        })
+    }
+
+    /// The questions, with the resource server's own resources of the types
+    /// that users' resources have.
+    pub async fn finish(mut self) -> KcResult<Questions> {
+        let kinds: BTreeSet<String> = (self.questions.resources.iter())
+            .filter(|resource| resource.owner != Owner::Server)
+            .filter_map(|resource| resource.kind.clone())
+            .collect();
+        if !kinds.is_empty() {
+            let query = ResourceQuery {
+                kinds: Some(kinds.into_iter().collect()),
+                owner: Some(Owner::Server),
+                ..ResourceQuery::default()
+            };
+            self.read(query).await?;
+        }
+        Ok(self.questions)
+    }
+}
+
+/// How a request names resources.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Named<'a> {
+    Id(Uuid),
+    Name(&'a str),
+    Type(&'a str),
+    /// Whatever has one of the scopes at this place.
+    Scopes(usize),
+}
+
+/// What to decide: everything the caller could ask for when nothing is named
+/// (`Permissions.all`).
+async fn questions(
     state: &HekatekeyState,
     server: &Server,
     caller: &Caller,
     asked: &Asked,
-) -> KcResult<(Vec<Request>, Vec<Resource>)> {
-    let mut found: Vec<(Resource, BTreeSet<Uuid>)> = Vec::new();
-    // Each once, however often it is named.
-    let mut seen: HashSet<(Option<Uuid>, BTreeSet<Uuid>)> = HashSet::new();
+) -> KcResult<Questions> {
+    let missing = |what: &str, name: &str| {
+        KcError::bad_request(format!("{what} [{name}] could not be found"))
+    };
+    let mut reader = Reader::new(state, server);
+    let named = asked.resources.as_deref().unwrap_or_default();
+    if named.is_empty() {
+        let all = reader.set(BTreeSet::new());
+        let own = caller.owns.filter(|owner| *owner != Owner::Server);
+        for owner in [Some(Owner::Server), own].into_iter().flatten() {
+            let query = ResourceQuery {
+                owner: Some(owner),
+                ..ResourceQuery::default()
+            };
+            for place in reader.read(query).await? {
+                reader.questions.ask(Some(place), all).map_err(too_much)?;
+            }
+        }
+        return reader.finish().await;
+    }
+
+    // What is named, and each question once.
     let by_name: HashMap<&str, Uuid> = (server.settings.scopes.iter())
         .map(|scope| (scope.name.as_str(), scope.id))
         .collect();
-    let mut requests = Vec::new();
-    let named = asked.resources.as_deref().unwrap_or_default();
-    if named.is_empty() {
-        let own = caller.owns.filter(|owner| *owner != Owner::Server);
-        for owner in [Some(Owner::Server), own] {
-            let query = ResourceQuery {
-                owner,
-                ..ResourceQuery::default()
-            };
-            if owner.is_some() {
-                let owned = server.find(state, &query).await?;
-                found.extend(owned.into_iter().map(|r| (r, BTreeSet::new())));
-            }
-        }
-    }
-    for wanted in named {
-        let missing = |what: &str, name: &str| {
-            KcError::bad_request(format!("{what} [{name}] could not be found"))
-        };
-        let text = |name: &str| wanted.get(name).and_then(Value::as_str);
-        let mut scopes = BTreeSet::new();
-        for scope in (wanted.get("scopes").and_then(Value::as_array))
-            .into_iter()
-            .flatten()
-        {
+    let mut wanted: Vec<(Named, usize)> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut names_left = MAX_SCOPES;
+    for one in named {
+        let text = |name: &str| one.get(name).and_then(Value::as_str);
+        let scopes = one.get("scopes").and_then(Value::as_array);
+        let mut ids = BTreeSet::new();
+        for scope in scopes.into_iter().flatten() {
+            names_left = names_left.checked_sub(1).ok_or_else(|| {
+                KcError::bad_request(format!(
+                    "resources: at most {MAX_SCOPES} scopes can be named at once"
+                ))
+            })?;
             let name = scope.as_str().or_else(|| scope.get("name")?.as_str());
             let name = name.unwrap_or_default();
-            let known = by_name.get(name).ok_or_else(|| missing("Scope", name))?;
-            scopes.insert(*known);
+            ids.insert(*by_name.get(name).ok_or_else(|| missing("Scope", name))?);
         }
-        let query = if let Some(id) = text("_id") {
-            let id = Uuid::parse_str(id).map_err(|_| missing("Resource", id))?;
-            ResourceQuery {
-                ids: Some(vec![id]),
-                ..ResourceQuery::default()
-            }
+        let set = reader.set(ids);
+        let name = if let Some(id) = text("_id") {
+            Named::Id(Uuid::parse_str(id).map_err(|_| missing("Resource", id))?)
         } else if let Some(name) = text("name") {
-            ResourceQuery {
-                mentioned: Some(vec![name.to_string()]),
-                owner: Some(Owner::Server),
-                ..ResourceQuery::default()
-            }
+            Named::Name(name)
         } else if let Some(kind) = text("type") {
-            ResourceQuery {
-                kind: Some(kind.to_string()),
-                ..ResourceQuery::default()
-            }
+            Named::Type(kind)
         } else {
-            ResourceQuery {
-                any_scope: Some(scopes.iter().copied().collect()),
-                ..ResourceQuery::default()
-            }
+            Named::Scopes(set)
         };
-        let matching = server.find(state, &query).await?;
-        if let (true, Some(name)) = (matching.is_empty(), text("_id").or(text("name"))) {
-            return Err(missing("Resource", name));
+        if seen.insert((name, set)) {
+            wanted.push((name, set));
         }
-        if matching.is_empty() && text("type").is_none() {
-            for scope in &scopes {
-                if seen.insert((None, BTreeSet::from([*scope]))) {
-                    requests.push(Request::for_scope(*scope));
+    }
+
+    // Those named one by one are read together.
+    let mut found: HashMap<Named, Vec<usize>> = HashMap::new();
+    let ids: BTreeSet<Uuid> = (wanted.iter())
+        .filter_map(|(name, _)| match name {
+            Named::Id(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let names: BTreeSet<&str> = (wanted.iter())
+        .filter_map(|(name, _)| match name {
+            Named::Name(name) => Some(*name),
+            _ => None,
+        })
+        .collect();
+    if !ids.is_empty() {
+        let query = ResourceQuery {
+            ids: Some(ids.into_iter().collect()),
+            ..ResourceQuery::default()
+        };
+        for place in reader.read(query).await? {
+            let id = reader.questions.resources[place].id;
+            found.insert(Named::Id(id), vec![place]);
+        }
+    }
+    if !names.is_empty() {
+        let query = ResourceQuery {
+            mentioned: Some(names.iter().map(|name| name.to_string()).collect()),
+            owner: Some(Owner::Server),
+            ..ResourceQuery::default()
+        };
+        for place in reader.read(query).await? {
+            let resource = &reader.questions.resources[place];
+            for text in BTreeSet::from([resource.id.to_string(), resource.name.clone()]) {
+                if let Some(name) = names.get(text.as_str()) {
+                    found.entry(Named::Name(name)).or_default().push(place);
                 }
             }
         }
-        for resource in matching {
-            if seen.insert((Some(resource.id), scopes.clone())) {
-                found.push((resource, scopes.clone()));
+    }
+    let kinds: BTreeSet<&str> = (wanted.iter())
+        .filter_map(|(name, _)| match name {
+            Named::Type(kind) => Some(*kind),
+            _ => None,
+        })
+        .collect();
+    if !kinds.is_empty() {
+        let query = ResourceQuery {
+            kinds: Some(kinds.iter().map(|kind| kind.to_string()).collect()),
+            ..ResourceQuery::default()
+        };
+        for place in reader.read(query).await? {
+            let kind = reader.questions.resources[place].kind.as_deref();
+            if let Some(kind) = kind.and_then(|kind| kinds.get(kind)) {
+                found.entry(Named::Type(kind)).or_default().push(place);
             }
         }
-        if found.len() + requests.len() > MAX_WORK {
-            return Err(too_much(TooMuch));
+    }
+    for (name, set) in wanted {
+        if let Named::Scopes(set) = name {
+            let query = ResourceQuery {
+                any_scope: Some(reader.questions.scopes[set].iter().copied().collect()),
+                ..ResourceQuery::default()
+            };
+            let places = reader.search(query).await?;
+            found.insert(name, places);
+        }
+        let matching = found.get(&name).map_or(&[][..], Vec::as_slice);
+        match name {
+            Named::Id(id) if matching.is_empty() => {
+                return Err(missing("Resource", &id.to_string()))
+            }
+            Named::Name(name) if matching.is_empty() => return Err(missing("Resource", name)),
+            Named::Scopes(_) if matching.is_empty() => {
+                // Each scope is asked for alone.
+                for scope in reader.questions.scopes[set].clone() {
+                    let alone = reader.set(BTreeSet::from([scope]));
+                    reader.questions.ask(None, alone).map_err(too_much)?;
+                }
+            }
+            _ => {
+                for place in matching {
+                    (reader.questions.ask(Some(*place), set)).map_err(too_much)?;
+                }
+            }
         }
     }
-    let resources: Vec<Resource> = found.iter().map(|(resource, _)| resource.clone()).collect();
-    let known = server.with_types(state, resources).await?;
-    requests.extend(Request::for_resources(found, &known).map_err(too_much)?);
-    let mut seen = HashSet::new();
-    requests.retain(|request| {
-        let resource = request.resource.as_ref().map(|resource| resource.id);
-        seen.insert((resource, request.scopes.clone()))
-    });
-    Ok((requests, known))
+    reader.finish().await
 }
 
 /// What a policy said, as `PolicyResultRepresentation`.
@@ -460,8 +662,14 @@ fn answer(
     settings: &Settings,
     caller: &Caller,
     known: &[Resource],
-    mut decided: Vec<(&Request, &Decision)>,
+    decisions: &[Decision],
 ) -> KcResult<Vec<u8>> {
+    // Asked for with scopes there are not, two can be the same.
+    let mut seen = HashSet::new();
+    let mut decided: Vec<(Option<&Resource>, &Decision)> = (decisions.iter())
+        .filter(|decision| seen.insert((decision.resource, &decision.asked)))
+        .map(|decision| (decision.resource.map(|place| &known[place]), decision))
+        .collect();
     let scopes: HashMap<Uuid, &str> = (settings.scopes.iter())
         .map(|scope| (scope.id, scope.name.as_str()))
         .collect();
@@ -518,17 +726,17 @@ fn answer(
     };
 
     // Those of no resource first, as their name starts with "Any".
-    decided.sort_by_key(|(request, _)| request.resource.as_ref().map(|r| (&r.name, r.id)));
+    decided.sort_by_key(|(resource, _)| resource.map(|r| (&r.name, r.id)));
     let mut out = Bounded(Vec::new());
     write!(out, "{{\"results\":[").map_err(unfinished)?;
-    for (at, (request, decision)) in decided.iter().enumerate() {
+    for (at, (resource, decision)) in decided.iter().enumerate() {
         if at > 0 {
             write!(out, ",").map_err(unfinished)?;
         }
-        let asked = named(&mut request.scopes.iter());
+        let asked = named(&mut decision.asked.iter());
         let list: Vec<&str> = asked.iter().map(|scope| scope.name).collect();
         let list = list.join(", ");
-        let resource = match &request.resource {
+        let resource = match resource {
             None => json!({ "name": format!("Any Resource with Scopes [{list}]") }),
             Some(resource) if asked.is_empty() => {
                 json!({ "_id": resource.id, "name": resource.name })
@@ -552,15 +760,15 @@ fn answer(
             policies,
             status: status(decision.permitted),
             allowed_scopes: named(&mut decision.scopes.iter()),
-            denied_scopes: named(&mut request.scopes.difference(&decision.scopes)),
+            denied_scopes: named(&mut decision.asked.difference(&decision.scopes)),
         };
         serde_json::to_writer(&mut out, &result).map_err(unwritten)?;
     }
 
     let permissions: Vec<Granted> = (decided.iter())
         .filter(|(_, decision)| decision.permitted)
-        .map(|(request, decision)| Granted {
-            resource: (request.resource.as_ref()).map(|resource| GrantedResource {
+        .map(|(resource, decision)| Granted {
+            resource: resource.map(|resource| GrantedResource {
                 rsid: resource.id,
                 rsname: &resource.name,
             }),
@@ -585,7 +793,9 @@ fn answer(
         claims,
         authorization: Permissions { permissions },
     };
-    let all = status(decided.iter().all(|(_, decision)| decision.permitted));
+    // Nothing was decided: no grant, whatever Keycloak says there.
+    let all = !decided.is_empty() && decided.iter().all(|(_, decision)| decision.permitted);
+    let all = status(all);
     write!(
         out,
         "],\"entitlements\":false,\"status\":\"{all}\",\"rpt\":"
@@ -613,5 +823,36 @@ fn unwritten(e: serde_json::Error) -> KcError {
         too_long()
     } else {
         KcError::internal("the answer of an evaluation", e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn only_so_many_evaluations_run_at_once_also_when_nobody_waits() {
+        let most = EVALUATING.available_permits();
+        assert!((1..=4).contains(&most));
+        let (now, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let run = || {
+            let (now, peak) = (now.clone(), peak.clone());
+            tokio::spawn(off_thread(move || {
+                peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                now.fetch_sub(1, Ordering::SeqCst);
+            }))
+        };
+        let first: Vec<_> = (0..most).map(|_| run()).collect();
+        while peak.load(Ordering::SeqCst) < most {
+            tokio::task::yield_now().await;
+        }
+        // Whoever asked has gone: the work has not, and keeps its place.
+        first.iter().for_each(|waiting| waiting.abort());
+        for waiting in (0..2 * most).map(|_| run()).collect::<Vec<_>>() {
+            waiting.await.unwrap().unwrap();
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), most);
     }
 }

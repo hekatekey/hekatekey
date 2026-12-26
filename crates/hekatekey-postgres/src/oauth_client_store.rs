@@ -24,7 +24,7 @@ use hekatekey_identity::oauth_client::{
 use hekatekey_identity::signing_key::SealedPrivateKey;
 pub use hekatekey_identity::storage::InitialAccessToken;
 use sqlx::types::Json;
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 use crate::authorization_services_store::allows;
@@ -192,6 +192,45 @@ impl PgOAuthClientStore {
     }
 }
 
+/// Write a client's metadata in a transaction, which holds the client's row
+/// from here on.
+pub(crate) async fn write_metadata(
+    conn: &mut PgConnection,
+    client_id: &str,
+    metadata: &ClientMetadata,
+) -> Result<(), Error> {
+    let updated = sqlx::query(
+        "UPDATE hekatekey_oauth_clients SET metadata = $2, updated_at = now() WHERE client_id = $1",
+    )
+    .bind(client_id)
+    .bind(Json(metadata))
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
+    if updated.rows_affected() == 0 {
+        return Err(Error::not_found("OAuth client", client_id));
+    }
+    // The update holds the client's row: it is no resource server, or
+    // becomes one after this and by this metadata.
+    if !allows(conn, client_id, metadata).await? {
+        return Err(Error::bad_request(NEEDS_CONFIDENTIAL));
+    }
+    // Without the grant there is no service account: its roles must not
+    // come back with the grant (`ClientManager.disableServiceAccount`).
+    if !metadata
+        .grant_types()
+        .iter()
+        .any(|g| g == GRANT_CLIENT_CREDENTIALS)
+    {
+        sqlx::query("DELETE FROM hekatekey_keycloak_service_accounts WHERE client_id = $1")
+            .bind(client_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl OAuthClientStore for PgOAuthClientStore {
     #[tracing::instrument(skip_all, fields(org_id = %client.org_id))]
@@ -249,35 +288,7 @@ impl OAuthClientStore for PgOAuthClientStore {
         metadata: &ClientMetadata,
     ) -> Result<OAuthClient, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        let updated = sqlx::query(
-            "UPDATE hekatekey_oauth_clients SET metadata = $2, updated_at = now() WHERE client_id = $1",
-        )
-        .bind(client_id)
-        .bind(Json(metadata))
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-        if updated.rows_affected() == 0 {
-            return Err(Error::not_found("OAuth client", client_id));
-        }
-        // The update holds the client's row: it is no resource server, or
-        // becomes one after this and by this metadata.
-        if !allows(&mut tx, client_id, metadata).await? {
-            return Err(Error::bad_request(NEEDS_CONFIDENTIAL));
-        }
-        // Without the grant there is no service account: its roles must not
-        // come back with the grant (`ClientManager.disableServiceAccount`).
-        if !metadata
-            .grant_types()
-            .iter()
-            .any(|g| g == GRANT_CLIENT_CREDENTIALS)
-        {
-            sqlx::query("DELETE FROM hekatekey_keycloak_service_accounts WHERE client_id = $1")
-                .bind(client_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_err)?;
-        }
+        write_metadata(&mut tx, client_id, metadata).await?;
         tx.commit().await.map_err(db_err)?;
         self.get(client_id)
             .await?

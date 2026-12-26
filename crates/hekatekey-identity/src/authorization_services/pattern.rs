@@ -6,37 +6,94 @@
 //! this engine lacks, is refused.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use regex::{Regex, RegexBuilder};
+use regex_automata::{meta, Input, MatchKind};
 
 /// The longest pattern read.
 const MAX_LENGTH: usize = 1_000;
 
-/// How many compiled patterns are kept, of all resource servers together.
-const KEPT: usize = 250;
+/// How many bytes one compiled automaton can have. A pattern has two.
+const MAX_COMPILED: usize = 1 << 20;
 
-static COMPILED: LazyLock<Mutex<HashMap<String, Regex>>> = LazyLock::new(Mutex::default);
+/// How many bytes of compiled patterns are kept, of all resource servers
+/// together.
+const KEPT: usize = 32 << 20;
+
+/// A compiled pattern. What a match writes to is made for each match, so that
+/// one that is kept does not grow.
+#[derive(Debug)]
+pub(super) struct Pattern(meta::Regex);
+
+impl Pattern {
+    /// Whether all of `value` matches.
+    pub fn is_match(&self, value: &str) -> bool {
+        let input = Input::new(value).earliest(true);
+        let mut cache = self.0.create_cache();
+        self.0.search_half_with(&mut cache, &input).is_some()
+    }
+
+    /// In bytes.
+    pub fn size(&self) -> usize {
+        self.0.memory_usage()
+    }
+}
+
+/// Compiled patterns, those used last.
+#[derive(Default)]
+struct Kept {
+    /// With when it was used.
+    patterns: HashMap<String, (Arc<Pattern>, u64)>,
+    bytes: usize,
+    now: u64,
+}
+
+impl Kept {
+    fn get(&mut self, pattern: &str) -> Option<Arc<Pattern>> {
+        self.now += 1;
+        let (known, used) = self.patterns.get_mut(pattern)?;
+        *used = self.now;
+        Some(known.clone())
+    }
+
+    fn put(&mut self, pattern: &str, new: Arc<Pattern>, most: usize) {
+        let weight = |pattern: &str, new: &Pattern| pattern.len() + new.size();
+        let size = weight(pattern, &new);
+        if size > most || self.patterns.contains_key(pattern) {
+            return;
+        }
+        while self.bytes + size > most {
+            // One at a time: others are using the rest.
+            let oldest = self.patterns.iter().min_by_key(|(_, (_, used))| *used);
+            let Some(oldest) = oldest.map(|(pattern, _)| pattern.clone()) else {
+                break;
+            };
+            if let Some((old, _)) = self.patterns.remove(&oldest) {
+                self.bytes -= weight(&oldest, &old);
+            }
+        }
+        self.bytes += size;
+        self.patterns.insert(pattern.to_string(), (new, self.now));
+    }
+}
+
+static COMPILED: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
 
 /// [`whole_match`] of a policy that is evaluated: compiled once, and again
 /// only after many others.
-pub(super) fn compiled(pattern: &str) -> Result<Regex, String> {
+pub(super) fn compiled(pattern: &str) -> Result<Arc<Pattern>, String> {
     let kept = || COMPILED.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(known) = kept().get(pattern) {
-        return Ok(known.clone());
+        return Ok(known);
     }
-    let new = whole_match(pattern)?;
-    let mut kept = kept();
-    if kept.len() >= KEPT {
-        kept.clear();
-    }
-    kept.insert(pattern.to_string(), new.clone());
+    let new = Arc::new(whole_match(pattern)?);
+    kept().put(pattern, new.clone(), KEPT);
     Ok(new)
 }
 
 /// `pattern`, which must match a whole value. The error says what of it
 /// cannot be evaluated here.
-pub(super) fn whole_match(pattern: &str) -> Result<Regex, String> {
+pub(super) fn whole_match(pattern: &str) -> Result<Pattern, String> {
     if pattern.chars().count() > MAX_LENGTH {
         return Err(format!("it is longer than {MAX_LENGTH} characters"));
     }
@@ -45,13 +102,19 @@ pub(super) fn whole_match(pattern: &str) -> Result<Regex, String> {
         out: String::new(),
     }
     .whole()?;
-    RegexBuilder::new(&format!(r"\A(?:{rust})\z"))
-        .size_limit(1 << 20)
-        .dfa_size_limit(1 << 18)
-        .build()
-        .map_err(|e| match e {
-            regex::Error::CompiledTooBig(_) => "it is too large".to_string(),
-            _ => "it is not valid".to_string(),
+    let config = meta::Config::new()
+        .match_kind(MatchKind::LeftmostFirst)
+        .nfa_size_limit(Some(MAX_COMPILED))
+        .hybrid_cache_capacity(1 << 18)
+        .onepass(false)
+        .dfa(false);
+    meta::Builder::new()
+        .configure(config)
+        .build(&format!(r"\A(?:{rust})\z"))
+        .map(Pattern)
+        .map_err(|e| match e.size_limit() {
+            Some(_) => "it is too large".to_string(),
+            None => "it is not valid".to_string(),
         })
 }
 
@@ -336,16 +399,46 @@ impl Reader {
 
 #[cfg(test)]
 mod tests {
-    use super::{compiled, whole_match, COMPILED, KEPT};
+    use super::{compiled, whole_match, Kept, KEPT};
+    use std::sync::Arc;
 
     #[test]
-    fn only_so_many_compiled_patterns_are_kept() {
-        for i in 0..KEPT + 10 {
-            assert!(compiled(&format!("a{i}"))
-                .unwrap()
-                .is_match(&format!("a{i}")));
+    fn compiled_patterns_are_kept_by_their_size_and_leave_one_at_a_time() {
+        let pattern = |name: &str| Arc::new(whole_match(name).unwrap());
+        let size = pattern("a").size() + 1;
+        let most = 3 * size;
+        let mut kept = Kept::default();
+        for name in ["a", "b", "c"] {
+            kept.put(name, pattern(name), most);
         }
-        assert!(COMPILED.lock().unwrap().len() <= KEPT);
+        assert_eq!((kept.patterns.len(), kept.bytes), (3, most));
+        // `a` was used since: `b` leaves.
+        assert!(kept.get("a").is_some());
+        kept.put("d", pattern("d"), most);
+        let mut left: Vec<&str> = kept.patterns.keys().map(String::as_str).collect();
+        left.sort_unstable();
+        assert_eq!(left, ["a", "c", "d"]);
+        // One that needs the room of several, and one that has none.
+        kept.put("a.{9}", pattern("a.{9}"), most);
+        assert!(kept.bytes <= most);
+        let sizes = kept
+            .patterns
+            .iter()
+            .map(|(name, (p, _))| name.len() + p.size());
+        assert_eq!(kept.bytes, sizes.sum::<usize>());
+        let before = kept.patterns.len();
+        let large = whole_match(".{1,400}").unwrap();
+        assert!(large.size() > most);
+        kept.put(".{1,400}", Arc::new(large), most);
+        assert_eq!(kept.patterns.len(), before);
+
+        let large = whole_match(".{1,500}").unwrap().size();
+        assert!((1 << 18..KEPT / 8).contains(&large), "{large}");
+        assert!(compiled("a+").unwrap().is_match("aaa"));
+        assert!(Arc::ptr_eq(
+            &compiled("a+").unwrap(),
+            &compiled("a+").unwrap()
+        ));
         assert!(compiled("(").is_err());
     }
 

@@ -284,6 +284,13 @@ pub async fn middleware(
             Err(rejection) => return rejection.into_response(),
         };
     request.extensions_mut().insert(certificate.clone());
+    // At the token endpoint an access token is what a grant is about, for
+    // any audience and with one proof for both: the grant checks it.
+    let at_token_endpoint = path == "/oauth/token"
+        && (dpop_token(request.headers()).or_else(|| bearer_token(request.headers()))).is_some();
+    if at_token_endpoint {
+        return next.run(request).await;
+    }
     match resolve_principal(
         &state,
         request.method(),

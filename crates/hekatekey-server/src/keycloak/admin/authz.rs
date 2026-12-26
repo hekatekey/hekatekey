@@ -14,24 +14,25 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::authorization_services::evaluate::{local_time, GroupNode};
+use hekatekey_identity::authorization_services::evaluate::{local_time, GroupNode, TooMuch};
 use hekatekey_identity::authorization_services::representation::{
     export, mentioned_resources, mentioned_users, policy_json, resource_json, scope_json,
     server_json, Directory, Draft, Form, NamedClient, NamedRole, Refusal,
 };
 use hekatekey_identity::authorization_services::{
     uri, Applied, AuthorizationServicesStore, Owner, Policy, PolicyKind, Resource, ResourceQuery,
-    ResourceServer, Settings, Target, MAX_WORK,
+    ResourceServer, Settings, Target, MAX_RESOURCES,
 };
+use hekatekey_identity::keycloak_representation::{client::client_uuid, role::MEMBERSHIP};
 use hekatekey_identity::keycloak_storage::KeycloakRole;
-use hekatekey_identity::oauth_client::OAuthClient;
+use hekatekey_identity::oauth_client::{ClientMetadata, OAuthClient};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::clients::{client_by_uuid, client_uuid, org_clients, ClientIds};
+use super::clients::{client_by_uuid, org_clients, ClientIds};
 use super::groups::group_paths;
-use super::roles::{all_stored, built_in_id, BUILT_IN};
+use super::roles::{all_stored, built_in_id};
 use super::users::{all_records, record};
 use super::{db, object, page, scopes, service_accounts, Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
@@ -211,7 +212,7 @@ async fn directory(state: &HekatekeyState, realm: &Realm) -> KcResult<Directory>
 
 /// The realm's own roles and the stored ones.
 fn roles(realm: &Realm, ids: &ClientIds, stored: Vec<KeycloakRole>) -> Vec<NamedRole> {
-    (BUILT_IN.into_iter())
+    (MEMBERSHIP.into_iter())
         .map(|role| NamedRole {
             target: Target::MembershipRole(role),
             id: built_in_id(realm.org_id, role),
@@ -331,6 +332,26 @@ impl Server {
         Err(KcError::conflict(CHANGED))
     }
 
+    /// What matches `query` for an evaluation, which reads only so many: what
+    /// `left` says, less those found.
+    async fn some(
+        &self,
+        state: &HekatekeyState,
+        query: ResourceQuery,
+        left: &mut usize,
+    ) -> KcResult<Vec<Resource>> {
+        let query = ResourceQuery {
+            brief: true,
+            // The same whatever is left, so that an attempt finds what the one
+            // before it read.
+            max: Some(MAX_RESOURCES as i64 + 1),
+            ..query
+        };
+        let found = self.find(state, &query).await?;
+        *left = (left.checked_sub(found.len())).ok_or_else(|| evaluation::too_much(TooMuch))?;
+        Ok(found)
+    }
+
     /// The resources, and the resource server's own that share a type with
     /// one of somebody else.
     async fn with_types(
@@ -343,9 +364,9 @@ impl Server {
             .filter_map(|resource| resource.kind.clone())
             .collect();
         let mut known: HashSet<Uuid> = resources.iter().map(|resource| resource.id).collect();
-        for kind in kinds {
+        if !kinds.is_empty() {
             let query = ResourceQuery {
-                kind: Some(kind),
+                kinds: Some(kinds.into_iter().collect()),
                 owner: Some(Owner::Server),
                 ..ResourceQuery::default()
             };
@@ -353,19 +374,6 @@ impl Server {
             resources.extend(typed.into_iter().filter(|typed| known.insert(typed.id)));
         }
         Ok(resources)
-    }
-
-    /// The resource of its own with the pattern `target` matches best.
-    async fn by_pattern(&self, state: &HekatekeyState, target: &str) -> KcResult<Option<Resource>> {
-        let all = ResourceQuery {
-            owner: Some(Owner::Server),
-            with_uris: true,
-            ..ResourceQuery::default()
-        };
-        let candidates = self.find(state, &all).await?;
-        let patterns = (candidates.iter()).flat_map(|r| r.uris.iter().map(String::as_str));
-        let best = uri::best_match(patterns, target).map(str::to_string);
-        Ok(best.and_then(|best| candidates.into_iter().find(|r| r.uris.contains(&best))))
     }
 
     /// The resource whose id is `raw`.
@@ -470,6 +478,7 @@ async fn commit(state: &HekatekeyState, client_id: &str, draft: &Draft<'_>) -> K
         Applied::Done => Ok(()),
         Applied::Conflict => Err(KcError::conflict("The id or the name is already taken")),
         Applied::Stale => Err(KcError::conflict(CHANGED)),
+        Applied::InUse => Err(KcError::conflict("The policy is applied by another one")),
         Applied::Missing => Err(KcError::conflict(
             "Something this refers to was removed at the same time: read it again",
         )),
@@ -527,46 +536,6 @@ fn none() -> Response {
 
 // ── a client becomes a resource server ───────────────────────────────────
 
-/// What a client representation asks about authorization.
-pub(super) struct Wanted {
-    pub enabled: Option<bool>,
-    /// Settings to import, on creation.
-    pub settings: Option<Value>,
-}
-
-/// Read what `body` asks, `current` saying whether the client is a resource
-/// server. One is confidential and has a service account, which is what its
-/// Protection API tokens are for: switched on with it, as in Keycloak.
-pub(super) fn wanted(body: &mut Map<String, Value>, current: bool) -> KcResult<Wanted> {
-    let flag = |name: &str| body.get(name).and_then(Value::as_bool);
-    let enabled = match body.get("authorizationServicesEnabled") {
-        Some(value) if !value.is_null() && !value.is_boolean() => {
-            return Err(KcError::bad_request(
-                "authorizationServicesEnabled must be a boolean",
-            ))
-        }
-        _ => flag("authorizationServicesEnabled"),
-    };
-    let settings = (body.get("authorizationSettings"))
-        .filter(|settings| settings.as_object().is_some_and(|s| !s.is_empty()))
-        .cloned();
-    if enabled.unwrap_or(current) {
-        if flag("publicClient") == Some(true) || flag("bearerOnly") == Some(true) {
-            return Err(KcError::bad_request(
-                "Only confidential clients are allowed to set authorization settings",
-            ));
-        }
-        if flag("serviceAccountsEnabled") == Some(false) {
-            return Err(KcError::bad_request(
-                "a client with authorization services needs its service account: \
-                 serviceAccountsEnabled cannot be false",
-            ));
-        }
-        body.insert("serviceAccountsEnabled".into(), json!(true));
-    }
-    Ok(Wanted { enabled, settings })
-}
-
 pub(super) async fn is_enabled(state: &HekatekeyState, client_id: &str) -> KcResult<bool> {
     let Some(store) = state.storage.authorization_services.as_deref() else {
         return Ok(false);
@@ -575,35 +544,36 @@ pub(super) async fn is_enabled(state: &HekatekeyState, client_id: &str) -> KcRes
     Ok(settings.map_err(db("reading a resource server"))?.is_some())
 }
 
-/// Turn `client` into a resource server with `settings`, or into one no
-/// more.
-pub(super) async fn set_enabled(
+/// Make `client` a resource server no more, and give it the metadata that
+/// this allows it: both, or neither.
+pub(super) async fn turn_off(
     state: &HekatekeyState,
     admin: &Admin,
     realm: &Realm,
     client: &OAuthClient,
-    enabled: bool,
+    metadata: &ClientMetadata,
+) -> KcResult<()> {
+    let id = client_uuid(&client.client_id).to_string();
+    let server = load(state, admin, &realm.name, &id, &Moment::default()).await?;
+    store(state)?
+        .disable(&client.client_id, Some(metadata))
+        .await
+        .map_err(db("removing a resource server"))?;
+    let path = String::new();
+    log(state, admin, &server, "DELETE", "resource-server", path).await;
+    Ok(())
+}
+
+/// Turn `client` into a resource server with `settings`.
+pub(super) async fn turn_on(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    client: &OAuthClient,
     settings: Option<&Value>,
 ) -> KcResult<()> {
     let store = store(state)?;
     let id = client_uuid(&client.client_id).to_string();
-    if !enabled {
-        let server = load(state, admin, &realm.name, &id, &Moment::default()).await?;
-        store
-            .disable(&client.client_id)
-            .await
-            .map_err(db("removing a resource server"))?;
-        log(
-            state,
-            admin,
-            &server,
-            "DELETE",
-            "resource-server",
-            String::new(),
-        )
-        .await;
-        return Ok(());
-    }
     store
         .enable(realm.org_id, &ResourceServer::new(&client.client_id))
         .await?;
@@ -766,11 +736,14 @@ async fn filtered(
     filter: &ResourceFilter,
 ) -> KcResult<Vec<Resource>> {
     let given = |text: &Option<String>| text.clone().filter(|text| !text.trim().is_empty());
+    // No bound, or one that is too high: refused when there are that many.
+    let all = MAX_RESOURCES as i64 + 1;
+    let max = filter.max.unwrap_or(DEFAULT_MAX);
     let mut query = ResourceQuery {
         uri: given(&filter.uri),
         kind_like: given(&filter.kind),
         first: filter.first.unwrap_or(0),
-        max: Some(filter.max.unwrap_or(DEFAULT_MAX)),
+        max: Some(if (0..all).contains(&max) { max } else { all }),
         ..ResourceQuery::default()
     };
     if let Some(id) = given(&filter.id) {
@@ -803,14 +776,34 @@ async fn filtered(
             .collect();
         query.any_scope = Some(scopes);
     }
-    let found = server.find(state, &query).await?;
+    let bounded = |found: Vec<Resource>| {
+        if found.len() > MAX_RESOURCES {
+            return Err(KcError::bad_request(format!(
+                "More than {MAX_RESOURCES} resources: ask for fewer with first and max"
+            )));
+        }
+        Ok(found)
+    };
+    let found = bounded(server.find(state, &query).await?)?;
     let (Some(target), Some(true), true) = (&query.uri, filter.matching_uri, found.is_empty())
     else {
         return Ok(found);
     };
-    Ok(server
-        .by_pattern(state, target)
-        .await?
+    // Nothing has the URI itself: the resource whose pattern it matches, of
+    // those the other filters ask for. Keycloak forgets these here.
+    let patterned = ResourceQuery {
+        owner: query.owner.or(Some(Owner::Server)),
+        with_uris: true,
+        uri: None,
+        first: 0,
+        max: Some(all),
+        ..query.clone()
+    };
+    let candidates = bounded(server.find(state, &patterned).await?)?;
+    let patterns = (candidates.iter()).flat_map(|r| r.uris.iter().map(String::as_str));
+    let best = uri::best_match(patterns, target).map(str::to_string);
+    Ok(best
+        .and_then(|best| candidates.iter().find(|r| r.uris.contains(&best)).cloned())
         .into_iter()
         .collect())
 }
@@ -993,9 +986,10 @@ pub(super) async fn of_resource(
             return Ok(Json(json!(resource.attributes)));
         }
         let all = server.with_types(&state, vec![resource.clone()]).await?;
-        let typed: Vec<&Resource> = all.iter().filter(|other| other.id != resource.id).collect();
-        let mut scopes: Vec<Uuid> = resource.scopes.clone();
-        scopes.extend(typed.iter().flat_map(|other| other.scopes.iter().copied()));
+        let resources: HashSet<Uuid> = all.iter().map(|resource| resource.id).collect();
+        let scopes: HashSet<Uuid> = (all.iter())
+            .flat_map(|resource| resource.scopes.iter().copied())
+            .collect();
         if what == "scopes" {
             return Ok(Json(
                 (server.settings.scopes.iter())
@@ -1009,8 +1003,7 @@ pub(super) async fn of_resource(
         }
         let about = |policy: &&Policy| {
             policy.kind.is_permission()
-                && (policy.resources.contains(&resource.id)
-                    || (typed.iter()).any(|other| policy.resources.contains(&other.id))
+                && (policy.resources.iter().any(|id| resources.contains(id))
                     || (resource.kind.is_some() && policy.resource_type == resource.kind)
                     || (policy.kind == PolicyKind::Scope
                         && policy.resources.is_empty()
@@ -1516,7 +1509,7 @@ async fn remove(
         return Err(KcError::not_found("Could not find policy"));
     }
     let mut draft = Draft::new(server.settings.clone(), Vec::new(), &server.directory);
-    draft.delete_policy(policy.id);
+    draft.delete_policy(policy.id).map_err(refused)?;
     commit(state, &server.client.client_id, &draft).await?;
     let space = if policy.kind.is_permission() {
         "permission"

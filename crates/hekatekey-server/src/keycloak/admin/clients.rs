@@ -30,23 +30,21 @@ use std::collections::HashMap;
 use crate::oauth::resources::ClientPolicy;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, AdminRole};
-use hekatekey_identity::keycloak_client::{
-    apply_attributes, attributes_of, post_logout_uris, set_grant, PKCE_METHOD,
-    POST_LOGOUT_REDIRECT_URIS,
-};
 use hekatekey_identity::keycloak_import::hekatekey_client_id;
-use hekatekey_identity::keycloak_realm::{self, client_lifetimes};
+use hekatekey_identity::keycloak_realm;
+use hekatekey_identity::keycloak_representation::client::{
+    apply, authorization_services, check_session_limits, client_uuid, is_valid_client_id,
+    representation, ClientParts,
+};
+use hekatekey_identity::keycloak_representation::flag;
 use hekatekey_identity::oauth_client::{
     generate_client_secret, ClientSource, NewOAuthClient, OAuthClient, TokenEndpointAuthMethod,
 };
 use hekatekey_identity::saml::keycloak::is_saml;
-use hekatekey_identity::session_lifetimes::{ClientLifetimes, SessionLifetimes};
 use hekatekey_identity::storage::StoredClientPolicy;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
-
-pub(super) use hekatekey_identity::keycloak_storage::client_uuid;
 
 use super::permissions::check_not_built_in;
 use super::{
@@ -58,24 +56,6 @@ use crate::auth::token_routes::TokenSettings;
 use crate::clients::registration::{audit, current_secret, issue_given_secret, prepare_metadata};
 use crate::saml::sign_in::client_id as saml_client_id;
 use crate::{HekatekeyState, Principal};
-
-/// Keys of a ClientRepresentation kept as they are.
-const EXTRA_KEYS: &[&str] = &[
-    "description",
-    "rootUrl",
-    "baseUrl",
-    "adminUrl",
-    "webOrigins",
-    "frontchannelLogout",
-    "alwaysDisplayInConsole",
-    "fullScopeAllowed",
-    "surrogateAuthRequired",
-];
-
-const GRANT_CODE: &str = "authorization_code";
-const GRANT_PASSWORD: &str = "password";
-const GRANT_REFRESH: &str = "refresh_token";
-const GRANT_CLIENT_CREDENTIALS: &str = "client_credentials";
 
 /// The organization's clients, `realm-management` among them.
 pub(super) async fn org_clients(
@@ -222,181 +202,12 @@ async fn policy(state: &HekatekeyState, client_id: &str) -> KcResult<StoredClien
     Ok(state.provider.oidc.client_policy(client_id).await?)
 }
 
-/// The origins `webOrigins` names besides the redirect URIs' own (`+`),
-/// which are always allowed.
-fn origins(value: &Value) -> Result<Vec<String>, String> {
-    let mut origins = Vec::new();
-    for raw in value.as_array().into_iter().flatten() {
-        let raw = raw.as_str().unwrap_or_default();
-        if raw == "+" || raw.is_empty() {
-            continue;
-        }
-        let origin = raw.trim_end_matches('/').to_ascii_lowercase();
-        if origin.contains('*') || !crate::oauth::resources::is_origin(&origin) {
-            return Err(format!(
-                "webOrigins: {raw:?} is not an origin (scheme://host[:port], https unless \
-                 loopback; no wildcard)"
-            ));
-        }
-        if !origins.contains(&origin) {
-            origins.push(origin);
-        }
-    }
-    Ok(origins)
-}
-
 /// The algorithms responses to a client are signed with.
 const RESPONSE_ALGORITHMS: [&str; 3] = [
     "id_token_signed_response_alg",
     "userinfo_signed_response_alg",
     "authorization_signed_response_alg",
 ];
-
-fn authenticator(method: TokenEndpointAuthMethod) -> &'static str {
-    match method {
-        TokenEndpointAuthMethod::PrivateKeyJwt => "client-jwt",
-        TokenEndpointAuthMethod::ClientSecretJwt => "client-secret-jwt",
-        TokenEndpointAuthMethod::TlsClientAuth
-        | TokenEndpointAuthMethod::SelfSignedTlsClientAuth => "client-x509",
-        _ => "client-secret",
-    }
-}
-
-/// Every attribute of a client: the stored ones under what its metadata and
-/// policy say.
-fn attributes(
-    metadata: &Map<String, Value>,
-    extras: &Map<String, Value>,
-    policy: &StoredClientPolicy,
-) -> Map<String, Value> {
-    let mut all = extras
-        .get("attributes")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    // `+` follows the redirect URIs: kept while it says what is in force.
-    let list = |name: &str| -> Vec<&str> {
-        metadata
-            .get(name)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect()
-    };
-    let written = all.remove(POST_LOGOUT_REDIRECT_URIS).filter(|raw| {
-        post_logout_uris(raw.as_str(), &list("redirect_uris")) == list("post_logout_redirect_uris")
-    });
-    all.extend(attributes_of(metadata));
-    if let Some(written) = written {
-        all.insert(POST_LOGOUT_REDIRECT_URIS.into(), written);
-    }
-    // A public client needs PKCE whatever its attributes say.
-    if metadata.get("token_endpoint_auth_method") != Some(&json!("none")) {
-        if policy.require_pkce {
-            all.insert(PKCE_METHOD.into(), "S256".into());
-        } else {
-            all.remove(PKCE_METHOD);
-        }
-    }
-    all.extend(keycloak_realm::client_lifetime_attributes(
-        &policy.lifetimes,
-    ));
-    all
-}
-
-fn frontchannel_logout(metadata: &Map<String, Value>, extras: &Map<String, Value>) -> bool {
-    flag(extras, "frontchannelLogout")
-        .unwrap_or_else(|| metadata.contains_key("frontchannel_logout_uri"))
-}
-
-/// A ClientRepresentation.
-pub(super) fn representation(
-    client: &OAuthClient,
-    keycloak_id: &str,
-    extras: &Map<String, Value>,
-    policy: &StoredClientPolicy,
-) -> Value {
-    let metadata = client.metadata.to_json();
-    let grants = client.metadata.grant_types();
-    let method = client.auth_method();
-    let list = |name: &str| {
-        metadata
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| Value::Array(vec![]))
-    };
-    let attributes = attributes(&metadata, extras, policy);
-    // As written (with `+`) while it still says what is in force.
-    let web_origins = extras
-        .get("webOrigins")
-        .filter(|raw| origins(raw).is_ok_and(|o| o == policy.web_origins))
-        .cloned()
-        .unwrap_or_else(|| json!(policy.web_origins));
-    let mut value = json!({
-        "id": client_uuid(&client.client_id),
-        "clientId": keycloak_id,
-        "enabled": client.enabled,
-        "protocol": "openid-connect",
-        "publicClient": method == TokenEndpointAuthMethod::None,
-        "bearerOnly": false,
-        "clientAuthenticatorType": authenticator(method),
-        "redirectUris": list("redirect_uris"),
-        "webOrigins": web_origins,
-        "standardFlowEnabled": grants.iter().any(|g| g == GRANT_CODE),
-        "implicitFlowEnabled": false,
-        "directAccessGrantsEnabled": grants.iter().any(|g| g == GRANT_PASSWORD),
-        "serviceAccountsEnabled": grants.iter().any(|g| g == GRANT_CLIENT_CREDENTIALS),
-        "consentRequired": !policy.first_party,
-        "frontchannelLogout": frontchannel_logout(&metadata, extras),
-        "fullScopeAllowed": extras.get("fullScopeAllowed").cloned().unwrap_or(Value::Bool(true)),
-        "alwaysDisplayInConsole": extras.get("alwaysDisplayInConsole").cloned().unwrap_or(Value::Bool(false)),
-        "surrogateAuthRequired": extras.get("surrogateAuthRequired").cloned().unwrap_or(Value::Bool(false)),
-        "nodeReRegistrationTimeout": -1,
-        "notBefore": 0,
-        "attributes": attributes,
-        "defaultClientScopes": [],
-        "optionalClientScopes": [],
-        "access": { "view": true, "configure": true, "manage": true }
-    });
-    if let Some(name) = metadata.get("client_name") {
-        value["name"] = name.clone();
-    }
-    for key in ["description", "rootUrl", "baseUrl", "adminUrl"] {
-        if let Some(v) = extras.get(key) {
-            value[key] = v.clone();
-        }
-    }
-    value
-}
-
-fn flag(body: &Map<String, Value>, name: &str) -> Option<bool> {
-    body.get(name).and_then(Value::as_bool)
-}
-
-/// What a client is made of, across the places it is stored.
-struct Parts {
-    metadata: Map<String, Value>,
-    extras: Map<String, Value>,
-    policy: StoredClientPolicy,
-}
-
-impl Parts {
-    /// A client before its first representation: no consent page and no
-    /// demand for PKCE until asked for, as in Keycloak. Under a FAPI profile
-    /// the user consents to each request.
-    fn new(fapi: bool) -> Self {
-        Parts {
-            metadata: Map::new(),
-            extras: Map::new(),
-            policy: StoredClientPolicy {
-                first_party: !fapi,
-                require_pkce: false,
-                ..StoredClientPolicy::default()
-            },
-        }
-    }
-}
 
 /// The strictest FAPI profile of the organization and the client.
 fn fapi_profile(
@@ -436,45 +247,6 @@ fn check_policy(
     Ok(())
 }
 
-/// A client's sessions are within the realm's, in the words of Keycloak's
-/// `DefaultClientValidationProvider`.
-fn check_session_limits(
-    current: &ClientLifetimes,
-    wanted: &ClientLifetimes,
-    sessions: &SessionLifetimes,
-) -> KcResult<()> {
-    let remembers = sessions.remembers(true);
-    let longest = sessions.session(remembers);
-    let over = |current: Option<i64>, wanted: Option<i64>, most: chrono::Duration| {
-        wanted != current && wanted.is_some_and(|seconds| seconds > most.num_seconds())
-    };
-    if over(
-        current.session_idle_seconds,
-        wanted.session_idle_seconds,
-        longest.idle.unwrap_or(longest.max),
-    ) {
-        return Err(KcError::bad_request(if remembers {
-            "Client session idle timeout cannot exceed realm SSO session idle timeout and \
-             RememberMe idle timeout."
-        } else {
-            "Client session idle timeout cannot exceed realm SSO session idle timeout."
-        }));
-    }
-    if over(
-        current.session_max_seconds,
-        wanted.session_max_seconds,
-        longest.max,
-    ) {
-        return Err(KcError::bad_request(if remembers {
-            "Client session max lifespan cannot exceed realm SSO session max lifespan and \
-             RememberMe Max span."
-        } else {
-            "Client session max lifespan cannot exceed realm SSO session max lifespan."
-        }));
-    }
-    Ok(())
-}
-
 /// A field Keycloak does not have is refused, as there.
 fn check_fields(body: &Map<String, Value>) -> KcResult<()> {
     match keycloak_realm::client_unknown(body).first() {
@@ -483,197 +255,6 @@ fn check_fields(body: &Map<String, Value>) -> KcResult<()> {
             "Unrecognized field {field:?} (class ClientRepresentation)"
         ))),
     }
-}
-
-/// The client a representation asks for, over `base` (the current one on an
-/// update: Keycloak changes only the fields given).
-fn apply(body: &Map<String, Value>, base: Parts) -> KcResult<Parts> {
-    let Parts {
-        metadata: base,
-        mut extras,
-        mut policy,
-    } = base;
-    let mut attributes = attributes(&base, &extras, &policy);
-    let uses_frontchannel =
-        flag(body, "frontchannelLogout").unwrap_or_else(|| frontchannel_logout(&base, &extras));
-    if let Some(protocol) = body.get("protocol").and_then(Value::as_str) {
-        if protocol != "openid-connect" {
-            return Err(KcError::not_implemented(format!(
-                "protocol {protocol:?} is not supported here: a client is openid-connect or \
-                 saml, and stays what it was created as"
-            )));
-        }
-    }
-    if flag(body, "implicitFlowEnabled") == Some(true) {
-        return Err(KcError::bad_request(
-            "the implicit flow is not supported (OAuth 2.1 removes it)",
-        ));
-    }
-    if flag(body, "bearerOnly") == Some(true) {
-        return Err(KcError::not_implemented(
-            "bearer-only clients are not supported: register the API as a resource instead",
-        ));
-    }
-    let mut metadata = base;
-    let current_grants: Vec<String> = metadata
-        .get("grant_types")
-        .and_then(Value::as_array)
-        .map(|g| {
-            g.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_else(|| vec![GRANT_CODE.to_string(), GRANT_REFRESH.to_string()]);
-    let standard = flag(body, "standardFlowEnabled")
-        .unwrap_or_else(|| current_grants.iter().any(|g| g == GRANT_CODE));
-    let direct = flag(body, "directAccessGrantsEnabled")
-        .unwrap_or_else(|| current_grants.iter().any(|g| g == GRANT_PASSWORD));
-    let service = flag(body, "serviceAccountsEnabled")
-        .unwrap_or_else(|| current_grants.iter().any(|g| g == GRANT_CLIENT_CREDENTIALS));
-    if standard != current_grants.iter().any(|g| g == GRANT_CODE)
-        || direct != current_grants.iter().any(|g| g == GRANT_PASSWORD)
-        || !metadata.contains_key("grant_types")
-    {
-        metadata.insert("grant_types".into(), json!(current_grants));
-        set_grant(&mut metadata, GRANT_CODE, standard);
-        set_grant(&mut metadata, GRANT_PASSWORD, direct);
-        set_grant(&mut metadata, GRANT_REFRESH, standard || direct);
-    }
-    set_grant(&mut metadata, GRANT_CLIENT_CREDENTIALS, service);
-    if !standard {
-        metadata.insert("response_types".into(), json!([]));
-    } else if metadata
-        .get("response_types")
-        .and_then(Value::as_array)
-        .is_none_or(Vec::is_empty)
-    {
-        metadata.insert("response_types".into(), json!(["code"]));
-    }
-    if let Some(name) = body.get("name") {
-        match name.as_str().filter(|n| !n.is_empty()) {
-            Some(n) => metadata.insert("client_name".into(), n.into()),
-            None => metadata.remove("client_name"),
-        };
-    }
-    if let Some(uris) = body.get("redirectUris") {
-        metadata.insert("redirect_uris".into(), uris.clone());
-    }
-    let kind = body.get("clientAuthenticatorType").and_then(Value::as_str);
-    let current_method = metadata
-        .get("token_endpoint_auth_method")
-        .and_then(Value::as_str)
-        .unwrap_or("client_secret_basic")
-        .to_string();
-    let was_public = current_method == "none";
-    let public = flag(body, "publicClient").unwrap_or(was_public);
-    // The authenticator of a public client says nothing: Keycloak shows one
-    // all the same, and it comes back in an update.
-    let method = match kind {
-        _ if public => "none".to_string(),
-        // The same authenticator: basic or post, and the kind of
-        // certificate, stay as they are.
-        Some(kind)
-            if TokenEndpointAuthMethod::parse(&current_method).is_some_and(|m| {
-                m != TokenEndpointAuthMethod::None && authenticator(m) == kind
-            }) =>
-        {
-            current_method
-        }
-        Some("client-jwt") => "private_key_jwt".to_string(),
-        Some("client-secret-jwt") => "client_secret_jwt".to_string(),
-        Some("client-x509") => "tls_client_auth".to_string(),
-        Some("client-secret") => "client_secret_basic".to_string(),
-        Some(other) => {
-            return Err(KcError::bad_request(format!(
-                "clientAuthenticatorType: {other:?} is not supported"
-            )))
-        }
-        None if was_public => "client_secret_basic".to_string(),
-        None => current_method,
-    };
-    if public && service {
-        return Err(KcError::bad_request(
-            "a public client cannot have service accounts enabled",
-        ));
-    }
-    metadata.insert("token_endpoint_auth_method".into(), method.into());
-
-    // Keycloak's attributes are strings; a null or an empty one is removed.
-    for (name, value) in body
-        .get("attributes")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
-        match value {
-            Value::Null => attributes.remove(name),
-            Value::String(s) if s.trim().is_empty() => attributes.remove(name),
-            Value::String(s) => attributes.insert(name.clone(), Value::String(s.clone())),
-            other => attributes.insert(name.clone(), Value::String(other.to_string())),
-        };
-    }
-    apply_attributes(&attributes, uses_frontchannel, &mut metadata)
-        .map_err(KcError::bad_request)?;
-    if metadata.get("grant_types") == Some(&json!([])) {
-        return Err(KcError::bad_request(
-            "a client needs a flow: the standard flow, direct access grants, service accounts, \
-             device or CIBA",
-        ));
-    }
-
-    let pkce_given = body
-        .get("attributes")
-        .and_then(Value::as_object)
-        .is_some_and(|a| a.contains_key(PKCE_METHOD));
-    // A client that becomes confidential keeps PKCE unless told otherwise.
-    let (lifetimes, problems) = client_lifetimes(&attributes);
-    if !problems.is_empty() {
-        return Err(KcError::bad_request(problems.join("; ")));
-    }
-    policy.lifetimes = lifetimes;
-    policy.require_pkce = public
-        || attributes.get(PKCE_METHOD) == Some(&json!("S256"))
-        || (was_public && policy.require_pkce && !pkce_given);
-    if let Some(required) = flag(body, "consentRequired") {
-        policy.first_party = !required;
-    }
-    if let Some(raw) = body.get("webOrigins") {
-        policy.web_origins = origins(raw).map_err(KcError::bad_request)?;
-    }
-
-    for key in EXTRA_KEYS {
-        match body.get(*key) {
-            Some(Value::Null) => {
-                extras.remove(*key);
-            }
-            Some(value) => {
-                extras.insert((*key).to_string(), value.clone());
-            }
-            None => {}
-        }
-    }
-    // Only what has no other home, and a `+` that follows the redirect URIs.
-    let in_force = attributes_of(&metadata);
-    attributes.retain(|name, value| match name.as_str() {
-        POST_LOGOUT_REDIRECT_URIS => value.as_str().is_some_and(|v| v.contains('+')),
-        PKCE_METHOD => public,
-        name if keycloak_realm::is_client_lifetime(name) => false,
-        _ => !in_force.contains_key(name),
-    });
-    extras.insert("attributes".into(), Value::Object(attributes));
-    Ok(Parts {
-        metadata,
-        extras,
-        policy,
-    })
-}
-
-fn valid_client_id(raw: &str) -> bool {
-    (1..=255).contains(&raw.len())
-        && raw
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-._~:".contains(c))
 }
 
 #[derive(Deserialize, Default)]
@@ -768,9 +349,9 @@ pub(super) async fn create(
         .ok_or_else(|| KcError::bad_request("clientId is required"))?
         .to_string();
     let mut body = body;
-    let authorization = authz::wanted(&mut body, false)?;
+    let authorization = authorization_services(&mut body, false)?;
     let body = body;
-    if !valid_client_id(&keycloak_id) {
+    if !is_valid_client_id(&keycloak_id) {
         return Err(KcError::bad_request(
             "clientId: 1 to 255 characters of letters, digits and - . _ ~ :",
         ));
@@ -793,12 +374,12 @@ pub(super) async fn create(
         return Err(exists());
     }
     let settings = state.org_settings(realm.org_id).await?;
-    let Parts {
+    let ClientParts {
         metadata: wanted,
         extras,
         policy,
     } = {
-        let base = Parts::new(settings.fapi_profile.is_fapi());
+        let base = ClientParts::new(settings.fapi_profile.is_fapi());
         let before = base.policy.clone();
         let parts = apply(&body, base)?;
         check_policy(
@@ -884,7 +465,7 @@ pub(super) async fn create(
         store_extras(&state, &client.client_id, extras).await?;
         if authorization.enabled == Some(true) {
             let settings = authorization.settings.as_ref();
-            authz::set_enabled(&state, &admin, &realm, &client, true, settings).await?;
+            authz::turn_on(&state, &admin, &realm, &client, settings).await?;
         }
         Ok(())
     }
@@ -943,16 +524,16 @@ pub(super) async fn update(
     let enabled = flag(&body, "enabled").unwrap_or(client.enabled);
     let had_authorization = authz::is_enabled(&state, &client.client_id).await?;
     let mut body = body;
-    let authorization = authz::wanted(&mut body, had_authorization)?;
+    let authorization = authorization_services(&mut body, had_authorization)?;
     let body = body;
     let current_policy = policy(&state, &client.client_id).await?;
-    let Parts {
+    let ClientParts {
         metadata: wanted,
         extras,
         policy,
     } = apply(
         &body,
-        Parts {
+        ClientParts {
             metadata: client.metadata.to_json(),
             extras: extras(&state, &client.client_id).await?,
             policy: current_policy.clone(),
@@ -1022,11 +603,11 @@ pub(super) async fn update(
     }
     service_accounts::check(&state, &realm, ids.of(&client.client_id), &metadata).await?;
     // Keycloak drops it when the field is not given; here only when told to,
-    // like every other field of an update. Off first, as the new metadata may
-    // not allow it.
+    // like every other field of an update. Off with the metadata, which may be
+    // what does not allow it.
     let wanted = authorization.enabled.filter(|w| *w != had_authorization);
     if wanted == Some(false) {
-        authz::set_enabled(&state, &admin, &realm, &client, false, None).await?;
+        authz::turn_off(&state, &admin, &realm, &client, &metadata).await?;
     }
     let updated = state
         .oauth
@@ -1050,7 +631,7 @@ pub(super) async fn update(
             .await?;
     }
     if wanted == Some(true) {
-        authz::set_enabled(&state, &admin, &realm, &updated, true, None).await?;
+        authz::turn_on(&state, &admin, &realm, &updated, None).await?;
     }
     // Last: the client no longer authenticates with it.
     if !wants_secret && client.has_secret {

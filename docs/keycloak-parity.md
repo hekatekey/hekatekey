@@ -109,6 +109,6 @@ P2 rows have no issue of their own; [#26](https://github.com/hekatekey/hekatekey
 | FAPI-CIBA | | `implemented` | `discovery.rs:296-318` | — | — | — |
 | SCIM 2.0 RFC 7643/7644 | Users, Groups, Bulk, filter, PATCH, discovery | `implemented`; `/Me` answers 501 | `scim_*_e2e` (6 suites) | — | — | — |
 | SSF 1.0 / CAEP / RISC | transmitter, streams, verification, push/poll | `implemented` | `ssf_e2e` | — | — | — |
-| UMA 2.0 Grant / Federated Authorization | | `missing` | Resource servers, policies and their evaluation exist for administrators only; no grant, ticket or Protection API | — | P1 (Keycloak Authorization Services users) | XL |
+| UMA 2.0 Grant / Federated Authorization | | `partial` | At a realm: the grant, permission tickets, the Protection API and discovery; no refresh token with a requesting party token, no pct | `keycloak/admin/authz/uma/` | P1 (Keycloak Authorization Services users) | M |
 | SAML 2.0 Web SSO | | `partial` (service provider and identity provider) | `saml2_e2e`, `saml_clients_e2e`, `saml_logout_e2e`, `saml_providers_e2e`, `saml_signing_key_e2e` | — | P1 | L |
 | OpenID4VCI | | `missing` | — | — | P2 | XL |

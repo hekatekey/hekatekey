@@ -7,15 +7,14 @@
 //! `uma_protection` role for resources and tickets, and reaches only what
 //! is their own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::body::to_bytes;
 use axum::extract::{FromRequestParts, Request};
 use axum::http::{header, HeaderValue, Method};
-use hekatekey_identity::authorization_services::evaluate::Request as Decidable;
 use hekatekey_identity::authorization_services::representation::shared_policy_json;
 use hekatekey_identity::authorization_services::uma::{
-    owner_id, ticket_json, NewTicket, Ticket, PROTECTION_ROLE,
+    owner_id, ticket_json, NewTicket, ShareQuery, Ticket, PROTECTION_ROLE,
 };
 
 use super::*;
@@ -493,8 +492,10 @@ impl<'a> Protection<'a> {
             let id = scope_ids.get(name).copied();
             id.ok_or_else(|| invalid_scope(name))
         };
-        let mut permissions = Vec::new();
+        // Of each: the resources, the scopes, and which answer they are.
+        let mut about: Vec<(Vec<Resource>, BTreeSet<String>)> = Vec::new();
         let mut claims = Map::new();
+        let mut names_left = evaluation::MAX_SCOPES;
         if asked.len() > evaluation::MAX_NAMED {
             return Err(invalid("Too many permissions are asked for at once"));
         }
@@ -509,6 +510,8 @@ impl<'a> Protection<'a> {
                     .into_iter()
                     .flatten()
                 {
+                    names_left = (names_left.checked_sub(1))
+                        .ok_or_else(|| invalid("Too many scopes are asked for at once"))?;
                     let name = scope.as_str().or_else(|| scope.get("name")?.as_str());
                     scopes.insert(name.unwrap_or_default().to_string());
                 }
@@ -531,7 +534,7 @@ impl<'a> Protection<'a> {
                 for scope in &scopes {
                     known_scope(scope)?;
                 }
-                permissions.push(json!({ "scopes": scopes }));
+                about.push((Vec::new(), scopes));
                 continue;
             };
             let found = self.resources_named(resource).await?;
@@ -542,21 +545,52 @@ impl<'a> Protection<'a> {
                     format!("Resource set with id [{resource}] does not exists in this server."),
                 ));
             }
-            let known = self.server.with_types(self.state, found.clone()).await?;
-            for resource in found {
-                let had =
-                    (Decidable::for_resources(vec![(resource.clone(), BTreeSet::new())], &known))
-                        .map_err(|e| invalid(e.to_string()))?
-                        .remove(0);
-                for scope in &scopes {
+            about.push((found, scopes));
+        }
+        // What the resource server's own of a type have, one of a user of that
+        // type has too.
+        let kinds: BTreeSet<&str> = (about.iter())
+            .flat_map(|(resources, _)| resources)
+            .filter(|resource| resource.owner != Owner::Server)
+            .filter_map(|resource| resource.kind.as_deref())
+            .collect();
+        let mut typed: HashMap<String, HashSet<Uuid>> = HashMap::new();
+        if !kinds.is_empty() {
+            let query = ResourceQuery {
+                kinds: Some(kinds.iter().map(|kind| kind.to_string()).collect()),
+                owner: Some(Owner::Server),
+                ..ResourceQuery::default()
+            };
+            let mut left = MAX_RESOURCES;
+            for resource in self.server.some(self.state, query, &mut left).await? {
+                let kind = resource.kind.unwrap_or_default();
+                typed.entry(kind).or_default().extend(resource.scopes);
+            }
+        }
+        let mut permissions = Vec::new();
+        for (resources, scopes) in &about {
+            if resources.is_empty() {
+                permissions.push(json!({ "scopes": scopes }));
+            }
+            for resource in resources {
+                let own: HashSet<&Uuid> = resource.scopes.iter().collect();
+                let typed = (resource.kind.as_deref())
+                    .filter(|_| resource.owner != Owner::Server)
+                    .and_then(|kind| typed.get(kind));
+                for scope in scopes {
                     let id = known_scope(scope)?;
-                    if !had.scopes.contains(&id) {
+                    if !own.contains(&id) && !typed.is_some_and(|typed| typed.contains(&id)) {
                         return Err(invalid_scope(scope));
                     }
                 }
                 permissions.push(json!({ "rsid": resource.id, "scopes": scopes }));
             }
         }
+        let said = claims.iter().map(|(name, values)| {
+            let values = values.as_array().into_iter().flatten();
+            (name, values.filter_map(Value::as_str).map(str::len).sum())
+        });
+        evaluation::is_small(said).map_err(invalid)?;
         let config = token_config(self.state, Some(self.server.realm.org_id))
             .await
             .map_err(|e| KcError::raw(e.into_response()))?
@@ -858,13 +892,23 @@ impl<'a> Protection<'a> {
         Ok(resource)
     }
 
+    async fn shares(&self, query: &ShareQuery) -> KcResult<Vec<Policy>> {
+        (store(self.state)?.shares(&self.client_id(), query).await)
+            .map_err(db("reading what owners share"))
+    }
+
     /// The caller's permission `raw` and the resource it shares.
     async fn shared(&self, raw: &str) -> KcResult<(Policy, Resource)> {
-        let policy = Uuid::parse_str(raw)
-            .ok()
-            .and_then(|id| self.server.settings.policy(id))
-            .filter(|policy| policy.kind == PolicyKind::Uma)
-            .cloned();
+        let policy = match Uuid::parse_str(raw) {
+            Ok(id) => {
+                let query = ShareQuery {
+                    id: Some(id),
+                    ..ShareQuery::default()
+                };
+                self.shares(&query).await?.pop()
+            }
+            Err(_) => None,
+        };
         let missing = || {
             error(
                 StatusCode::NOT_FOUND,
@@ -917,6 +961,12 @@ impl<'a> Protection<'a> {
         }
         let value = Value::Object(body.clone());
         let client_id = self.client_id();
+        let others = ShareQuery {
+            resources: Some(vec![resource.id]),
+            ..ShareQuery::default()
+        };
+        let others = self.shares(&others).await?;
+        self.server.settings.policies.extend(others);
         let mut draft = (self.server)
             .draft(self.state, &value, vec![resource.clone()])
             .await?;
@@ -946,7 +996,7 @@ impl<'a> Protection<'a> {
         let (policy, _) = self.shared(id).await?;
         let settings = self.server.settings.clone();
         let mut draft = Draft::new(settings, Vec::new(), &self.server.directory);
-        draft.delete_policy(policy.id);
+        draft.delete_policy(policy.id).map_err(refused)?;
         commit(self.state, &self.server.client.client_id, &draft).await?;
         self.log("DELETE", "policy", format!("/permission/{}", policy.id))
             .await;
@@ -954,33 +1004,33 @@ impl<'a> Protection<'a> {
     }
 
     async fn policies(&mut self, query: &str) -> KcResult<Response> {
-        let owned = ResourceQuery {
+        let own = ShareQuery {
             owner: Some(self.identity.owns),
-            ..ResourceQuery::default()
+            ..ShareQuery::default()
         };
-        let mut own = self.server.find(self.state, &owned).await?;
+        let mut found = self.shares(&own).await?;
         if let Some(text) = param(query, "resource") {
-            own.retain(|resource| resource.id.to_string() == text || like(&text, &resource.name));
+            let about: BTreeSet<Uuid> = found.iter().flat_map(|p| p.resources.clone()).collect();
+            let named = ResourceQuery {
+                ids: Some(about.into_iter().collect()),
+                brief: true,
+                ..ResourceQuery::default()
+            };
+            let mut named = self.server.find(self.state, &named).await?;
+            named.retain(|resource| resource.id.to_string() == text || like(&text, &resource.name));
+            let named: HashSet<Uuid> = named.iter().map(|resource| resource.id).collect();
+            found.retain(|policy| policy.resources.iter().any(|id| named.contains(id)));
         }
-        let own: BTreeSet<Uuid> = own.iter().map(|resource| resource.id).collect();
-        let name = param(query, "name");
-        let scope = param(query, "scope");
-        let settings = &self.server.settings;
-        let found: Vec<Policy> = (settings.policies.iter())
-            .filter(|policy| {
-                policy.kind == PolicyKind::Uma
-                    && policy
-                        .resources
-                        .iter()
-                        .any(|resource| own.contains(resource))
-                    && name.as_ref().is_none_or(|name| like(name, &policy.name))
-                    && scope.as_ref().is_none_or(|text| {
-                        (policy.scopes.iter().filter_map(|id| settings.scope(*id)))
-                            .any(|scope| scope.id.to_string() == *text || like(text, &scope.name))
-                    })
-            })
-            .cloned()
-            .collect();
+        if let Some(name) = param(query, "name") {
+            found.retain(|policy| like(&name, &policy.name));
+        }
+        if let Some(text) = param(query, "scope") {
+            let named: HashSet<Uuid> = (self.server.settings.scopes.iter())
+                .filter(|scope| scope.id.to_string() == text || like(&text, &scope.name))
+                .map(|scope| scope.id)
+                .collect();
+            found.retain(|policy| policy.scopes.iter().any(|id| named.contains(id)));
+        }
         let max = number(query, "max")?.or(Some(DEFAULT_MAX));
         let mut shown = Vec::new();
         for policy in page(found, number(query, "first")?, max) {

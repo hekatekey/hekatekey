@@ -41,7 +41,9 @@ fn claims(token: &str) -> Value {
 
 fn text(resp: &Resp, name: &str) -> String {
     let value = resp.body[name].as_str();
-    value.unwrap_or_else(|| panic!("{name}: {}", resp.text)).to_string()
+    value
+        .unwrap_or_else(|| panic!("{name}: {}", resp.text))
+        .to_string()
 }
 
 /// `status` and `error`, and `why` in the description.
@@ -181,7 +183,13 @@ impl World {
     async fn ask(&self, token: &str, more: &[(&str, &str)]) -> Resp {
         let mut form = vec![("grant_type", UMA)];
         form.extend(more);
-        send(Client::new().post(self.token_url()).bearer_auth(token).form(&form)).await
+        send(
+            Client::new()
+                .post(self.token_url())
+                .bearer_auth(token)
+                .form(&form),
+        )
+        .await
     }
 
     /// The names and scopes granted by `photos`, as `name:scope,scope`.
@@ -211,7 +219,9 @@ impl World {
 
     /// Register a resource; its id.
     async fn register(&self, token: &str, body: Value) -> String {
-        let made = self.protection(token, Method::POST, "/resource_set", body).await;
+        let made = self
+            .protection(token, Method::POST, "/resource_set", body)
+            .await;
         assert_eq!(made.status, 201, "{}", made.text);
         text(&made, "_id")
     }
@@ -272,7 +282,10 @@ async fn with_policies(world: &World) {
     let report = json!({ "name": "report", "type": "urn:report" });
     world.add("/resource", report).await;
     world
-        .add("/policy/user", json!({ "name": "only alice", "users": ["alice"] }))
+        .add(
+            "/policy/user",
+            json!({ "name": "only alice", "users": ["alice"] }),
+        )
         .await;
     world
         .add(
@@ -310,7 +323,10 @@ async fn a_requesting_party_token_carries_what_is_permitted() {
     assert!(answer.body.get("refresh_token").is_none());
     let rpt = text(&answer, "access_token");
     let (from, to) = (claims(&alice), claims(&rpt));
-    assert_eq!(listed(&to["authorization"]["permissions"]), ["album:edit,view"]);
+    assert_eq!(
+        listed(&to["authorization"]["permissions"]),
+        ["album:edit,view"]
+    );
     assert_eq!(to["aud"], json!(["photos", "app"]));
     for same in ["sub", "azp", "sid", "iss", "scope"] {
         assert_eq!(from[same], to[same], "{same}");
@@ -318,7 +334,11 @@ async fn a_requesting_party_token_carries_what_is_permitted() {
     assert!(to["exp"].as_i64() <= from["exp"].as_i64());
     // It is for the resource server, not for the realm's own API.
     let userinfo = Client::new()
-        .get(world.app.url("/realms/acme/protocol/openid-connect/userinfo"))
+        .get(
+            world
+                .app
+                .url("/realms/acme/protocol/openid-connect/userinfo"),
+        )
         .bearer_auth(&rpt);
     assert_eq!(send(userinfo).await.status, 401);
 
@@ -379,18 +399,46 @@ async fn a_requesting_party_token_carries_what_is_permitted() {
     let decide = [("audience", "photos"), ("response_mode", "decision")];
     let decision = world.ask(&alice, &decide).await;
     assert_eq!(decision.body, json!({ "result": true }), "nothing beside");
-    refused(&world.ask(&bob, &decide).await, 403, "access_denied", "not_authorized");
+    refused(
+        &world.ask(&bob, &decide).await,
+        403,
+        "access_denied",
+        "not_authorized",
+    );
+    // A scope there is, and that the album does not have, is no yes.
+    world.add("/scope", json!({ "name": "print" })).await;
+    let mut print = decide.to_vec();
+    print.push(("permission", "album#print"));
+    refused(
+        &world.ask(&alice, &print).await,
+        403,
+        "access_denied",
+        "not_authorized",
+    );
+    let some = [("permission", "album#view,print")];
+    assert_eq!(world.allowed(&alice, &some).await, ["album:view"]);
     let unnamed = [
         ("audience", "photos"),
         ("response_mode", "permissions"),
         ("response_include_resource_name", "false"),
     ];
-    assert_eq!(listed(&world.ask(&alice, &unnamed).await.body), ["-:edit,view"]);
+    assert_eq!(
+        listed(&world.ask(&alice, &unnamed).await.body),
+        ["-:edit,view"]
+    );
 
     for (asked, error, why) in [
         (vec![], "invalid_request", "audience is required"),
-        (vec![("audience", "nobody")], "invalid_request", "Unknown resource server id"),
-        (vec![("audience", "app")], "invalid_request", "does not support permissions"),
+        (
+            vec![("audience", "nobody")],
+            "invalid_request",
+            "Unknown resource server id",
+        ),
+        (
+            vec![("audience", "app")],
+            "invalid_request",
+            "does not support permissions",
+        ),
         (
             vec![("audience", "photos"), ("permission", "nothing")],
             "invalid_resource",
@@ -423,7 +471,7 @@ async fn a_requesting_party_token_carries_what_is_permitted() {
     assert_eq!(introspect(rpt).await.body, json!({ "active": false }));
     refused(
         &world.ask(&alice, &[("audience", "photos")]).await,
-        401,
+        400,
         "invalid_grant",
         "bearer",
     );
@@ -443,7 +491,10 @@ async fn a_client_asks_for_itself_or_for_a_token_it_was_given() {
         )
         .await;
     let ask = |client: &'static str, more: Vec<(&'static str, String)>| {
-        let mut form = vec![("grant_type", UMA.to_string()), ("audience", "photos".into())];
+        let mut form = vec![
+            ("grant_type", UMA.to_string()),
+            ("audience", "photos".into()),
+        ];
         form.extend(more);
         let request = Client::new().post(world.token_url()).form(&form);
         send(request.basic_auth(client, Some(SECRET)))
@@ -452,12 +503,20 @@ async fn a_client_asks_for_itself_or_for_a_token_it_was_given() {
     let pushed = |place: Value| {
         vec![
             ("claim_token", office(place)),
-            ("claim_token_format", "urn:ietf:params:oauth:token-type:jwt".into()),
+            (
+                "claim_token_format",
+                "urn:ietf:params:oauth:token-type:jwt".into(),
+            ),
         ]
     };
 
     // For itself: its service account, under the policies as anybody.
-    refused(&ask("other", vec![]).await, 403, "access_denied", "not_authorized");
+    refused(
+        &ask("other", vec![]).await,
+        403,
+        "access_denied",
+        "not_authorized",
+    );
     let answer = ask("other", pushed(json!({ "place": ["office"] }))).await;
     assert_eq!(answer.status, 200, "{}", answer.text);
     let rpt = claims(&text(&answer, "access_token"));
@@ -475,7 +534,12 @@ async fn a_client_asks_for_itself_or_for_a_token_it_was_given() {
         "Invalid claims",
     );
     let id_token = vec![("claim_token", "x.y.z".to_string())];
-    refused(&ask("other", id_token).await, 400, "invalid_request", "not supported");
+    refused(
+        &ask("other", id_token).await,
+        400,
+        "invalid_request",
+        "not supported",
+    );
 
     // A public client's word about the request is nobody's.
     let bob = world.sign_in("app", "bob").await;
@@ -485,7 +549,12 @@ async fn a_client_asks_for_itself_or_for_a_token_it_was_given() {
         ("claim_token", place.as_str()),
         ("claim_token_format", "urn:ietf:params:oauth:token-type:jwt"),
     ];
-    refused(&world.ask(&bob, &form).await, 403, "invalid_grant", "Public clients");
+    refused(
+        &world.ask(&bob, &form).await,
+        403,
+        "invalid_grant",
+        "Public clients",
+    );
 
     // For somebody whose token it was given: to be told, not to get one.
     let alice = world.sign_in("app", "alice").await;
@@ -496,7 +565,12 @@ async fn a_client_asks_for_itself_or_for_a_token_it_was_given() {
     };
     let told = for_alice(Some("permissions")).await;
     assert_eq!(listed(&told.body), ["album:edit,view"], "{}", told.text);
-    refused(&for_alice(None).await, 400, "unauthorized_client", "another client");
+    refused(
+        &for_alice(None).await,
+        400,
+        "unauthorized_client",
+        "another client",
+    );
     let own = world.sign_in("photos", "alice").await;
     let answer = ask("photos", vec![("subject_token", own)]).await;
     assert_eq!(answer.status, 200, "{}", answer.text);
@@ -513,9 +587,16 @@ async fn a_client_asks_for_itself_or_for_a_token_it_was_given() {
     let off = json!({ "enabled": false });
     assert_eq!(world.admin(Method::PUT, client, off).await.status, 204);
     let audience = [("audience", "photos")];
-    refused(&world.ask(&alice, &audience).await, 400, "invalid_request", "disabled");
+    refused(
+        &world.ask(&alice, &audience).await,
+        400,
+        "invalid_request",
+        "disabled",
+    );
     let register = json!({ "name": "late" });
-    let late = world.protection(&own, Method::POST, "/resource_set", register).await;
+    let late = world
+        .protection(&own, Method::POST, "/resource_set", register)
+        .await;
     assert_eq!(late.status, 401, "{}", late.text);
     db.cleanup().await;
 }
@@ -544,7 +625,12 @@ async fn a_bound_token_and_another_realms_token_are_checked() {
     .await;
     let bound = text(&signed_in, "access_token");
     let form = [("audience", "photos")];
-    refused(&world.ask(&bound, &form).await, 400, "invalid_dpop_proof", "bound");
+    refused(
+        &world.ask(&bound, &form).await,
+        400,
+        "invalid_dpop_proof",
+        "bound",
+    );
     let ask = |proof: String| {
         let form = [("grant_type", UMA), ("audience", "photos")];
         send(
@@ -557,6 +643,12 @@ async fn a_bound_token_and_another_realms_token_are_checked() {
     };
     let other = DpopKey::generate().proof("POST", &world.token_url(), None, None);
     refused(&ask(other).await, 400, "invalid_dpop_proof", "bound");
+    let scheme = Client::new()
+        .post(world.token_url())
+        .header("Authorization", format!("DPoP {bound}"))
+        .header("DPoP", proof())
+        .form(&[("grant_type", UMA), ("audience", "photos")]);
+    assert_eq!(send(scheme).await.status, 200);
     let answer = ask(proof()).await;
     assert_eq!(answer.status, 200, "{}", answer.text);
     assert_eq!(answer.body["token_type"], "DPoP");
@@ -575,15 +667,26 @@ async fn a_bound_token_and_another_realms_token_are_checked() {
     let album = json!({ "name": "secret", "scopes": ["view"] });
     let secret = world.register(&own, album).await;
     world.realm("other").await;
-    assert_eq!(world.ask(&alice, &form).await.status, 401);
-    let listed = world.protection(&own, Method::GET, "/resource_set", Value::Null).await;
+    refused(
+        &world.ask(&alice, &form).await,
+        400,
+        "invalid_grant",
+        "Invalid bearer token",
+    );
+    let listed = world
+        .protection(&own, Method::GET, "/resource_set", Value::Null)
+        .await;
     assert_eq!(listed.status, 401, "{}", listed.text);
     let theirs = world.own("photos").await;
     let path = format!("/resource_set/{secret}");
-    let read = world.protection(&theirs, Method::GET, &path, Value::Null).await;
+    let read = world
+        .protection(&theirs, Method::GET, &path, Value::Null)
+        .await;
     refused(&read, 404, "not_found", "Resource not found");
     let wanted = json!([{ "resource_id": secret }]);
-    let ticket = world.protection(&theirs, Method::POST, "/permission", wanted).await;
+    let ticket = world
+        .protection(&theirs, Method::POST, "/permission", wanted)
+        .await;
     refused(&ticket, 400, "invalid_resource_id", "does not exists");
     db.cleanup().await;
 }
@@ -599,7 +702,10 @@ async fn the_protection_api_registers_resources() {
     assert!(issuer.ends_with("/realms/acme"));
     for (name, path) in [
         ("token_endpoint", "/protocol/openid-connect/token"),
-        ("resource_registration_endpoint", "/authz/protection/resource_set"),
+        (
+            "resource_registration_endpoint",
+            "/authz/protection/resource_set",
+        ),
         ("permission_endpoint", "/authz/protection/permission"),
         ("policy_endpoint", "/authz/protection/uma-policy"),
     ] {
@@ -622,13 +728,17 @@ async fn the_protection_api_registers_resources() {
         .await;
     assert_eq!(again.status, 409, "{}", again.text);
     let path = format!("/resource_set/{id}");
-    let read = world.protection(&own, Method::GET, &path, Value::Null).await;
+    let read = world
+        .protection(&own, Method::GET, &path, Value::Null)
+        .await;
     assert_eq!(read.body["attributes"], json!({ "k": ["v"] }));
     assert_eq!(read.body["resource_scopes"].as_array().unwrap().len(), 2);
     let put = json!({ "name": "albums", "resource_scopes": ["view"], "owner": read.body["owner"] });
     let changed = world.protection(&own, Method::PUT, &path, put).await;
     assert_eq!(changed.status, 204, "{}", changed.text);
-    let read = world.protection(&own, Method::GET, &path, Value::Null).await;
+    let read = world
+        .protection(&own, Method::GET, &path, Value::Null)
+        .await;
     assert_eq!(read.body["name"], "albums");
 
     // A member needs the role, and then has their own.
@@ -636,7 +746,9 @@ async fn the_protection_api_registers_resources() {
     let diary = json!({ "name": "diary", "scopes": ["view"], "ownerManagedAccess": true });
     let post = |token: String, body: Value| async {
         let token = token;
-        world.protection(&token, Method::POST, "/resource_set", body).await
+        world
+            .protection(&token, Method::POST, "/resource_set", body)
+            .await
     };
     refused(
         &post(alice, diary.clone()).await,
@@ -648,19 +760,30 @@ async fn the_protection_api_registers_resources() {
     world.may_protect("bob").await;
     let alice = world.sign_in("photos", "alice").await;
     let bob = world.sign_in("photos", "bob").await;
-    for owner in [json!("bob"), json!({ "id": world.user("bob").await }), json!("photos")] {
+    for owner in [
+        json!("bob"),
+        json!({ "id": world.user("bob").await }),
+        json!("photos"),
+    ] {
         let mut for_bob = diary.clone();
         for_bob["owner"] = owner;
-        refused(&post(alice.clone(), for_bob).await, 400, "invalid_request", "whoever");
+        refused(
+            &post(alice.clone(), for_bob).await,
+            400,
+            "invalid_request",
+            "whoever",
+        );
     }
     let made = post(alice.clone(), diary).await;
     assert_eq!(made.status, 201, "{}", made.text);
     assert_eq!(made.body["owner"]["name"], "alice");
     let diary = text(&made, "_id");
-    let list = |token: String, query: &'static str| async {
+    let list = async |token: String, query: &str| {
         let token = token;
         let path = format!("/resource_set{query}");
-        world.protection(&token, Method::GET, &path, Value::Null).await
+        world
+            .protection(&token, Method::GET, &path, Value::Null)
+            .await
     };
     for (token, query, expected) in [
         (&own, "?deep=true", vec!["albums", "diary"]),
@@ -676,7 +799,10 @@ async fn the_protection_api_registers_resources() {
         assert_eq!(names, expected, "{query}");
     }
     assert_eq!(list(alice.clone(), "").await.body, json!([diary]));
-    for path in [format!("/resource_set/{diary}"), format!("/resource_set/{id}")] {
+    for path in [
+        format!("/resource_set/{diary}"),
+        format!("/resource_set/{id}"),
+    ] {
         for (method, body) in [
             (Method::GET, Value::Null),
             (Method::PUT, json!({ "name": "mine" })),
@@ -687,18 +813,30 @@ async fn the_protection_api_registers_resources() {
         }
     }
     let path = format!("/resource_set/{diary}");
-    let gone = world.protection(&alice, Method::DELETE, &path, Value::Null).await;
+    let gone = world
+        .protection(&alice, Method::DELETE, &path, Value::Null)
+        .await;
     assert_eq!(gone.status, 204, "{}", gone.text);
 
     // Not for a client that is no resource server, nor when the
     // administrator turned remote management off.
     let elsewhere = world.sign_in("app", "alice").await;
     let answer = post(elsewhere, json!({ "name": "x" })).await;
-    refused(&answer, 403, "invalid_clientId", "not registered as a resource server");
+    refused(
+        &answer,
+        403,
+        "invalid_clientId",
+        "not registered as a resource server",
+    );
     let off = json!({ "allowRemoteResourceManagement": false });
     let off = world.admin(Method::PUT, &world.server, off).await;
     assert_eq!(off.status, 204, "{}", off.text);
-    refused(&list(own, "").await, 400, "not_supported", "Remote management is disabled.");
+    refused(
+        &list(own, "").await,
+        400,
+        "not_supported",
+        "Remote management is disabled.",
+    );
     db.cleanup().await;
 }
 
@@ -718,22 +856,34 @@ async fn somebody_asks_the_owner_who_answers() {
     let own = world.own("photos").await;
     let alice = world.sign_in("photos", "alice").await;
     let bob = world.sign_in("app", "bob").await;
-    let ticket = |scopes: Value| async {
+    let ticket = async |scopes: Value| {
         let wanted = json!([{ "resource_id": diary, "resource_scopes": scopes }]);
-        let made = world.protection(&own, Method::POST, "/permission", wanted).await;
+        let made = world
+            .protection(&own, Method::POST, "/permission", wanted)
+            .await;
         assert_eq!(made.status, 201, "{}", made.text);
         text(&made, "ticket")
     };
     let asked = |query: &str| {
         let path = format!("/permission/ticket{query}");
         let (world, own) = (&world, &own);
-        async move { world.protection(own, Method::GET, &path, Value::Null).await.body }
+        async move {
+            world
+                .protection(own, Method::GET, &path, Value::Null)
+                .await
+                .body
+        }
     };
 
     // Told not to ask, nobody is asked.
     let first = ticket(json!(["view"])).await;
     let quiet = [("ticket", first.as_str()), ("submit_request", "false")];
-    refused(&world.ask(&bob, &quiet).await, 403, "access_denied", "not_authorized");
+    refused(
+        &world.ask(&bob, &quiet).await,
+        403,
+        "access_denied",
+        "not_authorized",
+    );
     assert_eq!(asked("").await, json!([]));
     for _ in 0..2 {
         let answer = world.ask(&bob, &[("ticket", &first)]).await;
@@ -761,15 +911,24 @@ async fn somebody_asks_the_owner_who_answers() {
     let grant = json!({ "id": id, "granted": true });
     let put = |token: String, body: Value| async {
         let token = token;
-        world.protection(&token, Method::PUT, "/permission/ticket", body).await
+        world
+            .protection(&token, Method::PUT, "/permission/ticket", body)
+            .await
     };
-    refused(&put(bob_too.clone(), grant.clone()).await, 403, "not_authorised", "owner");
+    refused(
+        &put(bob_too.clone(), grant.clone()).await,
+        403,
+        "not_authorised",
+        "owner",
+    );
     let seen = world
         .protection(&carol, Method::GET, "/permission/ticket", Value::Null)
         .await;
     assert_eq!(seen.body, json!([]), "none of hers");
     let path = format!("/permission/ticket/{id}");
-    let removed = world.protection(&carol, Method::DELETE, &path, Value::Null).await;
+    let removed = world
+        .protection(&carol, Method::DELETE, &path, Value::Null)
+        .await;
     refused(&removed, 403, "not_authorised", "requester");
     assert!(world.allowed(&bob, &[]).await.is_empty());
     let granted = put(alice.clone(), grant).await;
@@ -781,7 +940,10 @@ async fn somebody_asks_the_owner_who_answers() {
         world.allowed(&bob, &[("permission", "diary")]).await,
         ["diary:view"]
     );
-    assert!(world.allowed(&bob, &[("permission", "diary#edit")]).await.is_empty());
+    assert!(world
+        .allowed(&bob, &[("permission", "diary#edit")])
+        .await
+        .is_empty());
     let carols = world.sign_in("app", "carol").await;
     let by_id = [("permission", diary.as_str())];
     assert!(world.allowed(&carols, &by_id).await.is_empty());
@@ -810,13 +972,20 @@ async fn somebody_asks_the_owner_who_answers() {
         ["diary:edit,view"]
     );
     let theirs = [("audience", "photos"), ("rpt", rpt.as_str())];
-    refused(&world.ask(&carols, &theirs).await, 403, "invalid_rpt", "another");
+    refused(
+        &world.ask(&carols, &theirs).await,
+        403,
+        "invalid_rpt",
+        "another",
+    );
 
     // Taken back, it is no longer there, whatever the RPT says.
     let back = json!({ "id": id, "granted": false });
     assert_eq!(put(alice.clone(), back).await.status, 204);
     assert_eq!(world.allowed(&bob, &[]).await, ["diary:edit"]);
-    let answer = world.ask(&bob, &[("audience", "photos"), ("rpt", &rpt)]).await;
+    let answer = world
+        .ask(&bob, &[("audience", "photos"), ("rpt", &rpt)])
+        .await;
     refused(&answer, 403, "access_denied", "not_authorized");
 
     // A ticket is the resource server's: no other token is one.
@@ -825,25 +994,51 @@ async fn somebody_asks_the_owner_who_answers() {
         refused(&answer, 403, "invalid_ticket", "Ticket verification failed");
     }
     let both = [("ticket", first.as_str()), ("permission", "diary")];
-    refused(&world.ask(&bob, &both).await, 400, "invalid_request", "combined");
+    refused(
+        &world.ask(&bob, &both).await,
+        400,
+        "invalid_request",
+        "combined",
+    );
     let elsewhere = [("ticket", first.as_str()), ("audience", "app")];
-    refused(&world.ask(&bob, &elsewhere).await, 400, "invalid_request", "another");
+    refused(
+        &world.ask(&bob, &elsewhere).await,
+        400,
+        "invalid_request",
+        "another",
+    );
     let userinfo = Client::new()
-        .get(world.app.url("/realms/acme/protocol/openid-connect/userinfo"))
+        .get(
+            world
+                .app
+                .url("/realms/acme/protocol/openid-connect/userinfo"),
+        )
         .bearer_auth(&first);
     assert_eq!(send(userinfo).await.status, 401);
 
     // The owner gives one that nobody asked for.
     let post = |token: String, body: Value| async {
         let token = token;
-        world.protection(&token, Method::POST, "/permission/ticket", body).await
+        world
+            .protection(&token, Method::POST, "/permission/ticket", body)
+            .await
     };
     let give = json!({ "resource": diary, "requesterName": "carol", "scopeName": "view",
                        "granted": true });
-    refused(&post(bob_too, give.clone()).await, 403, "not_authorised", "owner");
+    refused(
+        &post(bob_too, give.clone()).await,
+        403,
+        "not_authorised",
+        "owner",
+    );
     let given = post(alice.clone(), give.clone()).await;
     assert_eq!(given.status, 200, "{}", given.text);
-    refused(&post(alice, give.clone()).await, 400, "invalid_permission", "already exists");
+    refused(
+        &post(alice, give.clone()).await,
+        400,
+        "invalid_permission",
+        "already exists",
+    );
     assert_eq!(world.allowed(&carols, &by_id).await, ["diary:view"]);
 
     // Deleted and made again under the same name, carol is somebody else.
@@ -873,12 +1068,30 @@ async fn an_owner_shares_with_a_permission_of_their_own() {
 
     for (body, why) in [
         (json!({ "name": "p" }), "must name"),
-        (json!({ "name": "p", "users": ["nobody"] }), "could not be found"),
-        (json!({ "name": "p", "users": ["bob"], "scopes": ["burn"] }), "burn"),
-        (json!({ "name": "p", "condition": "$evaluation.grant()" }), "JavaScript"),
-        (json!({ "name": "p", "users": ["bob"], "logic": "NEGATIVE" }), "NEGATIVE"),
-        (json!({ "id": diary, "name": "p", "users": ["bob"] }), "should not have an id"),
-        (json!({ "name": "p", "users": ["bob"], "owner": "bob" }), "owner"),
+        (
+            json!({ "name": "p", "users": ["nobody"] }),
+            "could not be found",
+        ),
+        (
+            json!({ "name": "p", "users": ["bob"], "scopes": ["burn"] }),
+            "burn",
+        ),
+        (
+            json!({ "name": "p", "condition": "$evaluation.grant()" }),
+            "JavaScript",
+        ),
+        (
+            json!({ "name": "p", "users": ["bob"], "logic": "NEGATIVE" }),
+            "NEGATIVE",
+        ),
+        (
+            json!({ "id": diary, "name": "p", "users": ["bob"] }),
+            "should not have an id",
+        ),
+        (
+            json!({ "name": "p", "users": ["bob"], "owner": "bob" }),
+            "owner",
+        ),
     ] {
         let answer = post(alice.clone(), body.clone()).await;
         assert_eq!(answer.status, 400, "{body}: {}", answer.text);
@@ -897,13 +1110,18 @@ async fn an_owner_shares_with_a_permission_of_their_own() {
     let id = text(&made, "id");
     assert_eq!(world.allowed(&bob, &by_id).await, ["diary:view"]);
     assert!(world.allowed(&carol, &by_id).await.is_empty());
-    assert_eq!(world.allowed(&alice, &by_id).await, ["diary:edit,view"], "hers");
+    // To its owner, too, a permission gives the scopes it is about.
+    assert_eq!(world.allowed(&alice, &by_id).await, ["diary:view"]);
 
     // Read, changed and removed by its owner only.
     let of_policy = format!("/uma-policy/{id}");
-    let answer = world.protection(&bob, Method::GET, &of_policy, Value::Null).await;
+    let answer = world
+        .protection(&bob, Method::GET, &of_policy, Value::Null)
+        .await;
     refused(&answer, 400, "invalid_request", "Only resource owner");
-    let none = world.protection(&bob, Method::GET, "/uma-policy", Value::Null).await;
+    let none = world
+        .protection(&bob, Method::GET, "/uma-policy", Value::Null)
+        .await;
     assert_eq!(none.body, json!([]));
     let mut wider = world
         .protection(&alice, Method::GET, &of_policy, Value::Null)
@@ -917,15 +1135,17 @@ async fn an_owner_shares_with_a_permission_of_their_own() {
     assert_eq!(answer.status, 201, "{}", answer.text);
     for query in ["?resource=diary&name=BOB&scope=view", ""] {
         let path = format!("/uma-policy{query}");
-        let found = world.protection(&alice, Method::GET, &path, Value::Null).await;
+        let found = world
+            .protection(&alice, Method::GET, &path, Value::Null)
+            .await;
         assert_eq!(found.body[0]["users"], json!(["bob", "carol"]), "{query}");
     }
     assert_eq!(world.allowed(&carol, &by_id).await, ["diary:view"]);
 
-    // The administrator sees it, and neither writes nor exports one.
+    // It is the owner's: the admin API neither shows, writes nor exports one.
     let seen = format!("{}/permission/{id}", world.server);
     let seen = world.admin(Method::GET, &seen, Value::Null).await;
-    assert_eq!(seen.body["name"], "to bob", "{}", seen.text);
+    assert_eq!(seen.status, 404, "{}", seen.text);
     let settings = format!("{}/settings", world.server);
     let exported = world.admin(Method::GET, &settings, Value::Null).await;
     assert_eq!(exported.body["policies"], json!([]), "{}", exported.text);
@@ -951,9 +1171,12 @@ async fn an_owner_shares_with_a_permission_of_their_own() {
 
     // Her resource, no longer hers to share: what she gave ends.
     assert_eq!(world.allowed(&carol, &by_id).await, ["diary:view"]);
-    let closed = json!({ "name": "diary", "scopes": ["view", "edit"], "ownerManagedAccess": false });
+    let closed =
+        json!({ "name": "diary", "scopes": ["view", "edit"], "ownerManagedAccess": false });
     let of_diary = format!("/resource_set/{diary}");
-    let answer = world.protection(&alice, Method::PUT, &of_diary, closed).await;
+    let answer = world
+        .protection(&alice, Method::PUT, &of_diary, closed)
+        .await;
     assert_eq!(answer.status, 204, "{}", answer.text);
     assert!(world.allowed(&carol, &by_id).await.is_empty());
     db.cleanup().await;

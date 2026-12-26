@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::Utc;
 use hekatekey_identity::authorization_services::evaluate::Caller;
-use hekatekey_identity::authorization_services::uma::{shared, TicketQuery};
+use hekatekey_identity::authorization_services::uma::{shared, ShareQuery, TicketQuery};
+use hekatekey_identity::authorization_services::MAX_SHARES;
 use hekatekey_identity::keycloak_storage::RoleHolder;
 use hekatekey_identity::token::{AccessTokenClaims, TokenSubjectKind};
 
@@ -51,8 +52,7 @@ impl Identity {
 }
 
 impl Server {
-    /// The resource server with as much of the realm as its policies speak
-    /// of; `None`: `client` is none.
+    /// The resource server alone; `None`: `client` is none.
     async fn deciding(
         state: &HekatekeyState,
         realm: &crate::keycloak::Realm,
@@ -62,29 +62,14 @@ impl Server {
         let Some(settings) = settings_at(state, &client, moment).await? else {
             return Ok(None);
         };
-        let names = |found: fn(&Target) -> bool| {
-            (settings.policies.iter())
-                .flat_map(|policy| &policy.references)
-                .any(|reference| reference.target.as_ref().is_some_and(found))
-        };
         let realm = Realm {
             org_id: realm.org_id,
             name: realm.name.clone(),
         };
-        let mut directory = Directory {
+        let directory = Directory {
             clients: vec![named_client(state, &realm, &client.client_id).await?],
             ..Directory::default()
         };
-        if names(|target| matches!(target, Target::Role(_) | Target::MembershipRole(_))) {
-            let ids = ClientIds::load(state, &realm).await?;
-            directory.roles = roles(&realm, &ids, all_stored(state, realm.org_id).await?);
-        }
-        if names(|target| matches!(target, Target::Group(_))) {
-            directory.groups = groups(state, &realm).await?;
-        }
-        if names(|target| matches!(target, Target::ClientScope(_))) {
-            directory.client_scopes = client_scopes(state, &realm).await?;
-        }
         Ok(Some(Server {
             realm,
             client,
@@ -94,23 +79,61 @@ impl Server {
         }))
     }
 
-    /// Count the tickets granted on these resources among the policies.
+    /// As much of the realm as the policies speak of.
+    async fn learn(&mut self, state: &HekatekeyState) -> KcResult<()> {
+        let (settings, realm) = (&self.settings, &self.realm);
+        let names = |found: fn(&Target) -> bool| {
+            (settings.policies.iter())
+                .flat_map(|policy| &policy.references)
+                .any(|reference| reference.target.as_ref().is_some_and(found))
+        };
+        let directory = &mut self.directory;
+        if names(|target| matches!(target, Target::Role(_) | Target::MembershipRole(_))) {
+            let ids = ClientIds::load(state, realm).await?;
+            directory.roles = roles(realm, &ids, all_stored(state, realm.org_id).await?);
+        }
+        if names(|target| matches!(target, Target::Group(_))) {
+            directory.groups = groups(state, realm).await?;
+        }
+        if names(|target| matches!(target, Target::ClientScope(_))) {
+            directory.client_scopes = client_scopes(state, realm).await?;
+        }
+        Ok(())
+    }
+
+    /// Count what the owners of these resources share among the policies, to
+    /// ask what `requester` has of it.
     pub(super) async fn share(
         &mut self,
         state: &HekatekeyState,
         resources: Vec<Uuid>,
+        requester: Option<Uuid>,
     ) -> KcResult<()> {
         if resources.is_empty() {
             return Ok(());
         }
+        let client = &self.client.client_id;
+        let query = ShareQuery {
+            resources: Some(resources.clone()),
+            max: Some(MAX_SHARES as i64 + 1),
+            ..ShareQuery::default()
+        };
+        let mut given = (store(state)?.shares(client, &query).await)
+            .map_err(db("reading what owners share"))?;
         let query = TicketQuery {
             resources: Some(resources),
             granted: Some(true),
+            apart: Some(requester.unwrap_or_default()),
+            max: Some(MAX_SHARES as i64 + 1),
             ..TicketQuery::default()
         };
-        let tickets = (store(state)?.tickets(&self.client.client_id, &query).await)
+        let tickets = (store(state)?.tickets(client, &query).await)
             .map_err(db("reading permission tickets"))?;
-        self.settings.policies.extend(shared(&tickets));
+        if given.len() > MAX_SHARES || tickets.len() > MAX_SHARES {
+            return Err(evaluation::too_much(TooMuch));
+        }
+        given.extend(shared(&tickets));
+        self.settings.policies.extend(given);
         Ok(())
     }
 
@@ -123,10 +146,14 @@ impl Server {
         let query = TicketQuery {
             requester: Some(requester),
             granted: Some(true),
+            max: Some(MAX_SHARES as i64 + 1),
             ..TicketQuery::default()
         };
         let tickets = (store(state)?.tickets(&self.client.client_id, &query).await)
             .map_err(db("reading permission tickets"))?;
+        if tickets.len() > MAX_SHARES {
+            return Err(evaluation::too_much(TooMuch));
+        }
         let mut given: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
         for ticket in tickets {
             given
