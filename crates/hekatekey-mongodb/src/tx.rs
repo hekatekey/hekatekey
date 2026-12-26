@@ -10,6 +10,7 @@
 
 use std::time::Duration;
 
+use futures_util::TryStreamExt;
 use hekatekey_core::Error;
 use mongodb::bson::{doc, Bson, Document};
 use mongodb::error::{TRANSIENT_TRANSACTION_ERROR, UNKNOWN_TRANSACTION_COMMIT_RESULT};
@@ -105,16 +106,69 @@ impl Tx {
             .map(|_| ())
     }
 
+    /// One document with `filter`.
+    pub(crate) async fn find(
+        &mut self,
+        collection: &str,
+        filter: Document,
+    ) -> Result<Option<Document>, TxError> {
+        let documents = self.db.collection::<Document>(collection);
+        Ok(documents
+            .find_one(filter)
+            .session(&mut self.session)
+            .await?)
+    }
+
+    /// Every document with `filter`.
+    pub(crate) async fn list(
+        &mut self,
+        collection: &str,
+        filter: Document,
+    ) -> Result<Vec<Document>, TxError> {
+        let documents = self.db.collection::<Document>(collection);
+        let mut found = documents.find(filter).session(&mut self.session).await?;
+        let found = found.stream(&mut self.session).try_collect().await?;
+        Ok(found)
+    }
+
+    pub(crate) async fn count(
+        &mut self,
+        collection: &str,
+        filter: Document,
+    ) -> Result<u64, TxError> {
+        let documents = self.db.collection::<Document>(collection);
+        let counted = documents.count_documents(filter);
+        Ok(counted.session(&mut self.session).await?)
+    }
+
+    /// Update the document `id`. Returns whether it exists.
+    pub(crate) async fn update(
+        &mut self,
+        collection: &str,
+        id: impl Into<Bson>,
+        update: Document,
+    ) -> Result<bool, TxError> {
+        let documents = self.db.collection::<Document>(collection);
+        let updated = documents.update_one(doc! { "_id": id.into() }, update);
+        Ok(updated.session(&mut self.session).await?.matched_count == 1)
+    }
+
+    /// Delete every document with `filter`. Returns how many there were.
+    pub(crate) async fn delete(
+        &mut self,
+        collection: &str,
+        filter: Document,
+    ) -> Result<u64, TxError> {
+        let documents = self.db.collection::<Document>(collection);
+        let deleted = documents.delete_many(filter);
+        Ok(deleted.session(&mut self.session).await?.deleted_count)
+    }
+
     /// Increment `rev` of the document `id`, so that of two transactions that
     /// do this only one commits. Returns whether the document exists.
     pub async fn touch(&mut self, collection: &str, id: impl Into<Bson>) -> Result<bool, TxError> {
-        let updated = self
-            .db
-            .collection::<Document>(collection)
-            .update_one(doc! { "_id": id.into() }, doc! { "$inc": { "rev": 1_i64 } })
-            .session(&mut self.session)
-            .await?;
-        Ok(updated.matched_count == 1)
+        let touched = doc! { "$inc": { "rev": 1_i64 } };
+        self.update(collection, id, touched).await
     }
 
     /// As [`Self::touch`], on a document that stands for `name` and is created

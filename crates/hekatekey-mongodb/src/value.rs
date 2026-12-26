@@ -1,0 +1,104 @@
+//! Between documents and the types of the identity crate.
+
+use chrono::{DateTime, Utc};
+use hekatekey_core::Error;
+use mongodb::bson::spec::BinarySubtype;
+use mongodb::bson::{Binary, Bson, Document};
+use uuid::Uuid;
+
+use crate::db::micros;
+
+pub(crate) fn uuid(id: Uuid) -> Bson {
+    Bson::Binary(Binary {
+        subtype: BinarySubtype::Uuid,
+        bytes: id.as_bytes().to_vec(),
+    })
+}
+
+pub(crate) fn uuids(ids: impl IntoIterator<Item = Uuid>) -> Vec<Bson> {
+    ids.into_iter().map(uuid).collect()
+}
+
+/// Reading a stored document. A field of another type is an error, never a
+/// default.
+pub(crate) trait Fields {
+    fn field(&self, name: &str) -> Option<&Bson>;
+
+    fn opt<T>(
+        &self,
+        name: &str,
+        read: impl FnOnce(&Bson) -> Option<T>,
+    ) -> Result<Option<T>, Error> {
+        match self.field(name) {
+            None | Some(Bson::Null) => Ok(None),
+            Some(value) => read(value).map(Some).ok_or_else(|| invalid(name)),
+        }
+    }
+
+    fn opt_uuid(&self, name: &str) -> Result<Option<Uuid>, Error> {
+        self.opt(name, as_uuid)
+    }
+
+    fn uuid(&self, name: &str) -> Result<Uuid, Error> {
+        self.opt_uuid(name)?.ok_or_else(|| invalid(name))
+    }
+
+    fn opt_text(&self, name: &str) -> Result<Option<String>, Error> {
+        self.opt(name, |value| value.as_str().map(str::to_string))
+    }
+
+    fn text(&self, name: &str) -> Result<String, Error> {
+        self.opt_text(name)?.ok_or_else(|| invalid(name))
+    }
+
+    fn opt_at(&self, name: &str) -> Result<Option<DateTime<Utc>>, Error> {
+        self.opt(name, |value| {
+            value.as_i64().and_then(DateTime::from_timestamp_micros)
+        })
+    }
+
+    fn at(&self, name: &str) -> Result<DateTime<Utc>, Error> {
+        self.opt_at(name)?.ok_or_else(|| invalid(name))
+    }
+
+    fn count(&self, name: &str) -> Result<u32, Error> {
+        self.opt(name, |value| {
+            value.as_i64().and_then(|count| u32::try_from(count).ok())
+        })?
+        .ok_or_else(|| invalid(name))
+    }
+
+    fn flag(&self, name: &str) -> Result<bool, Error> {
+        self.opt(name, Bson::as_bool)?.ok_or_else(|| invalid(name))
+    }
+}
+
+impl Fields for Document {
+    fn field(&self, name: &str) -> Option<&Bson> {
+        self.get(name)
+    }
+}
+
+pub(crate) fn as_uuid(value: &Bson) -> Option<Uuid> {
+    match value {
+        Bson::Binary(Binary {
+            subtype: BinarySubtype::Uuid,
+            bytes,
+        }) => Uuid::from_slice(bytes).ok(),
+        _ => None,
+    }
+}
+
+fn invalid(name: &str) -> Error {
+    Error::Database(format!("a stored document has no valid {name:?}"))
+}
+
+/// Now, as a document can store it.
+pub(crate) fn now() -> DateTime<Utc> {
+    stored(Utc::now())
+}
+
+/// `at` without what a document would lose.
+pub(crate) fn stored(at: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp_micros(micros(at)).unwrap_or(at)
+}

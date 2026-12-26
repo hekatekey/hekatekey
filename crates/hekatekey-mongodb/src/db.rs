@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use futures_util::TryStreamExt;
 use hekatekey_core::Error;
 use mongodb::bson::{doc, Bson, Document};
 use mongodb::error::{ErrorKind, WriteFailure};
@@ -67,6 +68,21 @@ impl Db {
     ) -> Result<Option<Document>, Error> {
         self.collection(collection)
             .find_one(filter)
+            .await
+            .map_err(db_error)
+    }
+
+    /// Every document with `filter`, as [`Self::read`] reads one.
+    pub(crate) async fn list(
+        &self,
+        collection: &str,
+        filter: Document,
+    ) -> Result<Vec<Document>, Error> {
+        self.collection(collection)
+            .find(filter)
+            .await
+            .map_err(db_error)?
+            .try_collect()
             .await
             .map_err(db_error)
     }
