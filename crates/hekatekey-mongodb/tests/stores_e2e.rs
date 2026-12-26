@@ -549,7 +549,7 @@ async fn reads_that_authorize_are_linearizable() {
     w.agent(org, ada, "client").await.unwrap();
     let keys = MongoClientStore::new(w.test.db.clone());
     let key = keys.create_client(org, "svc", "hash", ScopeSet::empty());
-    let key = key.await.unwrap().client_id;
+    let api_key = key.await.unwrap().client_id;
     w.test.sent.lock().unwrap().clear();
 
     w.credentials.get_password_hash(ada).await.unwrap();
@@ -569,7 +569,7 @@ async fn reads_that_authorize_are_linearizable() {
     let key = LockoutKey::deployment(ada);
     w.lockouts.get_lockout_state(key).await.unwrap();
     assert!(w.groups.get_group(org, ada).await.is_err());
-    keys.get_client_secret_hash(org, key).await.unwrap();
+    keys.get_client_secret_hash(org, api_key).await.unwrap();
     assert!(w.clients.get("client").await.unwrap().is_some());
     let client = w.clients.get_with_secret_hash("client").await;
     assert!(client.unwrap().is_some());
