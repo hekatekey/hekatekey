@@ -514,6 +514,53 @@ async fn a_reset_link_is_for_the_password_it_was_asked_for() {
     ann.world.done().await;
 }
 
+/// Whoever changes it. Of an import and of a directory, their own tests say it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_link_is_for_the_address_it_was_mailed_to() {
+    let Some(ann) = ann("unfinished_reset_address").await else {
+        return;
+    };
+    let world = &ann.world;
+    let session = send(ann.api.post(world.app.url("/auth/token"))).await;
+    let own = bearer(session.body["access_token"].as_str().unwrap());
+    let org = &world.owner.org;
+    let idp = mint(&world.app, &world.owner.api, org, json!({ "name": "idp" })).await;
+    let scim = bearer(idp["token"].as_str().unwrap());
+    for by in ["the user", "an administrator", "provisioning"] {
+        let link = ann.link().await;
+        for email in ["ann@other.example", EMAIL] {
+            let done = match by {
+                "the user" => {
+                    let profile = json!({ "email": email, "firstName": "A", "lastName": "B" });
+                    let account = own.post(world.app.url("/realms/acme/account"));
+                    send(account.json(&profile)).await
+                }
+                "an administrator" => {
+                    let path = format!("/users/{}", ann.id);
+                    let body = json!({ "email": email });
+                    world.admin(Method::PUT, &path, body).await
+                }
+                _ => {
+                    let url = world.app.url(&format!("/scim/v2/{org}/Users/{}", ann.id));
+                    let body = json!({
+                        "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                        "Operations": [{
+                            "op": "replace", "path": "emails",
+                            "value": [{ "value": email, "primary": true }],
+                        }],
+                    });
+                    send(scim.patch(url).json(&body)).await
+                }
+            };
+            assert!(done.status < 300, "{by}: {}", done.text);
+        }
+        // Also when the address is the first one again.
+        assert_eq!(ann.reset(&link, NEW).await, 400, "{by}");
+    }
+    assert_eq!(ann.reset(&ann.link().await, NEW).await, 204);
+    ann.world.done().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sign_in_older_than_the_realm_accepts_is_not_finished() {
     let Some(ann) = ann("unfinished_not_before").await else {

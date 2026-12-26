@@ -661,7 +661,10 @@ async fn jwt_bearer(
         .min(limits.max);
     let ended = || OAuthError::invalid_grant("the user was signed out meanwhile");
     let evidence = Evidence::since(state, user_id, began_at).await;
-    let evidence = evidence.map_err(|_| ended())?;
+    let evidence = evidence.map_err(|e| match e.status() {
+        StatusCode::FORBIDDEN => ended(),
+        _ => OAuthError::server("reading the account", e.message()),
+    })?;
     let session = state.sessions.create_session(NewSession {
         // Nobody holds the token: this session has no browser.
         session_id: SessionToken::generate().session_id(),

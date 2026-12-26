@@ -920,8 +920,12 @@ async fn sign_in_again(state: &HekatekeyState, flow: &mut Flow) -> Result<(), Re
         return Ok(());
     };
     if let Some(session_id) = interaction.state.session_id {
-        let ended = state.sessions.revoke_session(session_id).await;
-        ended.map_err(|e| crate::internal_error("ending a session", e))?;
+        match state.sessions.revoke_session(session_id).await {
+            Err(e) if !e.is_not_found() => {
+                return Err(crate::internal_error("ending a session", e).into())
+            }
+            _ => {}
+        }
     }
     interaction.state.forget_sign_in();
     interaction.state.signs_in_again = true;

@@ -2343,6 +2343,14 @@ async fn a_new_password_in_the_directory_ends_the_sign_ins_in_progress() {
     assert!(page.has("input[name=password]"), "{}", page.body);
     assert_eq!(world.use_reset(&link, SECRET).await.status, 400);
 
+    // Nor is a link good once the directory has another address.
+    let link = world.reset_token("ana").await;
+    for mail in ["ana@other.example", "ana@directory.example"] {
+        world.ldap.set(&dn("ana"), "mail", &[mail]);
+        world.full_sync(&directory).await;
+    }
+    assert_eq!(world.use_reset(&link, SECRET).await.status, 400);
+
     // Whoever the directory no longer has was signed out, and comes back as
     // somebody who signs in again.
     let page = browser.login(&page, "ana", NEW).await.page();

@@ -23,11 +23,12 @@ use hekatekey_identity::keycloak_import::{
 };
 use hekatekey_identity::oauth_client::{RegistrationPolicy, GRANT_PASSWORD};
 use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::scim::store::{AccountEmail, UserWrite};
 use hekatekey_postgres::keycloak_import::import;
 use hekatekey_postgres::keycloak_store::{hekatekey_client_id, role_claims};
-use hekatekey_postgres::{PgCredentialStore, PgOrganizationStore};
+use hekatekey_postgres::{PgCredentialStore, PgOrganizationStore, PgPasswordResetStore};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use uuid::Uuid;
@@ -881,7 +882,24 @@ async fn a_re_import_never_removes_an_email() {
         .any(|f| f.subject == "user:alice" && f.message.contains("keeps the one it has")));
     let orgs = PgOrganizationStore::new(pool.clone());
     let kept = orgs.get_user_by_email("alice@acme.example.test").await;
-    assert!(kept.is_ok());
+    let alice = kept.unwrap().user_id;
+
+    // Another one ends the reset links mailed to the first.
+    let resets = PgPasswordResetStore::new(pool.clone());
+    let hour = chrono::Duration::hours(1);
+    let link = resets.create_password_reset(alice, "alice@acme.example.test", "hash", hour);
+    let link = link.await.unwrap();
+    let export = String::from_utf8(FIXTURE.to_vec()).unwrap();
+    let export = export.replace("alice@acme.example.test", "alice@new.example.test");
+    let parsed = parse_realm_export(export.as_bytes()).unwrap();
+    let plan = plan_import(&parsed, &options(), &mut || "s".to_string());
+    import(&pool, &plan, &policy, &run).await.unwrap();
+    let moved = orgs.get_user(alice).await.unwrap().email;
+    assert_eq!(moved.as_deref(), Some("alice@new.example.test"));
+    assert!(!resets
+        .mark_password_reset_used(link.reset_id)
+        .await
+        .unwrap());
     db.cleanup().await;
 }
 
