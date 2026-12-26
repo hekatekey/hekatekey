@@ -1296,6 +1296,13 @@ async fn applications_read_the_tokens_a_provider_issued() {
         }
     }
 
+    // A token that is not good is no application's.
+    let forged = format!("{}.AAAA", token.rsplit_once('.').unwrap().0);
+    let request = bearer(&forged).get(net.world.app.url(TOKEN));
+    let refused = send(request.header("origin", "https://app.example.test")).await;
+    assert_eq!(refused.status, 401);
+    assert_eq!(refused.header("access-control-allow-origin"), None);
+
     // Without the role, or without a token, there is nothing.
     let owner = net
         .world
