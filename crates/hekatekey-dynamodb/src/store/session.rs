@@ -101,27 +101,29 @@ pub(crate) fn resolve(
 
 /// End the sign-ins in progress `at` has the mark of, part of a transaction,
 /// but for the session `keep` ([`SessionStore::end_sign_ins`]). Returns the
-/// index of the mark's action, whose condition is that the item exists.
+/// index of the mark's action, whose condition is that the item exists, and
+/// the first instant after it.
 pub(super) async fn end_sign_ins(
     table: &Table,
     tx: &mut Tx,
     user_id: Uuid,
     at: Key,
     keep: Option<Uuid>,
-) -> Result<usize, Error> {
+) -> Result<(usize, DateTime<Utc>), Error> {
     let mark = table.get(at.clone()).await?;
     let seen = mark
         .map(|item| item.opt_time("sign_ins_since"))
         .transpose()?;
     let ended_at = after(now(), seen.flatten());
+    let next = after(ended_at, Some(ended_at));
     let ended = Expr::new("SET sign_ins_since = :now").value(":now", ended_at);
     let index = tx.update(table, at, ended, Some(Expr::exists()));
     let Some(session_id) = keep else {
-        return Ok(index);
+        return Ok((index, next));
     };
     let session = load(table, &[session_id]).await?.pop();
     let Some(session) = session.filter(|s| s.user_id == user_id && s.revoked_at.is_none()) else {
-        return Ok(index);
+        return Ok((index, next));
     };
     let keys = [
         member_key(session.org_id, user_id),
@@ -134,13 +136,12 @@ pub(super) async fn end_sign_ins(
         .sign_ins_since
         .is_none_or(|since| session.proved_at > since)
     {
-        let proves =
-            Expr::new("SET proved_at = :after").value(":after", after(now(), Some(ended_at)));
+        let proves = Expr::new("SET proved_at = :next").value(":next", next);
         let unchanged = Expr::new("proved_at = :seen AND attribute_not_exists(revoked_at)")
             .value(":seen", session.proved_at);
         tx.update(table, session_key(session_id), proves, Some(unchanged));
     }
-    Ok(index)
+    Ok((index, next))
 }
 
 /// `item`'s mark is still the one read.
@@ -437,17 +438,18 @@ impl SessionStore for DynamoSessionStore {
         user_id: Uuid,
         org_id: Option<Uuid>,
         keep: Option<Uuid>,
-    ) -> Result<(), Error> {
+    ) -> Result<DateTime<Utc>, Error> {
         let key = match org_id {
             Some(org_id) => member_key(org_id, user_id),
             None => user_key(user_id),
         };
         for attempt in 0..MAX_RACES {
             let mut tx = Tx::new();
-            let known = end_sign_ins(&self.table, &mut tx, user_id, key.clone(), keep).await?;
+            let ended = end_sign_ins(&self.table, &mut tx, user_id, key.clone(), keep).await?;
+            let (known, next) = ended;
             match self.table.commit(tx).await {
-                Ok(()) => return Ok(()),
-                Err(e) if e.failed_at(known) => return Ok(()),
+                Ok(()) => return Ok(next),
+                Err(e) if e.failed_at(known) => return Ok(next),
                 // The session to keep changed meanwhile.
                 Err(TxError::Condition(_)) => backoff(attempt).await,
                 Err(e) => return Err(e.unexpected("end sign-ins")),

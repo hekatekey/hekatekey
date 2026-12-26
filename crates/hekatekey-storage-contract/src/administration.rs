@@ -239,16 +239,14 @@ pub async fn sign_ins_in_progress_end_where_the_event_was(stores: &Stores) {
                     .await
                     .unwrap();
             }
-            "ended everywhere" => stores
-                .sessions
-                .end_sign_ins(user, None, None)
-                .await
-                .unwrap(),
-            "ended here" => stores
-                .sessions
-                .end_sign_ins(user, Some(here), None)
-                .await
-                .unwrap(),
+            "ended everywhere" => {
+                let next = stores.sessions.end_sign_ins(user, None, None).await;
+                assert!(!state(user, here).await.has_ended(next.unwrap()));
+            }
+            "ended here" => {
+                let next = stores.sessions.end_sign_ins(user, Some(here), None).await;
+                assert!(!state(user, here).await.has_ended(next.unwrap()));
+            }
             "signed out here" => {
                 admin
                     .revoke_sessions_for_user_in_org(here, user)

@@ -130,12 +130,9 @@ impl Evidence {
         }
     }
 
-    /// From now on: its own user ended the others.
-    pub(crate) async fn renewed(self, state: &HekatekeyState) -> Result<Self, ApiError> {
-        Ok(Self {
-            began_at: begin(state).await?,
-            ..self
-        })
+    /// Counting from `began_at`, when its own user ended the others.
+    pub(crate) fn since_own(self, began_at: DateTime<Utc>) -> Self {
+        Self { began_at, ..self }
     }
 
     /// Whether the sign-in may go on, in `org_id` once it is known.

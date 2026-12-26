@@ -91,11 +91,12 @@ pub(crate) const SIGN_INS_SINCE: &str = "GREATEST( \
      (SELECT sign_ins_since FROM hekatekey_organizations WHERE org_id = $1))";
 
 /// End the sign-ins in progress of an account, but for the session `keep`.
+/// Returns the first instant after that.
 pub(crate) async fn end_sign_ins(
     conn: &mut PgConnection,
     user_id: Uuid,
     keep: Option<Uuid>,
-) -> Result<(), sqlx::Error> {
+) -> Result<DateTime<Utc>, sqlx::Error> {
     // Before anything else of this event: a session that is being created
     // has read these rows, or waits for them.
     let known: Option<Uuid> = sqlx::query_scalar(
@@ -105,7 +106,7 @@ pub(crate) async fn end_sign_ins(
     .fetch_optional(&mut *conn)
     .await?;
     if known.is_none() {
-        return Ok(());
+        return Ok(Utc::now());
     }
     let keep = still_proves(conn, user_id, keep).await?;
     let ended_at = sqlx::query_scalar(
@@ -154,16 +155,17 @@ async fn proves_after(
     conn: &mut PgConnection,
     session_id: Option<Uuid>,
     ended_at: DateTime<Utc>,
-) -> Result<(), sqlx::Error> {
+) -> Result<DateTime<Utc>, sqlx::Error> {
+    let next = ended_at + Duration::microseconds(1);
     let Some(session_id) = session_id else {
-        return Ok(());
+        return Ok(next);
     };
     sqlx::query("UPDATE hekatekey_sessions SET proved_at = $2 WHERE session_id = $1")
         .bind(session_id)
-        .bind(ended_at + Duration::microseconds(1))
+        .bind(next)
         .execute(conn)
         .await
-        .map(|_| ())
+        .map(|_| next)
 }
 
 /// [`end_sign_ins`] in one organization.
@@ -172,7 +174,7 @@ pub(crate) async fn end_member_sign_ins(
     org_id: Uuid,
     user_id: Uuid,
     keep: Option<Uuid>,
-) -> Result<(), sqlx::Error> {
+) -> Result<DateTime<Utc>, sqlx::Error> {
     sqlx::query(
         "SELECT 1 FROM hekatekey_memberships WHERE org_id = $1 AND user_id = $2 \
          FOR NO KEY UPDATE",
@@ -192,7 +194,7 @@ pub(crate) async fn end_member_sign_ins(
     .await?;
     match ended_at {
         Some(ended_at) => proves_after(conn, keep, ended_at).await,
-        None => Ok(()),
+        None => Ok(Utc::now()),
     }
 }
 
@@ -350,14 +352,15 @@ impl SessionStore for PgSessionStore {
         user_id: Uuid,
         org_id: Option<Uuid>,
         keep: Option<Uuid>,
-    ) -> Result<(), Error> {
+    ) -> Result<DateTime<Utc>, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let ended = match org_id {
             Some(org_id) => end_member_sign_ins(&mut tx, org_id, user_id, keep).await,
             None => end_sign_ins(&mut tx, user_id, keep).await,
         };
-        ended.map_err(db_err)?;
-        tx.commit().await.map_err(db_err)
+        let next = ended.map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(next)
     }
 
     #[tracing::instrument(skip(self), fields(%user_id))]

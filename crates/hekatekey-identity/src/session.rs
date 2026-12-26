@@ -379,12 +379,15 @@ pub trait SessionStore: Send + Sync {
     /// no longer prove enough for another one, except `keep`, in the same
     /// step: the one from which its user asks for it. It is not kept if it
     /// was over, or proved no more, already.
+    ///
+    /// Returns the first instant after the event, by the storage's clock: from
+    /// it counts the sign-in in progress of whoever asked, if it goes on.
     async fn end_sign_ins(
         &self,
         user_id: Uuid,
         org_id: Option<Uuid>,
         keep: Option<Uuid>,
-    ) -> Result<(), Error>;
+    ) -> Result<DateTime<Utc>, Error>;
 
     /// Every session belonging to `user_id` that is open
     /// ([`SessionLife::is_open`]), newest first, evaluated against the

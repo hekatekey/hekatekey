@@ -190,7 +190,7 @@ impl MfaStore for DynamoMfaStore {
             tx.delete(&self.table, mfa_key(user_id), None);
             tx.delete(&self.table, codes_key(user_id), None);
             let key = user_key(user_id);
-            let user = end_sign_ins(&self.table, &mut tx, user_id, key, keep).await?;
+            let (user, _) = end_sign_ins(&self.table, &mut tx, user_id, key, keep).await?;
             match self.table.commit(tx).await {
                 Ok(()) => return Ok(()),
                 // Nobody has a factor without an account.
