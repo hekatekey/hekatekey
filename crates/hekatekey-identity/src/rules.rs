@@ -1,12 +1,13 @@
 //! Pure organization business rules — zero I/O, zero storage. Every guard
-//! here takes whatever numbers/state it needs as plain arguments (in
-//! particular `active_owner_count`) rather than reaching into a store
-//! itself: the CALLER (an [`OrganizationStore`](crate::org_store::OrganizationStore)
-//! implementation, or a host's service layer sitting in front of one)
-//! computes that count from storage, and these functions only ever compare
-//! it. That split keeps the actual business rule (the "last active owner"
-//! invariant, invite lifecycle rules, ownership transfer preconditions)
-//! testable with plain values and independent of any particular backend.
+//! here takes the state it needs as plain arguments rather than reaching
+//! into a store itself. That split keeps the actual business rule (the
+//! last-owner rule, invite lifecycle rules, ownership transfer
+//! preconditions) testable with plain values and independent of any
+//! particular backend.
+//!
+//! The last-owner rule ([`validate_owner_loss`]) is the storage's to apply,
+//! in the write that ends or lowers an ownership: a caller that read the
+//! owners first could not know who else was leaving.
 //!
 //! **This is validation, not authorization.** [`OrgRuleViolation`] is a
 //! 400-shaped "this request is internally inconsistent" error (you can't
@@ -15,7 +16,9 @@
 //! decision, which is [`Role::can_manage`](crate::role::Role::can_manage)
 //! (or a host's own authorization layer) deciding whether the ACTOR may
 //! attempt the action at all. A caller typically checks both: authorize
-//! the actor first, then run the relevant guard here before writing.
+//! the actor first, then the relevant guard here holds.
+
+use uuid::Uuid;
 
 use crate::role::{MemberStatus, Role};
 
@@ -47,12 +50,42 @@ pub enum OrgRuleViolation {
     /// their invite — never to a still-`Pending` one.
     #[error("ownership can only be transferred to an active member")]
     TargetNotActiveMember,
+    /// The new owner could not act: their membership is suspended or their
+    /// account is disabled.
+    #[error("ownership cannot be transferred to a suspended member or a disabled account")]
+    TargetCannotAct,
+    /// The owner named themselves as the new owner.
+    #[error("ownership cannot be transferred to the owner who gives it")]
+    TransferToSelf,
+}
+
+/// The field of a violation's [`hekatekey_core::Error::Validation`].
+const FIELD: &str = "organization";
+
+impl OrgRuleViolation {
+    /// The violation a store refused a change with, if that is why it did.
+    pub fn of(error: &hekatekey_core::Error) -> Option<Self> {
+        let hekatekey_core::Error::Validation { field, message } = error else {
+            return None;
+        };
+        [
+            Self::LastActiveOwner,
+            Self::LastActiveOwnerCannotLeave,
+            Self::InviteAlreadyAccepted,
+            Self::OnlyOwnerCanTransferOwnership,
+            Self::TargetNotActiveMember,
+            Self::TargetCannotAct,
+            Self::TransferToSelf,
+        ]
+        .into_iter()
+        .find(|violation| field == FIELD && *message == violation.to_string())
+    }
 }
 
 impl From<OrgRuleViolation> for hekatekey_core::Error {
     fn from(violation: OrgRuleViolation) -> Self {
         hekatekey_core::Error::Validation {
-            field: "organization".to_string(),
+            field: FIELD.to_string(),
             message: violation.to_string(),
         }
     }
@@ -72,71 +105,61 @@ pub fn can_delete_org(actor_role: Role) -> bool {
     actor_role.can_delete_org()
 }
 
-/// Guard for removing a member. Fails only when the target IS the
-/// organization's sole active owner — removing anyone else (including a
-/// `Pending` invitee at any role, or an `Active` owner when at least one
-/// OTHER active owner exists) is fine as far as this rule is concerned.
-///
-/// `active_owner_count` is the count the CALLER computed from storage
-/// (typically [`OrganizationStore::count_active_owners`](crate::org_store::OrganizationStore::count_active_owners))
-/// — this function only compares it, it never queries anything itself.
-pub fn validate_member_removal(
-    target_role: Role,
-    target_status: MemberStatus,
-    active_owner_count: u32,
-) -> Result<(), OrgRuleViolation> {
-    if target_role == Role::Owner
-        && target_status == MemberStatus::Active
-        && active_owner_count <= 1
-    {
-        return Err(OrgRuleViolation::LastActiveOwner);
-    }
-    Ok(())
+/// What the last-owner rule looks at in a membership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemberStanding {
+    pub role: Role,
+    pub status: MemberStatus,
+    /// The membership is suspended.
+    pub suspended: bool,
+    /// The account is disabled in the whole deployment.
+    pub disabled: bool,
 }
 
-/// Guard for changing a member's role. Fails only when demoting the
-/// organization's sole active owner away from `Owner` — promoting anyone,
-/// or changing the role of anyone who isn't currently the last active
-/// owner, is fine.
-pub fn validate_role_change(
-    target_role: Role,
-    target_status: MemberStatus,
-    new_role: Role,
-    active_owner_count: u32,
-) -> Result<(), OrgRuleViolation> {
-    if target_role == Role::Owner
-        && target_status == MemberStatus::Active
-        && new_role != Role::Owner
-        && active_owner_count <= 1
-    {
-        return Err(OrgRuleViolation::LastActiveOwner);
+impl MemberStanding {
+    /// An owner who accepted, able to act or not.
+    pub fn is_active_owner(&self) -> bool {
+        self.role == Role::Owner && self.status == MemberStatus::Active
     }
-    Ok(())
+
+    /// An owner who can act: active, not suspended, account not disabled.
+    pub fn is_usable_owner(&self) -> bool {
+        self.is_active_owner() && !self.suspended && !self.disabled
+    }
+
+    /// Whether becoming `next` ends or lowers what the membership gives an
+    /// owner, whatever the state of their account: it may be enabled at any
+    /// moment, by a write that knows nothing of this one.
+    pub fn owns_less_as(&self, next: Option<&Self>) -> bool {
+        let acts = |member: &Self| member.is_active_owner() && !member.suspended;
+        (self.is_active_owner() && !next.is_some_and(Self::is_active_owner))
+            || (acts(self) && !next.is_some_and(acts))
+    }
 }
 
-/// Guard for a member voluntarily leaving an organization — same
-/// last-active-owner invariant as [`validate_member_removal`], surfaced as
-/// a distinct violation ([`OrgRuleViolation::LastActiveOwnerCannotLeave`])
-/// since "I tried to leave" and "someone tried to remove me" are different
-/// caller-facing actions even though they protect the same invariant.
-pub fn validate_leave(
-    member_role: Role,
-    member_status: MemberStatus,
-    active_owner_count: u32,
+/// The last-owner rule. A member goes from `now` to `next` (`None`: no
+/// longer a member) beside `others`, the organization's other members (its
+/// other owners are enough). Refused when it takes the last usable owner
+/// away, or the last active one, whether they could act or not.
+pub fn validate_owner_loss(
+    now: MemberStanding,
+    next: Option<MemberStanding>,
+    others: &[MemberStanding],
 ) -> Result<(), OrgRuleViolation> {
-    if member_role == Role::Owner
-        && member_status == MemberStatus::Active
-        && active_owner_count <= 1
+    let takes_the_last = |counts: fn(&MemberStanding) -> bool| {
+        counts(&now) && !next.as_ref().is_some_and(counts) && !others.iter().any(counts)
+    };
+    if takes_the_last(MemberStanding::is_usable_owner)
+        || takes_the_last(MemberStanding::is_active_owner)
     {
-        return Err(OrgRuleViolation::LastActiveOwnerCannotLeave);
+        return Err(OrgRuleViolation::LastActiveOwner);
     }
     Ok(())
 }
 
 /// Guard for cancelling a pending invite — a no-op once the invitee has
-/// already accepted (they're an `Active` member at that point; cancelling
-/// membership is [`validate_member_removal`]'s job, not an invite
-/// operation's).
+/// already accepted (they're an `Active` member at that point, and leave by
+/// being removed: [`validate_owner_loss`]).
 pub fn validate_cancel_invite(invite_status: MemberStatus) -> Result<(), OrgRuleViolation> {
     match invite_status {
         MemberStatus::Pending => Ok(()),
@@ -153,22 +176,28 @@ pub fn validate_resend_invite(invite_status: MemberStatus) -> Result<(), OrgRule
     }
 }
 
-/// Guard for transferring ownership from `actor_role` to a target member
-/// currently in `target_status`. Requires the actor to actually hold
+/// Guard for transferring ownership from `actor` to another member,
+/// `target`. Requires the actor to actually hold
 /// `Owner` today (a platform operator acting through `SuperAdmin` is
 /// deliberately NOT allowed to transfer ownership through this path — that
 /// kind of override, if a host needs one at all, is its own explicit
 /// operation, not a side door through the ordinary transfer flow) and the
-/// target to have already accepted their invite.
+/// target to have accepted their invite and to be able to act.
 pub fn validate_transfer_ownership(
-    actor_role: Role,
-    target_status: MemberStatus,
+    (actor_id, actor_role): (Uuid, Role),
+    (target_id, target): (Uuid, MemberStanding),
 ) -> Result<(), OrgRuleViolation> {
     if actor_role != Role::Owner {
         return Err(OrgRuleViolation::OnlyOwnerCanTransferOwnership);
     }
-    if target_status != MemberStatus::Active {
+    if actor_id == target_id {
+        return Err(OrgRuleViolation::TransferToSelf);
+    }
+    if target.status != MemberStatus::Active {
         return Err(OrgRuleViolation::TargetNotActiveMember);
+    }
+    if target.suspended || target.disabled {
+        return Err(OrgRuleViolation::TargetCannotAct);
     }
     Ok(())
 }
@@ -177,59 +206,62 @@ pub fn validate_transfer_ownership(
 mod tests {
     use super::*;
 
+    const OWNER: MemberStanding = MemberStanding {
+        role: Role::Owner,
+        status: MemberStatus::Active,
+        suspended: false,
+        disabled: false,
+    };
+    const ADMIN: MemberStanding = MemberStanding {
+        role: Role::Admin,
+        ..OWNER
+    };
+    const INVITED: MemberStanding = MemberStanding {
+        status: MemberStatus::Pending,
+        ..OWNER
+    };
+    const SUSPENDED: MemberStanding = MemberStanding {
+        suspended: true,
+        ..OWNER
+    };
+    const DISABLED: MemberStanding = MemberStanding {
+        disabled: true,
+        ..OWNER
+    };
+
     #[test]
-    fn removing_the_last_active_owner_is_rejected() {
-        let err = validate_member_removal(Role::Owner, MemberStatus::Active, 1).unwrap_err();
-        assert_eq!(err, OrgRuleViolation::LastActiveOwner);
+    fn the_last_usable_owner_stays_one() {
+        // Removed or leaving, demoted, back to an invitation, suspended.
+        for next in [None, Some(ADMIN), Some(INVITED), Some(SUSPENDED)] {
+            for others in [&[][..], &[ADMIN, INVITED, SUSPENDED, DISABLED]] {
+                assert_eq!(
+                    validate_owner_loss(OWNER, next, others),
+                    Err(OrgRuleViolation::LastActiveOwner),
+                    "{next:?} beside {others:?}"
+                );
+            }
+            assert_eq!(validate_owner_loss(OWNER, next, &[ADMIN, OWNER]), Ok(()));
+        }
+        assert_eq!(validate_owner_loss(OWNER, Some(OWNER), &[]), Ok(()));
     }
 
     #[test]
-    fn removing_an_owner_when_another_active_owner_exists_is_allowed() {
-        assert!(validate_member_removal(Role::Owner, MemberStatus::Active, 2).is_ok());
+    fn who_is_no_owner_yet_or_any_more_may_go() {
+        for now in [ADMIN, INVITED] {
+            assert_eq!(validate_owner_loss(now, None, &[]), Ok(()));
+        }
     }
 
     #[test]
-    fn removing_a_pending_owner_invite_never_trips_the_last_owner_guard() {
-        // Not yet active, so removing them can never leave the org
-        // ownerless in a way this guard cares about.
-        assert!(validate_member_removal(Role::Owner, MemberStatus::Pending, 1).is_ok());
-    }
-
-    #[test]
-    fn removing_a_non_owner_is_always_allowed_regardless_of_owner_count() {
-        assert!(validate_member_removal(Role::Admin, MemberStatus::Active, 1).is_ok());
-        assert!(validate_member_removal(Role::Member, MemberStatus::Active, 0).is_ok());
-    }
-
-    #[test]
-    fn demoting_the_last_active_owner_is_rejected() {
-        let err =
-            validate_role_change(Role::Owner, MemberStatus::Active, Role::Admin, 1).unwrap_err();
-        assert_eq!(err, OrgRuleViolation::LastActiveOwner);
-    }
-
-    #[test]
-    fn demoting_an_owner_when_another_active_owner_exists_is_allowed() {
-        assert!(validate_role_change(Role::Owner, MemberStatus::Active, Role::Admin, 2).is_ok());
-    }
-
-    #[test]
-    fn promoting_the_last_active_owner_to_owner_again_is_a_no_op_allowed() {
-        // new_role == Owner is never a demotion, so the guard passes
-        // regardless of active_owner_count.
-        assert!(validate_role_change(Role::Owner, MemberStatus::Active, Role::Owner, 1).is_ok());
-    }
-
-    #[test]
-    fn the_last_active_owner_cannot_leave() {
-        let err = validate_leave(Role::Owner, MemberStatus::Active, 1).unwrap_err();
-        assert_eq!(err, OrgRuleViolation::LastActiveOwnerCannotLeave);
-    }
-
-    #[test]
-    fn a_non_sole_owner_can_leave() {
-        assert!(validate_leave(Role::Owner, MemberStatus::Active, 2).is_ok());
-        assert!(validate_leave(Role::Member, MemberStatus::Active, 1).is_ok());
+    fn an_owner_who_cannot_act_goes_only_beside_another() {
+        for now in [SUSPENDED, DISABLED] {
+            for next in [None, Some(ADMIN)] {
+                assert!(validate_owner_loss(now, next, &[]).is_err());
+                assert!(validate_owner_loss(now, next, &[SUSPENDED]).is_ok());
+            }
+            // Suspending again, or besides, changes nothing.
+            assert_eq!(validate_owner_loss(now, Some(SUSPENDED), &[]), Ok(()));
+        }
     }
 
     #[test]
@@ -247,21 +279,50 @@ mod tests {
     }
 
     #[test]
-    fn transfer_ownership_requires_actor_to_be_owner_and_target_to_be_active() {
-        assert!(validate_transfer_ownership(Role::Owner, MemberStatus::Active).is_ok());
-        assert_eq!(
-            validate_transfer_ownership(Role::Admin, MemberStatus::Active).unwrap_err(),
-            OrgRuleViolation::OnlyOwnerCanTransferOwnership
-        );
-        assert_eq!(
-            validate_transfer_ownership(Role::Owner, MemberStatus::Pending).unwrap_err(),
-            OrgRuleViolation::TargetNotActiveMember
-        );
+    fn a_membership_owns_less_whatever_the_state_of_the_account() {
+        let both = MemberStanding {
+            suspended: true,
+            ..DISABLED
+        };
+        assert!(DISABLED.owns_less_as(Some(&both)));
+        assert!(OWNER.owns_less_as(Some(&SUSPENDED)));
+        for now in [OWNER, SUSPENDED, DISABLED] {
+            assert!(now.owns_less_as(None));
+            assert!(now.owns_less_as(Some(&ADMIN)));
+            assert!(!now.owns_less_as(Some(&now)));
+        }
+        assert!(!both.owns_less_as(Some(&DISABLED)));
+        for now in [ADMIN, INVITED] {
+            assert!(!now.owns_less_as(None));
+        }
+    }
+
+    #[test]
+    fn ownership_goes_from_an_owner_to_another_member_who_can_act() {
+        use OrgRuleViolation as V;
+        let (from, to) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let transfer = |role, id, target| validate_transfer_ownership((from, role), (id, target));
+        assert_eq!(transfer(Role::Owner, to, ADMIN), Ok(()));
+        for (role, id, target, refused) in [
+            (Role::Admin, to, ADMIN, V::OnlyOwnerCanTransferOwnership),
+            (Role::Owner, from, OWNER, V::TransferToSelf),
+            (Role::Owner, to, INVITED, V::TargetNotActiveMember),
+            (Role::Owner, to, SUSPENDED, V::TargetCannotAct),
+            (Role::Owner, to, DISABLED, V::TargetCannotAct),
+        ] {
+            assert_eq!(transfer(role, id, target), Err(refused));
+        }
     }
 
     #[test]
     fn org_rule_violation_converts_to_a_400_shaped_platform_error() {
         let platform_err: hekatekey_core::Error = OrgRuleViolation::LastActiveOwner.into();
         assert_eq!(platform_err.status_code(), 400);
+        assert_eq!(
+            OrgRuleViolation::of(&platform_err),
+            Some(OrgRuleViolation::LastActiveOwner)
+        );
+        let other = hekatekey_core::Error::bad_request("something else");
+        assert_eq!(OrgRuleViolation::of(&other), None);
     }
 }

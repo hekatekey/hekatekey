@@ -239,6 +239,11 @@ in Hekatekey since the last import: the import remembers a fingerprint of the
 hash it wrote and replaces only a credential still equal to it. An existing
 TOTP enrollment is kept. Masked secrets are not regenerated on a re-run.
 
+Roles follow `--map-role` on each run. When no role
+of the realm makes an owner, the owners the organization already has stay
+owners, and the report says so. A run that disables all of them is refused and
+changes nothing.
+
 ## Passwords
 
 Keycloak stores a password credential as `secretData` `{value, salt}` and

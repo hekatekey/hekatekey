@@ -670,14 +670,20 @@ async fn check_binding(
 }
 
 /// For a user token issued to an OAuth client rather than to the user's own
-/// session (the authorization-code, JWT-bearer or token-exchange grants):
-/// that client's id (see [`super::super::DelegatedToken`]).
+/// session (the authorization-code, JWT-bearer or token-exchange grants),
+/// or through which somebody else acts or may act: that client's id (see
+/// [`super::super::DelegatedToken`]).
 pub(crate) fn delegated_client(
     principal: &Principal,
     claims: &AccessTokenClaims,
 ) -> Option<String> {
     match principal {
-        Principal::User { .. } if claims.client_id != FIRST_PARTY_CLIENT_ID => {
+        Principal::User { .. }
+            if claims.client_id != FIRST_PARTY_CLIENT_ID
+                || claims.act.is_some()
+                || claims.agent_id.is_some()
+                || claims.may_act.is_some() =>
+        {
             Some(claims.client_id.clone())
         }
         _ => None,

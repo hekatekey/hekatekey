@@ -33,7 +33,10 @@
 //!   extension (an agent id) the result is instead a short-lived,
 //!   unbound token only good for token exchange (`aud` = the token
 //!   endpoint) whose `may_act` names that agent: how a user hands an agent
-//!   the right to act for them without handing over their own token.
+//!   the right to act for them without handing over their own token. Only
+//!   that agent can exchange it, for no more than the audience of the token
+//!   it was made from (`may_act.aud`, when that is not the deployment as a
+//!   whole).
 //! - **Delegation** — an agent (named by `actor_token`, or the agent
 //!   authenticating when it does not hold the subject token) obtains a
 //!   token for the subject with an `act` claim naming it, nesting any
@@ -346,6 +349,13 @@ pub(crate) async fn grant(
             )
             .await?
         }
+        // Handed to an agent, it is that agent's to exchange (above) and
+        // nobody else's, the client it came from included.
+        (None, true) if subject.may_act.is_some() => {
+            return Err(invalid_subject(
+                "only the agent its may_act names can exchange it",
+            ));
+        }
         (None, true) => match request.requested_actor.as_deref() {
             Some(raw) => {
                 handoff(
@@ -493,14 +503,18 @@ fn ttl_within(
     Ok(Duration::seconds(seconds))
 }
 
-/// The subject token's audience as far as narrowing is concerned: a token
-/// only good for exchange (`aud` = the token endpoint) counts as one for
-/// the deployment as a whole.
-fn narrowing_base(config: &TokenConfig, aud: &Audience) -> Audience {
-    if aud.contains(&config.token_endpoint()) {
-        Audience::One(config.audience())
-    } else {
-        aud.clone()
+/// The subject token's audience as far as narrowing is concerned. One handed
+/// to an agent is only good at the token endpoint, and counts as one for what
+/// its `may_act` says, or for the deployment as a whole. Any other stands for
+/// its own audience, also when that is the token endpoint, registered as a
+/// resource.
+fn narrowing_base(config: &TokenConfig, subject: &TokenFacts) -> Audience {
+    match &subject.may_act {
+        Some(may_act) if subject.aud.contains(&config.token_endpoint()) => may_act
+            .aud
+            .clone()
+            .unwrap_or_else(|| Audience::One(config.audience())),
+        _ => subject.aud.clone(),
     }
 }
 
@@ -595,7 +609,7 @@ async fn delegate(
         .map_err(narrowing_error)?;
     let audiences = narrow_audience(
         targets,
-        &narrowing_base(config, &subject.aud),
+        &narrowing_base(config, subject),
         &config.audience(),
         &crate::oauth::resources::registered_resources(auth, Some(subject.org_id))
             .await
@@ -660,7 +674,7 @@ async fn downscope(
     let scopes = narrow_scopes(requested, &subject.scopes, &refs).map_err(narrowing_error)?;
     let audiences = narrow_audience(
         targets,
-        &narrowing_base(config, &subject.aud),
+        &narrowing_base(config, subject),
         &config.audience(),
         &crate::oauth::resources::registered_resources(auth, Some(subject.org_id))
             .await
@@ -739,6 +753,7 @@ async fn handoff(
             may_act: Some(MayAct {
                 sub: agent.agent_id.to_string(),
                 kind: Some(TokenSubjectKind::Agent),
+                aud: (!subject.aud.contains(&config.audience())).then(|| subject.aud.clone()),
             }),
             agent_id: None,
             audience: Some(Audience::One(config.token_endpoint())),
@@ -779,7 +794,7 @@ async fn impersonate(
         narrow_scopes(requested, &subject.scopes, &[&api_key.scopes]).map_err(narrowing_error)?;
     let audiences = narrow_audience(
         targets,
-        &narrowing_base(config, &subject.aud),
+        &narrowing_base(config, subject),
         &config.audience(),
         &crate::oauth::resources::registered_resources(auth, Some(subject.org_id))
             .await

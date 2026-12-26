@@ -6,12 +6,13 @@ use hekatekey_identity::org_store::{
     OrganizationStore, User,
 };
 use hekatekey_identity::role::{normalize_role, MemberStatus, Role};
+use hekatekey_identity::rules::{validate_transfer_ownership, MemberStanding};
 use uuid::Uuid;
 
 use super::{federation, group};
 use super::{
-    get_array, live, lost_race, member_key, now, org_key, query_org, user_key, user_org_key,
-    user_pk, MAX_RACES,
+    get_array, live, lost_race, member_key, now, org_key, owners, query_org, user_key,
+    user_org_key, user_pk, MAX_RACES,
 };
 use crate::item::Item;
 use crate::key::Key;
@@ -284,8 +285,12 @@ pub(crate) async fn delete_unreachable(table: &Table, user_id: Uuid) -> Result<(
 fn no_org(org_id: Uuid) -> Error {
     Error::not_found("Organization", org_id.to_string())
 }
-fn no_member(org_id: Uuid, user_id: Uuid) -> Error {
+pub(crate) fn no_member(org_id: Uuid, user_id: Uuid) -> Error {
     Error::not_found("Membership", format!("{org_id}/{user_id}"))
+}
+
+fn set_role(role: Role) -> Expr {
+    Expr::new("SET member_role = :role").value(":role", role.as_str())
 }
 
 impl DynamoOrganizationStore {
@@ -459,36 +464,54 @@ impl OrganizationStore for DynamoOrganizationStore {
         Ok(membership)
     }
 
-    /// Atomic for up to 49 groups and links together. Beyond that the first go
+    /// Atomic for up to 48 groups and links together. Beyond that the first go
     /// before; if it is interrupted then, removing the member again ends it.
     async fn remove_member(&self, org_id: Uuid, user_id: Uuid) -> Result<(), Error> {
+        let ids = (org_id, user_id);
+        let gone = |_| None;
         'race: for attempt in 0..MAX_RACES {
-            let key = member_key(org_id, user_id);
-            let member = self.table.get(key.clone()).await?;
-            let member = member.ok_or_else(|| no_member(org_id, user_id))?;
-            let mut revision = member.revision()?;
+            // Before anything goes: who is refused keeps it all.
+            let mut tx = Tx::new();
+            let mut change = owners::check_change(&self.table, &mut tx, ids, None, gone).await?;
+            let mut revision = change.member.revision()?;
+            let mut checked = Some(tx);
             let tied = tied_to_member(&self.table, org_id, user_id).await?;
-            let mut chunks = tied.chunks(MAX_ACTIONS - 2).peekable();
+            // Each next to its reverse, and room for the member, the pointer
+            // to them and the count of the owners.
+            let mut chunks = tied.chunks(MAX_ACTIONS - 4).peekable();
             loop {
+                let chunk = chunks.next().unwrap_or_default();
+                let last = chunks.peek().is_none();
+                let first = checked.take();
                 let mut tx = Tx::new();
-                for (key, condition) in chunks.next().unwrap_or_default() {
+                match first {
+                    Some(checked) if last => tx = checked,
+                    // The other owners may have left since.
+                    None if last => {
+                        change =
+                            owners::check_change(&self.table, &mut tx, ids, None, gone).await?;
+                    }
+                    _ => {}
+                }
+                for (key, condition) in chunk {
                     tx.delete(&self.table, key.clone(), condition.clone());
                 }
-                let last = chunks.peek().is_none();
-                let unchanged = Some(Expr::at_revision(revision));
-                let member = if last {
+                let key = member_key(org_id, user_id);
+                let unchanged = change.unchanged.clone().and("v = :at_revision");
+                let unchanged = Some(unchanged.value(":at_revision", revision));
+                if last {
                     tx.delete(&self.table, user_org_key(user_id, org_id), None);
-                    tx.delete(&self.table, key.clone(), unchanged)
+                    tx.delete(&self.table, key, unchanged);
                 } else {
                     // Moved, so that of two removals only one goes on: what
                     // the other read may be someone else's by now.
                     let bump = Expr::new("SET v = v + :one").value(":one", 1);
-                    tx.update(&self.table, key.clone(), bump, unchanged)
-                };
+                    tx.update(&self.table, key, bump, unchanged);
+                }
                 match self.table.commit(tx).await {
                     Ok(()) if last => return delete_unreachable(&self.table, user_id).await,
                     Ok(()) => revision += 1,
-                    Err(e) if e.failed_at(member) => {
+                    Err(TxError::Condition(_)) => {
                         backoff(attempt).await;
                         continue 'race;
                     }
@@ -505,13 +528,16 @@ impl OrganizationStore for DynamoOrganizationStore {
         user_id: Uuid,
         new_role: Role,
     ) -> Result<Membership, Error> {
-        let update = Expr::new("SET member_role = :role").value(":role", new_role.as_str());
-        let updated = self
-            .table
-            .update(member_key(org_id, user_id), update, Some(Expr::exists()))
-            .await?
-            .ok_or_else(|| no_member(org_id, user_id))?;
-        membership_from(&updated)
+        let next = |now| MemberStanding {
+            role: new_role,
+            ..now
+        };
+        let was =
+            owners::change_member(&self.table, (org_id, user_id), set_role(new_role), next).await?;
+        Ok(Membership {
+            role: new_role,
+            ..membership_from(&was)?
+        })
     }
 
     async fn set_member_status(
@@ -521,20 +547,65 @@ impl OrganizationStore for DynamoOrganizationStore {
         status: MemberStatus,
     ) -> Result<Membership, Error> {
         // joined_at is stamped once, the first time the status is active.
+        let at = now();
         let update = match status {
             MemberStatus::Active => {
                 Expr::new("SET member_status = :status, joined_at = if_not_exists(joined_at, :now)")
-                    .value(":now", now())
+                    .value(":now", at)
             }
             MemberStatus::Pending => Expr::new("SET member_status = :status"),
         }
         .value(":status", status.as_str());
-        let updated = self
-            .table
-            .update(member_key(org_id, user_id), update, Some(Expr::exists()))
-            .await?
-            .ok_or_else(|| no_member(org_id, user_id))?;
-        membership_from(&updated)
+        let next = |now| MemberStanding { status, ..now };
+        let was = owners::change_member(&self.table, (org_id, user_id), update, next).await?;
+        let was = membership_from(&was)?;
+        let joined = (status == MemberStatus::Active).then_some(at);
+        Ok(Membership {
+            status,
+            joined_at: was.joined_at.or(joined),
+            ..was
+        })
+    }
+
+    async fn transfer_ownership(&self, org_id: Uuid, from: Uuid, to: Uuid) -> Result<(), Error> {
+        for attempt in 0..MAX_RACES {
+            let keys = [
+                member_key(org_id, from),
+                member_key(org_id, to),
+                user_key(to),
+            ];
+            let [owner, heir, account] = get_array(&self.table, keys).await?;
+            let owner = owner.ok_or_else(|| no_member(org_id, from))?;
+            let heir = heir.ok_or_else(|| no_member(org_id, to))?;
+            let standing = owners::standing(&heir, account.as_ref())?;
+            let role = membership_from(&owner)?.role;
+            validate_transfer_ownership((from, role), (to, standing))?;
+            let promoted = MemberStanding {
+                role: Role::Owner,
+                ..standing
+            };
+            let mut tx = Tx::new();
+            let next = |now| {
+                Some(MemberStanding {
+                    role: Role::Admin,
+                    ..now
+                })
+            };
+            let ids = (org_id, from);
+            owners::check_change(&self.table, &mut tx, ids, Some(promoted), next).await?;
+            // On what was read above, which the rules were checked with.
+            for (user, member, role) in [(to, &heir, Role::Owner), (from, &owner, Role::Admin)] {
+                let unchanged = owners::unchanged(member)?;
+                let key = member_key(org_id, user);
+                tx.update(&self.table, key, set_role(role), Some(unchanged));
+            }
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                Err(TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("transfer ownership")),
+            }
+        }
+        Err(lost_race("ownership"))
     }
 
     async fn get_membership(&self, org_id: Uuid, user_id: Uuid) -> Result<Membership, Error> {
@@ -550,14 +621,6 @@ impl OrganizationStore for DynamoOrganizationStore {
         let mut members = self.members(org_id).await?;
         members.sort_by_key(|m| (m.invited_at, m.user_id));
         Ok(members)
-    }
-
-    async fn count_active_owners(&self, org_id: Uuid) -> Result<u32, Error> {
-        let members = self.members(org_id).await?;
-        let owners = members
-            .iter()
-            .filter(|m| m.role == Role::Owner && m.status == MemberStatus::Active);
-        Ok(owners.count() as u32)
     }
 
     async fn list_organizations_for_user(&self, user_id: Uuid) -> Result<Vec<Organization>, Error> {

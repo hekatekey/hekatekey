@@ -620,8 +620,6 @@ async fn lists_that_authorize_confirm_that_nothing_changed() {
     };
     assert_eq!(w.orgs.list_members(org).await.unwrap().len(), 1);
     confirmed("list_members");
-    assert_eq!(w.orgs.count_active_owners(org).await.unwrap(), 0);
-    confirmed("count_active_owners");
     let found = w.groups.list_groups_for_org(org).await.unwrap();
     assert_eq!(found.len(), 1);
     confirmed("list_groups_for_org");

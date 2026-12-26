@@ -17,6 +17,7 @@ use hekatekey_identity::admin::{
     AccessState, MemberQuery, MemberRecord, SessionAdminStore, UserAdminStore, MAX_MEMBER_PAGE,
 };
 use hekatekey_identity::org_store::{Membership, User};
+use hekatekey_identity::rules::MemberStanding;
 use hekatekey_identity::session::Session;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -223,6 +224,8 @@ impl UserAdminStore for PgAdminStore {
         suspended: bool,
     ) -> Result<(), Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let change = |now| Some(MemberStanding { suspended, ..now });
+        crate::owners::check_change(&mut tx, org_id, user_id, change).await?;
         let result = sqlx::query(
             "UPDATE hekatekey_memberships \
              SET suspended_at = CASE WHEN $3 THEN COALESCE(suspended_at, now()) ELSE NULL END \
@@ -242,24 +245,6 @@ impl UserAdminStore for PgAdminStore {
             .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
-    }
-
-    #[tracing::instrument(skip(self), fields(%org_id))]
-    async fn count_usable_owners(&self, org_id: Uuid) -> Result<u32, Error> {
-        let count: i64 = sqlx::query(
-            "SELECT COUNT(*) AS owners \
-             FROM hekatekey_memberships m \
-             JOIN hekatekey_users u ON u.user_id = m.user_id \
-             WHERE m.org_id = $1 AND m.role = 'owner' AND m.status = 'active' \
-               AND m.suspended_at IS NULL AND u.disabled_at IS NULL",
-        )
-        .bind(org_id)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(db_err)?
-        .try_get("owners")
-        .map_err(db_err)?;
-        Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
 
     #[tracing::instrument(skip(self), fields(%user_id))]

@@ -19,11 +19,11 @@ use hekatekey_identity::credential::{
 };
 use hekatekey_identity::keycloak_import::ImportRun;
 use hekatekey_identity::keycloak_import::{
-    parse_realm_export, plan_import, ImportOptions, ImportPlan, Severity,
+    parse_realm_export, plan_import, Finding, ImportOptions, ImportPlan, Severity,
 };
 use hekatekey_identity::oauth_client::{RegistrationPolicy, GRANT_PASSWORD};
 use hekatekey_identity::org_store::OrganizationStore;
-use hekatekey_identity::role::Role;
+use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::scim::store::{AccountEmail, UserWrite};
 use hekatekey_postgres::keycloak_import::import;
 use hekatekey_postgres::keycloak_store::{hekatekey_client_id, role_claims};
@@ -459,6 +459,68 @@ async fn re_import_is_idempotent_and_keeps_changed_passwords() {
             .is_err(),
         "the re-import did not bring the old password back"
     );
+    db.cleanup().await;
+}
+
+/// An import sets the roles its map says, but not to the point of taking
+/// the last owner away.
+#[tokio::test]
+async fn a_re_import_never_takes_the_last_owner() {
+    let Some((pool, db)) = isolated_pool("rerun_owner").await else {
+        return;
+    };
+    let policy = administrator_policy();
+    let mut owned = options();
+    owned.role_map.insert("app-admin".into(), Role::Owner);
+    let run = ImportRun::default();
+    let first = import(&pool, &plan(owned.clone()), &policy, &run).await;
+    let org_id = first.unwrap().org_id;
+    let owners = "SELECT count(*) FROM hekatekey_memberships WHERE role = 'owner'";
+    let before = count(&pool, owners).await;
+    assert!(before > 0);
+
+    let kept = import(&pool, &plan(options()), &policy, &run).await;
+    let said = |f: &Finding| f.message.contains("owners stay owners");
+    assert!(kept.unwrap().findings.iter().any(said));
+    assert_eq!(count(&pool, owners).await, before);
+
+    // A realm that disables them all is refused, and writes nothing.
+    let mut disabling: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
+    for user in disabling["users"].as_array_mut().unwrap() {
+        user["enabled"] = false.into();
+        user["firstName"] = "Renamed".into();
+    }
+    let disabling = serde_json::to_vec(&disabling).unwrap();
+    let disabling = parse_realm_export(&disabling).unwrap();
+    let everything = "SELECT concat( \
+             (SELECT string_agg(u::text, '|' ORDER BY user_id) FROM hekatekey_users u), \
+             (SELECT string_agg(m::text, '|' ORDER BY user_id) FROM hekatekey_memberships m), \
+             (SELECT count(*) FROM hekatekey_audit_events))";
+    let written = async || -> String {
+        sqlx::query_scalar(everything)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let as_it_was = written().await;
+    for map in [options(), owned.clone()] {
+        let disabling = plan_import(&disabling, &map, &mut || "generated-secret".to_string());
+        let refused = import(&pool, &disabling, &policy, &run).await.unwrap_err();
+        assert_eq!(refused.status_code(), 400, "{refused}");
+        assert_eq!(written().await, as_it_was);
+    }
+
+    // With another owner, the import does as its map says.
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let another = orgs.upsert_user(Uuid::now_v7(), Some("another@example.com"), None);
+    let another = another.await.unwrap().user_id;
+    let active = MemberStatus::Active;
+    let added = orgs.add_member(org_id, another, Role::Owner, active).await;
+    added.unwrap();
+    import(&pool, &plan(options()), &policy, &run)
+        .await
+        .unwrap();
+    assert_eq!(count(&pool, owners).await, 1);
     db.cleanup().await;
 }
 
