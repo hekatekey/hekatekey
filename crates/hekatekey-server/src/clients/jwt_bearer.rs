@@ -148,6 +148,44 @@ fn unauthorized_client(description: impl Into<String>) -> OAuthError {
     OAuthError::new(StatusCode::BAD_REQUEST, "unauthorized_client", description)
 }
 
+/// Whether the request proves what the client's tokens must be bound to.
+pub(crate) fn require_sender_constraint(
+    client: &AuthenticatedClient,
+    proof: Option<&VerifiedProof>,
+) -> Result<(), OAuthError> {
+    // RFC 9449 §5.2.
+    if client.client.metadata.requires_dpop() && proof.is_none() {
+        return Err(OAuthError::dpop_required(
+            "this client must send a DPoP proof (dpop_bound_access_tokens)",
+        ));
+    }
+    // RFC 8705 §3.4.
+    if client.missing_bound_certificate() {
+        return Err(missing_certificate());
+    }
+    // FAPI 2.0 §5.3.2.1-4, -5, §5.4.1: every access token sender-constrained,
+    // by a DPoP proof signed with PS256, ES256 or EdDSA, or else by the
+    // TLS client certificate.
+    if client.profile.is_fapi() {
+        match proof {
+            Some(proof) if !crate::fapi::is_fapi_algorithm_name(proof.alg.as_str()) => {
+                return Err(OAuthError::dpop_required(
+                    "under the FAPI 2.0 profile DPoP proofs are signed with PS256, ES256 or EdDSA",
+                ))
+            }
+            Some(_) => {}
+            None if client.certificate.is_none() => {
+                return Err(OAuthError::invalid_request(
+                    "under the FAPI 2.0 profile access tokens are sender-constrained: \
+                     send a DPoP proof or make the request over mutual TLS",
+                ))
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
 /// A client registered for certificate-bound tokens asked without a TLS
 /// client certificate.
 pub(crate) fn missing_certificate() -> OAuthError {
@@ -202,36 +240,7 @@ pub(crate) async fn oauth_client_grant(
             "this client is not registered for the {grant_type} grant"
         )));
     }
-    // RFC 9449 §5.2.
-    if client.client.metadata.requires_dpop() && proof.is_none() {
-        return Err(OAuthError::dpop_required(
-            "this client must send a DPoP proof (dpop_bound_access_tokens)",
-        ));
-    }
-    // RFC 8705 §3.4.
-    if client.missing_bound_certificate() {
-        return Err(missing_certificate());
-    }
-    // FAPI 2.0 §5.3.2.1-4, -5, §5.4.1: every access token sender-constrained,
-    // by a DPoP proof signed with PS256, ES256 or EdDSA, or else by the
-    // TLS client certificate.
-    if client.profile.is_fapi() {
-        match proof {
-            Some(proof) if !crate::fapi::is_fapi_algorithm_name(proof.alg.as_str()) => {
-                return Err(OAuthError::dpop_required(
-                    "under the FAPI 2.0 profile DPoP proofs are signed with PS256, ES256 or EdDSA",
-                ))
-            }
-            Some(_) => {}
-            None if client.certificate.is_none() => {
-                return Err(OAuthError::invalid_request(
-                    "under the FAPI 2.0 profile access tokens are sender-constrained: \
-                     send a DPoP proof or make the request over mutual TLS",
-                ))
-            }
-            None => {}
-        }
-    }
+    require_sender_constraint(&client, proof)?;
     let agent = crate::auth::agent_routes::agent_for_client(state, &client.client).await?;
     if grant_type == device {
         return crate::oauth::device::device_code_grant(state, client_ctx, &client, request, proof)
@@ -633,6 +642,14 @@ async fn jwt_bearer(
                 .collect::<Vec<_>>(),
         )
     };
+    // The assertion's own `scope` is the most that its issuer grants.
+    let vouched = match grant.scope.as_deref() {
+        None => None,
+        Some(raw) => Some(
+            parse_scope_string(raw)
+                .ok_or_else(|| OAuthError::invalid_scope("malformed scope in the assertion"))?,
+        ),
+    };
     let requested = request.scope.as_deref().or(grant.scope.as_deref());
     let scopes = match requested {
         None => granted,
@@ -642,6 +659,11 @@ async fn jwt_bearer(
             if !requested.is_subset_of(&granted) {
                 return Err(OAuthError::invalid_scope(
                     "the requested scope exceeds what the user and client may hold",
+                ));
+            }
+            if vouched.is_some_and(|vouched| !requested.is_subset_of(&vouched)) {
+                return Err(OAuthError::invalid_scope(
+                    "the requested scope exceeds the assertion's `scope`",
                 ));
             }
             requested

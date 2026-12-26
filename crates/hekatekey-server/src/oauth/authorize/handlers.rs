@@ -135,6 +135,8 @@ fn take_hint(request: &mut AuthorizationRequest) -> Option<String> {
 
 /// Where to sign in with the identity provider `hint` (`kc_idp_hint`) names,
 /// or without one the default, if the organization the request is for has it.
+/// A default that cannot say when the user signed in is not for a request that
+/// asks for a new or recent sign-in.
 async fn provider_to_go_to(
     state: &HekatekeyState,
     flow: &Flow,
@@ -148,9 +150,11 @@ async fn provider_to_go_to(
         .and_then(|o| o.org_id)
         .or(flow.client.org_id)?;
     let offered = crate::broker::offered(state, org_id).await.ok()?;
+    let since = crate::broker::account::authenticated_since(&flow.request, chrono::Utc::now());
+    let any_age = since.is_none();
     let mut named = offered.iter().filter(|p| match hint {
         Some(hint) => p.alias == hint,
-        None => p.is_default,
+        None => p.is_default && (any_age || p.dates_sign_ins),
     });
     // Two from before an alias was one provider's: the page says so.
     let (Some(provider), None) = (named.next(), named.next()) else {
