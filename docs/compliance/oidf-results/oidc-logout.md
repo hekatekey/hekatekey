@@ -1,10 +1,10 @@
 # OpenID conformance: OpenID Provider logout and session management
 
-Suite `5.3.1` (revision `4bfcdf8`), run locally with
+Suite `5.3.1` (revision `440eec8`), run locally with
 `conformance/docker-compose.yml` against `hekatekey serve` behind
 `https://hekatekey.test` (`conformance/oidc-setup.sh`, then
-`conformance/oidc-logout-run.sh`), on `feat/logout` at `22b110d`.
-Date: 2026-09-26.
+`conformance/oidc-logout-run.sh`), on `main` at
+`cc4f3cd` (version 0.2.1 and what `main` gained since). Date: 2026-12-25.
 
 Static clients (`client_secret_basic`), server metadata from discovery,
 `response_type=code`. Each plan uses its own client: the RP-initiated and
@@ -13,29 +13,22 @@ URI, the front-channel plan one that also registers the suite's
 `frontchannel_logout` URI, the back-channel plan one that registers a
 `backchannel_logout_uri` (see below).
 
-| Plan | Modules | PASSED | WARNING | REVIEW | SKIPPED | FAILED |
-|---|---|---|---|---|---|---|
-| `oidcc-rp-initiated-logout-certification-test-plan[response_type=code][client_registration=static_client]` | 11 | 3 | 0 | 8 | 0 | 0 |
-| `oidcc-frontchannel-rp-initiated-logout-certification-test-plan[response_type=code][client_registration=static_client]` | 2 | 2 | 0 | 0 | 0 | 0 |
-| `oidcc-backchannel-rp-initiated-logout-certification-test-plan[response_type=code][client_registration=static_client]` | 2 | 2 | 0 | 0 | 0 | 0 |
-| `oidcc-session-management-certification-test-plan[response_type=code][client_registration=static_client]` | 2 | 2 | 0 | 0 | 0 | 0 |
+| Plan | Modules | PASSED | WARNING, key type only | WARNING, other | REVIEW | SKIPPED | FAILED |
+|---|---|---|---|---|---|---|---|
+| `oidcc-rp-initiated-logout-certification-test-plan[response_type=code][client_registration=static_client]` | 11 | 1 | 2 | 0 | 8 | 0 | 0 |
+| `oidcc-frontchannel-rp-initiated-logout-certification-test-plan[response_type=code][client_registration=static_client]` | 2 | 1 | 1 | 0 | 0 | 0 | 0 |
+| `oidcc-backchannel-rp-initiated-logout-certification-test-plan[response_type=code][client_registration=static_client]` | 2 | 1 | 1 | 0 | 0 | 0 | 0 |
+| `oidcc-session-management-certification-test-plan[response_type=code][client_registration=static_client]` | 2 | 1 | 1 | 0 | 0 | 0 | 0 |
 
-17 module runs, none failed; no condition in any of them logged a failure
-or a warning.
-
-The OpenID Provider plans were run again on the same build to check that
-nothing regressed (`session_state` is now in every authentication
-response, the authorization endpoint records each session's RPs): results
-identical to [oidc-op.md](oidc-op.md).
-
-| Plan | Modules | PASSED | WARNING | REVIEW | SKIPPED | FAILED |
-|---|---|---|---|---|---|---|
-| `oidcc-config-certification-test-plan` | 1 | 1 | 0 | 0 | 0 | 0 |
-| `oidcc-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client]` | 35 | 29 | 1 | 3 | 2 | 0 |
-| `oidcc-formpost-basic-certification-test-plan[server_metadata=discovery][client_registration=static_client]` | 35 | 29 | 1 | 3 | 2 | 0 |
+17 module runs, none failed.
 
 ## Not PASSED, and why
 
+- **WARNING, key type only**: `WarnOnUnusableJwksKeys`. Hekatekey's JWKS
+  publishes ML-DSA keys (`kty` `AKP`) next to the classical ones, and the
+  suite does not know that key type yet, so a module that reads the JWKS and
+  has nothing else to report ends in WARNING. No other condition of these
+  modules warned.
 - **REVIEW** `oidcc-rp-initiated-logout-bad-post-logout-redirect-uri`,
   `-query-added-to-post-logout-redirect-uri`, `-no-id-token-hint`,
   `-modified-id-token-hint` (alg `none`), `-bad-id-token-hint` (signed by
@@ -48,8 +41,6 @@ identical to [oidc-op.md](oidc-op.md).
   page (the module's end-session request from a browser without a
   session) and uploaded it so the unattended run could finish. A
   certification submission needs a person to review them.
-- The config/basic/form_post results are explained in
-  [oidc-op.md](oidc-op.md).
 
 ## Harness notes
 
@@ -69,6 +60,3 @@ identical to [oidc-op.md](oidc-op.md).
   The suite saw the Logout Token over TLS 1.3 and validated its signature,
   `iss`, `aud`, `iat`, `jti`, `events`, `sub` and `sid` (matching the ID
   token's) and the absence of `nonce`.
-- These runs used the alias `hekatekey-logout` (`OIDC_ALIAS`) and the
-  database `hekatekey_logout_conformance` (`OIDC_DATABASE`), so they could
-  share the suite with other runs.

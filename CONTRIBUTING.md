@@ -48,6 +48,18 @@ cargo test --workspace
 cargo run -p hekatekey -- openapi --check   # regenerate with `openapi` if you changed the API
 ```
 
+## Before a release
+
+- `main` is green in CI.
+- The OpenID conformance suite ran on a commit of the release's minor
+  version, with no FAILED module: `conformance/README.md`. Run it again,
+  before tagging, for every new minor or major version, and for a patch that
+  changes the authorization, token, logout, CIBA or Shared Signals
+  endpoints, client authentication, token signing or the published metadata
+  and keys.
+- `docs/compliance/oidf-results/` records the commit and the date of that
+  run, and the README the version it applies to.
+
 ## Ground rules
 
 - **No configuration from the environment.** Runtime settings belong in the

@@ -15,7 +15,7 @@ and uploads it. The module then finishes with REVIEW, which is what a
 certification submission needs a human to confirm; these automated
 screenshots are for local runs only.
 
-    conformance/review-uploader.py <oidcc-static.json> [--hekatekey http://127.0.0.1:8080]
+    conformance/review-uploader.py <oidcc-static.json> [--hekatekey https://hekatekey.test]
                                    [--alias-prefix hekatekey-fapi]
 
 With --alias-prefix only the modules of configurations whose alias starts
@@ -73,6 +73,10 @@ def screenshot(url):
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--hide-scrollbars",
+                # The issuer, a name only docker-compose's network
+                # resolves: hekatekey-tls's port on the host.
+                "--host-resolver-rules=MAP hekatekey.test 127.0.0.1:9444",
+                "--ignore-certificate-errors",
                 f"--user-data-dir={tmp}/profile",
                 "--window-size=900,1000",
                 f"--screenshot={path}",
@@ -149,7 +153,7 @@ def page_url(hekatekey, config, module):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("config")
-    parser.add_argument("--hekatekey", default="http://127.0.0.1:8080")
+    parser.add_argument("--hekatekey", default="https://hekatekey.test")
     parser.add_argument("--alias-prefix", default=None)
     parser.add_argument("--delay", type=float, default=0)
     args = parser.parse_args()

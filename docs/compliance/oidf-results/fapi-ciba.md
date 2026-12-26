@@ -1,10 +1,10 @@
 # OpenID conformance: FAPI-CIBA OP (poll and ping)
 
-Suite `5.3.1` (revision `4bfcdf8`), run locally with
+Suite `5.3.1` (revision `440eec8`), run locally with
 `conformance/docker-compose.yml` against `hekatekey serve` behind
 `https://hekatekey-ciba.test` (`conformance/ciba-setup.sh`, with
-`CIBA_MODE=ping` for the ping plan, then `conformance/run.sh`), on
-`feat/device-ciba`. Date: 2026-09-26.
+`CIBA_MODE=ping` for the ping plan, then `conformance/run.sh`), on `main` at
+`cc4f3cd` (version 0.2.1 and what `main` gained since). Date: 2026-12-25.
 
 Static clients, `private_key_jwt` (ES256) client authentication, signed
 authentication requests (ES256), certificate-bound access tokens over
@@ -14,19 +14,25 @@ is `conformance/ciba-approver.py`, which approves or declines as the
 conformance user through the inbox API (`/auth/approvals`) — no
 hekatekey-side test hook.
 
-| Plan | Modules | PASSED | WARNING | REVIEW | SKIPPED | FAILED |
-|---|---|---|---|---|---|---|
-| `fapi-ciba-id1-test-plan[client_auth_type=private_key_jwt][fapi_ciba_profile=plain_fapi][ciba_mode=poll][client_registration=static_client]` | 34 | 32 | 0 | 0 | 2 | 0 |
-| `fapi-ciba-id1-test-plan[client_auth_type=private_key_jwt][fapi_ciba_profile=plain_fapi][ciba_mode=ping][client_registration=static_client]` | 39 | 37 | 0 | 0 | 2 | 0 |
+| Plan | Modules | PASSED | WARNING, key type only | WARNING, other | REVIEW | SKIPPED | FAILED |
+|---|---|---|---|---|---|---|---|
+| `fapi-ciba-id1-test-plan[client_auth_type=private_key_jwt][fapi_ciba_profile=plain_fapi][ciba_mode=poll][client_registration=static_client]` | 35 | 1 | 31 | 0 | 0 | 3 | 0 |
+| `fapi-ciba-id1-test-plan[client_auth_type=private_key_jwt][fapi_ciba_profile=plain_fapi][ciba_mode=ping][client_registration=static_client]` | 40 | 1 | 36 | 0 | 0 | 3 | 0 |
 
-73 module runs, none failed. The ping plan adds the five notification
+75 module runs, none failed. The ping plan adds the five notification
 endpoint modules (a response with a body, 401, 403, 401 with no retry, a
 redirect that must not be followed).
 
 ## Not PASSED, and why
 
-- **SKIPPED** `fapi-ciba-id1-ensure-request-object-signature-algorithm-is-RS256-fails`
-  and `fapi-ciba-id1-ensure-client-assertion-signature-algorithm-in-token-endpoint-request-is-RS256-fails`
+- **WARNING, key type only**: `WarnOnUnusableJwksKeys`. Hekatekey's JWKS
+  publishes ML-DSA keys (`kty` `AKP`) next to the classical ones, and the
+  suite does not know that key type yet, so a module that reads the JWKS and
+  has nothing else to report ends in WARNING. No other condition of these
+  modules warned.
+- **SKIPPED** `fapi-ciba-id1-ensure-request-object-signature-algorithm-is-RS256-fails`,
+  `fapi-ciba-id1-ensure-client-assertion-signature-algorithm-in-token-endpoint-request-is-RS256-fails`
+  and `fapi-ciba-id1-ensure-client-assertion-signature-algorithm-in-backchannel-authorization-request-is-RS256-fails`
   (both plans): the clients' keys are EC (ES256), so the suite cannot sign
   with RS256 to try. Hekatekey refuses an algorithm other than the one a
   client registered (`backchannel_authentication_request_signing_alg`,

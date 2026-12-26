@@ -442,12 +442,12 @@ let router = axum::Router::new()
 
     <section class="doc-section" id="conformance">
       <div class="doc-kicker" data-doc-s="conf_k">Verification</div>
-      <h2><span data-doc-s="conf_h">OIDF Conformance (815 runs, 0 failed)</span> <a class="anchor-link" href="#conformance">#</a></h2>
+      <h2><span data-doc-s="conf_h">OIDF Conformance (882 runs, 0 failed)</span> <a class="anchor-link" href="#conformance">#</a></h2>
       <div class="table-wrap">
         <table>
           <thead><tr><th data-doc-s="conf_th1">Suite</th><th data-doc-s="conf_th2">Profiles</th><th data-doc-s="conf_th3">Status</th></tr></thead>
           <tbody>
-            <tr><td><strong>OIDC Core OP</strong></td><td>Basic, Config, Dynamic, Form Post, JARM, PKCE, Request Objects</td><td><span class="badge-ok" data-doc-s="conf_badge">0 failed</span></td></tr>
+            <tr><td><strong>OIDC Core OP</strong></td><td>Config, Basic, Form Post</td><td><span class="badge-ok" data-doc-s="conf_badge">0 failed</span></td></tr>
             <tr><td><strong>OIDC Logout</strong></td><td>RP-Initiated, Front-Channel, Back-Channel, Session Management</td><td><span class="badge-ok" data-doc-s="conf_badge">0 failed</span></td></tr>
             <tr><td><strong>FAPI 2.0</strong></td><td>Security Profile &amp; Message Signing (PAR, DPoP, mTLS, private_key_jwt)</td><td><span class="badge-ok" data-doc-s="conf_badge">0 failed</span></td></tr>
             <tr><td><strong>FAPI-CIBA</strong></td><td>Poll &amp; Ping delivery modes, signed backchannel requests</td><td><span class="badge-ok" data-doc-s="conf_badge">0 failed</span></td></tr>
@@ -455,7 +455,7 @@ let router = axum::Router::new()
           </tbody>
         </table>
       </div>
-      <p data-doc-html="conf_p">Suite 5.3.1, run locally on 2026-09-26: 763 passed, 18 with warnings, 26 for manual review, 8 skipped, 0 failed. This is not an OpenID certification. Full OpenAPI 3.1 contract: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.</p>
+      <p data-doc-html="conf_p">Suite 5.3.1, run locally on 2026-12-25: 296 passed, 550 with warnings (532 only because the suite does not know ML-DSA keys yet), 26 for manual review, 10 skipped, 0 failed. This is not an OpenID certification. Full OpenAPI 3.1 contract: <a href="openapi.json" target="_blank" rel="noopener">openapi.json</a>.</p>
     </section>
   </main>
 </div>

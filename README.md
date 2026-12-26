@@ -15,7 +15,7 @@
   <a href="https://hekatekey.dev/"><img src="https://img.shields.io/badge/site-hekatekey.dev-1f3f8f?style=flat-square" alt="Website" /></a>
   <a href="https://crates.io/crates/hekatekey"><img src="https://img.shields.io/crates/v/hekatekey?style=flat-square&color=d9a74e" alt="crates.io" /></a>
   <a href="https://github.com/hekatekey/hekatekey/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-111111?style=flat-square" alt="Apache-2.0" /></a>
-  <a href="https://github.com/hekatekey/hekatekey/tree/main/docs/compliance/oidf-results"><img src="https://img.shields.io/badge/OIDF%20conformance-815%20runs%20%C2%B7%200%20failed-155e38?style=flat-square" alt="OIDF Conformance" /></a>
+  <a href="https://github.com/hekatekey/hekatekey/tree/main/docs/compliance/oidf-results"><img src="https://img.shields.io/badge/OIDF%20conformance-882%20runs%20%C2%B7%200%20failed-155e38?style=flat-square" alt="OIDF Conformance" /></a>
   <a href="https://github.com/hekatekey/hekatekey/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/hekatekey/hekatekey/ci.yml?branch=main&style=flat-square&color=111111&label=CI" alt="CI" /></a>
   <a href="https://github.com/hekatekey/hekatekey/blob/main/TRADEMARK.md"><img src="https://img.shields.io/badge/brand-Trademark%20Policy-0d0d0f?style=flat-square" alt="Brand & Trademark Policy" /></a>
 </p>
@@ -60,7 +60,7 @@ Licensed under the [Apache License, Version 2.0](https://github.com/hekatekey/he
 - **Website:** [https://hekatekey.dev/](https://hekatekey.dev/)
 - **Brand & Press Kit:** [https://hekatekey.dev/brand.html](https://hekatekey.dev/brand.html) ([TRADEMARK.md](https://github.com/hekatekey/hekatekey/blob/main/TRADEMARK.md))
 - **Benchmarks vs Keycloak 26.8.4:** [docs/performance.md](https://github.com/hekatekey/hekatekey/blob/main/docs/performance.md)
-- **OIDF Conformance:** 0 failures across **815** OpenID Foundation conformance suite runs (OIDC OP, Logout, FAPI 2.0, FAPI-CIBA, and SSF/CAEP), run locally on 2026-09-26: 763 passed, 18 with warnings, 26 for manual review, 8 skipped. This is not a certification
+- **OIDF Conformance:** 0 failures across **882** OpenID Foundation conformance suite runs (OIDC OP, Logout, FAPI 2.0, FAPI-CIBA, and SSF/CAEP), run locally on 2026-12-25 against `main` at `cc4f3cd` (0.2.1 and what `main` gained since): 296 passed, 550 with warnings, 26 for manual review, 10 skipped. 532 of the warnings are only that the suite does not know the ML-DSA keys in the JWKS yet. This is not a certification
 - **Cryptographic Stack:** `aws-lc-rs` for every JWS algorithm (ML-DSA-65/87, RSA, ECDSA, Ed25519, HMAC) and TLS 1.3 hybrid `X25519MLKEM768`; `ML-DSA-65` (FIPS 204, `kty: "AKP"`) is the default token signature; RustCrypto `ml-kem` for the library's hybrid `ML-KEM-768` key provider (FIPS 203); the binary seals the root key with Argon2id + AES-256-GCM.
 
 ## Post-Quantum Cryptography

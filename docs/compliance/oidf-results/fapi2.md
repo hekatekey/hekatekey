@@ -1,10 +1,10 @@
 # OpenID conformance: FAPI 2.0 Security Profile and Message Signing (final)
 
-Suite `5.3.1` (revision `4bfcdf8`), run locally with
+Suite `5.3.1` (revision `440eec8`), run locally with
 `conformance/docker-compose.yml` against `hekatekey serve` behind
 `https://hekatekey-fapi.test` (`conformance/fapi-setup.sh`, then
-`conformance/fapi-run.sh`), on `feat/par-fapi` at `136efda`.
-Date: 2026-09-26.
+`conformance/fapi-run.sh`), on `main` at
+`cc4f3cd` (version 0.2.1 and what `main` gained since). Date: 2026-12-25.
 
 The deployment runs under `fapiProfile: fapi2-security`; the Message
 Signing clients are raised to `fapi2-message-signing` by client policy,
@@ -16,27 +16,33 @@ the Caddy front); `fapi_profile=plain_fapi`, static clients, discovery.
 Without OpenID Connect the protected resource is hekatekey-resource's
 `protected_api` example (introspection mode); with it, UserInfo.
 
-| Plan | Variant | Modules | PASSED | WARNING | REVIEW | SKIPPED | FAILED |
-|---|---|---|---|---|---|---|---|
-| Message Signing (`PUvEcc7qme8vi`) | openid=openid_connect, client_auth_type=private_key_jwt, sender_constrain=dpop, fapi_request_method=signed_non_repudiation, fapi_response_mode=jarm | 66 | 63 | 2 | 1 | 0 | 0 |
-| Security Profile (`sHOYSFJ7ljTBf`) | openid=openid_connect, client_auth_type=mtls, sender_constrain=dpop, fapi_request_method=unsigned, fapi_response_mode=plain_response | 46 | 43 | 2 | 1 | 0 | 0 |
-| Security Profile (`YsJWsjj9HHJjo`) | openid=openid_connect, client_auth_type=private_key_jwt, sender_constrain=dpop, fapi_request_method=unsigned, fapi_response_mode=plain_response | 52 | 49 | 2 | 1 | 0 | 0 |
-| Security Profile (`mfpCkC9S0K39U`) | openid=openid_connect, client_auth_type=mtls, sender_constrain=mtls, fapi_request_method=unsigned, fapi_response_mode=plain_response | 37 | 34 | 2 | 1 | 0 | 0 |
-| Message Signing (`7YH73nKFPNZDu`) | openid=openid_connect, client_auth_type=mtls, sender_constrain=mtls, fapi_request_method=signed_non_repudiation, fapi_response_mode=jarm | 51 | 48 | 2 | 1 | 0 | 0 |
-| Message Signing (`AT8mlG11BPe6D`) | openid=openid_connect, client_auth_type=private_key_jwt, sender_constrain=dpop, fapi_request_method=signed_non_repudiation, fapi_response_mode=plain_response | 66 | 63 | 2 | 1 | 0 | 0 |
-| Security Profile (`H96E7CI3cvc6w`) | openid=plain_oauth, client_auth_type=mtls, sender_constrain=mtls, fapi_request_method=unsigned, fapi_response_mode=plain_response | 31 | 30 | 0 | 1 | 0 | 0 |
-| Security Profile (`88wHRv2x0bwMs`) | openid=plain_oauth, client_auth_type=mtls, sender_constrain=dpop, fapi_request_method=unsigned, fapi_response_mode=plain_response | 40 | 39 | 0 | 1 | 0 | 0 |
-| Security Profile (`qtcbTrQt3rcoM`) | openid=openid_connect, client_auth_type=private_key_jwt, sender_constrain=mtls, fapi_request_method=unsigned, fapi_response_mode=plain_response | 43 | 40 | 2 | 1 | 0 | 0 |
-| Security Profile (`0zOJKHljOkJB7`) | openid=plain_oauth, client_auth_type=private_key_jwt, sender_constrain=dpop, fapi_request_method=unsigned, fapi_response_mode=plain_response | 46 | 45 | 0 | 1 | 0 | 0 |
-| Security Profile (`AUMcu9wztUMLb`) | openid=plain_oauth, client_auth_type=private_key_jwt, sender_constrain=mtls, fapi_request_method=unsigned, fapi_response_mode=plain_response | 37 | 36 | 0 | 1 | 0 | 0 |
-| Message Signing (`froB3xR98RsWX`) | openid=openid_connect, client_auth_type=private_key_jwt, sender_constrain=dpop, fapi_request_method=unsigned, fapi_response_mode=jarm | 52 | 49 | 2 | 1 | 0 | 0 |
+| Plan | Variant | Modules | PASSED | WARNING, key type only | WARNING, other | REVIEW | SKIPPED | FAILED |
+|---|---|---|---|---|---|---|---|---|
+| Security Profile (`Wp6HkvszYc7eB`) | openid=openid_connect, client_auth_type=private_key_jwt, sender_constrain=dpop | 56 | 1 | 52 | 2 | 1 | 0 | 0 |
+| Message Signing (`NsRv0SHmUgDy1`) | openid=openid_connect, client_auth_type=mtls, sender_constrain=mtls, fapi_request_method=signed_non_repudiation, fapi_response_mode=jarm | 51 | 1 | 47 | 2 | 1 | 0 | 0 |
+| Message Signing (`REIVjOEVmEUMF`) | openid=openid_connect, client_auth_type=private_key_jwt, sender_constrain=dpop, fapi_request_method=signed_non_repudiation, fapi_response_mode=jarm | 70 | 1 | 66 | 2 | 1 | 0 | 0 |
+| Security Profile (`SSE8zaoMc0YAJ`) | openid=openid_connect, client_auth_type=mtls, sender_constrain=dpop | 46 | 1 | 42 | 2 | 1 | 0 | 0 |
+| Message Signing (`HSgNHxt2hwv0S`) | openid=openid_connect, client_auth_type=private_key_jwt, sender_constrain=dpop, fapi_request_method=signed_non_repudiation, fapi_response_mode=plain_response | 70 | 1 | 66 | 2 | 1 | 0 | 0 |
+| Security Profile (`gege29Vq0bsZn`) | openid=openid_connect, client_auth_type=mtls, sender_constrain=mtls | 37 | 1 | 33 | 2 | 1 | 0 | 0 |
+| Security Profile (`Xj5vhno15HMOv`) | openid=plain_oauth, client_auth_type=mtls, sender_constrain=mtls | 31 | 30 | 0 | 0 | 1 | 0 | 0 |
+| Security Profile (`xa0w910R4P4sc`) | openid=plain_oauth, client_auth_type=mtls, sender_constrain=dpop | 40 | 39 | 0 | 0 | 1 | 0 | 0 |
+| Security Profile (`TuwrD7ij9mMTP`) | openid=openid_connect, client_auth_type=private_key_jwt, sender_constrain=mtls | 47 | 1 | 43 | 2 | 1 | 0 | 0 |
+| Security Profile (`6ywBaEihHka5R`) | openid=plain_oauth, client_auth_type=private_key_jwt, sender_constrain=dpop | 50 | 49 | 0 | 0 | 1 | 0 | 0 |
+| Security Profile (`SA0mV6g03rsZq`) | openid=plain_oauth, client_auth_type=private_key_jwt, sender_constrain=mtls | 41 | 40 | 0 | 0 | 1 | 0 | 0 |
+| Message Signing (`HhSdPIVWLDJvi`) | openid=openid_connect, client_auth_type=private_key_jwt, sender_constrain=dpop, fapi_request_method=unsigned, fapi_response_mode=jarm | 56 | 1 | 52 | 2 | 1 | 0 | 0 |
 
-567 module runs: PASSED 539, REVIEW 12, WARNING 16
+595 module runs: PASSED 166, WARNING for the key type only 401,
+other WARNING 16, REVIEW 12.
 
 Every plan finished with no FAILED module.
 
 ## Not PASSED, and why
 
+- **WARNING, key type only**: `WarnOnUnusableJwksKeys`. Hekatekey's JWKS
+  publishes ML-DSA keys (`kty` `AKP`) next to the classical ones, and the
+  suite does not know that key type yet, so a module that reads the JWKS and
+  has nothing else to report ends in WARNING. No other condition of these
+  modules warned.
 - **REVIEW** `fapi2-security-profile-final-par-attempt-to-use-request_uri-for-different-client`
   (every plan): a `request_uri` pushed by one client, presented by
   another, gets the error page (`invalid_request_uri`) and never a
@@ -44,7 +50,7 @@ Every plan finished with no FAILED module.
   accepts an error page with a screenshot, which
   `conformance/review-uploader.py` uploaded; a certification submission
   needs a person to look at it.
-- **WARNING** `fapi2-security-profile-final-happy-flow` and
+- **WARNING, other** `fapi2-security-profile-final-happy-flow` and
   `fapi2-security-profile-final-test-claims-parameter-identity-claims`
   (OpenID Connect plans): `EnsureIdTokenDoesNotContainNonRequestedClaims` /
   `CheckForUnexpectedClaimsInIdToken` — ID tokens carry `org_id`, the
@@ -57,5 +63,6 @@ Every plan finished with no FAILED module.
   Brazil, AU-CDR, ConnectID, UAE, KSA, Chile) and the client-credentials
   profile: they need ecosystem-specific APIs (consents, payments,
   arrangements) hekatekey does not implement.
-- `authorization_request_type=rar` and `grant_management=enabled`: RAR
-  (RFC 9396) and Grant Management are not part of this branch.
+- `authorization_request_type=rar` (RFC 9396): no variant with it in
+  `conformance/fapi-run.sh` yet.
+- `grant_management=enabled`: hekatekey does not implement Grant Management.
