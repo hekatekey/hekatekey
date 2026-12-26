@@ -61,10 +61,8 @@ async fn lock_password(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: Uuid,
 ) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
-    sqlx::query("SELECT 1 FROM hekatekey_users WHERE user_id = $1 FOR NO KEY UPDATE")
-        .bind(user_id)
-        .execute(&mut **tx)
-        .await?;
+    let account = crate::session_store::SignInsOf::Account(user_id);
+    account.lock(tx).await?;
     sqlx::query_scalar("SELECT updated_at FROM hekatekey_credentials WHERE user_id = $1 FOR UPDATE")
         .bind(user_id)
         .fetch_optional(&mut **tx)

@@ -362,7 +362,7 @@ pub struct PendingApproval {
     #[schema(value_type = Vec<Object>)]
     pub described: Vec<Value>,
     pub acr_values: Vec<String>,
-    /// Whether approving needs a stronger sign-in than this session's (use
+    /// Whether approving needs a stronger or a newer sign-in than this session's (use
     /// `approveUrl` in a browser then).
     pub step_up_required: bool,
     pub approve_url: String,
@@ -460,7 +460,7 @@ pub struct ApprovalOutcome {
     request_body = ApprovalDecision,
     responses((status = 200, description = "Decided", body = ApprovalOutcome),
               (status = 400, description = "Not approve or deny", body = ErrorResponse),
-              (status = 403, description = "A stronger sign-in is needed (step-up), or a token issued to an application", body = ErrorResponse),
+              (status = 403, description = "A stronger or a new sign-in is needed (step-up), or a token issued to an application", body = ErrorResponse),
               (status = 404, description = "No such request for this user", body = ErrorResponse)))]
 pub async fn decide_approval(
     State(state): State<HekatekeyState>,
@@ -487,7 +487,7 @@ pub async fn decide_approval(
     if approve && !session_fits(&state, &request, &session).await? {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "step_up_required: approve this request on its approval page, with a second factor",
+            "step_up_required: approve this request on its approval page, which asks for the sign-in it needs",
         ));
     }
     let decided = if request.is_open(Utc::now()) {

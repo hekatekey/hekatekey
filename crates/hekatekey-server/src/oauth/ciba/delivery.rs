@@ -36,7 +36,8 @@ pub struct CibaDeliveryReport {
 
 /// Whether `session` satisfies what `request` asks of the approver's
 /// authentication: the right user, and a second factor when its
-/// `acr_values` ask for one and the user has one.
+/// `acr_values` ask for one and the user has one; and whether it can start the
+/// session of the approval.
 pub(super) async fn session_fits(
     state: &HekatekeyState,
     request: &BackchannelRequest,
@@ -60,7 +61,10 @@ pub(super) async fn session_fits(
             return Ok(false);
         }
     }
-    Ok(true)
+    let signed_in = session.signed_in();
+    signed_in
+        .is_usable(state, request.user_id, request.org_id)
+        .await
 }
 
 /// How a decision was made, for the audit log.

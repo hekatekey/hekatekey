@@ -257,15 +257,7 @@ pub(crate) async fn set(
             own.evidence.with_password(set_at)
         }
     };
-    let renewed = async {
-        // Asked before the event of this change hides an earlier one.
-        let held = evidence.holds(state, user_id, None).await?;
-        let keep = own.session.filter(|_| held);
-        let ended = state.sessions.end_sign_ins(user_id, None, keep).await;
-        let ended = ended.map_err(|e| internal_error("ending sign-ins in progress", e))?;
-        // Or since it was asked, just before this one.
-        Ok(evidence.after_own(ended).filter(|_| held))
-    };
+    let renewed = evidence.end_others(state, user_id, own.session);
     renewed.await.map_err(|error| NotSet {
         error,
         unchanged: false,

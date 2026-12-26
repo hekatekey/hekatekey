@@ -497,6 +497,19 @@ impl SignedIn {
         })
     }
 
+    /// Whether it can still start a session in `org_id`.
+    pub(crate) async fn is_usable(
+        &self,
+        auth: &HekatekeyState,
+        user_id: Uuid,
+        org_id: Uuid,
+    ) -> Result<bool, ApiError> {
+        let lifetimes = &auth.org_settings(org_id).await?.tokens.sessions;
+        let remember_me = lifetimes.remembers(self.remember_me);
+        let limits = lifetimes.session_since(remember_me, self.auth_time, Utc::now());
+        Ok(limits.is_some() && evidence::holds(auth, user_id, Some(org_id), &self.proof).await?)
+    }
+
     /// 403 unless it can still start a session: under `lifetimes`, and in
     /// `org_id` if that is there already. Asked before something is done
     /// that cannot be undone when no session follows.

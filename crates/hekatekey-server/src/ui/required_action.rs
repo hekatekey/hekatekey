@@ -605,7 +605,7 @@ pub async fn action_submit(
                     .confirm_totp_enrollment(user_id, code)
                     .await
                 {
-                    Ok(()) => Ok(Done::Success),
+                    Ok(()) => second_factor_added(&state, &mut interaction, user_id).await,
                     Err(e) if matches!(e.status_code(), 403 | 404) => {
                         Ok(Done::Again("action.error.totp"))
                     }
@@ -697,6 +697,46 @@ fn current_session(interaction: &Interaction) -> Option<Uuid> {
     interaction.state.session_id
 }
 
+/// What this interaction proves: without a sign-in of its own it uses the
+/// browser's session.
+async fn evidence_of(
+    state: &HekatekeyState,
+    interaction: &Interaction,
+    user_id: Uuid,
+) -> Result<Evidence, crate::ApiError> {
+    let done = interaction.state.authenticated.as_ref();
+    match done.and_then(|done| done.evidence) {
+        Some(evidence) => Ok(evidence),
+        None => Evidence::of(state, user_id).await,
+    }
+}
+
+/// Go on with `renewed`, if the sign-in does.
+async fn renew(
+    state: &HekatekeyState,
+    interaction: &mut Interaction,
+    renewed: Option<Evidence>,
+) -> Result<(), crate::ApiError> {
+    if let (Some(done), Some(renewed)) = (interaction.state.authenticated.as_mut(), renewed) {
+        done.evidence = Some(renewed);
+        interaction::save(state, interaction).await?;
+    }
+    Ok(())
+}
+
+/// The other sign-ins in progress did not prove the factor there is now.
+async fn second_factor_added(
+    state: &HekatekeyState,
+    interaction: &mut Interaction,
+    user_id: Uuid,
+) -> Result<Done, crate::ApiError> {
+    let evidence = evidence_of(state, interaction, user_id).await?;
+    let session = current_session(interaction);
+    let renewed = evidence.end_others(state, user_id, session).await?;
+    renew(state, interaction, renewed).await?;
+    Ok(Done::Success)
+}
+
 /// `UpdatePassword.processAction`: the two fields must match, the password
 /// pass the policy; "sign out from other devices" (checked by default)
 /// ends every other session of the user.
@@ -728,12 +768,7 @@ async fn update_password(
         Err(e) => return Err(e),
     }
     let keep = current_session(interaction);
-    // Without a sign-in of its own the interaction uses the browser's session.
-    let done = interaction.state.authenticated.as_ref();
-    let evidence = match done.and_then(|done| done.evidence) {
-        Some(evidence) => evidence,
-        None => Evidence::of(state, user_id).await?,
-    };
+    let evidence = evidence_of(state, interaction, user_id).await?;
     let own = Own {
         evidence,
         session: keep,
@@ -753,10 +788,7 @@ async fn update_password(
         Err(e) => return Err(e.into()),
     };
     // Changed, whether or not the sign-in goes on.
-    if let (Some(done), Some(renewed)) = (interaction.state.authenticated.as_mut(), renewed) {
-        done.evidence = Some(renewed);
-        interaction::save(state, interaction).await?;
-    }
+    renew(state, interaction, renewed).await?;
     login_hardening::record(
         state,
         client_ctx

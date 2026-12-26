@@ -413,6 +413,14 @@ there, with a warning in the log for each realm:
 - `internationalizationEnabled: false` alone is not carried over: a realm that
   was read and written back had it without anyone asking for it.
 
+### Upgrading: sign-ins in progress
+
+Stop every instance of the earlier version before migration `0028_sign_ins`:
+beside the new one, it writes sessions and second factor challenges without
+what a sign-in now has to prove. The migration forgets the challenges that wait
+for a code and the reset links that are open, so whoever is at one of these
+starts again. Sessions go on.
+
 ### Passkeys (WebAuthn)
 
 | Field | Type | Default | Scope | Meaning |

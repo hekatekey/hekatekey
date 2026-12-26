@@ -677,20 +677,6 @@ pub(crate) async fn approve(
         )));
     };
     let locale = render::locale_for(headers, &flow.request.ui_locales, None);
-    if let Some(interaction) = &flow.interaction {
-        let completed = state
-            .provider
-            .oidc
-            .complete_interaction(interaction.id, Utc::now())
-            .await
-            .map_err(|e| crate::internal_error("completing the interaction", e))?;
-        if !completed {
-            return Err(Rejection::Page {
-                code: "invalid_request",
-                description_key: "error.interaction_expired",
-            });
-        }
-    }
     let settings = state.org_settings(org_id).await?;
     let details = flow
         .request
@@ -698,6 +684,7 @@ pub(crate) async fn approve(
         .as_ref()
         .and_then(Value::as_array)
         .map(|entries| Value::Array(settings.grants.details.enrich(entries)));
+    // Before the interaction is spent: without a session it can go on.
     let session = start_session(
         state,
         approver.user_id,
@@ -706,6 +693,21 @@ pub(crate) async fn approve(
         &approver.signed_in,
     )
     .await?;
+    if let Some(interaction) = &flow.interaction {
+        let completed = state
+            .provider
+            .oidc
+            .complete_interaction(interaction.id, Utc::now())
+            .await
+            .map_err(|e| crate::internal_error("completing the interaction", e))?;
+        if !completed {
+            let _ = state.sessions.revoke_session(session.session_id).await;
+            return Err(Rejection::Page {
+                code: "invalid_request",
+                description_key: "error.interaction_expired",
+            });
+        }
+    }
     let grant = ApprovedGrant {
         user_id: approver.user_id,
         org_id,

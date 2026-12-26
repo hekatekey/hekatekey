@@ -26,9 +26,13 @@ use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::scim::store::{AccountEmail, UserWrite};
+use hekatekey_identity::session::{SessionLimits, SessionStore};
 use hekatekey_postgres::keycloak_import::import;
 use hekatekey_postgres::keycloak_store::{hekatekey_client_id, role_claims};
-use hekatekey_postgres::{PgCredentialStore, PgOrganizationStore, PgPasswordResetStore};
+use hekatekey_postgres::{
+    PgCredentialStore, PgOrganizationStore, PgPasswordResetStore, PgSessionStore,
+};
+use hekatekey_storage_contract::started;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use uuid::Uuid;
@@ -461,6 +465,91 @@ async fn re_import_is_idempotent_and_keeps_changed_passwords() {
             .is_err(),
         "the re-import did not bring the old password back"
     );
+    db.cleanup().await;
+}
+
+/// An import writes its organization first and its users one by one, and
+/// commits at the end: meanwhile its members sign in.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_waits_for_an_import_to_sign_in() {
+    let Some((pool, db)) = isolated_pool("held").await else {
+        return;
+    };
+    let mut plan = plan(options());
+    let policy = administrator_policy();
+    let first = import(&pool, &plan, &policy, &ImportRun::default()).await;
+    let org_id = first.unwrap().org_id;
+    plan.display_name = "Renamed".into();
+
+    // The import stops at its last user.
+    let mut gate = pool.begin().await.unwrap();
+    let last = plan.users.iter().rev().find_map(|user| user.email.clone());
+    let last = last.unwrap();
+    sqlx::query("SELECT 1 FROM hekatekey_users WHERE email = $1 FOR UPDATE")
+        .bind(&last)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let importer = pool.clone();
+    let importing = tokio::spawn(async move {
+        let run = ImportRun {
+            dry_run: true,
+            ..ImportRun::default()
+        };
+        import(&importer, &plan, &policy, &run).await
+    });
+    let blocked = "SELECT count(*) FROM pg_stat_activity \
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    while count(&pool, blocked).await == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let alice = orgs.get_user_by_email("alice@acme.example.test").await;
+    let limits = SessionLimits::lasting(chrono::Duration::hours(1));
+    let sessions = PgSessionStore::new(pool.clone());
+    let user_id = alice.unwrap().user_id;
+    let new = started(Uuid::new_v4(), user_id, org_id, limits, None, None);
+    let session = tokio::select! {
+        session = sessions.create_session(new) => session.unwrap(),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => panic!("it waits"),
+    };
+    assert!(session.is_some());
+    assert!(!importing.is_finished());
+    gate.rollback().await.unwrap();
+    importing.await.unwrap().unwrap();
+    db.cleanup().await;
+}
+
+/// Whom an import disables signs in again once enabled.
+#[tokio::test]
+async fn an_import_ends_the_sign_ins_of_whom_it_disables() {
+    let Some((pool, db)) = isolated_pool("disables").await else {
+        return;
+    };
+    let mut plan = plan(options());
+    let policy = administrator_policy();
+    let summary = import(&pool, &plan, &policy, &ImportRun::default()).await;
+    let org_id = summary.unwrap().org_id;
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let id = async |email: &str| orgs.get_user_by_email(email).await.unwrap().user_id;
+    let alice = id("alice@acme.example.test").await;
+    let bob = id("bob@acme.example.test").await;
+    let admin = hekatekey_postgres::storage(pool.clone()).admin;
+    let began = admin.access_state(Some(alice), org_id).await.unwrap();
+
+    for user in &mut plan.users {
+        user.enabled &= user.username != "alice";
+    }
+    import(&pool, &plan, &policy, &ImportRun::default())
+        .await
+        .unwrap();
+    admin.set_user_disabled(alice, false).await.unwrap();
+    for (user, ended) in [(alice, true), (bob, false)] {
+        let now = admin.access_state(Some(user), org_id).await.unwrap();
+        let since = now.account_sign_ins_since;
+        assert_eq!(since.is_some_and(|since| since >= began.read_at), ended);
+    }
     db.cleanup().await;
 }
 

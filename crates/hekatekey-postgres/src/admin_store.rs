@@ -23,7 +23,7 @@ use hekatekey_identity::session::Session;
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
-use crate::session_store::{ACCOUNT_SIGN_INS_SINCE, NEXT_EVENT, SIGN_INS_SINCE};
+use crate::session_store::{SignInsOf, ACCOUNT_SIGN_INS_SINCE, NEXT_EVENT, SIGN_INS_SINCE};
 use crate::store::membership_from_row;
 
 pub struct PgAdminStore {
@@ -272,6 +272,8 @@ impl UserAdminStore for PgAdminStore {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let change = |now| Some(MemberStanding { suspended, ..now });
         crate::owners::check_change(&mut tx, org_id, user_id, change).await?;
+        let member = SignInsOf::Member { org_id, user_id };
+        member.lock(&mut tx).await.map_err(db_err)?;
         let result = sqlx::query(&format!(
             "UPDATE hekatekey_memberships \
              SET suspended_at = CASE WHEN $3 THEN COALESCE(suspended_at, now()) ELSE NULL END, \
@@ -296,6 +298,9 @@ impl UserAdminStore for PgAdminStore {
 
     #[tracing::instrument(skip(self), fields(%user_id))]
     async fn set_user_disabled(&self, user_id: Uuid, disabled: bool) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let account = SignInsOf::Account(user_id);
+        account.lock(&mut tx).await.map_err(db_err)?;
         let result = sqlx::query(&format!(
             "UPDATE hekatekey_users \
              SET disabled_at = CASE WHEN $2 THEN COALESCE(disabled_at, now()) ELSE NULL END, \
@@ -305,17 +310,20 @@ impl UserAdminStore for PgAdminStore {
         ))
         .bind(user_id)
         .bind(disabled)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
         if result.rows_affected() == 0 {
             return Err(Error::not_found("User", user_id.to_string()));
         }
-        Ok(())
+        tx.commit().await.map_err(db_err)
     }
 
     #[tracing::instrument(skip(self), fields(%org_id))]
     async fn set_organization_suspended(&self, org_id: Uuid, suspended: bool) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let organization = SignInsOf::Organization(org_id);
+        organization.lock(&mut tx).await.map_err(db_err)?;
         let result = sqlx::query(&format!(
             "UPDATE hekatekey_organizations \
              SET suspended_at = CASE WHEN $2 THEN COALESCE(suspended_at, now()) ELSE NULL END, \
@@ -325,13 +333,13 @@ impl UserAdminStore for PgAdminStore {
         ))
         .bind(org_id)
         .bind(suspended)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
         if result.rows_affected() == 0 {
             return Err(Error::not_found("Organization", org_id.to_string()));
         }
-        Ok(())
+        tx.commit().await.map_err(db_err)
     }
 
     #[tracing::instrument(skip(self), fields(%org_id))]
@@ -340,19 +348,22 @@ impl UserAdminStore for PgAdminStore {
         org_id: Uuid,
         not_before: Option<DateTime<Utc>>,
     ) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let organization = SignInsOf::Organization(org_id);
+        organization.lock(&mut tx).await.map_err(db_err)?;
         let result = sqlx::query(
             "UPDATE hekatekey_organizations SET tokens_not_before = $2, updated_at = now() \
              WHERE org_id = $1",
         )
         .bind(org_id)
         .bind(not_before)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
         if result.rows_affected() == 0 {
             return Err(Error::not_found("Organization", org_id.to_string()));
         }
-        Ok(())
+        tx.commit().await.map_err(db_err)
     }
 
     #[tracing::instrument(skip(self), fields(%org_id))]
@@ -453,6 +464,8 @@ impl SessionAdminStore for PgAdminStore {
     #[tracing::instrument(skip(self), fields(%org_id))]
     async fn revoke_all_sessions_for_org(&self, org_id: Uuid) -> Result<u64, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let organization = SignInsOf::Organization(org_id);
+        organization.lock(&mut tx).await.map_err(db_err)?;
         sqlx::query(&format!(
             "UPDATE hekatekey_organizations SET sign_ins_since = {NEXT_EVENT} \
              WHERE org_id = $1"

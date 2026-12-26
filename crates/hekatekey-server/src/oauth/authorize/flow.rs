@@ -653,6 +653,20 @@ pub(crate) async fn advance(
         ));
     }
 
+    // An approval starts a session of its own, for whoever asked for it: by
+    // a session that can start no other, the user signs in again first.
+    if !identity.fresh && (request.device.is_some() || request.approval.is_some()) {
+        let session = flow.browser.as_ref().map(|session| session.signed_in());
+        let usable = match session {
+            Some(session) => session.is_usable(state, identity.user_id, org_id).await?,
+            None => false,
+        };
+        if !usable {
+            sign_in_again(state, flow).await?;
+            return Ok(Step::Login);
+        }
+    }
+
     // 3. The session this authorization belongs to (`None` on the headless
     // API, which cannot set the cookie: the browser establishes it when it
     // resumes, after consent).

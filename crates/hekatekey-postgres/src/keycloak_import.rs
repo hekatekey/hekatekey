@@ -54,6 +54,7 @@ use crate::oidc_store::{put_client_policy, StoredClientPolicy};
 use crate::owners;
 use crate::password_reset_store::end_links_to_other_addresses;
 use crate::saml_store::{insert_service_provider, replace_service_provider, set_realm_key};
+use crate::session_store::NEXT_EVENT;
 
 /// Hekatekey's membership roles, realm roles of every realm already.
 const MEMBERSHIP_ROLES: [&str; 4] = ["owner", "admin", "member", "viewer"];
@@ -703,7 +704,7 @@ async fn write_user(
     .await
     .map_err(db_err)?;
     let by_email: Option<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1) FOR UPDATE",
+        "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1) FOR NO KEY UPDATE",
     )
     .bind(&user.email)
     .fetch_optional(&mut **tx)
@@ -810,13 +811,14 @@ async fn write_user(
     let created = owned && known_member.is_none();
     let mut new_fingerprint = last_hash.clone();
     if owned {
-        sqlx::query(
+        sqlx::query(&format!(
             "UPDATE hekatekey_users SET email = coalesce($2, email), display_name = $3, \
                  email_verified = CASE WHEN $2 IS NULL THEN email_verified ELSE $5 END, \
                  updated_at = now(), \
-                 disabled_at = CASE WHEN $4 THEN NULL ELSE coalesce(disabled_at, now()) END \
-             WHERE user_id = $1",
-        )
+                 disabled_at = CASE WHEN $4 THEN NULL ELSE coalesce(disabled_at, now()) END, \
+                 sign_ins_since = CASE WHEN $4 THEN sign_ins_since ELSE {NEXT_EVENT} END \
+             WHERE user_id = $1"
+        ))
         .bind(user_id)
         .bind(account_email)
         .bind(&user.display_name)

@@ -454,6 +454,55 @@ async fn the_sign_in_that_changes_the_password_goes_on() {
     ann.world.done().await;
 }
 
+/// Setting up an authenticator on the page ends the sign-ins that proved a
+/// password alone; the one it was done in goes on, with a session or as the
+/// first thing after the password.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sign_in_that_adds_a_second_factor_goes_on() {
+    let Some(ann) = ann("unfinished_own_factor").await else {
+        return;
+    };
+    let app = &ann.world.app;
+    let request = Authorize::new("web", REDIRECT)
+        .set("scope", "openid")
+        .set("kc_action", "CONFIGURE_TOTP");
+    let url = request.url(&app.url("/realms/acme"));
+    let url = url.replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    for has_session in [true, false] {
+        let user = ann.id.parse().unwrap();
+        let mfa = &app.state.storage().mfa;
+        mfa.disable_totp(user, None).await.unwrap();
+        let (other, waiting) = ann.at_consent(PASSWORD).await;
+        let browser = if has_session {
+            ann.at_consent(PASSWORD).await.0
+        } else {
+            Browser::new(app)
+        };
+        let mut page = browser.open(&url).await.page();
+        if !has_session {
+            page = browser.login(&page, EMAIL, PASSWORD).await.page();
+        }
+        let secret = page.text("#totp-secret").expect("a secret");
+        let code = generate_current_totp_code(secret.trim(), Utc::now()).unwrap();
+        let mut answer = browser.submit(&page, &[("totp", &code)], None).await;
+
+        let login = other.approve(&waiting).await.page();
+        assert!(login.has("input[name=password]"), "{}", login.body);
+
+        if let Landing::Page(page) = &answer {
+            assert!(page.has("button#consent-approve"), "{}", page.body);
+            answer = browser.approve(page).await;
+        }
+        let status = answer.param("kc_action_status");
+        assert_eq!(status.as_deref(), Some("success"));
+        assert!(answer.param("code").is_some());
+        // Consent is asked again the next time round.
+        let withdraw = "DELETE FROM hekatekey_consents";
+        ann.world.sql(withdraw).await;
+    }
+    ann.world.done().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_password_waiting_for_its_second_factor_ends_too() {
     let Some(ann) = ann("unfinished_second_factor").await else {

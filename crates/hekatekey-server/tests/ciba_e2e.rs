@@ -285,6 +285,51 @@ async fn an_approval_follows_its_organization_and_the_session_it_is_given_in() {
     world.db.cleanup().await;
 }
 
+/// A session that proves no more goes on, but approves nothing: its user signs
+/// in again.
+#[tokio::test]
+async fn a_session_that_proves_no_more_signs_in_again_to_approve() {
+    let Some(world) = world("ciba_again", json!({}), None).await else {
+        return;
+    };
+    let client = ciba_client(&world, "poll", json!({})).await;
+    let form = [("scope", "openid"), ("login_hint", "ada@example.com")];
+    let (status, started) = bc_authorize(&world, &client, &form).await;
+    assert_eq!(status, 200, "{started}");
+    let link = world.mailer.approve_link("ada@example.com").await;
+    let browser = Browser::new(&world.app);
+    let login = browser.open(&link).await.page();
+    let email = "ada@example.com";
+    let mut approval = browser.login(&login, email, PASSWORD).await.page();
+    assert!(approval.has("button#approve"), "{}", approval.body);
+
+    let approve = Some(("decision", "approve"));
+    for asked in [true, false] {
+        let sessions = &world.app.state.storage().sessions;
+        let user = world.user.user_id.parse().unwrap();
+        sessions.end_sign_ins(user, None, None).await.unwrap();
+        let login = if asked {
+            browser.submit(&approval, &[], approve).await.page()
+        } else {
+            browser.open(&link).await.page()
+        };
+        assert!(login.has("input[name=password]"), "{}", login.body);
+        approval = browser.login(&login, email, PASSWORD).await.page();
+        assert!(approval.has("button#approve"), "{}", approval.body);
+    }
+    // The inbox says so too, before and when it is decided there.
+    let listed = pending(&world).await;
+    assert_eq!(listed[0]["stepUpRequired"], true, "{listed:?}");
+    let id = listed[0]["id"].as_str().unwrap();
+    let (status, body) = inbox_decide(&world, id, "approve").await;
+    assert_eq!(status, 403, "{body}");
+
+    let done = browser.submit(&approval, &[], approve).await.page();
+    let outcome = done.attr("#result", "data-outcome");
+    assert_eq!(outcome.as_deref(), Some("approved"));
+    world.db.cleanup().await;
+}
+
 // req: oidc-ciba-7.1-c, oidc-ciba-7.1-g, oidc-ciba-7.2-c, oidc-ciba-7.2-d, oidc-ciba-7.2-e, oidc-ciba-7.2-f, oidc-ciba-7.2-g, oidc-ciba-13-a, oidc-ciba-13-b, oidc-ciba-7.1-h, oidc-ciba-4-f
 #[tokio::test]
 async fn requests_are_validated_and_errors_are_json() {
