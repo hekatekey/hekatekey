@@ -50,6 +50,7 @@ mod profile;
 mod realms;
 mod required_actions;
 mod roles;
+pub(crate) use roles::group_administers;
 mod saml_clients;
 mod scopes;
 pub(crate) mod service_accounts;
@@ -65,6 +66,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::keycloak_representation::Refusal;
 use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
 use hekatekey_identity::scim::ScimError;
 use serde_json::{json, Value};
@@ -545,6 +547,10 @@ impl KcError {
     pub fn status(&self) -> StatusCode {
         self.status
     }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
 }
 
 impl IntoResponse for KcError {
@@ -564,6 +570,15 @@ impl IntoResponse for KcError {
             );
         }
         response
+    }
+}
+
+impl From<Refusal> for KcError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Invalid(message) => KcError::bad_request(message),
+            Refusal::Unsupported(message) => KcError::not_implemented(message),
+        }
     }
 }
 

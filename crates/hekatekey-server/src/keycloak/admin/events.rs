@@ -15,10 +15,11 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Days, NaiveDate, TimeZone, Utc};
 use hekatekey_identity::audit::{AuditEvent, AuditEventType, AuditQuery, MAX_AUDIT_PAGE_SIZE};
+use hekatekey_identity::keycloak_representation::client::client_uuid;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::clients::{client_uuid, ClientIds};
+use super::clients::ClientIds;
 use super::{object, Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
 
@@ -176,6 +177,9 @@ fn user_event_type(event: &AuditEvent) -> Option<(&'static str, Option<&'static 
             Some("refresh_token") => ("REFRESH_TOKEN", None),
             Some("client_credentials") => ("CLIENT_LOGIN", None),
             Some("password") => ("LOGIN", None),
+            Some("urn:ietf:params:oauth:grant-type:jwt-bearer") => {
+                ("JWT_AUTHORIZATION_GRANT", None)
+            }
             Some("urn:openid:params:grant-type:ciba") => ("AUTHREQID_TO_TOKEN", None),
             Some("urn:ietf:params:oauth:grant-type:device_code") => {
                 ("OAUTH2_DEVICE_CODE_TO_TOKEN", None)

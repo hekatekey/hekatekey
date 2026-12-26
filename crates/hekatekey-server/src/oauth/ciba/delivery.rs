@@ -168,16 +168,10 @@ pub(super) async fn decide(
         .as_ref()
         .and_then(Value::as_array)
         .map(|entries| Value::Array(settings.grants.details.enrich(entries)));
-    let grant_session = crate::auth::routes::start_oidc_session(
-        state,
-        request.user_id,
-        request.org_id,
-        client_ctx,
-        session.auth_time,
-        &session.amr,
-        session.remember_me,
-    )
-    .await?;
+    let (user_id, org_id) = (request.user_id, request.org_id);
+    let signed_in = session.signed_in();
+    let grant_session =
+        crate::auth::routes::start_session(state, user_id, org_id, client_ctx, &signed_in).await?;
     let grant = ApprovedGrant {
         user_id: request.user_id,
         org_id: request.org_id,

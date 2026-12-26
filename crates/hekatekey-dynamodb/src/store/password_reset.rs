@@ -4,9 +4,13 @@ use hekatekey_core::Error;
 use hekatekey_identity::password_reset::{PasswordReset, PasswordResetStore};
 use uuid::Uuid;
 
+use super::admin::after;
+use super::credential::{credential_key, set_at};
+use super::org::normalized;
 use super::{lost_race, now, user_key, user_pk, MAX_RACES};
 use crate::item::Item;
 use crate::key::Key;
+use crate::table::Table;
 use crate::tx::{backoff, Expr, Tx};
 use crate::TxError;
 
@@ -24,8 +28,35 @@ fn token_key(token_hash: &str) -> Key {
 /// The user's newest reset, the only one that can be pending. Every new
 /// reset replaces it on condition that it did not change, so two requests
 /// at once cannot leave two usable links.
-fn latest_key(user_id: Uuid) -> Key {
+pub(super) fn latest_key(user_id: Uuid) -> Key {
     Key::new(user_pk(user_id), "LATESTRESET")
+}
+
+/// End the user's newest reset, part of a write that changes their email. A
+/// used one too: it may be given back. A reset created meanwhile fails the
+/// transaction.
+pub(super) async fn end_latest(table: &Table, tx: &mut Tx, user_id: Uuid) -> Result<(), Error> {
+    let latest = table.get(latest_key(user_id)).await?;
+    tx.check(table, latest_key(user_id), unchanged(latest.as_ref())?);
+    let Some(latest) = latest else { return Ok(()) };
+    let key = reset_key(latest.uuid("reset_id")?);
+    // Deleted by its TTL, or over already: nothing to end.
+    let open = table.get(key.clone()).await?;
+    let open = open.map(|item| reset_from(&item)).transpose()?;
+    if open.is_some_and(|reset| reset.superseded_at.is_none()) {
+        let superseded = Expr::new("SET superseded_at = :now").value(":now", now());
+        let still = Expr::new("attribute_exists(pk) AND attribute_not_exists(superseded_at)");
+        tx.update(table, key, superseded, Some(still));
+    }
+    Ok(())
+}
+
+/// The newest reset is still the one read.
+fn unchanged(latest: Option<&Item>) -> Result<Expr, Error> {
+    Ok(match latest {
+        Some(item) => Expr::new("reset_id = :latest").value(":latest", item.uuid("reset_id")?),
+        None => Expr::absent(),
+    })
 }
 
 const PENDING: &str = "attribute_exists(pk) AND attribute_not_exists(used_at) \
@@ -35,11 +66,13 @@ fn reset_from(item: &Item) -> Result<PasswordReset, Error> {
     Ok(PasswordReset {
         reset_id: item.uuid("reset_id")?,
         user_id: item.uuid("user_id")?,
+        email: item.str("email")?.to_string(),
         token_hash: item.str("token_hash")?.to_string(),
         created_at: item.time("created_at")?,
         expires_at: item.time("expires_at")?,
         used_at: item.opt_time("used_at")?,
         superseded_at: item.opt_time("superseded_at")?,
+        password_set_at: item.opt_time("password_set_at")?,
     })
 }
 
@@ -48,28 +81,45 @@ impl PasswordResetStore for DynamoPasswordResetStore {
     async fn create_password_reset(
         &self,
         user_id: Uuid,
+        email: &str,
         token_hash: &str,
         ttl: Duration,
     ) -> Result<PasswordReset, Error> {
+        let not_theirs = || Error::not_found("User", user_id.to_string());
         for attempt in 0..MAX_RACES {
+            let account = self
+                .table
+                .get(user_key(user_id))
+                .await?
+                .ok_or_else(not_theirs)?;
+            let theirs = match account.opt_str("email")? {
+                Some(theirs) if normalized(theirs) != normalized(email) => return Err(not_theirs()),
+                Some(theirs) => Expr::new("email = :email").value(":email", theirs),
+                None => Expr::new("attribute_exists(pk) AND attribute_not_exists(email)"),
+            };
             let latest = self.table.get(latest_key(user_id)).await?;
             let reset_id = Uuid::now_v7();
-            let created_at = now();
+            let password = self.table.get(credential_key(user_id)).await?;
+            let password_set_at = password.as_ref().map(set_at).transpose()?;
+            let since = account.opt_time("sign_ins_since")?;
+            let created_at = after(now(), since);
             let expires_at = created_at + ttl;
             // Counted for a day whatever its lifetime: the request cap.
             let garbage_at = expires_at.max(created_at) + Duration::days(1);
             let item = Item::new(reset_key(reset_id), "password_reset")
                 .with("reset_id", reset_id)
                 .with("user_id", user_id)
+                .with("email", email)
                 .with("token_hash", token_hash)
                 .with("created_at", created_at)
                 .with("expires_at", expires_at)
+                .with_opt("password_set_at", password_set_at)
                 .with_ttl(garbage_at);
             let reset = reset_from(&item)?;
             let own = Key::new(user_pk(user_id), format!("RESET#{reset_id}"));
 
             let mut tx = Tx::new();
-            let user = tx.check(&self.table, user_key(user_id), Expr::exists());
+            tx.check(&self.table, user_key(user_id), theirs);
             tx.put(&self.table, item, Some(Expr::absent()));
             let token = tx.put(
                 &self.table,
@@ -85,16 +135,10 @@ impl PasswordResetStore for DynamoPasswordResetStore {
                     .with_ttl(garbage_at),
                 None,
             );
-            let unchanged = match &latest {
-                Some(item) => {
-                    Expr::new("reset_id = :latest").value(":latest", item.uuid("reset_id")?)
-                }
-                None => Expr::absent(),
-            };
             tx.put(
                 &self.table,
                 Item::new(latest_key(user_id), "latest_reset").with("reset_id", reset_id),
-                Some(unchanged),
+                Some(unchanged(latest.as_ref())?),
             );
             if let Some(latest) = &latest {
                 let key = reset_key(latest.uuid("reset_id")?);
@@ -109,13 +153,11 @@ impl PasswordResetStore for DynamoPasswordResetStore {
             }
             match self.table.commit(tx).await {
                 Ok(()) => return Ok(reset),
-                Err(e) if e.failed_at(user) => {
-                    return Err(Error::not_found("User", user_id.to_string()))
-                }
                 Err(e) if e.failed_at(token) => {
                     return Err(Error::Database("the reset token is taken".to_string()))
                 }
-                // The latest reset was replaced or used meanwhile.
+                // The latest reset was replaced or used meanwhile, or the
+                // account changed.
                 Err(TxError::Condition(_)) => backoff(attempt).await,
                 Err(e) => return Err(e.unexpected("create password reset")),
             }

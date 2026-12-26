@@ -298,14 +298,24 @@ Where PostgreSQL updates many rows, this backend adds a counter to the parent:
 
 A session stores the three epochs, read just before it is created. `get_session`
 reads the parents and reports the session as revoked if an epoch has moved. So
-a session created during a revocation is born revoked, and creating one needs
-no check of its parents in the transaction: that check would make the sign-ins
-to one organization conflict with each other. Counters are used and not
+a session created during a revocation is born revoked, and creating one does not
+check its organization in the transaction: that check would make the sign-ins
+to one organization conflict with each other. The marks of its user and
+membership (next paragraphs) and the date of the password are checked in it: a
+sign-in that has ended starts no session. Counters are used and not
 timestamps, because Lambda instances' clocks differ.
 
 The epoch of a user in an organization is not on the membership. A session can
 exist without one, and removing and adding a member again would reset it and
 revive revoked sessions.
+
+The sign-ins in progress of a user are ended by a time, `sign_ins_since` on the
+user, the membership, the activity item or the organization, because there is
+nothing of theirs to walk. The database has no clock to give, so here the
+instances' clocks have to agree (NTP): a sign-in begun less than their
+difference before the event may still be finished. A replaced password does not
+depend on it: a sign-in, a second factor challenge and a reset link each keep
+the date of the password they saw, which has to be the same at the end.
 
 After the gate, the same call walks the pointers and stamps `revoked_at` on
 each item. This gives the count the trait returns, and queues back-channel

@@ -804,6 +804,23 @@ async fn a_directorys_sign_in_holds_in_its_organization_and_operates_nothing() {
         assert_eq!(refused.status, 403, "{path}: {}", refused.text);
     }
 
+    // Nor as the organization's owner what only an owner does.
+    let org = uuid::Uuid::parse_str(&world.owner.org).unwrap();
+    let owner = hekatekey_identity::role::Role::Owner;
+    let orgs = &world.app.state.storage().orgs;
+    orgs.change_member_role(org, ana_id, owner).await.unwrap();
+    let transfer = browser
+        .http
+        .post(world.app.url("/organizations/current/transfer-ownership"))
+        .json(&json!({ "userId": world.owner.user_id }));
+    let refused = send(transfer).await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    assert!(
+        refused.text.contains("identity provider"),
+        "{}",
+        refused.text
+    );
+
     // The sign-in that belongs to no organization does not take it.
     let login = |name: &str, password: &str| {
         let body = json!({ "email": name, "password": password });
@@ -836,7 +853,10 @@ async fn a_directory_that_is_down_is_an_error_and_no_old_password_works() {
     let ana = uuid::Uuid::parse_str(&world.id_of("ana").await).unwrap();
     let credentials = world.app.state.storage().credentials.clone();
     let hash = hekatekey_identity::credential::hash_password("an old one").unwrap();
-    credentials.set_password_hash(ana, &hash, 0).await.unwrap();
+    credentials
+        .set_password_hash(ana, &hash, 0, None)
+        .await
+        .unwrap();
 
     for fault in [
         Fault::Down,
@@ -2338,7 +2358,10 @@ impl World {
         let hash = reset::hash_password_reset_token(&token);
         let resets = &self.app.state.storage().password_resets;
         let ttl = chrono::Duration::minutes(30);
-        let made = resets.create_password_reset(user, &hash, ttl).await;
+        let address = format!("{name}@directory.example");
+        let made = resets
+            .create_password_reset(user, &address, &hash, ttl)
+            .await;
         made.unwrap();
         token
     }
@@ -2403,6 +2426,65 @@ async fn a_new_password_always_ends_sessions_and_only_then_spends_the_link() {
         if !by_admin {
             assert_eq!(world.use_reset(&token, NEW).await.status, 400);
         }
+    }
+    world.done().await;
+}
+
+/// The directory keeps the password, so nothing here says when it was set.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_password_in_the_directory_ends_the_sign_ins_in_progress() {
+    const NEW: &str = "a brand new password";
+    let world = world!("ldap_unfinished");
+    world.ldap.add_person("ana", SECRET);
+    let directory = world.connect(&[("editMode", "WRITABLE")]).await;
+    let (own, _) = world.tokens("ana", SECRET).await;
+    let session = own.post_form(&world.app.url("/auth/token"), &[]).await;
+    let session = bearer(session.json()["access_token"].as_str().unwrap());
+    let post = async |path: &str, body: Value| {
+        let done = send(session.post(world.app.url(path)).json(&body)).await;
+        assert!(done.status < 300, "{path}: {}", done.text);
+        done.body
+    };
+    let secret = post("/auth/mfa/enroll", json!({ "password": SECRET })).await;
+    let secret = secret["secret"].as_str().unwrap().to_string();
+    let code = |ahead| {
+        let at = chrono::Utc::now() + chrono::Duration::seconds(ahead);
+        hekatekey_identity::mfa::generate_current_totp_code(&secret, at).unwrap()
+    };
+    post("/auth/mfa/confirm", json!({ "code": code(0) })).await;
+
+    let browser = Browser::new(&world.app);
+    let (login, _) = world.login_page(&browser).await;
+    let page = browser.login(&login, "ana", SECRET).await.page();
+    assert!(page.has("input[name=code]"), "{}", page.body);
+    let link = world.reset_token("ana").await;
+    let changed = world.change(&own, SECRET, NEW).await;
+    assert_eq!(changed.status, 204, "{}", changed.text);
+    let fields = [("code", code(30))];
+    let fields = [(fields[0].0, fields[0].1.as_str())];
+    let page = browser.submit(&page, &fields, None).await.page();
+    assert!(page.has("input[name=password]"), "{}", page.body);
+    assert_eq!(world.use_reset(&link, SECRET).await.status, 400);
+
+    // Nor is a link good once the directory has another address.
+    let link = world.reset_token("ana").await;
+    for mail in ["ana@other.example", "ana@directory.example"] {
+        world.ldap.set(&dn("ana"), "mail", &[mail]);
+        world.full_sync(&directory).await;
+    }
+    assert_eq!(world.use_reset(&link, SECRET).await.status, 400);
+
+    // Whoever the directory no longer has was signed out, and comes back as
+    // somebody who signs in again.
+    let page = browser.login(&page, "ana", NEW).await.page();
+    assert!(page.has("input[name=code]"), "{}", page.body);
+    world.ldap.remove(&dn("ana"));
+    world.full_sync(&directory).await;
+    world.ldap.add_person("ana", NEW);
+    world.full_sync(&directory).await;
+    match browser.submit(&page, &fields, None).await {
+        Landing::Page(page) => assert!(!page.has("button#consent-approve"), "{}", page.body),
+        landing => assert!(landing.param("code").is_none()),
     }
     world.done().await;
 }

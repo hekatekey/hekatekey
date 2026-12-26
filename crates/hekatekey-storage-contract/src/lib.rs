@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::agent::AgentStore;
 use hekatekey_identity::audit::AuditStore;
 use hekatekey_identity::backchannel::BackchannelStore;
@@ -25,13 +26,14 @@ use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::rate_limit::RateLimitStore;
 use hekatekey_identity::required_actions::RequiredActionStore;
 use hekatekey_identity::scim::store::ScimStore;
-use hekatekey_identity::session::SessionStore;
+use hekatekey_identity::session::{NewSession, Proof, SessionLimits, SessionStore};
 use hekatekey_identity::signing_key::SigningKeyStore;
 use hekatekey_identity::storage::{
     AdminStorage, AuthorizationStorage, FederatedIdentityStore, InitialAccessTokenStore,
     JwtReplayStore, MfaChallengeStorage, OAuthClientStorage, OidcStore, Provisioner,
     RefreshTokenStorage, Storage, SubjectSaltStore, TokenBindingStore,
 };
+use uuid::Uuid;
 
 pub mod administration;
 pub mod clients;
@@ -118,6 +120,34 @@ impl From<Storage> for Stores {
     }
 }
 
+/// Later than any event of a scenario, for a sign-in that none of them ends.
+pub fn after_all() -> DateTime<Utc> {
+    Utc::now() + Duration::days(1)
+}
+
+/// A session to create, from a proof that nothing in the scenario ends.
+pub fn started<'a>(
+    session_id: Uuid,
+    user_id: Uuid,
+    org_id: Uuid,
+    limits: SessionLimits,
+    ip_address: Option<&'a str>,
+    user_agent: Option<&'a str>,
+) -> NewSession<'a> {
+    NewSession {
+        session_id,
+        user_id,
+        org_id,
+        limits,
+        ip_address,
+        user_agent,
+        proof: Proof {
+            began_at: after_all(),
+            password: None,
+        },
+    }
+}
+
 /// One `#[tokio::test]` per scenario. `$open` is an async function returning
 /// `Option<(Stores, Guard)>`, `None` to skip; `Guard` has an async `cleanup`.
 #[macro_export]
@@ -135,6 +165,7 @@ macro_rules! identity_contract {
             identity::group_parent_must_belong_to_the_same_org,
             identity::authenticate_with_correct_wrong_and_unknown_credentials,
             identity::previous_passwords_are_kept_newest_first,
+            identity::a_password_is_replaced_only_as_it_was_seen,
             identity::session_created_then_revoked_is_no_longer_active,
             identity::an_idle_session_ends_and_never_comes_back,
             identity::revoke_all_sessions_for_user_signs_out_everywhere,
@@ -150,6 +181,11 @@ macro_rules! identity_contract {
             identity::deleting_an_organization_deletes_its_accounts_without_an_email,
             administration::member_directory_searches_filters_pages_and_reports_activity,
             administration::suspension_disable_and_org_suspension_drive_access_state_and_owner_count,
+            administration::sign_ins_in_progress_end_where_the_event_was,
+            administration::no_session_starts_from_a_sign_in_that_ended,
+            administration::the_session_its_user_acts_in_goes_on_proving_who_they_are,
+            administration::an_event_and_a_session_at_once_leave_none_open,
+            administration::a_former_member_starts_over,
             administration::tokens_are_refused_by_age,
             administration::platform_admin_registry_grants_and_revokes_idempotently,
             administration::session_administration_never_crosses_the_organization_boundary,
@@ -168,6 +204,8 @@ macro_rules! identity_contract {
             password_reset::requests_are_counted_per_user_within_the_window,
             password_reset::a_reset_for_an_unknown_user_is_not_found,
             password_reset::concurrent_requests_leave_exactly_one_pending_reset,
+            password_reset::a_reset_ends_when_the_account_gets_another_email,
+            password_reset::a_reset_and_another_email_at_once_leave_no_link,
             provision::signup_is_atomic_and_rejects_a_taken_email_without_leftovers,
             provision::an_organization_can_take_a_chosen_id_and_be_renamed,
             provision::an_invitation_is_redeemed_once_by_a_new_user,
@@ -315,6 +353,11 @@ macro_rules! saml_contract {
             saml::a_client_name_is_one_clients,
             saml::a_persistent_name_id_is_given_once,
             saml::a_realm_may_have_its_own_saml_key,
+            saml::an_identity_provider_keeps_its_settings,
+            saml::provider_metadata_is_refreshed_once_and_not_over_a_change,
+            saml::a_link_goes_with_its_provider,
+            saml::an_alias_is_one_providers,
+            saml::a_saml_request_is_answered_once_for_its_interaction,
         }
     };
 }

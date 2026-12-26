@@ -3,8 +3,9 @@
 //!
 //! The actions are the ones this server has: none is registered or removed,
 //! and none takes a configuration. What cannot be demanded is refused, never
-//! kept without effect: an unknown action, one the realm has disabled, and a
-//! credential change of a user whose sign-in may not do it.
+//! kept without effect: an unknown action, one the realm has disabled, and
+//! what a user's directory does not let them change. A credential change of a
+//! user who has no password or passkey waits until they do.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -17,7 +18,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::{object, Admin, KcError, KcResult, Realm};
-use crate::auth::required_actions::{barriers, realm_actions, Barrier};
+use crate::auth::required_actions::{barriers, realm_actions, reasons, Barrier};
 use crate::HekatekeyState;
 
 pub(super) fn store(state: &HekatekeyState) -> KcResult<&dyn RequiredActionStore> {
@@ -203,51 +204,6 @@ pub(super) async fn lower(
 
 // ── demanding them of a user ─────────────────────────────────────────────
 
-/// The aliases of a representation's `requiredActions`, if it has any.
-pub(super) fn listed(body: &Map<String, Value>) -> KcResult<Option<Vec<String>>> {
-    let wrong = || KcError::bad_request("requiredActions is a list of required action aliases");
-    match body.get("requiredActions") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|item| item.as_str().map(str::to_string).ok_or_else(wrong))
-            .collect::<KcResult<Vec<String>>>()
-            .map(Some),
-        Some(_) => Err(wrong()),
-    }
-}
-
-/// `aliases` as actions a realm with `actions` may demand of a new user.
-/// Those of `kept`, demanded already, are not judged again: a tool sends back
-/// what it read.
-pub(super) fn demandable(
-    actions: &RealmActions,
-    aliases: &[String],
-    kept: &[RequiredAction],
-) -> KcResult<Vec<RequiredAction>> {
-    let mut wanted = Vec::new();
-    for alias in aliases {
-        let action = RequiredAction::parse(alias)
-            .ok_or_else(|| KcError::bad_request(format!("unknown required action {alias:?}")))?;
-        if !kept.contains(&action) {
-            if !action.can_be_demanded() {
-                return Err(KcError::bad_request(format!(
-                    "{alias}: only its user starts this action, nobody demands it"
-                )));
-            }
-            if !actions.get(action).enabled {
-                return Err(KcError::bad_request(format!(
-                    "{alias}: this required action is disabled in the realm"
-                )));
-            }
-        }
-        if !wanted.contains(&action) {
-            wanted.push(action);
-        }
-    }
-    Ok(wanted)
-}
-
 /// Refuse to demand of any user what this server cannot do for them.
 pub(super) async fn check_offered(
     state: &HekatekeyState,
@@ -262,31 +218,51 @@ pub(super) async fn check_offered(
     Ok(())
 }
 
-/// Refuse `new` actions `user_id` could never do, besides those of `kept`.
-/// One who has no password yet is asked once they have.
+/// Refuse `new` actions `user_id` cannot do, besides those of `kept`.
+/// `email`: whether they have one after the request, if it says so. Who signs
+/// in with an identity provider alone is asked once they have a password or a
+/// passkey ([`report_waiting`]).
 pub(super) async fn check_possible(
     state: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
     new: &[RequiredAction],
     kept: &[RequiredAction],
+    email: Option<bool>,
 ) -> KcResult<()> {
     check_offered(state, new).await?;
     let all = [new, kept].concat();
-    let barriers = barriers(state, org_id, user_id, &all).await?;
-    for (action, barrier) in barriers.iter().filter(|(action, _)| new.contains(action)) {
-        if *barrier == Barrier::NoCredentials {
-            let links = &state.storage.broker_identities;
-            if links.list_for_account(org_id, user_id).await?.is_empty() {
-                continue;
-            }
-        }
-        return Err(KcError::bad_request(format!(
+    let barriers = barriers(state, org_id, user_id, &all, email).await?;
+    let never = barriers
+        .iter()
+        .find(|(action, barrier)| new.contains(action) && *barrier != Barrier::NoCredentials);
+    match never {
+        Some((action, barrier)) => Err(KcError::bad_request(format!(
             "{}: {}",
             action.alias(),
             barrier.why()
-        )));
+        ))),
+        None => Ok(()),
     }
+}
+
+/// Say which of `added` wait, now that the request is done, until the user
+/// can do them.
+pub(super) async fn report_waiting(
+    state: &HekatekeyState,
+    admin: &Admin,
+    org_id: Uuid,
+    user_id: Uuid,
+    added: &[RequiredAction],
+) -> KcResult<()> {
+    let waiting = barriers(state, org_id, user_id, added, None).await?;
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    tracing::warn!(%org_id, %user_id, ?waiting, "required actions wait until the user can do them");
+    let what = json!({ "actions": reasons(&waiting) });
+    let event = AuditEventType::RequiredActionsNotAsked;
+    admin.audit(state, org_id, event, Some(user_id), what).await;
     Ok(())
 }
 
@@ -346,22 +322,6 @@ pub(super) async fn audit(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn what_cannot_be_demanded_is_refused() {
-        let realm = RealmActions::new(Vec::new());
-        let ask = |aliases: &[&str], kept: &[RequiredAction]| {
-            let aliases: Vec<String> = aliases.iter().map(|a| a.to_string()).collect();
-            demandable(&realm, &aliases, kept)
-        };
-        let twice = ask(&["UPDATE_PASSWORD", "UPDATE_PASSWORD"], &[]).unwrap();
-        assert_eq!(twice, [RequiredAction::UpdatePassword]);
-        for refused in ["update_password", "delete_account", "TERMS_AND_CONDITIONS"] {
-            assert!(ask(&[refused], &[]).is_err(), "{refused}");
-        }
-        let terms = RequiredAction::TermsAndConditions;
-        assert_eq!(ask(&["TERMS_AND_CONDITIONS"], &[terms]).unwrap(), [terms]);
-    }
 
     #[test]
     fn an_action_changes_only_as_its_representation_says() {

@@ -48,12 +48,13 @@ use hekatekey_identity::webauthn::{
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use crate::auth::evidence::Evidence;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::new_password::{self, Holder};
 use crate::auth::required_actions;
 use crate::auth::HekatekeyState;
 use crate::keycloak::account;
-use crate::ldap::password::{self, Keeper};
+use crate::ldap::password::{self, Keeper, Own};
 use crate::oauth::authorize::{self, AuthorizationRequest, Flow, InteractionQuery, Step};
 use crate::oauth::interaction::{self, Interaction};
 use crate::oauth::pages;
@@ -612,6 +613,7 @@ pub async fn action_submit(
                 update_password(
                     &state,
                     &client_ctx,
+                    &mut at.interaction,
                     user_id,
                     org_id,
                     at.session_id,
@@ -697,6 +699,9 @@ pub async fn action_submit(
                 }
                 authorize::run_interaction(&state, &headers, &client_ctx, at.interaction).await
             }
+            Ok(Done::Ended) => {
+                authorize::run_interaction(&state, &headers, &client_ctx, at.interaction).await
+            }
             Ok(Done::Deleted) => {
                 let gone = json!({ "action": { "alias": action.alias(), "deleted": true } });
                 render(&state, &headers, at, gone).await
@@ -714,6 +719,8 @@ enum Done {
     Again(&'static str),
     /// The terms were declined: `access_denied`.
     Declined,
+    /// The sign-in has ended: the user signs in again.
+    Ended,
     /// The account is gone: the "account deleted" page.
     Deleted,
 }
@@ -725,6 +732,7 @@ enum Done {
 async fn update_password(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
+    interaction: &mut Interaction,
     user_id: Uuid,
     org_id: Uuid,
     keep: Option<Uuid>,
@@ -748,13 +756,34 @@ async fn update_password(
         }
         Err(e) => return Err(e),
     }
-    match password::set(state, user_id, new.to_string()).await {
-        Ok(()) => {}
+    // Without a sign-in of its own the interaction uses the browser's session.
+    let done = interaction.state.authenticated.as_ref();
+    let evidence = match done.and_then(|done| done.evidence) {
+        Some(evidence) => evidence,
+        None => Evidence::of(state, user_id).await?,
+    };
+    let own = Own {
+        evidence,
+        session: keep,
+    };
+    let renewed = match password::set(state, user_id, new.to_string(), own).await {
+        Ok(renewed) => renewed,
+        Err(e)
+            if e.error.status() == StatusCode::FORBIDDEN
+                && !evidence.holds(state, user_id, None).await? =>
+        {
+            return Ok(Done::Ended)
+        }
         // The directory's own policy.
         Err(e) if e.error.status() == StatusCode::BAD_REQUEST => {
             return Ok(Done::Again("action.error.password_refused"))
         }
         Err(e) => return Err(e.into()),
+    };
+    // Changed, whether or not the sign-in goes on.
+    if let (Some(done), Some(renewed)) = (interaction.state.authenticated.as_mut(), renewed) {
+        done.evidence = Some(renewed);
+        interaction::save(state, interaction).await?;
     }
     login_hardening::record(
         state,

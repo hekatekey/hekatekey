@@ -4,22 +4,30 @@
 //! together as they were just before it was created. Revoking all of any of
 //! them moves one epoch, which every read of a session compares; stamping
 //! `revoked_at` on each session afterwards is bookkeeping. A session created
-//! while its epoch moves is born revoked, so creating one needs no check in
-//! its transaction, and sign-ins do not contend on their organization.
+//! while its epoch moves is born revoked. What ends an account's sign-ins in
+//! progress and leaves its sessions moves no epoch: creating one requires the
+//! account, the membership and the password to be as they were read. Nothing
+//! is required of the organization, on which every sign-in would contend: all
+//! it does is suspend, which blocks the session as well, or revoke.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::session_ref;
-use hekatekey_identity::session::{Session, SessionLimits, SessionStore};
+use hekatekey_identity::session::{NewSession, Session, SessionStore};
 use uuid::Uuid;
 
-use super::{activity_key, get_array, live, now, org_key, org_pk, user_key, user_pk};
+use super::admin::{after, standing};
+use super::credential::{credential_key, set_at};
+use super::{
+    activity_key, get_array, live, lost_race, member_key, now, org_key, org_pk, user_key, user_pk,
+    MAX_RACES,
+};
 use crate::item::Item;
 use crate::key::Key;
 use crate::table::Table;
-use crate::tx::{Expr, Tx};
+use crate::tx::{backoff, Expr, Tx, TxError};
 use crate::work::{self, Job};
 
 /// Sessions stamped at the same time by one walk.
@@ -87,7 +95,68 @@ pub(crate) fn resolve(
         user_agent: item.opt_str("user_agent")?.map(str::to_string),
         idle_expires_at: item.opt_time("idle_expires_at")?,
         remember_me: item.flag("remember_me")?,
+        proved_at: item.time("proved_at")?,
     }))
+}
+
+/// End the sign-ins in progress `at` has the mark of, part of a transaction,
+/// but for the session `keep` ([`SessionStore::end_sign_ins`]). Returns the
+/// index of the mark's action, whose condition is that the item exists, and
+/// the first instant after it.
+pub(super) async fn end_sign_ins(
+    table: &Table,
+    tx: &mut Tx,
+    user_id: Uuid,
+    at: Key,
+    keep: Option<Uuid>,
+) -> Result<(usize, DateTime<Utc>), Error> {
+    let mark = table.get(at.clone()).await?;
+    let seen = mark
+        .map(|item| item.opt_time("sign_ins_since"))
+        .transpose()?;
+    let ended_at = after(now(), seen.flatten());
+    let next = after(ended_at, Some(ended_at));
+    let ended = Expr::new("SET sign_ins_since = :now").value(":now", ended_at);
+    let index = tx.update(table, at, ended, Some(Expr::exists()));
+    let Some(session_id) = keep else {
+        return Ok((index, next));
+    };
+    let session = load(table, &[session_id]).await?.pop();
+    let Some(session) = session.filter(|s| s.user_id == user_id && s.revoked_at.is_none()) else {
+        return Ok((index, next));
+    };
+    let keys = [
+        member_key(session.org_id, user_id),
+        user_key(user_id),
+        org_key(session.org_id),
+        activity_key(session.org_id, user_id),
+    ];
+    let (_, access) = standing(get_array(table, keys).await?)?;
+    if access
+        .sign_ins_since
+        .is_none_or(|since| session.proved_at > since)
+    {
+        let proves = Expr::new("SET proved_at = :next").value(":next", next);
+        let unchanged = Expr::new("proved_at = :seen AND attribute_not_exists(revoked_at)")
+            .value(":seen", session.proved_at);
+        tx.update(table, session_key(session_id), proves, Some(unchanged));
+    }
+    Ok((index, next))
+}
+
+/// `item`'s mark is still the one read.
+fn same_mark(item: Option<&Item>) -> Result<Expr, Error> {
+    Ok(
+        match item
+            .map(|item| item.opt_time("sign_ins_since"))
+            .transpose()?
+            .flatten()
+        {
+            Some(since) => Expr::new("sign_ins_since = :since").value(":since", since),
+            // Also true of an item that is not there.
+            None => Expr::new("attribute_not_exists(sign_ins_since)"),
+        },
+    )
 }
 
 /// The sessions that exist among `ids`.
@@ -169,7 +238,8 @@ impl Scope {
 pub(crate) async fn revoke_all(table: &Table, scope: Scope) -> Result<u64, Error> {
     let (key, _) = scope.gate();
     let moved = Expr::new(
-        "SET session_epoch = if_not_exists(session_epoch, :zero) + :one, epoch_at = :now",
+        "SET session_epoch = if_not_exists(session_epoch, :zero) + :one, epoch_at = :now, \
+         sign_ins_since = :now",
     )
     .value(":zero", 0)
     .value(":one", 1)
@@ -227,66 +297,91 @@ fn no_session(session_id: Uuid) -> Error {
 
 #[async_trait]
 impl SessionStore for DynamoSessionStore {
-    async fn create_session(
-        &self,
-        session_id: Uuid,
-        user_id: Uuid,
-        org_id: Uuid,
-        limits: SessionLimits,
-        ip_address: Option<&str>,
-        user_agent: Option<&str>,
-    ) -> Result<Session, Error> {
-        let keys = [
-            user_key(user_id),
-            org_key(org_id),
-            activity_key(org_id, user_id),
-        ];
-        let [user, org, activity] = get_array(&self.table, keys).await?;
-        let created_at = now();
-        let expires_at = created_at + limits.max;
-        let garbage_at = expires_at + Duration::days(30);
-        let item = Item::new(session_key(session_id), "session")
-            .with("session_id", session_id)
-            .with("user_id", user_id)
-            .with("org_id", org_id)
-            .with("created_at", created_at)
-            .with("last_seen_at", created_at)
-            .with("expires_at", expires_at)
-            .with_opt("ip_address", ip_address)
-            .with_opt("user_agent", user_agent)
-            .with_opt("idle_expires_at", limits.idle.map(|idle| created_at + idle))
-            .with("remember_me", limits.remember_me)
-            .with("user_epoch", epoch(user.as_ref())?)
-            .with("org_epoch", epoch(org.as_ref())?)
-            .with("member_epoch", epoch(activity.as_ref())?)
-            .with_ttl(garbage_at);
-        let session = resolve(&item, user, org, activity)?.ok_or_else(|| {
-            Error::Database("a session needs an existing user and organization".to_string())
-        })?;
-
-        let mut tx = Tx::new();
-        tx.put(&self.table, item, Some(Expr::absent()));
-        for key in [
-            user_session_key(user_id, session_id),
-            org_session_key(org_id, user_id, session_id),
-        ] {
-            let pointer = Item::new(key, "session_pointer")
+    async fn create_session(&self, new: NewSession<'_>) -> Result<Option<Session>, Error> {
+        let (user_id, org_id, session_id) = (new.user_id, new.org_id, new.session_id);
+        for attempt in 0..MAX_RACES {
+            let keys = [
+                member_key(org_id, user_id),
+                user_key(user_id),
+                org_key(org_id),
+                activity_key(org_id, user_id),
+                credential_key(user_id),
+            ];
+            let [member, user, org, activity, password] = get_array(&self.table, keys).await?;
+            let read = [member.clone(), user.clone(), org.clone(), activity.clone()];
+            let (_, access) = standing(read)?;
+            let password_set_at = password.as_ref().map(set_at).transpose()?;
+            if access.is_blocked() || !new.proof.holds(&access, password_set_at) {
+                return Ok(None);
+            }
+            let created_at = now();
+            let expires_at = created_at + new.limits.max;
+            let garbage_at = expires_at + Duration::days(30);
+            let idle_expires_at = new.limits.idle.map(|idle| created_at + idle);
+            let item = Item::new(session_key(session_id), "session")
                 .with("session_id", session_id)
                 .with("user_id", user_id)
+                .with("org_id", org_id)
+                .with("created_at", created_at)
+                .with("last_seen_at", created_at)
                 .with("expires_at", expires_at)
+                .with_opt("ip_address", new.ip_address)
+                .with_opt("user_agent", new.user_agent)
+                .with_opt("idle_expires_at", idle_expires_at)
+                .with("remember_me", new.limits.remember_me)
+                // By another server's clock an event may be later than now.
+                .with(
+                    "proved_at",
+                    after(after(created_at, access.sign_ins_since), password_set_at),
+                )
+                .with("user_epoch", epoch(user.as_ref())?)
+                .with("org_epoch", epoch(org.as_ref())?)
+                .with("member_epoch", epoch(activity.as_ref())?)
                 .with_ttl(garbage_at);
-            tx.put(&self.table, pointer, None);
+
+            let mut tx = Tx::new();
+            let own = tx.put(&self.table, item.clone(), Some(Expr::absent()));
+            for key in [
+                user_session_key(user_id, session_id),
+                org_session_key(org_id, user_id, session_id),
+            ] {
+                let pointer = Item::new(key, "session_pointer")
+                    .with("session_id", session_id)
+                    .with("user_id", user_id)
+                    .with("expires_at", expires_at)
+                    .with_ttl(garbage_at);
+                tx.put(&self.table, pointer, None);
+            }
+            let signed_in = Expr::new("SET t = :t, last_sign_in_at = :now, last_seen_at = :now")
+                .value(":t", "activity")
+                .value(":now", created_at);
+            let key = activity_key(org_id, user_id);
+            let same_activity = same_mark(activity.as_ref())?;
+            tx.update(&self.table, key, signed_in, Some(same_activity));
+            tx.check(&self.table, user_key(user_id), same_mark(user.as_ref())?);
+            tx.check(
+                &self.table,
+                member_key(org_id, user_id),
+                same_mark(member.as_ref())?,
+            );
+            let same_password = match &password {
+                Some(item) => Expr::new("set_at = :set_at").value(":set_at", set_at(item)?),
+                None => Expr::absent(),
+            };
+            tx.check(&self.table, credential_key(user_id), same_password);
+
+            let session = resolve(&item, user, org, activity)?.ok_or_else(|| {
+                Error::Database("a session needs an existing user and organization".to_string())
+            })?;
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(Some(session)),
+                Err(e) if e.failed_at(own) => return Err(e.unexpected("create session")),
+                // Something changed since it was read: look again.
+                Err(TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("create session")),
+            }
         }
-        let signed_in = Expr::new("SET t = :t, last_sign_in_at = :now, last_seen_at = :now")
-            .value(":t", "activity")
-            .value(":now", created_at);
-        let key = activity_key(org_id, user_id);
-        tx.update(&self.table, key, signed_in, None);
-        self.table
-            .commit(tx)
-            .await
-            .map_err(|e| e.unexpected("create session"))?;
-        Ok(session)
+        Err(lost_race("session"))
     }
 
     async fn get_session(&self, session_id: Uuid) -> Result<Session, Error> {
@@ -336,6 +431,31 @@ impl SessionStore for DynamoSessionStore {
 
     async fn revoke_all_sessions_for_user(&self, user_id: Uuid) -> Result<u64, Error> {
         revoke_all(&self.table, Scope::User(user_id)).await
+    }
+
+    async fn end_sign_ins(
+        &self,
+        user_id: Uuid,
+        org_id: Option<Uuid>,
+        keep: Option<Uuid>,
+    ) -> Result<DateTime<Utc>, Error> {
+        let key = match org_id {
+            Some(org_id) => member_key(org_id, user_id),
+            None => user_key(user_id),
+        };
+        for attempt in 0..MAX_RACES {
+            let mut tx = Tx::new();
+            let ended = end_sign_ins(&self.table, &mut tx, user_id, key.clone(), keep).await?;
+            let (known, next) = ended;
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(next),
+                Err(e) if e.failed_at(known) => return Ok(next),
+                // The session to keep changed meanwhile.
+                Err(TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("end sign-ins")),
+            }
+        }
+        Err(lost_race("session"))
     }
 
     async fn list_active_sessions_for_user(&self, user_id: Uuid) -> Result<Vec<Session>, Error> {

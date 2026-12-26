@@ -438,6 +438,17 @@ pub(crate) fn scim_error(e: hekatekey_identity::scim::ScimError) -> ApiError {
     ApiError::new(status, e.detail)
 }
 
+/// Whether a directory of `org_id` keeps `user_id`.
+async fn is_directorys(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, ApiError> {
+    let link = crate::ldap::password::link_of(state, user_id).await;
+    let link = link.map_err(|e| crate::internal_error("reading a directory's user", e))?;
+    Ok(link.is_some_and(|link| link.org_id == org_id))
+}
+
 /// Update `email`, `firstName` and `lastName` from a UserRepresentation, as
 /// Keycloak's default user profile validates them (all three required, the
 /// email well-formed); the user name is read-only (it follows the email with
@@ -495,16 +506,19 @@ pub(crate) async fn update_profile(
     let settings = state.org_settings(org_id).await?;
     // The user name is the account's email, so it changes with it or not at
     // all (`DefaultAttributes.java:446`). Keycloak keeps both silently where
-    // the user may not change them; here the change is refused.
+    // the user may not change them; here the change is refused. A directory
+    // names its own members.
     let email = email.to_ascii_lowercase();
-    let renames =
-        settings.registration_email_as_username && record.email.as_deref() != Some(email.as_str());
+    let same_email = self::email(&record).is_some_and(|own| own.eq_ignore_ascii_case(&email));
+    let renames = settings.registration_email_as_username
+        && !same_email
+        && !is_directorys(state, org_id, user_id).await?;
     // Confirmed as it is: a directory that keeps it takes no change, not even
     // of the letter case.
     let same = document_text(&record, &["name", "givenName"]) == Some(first.as_str())
         && document_text(&record, &["name", "familyName"]) == Some(last.as_str())
-        && self::email(&record).is_some_and(|own| own.eq_ignore_ascii_case(&email));
-    if same && !renames {
+        && same_email;
+    if same {
         return Ok(Ok(()));
     }
     if renames {
@@ -748,6 +762,15 @@ async fn sign_out_sessions(
     only: Option<&str>,
     including_current: bool,
 ) -> Result<Response, ApiError> {
+    if only.is_none() {
+        let keep = (!including_current).then_some(user.session_id);
+        let sessions = &state.sessions;
+        let ended = sessions.end_sign_ins(user.user_id, Some(realm.org_id), keep);
+        ended
+            .await
+            .map_err(|e| crate::internal_error("ending sign-ins in progress", e))?;
+    }
+    // Listed only now: a sign-in finished before that is among them.
     let list = realm_sessions(state, realm, user).await?;
     for session in list {
         let selected = match only {

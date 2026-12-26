@@ -414,6 +414,7 @@ struct BrokerServer {
     base_url: String,
     pool: sqlx::PgPool,
     db: TestDb,
+    state: HekatekeyState,
 }
 
 impl BrokerServer {
@@ -445,7 +446,7 @@ impl BrokerServer {
         let state = HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()))
             .with_outbound(outbound);
         state.install_root_key(&RootKey::generate());
-        let app = router(state);
+        let app = router(state.clone());
         tokio::spawn(async move {
             axum::serve(
                 listener,
@@ -455,7 +456,12 @@ impl BrokerServer {
             .unwrap();
         });
 
-        Some(BrokerServer { base_url, pool, db })
+        Some(BrokerServer {
+            base_url,
+            pool,
+            db,
+            state,
+        })
     }
 
     fn client(&self) -> reqwest::Client {
@@ -850,6 +856,31 @@ async fn verified_email_linking_succeeds_and_unverified_email_is_refused() {
     assert_eq!(me["user"]["userId"], owner_id.to_string());
     assert_eq!(me["user"]["email"], "alice@link.test");
 
+    // 3. Never a platform operator, however verified the email.
+    hekatekey_postgres::storage(server.pool.clone())
+        .admin
+        .grant_platform_admin(owner_id)
+        .await
+        .unwrap();
+    upstream.set_next_user(MockUserSpec {
+        sub: "ext-alice-operator".to_string(),
+        email: "alice@link.test".to_string(),
+        email_verified: true,
+        name: "Alice".to_string(),
+        override_nonce: None,
+    });
+    let browser = server.client();
+    let login3 = browser
+        .get(server.url(&format!("/auth/broker/{org_id}/corp/login")))
+        .send()
+        .await
+        .unwrap();
+    let cb3 = upstream
+        .simulate_authorize_redirect(login3.headers().get("location").unwrap().to_str().unwrap());
+    let resp3 = browser.get(&cb3).send().await.unwrap();
+    assert_eq!(resp3.status(), StatusCode::FORBIDDEN);
+    assert!(resp3.headers().get("set-cookie").is_none());
+
     server.db.cleanup().await;
 }
 
@@ -995,6 +1026,83 @@ async fn kc_idp_hint_redirects_directly_and_login_page_renders_idp_buttons() {
             || next_loc.starts_with("https://app.example/cb?code="),
         "broker callback must resume OAuth interaction: {next_loc}"
     );
+
+    // Without its session, the sign-in is finished while the provider and
+    // its link to the account are as they were.
+    let page = next_loc.to_string();
+    let stopped = "UPDATE hekatekey_interactions SET state = state - 'session_id' \
+                   WHERE state ? 'authenticated'";
+    for (event, back) in [
+        ("SELECT 1", None),
+        (
+            "UPDATE hekatekey_identity_providers SET enabled = false",
+            Some("UPDATE hekatekey_identity_providers SET enabled = true"),
+        ),
+        ("DELETE FROM hekatekey_broker_federated_identities", None),
+    ] {
+        for sql in [
+            "UPDATE hekatekey_sessions SET revoked_at = now()",
+            stopped,
+            event,
+        ] {
+            sqlx::query(sql).execute(&server.pool).await.unwrap();
+        }
+        let kept: Value = sqlx::query_scalar(
+            "SELECT state FROM hekatekey_interactions WHERE state -> 'authenticated' <> 'null'",
+        )
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+        let answer = browser2.get(&page).send().await.unwrap();
+        let to = answer.headers().get("location");
+        let asked = to.is_some_and(|to| to.to_str().unwrap().contains("/login?"));
+        assert_eq!(asked, event != "SELECT 1", "{event}: {to:?}");
+        // As it was, for the next one.
+        sqlx::query(
+            "UPDATE hekatekey_interactions SET state = $1 WHERE state -> 'authenticated' = 'null'",
+        )
+        .bind(&kept)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+        if let Some(back) = back {
+            sqlx::query(back).execute(&server.pool).await.unwrap();
+        }
+    }
+
+    // With its session, the same: that session ends and does not take the
+    // place of the sign-in, but one the provider started before goes on.
+    let location =
+        |response: &reqwest::Response| response.headers()["location"].to_str().unwrap().to_string();
+    let authorize = server.url(&format!(
+        "/realms/acme/protocol/openid-connect/auth?client_id={client_id}&response_type=code&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid+email&state=rp-state-4&code_challenge={challenge}&code_challenge_method=S256&kc_idp_hint=corp-sso"
+    ));
+    let through = async || {
+        let browser = server.client();
+        let auth = browser.get(&authorize).send().await.unwrap();
+        let login = browser.get(location(&auth)).send().await.unwrap();
+        let callback = upstream.simulate_authorize_redirect(&location(&login));
+        let after = browser.get(&callback).send().await.unwrap();
+        (browser, location(&after))
+    };
+    let me = async |browser: &reqwest::Client| {
+        let me = browser.get(server.url("/auth/me")).send().await;
+        me.unwrap().status()
+    };
+    let (earlier, _) = through().await;
+    let (browser, page) = through().await;
+    assert!(page.contains("/consent"), "{page}");
+    assert_eq!(me(&browser).await, StatusCode::OK);
+    for enabled in [false, true] {
+        let change = "UPDATE hekatekey_identity_providers SET enabled = $1";
+        let change = sqlx::query(change).bind(enabled).execute(&server.pool);
+        change.await.unwrap();
+        // Also once it is enabled again: that sign-in is over.
+        let answer = browser.get(&page).send().await.unwrap();
+        assert!(location(&answer).contains("/login?"), "{enabled}");
+        assert_eq!(me(&browser).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(me(&earlier).await, StatusCode::OK);
+    }
 
     // A sign-in whose authorization request has expired starts no session.
     let late = server.client();
@@ -1853,6 +1961,57 @@ async fn a_sign_in_the_provider_cannot_finish_is_not_continued() {
         assert!(finished.headers().get("set-cookie").is_none(), "{path}");
         change(path, allowed).await;
     }
+
+    server.db.cleanup().await;
+}
+
+/// Neither what only an owner does, nor a locked account, comes through the
+/// provider, and nothing stays of a sign-in that expired.
+#[tokio::test]
+async fn a_providers_word_has_limits() {
+    let upstream = MockUpstreamIdp::start("limits-secret-1").await;
+    let Some(server) = BrokerServer::start("broker_limits", &upstream).await else {
+        return;
+    };
+    let link = json!({ "linkByVerifiedEmail": true });
+    let (_, org_id) = corp(&server, &upstream, link).await;
+    let someone_else = someone("l-1", "new@corp.test", "New");
+    let (browser, _) = sign_in(&server, &upstream, &org_id, someone_else).await;
+    let member = me(&server, &browser).await["user"]["userId"].clone();
+
+    let owner = || someone("l-2", "owner@corp.test", "Owner");
+    let (browser, status) = sign_in(&server, &upstream, &org_id, owner()).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        me(&server, &browser).await["user"]["email"],
+        "owner@corp.test"
+    );
+    let transferred = browser
+        .post(server.url("/organizations/current/transfer-ownership"))
+        .json(&json!({ "userId": member }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(transferred.status(), StatusCode::FORBIDDEN);
+
+    for _ in 0..20 {
+        let wrong = json!({ "email": "owner@corp.test", "password": "wrong" });
+        let login = server.client().post(server.url("/auth/login")).json(&wrong);
+        assert_ne!(login.send().await.unwrap().status(), StatusCode::OK);
+    }
+    let (_, status) = sign_in(&server, &upstream, &org_id, owner()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    sqlx::query("UPDATE hekatekey_broker_auth_states SET expires_at = now() - interval '1 minute'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    server.state.run_logout_worker_once().await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM hekatekey_broker_auth_states")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
 
     server.db.cleanup().await;
 }

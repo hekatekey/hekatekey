@@ -200,6 +200,11 @@ pub const KEYS: &[(&str, &str, &str)] = &[
         "O aplicativo enviou uma solicitação inválida.",
     ),
     (
+        "error.sign_in_not_yet",
+        "This organization does not accept sign-ins yet. Contact its administrator.",
+        "Esta organização ainda não aceita entradas. Fale com quem a administra.",
+    ),
+    (
         "error.invalid_client",
         "This application is not registered here.",
         "Este aplicativo não está registrado aqui.",

@@ -75,6 +75,12 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Either test may be the first to need the TLS provider.
+fn client() -> reqwest::ClientBuilder {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    reqwest::Client::builder()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn init_once_then_serve() {
     let Some(db) = Scratch::create().await else {
@@ -156,12 +162,8 @@ issuer = "http://127.0.0.1:{port}"
         .stderr(Stdio::null())
         .spawn()
         .expect("start serve");
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let base = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::builder()
-        .cookie_store(true)
-        .build()
-        .unwrap();
+    let client = client().cookie_store(true).build().unwrap();
     let mut ready = false;
     for _ in 0..100 {
         if let Ok(response) = client.get(format!("{base}/healthz")).send().await {
@@ -318,7 +320,7 @@ hibpCheckEnabled = true
         .stderr(Stdio::null())
         .spawn()
         .expect("start serve");
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = client().no_proxy().build().unwrap();
     let mut ready = false;
     for _ in 0..100 {
         if let Ok(response) = client.get(format!("http://{bind}/readyz")).send().await {

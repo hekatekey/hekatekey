@@ -1,12 +1,13 @@
 //! What an organization demands of a member before signing in
 //! ([`hekatekey_identity::required_actions`]).
 //!
-//! Enforced where a session starts (`super::routes::start_oidc_session`), so
+//! Enforced where a session starts (`super::routes::start_session`), so
 //! that no way in goes around it, and by each grant that needs no session of
 //! its own. The pages that carry an action out are
 //! `crate::ui::required_action`. What the account cannot do ([`barriers`]) is
-//! kept and not asked until it can, which the audit log says. A session or a refresh token from before an
-//! action was demanded goes on, as in Keycloak: the next authorization asks.
+//! kept and not asked until it can, which the audit log says. A session or a
+//! refresh token from before an action was demanded goes on, as in Keycloak:
+//! the next authorization asks.
 
 use axum::http::StatusCode;
 use hekatekey_core::Error;
@@ -57,12 +58,14 @@ impl Barrier {
     }
 }
 
-/// Those of `actions` that `user_id` cannot do in `org_id`, and why.
+/// Those of `actions` that `user_id` cannot do in `org_id`, and why. `email`:
+/// whether they have one, if that is about to change.
 pub(crate) async fn barriers(
     state: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
     actions: &[RequiredAction],
+    email: Option<bool>,
 ) -> Result<Vec<(RequiredAction, Barrier)>, ApiError> {
     let failed = |e| internal_error("reading what an account can do", e);
     let mut found = Vec::new();
@@ -91,7 +94,12 @@ pub(crate) async fn barriers(
         return Ok(found);
     }
     let profile = account::profile_fields(&account::member(state, org_id, user_id).await?);
-    let has = |field: &str| profile[field].as_str().is_some_and(|text| !text.is_empty());
+    let has = |field: &str| match email {
+        Some(has) if field == "email" => has,
+        _ => profile[field]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty()),
+    };
     let mut may_complete = true;
     if link.is_some() && !["email", "firstName", "lastName"].into_iter().all(has) {
         let mode = edit_mode(state, user_id).await.map_err(failed)?;
@@ -155,7 +163,7 @@ pub(crate) async fn demands(
     if demands.asked.is_empty() {
         return Ok(demands);
     }
-    demands.not_asked = barriers(state, org_id, user_id, &demands.asked).await?;
+    demands.not_asked = barriers(state, org_id, user_id, &demands.asked, None).await?;
     let not_asked = &demands.not_asked;
     demands
         .asked
@@ -195,6 +203,23 @@ pub(crate) async fn outstanding(
     Ok(demands(state, org_id, user_id).await?.asked)
 }
 
+/// Whether one of `asked`, by organization, changes how `user_id` signs in
+/// and was demanded by someone, not by the organization's defaults.
+pub(crate) async fn credentials_demanded(
+    state: &HekatekeyState,
+    user_id: Uuid,
+    asked: &[(Uuid, RequiredAction)],
+) -> Result<bool, ApiError> {
+    let Some(store) = &state.storage.required_actions else {
+        return Ok(false);
+    };
+    let by_someone = store.demanded_by_someone(user_id).await;
+    let by_someone = by_someone.map_err(|e| internal_error("reading required actions", e))?;
+    Ok(asked
+        .iter()
+        .any(|one| one.1.changes_credentials() && by_someone.contains(one)))
+}
+
 /// 403 while something is [`outstanding`]; else what is not asked, for
 /// [`record_not_asked`].
 pub(crate) async fn require_none(
@@ -221,6 +246,16 @@ pub(crate) fn aliases(actions: &[RequiredAction]) -> String {
     aliases.join(", ")
 }
 
+/// Why each of `actions` waits, for the audit log.
+pub(crate) fn reasons(
+    actions: &[(RequiredAction, Barrier)],
+) -> serde_json::Map<String, serde_json::Value> {
+    actions
+        .iter()
+        .map(|(action, barrier)| (action.alias().to_string(), barrier.why().into()))
+        .collect()
+}
+
 /// A session of `user_id` started without `not_asked`: who demands it learns
 /// so from the audit log.
 pub(crate) async fn record_not_asked(
@@ -233,17 +268,13 @@ pub(crate) async fn record_not_asked(
     if not_asked.is_empty() {
         return;
     }
-    let actions: serde_json::Map<String, serde_json::Value> = not_asked
-        .iter()
-        .map(|(action, barrier)| (action.alias().to_string(), barrier.why().into()))
-        .collect();
     tracing::warn!(%org_id, %user_id, ?not_asked, "signed in without required actions the account cannot do");
     let event = client
         .event(AuditEventType::RequiredActionsNotAsked)
         .org(org_id)
         .actor_user(user_id)
         .target_user(user_id)
-        .metadata(serde_json::json!({ "actions": actions }));
+        .metadata(serde_json::json!({ "actions": reasons(not_asked) }));
     record(state, event).await;
 }
 

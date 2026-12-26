@@ -51,6 +51,7 @@ use crate::keycloak_service_account_store;
 use crate::keycloak_store;
 use crate::member_names;
 use crate::oidc_store::{put_client_policy, StoredClientPolicy};
+use crate::password_reset_store::end_links_to_other_addresses;
 use crate::required_action_store::{demand, write_realm_actions};
 use crate::saml_store::{insert_service_provider, replace_service_provider, set_realm_key};
 
@@ -826,7 +827,7 @@ async fn write_user(
                 sqlx::query(
                     "INSERT INTO hekatekey_credentials (user_id, password_hash) VALUES ($1, $2) \
                      ON CONFLICT (user_id) DO UPDATE SET password_hash = EXCLUDED.password_hash, \
-                         updated_at = now() \
+                         updated_at = clock_timestamp() \
                      WHERE hekatekey_credentials.password_hash <> EXCLUDED.password_hash",
                 )
                 .bind(user_id)
@@ -914,6 +915,9 @@ async fn write_user(
     .execute(&mut **tx)
     .await
     .map_err(db_err)?;
+    end_links_to_other_addresses(tx, user_id, user.email.as_deref())
+        .await
+        .map_err(db_err)?;
     sqlx::query(
         "INSERT INTO hekatekey_keycloak_user_attributes (org_id, user_id, attributes) \
          VALUES ($1, $2, $3) ON CONFLICT (org_id, user_id) DO UPDATE \

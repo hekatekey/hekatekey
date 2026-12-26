@@ -64,11 +64,13 @@ use super::params::Params;
 use super::resources::ClientPolicy;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::required_actions::outstanding;
+use crate::auth::routes::{try_start_session, SignedIn};
 use crate::auth::token_routes::{token_config, TokenConfig};
 use crate::auth::HekatekeyState;
 use crate::ui::i18n::Locale;
 use crate::ui::required_action;
 use crate::ApiError;
+use hekatekey_identity::session::Proof;
 
 // ── the validated request ────────────────────────────────────────────────
 

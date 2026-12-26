@@ -173,6 +173,21 @@ pub async fn new_members_have_the_default_actions(stores: &Stores) {
     );
     assert!(demanded(stores, globex, ada).await.is_empty());
     assert!(demanded(stores, acme, before).await.is_empty());
+
+    // A default is nobody's demand, until somebody makes it theirs.
+    assert!(store.demanded_by_someone(ada).await.unwrap().is_empty());
+    let mut of_eve = store.demanded_by_someone(eve.user_id).await.unwrap();
+    of_eve.sort_by_key(|(_, action)| action.alias());
+    assert_eq!(of_eve, [(acme, TermsAndConditions), (acme, UpdatePassword)]);
+    let there = store.change_demanded(globex, ada, &[VerifyEmail], &[]);
+    there.await.unwrap();
+    let again = store.change_demanded(acme, ada, &[TermsAndConditions], &[]);
+    assert!(again.await.unwrap().is_empty(), "demanded already");
+    let of_ada = store.demanded_by_someone(ada).await.unwrap();
+    assert_eq!(of_ada.len(), 2);
+    assert!(
+        of_ada.contains(&(globex, VerifyEmail)) && of_ada.contains(&(acme, TermsAndConditions))
+    );
 }
 
 pub async fn an_email_is_verified_only_while_it_is_the_accounts(stores: &Stores) {

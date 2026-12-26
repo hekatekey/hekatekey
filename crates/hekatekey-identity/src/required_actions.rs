@@ -198,6 +198,14 @@ pub trait RequiredActionStore: Send + Sync {
         users: &[Uuid],
     ) -> Result<HashMap<Uuid, Vec<RequiredAction>>, Error>;
 
+    /// What was demanded of `user_id` in every realm by
+    /// [`RequiredActionStore::change_demanded`] or on creating them, and not
+    /// by a realm's defaults alone.
+    async fn demanded_by_someone(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<(Uuid, RequiredAction)>, Error>;
+
     /// Demand `add` of a member and lift `lift`, all or none; not found for
     /// someone who is not a member. Returns those of `add` that were not
     /// demanded before.

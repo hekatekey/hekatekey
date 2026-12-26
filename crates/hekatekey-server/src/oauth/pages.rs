@@ -80,6 +80,7 @@ pub(crate) async fn login(
         user,
         federated_org,
         must_change,
+        evidence,
     } = match checked {
         Checked::Verified(verified) => *verified,
         Checked::Wrong => {
@@ -97,11 +98,7 @@ pub(crate) async fn login(
     }
     // A new sign-in in this interaction starts over what depended on who
     // was signed in.
-    interaction.state.organization_id = None;
-    interaction.state.session_id = None;
-    interaction.state.consented = false;
-    interaction.state.authenticated = None;
-    interaction.state.pending_second_factor = None;
+    interaction.state.forget_sign_in();
     interaction.state.must_change_password = must_change;
     let mfa = state
         .hardening
@@ -134,6 +131,8 @@ pub(crate) async fn login(
                     .await?
                     .hardening
                     .mfa_challenge_ttl,
+                evidence.proof().began_at,
+                evidence.password().0,
             )
             .await
             .map_err(|e| crate::internal_error("starting an MFA challenge", e))?;
@@ -149,6 +148,7 @@ pub(crate) async fn login(
             user_id: user.user_id,
             challenge_hash: hash,
             federated_org,
+            evidence: Some(evidence),
         });
     } else {
         interaction.state.authenticated = Some(Authenticated {
@@ -156,6 +156,7 @@ pub(crate) async fn login(
             auth_time: Utc::now(),
             amr: signed_in_by(amr_for(None), federated_org),
             federated_org,
+            evidence: Some(evidence),
         });
     }
     interaction::save(state, interaction).await?;
@@ -190,11 +191,18 @@ pub(crate) async fn second_factor(
     let expire = |interaction: &mut Interaction| {
         interaction.state.pending_second_factor = None;
     };
-    let Some(challenge) = challenges
+    let holds = match pending.evidence {
+        Some(evidence) => evidence.holds(state, pending.user_id, None).await?,
+        None => false,
+    };
+    let challenge = challenges
         .find_open_challenge(&pending.challenge_hash, Utc::now())
         .await
-        .map_err(|e| crate::internal_error("reading an MFA challenge", e))?
-    else {
+        .map_err(|e| crate::internal_error("reading an MFA challenge", e))?;
+    if !holds {
+        crate::auth::evidence::record_ended(state, client_ctx, pending.user_id, None).await;
+    }
+    let Some(challenge) = challenge.filter(|_| holds) else {
         expire(interaction);
         interaction::save(state, interaction).await?;
         return Ok(Outcome::Refused("mfa.error.expired"));
@@ -258,6 +266,7 @@ pub(crate) async fn second_factor(
         auth_time: Utc::now(),
         amr: signed_in_by(amr_for(Some(method)), pending.federated_org),
         federated_org: pending.federated_org,
+        evidence: pending.evidence,
     });
     interaction::save(state, interaction).await?;
     Ok(Outcome::Advanced)
@@ -583,33 +592,21 @@ pub async fn login_page(
     let org = theme_org(&state, &interaction, client.as_ref()).await;
     let base = render::base_path(&state).await;
     let identity_providers: Vec<Value> = match org {
-        Some(org_id) => state
-            .storage
-            .identity_providers
-            .list_enabled(org_id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| {
-                let href = if crate::keycloak::current().is_some() {
-                    format!(
-                        "{base}/broker/{}/login?interaction={}",
-                        p.alias, interaction.id
-                    )
-                } else {
-                    format!(
-                        "{base}/auth/broker/{org_id}/{}/login?interaction={}",
-                        p.alias, interaction.id
-                    )
-                };
-                json!({
-                    "alias": p.alias,
-                    "display_name": p.display_name,
-                    "preset": p.provider_preset.as_str(),
-                    "href": href,
+        Some(org_id) => match crate::broker::offered(&state, org_id).await {
+            Ok(offered) => offered
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "alias": p.alias,
+                        "display_name": p.display_name,
+                        "preset": p.preset,
+                        "href": crate::broker::sign_in_url(&base, org_id, &p.alias, interaction.id),
+                    })
                 })
-            })
-            .collect(),
+                .collect(),
+            // The form still signs in.
+            Err(_) => Vec::new(),
+        },
         None => Vec::new(),
     };
     render_step_page(

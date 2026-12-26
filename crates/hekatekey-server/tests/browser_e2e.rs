@@ -216,7 +216,32 @@ impl Chrome {
             tokio::time::timeout(Duration::from_secs(10), self.page.wait_for_navigation()).await;
     }
 
+    /// Wait until the current document is loaded and laid out: its URL is
+    /// known before that.
+    async fn drawn(&self) {
+        const DRAWN: &str = "document.readyState === 'complete' && \
+            document.body.getBoundingClientRect().width > 0 && \
+            document.body.getBoundingClientRect().height > 0";
+        let ready = async {
+            loop {
+                // Fails while one document takes the place of another.
+                let drawn = self.page.evaluate(DRAWN).await;
+                if drawn.is_ok_and(|drawn| drawn.into_value().unwrap_or(false)) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(30), ready)
+            .await
+            .is_err()
+        {
+            panic!("never drawn: {}", self.url().await);
+        }
+    }
+
     async fn shot(&self, name: &str) {
+        self.drawn().await;
         let path = screenshot_dir().join(format!("{name}.png"));
         self.page
             .save_screenshot(ScreenshotParams::builder().full_page(true).build(), &path)

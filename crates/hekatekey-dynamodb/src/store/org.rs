@@ -9,8 +9,8 @@ use hekatekey_identity::role::{normalize_role, MemberStatus, Role};
 use uuid::Uuid;
 
 use super::{
-    get_array, live, lost_race, member_key, now, org_key, query_org, user_key, user_org_key,
-    user_pk, MAX_RACES,
+    activity_key, get_array, live, lost_race, member_key, now, org_key, query_org, user_key,
+    user_org_key, user_pk, MAX_RACES,
 };
 use crate::item::Item;
 use crate::key::Key;
@@ -64,7 +64,7 @@ pub(crate) fn membership_from(item: &Item) -> Result<Membership, Error> {
 }
 
 /// How emails are compared.
-fn normalized(email: &str) -> String {
+pub(super) fn normalized(email: &str) -> String {
     email.to_lowercase()
 }
 
@@ -372,6 +372,7 @@ impl OrganizationStore for DynamoOrganizationStore {
             let put = tx.update(&self.table, user_key(user_id), update, Some(unchanged));
             let mut claim = None;
             if old != new {
+                super::password_reset::end_latest(&self.table, &mut tx, user_id).await?;
                 let owner = user_id.to_string();
                 if let Some(old) = &old {
                     email_sentinel(&[old]).release(&self.table, &mut tx, &owner);
@@ -428,6 +429,9 @@ impl OrganizationStore for DynamoOrganizationStore {
         let key = member_key(org_id, user_id);
         let member = tx.delete(&self.table, key, Some(Expr::exists()));
         tx.delete(&self.table, user_org_key(user_id, org_id), None);
+        // What they proved before does not count when they are added again.
+        let ended = Expr::new("SET sign_ins_since = :now").value(":now", now());
+        tx.update(&self.table, activity_key(org_id, user_id), ended, None);
         self.table.commit(tx).await.map_err(|e| {
             if e.failed_at(member) {
                 no_member(org_id, user_id)

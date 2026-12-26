@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS hekatekey_member_required_actions (
     user_id      UUID        NOT NULL,
     action       TEXT        NOT NULL,
     demanded_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- Nobody demanded it of this member: the realm asks it of new ones.
+    by_default   BOOLEAN     NOT NULL DEFAULT false,
     PRIMARY KEY (org_id, user_id, action),
     FOREIGN KEY (org_id, user_id) REFERENCES hekatekey_memberships (org_id, user_id) ON DELETE CASCADE
 );
@@ -65,8 +67,8 @@ pub(crate) async fn demand_defaults(
     user_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO hekatekey_member_required_actions (org_id, user_id, action) \
-         SELECT org_id, $2, action FROM hekatekey_realm_required_actions \
+        "INSERT INTO hekatekey_member_required_actions (org_id, user_id, action, by_default) \
+         SELECT org_id, $2, action, true FROM hekatekey_realm_required_actions \
          WHERE org_id = $1 AND enabled AND default_action \
          ON CONFLICT DO NOTHING",
     )
@@ -85,8 +87,12 @@ pub(crate) async fn demand(
     actions: &[RequiredAction],
 ) -> Result<Vec<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "INSERT INTO hekatekey_member_required_actions (org_id, user_id, action) \
-         SELECT $1, $2, unnest($3::text[]) ON CONFLICT DO NOTHING RETURNING action",
+        "WITH written AS ( \
+             INSERT INTO hekatekey_member_required_actions (org_id, user_id, action) \
+             SELECT $1, $2, unnest($3::text[]) \
+             ON CONFLICT (org_id, user_id, action) DO UPDATE SET by_default = false \
+             RETURNING action, xmax = 0 AS added) \
+         SELECT action FROM written WHERE added",
     )
     .bind(org_id)
     .bind(user_id)
@@ -196,6 +202,23 @@ impl RequiredActionStore for PgRequiredActionStore {
             demanded.entry(user_id).or_default().push(parse(&action)?);
         }
         Ok(demanded)
+    }
+
+    async fn demanded_by_someone(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<(Uuid, RequiredAction)>, Error> {
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT org_id, action FROM hekatekey_member_required_actions \
+             WHERE user_id = $1 AND NOT by_default ORDER BY org_id, action",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.into_iter()
+            .map(|(org_id, action)| Ok((org_id, parse(&action)?)))
+            .collect()
     }
 
     async fn change_demanded(
