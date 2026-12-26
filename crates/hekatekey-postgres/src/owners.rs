@@ -73,11 +73,12 @@ pub(crate) async fn check_change(
     validate_owner_loss(now, next(now), &others).map_err(Into::into)
 }
 
-/// Whether the organization has an owner who can act.
-pub(crate) async fn has_usable_owner(
+/// The organization's owners who can act.
+pub(crate) async fn usable_owners(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
-) -> Result<bool, Error> {
+) -> Result<Vec<Uuid>, Error> {
     let owners = standings(tx, org_id, None).await?;
-    Ok(owners.iter().any(|(_, owner)| owner.is_usable_owner()))
+    let usable = owners.iter().filter(|(_, owner)| owner.is_usable_owner());
+    Ok(usable.map(|(id, _)| *id).collect())
 }

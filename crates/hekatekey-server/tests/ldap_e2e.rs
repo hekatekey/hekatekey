@@ -1768,8 +1768,11 @@ async fn an_imported_realm_keeps_its_directorys_users() {
     assert_eq!(claims["sub"], id);
     assert_eq!(world.groups_of("ana").await, ["/sales"]);
 
-    // The account that was here is not the directory's.
+    // The account that was here is not the directory's, and still the owner.
     let owner = world.user("owner").await.unwrap();
+    let owners = "SELECT count(*) FROM hekatekey_memberships WHERE role = 'owner'";
+    let owners = sqlx::query_scalar::<_, i64>(owners).fetch_one(&world.pool);
+    assert_eq!(owners.await.unwrap(), 1);
     assert_eq!(owner["id"], world.owner.user_id.as_str());
     assert_eq!(owner.get("federationLink"), None);
     assert_eq!(

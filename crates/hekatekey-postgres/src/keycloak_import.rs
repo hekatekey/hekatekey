@@ -163,7 +163,7 @@ pub async fn import(
         write_saml_key(&mut tx, org_id, key, run, &mut summary).await?;
     }
     member_names::lock_org(&mut tx, org_id).await?;
-    let had_owner = owners::has_usable_owner(&mut tx, org_id).await?;
+    let had = owners::usable_owners(&mut tx, org_id).await?;
     // Every realm's own admin roles, for the mappings that name them.
     let admin_roles =
         keycloak_service_account_store::seed_realm_management(&mut tx, org_id).await?;
@@ -241,13 +241,33 @@ pub async fn import(
         }
     }
 
-    if !owners::has_usable_owner(&mut tx, org_id).await? {
-        if had_owner {
+    let mut left = owners::usable_owners(&mut tx, org_id).await?;
+    if left.is_empty() && !had.is_empty() {
+        sqlx::query(
+            "UPDATE hekatekey_memberships SET role = 'owner' \
+             WHERE org_id = $1 AND user_id = ANY($2)",
+        )
+        .bind(org_id)
+        .bind(&had)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        left = owners::usable_owners(&mut tx, org_id).await?;
+        if left.is_empty() {
             return Err(Error::bad_request(
-                "the import would leave the organization without an owner who can act: map a \
-                 realm role to owner (--map-role) that one of its owners has",
+                "the import would leave the organization without an owner who can act: the realm \
+                 disables the ones it has",
             ));
         }
+        finding(
+            &mut summary,
+            Severity::Changed,
+            "organization".to_string(),
+            "no role of the realm makes an owner, so the organization's owners stay owners"
+                .to_string(),
+        );
+    }
+    if left.is_empty() {
         finding(
             &mut summary,
             Severity::Info,

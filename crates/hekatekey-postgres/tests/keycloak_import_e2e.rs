@@ -19,7 +19,7 @@ use hekatekey_identity::credential::{
 };
 use hekatekey_identity::keycloak_import::ImportRun;
 use hekatekey_identity::keycloak_import::{
-    parse_realm_export, plan_import, ImportOptions, ImportPlan, Severity,
+    parse_realm_export, plan_import, Finding, ImportOptions, ImportPlan, Severity,
 };
 use hekatekey_identity::oauth_client::{RegistrationPolicy, GRANT_PASSWORD};
 use hekatekey_identity::org_store::OrganizationStore;
@@ -479,9 +479,9 @@ async fn a_re_import_never_takes_the_last_owner() {
     let before = count(&pool, owners).await;
     assert!(before > 0);
 
-    let refused = import(&pool, &plan(options()), &policy, &run).await;
-    let refused = refused.unwrap_err();
-    assert_eq!(refused.status_code(), 400, "{refused}");
+    let kept = import(&pool, &plan(options()), &policy, &run).await;
+    let said = |f: &Finding| f.message.contains("owners stay owners");
+    assert!(kept.unwrap().findings.iter().any(said));
     assert_eq!(count(&pool, owners).await, before);
 
     // With another owner, the import does as its map says.
