@@ -13,6 +13,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
+use hekatekey_identity::audit::AuditEventType;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -159,6 +160,15 @@ pub(super) async fn delete(
         _ => state.hardening.mfa.disable_totp(user.user_id).await?,
     }
     tracing::info!(org_id = %realm.org_id, user_id = %user.user_id, kind, actor = %admin.principal.audit_id(), "keycloak admin: credential removed");
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::CredentialRemoved,
+            Some(user.user_id),
+            json!({ "kind": kind, "credentialId": wanted }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

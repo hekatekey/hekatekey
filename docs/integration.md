@@ -139,7 +139,9 @@ asked anything.
   `sid` added to its query, then continues to the post-logout redirect.
 
 Refresh tokens of the session stop working when it ends; `offline_access`
-ones survive unless the operator set `logout.revokeOfflineTokens`.
+ones survive unless the operator set `logout.revokeOfflineTokens`. They do
+end when an administrator signs the user out of the organization, suspends or
+removes them, or signs everyone out.
 
 **Watching the session from the browser (Session Management 1.0).** Every
 successful authentication response to an `https` (or loopback) redirect URI

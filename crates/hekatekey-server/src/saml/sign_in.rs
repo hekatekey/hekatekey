@@ -285,7 +285,7 @@ async fn assertion(
         .map(|group| group.name)
         .collect();
 
-    let signer = state.saml.signer_for(state, &sign_in.idp_entity_id).await?;
+    let signer = state.saml.signer(state).await?;
     let name_id_format = sign_in
         .name_id_format
         .as_deref()
@@ -383,7 +383,7 @@ pub(crate) async fn refuse(
     refusal: Refusal,
 ) -> Result<Response, ApiError> {
     let sp = service_provider(state, sign_in).await?;
-    let signer = state.saml.signer_for(state, &sign_in.idp_entity_id).await?;
+    let signer = state.saml.signer(state).await?;
     let built = build_signed_status_response(
         &sign_in.idp_entity_id,
         &sp.acs_url,

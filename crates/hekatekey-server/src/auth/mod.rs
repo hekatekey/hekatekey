@@ -470,8 +470,8 @@ async fn resolve_principal(
         return Ok(None);
     }
     // admin: account disabled, membership suspended or organization
-    // suspended (see admin_routes::access_blocked).
-    if admin_routes::access_blocked(auth, Some(session.user_id), session.org_id).await? {
+    // suspended, or the session too old (see admin_routes::session_blocked).
+    if admin_routes::session_blocked(auth, &session).await? {
         return Ok(None);
     }
     if !is_safe_method(method) && !is_same_origin(headers) {

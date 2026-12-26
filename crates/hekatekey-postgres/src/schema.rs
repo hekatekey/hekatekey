@@ -1039,7 +1039,18 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: crate::logout_store::REALM_MIGRATIONS,
     },
     Migration {
-        version: "0015_keycloak_service_accounts",
+        version: "0015_not_before",
+        description: "Tokens and sessions of an organization refused by age",
+        sql: "ALTER TABLE hekatekey_organizations \
+              ADD COLUMN IF NOT EXISTS tokens_not_before TIMESTAMPTZ",
+    },
+    Migration {
+        version: "0016_saml_signing_keys",
+        description: "SAML signing keys and several certificates per SAML identity provider",
+        sql: crate::saml_store::SIGNING_KEY_MIGRATIONS,
+    },
+    Migration {
+        version: "0017_keycloak_service_accounts",
         description: "Keycloak service accounts, their roles and groups",
         sql: crate::keycloak_service_account_store::MIGRATIONS,
     },

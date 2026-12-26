@@ -45,9 +45,23 @@ async fn post(url: &str, client: (&str, &str), form: &[(&str, &str)]) -> (u16, V
 
 /// Sign in through the hosted pages under `realm`; the token response.
 async fn sign_in(app: &App, realm: &str, user: &User, client_id: &str, secret: &str) -> Value {
+    let scope = "openid profile email";
+    sign_in_for(app, realm, user, client_id, secret, scope).await
+}
+
+async fn sign_in_for(
+    app: &App,
+    realm: &str,
+    user: &User,
+    client_id: &str,
+    secret: &str,
+    scope: &str,
+) -> Value {
     let base = realm_url(app, realm);
     let browser = Browser::new(app);
-    let request = Authorize::new(client_id, REDIRECT).set("scope", "openid profile email");
+    let request = Authorize::new(client_id, REDIRECT)
+        .set("scope", scope)
+        .set("prompt", "consent");
     let url = request
         .url(&base)
         .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
@@ -252,6 +266,50 @@ async fn a_keycloak_client_signs_in_refreshes_introspects_and_logs_out() {
     .await;
     assert_eq!(status, 400, "{after}");
     assert_eq!(after["error"], "invalid_grant");
+}
+
+/// An offline refresh token says so in `typ`, as Keycloak's do
+/// (`TokenUtil.TOKEN_TYPE_OFFLINE`), and works like the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offline_refresh_token_has_keycloaks_type() {
+    let Some((pool, _db)) = isolated_pool("kc_oidc_offline").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let (user, client_id, secret) = realm(&app, "ada@example.com", "acme").await;
+    let client = (client_id.as_str(), secret.as_str());
+    let oidc = format!("{}/protocol/openid-connect", realm_url(&app, "acme"));
+    for (scope, typ) in [("openid offline_access", "Offline"), ("openid", "Refresh")] {
+        let tokens = sign_in_for(&app, "acme", &user, &client_id, &secret, scope).await;
+        let mut refresh = tokens["refresh_token"].as_str().unwrap().to_string();
+        for _ in 0..2 {
+            assert_eq!(verify_with_jwks(&app, &refresh).await["typ"], typ);
+            let (_, info) = post(
+                &format!("{oidc}/token/introspect"),
+                client,
+                &[("token", &refresh)],
+            )
+            .await;
+            assert_eq!(info["active"], true, "{typ}: {info}");
+            let (status, refreshed) = post(
+                &format!("{oidc}/token"),
+                client,
+                &[("grant_type", "refresh_token"), ("refresh_token", &refresh)],
+            )
+            .await;
+            assert_eq!(status, 200, "{typ}: {refreshed}");
+            refresh = refreshed["refresh_token"].as_str().unwrap().to_string();
+        }
+        let (status, _) = post(&format!("{oidc}/revoke"), client, &[("token", &refresh)]).await;
+        assert_eq!(status, 200, "{typ}");
+        let (status, _) = post(
+            &format!("{oidc}/token"),
+            client,
+            &[("grant_type", "refresh_token"), ("refresh_token", &refresh)],
+        )
+        .await;
+        assert_eq!(status, 400, "{typ}: revoked");
+    }
 }
 
 // req: keycloak-realm-isolation

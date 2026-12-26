@@ -2,10 +2,8 @@
 //! (SP metadata and IdP metadata descriptors).
 
 use super::c14n::{element_text, parse_xml_strict, xml_escape};
-use super::models::ParsedIdpMetadata;
-use super::xmldsig::{
-    cert_pem_to_base64_body, der_to_pem, extract_public_key_from_der, parse_x509_cert_der,
-};
+use super::models::{validate_signing_certs, ParsedIdpMetadata};
+use super::xmldsig::{cert_pem_to_base64_body, der_to_pem, parse_x509_cert_der};
 use super::{
     SamlError, BINDING_HTTP_POST, BINDING_HTTP_REDIRECT, NAMEID_FORMAT_EMAIL,
     NAMEID_FORMAT_PERSISTENT, NAMEID_FORMAT_TRANSIENT, NAMEID_FORMAT_UNSPECIFIED, NS_DS, NS_MD,
@@ -15,7 +13,7 @@ use super::{
 /// Parse an upstream IdP's SAML 2.0 `<md:EntityDescriptor>` metadata XML.
 ///
 /// Rejects DTD/XXE declarations before parsing. Extracts `entityID`, HTTP-Redirect
-/// and HTTP-POST `SingleSignOnService` URLs, the signing X.509 certificate (normalized
+/// and HTTP-POST `SingleSignOnService` URLs, every signing X.509 certificate (normalized
 /// to PEM and validated for RSA/P-256 support), and advertised `NameIDFormat`s.
 pub fn parse_idp_metadata(xml: &str) -> Result<ParsedIdpMetadata, SamlError> {
     let doc = parse_xml_strict(xml)?;
@@ -68,8 +66,7 @@ pub fn parse_idp_metadata(xml: &str) -> Result<ParsedIdpMetadata, SamlError> {
     let mut sso_redirect_url = None;
     let mut sso_post_url = None;
     let mut name_id_formats = Vec::new();
-    let mut signing_cert_b64: Option<String> = None;
-    let mut fallback_cert_b64: Option<String> = None;
+    let mut signing_certs = Vec::new();
 
     for child in idp_desc.children().filter(|c| c.is_element()) {
         if child.tag_name().namespace() != Some(NS_MD) {
@@ -98,14 +95,11 @@ pub fn parse_idp_metadata(xml: &str) -> Result<ParsedIdpMetadata, SamlError> {
                 }
             }
             "KeyDescriptor" => {
-                let use_attr = child.attribute("use");
-                if matches!(use_attr, None | Some("signing")) {
+                // Without `use` the key serves both purposes (SAML Metadata
+                // §2.4.1.1).
+                if matches!(child.attribute("use"), None | Some("signing")) {
                     if let Some(cert) = find_x509_certificate_text(child) {
-                        if use_attr == Some("signing") && signing_cert_b64.is_none() {
-                            signing_cert_b64 = Some(cert);
-                        } else if fallback_cert_b64.is_none() {
-                            fallback_cert_b64 = Some(cert);
-                        }
+                        signing_certs.push(der_to_pem(&parse_x509_cert_der(&cert)?));
                     }
                 }
             }
@@ -119,19 +113,18 @@ pub fn parse_idp_metadata(xml: &str) -> Result<ParsedIdpMetadata, SamlError> {
         ));
     }
 
-    let raw_cert = signing_cert_b64.or(fallback_cert_b64).ok_or_else(|| {
-        SamlError::InvalidMetadata("IDPSSODescriptor has no signing X509Certificate".into())
-    })?;
-    let der = parse_x509_cert_der(&raw_cert)?;
-    // Ensure the certificate has a supported public key (RSA or ECDSA P-256).
-    extract_public_key_from_der(&der)?;
-    let x509_cert_pem = der_to_pem(&der);
+    if signing_certs.is_empty() {
+        return Err(SamlError::InvalidMetadata(
+            "IDPSSODescriptor has no signing X509Certificate".into(),
+        ));
+    }
+    let x509_certs_pem = validate_signing_certs(&signing_certs)?;
 
     Ok(ParsedIdpMetadata {
         entity_id,
         sso_redirect_url,
         sso_post_url,
-        x509_cert_pem,
+        x509_certs_pem,
         name_id_formats,
     })
 }
@@ -157,16 +150,7 @@ pub fn generate_sp_metadata(
     signing_cert_pem: Option<&str>,
 ) -> String {
     let key_descriptor = signing_cert_pem
-        .and_then(|pem| cert_pem_to_base64_body(pem).ok())
-        .map(|b64| {
-            format!(
-                "<md:KeyDescriptor use=\"signing\">\
-                 <ds:KeyInfo xmlns:ds=\"{NS_DS}\">\
-                 <ds:X509Data><ds:X509Certificate>{b64}</ds:X509Certificate></ds:X509Data>\
-                 </ds:KeyInfo>\
-                 </md:KeyDescriptor>"
-            )
-        })
+        .and_then(|pem| signing_key_descriptor(pem).ok())
         .unwrap_or_default();
 
     format!(
@@ -186,14 +170,29 @@ pub fn generate_sp_metadata(
     )
 }
 
-/// Generate SAML 2.0 Identity Provider metadata XML (`<md:EntityDescriptor>` / `<md:IDPSSODescriptor>`).
+fn signing_key_descriptor(cert_pem: &str) -> Result<String, SamlError> {
+    let cert_b64 = cert_pem_to_base64_body(cert_pem)?;
+    Ok(format!(
+        "<md:KeyDescriptor use=\"signing\">\
+         <ds:KeyInfo xmlns:ds=\"{NS_DS}\">\
+         <ds:X509Data><ds:X509Certificate>{cert_b64}</ds:X509Certificate></ds:X509Data>\
+         </ds:KeyInfo>\
+         </md:KeyDescriptor>"
+    ))
+}
+
+/// Generate SAML 2.0 Identity Provider metadata XML (`<md:EntityDescriptor>` / `<md:IDPSSODescriptor>`),
+/// with one signing `KeyDescriptor` per certificate in the order given.
 pub fn generate_idp_metadata(
     entity_id: &str,
     sso_url: &str,
     slo_url: Option<&str>,
-    signing_cert_pem: &str,
+    signing_certs_pem: &[&str],
 ) -> Result<String, SamlError> {
-    let cert_b64 = cert_pem_to_base64_body(signing_cert_pem)?;
+    let key_descriptors = signing_certs_pem
+        .iter()
+        .map(|cert| signing_key_descriptor(cert))
+        .collect::<Result<String, _>>()?;
     let slo_xml = slo_url
         .map(|url| {
             let escaped = xml_escape(url);
@@ -210,11 +209,7 @@ pub fn generate_idp_metadata(
          <md:EntityDescriptor xmlns:md=\"{NS_MD}\" entityID=\"{entity_id}\">\
          <md:IDPSSODescriptor WantAuthnRequestsSigned=\"false\" \
          protocolSupportEnumeration=\"{NS_SAMLP}\">\
-         <md:KeyDescriptor use=\"signing\">\
-         <ds:KeyInfo xmlns:ds=\"{NS_DS}\">\
-         <ds:X509Data><ds:X509Certificate>{cert_b64}</ds:X509Certificate></ds:X509Data>\
-         </ds:KeyInfo>\
-         </md:KeyDescriptor>\
+         {key_descriptors}\
          {slo_xml}\
          <md:NameIDFormat>{NAMEID_FORMAT_EMAIL}</md:NameIDFormat>\
          <md:NameIDFormat>{NAMEID_FORMAT_PERSISTENT}</md:NameIDFormat>\

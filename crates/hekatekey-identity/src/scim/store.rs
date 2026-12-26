@@ -21,7 +21,7 @@
 //!
 //! **Accounts an organization owns.** Creating a User for an email no
 //! account has creates the account, and that organization *owns* it: while
-//! the account belongs to no other organization, SCIM updates also change
+//! nothing else relies on the account, SCIM updates also change
 //! the account's email and display name, and SCIM may set its password.
 //! Creating a User for an email an account already has links that account
 //! instead (adding the membership when missing): the organization's view is
@@ -35,7 +35,8 @@
 //!
 //! **Deleting** a User removes the membership (and the member from the
 //! organization's groups); the account itself is deleted only when the
-//! organization owns it and it belongs to no other organization.
+//! organization owns it, it belongs to no other organization and is not a
+//! platform operator's.
 //!
 //! # Concurrency
 //!

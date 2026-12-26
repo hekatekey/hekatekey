@@ -16,7 +16,7 @@
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{
-    EcdsaKeyPair, RsaKeyPair, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED,
+    EcdsaKeyPair, KeyPair as _, RsaKeyPair, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED,
     ECDSA_P256_SHA256_FIXED_SIGNING, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256,
 };
 use base64::engine::general_purpose::STANDARD;
@@ -229,6 +229,17 @@ enum SamlPrivateKey {
     EcP256(EcdsaKeyPair),
 }
 
+/// Nobody could verify what a key signs under another key's certificate.
+fn require_same_key(signing: &[u8], certified: &[u8]) -> Result<(), SamlError> {
+    if signing == certified {
+        Ok(())
+    } else {
+        Err(SamlError::Crypto(
+            "the certificate is not of this signing key".into(),
+        ))
+    }
+}
+
 impl std::fmt::Debug for SamlXmlSigner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SamlXmlSigner")
@@ -249,7 +260,7 @@ impl SamlXmlSigner {
         // Validate that the certificate parses cleanly and matches the algorithm.
         let pub_key = extract_public_key_from_pem(cert_pem)?;
         let key = match (alg, &pub_key) {
-            (SamlSigningAlgorithm::RsaSha256, X509PublicKey::Rsa(_)) => {
+            (SamlSigningAlgorithm::RsaSha256, X509PublicKey::Rsa(certified)) => {
                 let pair = RsaKeyPair::from_pkcs8(pkcs8_der).map_err(|e| {
                     SamlError::Crypto(format!("invalid RSA PKCS#8 private key: {e}"))
                 })?;
@@ -258,13 +269,15 @@ impl SamlXmlSigner {
                         "RSA signing key must be at least 2048 bits".into(),
                     ));
                 }
+                require_same_key(pair.public_key().as_ref(), certified)?;
                 SamlPrivateKey::Rsa(pair)
             }
-            (SamlSigningAlgorithm::EcdsaSha256, X509PublicKey::EcP256(_)) => {
+            (SamlSigningAlgorithm::EcdsaSha256, X509PublicKey::EcP256(certified)) => {
                 let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8_der)
                     .map_err(|e| {
                         SamlError::Crypto(format!("invalid ECDSA P-256 PKCS#8 private key: {e}"))
                     })?;
+                require_same_key(pair.public_key().as_ref(), certified)?;
                 SamlPrivateKey::EcP256(pair)
             }
             _ => {
@@ -316,7 +329,7 @@ impl SamlXmlSigner {
 }
 
 /// Generate a self-signed X.509 v3 certificate in PEM form for an existing PKCS#8 DER
-/// RSA-2048 or ECDSA P-256 key (e.g., HekateKey's active sealed signing key).
+/// RSA-2048 or ECDSA P-256 key.
 pub fn build_self_signed_cert(
     pkcs8_der: &[u8],
     alg: SigningAlgorithm,
@@ -473,11 +486,11 @@ pub fn sign_enveloped_xml(
 ///    SHA-256 of `canonicalize_exclusive(target_element, exclude=signature_node)` in
 ///    constant time.
 /// 7. `<ds:SignatureValue>` must verify over `canonicalize_exclusive(signed_info)`
-///    using `trusted_key` (never an embedded `<ds:X509Certificate>`).
+///    using one of `trusted_keys` (never an embedded `<ds:X509Certificate>`).
 pub fn verify_enveloped_signature(
     target_element: Node<'_, '_>,
     signature_node: Node<'_, '_>,
-    trusted_key: &X509PublicKey,
+    trusted_keys: &[X509PublicKey],
 ) -> Result<(), SamlError> {
     // 1. Verify direct parent-child enveloped relationship and target ID.
     if signature_node.parent().map(|p| p.id()) != Some(target_element.id()) {
@@ -609,13 +622,22 @@ pub fn verify_enveloped_signature(
         ));
     }
 
-    // 8. Canonicalize <ds:SignedInfo> and verify <ds:SignatureValue> against the trusted key.
+    // 8. Canonicalize <ds:SignedInfo> and verify <ds:SignatureValue> against the trusted keys.
     let si_inc_refs: Vec<&str> = si_inclusive.iter().map(String::as_str).collect();
     let canonical_si = canonicalize_exclusive(signed_info, None, &si_inc_refs);
     let sig_bytes = decode_xml_base64(&element_text(sig_value_node).unwrap_or_default())
         .map_err(|_| SamlError::InvalidSignature("invalid base64 in ds:SignatureValue".into()))?;
 
-    trusted_key.verify(sig_alg, canonical_si.as_bytes(), &sig_bytes)
+    if trusted_keys.iter().any(|key| {
+        key.verify(sig_alg, canonical_si.as_bytes(), &sig_bytes)
+            .is_ok()
+    }) {
+        Ok(())
+    } else {
+        Err(SamlError::InvalidSignature(
+            "no trusted certificate verifies the signature".into(),
+        ))
+    }
 }
 
 fn direct_child<'a, 'input>(

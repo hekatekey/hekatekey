@@ -10,9 +10,9 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::saml::metadata::parse_idp_metadata;
 use hekatekey_identity::saml::models::{
-    validate_alias, validate_entity_id, validate_http_url, validate_x509_cert_pem,
-    NewSamlIdentityProvider, NewSamlServiceProvider, SamlIdentityProvider, SamlServiceProvider,
-    UpdateSamlIdentityProvider, UpdateSamlServiceProvider,
+    validate_alias, validate_entity_id, validate_http_url, validate_signing_certs,
+    validate_x509_cert_pem, NewSamlIdentityProvider, NewSamlServiceProvider, SamlIdentityProvider,
+    SamlServiceProvider, UpdateSamlIdentityProvider, UpdateSamlServiceProvider,
 };
 use hekatekey_identity::saml::NAMEID_FORMAT_EMAIL;
 use serde::{Deserialize, Serialize};
@@ -56,7 +56,8 @@ pub struct SamlProviderView {
     pub display_name: String,
     pub entity_id: String,
     pub sso_url: String,
-    pub x509_cert_pem: String,
+    /// The certificates it may sign with. A signature by any is accepted.
+    pub x509_certs_pem: Vec<String>,
     pub name_id_format: String,
     pub want_assertions_signed: bool,
     pub enabled: bool,
@@ -74,7 +75,7 @@ impl From<SamlIdentityProvider> for SamlProviderView {
             display_name: p.display_name,
             entity_id: p.entity_id,
             sso_url: p.sso_url,
-            x509_cert_pem: p.x509_cert_pem,
+            x509_certs_pem: p.x509_certs_pem,
             name_id_format: p.name_id_format,
             want_assertions_signed: p.want_assertions_signed,
             enabled: p.enabled,
@@ -86,8 +87,8 @@ impl From<SamlIdentityProvider> for SamlProviderView {
 }
 
 /// Request to register an upstream SAML 2.0 Identity Provider.
-/// Supply either `metadataXml` (auto-populating `entityId`, `ssoUrl`, `x509CertPem`,
-/// `nameIdFormat`) or explicit manual fields.
+/// Supply either `metadataXml` (auto-populating `entityId`, `ssoUrl`, `x509CertsPem`
+/// with every signing certificate, `nameIdFormat`) or explicit manual fields.
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateSamlProviderRequest {
@@ -96,7 +97,9 @@ pub struct CreateSamlProviderRequest {
     pub metadata_xml: Option<String>,
     pub entity_id: Option<String>,
     pub sso_url: Option<String>,
-    pub x509_cert_pem: Option<String>,
+    /// The certificates it may sign with, one PEM per entry: several while it
+    /// changes keys. At most 10.
+    pub x509_certs_pem: Option<Vec<String>>,
     pub name_id_format: Option<String>,
     #[serde(default = "default_true")]
     pub want_assertions_signed: bool,
@@ -113,7 +116,9 @@ pub struct UpdateSamlProviderRequest {
     pub metadata_xml: Option<String>,
     pub entity_id: Option<String>,
     pub sso_url: Option<String>,
-    pub x509_cert_pem: Option<String>,
+    /// The certificates it may sign with, one PEM per entry: several while it
+    /// changes keys. At most 10.
+    pub x509_certs_pem: Option<Vec<String>>,
     pub name_id_format: Option<String>,
     #[serde(default = "default_true")]
     pub want_assertions_signed: bool,
@@ -200,9 +205,9 @@ fn resolve_idp_fields(
     metadata_xml: Option<&str>,
     entity_id: Option<&str>,
     sso_url: Option<&str>,
-    x509_cert_pem: Option<&str>,
+    x509_certs_pem: Option<&[String]>,
     name_id_format: Option<&str>,
-) -> Result<(String, String, String, String, String), ApiError> {
+) -> Result<(String, String, String, Vec<String>, String), ApiError> {
     let display = display_name.trim();
     if display.is_empty() || display.len() > 120 {
         return Err(bad_request("displayName must be 1 to 120 characters"));
@@ -224,10 +229,10 @@ fn resolve_idp_fields(
     let sso_url =
         validate_http_url("ssoUrl", raw_sso_url).map_err(|e| bad_request(e.to_string()))?;
 
-    let raw_cert = x509_cert_pem
-        .or_else(|| parsed.as_ref().map(|m| m.x509_cert_pem.as_str()))
-        .ok_or_else(|| bad_request("x509CertPem is required (or provide metadataXml)"))?;
-    let cert_pem = validate_x509_cert_pem(raw_cert).map_err(|e| bad_request(e.to_string()))?;
+    let raw_certs = x509_certs_pem
+        .or_else(|| parsed.as_ref().map(|m| m.x509_certs_pem.as_slice()))
+        .ok_or_else(|| bad_request("x509CertsPem is required (or provide metadataXml)"))?;
+    let certs_pem = validate_signing_certs(raw_certs).map_err(|e| bad_request(e.to_string()))?;
 
     let name_id_format = name_id_format
         .map(str::trim)
@@ -240,7 +245,7 @@ fn resolve_idp_fields(
         display.to_string(),
         entity_id,
         sso_url,
-        cert_pem,
+        certs_pem,
         name_id_format,
     ))
 }
@@ -291,12 +296,12 @@ pub async fn create_saml_provider(
 ) -> Result<(StatusCode, Json<SamlProviderView>), ApiError> {
     require_saml_manager(&user)?;
     let alias = validate_alias(&body.alias).map_err(|e| bad_request(e.to_string()))?;
-    let (display_name, entity_id, sso_url, x509_cert_pem, name_id_format) = resolve_idp_fields(
+    let (display_name, entity_id, sso_url, x509_certs_pem, name_id_format) = resolve_idp_fields(
         &body.display_name,
         body.metadata_xml.as_deref(),
         body.entity_id.as_deref(),
         body.sso_url.as_deref(),
-        body.x509_cert_pem.as_deref(),
+        body.x509_certs_pem.as_deref(),
         body.name_id_format.as_deref(),
     )?;
 
@@ -309,7 +314,7 @@ pub async fn create_saml_provider(
             display_name,
             entity_id,
             sso_url,
-            x509_cert_pem,
+            x509_certs_pem,
             name_id_format,
             want_assertions_signed: body.want_assertions_signed,
             enabled: body.enabled,
@@ -392,12 +397,12 @@ pub async fn update_saml_provider(
     Json(body): Json<UpdateSamlProviderRequest>,
 ) -> Result<Json<SamlProviderView>, ApiError> {
     require_saml_manager(&user)?;
-    let (display_name, entity_id, sso_url, x509_cert_pem, name_id_format) = resolve_idp_fields(
+    let (display_name, entity_id, sso_url, x509_certs_pem, name_id_format) = resolve_idp_fields(
         &body.display_name,
         body.metadata_xml.as_deref(),
         body.entity_id.as_deref(),
         body.sso_url.as_deref(),
-        body.x509_cert_pem.as_deref(),
+        body.x509_certs_pem.as_deref(),
         body.name_id_format.as_deref(),
     )?;
 
@@ -411,7 +416,7 @@ pub async fn update_saml_provider(
                 display_name,
                 entity_id,
                 sso_url,
-                x509_cert_pem,
+                x509_certs_pem,
                 name_id_format,
                 want_assertions_signed: body.want_assertions_signed,
                 enabled: body.enabled,

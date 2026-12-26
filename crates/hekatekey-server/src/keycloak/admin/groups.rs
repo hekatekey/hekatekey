@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::clients::ClientIds;
-use super::roles::group_role_view;
+use super::roles::{group_grants, group_role_view};
 use super::service_accounts;
 use super::users::{all_records, representations};
 use super::{created, db, object, page, search_term, Admin, KcError, KcResult, Realm};
@@ -349,6 +349,8 @@ pub(super) async fn update(
     if body.contains_key("name") {
         let name = group_name(&body)?;
         if name != group.name {
+            // Other systems put people in a group by its name.
+            admin.check_grants(&realm, &group_grants(&state, &realm, group.group_id).await?)?;
             if sibling_taken(
                 &state,
                 &realm,

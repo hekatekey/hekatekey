@@ -142,6 +142,11 @@ fn text(metadata: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Whether the event is something a user did to their own account.
+fn by_themselves(event: &AuditEvent) -> bool {
+    event.actor_user_id.is_some() && event.actor_user_id == event.target_user_id
+}
+
 /// Keycloak's `EventType` (and `error`) for an audit event.
 fn user_event_type(event: &AuditEvent) -> Option<(&'static str, Option<&'static str>)> {
     use AuditEventType as T;
@@ -156,6 +161,8 @@ fn user_event_type(event: &AuditEvent) -> Option<(&'static str, Option<&'static 
         T::BrokerUserProvisioned => ("REGISTER", None),
         T::LockedOut => ("LOGIN_ERROR", Some("user_temporarily_disabled")),
         T::Logout => ("LOGOUT", None),
+        // Someone ending their own session from their account.
+        T::SessionRevoked if by_themselves(event) => ("LOGOUT", None),
         T::PasswordChanged => ("UPDATE_PASSWORD", None),
         T::MfaEnrolled => ("UPDATE_TOTP", None),
         T::MfaDisabled => ("REMOVE_TOTP", None),
@@ -179,8 +186,8 @@ fn user_event_type(event: &AuditEvent) -> Option<(&'static str, Option<&'static 
     })
 }
 
-/// Keycloak's `OperationType`, `ResourceType` and resource path for an
-/// audit event about administration.
+/// Keycloak's `OperationType`, `ResourceType` and resource path (empty for
+/// the realm itself) for an audit event about administration.
 fn admin_event_type(event: &AuditEvent) -> Option<(&'static str, &'static str, String)> {
     use AuditEventType as T;
     let client = || {
@@ -204,7 +211,127 @@ fn admin_event_type(event: &AuditEvent) -> Option<(&'static str, &'static str, S
             .map(|alias| format!("identity-provider/instances/{alias}"))
             .unwrap_or_else(|| "identity-provider/instances".to_string())
     };
+    // A client's part of a path; the realm's own is `realm`.
+    let of_client = |realm: &str, of_client: &str| match text(&event.metadata, "clientId") {
+        Some(id) => format!("clients/{}{of_client}", client_uuid(&id)),
+        None => realm.to_string(),
+    };
+    let has_client = event.metadata.get("clientId").is_some();
+    let named = |key: &str| text(&event.metadata, key).unwrap_or_default();
+    let role = |path: &str| {
+        let kind = if has_client {
+            "CLIENT_ROLE"
+        } else {
+            "REALM_ROLE"
+        };
+        let path = format!("roles/{}{path}", named("role"));
+        (kind, of_client(&path, &format!("/{path}")))
+    };
+    let mappings = || {
+        let holder = match event.target_user_id {
+            Some(_) => user(),
+            None => group(),
+        };
+        if has_client {
+            let client = of_client("", "");
+            (
+                "CLIENT_ROLE_MAPPING",
+                format!("{holder}/role-mappings/{client}"),
+            )
+        } else {
+            (
+                "REALM_ROLE_MAPPING",
+                format!("{holder}/role-mappings/realm"),
+            )
+        }
+    };
+    let scope = || format!("client-scopes/{}", named("scopeId"));
+    let assigned_scope = || {
+        let kind = match event.metadata.get("optional").and_then(Value::as_bool) {
+            Some(true) => "optional",
+            _ => "default",
+        };
+        let id = named("scopeId");
+        let resource = if has_client {
+            "CLIENT_SCOPE_CLIENT_MAPPING"
+        } else {
+            "CLIENT_SCOPE"
+        };
+        let path = of_client(
+            &format!("default-{kind}-client-scopes/{id}"),
+            &format!("/{kind}-client-scopes/{id}"),
+        );
+        (resource, path)
+    };
+    let initial_access = || format!("clients-initial-access/{}", named("credentialId"));
+    let with = |operation, (resource, path)| (operation, resource, path);
     Some(match event.event_type {
+        // What people do to their own account is not administration.
+        T::SessionRevoked | T::MemberRemoved if by_themselves(event) => return None,
+        T::SessionRevoked => (
+            "DELETE",
+            "USER_SESSION",
+            format!("sessions/{}", named("reference")),
+        ),
+        T::MemberSignedOut => ("ACTION", "USER", format!("{}/logout", user())),
+        T::MemberSuspended | T::MemberReactivated | T::MemberRoleChanged => {
+            ("UPDATE", "USER", user())
+        }
+        T::MemberRemoved => ("DELETE", "USER", user()),
+        T::PasswordResetRequested => (
+            "ACTION",
+            "USER",
+            format!("{}/execute-actions-email", user()),
+        ),
+        T::CredentialRemoved => (
+            "ACTION",
+            "USER",
+            format!("{}/credentials/{}", user(), named("credentialId")),
+        ),
+        T::LockoutCleared => (
+            "DELETE",
+            "USER_LOGIN_FAILURE",
+            format!("attack-detection/brute-force/{}", user()),
+        ),
+        T::UserProfileUpdated => ("UPDATE", "USER_PROFILE", "users/profile".to_string()),
+        // The events config is the realm's, at a path of its own.
+        T::OrganizationUpdated if event.metadata["changes"] == json!(["eventsConfig"]) => {
+            ("UPDATE", "REALM", "events/config".to_string())
+        }
+        T::OrganizationCreated => ("CREATE", "REALM", String::new()),
+        T::OrganizationUpdated
+        | T::OrganizationSuspended
+        | T::OrganizationReactivated
+        | T::SettingsUpdated => ("UPDATE", "REALM", String::new()),
+        T::OrganizationSignedOut => ("ACTION", "REALM", "logout-all".to_string()),
+        T::RoleCreated => with("CREATE", role("")),
+        T::RoleDeleted => with("DELETE", role("")),
+        // Keycloak creates and deletes composites (`RoleResource.java:140`).
+        T::RoleUpdated => match named("composites").as_str() {
+            "added" => with("CREATE", role("/composites")),
+            "removed" => with("DELETE", role("/composites")),
+            _ => with("UPDATE", role("")),
+        },
+        T::RoleMappingsAdded => with("CREATE", mappings()),
+        T::RoleMappingsRemoved => with("DELETE", mappings()),
+        T::GroupMemberAdded => (
+            "CREATE",
+            "GROUP_MEMBERSHIP",
+            format!("{}/{}", user(), group()),
+        ),
+        T::GroupMemberRemoved => (
+            "DELETE",
+            "GROUP_MEMBERSHIP",
+            format!("{}/{}", user(), group()),
+        ),
+        T::ClientScopeCreated => ("CREATE", "CLIENT_SCOPE", scope()),
+        T::ClientScopeUpdated => ("UPDATE", "CLIENT_SCOPE", scope()),
+        T::ClientScopeDeleted => ("DELETE", "CLIENT_SCOPE", scope()),
+        T::ClientScopeAssigned => with("CREATE", assigned_scope()),
+        T::ClientScopeUnassigned => with("DELETE", assigned_scope()),
+        T::InitialAccessTokenCreated => ("CREATE", "CLIENT_INITIAL_ACCESS_MODEL", initial_access()),
+        T::InitialAccessTokenRevoked => ("DELETE", "CLIENT_INITIAL_ACCESS_MODEL", initial_access()),
+        T::ClientPolicyUpdated => ("UPDATE", "CLIENT", client()),
         T::ClientCreated => ("CREATE", "CLIENT", client()),
         T::ClientUpdated => ("UPDATE", "CLIENT", client()),
         T::ClientDeleted => ("DELETE", "CLIENT", client()),
@@ -375,15 +502,18 @@ pub(super) async fn list_admin(
         if let Some(ip) = &event.ip {
             auth["ipAddress"] = Value::String(ip.clone());
         }
-        out.push(json!({
+        let mut rep = json!({
             "id": event.event_id,
             "time": event.created_at.timestamp_millis(),
             "realmId": realm_id(&realm),
             "authDetails": auth,
             "operationType": operation,
             "resourceType": resource,
-            "resourcePath": resource_path,
-        }));
+        });
+        if !resource_path.is_empty() {
+            rep["resourcePath"] = Value::String(resource_path);
+        }
+        out.push(rep);
     }
     Ok(Json(Value::Array(window(out, &q)?)))
 }
@@ -457,5 +587,14 @@ pub(super) async fn put_config(
         .keycloak()
         .set_realm_document(realm.org_id, &document)
         .await?;
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::OrganizationUpdated,
+            None,
+            json!({ "changes": ["eventsConfig"] }),
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }

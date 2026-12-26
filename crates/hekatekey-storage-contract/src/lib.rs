@@ -40,6 +40,7 @@ pub mod keycloak_tokens;
 pub mod login_hardening;
 pub mod password_reset;
 pub mod provision;
+pub mod saml;
 pub mod tokens;
 
 /// The stores the scenarios use, all of one backend.
@@ -139,6 +140,7 @@ macro_rules! identity_contract {
             identity::deleting_an_organization_deletes_the_second_factors_enrolled_in_it,
             administration::member_directory_searches_filters_pages_and_reports_activity,
             administration::suspension_disable_and_org_suspension_drive_access_state_and_owner_count,
+            administration::tokens_are_refused_by_age,
             administration::platform_admin_registry_grants_and_revokes_idempotently,
             administration::session_administration_never_crosses_the_organization_boundary,
             login_hardening::lockout_counts_locks_and_clears,
@@ -183,6 +185,7 @@ macro_rules! identity_contract {
             tokens::ending_a_session_ends_its_families,
             tokens::a_clients_families_are_revoked_together,
             tokens::a_users_families_are_revoked_together,
+            tokens::an_organizations_families_are_revoked_together,
             tokens::a_family_goes_with_its_organization,
             tokens::a_family_is_bound_to_one_key_and_certificate,
             tokens::revoking_a_token_revokes_all_exchanged_from_it,
@@ -205,6 +208,18 @@ macro_rules! keycloak_contract {
             keycloak_tokens::a_clients_tokens_are_made_from_its_scopes,
             keycloak_tokens::a_tokens_subject_is_the_member_as_stored,
             keycloak_tokens::role_scope_mappings_bound_a_clients_roles,
+        }
+    };
+}
+
+/// The same for SAML, which a backend may not have yet: `$open` returns
+/// `Option<(Arc<dyn SamlStorage>, Guard)>`.
+#[macro_export]
+macro_rules! saml_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            saml::a_saml_key_is_rolled_over_one_step_at_a_time,
+            saml::instances_agree_on_one_saml_key,
         }
     };
 }

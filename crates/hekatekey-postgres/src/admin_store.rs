@@ -11,6 +11,7 @@
 //! another organization can never be read or changed through this store.
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::{
     AccessState, MemberQuery, MemberRecord, SessionAdminStore, UserAdminStore, MAX_MEMBER_PAGE,
@@ -45,6 +46,8 @@ impl PgAdminStore {
                m.suspended_at AS membership_suspended_at, \
                (SELECT suspended_at FROM hekatekey_organizations \
                   WHERE org_id = $1) AS organization_suspended_at, \
+               (SELECT tokens_not_before FROM hekatekey_organizations \
+                  WHERE org_id = $1) AS tokens_not_before, \
                (SELECT disabled_at FROM hekatekey_users \
                   WHERE user_id = $2) AS user_disabled_at \
              FROM (SELECT 1) AS one \
@@ -68,6 +71,7 @@ impl PgAdminStore {
                 organization_suspended_at: row
                     .try_get("organization_suspended_at")
                     .map_err(db_err)?,
+                tokens_not_before: row.try_get("tokens_not_before").map_err(db_err)?,
             },
         ))
     }
@@ -283,6 +287,27 @@ impl UserAdminStore for PgAdminStore {
     }
 
     #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn set_tokens_not_before(
+        &self,
+        org_id: Uuid,
+        not_before: Option<DateTime<Utc>>,
+    ) -> Result<(), Error> {
+        let result = sqlx::query(
+            "UPDATE hekatekey_organizations SET tokens_not_before = $2, updated_at = now() \
+             WHERE org_id = $1",
+        )
+        .bind(org_id)
+        .bind(not_before)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if result.rows_affected() == 0 {
+            return Err(Error::not_found("Organization", org_id.to_string()));
+        }
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
     async fn access_state(
         &self,
         user_id: Option<Uuid>,
@@ -294,6 +319,8 @@ impl UserAdminStore for PgAdminStore {
             "SELECT \
                (SELECT suspended_at FROM hekatekey_organizations \
                   WHERE org_id = $1) AS organization_suspended_at, \
+               (SELECT tokens_not_before FROM hekatekey_organizations \
+                  WHERE org_id = $1) AS tokens_not_before, \
                (SELECT suspended_at FROM hekatekey_memberships \
                   WHERE org_id = $1 AND user_id = $2) AS membership_suspended_at, \
                (SELECT disabled_at FROM hekatekey_users \
@@ -308,6 +335,7 @@ impl UserAdminStore for PgAdminStore {
             user_disabled_at: row.try_get("user_disabled_at").map_err(db_err)?,
             membership_suspended_at: row.try_get("membership_suspended_at").map_err(db_err)?,
             organization_suspended_at: row.try_get("organization_suspended_at").map_err(db_err)?,
+            tokens_not_before: row.try_get("tokens_not_before").map_err(db_err)?,
         })
     }
 

@@ -1006,10 +1006,10 @@ async fn a_mapped_role_does_not_administer() {
     db.cleanup().await;
 }
 
-/// What a token of a user, issued to an application, administers: nothing,
-/// or the admin roles mapped to its client's scope that the user holds.
+/// A token of a user, issued to an application, administers nothing,
+/// whatever admin roles the user holds and its client's scope has.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_applications_token_administers_with_the_roles_in_its_scope() {
+async fn an_applications_token_administers_nothing_whatever_its_scope() {
     let (app, db, pool) = setup!("kc_mappers_admin_scope");
     let api = acme(&app).await;
     let user = ada(&api, json!({})).await;
@@ -1078,7 +1078,6 @@ async fn an_applications_token_administers_with_the_roles_in_its_scope() {
         }
     };
     let none = vec![403, 403, 403, 403];
-    let mapped = vec![200, 200, 403, 403];
 
     assert_eq!(answers("full").await, (none.clone(), Some(json!("member"))));
     assert_eq!(answers("bare").await, (none.clone(), None));
@@ -1091,7 +1090,7 @@ async fn an_applications_token_administers_with_the_roles_in_its_scope() {
     assert_eq!(api.post(&to_user, json!([role])).await.status, 204);
     assert_eq!(answers("full").await.0, none);
     assert_eq!(answers("bare").await.0, none);
-    assert_eq!(answers("some").await.0, [200, 403, 403, 403]);
+    assert_eq!(answers("some").await.0, none);
 
     for role in ["admin", "owner"] {
         sqlx::query("UPDATE hekatekey_memberships SET role = $1 WHERE user_id = $2")
@@ -1102,7 +1101,7 @@ async fn an_applications_token_administers_with_the_roles_in_its_scope() {
             .unwrap();
         assert_eq!(answers("full").await, (none.clone(), Some(json!(role))));
         assert_eq!(answers("bare").await, (none.clone(), None), "{role}");
-        assert_eq!(answers("some").await, (mapped.clone(), None), "{role}");
+        assert_eq!(answers("some").await, (none.clone(), None), "{role}");
     }
 
     // Stored as text it restricts as well, here and in the tokens.
@@ -1118,7 +1117,7 @@ async fn an_applications_token_administers_with_the_roles_in_its_scope() {
         api.get(&format!("/clients/{some}")).await["fullScopeAllowed"],
         false
     );
-    assert_eq!(answers("some").await, (mapped, None));
+    assert_eq!(answers("some").await, (none.clone(), None));
     assert_eq!(answers("bare").await, (none, None));
     db.cleanup().await;
 }

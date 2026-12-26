@@ -40,15 +40,19 @@ use hekatekey_identity::admin::{
     find_by_ref, session_ref, validate_owner_loss, MemberAction, MemberQuery, MemberRecord,
     PlatformAction, MAX_MEMBER_PAGE,
 };
+use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules;
 use hekatekey_identity::security_event::InitiatingEntity;
 use hekatekey_identity::session::Session;
 use hekatekey_identity::storage::AdminStorage;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::login_hardening::{record_action, ClientContext};
 use super::{clear_session_cookie, CurrentUser, HekatekeyState};
 use crate::{internal_error, ApiError, ErrorResponse};
 
@@ -164,6 +168,19 @@ pub(crate) async fn access_blocked(
         .map_err(|e| internal_error("checking account access", e))
 }
 
+/// Whether `session` may not act: its member is blocked in its organization
+/// ([`access_blocked`]), or the organization refuses sessions that old.
+pub(crate) async fn session_blocked(
+    auth: &HekatekeyState,
+    session: &Session,
+) -> Result<bool, ApiError> {
+    admin_store(auth)
+        .access_state(Some(session.user_id), session.org_id)
+        .await
+        .map(|state| state.is_blocked() || state.is_stale(session.created_at))
+        .map_err(|e| internal_error("checking account access", e))
+}
+
 /// Whether a platform operator disabled `user_id`'s account.
 pub(crate) async fn user_disabled(auth: &HekatekeyState, user_id: Uuid) -> Result<bool, ApiError> {
     let record = admin_store(auth)
@@ -274,17 +291,40 @@ async fn guard_owner_loss(
         .map_err(|violation| ApiError::new(StatusCode::BAD_REQUEST, violation.to_string()))
 }
 
-async fn sign_out_in_org(
+/// End `user_id`'s access to `org_id`: their sessions there, then their
+/// refresh-token families, offline ones included. Sessions first, so that
+/// none starts another family. Both stay revoked if they are a member again
+/// later. Returns how many sessions ended; other organizations of the
+/// account are not touched.
+pub(crate) async fn sign_out_in_org(
     auth: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
-) -> Result<u64, ApiError> {
-    // Refresh families end with their session, and offline ones are refused
-    // while the user is not an active member (`member_in_good_standing`).
-    admin_store(auth)
+    reason: FamilyRevocationReason,
+) -> Result<u64, Error> {
+    let revoked = admin_store(auth)
         .revoke_sessions_for_user_in_org(org_id, user_id)
-        .await
-        .map_err(|e| internal_error("revoking sessions", e))
+        .await?;
+    auth.tokens
+        .refresh
+        .revoke_families_in_org(org_id, Some(user_id), reason)
+        .await?;
+    Ok(revoked)
+}
+
+/// [`sign_out_in_org`] for everyone in `org_id`.
+pub(crate) async fn sign_out_organization(
+    auth: &HekatekeyState,
+    org_id: Uuid,
+) -> Result<u64, Error> {
+    let revoked = admin_store(auth)
+        .revoke_all_sessions_for_org(org_id)
+        .await?;
+    auth.tokens
+        .refresh
+        .revoke_families_in_org(org_id, None, FamilyRevocationReason::Revoked)
+        .await?;
+    Ok(revoked)
 }
 
 fn parse_status(raw: Option<&str>) -> Result<Option<MemberStatus>, ApiError> {
@@ -356,6 +396,7 @@ pub async fn list_my_sessions(
 )]
 pub async fn revoke_my_session(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(wanted): Path<Uuid>,
 ) -> Result<Response, ApiError> {
@@ -373,7 +414,16 @@ pub async fn revoke_my_session(
         "Signed out by the user",
     )
     .await;
-    // audit: session_revoked (actor = user, target = own session)
+    record_action(
+        auth,
+        &client,
+        &user,
+        AuditEventType::SessionRevoked,
+        Some(session.org_id),
+        Some(user.user_id),
+        json!({ "reference": wanted }),
+    )
+    .await;
     let mut response = StatusCode::NO_CONTENT.into_response();
     if session.session_id == user.session_id {
         response.headers_mut().append(
@@ -396,6 +446,7 @@ pub async fn revoke_my_session(
 )]
 pub async fn revoke_other_sessions(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
 ) -> Result<Json<RevokedSessions>, ApiError> {
     let auth = &state;
@@ -420,7 +471,16 @@ pub async fn revoke_other_sessions(
             Err(e) => return Err(internal_error("revoking sessions", e)),
         }
     }
-    // audit: sessions_revoked (actor = user, count = revoked)
+    record_action(
+        auth,
+        &client,
+        &user,
+        AuditEventType::SessionRevoked,
+        Some(user.org_id),
+        Some(user.user_id),
+        json!({ "count": revoked }),
+    )
+    .await;
     Ok(Json(RevokedSessions { revoked }))
 }
 
@@ -512,6 +572,7 @@ pub async fn list_org_users(
 )]
 pub async fn suspend_member(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path((org_id, user_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<RevokedSessions>, ApiError> {
@@ -522,7 +583,14 @@ pub async fn suspend_member(
         .set_member_suspended(org_id, user_id, true)
         .await
         .map_err(|e| platform("suspending a member", e))?;
-    let revoked = sign_out_in_org(auth, org_id, user_id).await?;
+    let revoked = sign_out_in_org(
+        auth,
+        org_id,
+        user_id,
+        FamilyRevocationReason::MembershipEnded,
+    )
+    .await
+    .map_err(|e| internal_error("signing a member out", e))?;
     crate::ssf::events::account_disabled(
         auth,
         user_id,
@@ -530,17 +598,24 @@ pub async fn suspend_member(
         "Suspended in the organization",
     )
     .await;
-    if revoked > 0 {
-        crate::ssf::events::sessions_revoked(
-            auth,
-            user_id,
-            crate::ssf::events::Audience::Organization(org_id),
-            InitiatingEntity::Admin,
-            "Suspended in the organization",
-        )
-        .await;
-    }
-    // audit: member_suspended (actor = user, org = org_id, target = user_id)
+    crate::ssf::events::sessions_revoked(
+        auth,
+        user_id,
+        crate::ssf::events::Audience::Organization(org_id),
+        InitiatingEntity::Admin,
+        "Suspended in the organization",
+    )
+    .await;
+    record_action(
+        auth,
+        &client,
+        &user,
+        AuditEventType::MemberSuspended,
+        Some(org_id),
+        Some(user_id),
+        json!({}),
+    )
+    .await;
     tracing::info!(%org_id, target = %user_id, actor = %user.user_id, revoked, "member suspended");
     Ok(Json(RevokedSessions { revoked }))
 }
@@ -562,6 +637,7 @@ pub async fn suspend_member(
 )]
 pub async fn reactivate_member(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path((org_id, user_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
@@ -578,11 +654,21 @@ pub async fn reactivate_member(
         "Reactivated in the organization",
     )
     .await;
-    // audit: member_reactivated (actor = user, org = org_id, target = user_id)
+    record_action(
+        auth,
+        &client,
+        &user,
+        AuditEventType::MemberReactivated,
+        Some(org_id),
+        Some(user_id),
+        json!({}),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// End every session a member has in this organization.
+/// End every session and refresh token a member has in this organization,
+/// offline access included.
 #[utoipa::path(
     post,
     path = "/admin/organizations/{org_id}/users/{user_id}/sign-out",
@@ -599,23 +685,33 @@ pub async fn reactivate_member(
 )]
 pub async fn sign_out_member(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path((org_id, user_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<RevokedSessions>, ApiError> {
     let auth = &state;
     authorize_on_member(auth, &user, org_id, user_id, MemberAction::SignOut).await?;
-    let revoked = sign_out_in_org(auth, org_id, user_id).await?;
-    if revoked > 0 {
-        crate::ssf::events::sessions_revoked(
-            auth,
-            user_id,
-            crate::ssf::events::Audience::Organization(org_id),
-            InitiatingEntity::Admin,
-            "Signed out by an administrator",
-        )
-        .await;
-    }
-    // audit: member_signed_out (actor = user, org = org_id, target = user_id)
+    let revoked = sign_out_in_org(auth, org_id, user_id, FamilyRevocationReason::Revoked)
+        .await
+        .map_err(|e| internal_error("signing a member out", e))?;
+    crate::ssf::events::sessions_revoked(
+        auth,
+        user_id,
+        crate::ssf::events::Audience::Organization(org_id),
+        InitiatingEntity::Admin,
+        "Signed out by an administrator",
+    )
+    .await;
+    record_action(
+        auth,
+        &client,
+        &user,
+        AuditEventType::MemberSignedOut,
+        Some(org_id),
+        Some(user_id),
+        json!({}),
+    )
+    .await;
     Ok(Json(RevokedSessions { revoked }))
 }
 
@@ -637,6 +733,7 @@ pub async fn sign_out_member(
 )]
 pub async fn remove_org_member(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path((org_id, user_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
@@ -658,17 +755,22 @@ pub async fn remove_org_member(
         .remove_member(org_id, user_id)
         .await
         .map_err(|e| platform("removing a member", e))?;
-    let revoked = sign_out_in_org(auth, org_id, user_id).await?;
-    if revoked > 0 {
-        crate::ssf::events::sessions_revoked(
-            auth,
-            user_id,
-            crate::ssf::events::Audience::Organization(org_id),
-            InitiatingEntity::Admin,
-            "Removed from the organization",
-        )
-        .await;
-    }
+    sign_out_in_org(
+        auth,
+        org_id,
+        user_id,
+        FamilyRevocationReason::MembershipEnded,
+    )
+    .await
+    .map_err(|e| internal_error("signing a member out", e))?;
+    crate::ssf::events::sessions_revoked(
+        auth,
+        user_id,
+        crate::ssf::events::Audience::Organization(org_id),
+        InitiatingEntity::Admin,
+        "Removed from the organization",
+    )
+    .await;
     crate::ssf::events::account_purged(
         auth,
         user_id,
@@ -677,7 +779,16 @@ pub async fn remove_org_member(
         "Removed from the organization",
     )
     .await;
-    // audit: member_removed (actor = user, org = org_id, target = user_id)
+    record_action(
+        auth,
+        &client,
+        &user,
+        AuditEventType::MemberRemoved,
+        Some(org_id),
+        Some(user_id),
+        json!({}),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -737,6 +848,7 @@ pub async fn list_org_sessions(
 )]
 pub async fn revoke_org_session(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path((org_id, wanted)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
@@ -773,7 +885,16 @@ pub async fn revoke_org_session(
         "Signed out by an administrator",
     )
     .await;
-    // audit: session_revoked (actor = user, org = org_id, target = session.user_id)
+    record_action(
+        auth,
+        &client,
+        &user,
+        AuditEventType::SessionRevoked,
+        Some(org_id),
+        Some(session.user_id),
+        json!({ "reference": wanted }),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -805,6 +926,7 @@ async fn require_operator(
 )]
 pub async fn disable_user(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(user_id): Path<Uuid>,
 ) -> Result<Json<RevokedSessions>, ApiError> {
@@ -831,17 +953,24 @@ pub async fn disable_user(
         "The account was disabled by a platform operator",
     )
     .await;
-    if revoked > 0 {
-        crate::ssf::events::sessions_revoked(
-            auth,
-            user_id,
-            crate::ssf::events::Audience::AllOrganizations,
-            InitiatingEntity::Admin,
-            "The account was disabled by a platform operator",
-        )
-        .await;
-    }
-    // audit: user_disabled (actor = user, target = user_id)
+    crate::ssf::events::sessions_revoked(
+        auth,
+        user_id,
+        crate::ssf::events::Audience::AllOrganizations,
+        InitiatingEntity::Admin,
+        "The account was disabled by a platform operator",
+    )
+    .await;
+    record_action(
+        auth,
+        &client,
+        &user,
+        AuditEventType::UserDisabled,
+        None,
+        Some(user_id),
+        json!({}),
+    )
+    .await;
     tracing::warn!(target = %user_id, actor = %user.user_id, revoked, "account disabled");
     Ok(Json(RevokedSessions { revoked }))
 }
@@ -860,6 +989,7 @@ pub async fn disable_user(
 )]
 pub async fn enable_user(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(user_id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
@@ -876,7 +1006,16 @@ pub async fn enable_user(
         "The account was re-enabled by a platform operator",
     )
     .await;
-    // audit: user_enabled (actor = user, target = user_id)
+    record_action(
+        auth,
+        &client,
+        &user,
+        AuditEventType::UserEnabled,
+        None,
+        Some(user_id),
+        json!({}),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -895,27 +1034,35 @@ pub async fn enable_user(
 )]
 pub async fn suspend_organization(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<RevokedSessions>, ApiError> {
     let auth = &state;
     require_operator(auth, &user, None, PlatformAction::SuspendOrganization).await?;
-    let store = admin_store(auth);
-    store
+    admin_store(auth)
         .set_organization_suspended(org_id, true)
         .await
         .map_err(|e| platform("suspending an organization", e))?;
-    let revoked = store
-        .revoke_all_sessions_for_org(org_id)
+    let revoked = sign_out_organization(auth, org_id)
         .await
-        .map_err(|e| internal_error("revoking sessions", e))?;
+        .map_err(|e| internal_error("signing an organization out", e))?;
     crate::ssf::events::organization_sessions_revoked(
         auth,
         org_id,
         "The organization was suspended by a platform operator",
     )
     .await;
-    // audit: organization_suspended (actor = user, org = org_id)
+    record_action(
+        auth,
+        &client,
+        &user,
+        AuditEventType::OrganizationSuspended,
+        Some(org_id),
+        None,
+        json!({}),
+    )
+    .await;
     tracing::warn!(%org_id, actor = %user.user_id, revoked, "organization suspended");
     Ok(Json(RevokedSessions { revoked }))
 }
@@ -934,6 +1081,7 @@ pub async fn suspend_organization(
 )]
 pub async fn reactivate_organization(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(org_id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
@@ -943,7 +1091,16 @@ pub async fn reactivate_organization(
         .set_organization_suspended(org_id, false)
         .await
         .map_err(|e| platform("reactivating an organization", e))?;
-    // audit: organization_reactivated (actor = user, org = org_id)
+    record_action(
+        auth,
+        &client,
+        &user,
+        AuditEventType::OrganizationReactivated,
+        Some(org_id),
+        None,
+        json!({}),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

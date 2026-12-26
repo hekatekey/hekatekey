@@ -402,6 +402,19 @@ async fn kc_action_runs_a_required_action_and_reports_its_status() {
     );
     let tokens = token(&app, "acme", client, &landing, &request).await;
     assert!(tokens["access_token"].is_string());
+    let audit: Value = user
+        .api
+        .get(app.url("/organizations/current/audit-events?eventType=password_changed"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let audit = audit["events"].as_array().unwrap();
+    assert_eq!(audit.len(), 1, "the mismatch changed nothing: {audit:?}");
+    assert_eq!(audit[0]["actorUserId"], user.user_id.as_str());
+    assert_eq!(audit[0]["metadata"], json!({ "method": "kc_action" }));
     // The new password signs in.
     let fresh = Browser::new(&app);
     let (landing, _) = start(

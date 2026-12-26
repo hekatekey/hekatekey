@@ -48,7 +48,9 @@ pub struct IdpSsoForm {
     pub relay_state: Option<String>,
 }
 
-/// Publish SAML 2.0 Identity Provider metadata XML for an organization.
+/// Publish SAML 2.0 Identity Provider metadata XML for an organization. It has
+/// a signing `KeyDescriptor` for every SAML signing key that is not retired,
+/// the one that signs first.
 #[utoipa::path(
     get,
     path = "/saml/{org}/idp/metadata",
@@ -370,8 +372,9 @@ async fn serve_idp_metadata(
     sso_url: &str,
     slo_url: Option<&str>,
 ) -> Result<Response, ApiError> {
-    let signer = state.saml.signer_for(state, entity_id).await?;
-    let xml = generate_idp_metadata(entity_id, sso_url, slo_url, signer.cert_pem())
+    let certificates = state.saml.published_certificates(state).await?;
+    let certificates: Vec<&str> = certificates.iter().map(String::as_str).collect();
+    let xml = generate_idp_metadata(entity_id, sso_url, slo_url, &certificates)
         .map_err(|e| internal_error("generating IdP metadata", e))?;
     let mut response = (StatusCode::OK, xml).into_response();
     response.headers_mut().insert(
@@ -521,7 +524,7 @@ async fn serve_idp_slo(
         }
     }
 
-    let signer = state.saml.signer_for(state, idp_entity_id).await?;
+    let signer = state.saml.signer(state).await?;
     let built =
         build_signed_logout_response(idp_entity_id, slo_url, &logout_req.id, Utc::now(), &signer)
             .map_err(|e| internal_error("signing SAML LogoutResponse", e))?;

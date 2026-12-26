@@ -312,50 +312,31 @@ pub(crate) async fn get_user(ctx: &Ctx, raw_id: &str) -> Result<Outcome, ScimErr
     ))
 }
 
-/// End a member's access to the organization: refresh-token families of
-/// their sessions there, then the sessions (their access tokens stop
-/// verifying with them, and the suspension or removal already blocks them).
-pub(crate) async fn end_member_access(ctx: &Ctx, user_id: Uuid) {
-    let admin = &ctx.state.storage.admin;
-    let org_id = ctx.caller.org_id;
-    match admin
-        .list_active_sessions_for_org(org_id, Some(user_id))
+/// End a member's access to the organization: their sessions and their
+/// refresh-token families there, offline ones included, and the access
+/// tokens of both.
+async fn end_member_access(ctx: &Ctx, user_id: Uuid) -> Result<(), ScimError> {
+    let reason = FamilyRevocationReason::MembershipEnded;
+    crate::auth::admin_routes::sign_out_in_org(&ctx.state, ctx.caller.org_id, user_id, reason)
         .await
-    {
-        Ok(sessions) => {
-            for session in sessions {
-                if let Err(e) = ctx
-                    .state
-                    .tokens
-                    .refresh
-                    .revoke_families_for_session(
-                        session.session_id,
-                        FamilyRevocationReason::MembershipEnded,
-                    )
-                    .await
-                {
-                    tracing::error!(error = %e, "scim: revoking refresh tokens");
-                }
-            }
-        }
-        Err(e) => tracing::error!(error = %e, "scim: listing sessions"),
-    }
-    if let Err(e) = admin.revoke_sessions_for_user_in_org(org_id, user_id).await {
-        tracing::error!(error = %e, "scim: revoking sessions");
-    }
+        .map_err(|e| internal("signing a member out", e))?;
+    Ok(())
 }
 
 /// After a password was set for someone: sign them out everywhere, as a
 /// password reset does.
-async fn end_all_sessions(ctx: &Ctx, user_id: Uuid) {
-    let sessions = &ctx.state.sessions;
-    let refresh = &ctx.state.tokens.refresh;
-    if let Err(e) = refresh.revoke_families_for_user(user_id, None).await {
-        tracing::error!(error = %e, "scim: revoking refresh tokens");
-    }
-    if let Err(e) = sessions.revoke_all_sessions_for_user(user_id).await {
-        tracing::error!(error = %e, "scim: revoking sessions");
-    }
+async fn end_all_sessions(ctx: &Ctx, user_id: Uuid) -> Result<(), ScimError> {
+    ctx.state
+        .sessions
+        .revoke_all_sessions_for_user(user_id)
+        .await
+        .map_err(|e| internal("revoking sessions", e))?;
+    ctx.state
+        .tokens
+        .refresh
+        .revoke_families_for_user(user_id, None)
+        .await
+        .map_err(|e| internal("revoking refresh tokens", e))
 }
 
 /// What SCIM changes mean to receivers of security events (see
@@ -363,6 +344,8 @@ async fn end_all_sessions(ctx: &Ctx, user_id: Uuid) {
 /// organization's side (`initiating_entity: admin`).
 const SCIM_REASON: &str = "Changed by the organization's identity provider (SCIM)";
 
+/// Fails when a sign-out the change calls for did; the events and the audit
+/// entry of the change, which is stored by then, are recorded all the same.
 async fn after_user_update(
     ctx: &Ctx,
     user_id: Uuid,
@@ -370,12 +353,13 @@ async fn after_user_update(
     attributes: bool,
     before: &ScimUserRecord,
     after: &ScimUserRecord,
-) {
+) -> Result<(), ScimError> {
     use crate::ssf::events::{self, Audience};
     let org_id = ctx.caller.org_id;
     let state = &ctx.state;
+    let mut signed_out = Ok(());
     if update.deactivated {
-        end_member_access(ctx, user_id).await;
+        signed_out = end_member_access(ctx, user_id).await;
         events::account_disabled(state, user_id, Audience::Organization(org_id), SCIM_REASON).await;
         events::sessions_revoked(
             state,
@@ -393,7 +377,7 @@ async fn after_user_update(
         events::role_changed(state, user_id, org_id, after.role, InitiatingEntity::Admin).await;
     }
     if update.password_changed {
-        end_all_sessions(ctx, user_id).await;
+        signed_out = signed_out.and(end_all_sessions(ctx, user_id).await);
         events::credential_changed(
             state,
             user_id,
@@ -442,6 +426,7 @@ async fn after_user_update(
         serde_json::json!({ "changes": changes }),
     )
     .await;
+    signed_out
 }
 
 /// POST /Users.
@@ -463,9 +448,10 @@ pub(crate) async fn create_user(ctx: &Ctx, body: &Value) -> Result<Outcome, Scim
         .await
         .map_err(store_error)?;
     let record = load_user(ctx, created.user_id).await?;
+    let mut signed_out = Ok(());
     if !created.account_created && record.suspended_at.is_some() && write.active == Some(false) {
         // Linking an existing member as inactive suspends them.
-        end_member_access(ctx, created.user_id).await;
+        signed_out = end_member_access(ctx, created.user_id).await;
     }
     ctx.audit(
         AuditEventType::ScimUserCreated,
@@ -473,6 +459,7 @@ pub(crate) async fn create_user(ctx: &Ctx, body: &Value) -> Result<Outcome, Scim
         serde_json::json!({ "accountCreated": created.account_created }),
     )
     .await;
+    signed_out?;
     Ok(Outcome::new(
         StatusCode::CREATED,
         render::user(&ctx.base, &record),
@@ -542,6 +529,10 @@ async fn update_user(
             && next.role == now.role
             && next.active == current_active;
         if unchanged {
+            // Deactivating again finishes a sign-out that failed before.
+            if next.active == Some(false) {
+                end_member_access(ctx, id).await?;
+            }
             return Ok(Outcome::new(
                 StatusCode::OK,
                 (current, etag),
@@ -570,7 +561,7 @@ async fn update_user(
         {
             Ok(update) => {
                 let updated = load_user(ctx, id).await?;
-                after_user_update(ctx, id, update, attributes_changed, &record, &updated).await;
+                after_user_update(ctx, id, update, attributes_changed, &record, &updated).await?;
                 return Ok(Outcome::new(
                     StatusCode::OK,
                     render::user(&ctx.base, &updated),
@@ -640,8 +631,9 @@ pub(crate) async fn delete_user(
         .delete_user(ctx.caller.org_id, id)
         .await
         .map_err(store_error)?;
+    let mut signed_out = Ok(());
     if !deleted.account_deleted {
-        end_member_access(ctx, id).await;
+        signed_out = end_member_access(ctx, id).await;
     }
     ctx.audit(
         AuditEventType::ScimUserDeleted,
@@ -678,7 +670,7 @@ pub(crate) async fn delete_user(
         )
         .await;
     }
-    Ok(())
+    signed_out
 }
 
 /// Every User of the organization, rendered.

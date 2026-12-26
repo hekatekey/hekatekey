@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use hekatekey_core::Error;
+use hekatekey_identity::audit::{AuditEventType, AuditQuery, AuditStore};
 use hekatekey_identity::mailer::{EmailMessage, Mailer};
 use reqwest::header::{HeaderMap, HeaderValue, ORIGIN, SET_COOKIE};
 use serde_json::{json, Value};
@@ -242,6 +243,26 @@ async fn a_reset_changes_the_password_signs_out_everywhere_and_works_once() {
         login_status(&app, "ada@example.com", NEW_PASSWORD).await,
         200
     );
+
+    // Both steps are in the audit log, of the account and no organization.
+    for (kind, metadata) in [
+        (AuditEventType::PasswordResetRequested, json!({})),
+        (
+            AuditEventType::PasswordChanged,
+            json!({ "method": "reset_link", "signedOutElsewhere": 1 }),
+        ),
+    ] {
+        let query = AuditQuery {
+            event_type: Some(kind),
+            ..Default::default()
+        };
+        let audit = hekatekey_postgres::PgAuditStore::new(pool.clone());
+        let events = audit.list(&query).await.unwrap().events;
+        assert_eq!(events.len(), 1, "{kind:?}: {events:?}");
+        assert_eq!(events[0].org_id, None);
+        assert!(events[0].target_user_id.is_some());
+        assert_eq!(events[0].metadata, metadata);
+    }
 
     db.cleanup().await;
 }

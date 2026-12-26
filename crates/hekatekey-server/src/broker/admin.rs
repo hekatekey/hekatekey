@@ -368,6 +368,7 @@ pub async fn update_identity_provider(
         None => existing.provider_preset,
     };
 
+    let before = existing.clone();
     let prepared = prepare_provider(
         &state,
         user.org_id,
@@ -391,7 +392,7 @@ pub async fn update_identity_provider(
             link_by_verified_email: body.link_by_verified_email,
             discover: body.discover,
         },
-        existing.encrypted_client_secret,
+        Some(&before),
     )
     .await?;
 

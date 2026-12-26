@@ -815,9 +815,14 @@ pub(super) async fn create(
     if !extras.contains_key("fullScopeAllowed") && flag(&body, "consentRequired") == Some(true) {
         extras.insert("fullScopeAllowed".into(), Value::Bool(false));
     }
-    let metadata = prepare_metadata(&state, &settings, &wanted)
-        .await
-        .map_err(|reply| KcError::raw(reply.into_response()))?;
+    let metadata = prepare_metadata(
+        &state,
+        &settings,
+        &crate::clients::registration_policy(&settings),
+        &wanted,
+    )
+    .await
+    .map_err(|reply| KcError::raw(reply.into_response()))?;
     let secret = if metadata.auth_method().uses_secret() {
         let plaintext = body
             .get("secret")
@@ -1003,9 +1008,14 @@ pub(super) async fn update(
             }
         }
     }
-    let metadata = prepare_metadata(&state, &settings, &wanted)
-        .await
-        .map_err(|reply| KcError::raw(reply.into_response()))?;
+    let metadata = prepare_metadata(
+        &state,
+        &settings,
+        &crate::clients::registration_policy(&settings),
+        &wanted,
+    )
+    .await
+    .map_err(|reply| KcError::raw(reply.into_response()))?;
     let wants_secret = metadata.auth_method().uses_secret();
     let given = body
         .get("secret")

@@ -9,6 +9,7 @@
 
 use axum::extract::{Path, State};
 use axum::Json;
+use hekatekey_identity::audit::AuditEventType;
 use serde_json::{json, Value};
 
 use super::{Admin, KcError, KcResult, Realm};
@@ -85,6 +86,15 @@ pub(super) async fn put(
         .keycloak()
         .set_user_profile_config(realm.org_id, &config)
         .await?;
+    admin
+        .audit(
+            &state,
+            realm.org_id,
+            AuditEventType::UserProfileUpdated,
+            None,
+            json!({}),
+        )
+        .await;
     Ok(Json(config))
 }
 

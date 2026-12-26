@@ -7,7 +7,7 @@
 //! key published before it signs or while it retires is `PASSIVE`. `publicKey` and
 //! `certificate` (base64 DER and X.509) are left out: the public keys are
 //! in the realm's JWKS (`/protocol/openid-connect/certs`), and Hekatekey
-//! issues no certificates for its keys. Keys are managed with Hekatekey's key
+//! issues no certificates for its token keys. Keys are managed with Hekatekey's key
 //! rotation, not through Keycloak key provider components.
 
 use std::collections::BTreeMap;

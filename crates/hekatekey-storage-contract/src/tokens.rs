@@ -292,6 +292,52 @@ pub async fn a_users_families_are_revoked_together(stores: &Stores) {
     assert_eq!(revoked_for(stores, later).await, None);
 }
 
+pub async fn an_organizations_families_are_revoked_together(stores: &Stores) {
+    let mine = account(stores).await;
+    let tokens = &stores.refresh_tokens;
+    // The same account in another organization, and another member of this
+    // one.
+    let away = account(stores).await;
+    let elsewhere = Account {
+        org: away.org,
+        session: sign_in(stores, away.org, mine.user).await,
+        ..mine
+    };
+    let colleague = Account {
+        org: mine.org,
+        session: sign_in(stores, mine.org, away.user).await,
+        ..away
+    };
+    let (online, _) = start(stores, &mine, "app", false).await;
+    let (offline, token) = start(stores, &mine, "app", true).await;
+    let (other_org, _) = start(stores, &elsewhere, "app", true).await;
+    let (other_member, _) = start(stores, &colleague, "app", true).await;
+
+    let ended = FamilyRevocationReason::MembershipEnded;
+    let member = tokens.revoke_families_in_org(mine.org, Some(mine.user), ended);
+    member.await.unwrap();
+    assert_eq!(revoked_for(stores, online).await, Some(ended));
+    assert_eq!(revoked_for(stores, offline).await, Some(ended));
+    let (outcome, _) = exchange(stores, &token).await;
+    assert_eq!(rejection(&outcome), Some(RefreshRejection::FamilyRevoked));
+    assert_eq!(revoked_for(stores, other_org).await, None);
+    assert_eq!(revoked_for(stores, other_member).await, None);
+    // One started afterwards is not affected.
+    let (later, _) = start(stores, &mine, "app", true).await;
+    assert_eq!(revoked_for(stores, later).await, None);
+
+    let revoked = FamilyRevocationReason::Revoked;
+    let everyone = tokens.revoke_families_in_org(mine.org, None, revoked);
+    everyone.await.unwrap();
+    assert_eq!(revoked_for(stores, later).await, Some(revoked));
+    assert_eq!(revoked_for(stores, other_member).await, Some(revoked));
+    assert_eq!(revoked_for(stores, other_org).await, None);
+    // What was revoked before keeps its reason.
+    assert_eq!(revoked_for(stores, offline).await, Some(ended));
+    let (later, _) = start(stores, &colleague, "app", true).await;
+    assert_eq!(revoked_for(stores, later).await, None);
+}
+
 pub async fn a_family_goes_with_its_organization(stores: &Stores) {
     let account = account(stores).await;
     let (id, token) = start(stores, &account, "app", true).await;

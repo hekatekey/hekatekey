@@ -200,37 +200,23 @@ fn exceeds() -> KcError {
 impl Admin {
     /// What `principal` holds in its own organization. A user's token issued
     /// to an application (`delegated`) carries none of their admin roles:
-    /// signing in to an application is not handing it the realm. Two things
-    /// do: [`ADMIN_SCOPE`], and `realm-management` roles an administrator
-    /// mapped to the scope of a client without the full scope, for a user who
-    /// holds them (`AdminAuth.hasAppRole`). A service account's roles are
-    /// bound by its client's scope too.
+    /// signing in to an application is not handing it the realm, whatever
+    /// roles are mapped to the application's scope. A service account's roles
+    /// are bound by its client's scope.
     pub(super) async fn access_of(
         state: &HekatekeyState,
         principal: &Principal,
         operator: bool,
-        delegated: Option<&str>,
+        delegated: bool,
     ) -> KcResult<Access> {
         let org_id = principal.org_id();
-        let delegated = delegated.filter(|_| !principal.allows(ADMIN_SCOPE));
         let subject = match principal {
             _ if operator => return Ok(Access::Full),
-            Principal::User { user_id, role, .. } if delegated.is_some() => {
-                let client_id = delegated.unwrap_or_default();
-                let Some(scope) = client_scope(state, org_id, client_id).await? else {
-                    return Ok(Access::Limited(AdminRoles::default()));
-                };
-                let mapped = AdminRoles::among(org_id, &scope);
-                // An owner or admin holds every one of them.
-                if role.can_manage() || mapped.is_empty() {
-                    return Ok(Access::Limited(mapped));
-                }
-                let held = admin_roles(state, org_id, *user_id).await?;
-                return Ok(Access::Limited(mapped.within(&held)));
+            Principal::User { role, .. } if role.can_manage() && !delegated => {
+                return Ok(Access::Full)
             }
-            Principal::User { role, .. } if role.can_manage() => return Ok(Access::Full),
             Principal::ApiKey { .. } if principal.allows(ADMIN_SCOPE) => return Ok(Access::Full),
-            Principal::User { user_id, .. } => *user_id,
+            Principal::User { user_id, .. } if !delegated => *user_id,
             Principal::ApiKey { client_id, .. } => *client_id,
             _ => return Ok(Access::Limited(AdminRoles::default())),
         };
@@ -326,6 +312,15 @@ impl Admin {
         self.check_token_settings(!(within(from, to) && within(to, from)))
     }
 
+    /// Refuse what only a full administrator may do.
+    pub(super) fn check_everything(&self) -> KcResult<()> {
+        match &self.access {
+            Access::Full => Ok(()),
+            Access::Limited(held) if held.covers_all() => Ok(()),
+            Access::Limited(_) => Err(exceeds()),
+        }
+    }
+
     /// Refuse membership roles that manage the organization to a caller who
     /// does not hold all of it.
     pub(super) fn check_membership_roles(&self, roles: &[Role]) -> KcResult<()> {
@@ -336,7 +331,7 @@ impl Admin {
     }
 
     /// Refuse to change a user who holds more than the caller: an owner or
-    /// admin, or someone with other admin roles.
+    /// admin, a platform operator, or someone with other admin roles.
     pub(super) async fn check_user(
         &self,
         state: &HekatekeyState,
@@ -349,7 +344,7 @@ impl Admin {
         let user_id = match holder {
             RoleHolder::User(id) => {
                 let role = state.orgs.get_membership(realm.org_id, id).await?.role;
-                if role.can_manage() {
+                if role.can_manage() || state.storage.admin.is_platform_admin(id).await? {
                     return Err(exceeds());
                 }
                 id
@@ -366,7 +361,7 @@ impl Admin {
 
     /// Refuse to change a client, or see its secret, when what it can do
     /// exceeds the caller: its service account holds more, a scope it
-    /// registered administers or provisions the organization, or it is an
+    /// registered administers the organization, or it is an
     /// agent's.
     pub(super) async fn check_client(
         &self,
@@ -380,7 +375,7 @@ impl Admin {
         let scopes = client.metadata.scope.as_deref().unwrap_or_default();
         if scopes
             .split(' ')
-            .any(|s| s == ADMIN_SCOPE || s == crate::scim::auth::SCIM_SCOPE)
+            .any(crate::clients::is_administrative_scope)
             || state
                 .agents
                 .find_by_client(&client.client_id)

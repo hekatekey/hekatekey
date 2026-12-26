@@ -136,10 +136,9 @@ impl AdminRoles {
         roles.iter().any(|role| self.0.contains(role))
     }
 
-    /// Those `other` has too.
-    pub fn within(mut self, other: &AdminRoles) -> Self {
-        self.0.retain(|role| other.0.contains(role));
-        self
+    /// Whether every admin role is held.
+    pub fn covers_all(&self) -> bool {
+        AdminRole::ALL.iter().all(|role| self.0.contains(role))
     }
 
     /// Whether every role of `other` is held.
@@ -177,8 +176,6 @@ mod tests {
         assert!(users.covers(&AdminRoles::default()));
         assert!(!users.covers(&of(&[AdminRole::ManageUsers, AdminRole::ViewRealm])));
         assert!(!of(&[AdminRole::ViewUsers]).covers(&users));
-        let some = of(&[AdminRole::ViewUsers, AdminRole::ViewRealm]);
-        assert_eq!(some.within(&users), of(&[AdminRole::ViewUsers]));
         assert_eq!(AdminRole::RealmAdmin.composites().len(), 14);
     }
 }

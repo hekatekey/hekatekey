@@ -207,7 +207,7 @@ plugs in with `HekatekeyState::with_event_sink`:
 
 | SCIM change | Security events |
 |---|---|
-| `active: false` | RISC `account-disabled` and CAEP `session-revoked`, for this organization |
+| `active: false` (ends the member's sessions and refresh tokens, offline ones included, in this organization) | RISC `account-disabled` and CAEP `session-revoked`, for this organization |
 | `active: true` again | RISC `account-enabled` |
 | role changed | CAEP `token-claims-change` (`{"role": ...}`) |
 | password set | CAEP `credential-change` (`password`, `update`) and `session-revoked` (every session) |

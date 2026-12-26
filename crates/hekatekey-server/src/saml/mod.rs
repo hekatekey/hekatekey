@@ -5,22 +5,25 @@
 //! - Phase 2 — Identity Provider (IdP) endpoints: metadata, SSO, SLO ([`idp_routes`])
 //!   with the sign-in between a request and its response ([`sign_in`])
 //!   and Keycloak realm aliases (`/realms/{realm}/protocol/saml[/descriptor]`)
+//! - The signing key and its rollover (`/auth/saml-signing-keys`) ([`signing_keys`])
 
 pub mod admin;
 pub mod idp_routes;
 pub(crate) mod sign_in;
+pub mod signing_keys;
 pub mod sp_routes;
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
+use chrono::Utc;
 use hekatekey_identity::audit::{AuditEventType, NewAuditEvent};
-use hekatekey_identity::saml::store::SamlStorage;
-use hekatekey_identity::saml::xmldsig::{
-    build_self_signed_cert, SamlSigningAlgorithm, SamlXmlSigner,
+use hekatekey_identity::saml::keys::{
+    generate_saml_signing_key, published, NewSamlSigningKey, SamlSigningKey,
 };
-use hekatekey_identity::signing_key::SigningAlgorithm;
+use hekatekey_identity::saml::store::SamlStorage;
+use hekatekey_identity::saml::xmldsig::{SamlSigningAlgorithm, SamlXmlSigner};
+use hekatekey_identity::signing_key::SealedPrivateKey;
 use hekatekey_identity::storage::Storage;
 use uuid::Uuid;
 
@@ -28,73 +31,140 @@ use crate::state::HekatekeyState;
 use crate::{internal_error, ApiError};
 
 /// SAML 2.0 service shared across routes via [`HekatekeyState`].
-/// Caches generated self-signed X.509 certificates and XMLDSig signers per
-/// `(kid, idp_entity_id)` so key rotation automatically refreshes SAML certificates.
 pub struct SamlService {
     pub(crate) store: Arc<dyn SamlStorage>,
-    cert_cache: Mutex<HashMap<(String, String), Arc<SamlXmlSigner>>>,
+    /// The signer opened last. Which key is active is read every time, so an
+    /// activation on one instance takes effect on all of them at once.
+    signer: Mutex<Option<(String, Arc<SamlXmlSigner>)>>,
+}
+
+/// The label a SAML signing key's private half is sealed under.
+fn key_label(kid: &str) -> String {
+    format!("saml-signing-key:{kid}")
+}
+
+fn sealed() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "this server is sealed: unseal it before signing SAML assertions",
+    )
+}
+
+/// Generate a key and seal its private half.
+async fn new_key(state: &HekatekeyState) -> Result<NewSamlSigningKey, ApiError> {
+    let failed = |e: &dyn std::fmt::Display| internal_error("generating a SAML signing key", e);
+    let key = tokio::task::spawn_blocking(|| generate_saml_signing_key(Utc::now()))
+        .await
+        .map_err(|e| failed(&e))?
+        .map_err(|e| failed(&e))?;
+    let sealed_private = state
+        .tokens
+        .seal_secret(&key_label(&key.kid), &key.private_pkcs8)
+        .map_err(|e| failed(&e))?;
+    Ok(NewSamlSigningKey {
+        kid: key.kid,
+        certificate_pem: key.certificate_pem,
+        sealed_private,
+        created_at: key.created_at,
+    })
 }
 
 impl SamlService {
     pub fn with_storage(storage: &Storage) -> Self {
         Self {
             store: storage.saml.clone(),
-            cert_cache: Mutex::new(HashMap::new()),
+            signer: Mutex::new(None),
         }
     }
 
-    /// Obtain the active XMLDSig signer (and its X.509 certificate) for `idp_entity_id`,
-    /// backed by HekateKey's sealed RS256 signing key. Fails with 503 if sealed.
-    pub(crate) async fn signer_for(
+    /// The active key and its sealed private half, creating the deployment's
+    /// first one. Fails with 503 if sealed.
+    async fn active_key(
         &self,
         state: &HekatekeyState,
-        idp_entity_id: &str,
-    ) -> Result<Arc<SamlXmlSigner>, ApiError> {
+    ) -> Result<(SamlSigningKey, SealedPrivateKey), ApiError> {
         if state.is_sealed() {
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "this server is sealed: unseal it before signing SAML assertions",
-            ));
+            return Err(sealed());
         }
-        let (kid, created_at, pkcs8_der) = state
-            .tokens
-            .saml_signing_material(SigningAlgorithm::Rs256)
+        let load = || async {
+            self.store
+                .active_saml_key()
+                .await
+                .map_err(|e| internal_error("loading the SAML signing key", e))
+        };
+        if let Some(active) = load().await? {
+            return Ok(active);
+        }
+        self.store
+            .ensure_active_saml_key(&new_key(state).await?)
             .await
-            .map_err(|e| internal_error("loading SAML signing key", e))?;
+            .map_err(|e| internal_error("storing the first SAML signing key", e))?;
+        load().await?.ok_or_else(|| {
+            internal_error(
+                "loading the SAML signing key",
+                "none is active after creating one",
+            )
+        })
+    }
 
-        let cache_key = (kid.clone(), idp_entity_id.to_string());
-        if let Some(cached) = self
-            .cert_cache
-            .lock()
-            .expect("saml cert cache lock")
-            .get(&cache_key)
-        {
-            return Ok(cached.clone());
+    /// The XMLDSig signer of the active SAML signing key. Fails with 503 if
+    /// sealed.
+    pub(crate) async fn signer(
+        &self,
+        state: &HekatekeyState,
+    ) -> Result<Arc<SamlXmlSigner>, ApiError> {
+        let (key, sealed) = self.active_key(state).await?;
+        if let Some((kid, signer)) = &*self.signer.lock().expect("saml signer lock") {
+            if *kid == key.kid {
+                return Ok(signer.clone());
+            }
         }
-
-        let cert_pem = build_self_signed_cert(
-            &pkcs8_der,
-            SigningAlgorithm::Rs256,
-            idp_entity_id,
-            created_at,
-            &kid,
-        )
-        .map_err(|e| internal_error("building SAML X.509 certificate", e))?;
-
+        let pkcs8 = state
+            .tokens
+            .open_secret(&key_label(&key.kid), &sealed)
+            .map_err(|e| internal_error("opening the SAML signing key", e))?;
         let signer = Arc::new(
             SamlXmlSigner::from_pkcs8_and_cert(
                 SamlSigningAlgorithm::RsaSha256,
-                &pkcs8_der,
-                &cert_pem,
+                &pkcs8,
+                &key.certificate_pem,
             )
             .map_err(|e| internal_error("initializing SAML XML signer", e))?,
         );
-
-        self.cert_cache
-            .lock()
-            .expect("saml cert cache lock")
-            .insert(cache_key, signer.clone());
+        *self.signer.lock().expect("saml signer lock") = Some((key.kid, signer.clone()));
         Ok(signer)
+    }
+
+    /// The certificates the identity provider metadata publishes, the one that
+    /// signs first. Fails with 503 if sealed.
+    pub(crate) async fn published_certificates(
+        &self,
+        state: &HekatekeyState,
+    ) -> Result<Vec<String>, ApiError> {
+        self.active_key(state).await?;
+        let keys = self
+            .store
+            .list_saml_keys()
+            .await
+            .map_err(|e| internal_error("listing the SAML signing keys", e))?;
+        Ok(published(&keys)
+            .into_iter()
+            .map(|key| key.certificate_pem.clone())
+            .collect())
+    }
+
+    /// Publish the next key without signing with it, unless there is one
+    /// already. Returns it, and whether it is new. Fails with 503 if sealed.
+    pub(crate) async fn prepare_key(
+        &self,
+        state: &HekatekeyState,
+    ) -> Result<(SamlSigningKey, bool), ApiError> {
+        // There is nothing to follow on a deployment that never signed.
+        self.active_key(state).await?;
+        self.store
+            .prepare_saml_key(&new_key(state).await?)
+            .await
+            .map_err(|e| internal_error("storing the next SAML signing key", e))
     }
 }
 

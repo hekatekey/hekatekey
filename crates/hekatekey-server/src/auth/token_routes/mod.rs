@@ -90,6 +90,7 @@ use axum::{Form, Json};
 use base64::Engine;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
+use hekatekey_identity::admin::AccessState;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::client::ScopeSet;
 use hekatekey_identity::mtls::{thumbprints_match, ClientCertificate};
@@ -121,7 +122,7 @@ use uuid::Uuid;
 use crate::mtls::PresentedCertificate;
 
 use super::dpop::{proof_error, ProofSite};
-use super::login_hardening::{self, ClientContext};
+use super::login_hardening::{self, record_action, ClientContext};
 use super::{
     cookie_session_id, parse_api_key, unauthorized, verify_api_key, CurrentUser, HekatekeyState,
     Principal, API_KEY_PREFIX,

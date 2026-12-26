@@ -7,11 +7,13 @@
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::oidc::{is_e164, Address, UserProfile};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::auth::login_hardening::{record_action, ClientContext};
 use crate::auth::{CurrentUser, HekatekeyState};
 use crate::{internal_error, ApiError, ErrorResponse};
 
@@ -245,12 +247,24 @@ pub async fn put_profile(
               (status = 403, description = "Not a platform operator", body = ErrorResponse)))]
 pub async fn admin_put_profile(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(user_id): Path<Uuid>,
     Json(input): Json<ProfileDocument>,
 ) -> Result<Json<ProfileDocument>, ApiError> {
     crate::auth::settings_routes::require_operator(&state, &user).await?;
-    Ok(Json(store(&state, user_id, input, true).await?))
+    let stored = store(&state, user_id, input, true).await?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::UserUpdated,
+        None,
+        Some(user_id),
+        serde_json::json!({}),
+    )
+    .await;
+    Ok(Json(stored))
 }
 
 #[cfg(test)]

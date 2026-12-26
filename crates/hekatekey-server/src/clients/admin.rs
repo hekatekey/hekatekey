@@ -34,7 +34,8 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::registration::{audit, issue_secret, prepare_metadata, reconcile_secret, Reply};
-use crate::auth::login_hardening::ClientContext;
+use super::registration_policy;
+use crate::auth::login_hardening::{record_action, ClientContext};
 use crate::auth::CurrentUser;
 use crate::state::HekatekeyState;
 use crate::{internal_error, ApiError, ErrorResponse};
@@ -273,7 +274,7 @@ pub async fn create_client(
     require_client_admin(&state, &user, org_id).await?;
     let body = body_object(body)?;
     let settings = state.org_settings(org_id).await?;
-    let metadata = prepare_metadata(&state, &settings, &body)
+    let metadata = prepare_metadata(&state, &settings, &registration_policy(&settings), &body)
         .await
         .map_err(AdminError::Response)?;
     let client_id = generate_client_id();
@@ -373,7 +374,7 @@ pub async fn update_client(
     let client = load_to_change(&state, org_id, &client_id).await?;
     let body = body_object(body)?;
     let settings = state.org_settings(org_id).await?;
-    let metadata = prepare_metadata(&state, &settings, &body)
+    let metadata = prepare_metadata(&state, &settings, &registration_policy(&settings), &body)
         .await
         .map_err(AdminError::Response)?;
     let secret = reconcile_secret(&state, &client, &metadata, settings.clients.secret_ttl)
@@ -572,6 +573,7 @@ pub async fn list_initial_access_tokens(
 )]
 pub async fn create_initial_access_token(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(org_id): Path<Uuid>,
     Json(body): Json<NewInitialAccessToken>,
@@ -613,6 +615,16 @@ pub async fn create_initial_access_token(
         )
         .await
         .map_err(|e| internal_error("minting an initial access token", e))?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::InitialAccessTokenCreated,
+        Some(org_id),
+        None,
+        serde_json::json!({ "credentialId": stored.token_id }),
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(token_view(stored, Some(token)))))
 }
 
@@ -633,6 +645,7 @@ pub async fn create_initial_access_token(
 )]
 pub async fn revoke_initial_access_token(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path((org_id, token_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
@@ -644,6 +657,16 @@ pub async fn revoke_initial_access_token(
         .await
         .map_err(|e| internal_error("revoking an initial access token", e))?;
     if revoked {
+        record_action(
+            &state,
+            &client,
+            &user,
+            AuditEventType::InitialAccessTokenRevoked,
+            Some(org_id),
+            None,
+            serde_json::json!({ "credentialId": token_id }),
+        )
+        .await;
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::new(StatusCode::NOT_FOUND, "no such token"))

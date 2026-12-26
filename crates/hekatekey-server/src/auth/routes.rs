@@ -31,6 +31,7 @@ use hekatekey_identity::password_policy::{
     hibp_k_anonymity_prefix_and_suffix, hibp_response_contains_suffix, PasswordPolicy,
     PasswordPolicyViolation,
 };
+use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules;
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
@@ -41,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::login_hardening::{self, ClientContext};
+use super::login_hardening::{self, record_action, ClientContext};
 use super::{
     clear_session_cookie, cookie_session_id, format_api_key, is_same_origin, session_cookie,
     CurrentUser, HekatekeyState, Principal, SignupPolicy,
@@ -785,6 +786,15 @@ pub async fn signup(
         )
         .await
         .map_err(|e| platform("signing up", e))?;
+    login_hardening::record(
+        auth,
+        client
+            .event(AuditEventType::OrganizationCreated)
+            .org(organization.org_id)
+            .actor_user(user.user_id)
+            .metadata(serde_json::json!({ "name": organization_name })),
+    )
+    .await;
     let session = start_session(
         auth,
         user.user_id,
@@ -1221,6 +1231,16 @@ pub async fn create_organization(
         )
         .await;
     }
+    record_action(
+        auth,
+        &client,
+        &user,
+        AuditEventType::OrganizationCreated,
+        Some(organization.org_id),
+        None,
+        serde_json::json!({ "name": name }),
+    )
+    .await;
     let me = me_response(auth, user.user_id, organization.org_id).await?;
     Ok(with_session(session, StatusCode::CREATED, me))
 }
@@ -1238,6 +1258,7 @@ pub async fn create_organization(
 )]
 pub async fn update_current_organization(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Json(body): Json<UpdateOrganizationRequest>,
 ) -> Result<Json<MeResponse>, ApiError> {
@@ -1255,6 +1276,25 @@ pub async fn update_current_organization(
             .update_organization_timezone(user.org_id, timezone.trim())
             .await
             .map_err(|e| platform("changing the time zone", e))?;
+    }
+    let changes: Vec<&str> = [
+        body.name.as_ref().map(|_| "name"),
+        body.timezone.as_ref().map(|_| "timezone"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !changes.is_empty() {
+        record_action(
+            auth,
+            &client,
+            &user,
+            AuditEventType::OrganizationUpdated,
+            Some(user.org_id),
+            None,
+            serde_json::json!({ "changes": changes }),
+        )
+        .await;
     }
     Ok(Json(me_response(auth, user.user_id, user.org_id).await?))
 }
@@ -1310,6 +1350,7 @@ pub async fn list_members(
 )]
 pub async fn change_member_role(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(user_id): Path<Uuid>,
     Json(body): Json<ChangeRoleRequest>,
@@ -1329,6 +1370,16 @@ pub async fn change_member_role(
         .await
         .map_err(|e| platform("changing a role", e))?;
     if new_role != target.role {
+        record_action(
+            auth,
+            &client,
+            &user,
+            AuditEventType::MemberRoleChanged,
+            Some(user.org_id),
+            Some(user_id),
+            serde_json::json!({ "from": target.role.as_str(), "to": new_role.as_str() }),
+        )
+        .await;
         crate::ssf::events::role_changed(
             auth,
             user_id,
@@ -1355,6 +1406,7 @@ pub async fn change_member_role(
 )]
 pub async fn remove_member(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(user_id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
@@ -1374,6 +1426,32 @@ pub async fn remove_member(
         .remove_member(user.org_id, user_id)
         .await
         .map_err(|e| platform("removing a member", e))?;
+    super::admin_routes::sign_out_in_org(
+        auth,
+        user.org_id,
+        user_id,
+        FamilyRevocationReason::MembershipEnded,
+    )
+    .await
+    .map_err(|e| internal_error("signing a member out", e))?;
+    record_action(
+        auth,
+        &client,
+        &user,
+        AuditEventType::MemberRemoved,
+        Some(user.org_id),
+        Some(user_id),
+        serde_json::json!({}),
+    )
+    .await;
+    crate::ssf::events::sessions_revoked(
+        auth,
+        user_id,
+        crate::ssf::events::Audience::Organization(user.org_id),
+        InitiatingEntity::Admin,
+        "Removed from the organization",
+    )
+    .await;
     crate::ssf::events::account_purged(
         auth,
         user_id,
@@ -1414,19 +1492,32 @@ pub async fn leave_organization(
         .remove_member(user.org_id, user.user_id)
         .await
         .map_err(|e| platform("leaving the organization", e))?;
-    if let Err(e) = auth.sessions.revoke_session(user.session_id).await {
-        tracing::warn!(error = %e, "could not revoke the session after leaving");
-    } else {
-        crate::ssf::events::session_revoked(
-            auth,
-            user.user_id,
-            user.org_id,
-            user.session_id,
-            InitiatingEntity::User,
-            "Left the organization",
-        )
-        .await;
-    }
+    super::admin_routes::sign_out_in_org(
+        auth,
+        user.org_id,
+        user.user_id,
+        FamilyRevocationReason::MembershipEnded,
+    )
+    .await
+    .map_err(|e| internal_error("signing out of the organization", e))?;
+    record_action(
+        auth,
+        &client,
+        &user,
+        AuditEventType::MemberRemoved,
+        Some(user.org_id),
+        Some(user.user_id),
+        serde_json::json!({}),
+    )
+    .await;
+    crate::ssf::events::sessions_revoked(
+        auth,
+        user.user_id,
+        crate::ssf::events::Audience::Organization(user.org_id),
+        InitiatingEntity::User,
+        "Left the organization",
+    )
+    .await;
     crate::ssf::events::account_purged(
         auth,
         user.user_id,
@@ -1469,6 +1560,7 @@ pub async fn leave_organization(
 )]
 pub async fn transfer_ownership(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Json(body): Json<TransferOwnershipRequest>,
 ) -> Result<StatusCode, ApiError> {
@@ -1494,6 +1586,16 @@ pub async fn transfer_ownership(
         .await
         .map_err(|e| platform("stepping down as owner", e))?;
     if target.role != Role::Owner {
+        record_action(
+            auth,
+            &client,
+            &user,
+            AuditEventType::MemberRoleChanged,
+            Some(user.org_id),
+            Some(body.user_id),
+            serde_json::json!({ "from": target.role.as_str(), "to": Role::Owner.as_str() }),
+        )
+        .await;
         crate::ssf::events::role_changed(
             auth,
             body.user_id,
@@ -1509,6 +1611,16 @@ pub async fn transfer_ownership(
         user.org_id,
         Role::Admin,
         InitiatingEntity::User,
+    )
+    .await;
+    record_action(
+        auth,
+        &client,
+        &user,
+        AuditEventType::MemberRoleChanged,
+        Some(user.org_id),
+        Some(user.user_id),
+        serde_json::json!({ "from": user.role.as_str(), "to": Role::Admin.as_str() }),
     )
     .await;
     Ok(StatusCode::NO_CONTENT)
@@ -1560,6 +1672,7 @@ pub async fn list_invitations(
 )]
 pub async fn create_invitation(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Json(body): Json<CreateInvitationRequest>,
 ) -> Result<Response, ApiError> {
@@ -1593,6 +1706,16 @@ pub async fn create_invitation(
         )
         .await
         .map_err(|e| platform("inviting", e))?;
+    record_action(
+        auth,
+        &client,
+        &user,
+        AuditEventType::InvitationCreated,
+        Some(user.org_id),
+        None,
+        serde_json::json!({ "invitationId": invitation.invitation_id, "role": role.as_str() }),
+    )
+    .await;
     // Emails the link when the publicUrl setting is set; the token is still
     // returned below either way.
     let settings = auth.org_settings(user.org_id).await?;
@@ -1617,6 +1740,7 @@ pub async fn create_invitation(
 )]
 pub async fn revoke_invitation(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(invitation_id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
@@ -1626,6 +1750,16 @@ pub async fn revoke_invitation(
         .revoke_invitation(user.org_id, invitation_id)
         .await
         .map_err(|e| platform("revoking an invitation", e))?;
+    record_action(
+        auth,
+        &client,
+        &user,
+        AuditEventType::InvitationRevoked,
+        Some(user.org_id),
+        None,
+        serde_json::json!({ "invitationId": invitation_id }),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1662,6 +1796,28 @@ pub async fn preview_invitation(
             .to_string(),
         account_exists,
     }))
+}
+
+/// Record that `user_id` joined by `invitation`.
+async fn joined(
+    auth: &HekatekeyState,
+    client: &ClientContext,
+    invitation: &Invitation,
+    user_id: Uuid,
+) {
+    login_hardening::record(
+        auth,
+        client
+            .event(AuditEventType::InvitationAccepted)
+            .org(invitation.org_id)
+            .actor_user(user_id)
+            .target_user(user_id)
+            .metadata(serde_json::json!({
+                "invitationId": invitation.invitation_id,
+                "role": invitation.role.as_str(),
+            })),
+    )
+    .await;
 }
 
 /// Opening an invitation's link proved that the address receives mail.
@@ -1731,6 +1887,7 @@ pub async fn accept_invitation(
                 .join_organization_from_invitation(current.user_id, &invitation)
                 .await
                 .map_err(|e| platform("accepting the invitation", e))?;
+            joined(auth, &client, &invitation, current.user_id).await;
             current.user_id
         }
         (None, Some(account)) => {
@@ -1758,6 +1915,7 @@ pub async fn accept_invitation(
                 .join_organization_from_invitation(account.user_id, &invitation)
                 .await
                 .map_err(|e| platform("accepting the invitation", e))?;
+            joined(auth, &client, &invitation, account.user_id).await;
             if let Some(challenge) = super::mfa_routes::begin_mfa_challenge(
                 auth,
                 account.user_id,
@@ -1791,6 +1949,7 @@ pub async fn accept_invitation(
                 )
                 .await
                 .map_err(|e| platform("accepting the invitation", e))?;
+            joined(auth, &client, &invitation, user.user_id).await;
             user.user_id
         }
     };
@@ -1875,6 +2034,7 @@ pub async fn list_api_keys(
 )]
 pub async fn create_api_key(
     State(state): State<HekatekeyState>,
+    context: ClientContext,
     user: CurrentUser,
     Json(body): Json<CreateApiKeyRequest>,
 ) -> Result<Response, ApiError> {
@@ -1890,6 +2050,20 @@ pub async fn create_api_key(
         .create_client(user.org_id, &name, &secret_hash, scopes)
         .await
         .map_err(|e| platform("creating an API key", e))?;
+    record_action(
+        auth,
+        &context,
+        &user,
+        AuditEventType::ApiKeyCreated,
+        Some(user.org_id),
+        None,
+        serde_json::json!({
+            "credentialId": client.client_id,
+            "name": client.name,
+            "scopes": client.scopes,
+        }),
+    )
+    .await;
     let created = CreatedApiKey {
         key: format_api_key(client.org_id, client.client_id, &secret),
         api_key: ApiKeyView {
@@ -1916,6 +2090,7 @@ pub async fn create_api_key(
 )]
 pub async fn revoke_api_key(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(key_id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
@@ -1925,6 +2100,16 @@ pub async fn revoke_api_key(
         .revoke_client(user.org_id, key_id)
         .await
         .map_err(|e| platform("revoking an API key", e))?;
+    record_action(
+        auth,
+        &client,
+        &user,
+        AuditEventType::ApiKeyRevoked,
+        Some(user.org_id),
+        None,
+        serde_json::json!({ "credentialId": key_id }),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

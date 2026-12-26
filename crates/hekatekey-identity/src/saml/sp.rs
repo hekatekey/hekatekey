@@ -18,7 +18,7 @@ use super::c14n::{
     element_text, parse_protocol_message, validate_unique_ids, xml_escape, MAX_XML_BYTES,
 };
 use super::models::ValidatedSamlAssertion;
-use super::xmldsig::{extract_public_key_from_pem, verify_enveloped_signature};
+use super::xmldsig::{extract_public_key_from_pem, verify_enveloped_signature, X509PublicKey};
 use super::{SamlError, BINDING_HTTP_POST, CM_BEARER, NS_DS, NS_SAML, NS_SAMLP, STATUS_SUCCESS};
 
 /// Default clock-skew tolerance for `NotBefore` / `NotOnOrAfter` checks (seconds).
@@ -115,8 +115,9 @@ pub fn encode_post_binding(saml_request_xml: &str) -> String {
 pub struct SamlResponseValidationParams<'a> {
     /// Expected IdP `entityID` (`<saml:Issuer>`).
     pub idp_entity_id: &'a str,
-    /// Trusted IdP X.509 certificate in PEM form (never read from the XML!).
-    pub idp_x509_cert_pem: &'a str,
+    /// Trusted IdP X.509 certificates in PEM form (never read from the XML!).
+    /// A signature by any of them is accepted.
+    pub idp_x509_certs_pem: &'a [String],
     /// Our SP `entityID` (checked against `<saml:Audience>`).
     pub sp_entity_id: &'a str,
     /// Our exact ACS URL (checked against `Response/@Destination` and `SubjectConfirmationData/@Recipient`).
@@ -163,6 +164,16 @@ pub fn validate_saml_response(
         .map_err(|_| SamlError::InvalidXml("SAMLResponse is not valid UTF-8".into()))?;
 
     validate_saml_response_xml(&xml, params)
+}
+
+fn trusted_keys(
+    params: &SamlResponseValidationParams<'_>,
+) -> Result<Vec<X509PublicKey>, SamlError> {
+    params
+        .idp_x509_certs_pem
+        .iter()
+        .map(|cert| extract_public_key_from_pem(cert))
+        .collect()
 }
 
 /// Check that the Response `root` is this identity provider's answer to this
@@ -265,8 +276,8 @@ pub fn validate_saml_response_xml(
     // signed.
     if all_assertions.is_empty() {
         if let [signature] = direct_signatures(root)[..] {
-            let trusted_key = extract_public_key_from_pem(params.idp_x509_cert_pem)?;
-            verify_enveloped_signature(root, signature, &trusted_key)?;
+            let trusted_keys = trusted_keys(params)?;
+            verify_enveloped_signature(root, signature, &trusted_keys)?;
             check_response_addressing(root, params, true)?;
             let status = direct_child(root, NS_SAMLP, "Status")
                 .and_then(|status| direct_child(status, NS_SAMLP, "StatusCode"))
@@ -304,18 +315,18 @@ pub fn validate_saml_response_xml(
         ));
     }
 
-    // 4. Verify XML Signature(s) against the configured trusted IdP certificate ONLY.
-    let trusted_key = extract_public_key_from_pem(params.idp_x509_cert_pem)?;
+    // 4. Verify XML Signature(s) against the configured trusted IdP certificates ONLY.
+    let trusted_keys = trusted_keys(params)?;
 
     let response_signed = if let Some(&sig) = root_sigs.first() {
-        verify_enveloped_signature(root, sig, &trusted_key)?;
+        verify_enveloped_signature(root, sig, &trusted_keys)?;
         true
     } else {
         false
     };
 
     let assertion_signed = if let Some(&sig) = assertion_sigs.first() {
-        verify_enveloped_signature(assertion, sig, &trusted_key)?;
+        verify_enveloped_signature(assertion, sig, &trusted_keys)?;
         true
     } else {
         false

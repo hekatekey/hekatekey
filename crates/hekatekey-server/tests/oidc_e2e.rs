@@ -3728,3 +3728,95 @@ async fn max_age_puts_auth_time_and_acr_in_every_token() {
     assert_eq!(id["acr"], "urn:hekatekey:acr:1fa");
     db.cleanup().await;
 }
+
+/// What an owner allows an application to do is what they consented to:
+/// administering takes `realm-admin`, which only an administrator can give the
+/// application.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_given_to_an_application_administers_only_with_the_scope_for_it() {
+    let Some((pool, db)) = isolated_pool("oidc_admin_scope").await else {
+        return;
+    };
+    let settings = json!({
+        "scopeCatalog": ["reports:read", "realm-admin", "scim"],
+        "roleScopes": { "owner": ["reports:read", "realm-admin", "scim"] }
+    });
+    let app = spawn(&pool, settings).await;
+    let user = signup(&app, "ada@example.com", "Acme").await;
+    let mut metadata = web_client(REDIRECT);
+    metadata["scope"] = json!("openid reports:read realm-admin");
+    let (client_id, secret) = register(&app, &user, metadata.clone()).await;
+    let secret = secret.unwrap();
+    let realm = app.url(&format!("/admin/realms/{}", user.org));
+    // Operators are no exception.
+    make_operator(&app, &user).await;
+
+    let browser = Browser::new(&app);
+    for (scope, status) in [
+        ("openid reports:read", 403),
+        ("openid reports:read realm-admin", 200),
+    ] {
+        let request = Authorize::new(&client_id, REDIRECT).set("scope", scope);
+        let tokens = tokens_for(&app, &browser, &user, &client_id, &secret, &request).await;
+        let answer = reqwest::Client::new()
+            .get(format!("{realm}/users"))
+            .bearer_auth(tokens["access_token"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(answer.status().as_u16(), status, "{scope}");
+    }
+
+    // An application that registers itself does not get such a scope, even
+    // with an initial access token; one an administrator gave it, it keeps.
+    let made = user
+        .api
+        .post(app.url(&format!(
+            "/admin/organizations/{}/initial-access-tokens",
+            user.org
+        )))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    let initial: Value = made.json().await.unwrap();
+    metadata["scope"] = json!("openid reports:read realm-admin scim");
+    let own: Value = reqwest::Client::new()
+        .post(app.url("/oauth/register"))
+        .bearer_auth(initial["token"].as_str().unwrap())
+        .json(&metadata)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(own["scope"], "openid reports:read", "{own}");
+    let id = own["client_id"].as_str().unwrap();
+    let update = |mut metadata: Value| {
+        metadata["client_id"] = json!(id);
+        let request = reqwest::Client::new()
+            .put(app.url(&format!("/oauth/register/{id}")))
+            .bearer_auth(own["registration_access_token"].as_str().unwrap())
+            .json(&metadata);
+        async move { request.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let updated = update(metadata.clone()).await;
+    assert_eq!(updated["scope"], "openid reports:read", "{updated}");
+    let mut given = metadata.clone();
+    given["scope"] = json!("openid realm-admin");
+    let by_admin = user
+        .api
+        .put(app.url(&format!("/admin/organizations/{}/clients/{id}", user.org)))
+        .json(&given)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(by_admin.status().as_u16(), 200);
+    let updated = update(metadata).await;
+    assert_eq!(
+        updated["scope"], "openid reports:read realm-admin",
+        "{updated}"
+    );
+    db.cleanup().await;
+}

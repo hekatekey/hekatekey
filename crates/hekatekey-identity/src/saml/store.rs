@@ -1,16 +1,18 @@
 //! Storage port traits for SAML 2.0 Identity Providers (SP broker),
-//! SAML 2.0 Service Providers (IdP clients), and single-use request / assertion
-//! replay tracking.
+//! SAML 2.0 Service Providers (IdP clients), single-use request / assertion
+//! replay tracking, and the SAML signing keys.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use uuid::Uuid;
 
+use super::keys::{NewSamlSigningKey, SamlSigningKey};
 use super::models::{
     NewSamlIdentityProvider, NewSamlServiceProvider, SamlAuthRequestRecord, SamlIdentityProvider,
     SamlServiceProvider, UpdateSamlIdentityProvider, UpdateSamlServiceProvider,
 };
+use crate::signing_key::SealedPrivateKey;
 
 /// Organization-scoped storage for upstream SAML 2.0 Identity Providers.
 #[async_trait]
@@ -107,7 +109,59 @@ pub trait SamlRequestStore: Send + Sync {
     async fn purge_expired_requests(&self, now: DateTime<Utc>) -> Result<u64, Error>;
 }
 
-/// Combined SAML 2.0 storage trait (matching `AuthorizationStorage` and `ScimStorage`).
-pub trait SamlStorage: SamlProviderStore + SamlServiceProviderStore + SamlRequestStore {}
+/// What came of an operator's step on a key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyStepOutcome {
+    Changed(SamlSigningKey),
+    /// A repeated request: the key was already there.
+    Unchanged(SamlSigningKey),
+    /// The key cannot take the step from the state it is in.
+    Refused(SamlSigningKey),
+    Unknown,
+}
 
-impl<T: SamlProviderStore + SamlServiceProviderStore + SamlRequestStore> SamlStorage for T {}
+/// The deployment's SAML signing keys (see [`super::keys`]). At most one is
+/// active and at most one is next, whatever runs at the same time.
+#[async_trait]
+pub trait SamlSigningKeyStore: Send + Sync {
+    /// Every key, newest first.
+    async fn list_saml_keys(&self) -> Result<Vec<SamlSigningKey>, Error>;
+
+    /// The key that signs, with its sealed private half.
+    async fn active_saml_key(&self) -> Result<Option<(SamlSigningKey, SealedPrivateKey)>, Error>;
+
+    /// Store `candidate` as the active key unless there is one.
+    async fn ensure_active_saml_key(&self, candidate: &NewSamlSigningKey) -> Result<(), Error>;
+
+    /// Store `candidate` as the next key unless there is one. Returns the next
+    /// key, and whether it is the candidate.
+    async fn prepare_saml_key(
+        &self,
+        candidate: &NewSamlSigningKey,
+    ) -> Result<(SamlSigningKey, bool), Error>;
+
+    /// Make the next key `kid` the active one. The key that was active becomes
+    /// retiring and its private half is destroyed. See
+    /// [`super::keys::activation_step`].
+    async fn activate_saml_key(
+        &self,
+        kid: &str,
+        now: DateTime<Utc>,
+    ) -> Result<KeyStepOutcome, Error>;
+
+    /// Retire `kid` and destroy its private half if it still has one. See
+    /// [`super::keys::retirement_step`].
+    async fn retire_saml_key(&self, kid: &str, now: DateTime<Utc>)
+        -> Result<KeyStepOutcome, Error>;
+}
+
+/// Combined SAML 2.0 storage trait (matching `AuthorizationStorage` and `ScimStorage`).
+pub trait SamlStorage:
+    SamlProviderStore + SamlServiceProviderStore + SamlRequestStore + SamlSigningKeyStore
+{
+}
+
+impl<T: SamlProviderStore + SamlServiceProviderStore + SamlRequestStore + SamlSigningKeyStore>
+    SamlStorage for T
+{
+}

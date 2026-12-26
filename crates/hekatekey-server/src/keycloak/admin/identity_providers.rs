@@ -10,7 +10,8 @@
 //! HekateKey's [`hekatekey_identity::broker::IdentityProviderStore`]. Secrets
 //! are envelope-encrypted under the sealed root key and masked as `"**********"`
 //! on read (preserving the existing encrypted secret when `"**********"` or
-//! absent is sent back on `PUT`, matching Keycloak's behavior).
+//! absent is sent back on `PUT`, unless the token endpoint or the client id
+//! changes, matching Keycloak's behavior).
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -25,11 +26,11 @@ use uuid::Uuid;
 
 use super::{created, db, object, Admin, KcError, KcResult};
 use crate::auth::login_hardening::{self, ClientContext};
-use crate::broker::{prepare_provider, ProviderInput};
+use crate::broker::{prepare_provider, PreparedProvider, ProviderInput};
 use crate::HekatekeyState;
 
-/// Keycloak's masked secret sentinel in `IdentityProviderRepresentation.config`.
-const MASKED_SECRET: &str = "**********";
+/// What Keycloak shows in place of a stored secret.
+pub(super) const MASKED_SECRET: &str = "**********";
 
 fn keycloak_provider_id(preset: ProviderPreset) -> &'static str {
     match preset {
@@ -198,6 +199,31 @@ fn parse_kc_input(
     })
 }
 
+/// An identity provider signs in whoever it vouches for, administrators
+/// included. So a caller with less than the whole realm may not add one, nor
+/// change who answers for an existing one or have it link members by email.
+fn check_trust(
+    admin: &Admin,
+    before: Option<&IdentityProvider>,
+    after: &PreparedProvider,
+) -> KcResult<()> {
+    let Some(before) = before else {
+        return admin.check_everything();
+    };
+    let links = after.link_by_verified_email && !before.link_by_verified_email;
+    let moved = before.provider_preset != after.preset
+        || before.issuer_url != after.issuer_url
+        || before.authorization_endpoint != after.authorization_endpoint
+        || before.token_endpoint != after.token_endpoint
+        || before.jwks_uri != after.jwks_uri
+        || before.userinfo_endpoint != after.userinfo_endpoint
+        || before.client_id != after.client_id;
+    if links || moved {
+        admin.check_everything()?;
+    }
+    Ok(())
+}
+
 /// `GET /admin/realms/{realm}/identity-provider/instances`.
 pub(super) async fn list(
     State(state): State<HekatekeyState>,
@@ -229,6 +255,7 @@ pub(super) async fn create(
     let input = parse_kc_input(&body, None, None)?;
     let id = Uuid::now_v7();
     let prepared = prepare_provider(&state, realm.org_id, id, input, None).await?;
+    check_trust(&admin, None, &prepared)?;
     if state
         .storage
         .identity_providers
@@ -324,14 +351,9 @@ pub(super) async fn update(
         .ok_or_else(|| KcError::not_found("Identity provider not found"))?;
     let body = object(body)?;
     let input = parse_kc_input(&body, Some(&existing.alias), Some(&existing))?;
-    let prepared = prepare_provider(
-        &state,
-        realm.org_id,
-        existing.id,
-        input,
-        existing.encrypted_client_secret,
-    )
-    .await?;
+    let prepared =
+        prepare_provider(&state, realm.org_id, existing.id, input, Some(&existing)).await?;
+    check_trust(&admin, Some(&existing), &prepared)?;
 
     let updated = state
         .storage
