@@ -13,6 +13,7 @@
 //! it came from and is revoked with it. There is no refresh token: the
 //! permissions in it are as of now, and are asked for again.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::http::{header, HeaderMap, StatusCode};
@@ -852,13 +853,13 @@ async fn questions(
         }
         let set = asker.reader.set(scopes.clone());
         let Some(name) = wanted.resource.as_deref() else {
-            if !having.contains_key(&set) {
+            if let Entry::Vacant(new) = having.entry(set) {
                 let query = ResourceQuery {
                     any_scope: Some(scopes.iter().copied().collect()),
                     ..ResourceQuery::default()
                 };
                 let places = asker.search(query).await?;
-                having.insert(set, places);
+                new.insert(places);
             }
             let places = &having[&set];
             if places.is_empty() {

@@ -6954,7 +6954,7 @@
           "tokens"
         ],
         "summary": "The OAuth 2.0 token endpoint (RFC 6749 §3.2), form-encoded.",
-        "description": "- `grant_type=client_credentials` — authenticate as an API key's client\n  (`client_id` = the key's id, `client_secret` = its secret or the whole\n  `wsk_...` key; HTTP Basic preferred), or as an agent with a\n  `private_key_jwt` assertion. Returns an access token for the client's\n  organization with the client's scopes, or the subset asked for in\n  `scope`, for the resource named by `resource` (RFC 8707; a registered\n  resource) or the default audience. No refresh token.\n- `grant_type=refresh_token` — exchange a refresh token (from\n  `POST /auth/token` or a previous refresh). Every use returns a NEW\n  refresh token and invalidates the one presented; presenting one twice\n  revokes the whole chain. A DPoP-bound refresh token needs a proof by\n  its key.\n- `grant_type=urn:ietf:params:oauth:grant-type:token-exchange` — RFC\n  8693: exchange a subject token (and an actor token) for a narrower\n  or delegated access token; see `token_exchange`.\n\nWith a `DPoP` header (a proof for `POST {issuer}/oauth/token`) the access\ntoken is DPoP-bound: `token_type` is `DPoP` and it carries `cnf.jkt`.",
+        "description": "- `grant_type=client_credentials` — authenticate as an API key's client\n  (`client_id` = the key's id, `client_secret` = its secret or the whole\n  `wsk_...` key; HTTP Basic preferred), or as an agent with a\n  `private_key_jwt` assertion. Returns an access token for the client's\n  organization with the client's scopes, or the subset asked for in\n  `scope`, for the resource named by `resource` (RFC 8707; a registered\n  resource) or the default audience. No refresh token.\n- `grant_type=refresh_token` — exchange a refresh token (from\n  `POST /auth/token` or a previous refresh). Every use returns a NEW\n  refresh token and invalidates the one presented; presenting one twice\n  revokes the whole chain. A DPoP-bound refresh token needs a proof by\n  its key.\n- `grant_type=urn:ietf:params:oauth:grant-type:token-exchange` — RFC\n  8693: exchange a subject token (and an actor token) for a narrower\n  or delegated access token; see `token_exchange`.\n- `grant_type=urn:ietf:params:oauth:grant-type:uma-ticket` — at a realm's\n  token endpoint: what somebody may do with the resources of the resource\n  server named by `audience`, as a requesting party token (UMA 2.0).\n\nWith a `DPoP` header (a proof for `POST {issuer}/oauth/token`) the access\ntoken is DPoP-bound: `token_type` is `DPoP` and it carries `cnf.jkt`.",
         "operationId": "token_endpoint",
         "requestBody": {
           "content": {
@@ -16086,6 +16086,19 @@
             ],
             "description": "RFC 9396 §6.2: a JSON array narrowing the granted authorization\ndetails (authorization code, device code, CIBA and refresh token\ngrants, and token exchange)."
           },
+          "claim_token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "uma-ticket: claims for the policies about the request, as base64url\nJSON (`claim_token_format`\n`urn:ietf:params:oauth:token-type:jwt`)."
+          },
+          "claim_token_format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "client_assertion": {
             "type": [
               "string",
@@ -16153,6 +16166,20 @@
               "null"
             ]
           },
+          "permission_resource_format": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "uma-ticket: `id` (default) or `uri`: what `permission` names."
+          },
+          "permission_resource_matching_uri": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "uma-ticket: `true` lets a URI match the pattern of a resource."
+          },
           "redirect_uri": {
             "type": [
               "string",
@@ -16180,6 +16207,34 @@
               "null"
             ]
           },
+          "response_include_resource_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "uma-ticket: `false` leaves the names of resources out."
+          },
+          "response_mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "uma-ticket: `decision` or `permissions` to be told, instead of a\ntoken."
+          },
+          "response_permissions_limit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "uma-ticket: how many permissions to answer with at most."
+          },
+          "rpt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "uma-ticket: a requesting party token to renew with what is asked for."
+          },
           "scope": {
             "type": [
               "string",
@@ -16199,6 +16254,20 @@
               "string",
               "null"
             ]
+          },
+          "submit_request": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "uma-ticket: with a ticket, whether the owners of the resources are\nasked for what is not granted. Default `true`."
+          },
+          "ticket": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "uma-ticket: the permission ticket a resource server answered with."
           },
           "totp": {
             "type": [

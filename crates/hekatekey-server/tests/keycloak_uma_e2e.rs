@@ -463,6 +463,18 @@ async fn a_requesting_party_token_carries_what_is_permitted() {
         refused(&world.ask(&alice, &asked).await, 400, error, why);
     }
 
+    // A token for one resource server asks that one only.
+    let notes = json!({ "clientId": "notes", "secret": SECRET, "redirectUris": ["https://notes.example/cb"],
+                        "authorizationServicesEnabled": true });
+    world.made("/clients", notes).await;
+    assert_eq!(world.allowed(&rpt, &[]).await, ["album:edit,view"]);
+    refused(
+        &world.ask(&rpt, &[("audience", "notes")]).await,
+        400,
+        "invalid_target",
+        "another resource server",
+    );
+
     // It ends with the token it came from.
     let revoke = Client::new()
         .post(world.app.url("/realms/acme/protocol/openid-connect/revoke"))
@@ -779,7 +791,6 @@ async fn the_protection_api_registers_resources() {
     assert_eq!(made.body["owner"]["name"], "alice");
     let diary = text(&made, "_id");
     let list = async |token: String, query: &str| {
-        let token = token;
         let path = format!("/resource_set{query}");
         world
             .protection(&token, Method::GET, &path, Value::Null)

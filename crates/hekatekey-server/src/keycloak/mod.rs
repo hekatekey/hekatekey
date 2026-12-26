@@ -38,6 +38,8 @@
 //! | `/protocol/openid-connect/auth/device`        | `/oauth/device_authorization`         |
 //! | `/protocol/openid-connect/ext/ciba/auth`      | `/oauth/bc-authorize`                 |
 //! | `/protocol/openid-connect/ext/par/request`    | `/oauth/par`                          |
+//! | `/.well-known/uma2-configuration`             | UMA 2.0 metadata ([`oidc`])           |
+//! | `/authz/protection/…`                         | the Protection API (`admin::authz::uma`) |
 //!
 //! The hosted pages and the other OAuth routes an interaction passes
 //! through (`/login`, `/consent`, `/oauth/authorize/resume`, `/ui/…`, …)
