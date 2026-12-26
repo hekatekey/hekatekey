@@ -42,6 +42,7 @@ pub mod grants;
 pub mod identity;
 pub mod installation;
 pub mod keycloak;
+pub mod keycloak_sessions;
 pub mod login_hardening;
 pub mod logout;
 pub mod member_names;
@@ -412,6 +413,18 @@ macro_rules! logout_contract {
             logout::ending_offline_access_ends_the_sessions_offline_families_only,
             logout::a_confirmation_is_of_one_browser_and_answered_once,
             logout::housekeeping_drops_only_what_is_finished,
+        }
+    };
+}
+
+/// [`identity_contract!`] for the sessions of a Keycloak realm; `$open`
+/// returns [`KeycloakSessionStores`](keycloak_sessions::KeycloakSessionStores).
+#[macro_export]
+macro_rules! keycloak_session_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            keycloak_sessions::the_sessions_listed_are_the_active_ones,
+            keycloak_sessions::the_offline_sessions_listed_are_the_usable_ones,
         }
     };
 }
