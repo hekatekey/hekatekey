@@ -4,7 +4,10 @@
 //! The rule reads all owners and changes one, so such a change also counts
 //! itself on the organization (`owners_rev`), on condition that nobody did
 //! since the owners were read: of two owners who leave at once, one starts
-//! again and sees that the other left.
+//! again and sees that the other left. The state of an account is not part of
+//! it: disabling one is not held by the rule, and enabling one only adds an
+//! owner. So a disabled owner's change counts too: the account may be enabled,
+//! and another owner leave on the strength of it, before it is written.
 
 use hekatekey_core::Error;
 use hekatekey_identity::rules::{validate_owner_loss, MemberStanding};
@@ -54,9 +57,7 @@ pub(crate) async fn check_change(
     let member = member.ok_or_else(|| no_member(org_id, user_id))?;
     let now = standing(&member, user.as_ref())?;
     let next = next(now);
-    let lowers =
-        |counts: fn(&MemberStanding) -> bool| counts(&now) && !next.as_ref().is_some_and(counts);
-    if lowers(MemberStanding::is_active_owner) || lowers(MemberStanding::is_usable_owner) {
+    if now.owns_less_as(next.as_ref()) {
         let mut owners = Vec::new();
         for other in table.query(&org_pk(org_id), "MEMBER#").await? {
             if other.uuid("user_id")? != user_id && standing(&other, None)?.is_active_owner() {

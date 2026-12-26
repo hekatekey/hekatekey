@@ -142,8 +142,6 @@ fn admin_store(auth: &HekatekeyState) -> &dyn AdminStorage {
     auth.storage.admin.as_ref()
 }
 
-/// A `Error` as a response: 400/403/404 keep their message, the
-/// rest is a logged 500.
 /// The answer to a change an organization rule refused, if one did.
 pub(super) fn refused_by_rule(e: &Error) -> Option<ApiError> {
     let violation = rules::OrgRuleViolation::of(e)?;
@@ -154,6 +152,8 @@ pub(super) fn refused_by_rule(e: &Error) -> Option<ApiError> {
     Some(ApiError::new(status, violation.to_string()))
 }
 
+/// A `Error` as a response: 400/403/404 keep their message, the
+/// rest is a logged 500.
 fn platform(context: &str, e: Error) -> ApiError {
     if let Some(refused) = refused_by_rule(&e) {
         return refused;

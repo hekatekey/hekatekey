@@ -307,8 +307,10 @@ An organization keeps an owner who can act: active, not suspended, account not
 disabled. A change that ends or lowers an ownership reads all owners and writes
 one, so its transaction also adds to `owners_rev` on the organization, on
 condition that it has not moved since the read. Of two owners who leave at
-once, one starts again and is refused. Other changes to members do not touch
-the counter.
+once, one starts again and is refused. It does so also for an owner whose
+account is disabled, since the account may be enabled before the change is
+written. Other changes to members, and enabling or disabling an account, do not
+touch the counter.
 
 The epoch of a user in an organization is not on the membership. A session can
 exist without one, and removing and adding a member again would reset it and

@@ -53,6 +53,17 @@ async fn standings(
         .collect()
 }
 
+/// `user_id` as the rules see them. The caller holds the organization's lock.
+pub(crate) async fn standing(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<MemberStanding>, Error> {
+    let members = standings(tx, org_id, Some(user_id)).await?;
+    let found = members.into_iter().find(|(id, _)| *id == user_id);
+    Ok(found.map(|(_, standing)| standing))
+}
+
 /// Refuse to let `user_id` become what `next` makes of them (`None`: no
 /// longer a member) if the organization would be left without an owner.
 /// Takes the organization's lock: call it before any other lock, or with

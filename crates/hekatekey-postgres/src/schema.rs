@@ -73,11 +73,8 @@ CREATE TABLE IF NOT EXISTS hekatekey_memberships (
 CREATE INDEX IF NOT EXISTS hekatekey_memberships_user_id_idx
     ON hekatekey_memberships (user_id);
 
--- `count_active_owners`'s access path (the query every last-active-owner
--- guard in hekatekey-identity's rules.rs depends on a caller having read
--- first) — partial on the exact predicate that query filters by, so it
--- stays an index-only scan even as an organization accumulates many
--- non-owner or non-active membership rows over time.
+-- An organization's active owners, few among its members: partial, so it
+-- stays small as other membership rows accumulate.
 CREATE INDEX IF NOT EXISTS hekatekey_memberships_active_owners_idx
     ON hekatekey_memberships (org_id)
     WHERE role = 'owner' AND status = 'active';

@@ -18,6 +18,8 @@
 //! attempt the action at all. A caller typically checks both: authorize
 //! the actor first, then the relevant guard here holds.
 
+use uuid::Uuid;
+
 use crate::role::{MemberStatus, Role};
 
 /// A business-rule violation on an organization-membership operation.
@@ -48,6 +50,13 @@ pub enum OrgRuleViolation {
     /// their invite — never to a still-`Pending` one.
     #[error("ownership can only be transferred to an active member")]
     TargetNotActiveMember,
+    /// The new owner could not act: their membership is suspended or their
+    /// account is disabled.
+    #[error("ownership cannot be transferred to a suspended member or a disabled account")]
+    TargetCannotAct,
+    /// The owner named themselves as the new owner.
+    #[error("ownership cannot be transferred to the owner who gives it")]
+    TransferToSelf,
 }
 
 /// The field of a violation's [`hekatekey_core::Error::Validation`].
@@ -65,6 +74,8 @@ impl OrgRuleViolation {
             Self::InviteAlreadyAccepted,
             Self::OnlyOwnerCanTransferOwnership,
             Self::TargetNotActiveMember,
+            Self::TargetCannotAct,
+            Self::TransferToSelf,
         ]
         .into_iter()
         .find(|violation| field == FIELD && *message == violation.to_string())
@@ -115,6 +126,15 @@ impl MemberStanding {
     pub fn is_usable_owner(&self) -> bool {
         self.is_active_owner() && !self.suspended && !self.disabled
     }
+
+    /// Whether becoming `next` ends or lowers what the membership gives an
+    /// owner, whatever the state of their account: it may be enabled at any
+    /// moment, by a write that knows nothing of this one.
+    pub fn owns_less_as(&self, next: Option<&Self>) -> bool {
+        let acts = |member: &Self| member.is_active_owner() && !member.suspended;
+        (self.is_active_owner() && !next.is_some_and(Self::is_active_owner))
+            || (acts(self) && !next.is_some_and(acts))
+    }
 }
 
 /// The last-owner rule. A member goes from `now` to `next` (`None`: no
@@ -138,9 +158,8 @@ pub fn validate_owner_loss(
 }
 
 /// Guard for cancelling a pending invite — a no-op once the invitee has
-/// already accepted (they're an `Active` member at that point; cancelling
-/// membership is [`validate_member_removal`]'s job, not an invite
-/// operation's).
+/// already accepted (they're an `Active` member at that point, and leave by
+/// being removed: [`validate_owner_loss`]).
 pub fn validate_cancel_invite(invite_status: MemberStatus) -> Result<(), OrgRuleViolation> {
     match invite_status {
         MemberStatus::Pending => Ok(()),
@@ -157,22 +176,28 @@ pub fn validate_resend_invite(invite_status: MemberStatus) -> Result<(), OrgRule
     }
 }
 
-/// Guard for transferring ownership from `actor_role` to a target member
-/// currently in `target_status`. Requires the actor to actually hold
+/// Guard for transferring ownership from `actor` to another member,
+/// `target`. Requires the actor to actually hold
 /// `Owner` today (a platform operator acting through `SuperAdmin` is
 /// deliberately NOT allowed to transfer ownership through this path — that
 /// kind of override, if a host needs one at all, is its own explicit
 /// operation, not a side door through the ordinary transfer flow) and the
-/// target to have already accepted their invite.
+/// target to have accepted their invite and to be able to act.
 pub fn validate_transfer_ownership(
-    actor_role: Role,
-    target_status: MemberStatus,
+    (actor_id, actor_role): (Uuid, Role),
+    (target_id, target): (Uuid, MemberStanding),
 ) -> Result<(), OrgRuleViolation> {
     if actor_role != Role::Owner {
         return Err(OrgRuleViolation::OnlyOwnerCanTransferOwnership);
     }
-    if target_status != MemberStatus::Active {
+    if actor_id == target_id {
+        return Err(OrgRuleViolation::TransferToSelf);
+    }
+    if target.status != MemberStatus::Active {
         return Err(OrgRuleViolation::TargetNotActiveMember);
+    }
+    if target.suspended || target.disabled {
+        return Err(OrgRuleViolation::TargetCannotAct);
     }
     Ok(())
 }
@@ -254,16 +279,39 @@ mod tests {
     }
 
     #[test]
-    fn transfer_ownership_requires_actor_to_be_owner_and_target_to_be_active() {
-        assert!(validate_transfer_ownership(Role::Owner, MemberStatus::Active).is_ok());
-        assert_eq!(
-            validate_transfer_ownership(Role::Admin, MemberStatus::Active).unwrap_err(),
-            OrgRuleViolation::OnlyOwnerCanTransferOwnership
-        );
-        assert_eq!(
-            validate_transfer_ownership(Role::Owner, MemberStatus::Pending).unwrap_err(),
-            OrgRuleViolation::TargetNotActiveMember
-        );
+    fn a_membership_owns_less_whatever_the_state_of_the_account() {
+        let both = MemberStanding {
+            suspended: true,
+            ..DISABLED
+        };
+        assert!(DISABLED.owns_less_as(Some(&both)));
+        assert!(OWNER.owns_less_as(Some(&SUSPENDED)));
+        for now in [OWNER, SUSPENDED, DISABLED] {
+            assert!(now.owns_less_as(None));
+            assert!(now.owns_less_as(Some(&ADMIN)));
+            assert!(!now.owns_less_as(Some(&now)));
+        }
+        assert!(!both.owns_less_as(Some(&DISABLED)));
+        for now in [ADMIN, INVITED] {
+            assert!(!now.owns_less_as(None));
+        }
+    }
+
+    #[test]
+    fn ownership_goes_from_an_owner_to_another_member_who_can_act() {
+        use OrgRuleViolation as V;
+        let (from, to) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let transfer = |role, id, target| validate_transfer_ownership((from, role), (id, target));
+        assert_eq!(transfer(Role::Owner, to, ADMIN), Ok(()));
+        for (role, id, target, refused) in [
+            (Role::Admin, to, ADMIN, V::OnlyOwnerCanTransferOwnership),
+            (Role::Owner, from, OWNER, V::TransferToSelf),
+            (Role::Owner, to, INVITED, V::TargetNotActiveMember),
+            (Role::Owner, to, SUSPENDED, V::TargetCannotAct),
+            (Role::Owner, to, DISABLED, V::TargetCannotAct),
+        ] {
+            assert_eq!(transfer(role, id, target), Err(refused));
+        }
     }
 
     #[test]

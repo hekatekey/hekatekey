@@ -466,8 +466,10 @@ impl OrganizationStore for PgOrganizationStore {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         member_names::lock_org(&mut tx, org_id).await?;
         let owner = read_membership(&mut *tx, org_id, from).await?;
-        let heir = read_membership(&mut *tx, org_id, to).await?;
-        validate_transfer_ownership(owner.role, heir.status)?;
+        let heir = owners::standing(&mut tx, org_id, to)
+            .await?
+            .ok_or_else(|| Error::not_found("Membership", format!("{org_id}/{to}")))?;
+        validate_transfer_ownership((from, owner.role), (to, heir))?;
         write_role(&mut tx, org_id, to, Role::Owner).await?;
         let change = |now| {
             Some(MemberStanding {

@@ -484,6 +484,32 @@ async fn a_re_import_never_takes_the_last_owner() {
     assert!(kept.unwrap().findings.iter().any(said));
     assert_eq!(count(&pool, owners).await, before);
 
+    // A realm that disables them all is refused, and writes nothing.
+    let mut disabling: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
+    for user in disabling["users"].as_array_mut().unwrap() {
+        user["enabled"] = false.into();
+        user["firstName"] = "Renamed".into();
+    }
+    let disabling = serde_json::to_vec(&disabling).unwrap();
+    let disabling = parse_realm_export(&disabling).unwrap();
+    let everything = "SELECT concat( \
+             (SELECT string_agg(u::text, '|' ORDER BY user_id) FROM hekatekey_users u), \
+             (SELECT string_agg(m::text, '|' ORDER BY user_id) FROM hekatekey_memberships m), \
+             (SELECT count(*) FROM hekatekey_audit_events))";
+    let written = async || -> String {
+        sqlx::query_scalar(everything)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let as_it_was = written().await;
+    for map in [options(), owned.clone()] {
+        let disabling = plan_import(&disabling, &map, &mut || "generated-secret".to_string());
+        let refused = import(&pool, &disabling, &policy, &run).await.unwrap_err();
+        assert_eq!(refused.status_code(), 400, "{refused}");
+        assert_eq!(written().await, as_it_was);
+    }
+
     // With another owner, the import does as its map says.
     let orgs = PgOrganizationStore::new(pool.clone());
     let another = orgs.upsert_user(Uuid::now_v7(), Some("another@example.com"), None);

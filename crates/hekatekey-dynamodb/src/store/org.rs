@@ -501,11 +501,13 @@ impl OrganizationStore for DynamoOrganizationStore {
             let [owner, heir, account] = get_array(&self.table, keys).await?;
             let owner = owner.ok_or_else(|| no_member(org_id, from))?;
             let heir = heir.ok_or_else(|| no_member(org_id, to))?;
+            let standing = owners::standing(&heir, account.as_ref())?;
+            let role = membership_from(&owner)?.role;
+            validate_transfer_ownership((from, role), (to, standing))?;
             let promoted = MemberStanding {
                 role: Role::Owner,
-                ..owners::standing(&heir, account.as_ref())?
+                ..standing
             };
-            validate_transfer_ownership(membership_from(&owner)?.role, promoted.status)?;
             let mut tx = Tx::new();
             let next = |now| {
                 Some(MemberStanding {

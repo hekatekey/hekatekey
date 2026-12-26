@@ -758,6 +758,12 @@ async fn members_roles_removal_leave_and_transfer_respect_the_last_owner() {
                 .json(&json!({ "userId": member_id })),
             "admin transferring ownership",
         ),
+        (
+            admin
+                .post(app.url("/organizations/current/transfer-ownership"))
+                .json(&json!({ "userId": admin_id })),
+            "admin transferring ownership to themselves",
+        ),
     ] {
         let (status, body) = call(request).await;
         assert_eq!(status, 403, "{why}: {body}");

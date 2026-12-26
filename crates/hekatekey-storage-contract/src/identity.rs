@@ -253,6 +253,42 @@ pub async fn owners_going_at_once_leave_one(stores: &Stores) {
     }
 }
 
+/// An owner whose account is disabled is suspended while the account is
+/// enabled again and the other owner leaves: whoever counted on them, and
+/// whoever did not, one of the two can act.
+pub async fn an_account_enabled_meanwhile_does_not_leave_nobody(stores: &Stores) {
+    for round in 0..12 {
+        let emails = [
+            format!("back@e{round}.test"),
+            format!("other@e{round}.test"),
+        ];
+        let (org, owners) = owned(stores, "Back Again", &emails).await;
+        let (back, other) = (owners[0], owners[1]);
+        stores.admin.set_user_disabled(back, true).await.unwrap();
+        let (admin, enabler, orgs) = (
+            stores.admin.clone(),
+            stores.admin.clone(),
+            stores.orgs.clone(),
+        );
+        let suspended =
+            tokio::spawn(async move { admin.set_member_suspended(org, back, true).await });
+        let left = tokio::spawn(async move {
+            enabler.set_user_disabled(back, false).await.unwrap();
+            orgs.remove_member(org, other).await
+        });
+        let (suspended, left) = (suspended.await.unwrap(), left.await.unwrap());
+        let stays = match (&suspended, &left) {
+            (Ok(()), Err(_)) => other,
+            (Err(_), Ok(())) => back,
+            both => panic!("round {round}: {both:?}"),
+        };
+        for refused in [suspended, left].into_iter().filter(Result::is_err) {
+            last_owner(refused);
+        }
+        assert_eq!(usable_owners(stores, org).await, [stays]);
+    }
+}
+
 /// An owner hands over to two at once, while one of them is being removed.
 pub async fn ownership_goes_to_one_who_is_still_there(stores: &Stores) {
     for round in 0..4 {
@@ -328,8 +364,8 @@ pub async fn invite_lifecycle_guards(stores: &Stores) {
     assert!(rules::validate_resend_invite(accepted.status).is_err());
 }
 
-/// Only an owner hands over, and only to an active member who can act in
-/// their place.
+/// Only an owner hands over, and only to another active member who can act,
+/// also when somebody else still could.
 pub async fn ownership_goes_from_an_owner_to_an_active_member(stores: &Stores) {
     let (orgs, active) = (&stores.orgs, MemberStatus::Active);
     let (org, owners) = owned(stores, "Transfer Co", &["owner@transfer.test".into()]).await;
@@ -339,6 +375,12 @@ pub async fn ownership_goes_from_an_owner_to_an_active_member(stores: &Stores) {
     let suspended = member(stores, org, "suspended@transfer.test", admin, active).await;
     let suspend = stores.admin.set_member_suspended(org, suspended, true);
     suspend.await.unwrap();
+    let disabled = member(stores, org, "disabled@transfer.test", admin, active).await;
+    stores
+        .admin
+        .set_user_disabled(disabled, true)
+        .await
+        .unwrap();
     let heir = member(stores, org, "heir@transfer.test", admin, active).await;
 
     let transfer = async |from, to| {
@@ -354,12 +396,21 @@ pub async fn ownership_goes_from_an_owner_to_an_active_member(stores: &Stores) {
         transfer(heir, owner).await,
         Some(V::OnlyOwnerCanTransferOwnership)
     );
-    assert_eq!(transfer(owner, suspended).await, Some(V::LastActiveOwner));
+    let (cannot_act, to_self) = (Some(V::TargetCannotAct), Some(V::TransferToSelf));
+    assert_eq!(transfer(owner, suspended).await, cannot_act);
+    assert_eq!(transfer(owner, disabled).await, cannot_act);
+    assert_eq!(transfer(owner, owner).await, to_self);
     let nobody = orgs.transfer_ownership(org, owner, Uuid::now_v7()).await;
     assert_eq!(nobody.unwrap_err().status_code(), 404);
     assert_eq!(usable_owners(stores, org).await, [owner]);
     let kept = orgs.get_membership(org, suspended).await.unwrap();
     assert_eq!(kept.role, Role::Admin);
+    // Nor with another owner beside them.
+    let second = member(stores, org, "second@transfer.test", Role::Owner, active).await;
+    assert_eq!(transfer(owner, owner).await, to_self);
+    assert_eq!(transfer(owner, suspended).await, cannot_act);
+    assert_eq!(usable_owners(stores, org).await.len(), 2);
+    orgs.remove_member(org, second).await.unwrap();
 
     orgs.transfer_ownership(org, owner, heir).await.unwrap();
     assert_eq!(usable_owners(stores, org).await, [heir]);

@@ -1615,7 +1615,7 @@ pub async fn leave_organization(
     request_body = TransferOwnershipRequest,
     responses(
         (status = 204, description = "Transferred"),
-        (status = 400, description = "The target is not an active member", body = ErrorResponse),
+        (status = 400, description = "The target is not another active member who can act", body = ErrorResponse),
         (status = 403, description = "Only an owner can transfer ownership", body = ErrorResponse),
     )
 )]
@@ -1626,13 +1626,16 @@ pub async fn transfer_ownership(
     Json(body): Json<TransferOwnershipRequest>,
 ) -> Result<StatusCode, ApiError> {
     let auth = &state;
+    // First, so that no promotion in between spares the direct sign-in.
+    if user.role != Role::Owner {
+        let refused = rules::OrgRuleViolation::OnlyOwnerCanTransferOwnership;
+        return Err(ApiError::new(StatusCode::FORBIDDEN, refused.to_string()));
+    }
+    super::federated::require_direct_sign_in(auth, &user).await?;
     if body.user_id == user.user_id {
         return Err(bad_request("you already own this organization"));
     }
     let target = membership_of(auth, user.org_id, body.user_id).await?;
-    if user.role == Role::Owner {
-        super::federated::require_direct_sign_in(auth, &user).await?;
-    }
     auth.orgs
         .transfer_ownership(user.org_id, user.user_id, body.user_id)
         .await

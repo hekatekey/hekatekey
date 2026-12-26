@@ -635,6 +635,9 @@ async fn update_user(
             if next.active == Some(false) {
                 // And lasts when it was only their directory's word.
                 if sets_active {
+                    if now.role == Some(Role::Owner) {
+                        return Err(store_error(ScimStoreError::OwnerProtected));
+                    }
                     let admin = &ctx.state.storage.admin;
                     let pinned = admin.set_member_suspended(ctx.caller.org_id, id, true);
                     pinned.await.map_err(|e| match OrgRuleViolation::of(&e) {

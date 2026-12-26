@@ -275,8 +275,7 @@ pub trait OrganizationStore: Send + Sync {
 
     /// Make `to` an owner and `from` an admin, both or neither, if
     /// [`validate_transfer_ownership`](crate::rules::validate_transfer_ownership)
-    /// allows it by what they are at that moment. A new owner who cannot act
-    /// does not replace the last usable one (see the trait).
+    /// allows it by what they are at that moment.
     async fn transfer_ownership(&self, org_id: Uuid, from: Uuid, to: Uuid) -> Result<(), Error>;
 
     /// Errors with [`Error::NotFound`] if no membership

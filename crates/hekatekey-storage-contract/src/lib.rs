@@ -134,6 +134,7 @@ macro_rules! identity_contract {
             identity::add_member_rejects_super_admin,
             identity::the_last_owner_is_neither_removed_nor_demoted,
             identity::owners_going_at_once_leave_one,
+            identity::an_account_enabled_meanwhile_does_not_leave_nobody,
             identity::ownership_goes_to_one_who_is_still_there,
             identity::invite_lifecycle_guards,
             identity::ownership_goes_from_an_owner_to_an_active_member,
