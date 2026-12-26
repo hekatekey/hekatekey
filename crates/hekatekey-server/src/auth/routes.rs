@@ -1100,7 +1100,8 @@ pub async fn switch_organization(
         (status = 401, description = "Not signed in, or wrong current password", body = ErrorResponse),
         (status = 403, description = "Called with an API key, or cross-site", body = ErrorResponse),
         (status = 429, description = "Too many failed attempts, or requests from this address; try again later", body = ErrorResponse),
-        (status = 503, description = "The rate limiter is unavailable; nothing was checked", body = ErrorResponse),
+        (status = 502, description = "The user's directory did not confirm the password: it may hold, and every session is signed out", body = ErrorResponse),
+        (status = 503, description = "The rate limiter or the user's directory cannot be reached; nothing was changed", body = ErrorResponse),
     )
 )]
 pub async fn change_password(
@@ -1123,21 +1124,14 @@ pub async fn change_password(
     }
     // The account lockout, not a separate counter: a wrong current password
     // here is a password guess like any other.
-    let _turn = login_hardening::turn(auth, user.user_id).await;
+    let _turn = crate::ldap::password::turn(auth, user.user_id).await?;
     if login_hardening::is_account_locked(auth, user.user_id, Some(user.org_id)).await? {
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "too many failed sign-in attempts; try again in a few minutes".to_string(),
         ));
     }
-    if super::argon2_pool::authenticate_password(
-        &auth.credentials,
-        Some(account),
-        &body.current_password,
-    )
-    .await
-    .is_none()
-    {
+    if !crate::ldap::password::verify(auth, account, &body.current_password).await? {
         login_hardening::record_credential_failure(
             auth,
             user.user_id,
@@ -1160,8 +1154,7 @@ pub async fn change_password(
             "the new password must be different from the current one",
         ));
     }
-    let password_hash = hash_secret(body.new_password, false).await?;
-    new_password::store(auth, user.user_id, &password_hash).await?;
+    crate::ldap::password::set(auth, user.user_id, body.new_password).await?;
 
     // The password has changed; a failure from here on is a 500 rather than
     // a silent success, because other sessions might still be alive.

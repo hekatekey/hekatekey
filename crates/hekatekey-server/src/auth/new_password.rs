@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::routes::{bad_request, validate_password_for_policy};
 use super::{argon2_pool, sign_in_name, HekatekeyState};
+use crate::ldap::password::{is_kept_here, keeper, Keeper};
 use crate::{internal_error, ApiError};
 
 /// Who a password is checked for.
@@ -46,6 +47,12 @@ pub(crate) async fn check(
     };
     let mfa = state.hardening.mfa.is_totp_enabled(user_id).await;
     validate_password_for_policy(state, password, mfa.unwrap_or(false)).await?;
+    // A directory has rules of its own, and keeps no history here.
+    let in_directory = match keeper(state, user_id).await? {
+        Keeper::Directory(directory, _) if !directory.validate_password_policy => return Ok(()),
+        Keeper::Directory(..) => true,
+        Keeper::Here | Keeper::ReadOnly => false,
+    };
     let user = state
         .orgs
         .get_user(user_id)
@@ -60,7 +67,7 @@ pub(crate) async fn check(
             email: user.email.as_deref(),
         };
         refused(settings.password_rules.check(password, owner))?;
-        if settings.password_rules.looks_back() {
+        if settings.password_rules.looks_back() && !in_directory {
             looking_back.push(settings.password_rules.clone());
         }
     }
@@ -141,7 +148,7 @@ pub(crate) async fn store(
 }
 
 /// Whether the rules of `org_id` want the account's password changed before
-/// it signs in.
+/// it signs in. Not one a directory keeps: its age is the directory's.
 pub(crate) async fn expired(
     state: &HekatekeyState,
     org_id: Uuid,
@@ -149,6 +156,9 @@ pub(crate) async fn expired(
 ) -> Result<bool, ApiError> {
     let settings = state.org_settings(org_id).await?;
     if !settings.password_rules.expires() {
+        return Ok(false);
+    }
+    if !is_kept_here(state, user_id).await? {
         return Ok(false);
     }
     let set_at = state.credentials.password_set_at(user_id).await;

@@ -45,6 +45,7 @@ metrics_enabled = true                 # default; serves GET /metrics
 trusted_ca_paths = ["corporate-ca.pem", "ca.d"]           # relative to this file
 allowed_private_hosts = ["idp.corp.example", "10.20.0.0/16"]
 proxy_mappings = ['.*\.corp\.example;NO_PROXY', '.*;http://proxy.corp.example:3128']
+allow_plaintext_ldap = false           # default
 ```
 
 The binary also clears libpq's `PG*` variables (`PGHOST`, `PGPASSWORD`, …) at start, so the driver cannot fill in what the URL leaves out: put host, user, password, database and `sslmode` in the URL.
@@ -53,7 +54,7 @@ The binary also clears libpq's `PG*` variables (`PGHOST`, `PGPASSWORD`, …) at 
 
 Hekatekey connects to other servers for client metadata documents,
 `jwks_uri`, `request_uri`, `sector_identifier_uri`, trusted issuers'
-`jwksUri`, identity providers, Shared Signals push, CIBA notifications and
+`jwksUri`, identity providers, LDAP directories, Shared Signals push, CIBA notifications and
 back-channel logout, and also for email, the breached-password check, the
 telemetry collector and PostgreSQL. The `[outbound]` section says how. It is
 read when the process starts, on every instance; it is not a setting, so no
@@ -65,6 +66,7 @@ organization can widen it.
 | `trusted_ca_paths` | `[]` | PEM files, or directories searched with their subdirectories for `.pem`, `.crt` and `.cer` files, holding certificate authorities trusted **besides** the public Web PKI roots. A relative path is relative to `hekatekey.toml`. A path without a certificate stops the start. PKCS#12 and JKS files are not read. |
 | `allowed_private_hosts` | `[]` | Host names (exact, no wildcard), IP addresses and networks in CIDR notation that URLs chosen by other parties may reach although they are not public. |
 | `proxy_mappings` | `[]` | `<host pattern>;<proxy URL>` or `<host pattern>;NO_PROXY`, as Keycloak's `spi-connections-http-client-default-proxy-mappings`. The pattern is a regular expression matched against the whole host name, ignoring case; the first match wins, and a host no pattern matches is reached directly. The proxy URL is `http://` or `https://`, with `user:password@` (percent-encoded) when the proxy asks for it. |
+| `allow_plaintext_ldap` | `false` | Whether an organization's [LDAP directory](ldap.md) may be reached by `ldap://` without StartTLS. The passwords of the people who sign in, and the bind password, then cross the network in the clear. |
 
 The certificate and the host name are always checked; no key turns that
 off. The proxy variables of the environment (`HTTP_PROXY`, `HTTPS_PROXY`,
@@ -74,7 +76,8 @@ What applies to which connection:
 
 | Connection | `trusted_ca_paths` | `proxy_mappings` | Private addresses |
 |---|---|---|---|
-| URLs chosen by other parties (all those listed first above) | yes | yes | refused unless in `allowed_private_hosts`; `https` only, no redirects |
+| URLs chosen by other parties (those listed first above, but for LDAP) | yes | yes | refused unless in `allowed_private_hosts`; `https` only, no redirects |
+| LDAP directories | yes | no | refused unless in `allowed_private_hosts`; `ldaps` or StartTLS only, unless `allow_plaintext_ldap`; no referrals |
 | Breached-password check, telemetry collector | yes | yes | allowed: the operator chose the URL |
 | SMTP relay | yes | no | allowed |
 | PostgreSQL | yes, added to the URL's own `sslrootcert`; the URL's `sslmode` decides whether the certificate is checked (`verify-ca`, `verify-full`) | no | allowed |
@@ -428,14 +431,36 @@ at all, and is read once.
 With `metadataUrl` in its place, the server reads the metadata itself, over
 HTTPS and under the rules of [outbound connections](#private-addresses), and
 again when the document's `cacheDuration` says so (between five minutes and a
-day; an hour without it). Being served by that address does not make a new
+day; an hour without it), and in any case five minutes before its
+`validUntil`. Being served by that address does not make a new
 certificate or a new sign-on URL trusted: either is taken only from a document
 signed by a certificate the provider already uses, or by
 `metadataCertificatePem` when there is one. Any other change is left out and
-recorded as `saml_metadata_refused`. After checking it, an administrator takes
+recorded as `saml_metadata_refused`. Once a document was signed that way, an
+unsigned one is not taken at all, not even its `validUntil`. After checking it, an administrator takes
 it with `POST /organizations/current/saml/providers/{id}/metadata`. Once the
 document's `validUntil` has passed and no newer one could be read, nobody signs
 in through the provider.
+
+Register this server at the provider with the document at
+`/saml/{organization}/metadata?alias={alias}`. The organization can be named by
+its id or its slug in any of these URLs, but the entity id and the assertion
+consumer URL in the metadata and in requests always have the id,
+`/saml/{id}/metadata` and `/saml/{id}/{alias}/acs`, so that they stay the same
+when the slug changes. A provider that knew the organization by its slug must be
+given the new names.
+
+When the application asks for a new sign-in (`prompt=login`, `max_age`, a
+service provider's `ForceAuthn`), the request to the provider has `ForceAuthn`,
+and an answer with an older `AuthnInstant` is refused. `auth_time` is that
+`AuthnInstant`; an assertion without one is refused. The session here lasts from
+now on, however old the sign-in at the provider is. The provider's `NameID` is
+taken as an email only when its format is `emailAddress`. An account that is
+locked here does not come in through the provider.
+
+An alias is one provider's, OpenID Connect or SAML. Where an earlier version
+allowed the same alias for both, the upgrade warns in the log, and the sign-in
+page answers `409` for it until one is disabled or deleted.
 
 What the provider may do beyond that is off until turned on:
 

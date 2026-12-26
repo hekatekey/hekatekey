@@ -652,6 +652,12 @@ pub(super) async fn notify_user(state: &HekatekeyState, input: UserNoticeInput<'
     let Ok(user) = state.orgs.get_user(user_id).await else {
         return;
     };
+    let email = match user.email {
+        Some(email) => Some(email),
+        None => crate::auth::sign_in_name::directory_email(&state.storage, Some(org_id), user_id)
+            .await
+            .unwrap_or_default(),
+    };
     let summary = parameters
         .authorization_details
         .as_ref()
@@ -661,7 +667,7 @@ pub(super) async fn notify_user(state: &HekatekeyState, input: UserNoticeInput<'
     let notice = ApprovalNotice {
         approval_id,
         user_id,
-        email: user.email,
+        email,
         org_id,
         client_name: client.display_name(None),
         agent_name: agent.map(|a| a.name.clone()),

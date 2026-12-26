@@ -144,6 +144,19 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
             &[&[ViewIdentityProviders, ManageIdentityProviders]],
             &[&[ManageIdentityProviders]],
         ),
+        // LDAP directories; the handlers ask for a full administrator
+        // where one is added or changed.
+        "/components" | "/components/{id}" => either(&[READ_REALM], &[&[ManageRealm]]),
+        "/testLDAPConnection" => Need::Each(&[&[ManageRealm]]),
+        "/user-storage/{id}/name" | "/user-storage/{id}/status" => {
+            either(&[READ_USERS], &[&[ManageUsers]])
+        }
+        "/user-storage/{id}/sync"
+        | "/user-storage/{id}/remove-imported-users"
+        | "/user-storage/{id}/unlink-users"
+        | "/user-storage/{id}/confirm-removals"
+        | "/user-storage/{id}/members/{user}/release-name"
+        | "/user-storage/{id}/mappers/{mapper}/sync" => Need::Each(&[&[ManageUsers]]),
         // Everything of one user or group.
         _ if ["/users/{id}", "/groups/{id}", "/group-by-path/"]
             .iter()

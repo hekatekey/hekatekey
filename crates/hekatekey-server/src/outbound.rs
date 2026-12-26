@@ -14,6 +14,11 @@
 //! - **Chosen by the operator** ([`Outbound::operator_request`]): the
 //!   telemetry collector, the breached-password service. Any address.
 //!
+//! LDAP directories ([`Outbound::connect`], [`Outbound::connector`]) are
+//! chosen by an organization's administrators: the same address rule, always
+//! directly, since the proxies here are HTTP ones. Unencrypted only where
+//! [`OutboundConfig::allow_plaintext_ldap`] says so.
+//!
 //! The certificate is always checked against the host name (RFC 6125, by
 //! `rustls`/`webpki`), with the public Web PKI roots plus the operator's.
 //! The proxy variables of the environment are never read.
@@ -58,6 +63,9 @@ pub struct OutboundConfig {
     pub trusted_cas: Vec<CertificateDer<'static>>,
     pub private_hosts: PrivateHosts,
     pub proxies: ProxyMappings,
+    /// Whether a directory may be spoken to without TLS, sending its bind
+    /// credential and its users' passwords in the clear.
+    pub allow_plaintext_ldap: bool,
 }
 
 /// Which proxy serves which host: an ordered list, the first match wins,
@@ -299,6 +307,24 @@ fn host_of(url: &url::Url) -> Option<(String, Option<IpAddr>)> {
     })
 }
 
+fn tls_connector(
+    trusted_cas: &[CertificateDer<'static>],
+) -> Result<tokio_rustls::TlsConnector, String> {
+    let mut roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    for certificate in trusted_cas {
+        roots.add(certificate.clone()).map_err(|e| e.to_string())?;
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config).into())
+}
+
 /// See the module doc comment.
 pub struct Outbound {
     config: OutboundConfig,
@@ -310,6 +336,8 @@ pub struct Outbound {
     /// from `guarded`, whose resolver would refuse a proxy on the private
     /// network — or, told to let it pass, a client's URL naming it.
     proxied: Vec<(url::Url, reqwest::Client)>,
+    /// TLS for what is not HTTP: the same roots.
+    connector: tokio_rustls::TlsConnector,
 }
 
 impl Outbound {
@@ -353,8 +381,57 @@ impl Outbound {
             )?,
             direct: build(builder()?)?,
             proxied,
+            connector: tls_connector(&config.trusted_cas)?,
             config,
         })
+    }
+
+    pub fn allows_plaintext_ldap(&self) -> bool {
+        self.config.allow_plaintext_ldap
+    }
+
+    /// TLS over a connection of [`Self::connect`], with the public roots and
+    /// the operator's.
+    pub fn connector(&self) -> &tokio_rustls::TlsConnector {
+        &self.connector
+    }
+
+    /// A TCP connection to a host another party chose, by the same address
+    /// rule as [`Self::send`]: the name is resolved once, and refused when
+    /// any of its addresses is not permitted.
+    pub async fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<tokio::net::TcpStream, OutboundError> {
+        let connect = async {
+            let addrs = lookup(host).await.ok_or(OutboundError::Resolve)?;
+            if !addrs
+                .iter()
+                .all(|addr| self.config.private_hosts.permits(host, addr.ip()))
+            {
+                return Err(OutboundError::ForbiddenAddress);
+            }
+            // An address that does not answer leaves time for the next.
+            let each = timeout / u32::try_from(addrs.len()).unwrap_or(u32::MAX);
+            let mut error = OutboundError::Connect;
+            for addr in addrs {
+                let addr = SocketAddr::new(addr.ip(), port);
+                match tokio::time::timeout(each, tokio::net::TcpStream::connect(addr)).await {
+                    Ok(Ok(stream)) => {
+                        let _ = stream.set_nodelay(true);
+                        return Ok(stream);
+                    }
+                    Ok(Err(_)) => error = OutboundError::Connect,
+                    Err(_) => error = OutboundError::Timeout,
+                }
+            }
+            Err(error)
+        };
+        tokio::time::timeout(timeout, connect)
+            .await
+            .unwrap_or(Err(OutboundError::Timeout))
     }
 
     /// The certificate authorities trusted besides the public roots.
