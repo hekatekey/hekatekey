@@ -4,7 +4,7 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use hekatekey_core::Error;
-use mongodb::bson::{doc, Document};
+use mongodb::bson::{doc, Bson, Document};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -100,11 +100,33 @@ impl Unique<'_> {
         };
         let id = Uuid::parse_str(&owner)
             .map_err(|_| Error::Database(format!("the owner of a unique {}", self.kind)))?;
-        let found: Option<Document> = db.authorizing_read(collection, uuid(id)).await?;
-        match found {
-            Some(document) if has_it(&document)? => Ok(Some(document)),
-            _ => Ok(None),
+        read_owner(db, collection, uuid(id), has_it).await
+    }
+
+    /// As [`Self::find`], when the `_id` of the owner is a string.
+    pub(crate) async fn find_named(
+        &self,
+        db: &Db,
+        collection: &str,
+        has_it: impl FnOnce(&Document) -> Result<bool, Error>,
+    ) -> Result<Option<Document>, Error> {
+        match self.owner(db).await? {
+            Some(owner) => read_owner(db, collection, owner.into(), has_it).await,
+            None => Ok(None),
         }
+    }
+}
+
+async fn read_owner(
+    db: &Db,
+    collection: &str,
+    id: Bson,
+    has_it: impl FnOnce(&Document) -> Result<bool, Error>,
+) -> Result<Option<Document>, Error> {
+    let found: Option<Document> = db.authorizing_read(collection, id).await?;
+    match found {
+        Some(document) if has_it(&document)? => Ok(Some(document)),
+        _ => Ok(None),
     }
 }
 

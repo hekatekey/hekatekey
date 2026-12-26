@@ -40,6 +40,10 @@ async fn open() -> Option<(Stores, Guard)> {
         provisioner: Arc::new(MongoProvisioner::new(db())),
         mfa,
         mfa_challenges: Arc::new(MongoMfaChallengeStore::new(db())),
+        clients: Arc::new(MongoClientStore::new(db())),
+        oauth_clients: Arc::new(MongoOAuthClientStore::new(db())),
+        agents: Arc::new(MongoAgentStore::new(db())),
+        initial_access_tokens: Arc::new(MongoInitialAccessTokenStore::new(db())),
         ..hekatekey_postgres::storage(nowhere).into()
     };
     Some((stores, Guard(test)))
@@ -88,4 +92,9 @@ hekatekey_storage_contract::contract_tests! { open;
     provision::an_invitation_is_redeemed_once_by_a_new_user,
     provision::an_existing_user_joins_and_a_failed_join_keeps_the_invitation_open,
     provision::an_expired_invitation_cannot_be_redeemed,
+    clients::api_key_secret_rotation_and_revocation,
+    clients::oauth_clients_round_trip_and_deletion_removes_every_credential,
+    clients::abandoned_registrations_are_swept,
+    clients::initial_access_tokens_are_counted_atomically,
+    clients::agents_are_disabled_once_and_go_with_their_client,
 }

@@ -15,8 +15,9 @@ use mongodb::IndexModel;
 use crate::db::{db_error, Db};
 use crate::lease::{Lease, LEASES};
 use crate::store::{
-    AUDIT_EVENTS, CREDENTIALS, GROUPS, GROUP_MEMBERS, INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA,
-    MFA_CHALLENGES, ORGANIZATIONS, PASSWORD_RESETS, RATE_LIMITS, USERS,
+    AGENTS, AUDIT_EVENTS, CLIENTS, CREDENTIALS, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS,
+    INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_SECRETS,
+    ORGANIZATIONS, PASSWORD_RESETS, RATE_LIMITS, USERS,
 };
 use crate::tx::LOCKS;
 use crate::unique::UNIQUE;
@@ -111,6 +112,25 @@ const STEPS: &[Step] = &[
             index(MFA_CHALLENGES, &[("org_id", 1)]),
             index(MFA_CHALLENGES, &[("user_id", 1)]),
             index(MFA_CHALLENGES, &[(TTL, 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            CLIENTS,
+            OAUTH_CLIENTS,
+            OAUTH_CLIENT_SECRETS,
+            AGENTS,
+            INITIAL_ACCESS_TOKENS,
+        ],
+        indexes: &[
+            index(CLIENTS, &[("org_id", 1)]),
+            index(OAUTH_CLIENTS, &[("org_id", 1)]),
+            index(OAUTH_CLIENTS, &[("source", 1), ("idle_since", 1)]),
+            index(AGENTS, &[("agent_id", 1)]),
+            index(AGENTS, &[("org_id", 1)]),
+            index(AGENTS, &[("sponsor_user_id", 1)]),
+            index(INITIAL_ACCESS_TOKENS, &[("token_id", 1)]),
+            index(INITIAL_ACCESS_TOKENS, &[("org_id", 1)]),
         ],
     },
 ];
