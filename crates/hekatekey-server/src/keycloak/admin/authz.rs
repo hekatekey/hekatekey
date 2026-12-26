@@ -313,9 +313,9 @@ impl Server {
             .filter_map(|resource| resource.kind.clone())
             .collect();
         let mut known: HashSet<Uuid> = resources.iter().map(|resource| resource.id).collect();
-        for kind in kinds {
+        if !kinds.is_empty() {
             let query = ResourceQuery {
-                kind: Some(kind),
+                kinds: Some(kinds.into_iter().collect()),
                 owner: Some(Owner::Server),
                 ..ResourceQuery::default()
             };
@@ -427,6 +427,7 @@ async fn commit(state: &HekatekeyState, client_id: &str, draft: &Draft<'_>) -> K
         Applied::Done => Ok(()),
         Applied::Conflict => Err(KcError::conflict("The id or the name is already taken")),
         Applied::Stale => Err(KcError::conflict(CHANGED)),
+        Applied::InUse => Err(KcError::conflict("The policy is applied by another one")),
         Applied::Missing => Err(KcError::conflict(
             "Something this refers to was removed at the same time: read it again",
         )),
@@ -683,11 +684,14 @@ async fn filtered(
     filter: &ResourceFilter,
 ) -> KcResult<Vec<Resource>> {
     let given = |text: &Option<String>| text.clone().filter(|text| !text.trim().is_empty());
+    // No bound, or one that is too high: refused when there are that many.
+    let all = MAX_RESOURCES as i64 + 1;
+    let max = filter.max.unwrap_or(DEFAULT_MAX);
     let mut query = ResourceQuery {
         uri: given(&filter.uri),
         kind_like: given(&filter.kind),
         first: filter.first.unwrap_or(0),
-        max: Some(filter.max.unwrap_or(DEFAULT_MAX)),
+        max: Some(if (0..all).contains(&max) { max } else { all }),
         ..ResourceQuery::default()
     };
     if let Some(id) = given(&filter.id) {
@@ -720,18 +724,30 @@ async fn filtered(
             .collect();
         query.any_scope = Some(scopes);
     }
-    let found = server.find(state, &query).await?;
+    let bounded = |found: Vec<Resource>| {
+        if found.len() > MAX_RESOURCES {
+            return Err(KcError::bad_request(format!(
+                "More than {MAX_RESOURCES} resources: ask for fewer with first and max"
+            )));
+        }
+        Ok(found)
+    };
+    let found = bounded(server.find(state, &query).await?)?;
     let (Some(target), Some(true), true) = (&query.uri, filter.matching_uri, found.is_empty())
     else {
         return Ok(found);
     };
-    // Nothing has the URI itself: the resource whose pattern it matches.
-    let all = ResourceQuery {
-        owner: Some(Owner::Server),
+    // Nothing has the URI itself: the resource whose pattern it matches, of
+    // those the other filters ask for. Keycloak forgets these here.
+    let patterned = ResourceQuery {
+        owner: query.owner.or(Some(Owner::Server)),
         with_uris: true,
-        ..ResourceQuery::default()
+        uri: None,
+        first: 0,
+        max: Some(all),
+        ..query.clone()
     };
-    let candidates = server.find(state, &all).await?;
+    let candidates = bounded(server.find(state, &patterned).await?)?;
     let patterns = (candidates.iter()).flat_map(|r| r.uris.iter().map(String::as_str));
     let best = uri::best_match(patterns, target).map(str::to_string);
     Ok(best
@@ -1441,7 +1457,7 @@ async fn remove(
         return Err(KcError::not_found("Could not find policy"));
     }
     let mut draft = Draft::new(server.settings.clone(), Vec::new(), &server.directory);
-    draft.delete_policy(policy.id);
+    draft.delete_policy(policy.id).map_err(refused)?;
     commit(state, &server.client.client_id, &draft).await?;
     let space = if policy.kind.is_permission() {
         "permission"

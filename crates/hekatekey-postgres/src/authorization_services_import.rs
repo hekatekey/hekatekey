@@ -52,6 +52,7 @@ pub(crate) async fn import(
         Applied::Conflict => Ok(Some("an id is another resource server's already".into())),
         Applied::Missing => Ok(Some("it refers to something that does not exist".into())),
         Applied::Stale => Ok(Some("it was changed at the same time".into())),
+        Applied::InUse => Ok(Some("a policy it removes is applied by another".into())),
     }
 }
 

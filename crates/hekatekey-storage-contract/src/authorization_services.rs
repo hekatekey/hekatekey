@@ -344,14 +344,14 @@ pub async fn a_resource_server_reads_back_what_was_written(stores: &Authorizatio
         ),
         (
             ResourceQuery {
-                kind: text("urn:album"),
+                kinds: Some(vec!["urn:album".into(), "none".into()]),
                 ..all.clone()
             },
             vec![album.id],
         ),
         (
             ResourceQuery {
-                kind: text("urn"),
+                kinds: Some(vec!["urn".into()]),
                 ..all.clone()
             },
             vec![],
@@ -739,9 +739,19 @@ pub async fn a_change_is_made_to_what_was_read(stores: &AuthorizationServicesSto
 
     // What was deleted meanwhile does not come back.
     let seen = read(stores, &api).await.revision;
-    let gone = [Change::DeletePolicy(a.id)];
+    let settings = read(stores, &api).await;
+    let top = settings.policies.iter().find(|p| !p.policies.is_empty());
+    let top = top.unwrap().clone();
+    // What it applies stays as long as it does, and all of a change with it.
+    let below = [
+        Change::DeletePolicy(top.policies[0]),
+        Change::AddPolicy(aggregate("c")),
+    ];
+    assert_eq!(apply(stores, &api, &below).await, Applied::InUse);
+    assert_eq!(read(stores, &api).await, settings);
+    let gone = [Change::DeletePolicy(top.id)];
     assert_eq!(apply(stores, &api, &gone).await, Applied::Done);
-    let late = [Change::SetPolicy(a.clone())];
+    let late = [Change::SetPolicy(top.clone())];
     let late = store.apply(&api, seen, &late).await;
     assert_eq!(late.unwrap(), Applied::Stale);
     let settings = read(stores, &api).await;
@@ -751,9 +761,15 @@ pub async fn a_change_is_made_to_what_was_read(stores: &AuthorizationServicesSto
     let all = ResourceQuery::default();
     let found = store.resources(&api, &all).await.unwrap();
     assert_eq!(found.0, settings.revision);
-    let refused = [Change::SetPolicy(a)];
+    let refused = [Change::SetPolicy(top.clone())];
     assert_eq!(apply(stores, &api, &refused).await, Applied::Missing);
     assert_eq!(read(stores, &api).await, settings);
+
+    // A whole resource server goes with what its policies apply.
+    let again = [Change::AddPolicy(top)];
+    assert_eq!(apply(stores, &api, &again).await, Applied::Done);
+    assert!(store.disable(&api, None).await.unwrap());
+    assert_eq!(store.settings(&api).await.unwrap(), None);
 }
 
 /// A deletion waits for a change, or the change for it: neither fails.
@@ -766,7 +782,11 @@ pub async fn a_change_and_a_deletion_of_what_it_is_about_both_end(
         let api = server(stores, acme).await;
         let member = member(&stores.stores, acme).await;
         let who = naming("who", PolicyKind::User, Target::User(member));
-        let named = [Change::AddPolicy(who.clone())];
+        let above = Policy {
+            policies: vec![who.id],
+            ..policy("above", PolicyKind::Aggregate)
+        };
+        let named = [Change::AddPolicy(who.clone()), Change::AddPolicy(above)];
         assert_eq!(apply(stores, &api, &named).await, Applied::Done);
         let revision = read(stores, &api).await.revision;
         // What names the member first, and then the member.

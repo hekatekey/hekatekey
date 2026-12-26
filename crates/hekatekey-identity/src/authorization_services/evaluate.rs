@@ -380,7 +380,8 @@ impl<'a> Evaluator<'a> {
         for (question, asked) in questions.asked.iter().zip(asked) {
             self.budget.spend(1 + 2 * asked.len())?;
             let found = found(question, &asked);
-            let mut decision = self.decision(resource(question), asked, &found)?;
+            let named = named_scopes(questions, question).is_some();
+            let mut decision = self.decision(resource(question), named, asked, &found)?;
             decision.resource = question.resource;
             decisions.push(decision);
         }
@@ -475,16 +476,20 @@ impl<'a> Evaluator<'a> {
         Ok(asked)
     }
 
-    /// `found`: the permissions about it, the most direct first.
+    /// `named`: scopes were named, or no resource. `found`: the permissions
+    /// about it, the most direct first.
     fn decision(
         &self,
         resource: Option<&Resource>,
+        named: bool,
         asked: BTreeSet<Uuid>,
         found: &[&Found],
     ) -> Result<Decision, TooMuch> {
         let server = &self.settings.server;
-        let lacks_scopes = asked.is_empty() && resource.is_some_and(|r| !r.scopes.is_empty());
-        let nothing = resource.is_none() && asked.is_empty();
+        // Scopes were named, and the resource has none of them. A token
+        // request leaves it out (`AuthorizationTokenService.addPermission`);
+        // `policy/evaluate` in Keycloak decides about the resource alone.
+        let nothing = named && asked.is_empty();
         let whole = |asked: BTreeSet<Uuid>, permitted: bool| Decision {
             resource: None,
             permitted,
@@ -496,7 +501,7 @@ impl<'a> Evaluator<'a> {
             permissions: Vec::new(),
         };
         if server.enforcement == Enforcement::Disabled {
-            return Ok(whole(asked, !lacks_scopes && !nothing));
+            return Ok(whole(asked, !nothing));
         }
         if self.too_large {
             return Ok(whole(asked, false));
@@ -513,10 +518,8 @@ impl<'a> Evaluator<'a> {
         }
         if answers.is_empty() {
             let owner_decides = resource.is_some_and(|resource| resource.owner_managed_access);
-            let permitted = server.enforcement == Enforcement::Permissive
-                && !owner_decides
-                && !lacks_scopes
-                && !nothing;
+            let permitted =
+                server.enforcement == Enforcement::Permissive && !owner_decides && !nothing;
             return Ok(whole(asked, permitted));
         }
         let directly = resource.and_then(|resource| self.about.get(&resource.id));
@@ -525,9 +528,7 @@ impl<'a> Evaluator<'a> {
         Ok(Decision {
             resource: None,
             asked,
-            // Asking only for scopes a resource does not have is no grant of
-            // the resource.
-            permitted: granted.is_some() && !lacks_scopes,
+            permitted: granted.is_some() && !nothing,
             scopes: granted.unwrap_or_default(),
             permissions: answers.into_iter().map(|(_, answer)| answer).collect(),
         })
@@ -1394,7 +1395,229 @@ mod tests {
             user(100, ALICE),
             permission(200, PolicyKind::Resource, &[10], &[], &[100]),
         ]);
-        assert!(!ask(&settings, resource(10, &[21]), &[22]).permitted);
+        let mut settings = settings;
+        for enforcement in [
+            Enforcement::Enforcing,
+            Enforcement::Permissive,
+            Enforcement::Disabled,
+        ] {
+            settings.server.enforcement = enforcement;
+            for has in [&[21][..], &[]] {
+                assert!(!ask(&settings, resource(10, has), &[22]).permitted);
+                assert!(ask(&settings, resource(10, has), &[]).permitted);
+            }
+        }
+    }
+
+    /// What a permission is about, in the order they are found.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum About {
+        Resource,
+        Type,
+        /// The resource server's own resource of the same type.
+        Typed,
+        /// Its scopes, of any resource.
+        Scopes,
+    }
+
+    /// One permission as Keycloak's collector sees it.
+    #[derive(Clone, Copy, Debug)]
+    struct Case {
+        scope_based: bool,
+        about: About,
+        scopes: &'static [u128],
+        permits: bool,
+    }
+
+    /// `DecisionPermissionCollector.onComplete`, branch by branch, with
+    /// `Result.getEffect` as `DefaultPolicyEvaluator` and
+    /// `AbstractDecisionCollector.onDecision` leave it: `PERMIT` only after
+    /// `grantAndComplete`, which is never the case once a policy was found.
+    /// The strategy of the server is read in the other branch only.
+    fn keycloak(
+        server: &ResourceServer,
+        of_a_user: bool,
+        resource_scopes: &BTreeSet<Uuid>,
+        requested: &BTreeSet<Uuid>,
+        policies: &[Case],
+    ) -> Option<BTreeSet<Uuid>> {
+        let granted_at_once = server.enforcement == Enforcement::Disabled
+            || (policies.is_empty() && server.enforcement == Enforcement::Permissive);
+        if granted_at_once {
+            if requested.is_empty() && !resource_scopes.is_empty() {
+                return None;
+            }
+            return Some(requested.clone());
+        }
+        if policies.is_empty() {
+            // Not `verified`: `onComplete` is not called.
+            return None;
+        }
+        let mut granted_scopes = BTreeSet::new();
+        let mut denied_scopes = BTreeSet::new();
+        let mut resource_granted = false;
+        let mut any_deny = false;
+        for policy in policies {
+            let policy_scopes = scopes(policy.scopes);
+            let contains_resource = policy.about == About::Resource;
+            let no_policy_resources = matches!(policy.about, About::Type | About::Scopes);
+            if policy.permits {
+                if policy.scope_based {
+                    for scope in requested {
+                        if policy_scopes.contains(scope) {
+                            granted_scopes.insert(*scope);
+                            if !resource_scopes.contains(scope) {
+                                denied_scopes.remove(scope);
+                            }
+                        }
+                    }
+                } else {
+                    granted_scopes.extend(requested);
+                }
+                if !resource_granted {
+                    let granting_access_to_resource = !policy.scope_based || of_a_user;
+                    resource_granted = granting_access_to_resource && contains_resource;
+                }
+            } else {
+                if !policy.scope_based {
+                    if contains_resource || !resource_granted {
+                        denied_scopes.extend(requested);
+                    }
+                } else if contains_resource || no_policy_resources {
+                    denied_scopes.extend(policy_scopes);
+                }
+                any_deny = true;
+            }
+        }
+        if server.strategy == Strategy::Affirmative {
+            denied_scopes.retain(|scope| !granted_scopes.contains(scope));
+        }
+        granted_scopes.retain(|scope| !denied_scopes.contains(scope));
+        if !resource_granted && (granted_scopes.is_empty() && !requested.is_empty()) {
+            return None;
+        }
+        if any_deny && granted_scopes.is_empty() {
+            return None;
+        }
+        Some(granted_scopes)
+    }
+
+    #[test]
+    fn every_small_case_is_decided_as_in_keycloak() {
+        let mut cases = Vec::new();
+        for permits in [true, false] {
+            for about in [About::Resource, About::Type, About::Typed] {
+                cases.push(Case {
+                    scope_based: false,
+                    about,
+                    scopes: &[],
+                    permits,
+                });
+            }
+            for about in [About::Resource, About::Type, About::Typed, About::Scopes] {
+                for scopes in [&[21][..], &[22], &[21, 22]] {
+                    cases.push(Case {
+                        scope_based: true,
+                        about,
+                        scopes,
+                        permits,
+                    });
+                }
+            }
+        }
+        // None, one, or two of them.
+        let mut sets: Vec<Vec<Case>> = vec![Vec::new()];
+        sets.extend(cases.iter().map(|case| vec![*case]));
+        for one in &cases {
+            sets.extend(cases.iter().map(|other| vec![*one, *other]));
+        }
+        let mut compared = 0;
+        for policies in &sets {
+            let mut all = vec![user(100, ALICE), user(101, BOB)];
+            for (at, case) in policies.iter().enumerate() {
+                let kind = match case.scope_based {
+                    true => PolicyKind::Scope,
+                    false => PolicyKind::Resource,
+                };
+                let resources: &[u128] = match case.about {
+                    About::Resource => &[10],
+                    About::Typed => &[11],
+                    _ => &[],
+                };
+                let who = if case.permits { 100 } else { 101 };
+                let mut policy = permission(200 + at as u128, kind, resources, case.scopes, &[who]);
+                policy.resource_type = (case.about == About::Type).then(|| "album".into());
+                all.push(policy);
+            }
+            let mut settings = settings(all);
+            for of_a_user in [false, true] {
+                for has in [&[][..], &[21], &[21, 22]] {
+                    let resource = Resource {
+                        kind: Some("album".into()),
+                        owner: if of_a_user {
+                            Owner::User(BOB)
+                        } else {
+                            Owner::Server
+                        },
+                        ..resource(10, has)
+                    };
+                    for wanted in [&[][..], &[21], &[22], &[21, 22]] {
+                        let requested: BTreeSet<Uuid> = (scopes(has).into_iter())
+                            .filter(|id| wanted.is_empty() || scopes(wanted).contains(id))
+                            .collect();
+                        let mut found: Vec<Case> = (policies.iter())
+                            .filter(|case| match case.about {
+                                About::Resource | About::Type => true,
+                                About::Typed => of_a_user,
+                                About::Scopes => !scopes(case.scopes).is_disjoint(&requested),
+                            })
+                            .copied()
+                            .collect();
+                        found.sort_by_key(|case| case.about);
+                        let mut questions = about(vec![resource.clone()], wanted);
+                        questions.resources.push(Resource {
+                            id: Uuid::from_u128(11),
+                            kind: Some("album".into()),
+                            ..self::resource(11, &[])
+                        });
+                        for strategy in [
+                            Strategy::Unanimous,
+                            Strategy::Affirmative,
+                            Strategy::Consensus,
+                        ] {
+                            for enforcement in [
+                                Enforcement::Enforcing,
+                                Enforcement::Permissive,
+                                Enforcement::Disabled,
+                            ] {
+                                settings.server.strategy = strategy;
+                                settings.server.enforcement = enforcement;
+                                let mut expected = keycloak(
+                                    &settings.server,
+                                    of_a_user,
+                                    &scopes(has),
+                                    &requested,
+                                    &found,
+                                );
+                                // Never asked in a token request.
+                                if !wanted.is_empty() && requested.is_empty() {
+                                    expected = None;
+                                }
+                                let got = decide(&settings, &questions);
+                                assert_eq!(
+                                    got.permitted.then_some(got.scopes),
+                                    expected,
+                                    "{strategy:?} {enforcement:?} {found:?}, of a user: \
+                                     {of_a_user}, has {has:?}, wanted {wanted:?}"
+                                );
+                                compared += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(compared, sets.len() * 2 * 3 * 4 * 3 * 3);
     }
 
     #[test]

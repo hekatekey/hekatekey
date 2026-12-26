@@ -38,6 +38,9 @@ pub const MAX_POLICIES: usize = 5_000;
 /// How many things they name or link to at most, all together.
 pub const MAX_LINKS: usize = 100_000;
 
+/// How many scopes a resource server has at most. Keycloak has no limit.
+pub const MAX_SCOPES: usize = 10_000;
+
 /// How many levels of policies a permission applies at most, one applying
 /// the next.
 pub const MAX_DEPTH: usize = 32;
@@ -305,6 +308,7 @@ impl Settings {
         let policies = || self.policies.iter();
         let patterns = policies().filter(|policy| policy.kind == PolicyKind::Regex);
         for (count, most, what) in [
+            (self.scopes.len(), MAX_SCOPES, "scopes"),
             (policies().count(), MAX_POLICIES, "policies and permissions"),
             (
                 policies().map(links).sum(),
@@ -373,8 +377,8 @@ pub struct ResourceQuery {
     pub name: Option<String>,
     /// Part of the type, without case; `*` stands for anything.
     pub kind_like: Option<String>,
-    /// The whole type, as it is written.
-    pub kind: Option<String>,
+    /// One of these types, as they are written.
+    pub kinds: Option<Vec<String>>,
     /// One of the URIs, without case.
     pub uri: Option<String>,
     pub owner: Option<Owner>,
@@ -403,6 +407,7 @@ pub enum Change {
     DeleteResource(Uuid),
     AddPolicy(Policy),
     SetPolicy(Policy),
+    /// Not of one that another still applies ([`Applied::InUse`]).
     DeletePolicy(Uuid),
 }
 
@@ -418,6 +423,9 @@ pub enum Applied {
     Missing,
     /// Somebody else changed the resource server since it was read.
     Stale,
+    /// A policy to delete is applied by another one. Without it that one
+    /// could grant what it does not now.
+    InUse,
 }
 
 /// Why a client's metadata and its authorization services exclude each other.

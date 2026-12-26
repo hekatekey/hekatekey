@@ -474,6 +474,17 @@ async fn resources_and_scopes_are_kept_as_in_keycloak() {
         ("?uri=/album/7", vec![]),
         ("?uri=/album/7&matchingUri=true", vec!["Album"]),
         ("?uri=/other/7&matchingUri=true", vec![]),
+        // The other filters still hold.
+        (
+            "?uri=/album/7&matchingUri=true&name=lb&scope=view",
+            vec!["Album"],
+        ),
+        ("?uri=/album/7&matchingUri=true&name=song", vec![]),
+        ("?uri=/album/7&matchingUri=true&scope=none", vec![]),
+        ("?uri=/album/7&matchingUri=true&type=song", vec![]),
+        ("?uri=/album/7&matchingUri=true&owner=alice", vec![]),
+        ("?max=-1", vec!["Album", "Album"]),
+        ("?max=2147483647", vec!["Album", "Album"]),
         ("?_id=not-an-id", vec![]),
     ] {
         let found = acme.get(&format!("{resources}{query}")).await;
@@ -617,6 +628,17 @@ async fn an_evaluation_says_what_each_one_would_be_granted() {
         let (status, answer) = acme.evaluate(&server, book(user, scope)).await;
         assert_eq!(status, expected, "{user} {scope}: {answer}");
     }
+
+    // A scope that is there, and that the resource does not have; and
+    // nothing at all.
+    let scopes = format!("{server}/scope");
+    acme.add(&scopes, json!({ "name": "lend" })).await;
+    let (status, answer) = acme.evaluate(&server, book(&ana, "lend")).await;
+    assert_eq!(status, "DENY", "{answer}");
+    assert_eq!(result(&answer, "Book")["scopes"], json!([]));
+    let none = json!({ "userId": ana, "resources": [{ "type": "none" }] });
+    let (status, answer) = acme.evaluate(&server, none).await;
+    assert_eq!((status.as_str(), &answer["results"]), ("DENY", &json!([])));
 
     // Why, permission by permission.
     let (_, answer) = acme.evaluate(&server, book(&bob, "burn")).await;
@@ -840,11 +862,16 @@ async fn each_kind_of_policy_is_written_read_and_decides() {
                 assert_eq!(status, expected, "{kind} {body}: {answer}");
             }
         }
-        // Without its policy the permission grants nobody.
-        assert_eq!(
-            acme.delete(&format!("{policies}/{kind}/{id}")).await.status,
-            204
-        );
+        // What is applied stays: a permission without its denial could grant
+        // more. Without any policy it grants nobody.
+        let one = format!("{policies}/{kind}/{id}");
+        let kept = acme.delete(&one).await;
+        assert_eq!(kept.status, 409, "{}", kept.text);
+        assert!(kept.text.contains("[cellar]"), "{}", kept.text);
+        assert_eq!(acme.get(&one).await.status, 200);
+        let without = json!({ "name": "cellar", "resources": ["Cellar"], "policies": [] });
+        assert_eq!(acme.put(&cellar, without).await.status, 201);
+        assert_eq!(acme.delete(&one).await.status, 204);
         assert_eq!(
             acme.evaluate(&server, ask.clone()).await.0,
             "DENY",
@@ -1048,6 +1075,11 @@ async fn only_the_authorization_roles_open_it_and_changes_are_recorded() {
             writes
         );
         assert_eq!(who.post(&evaluate, json!({})).await.status, reads);
+    }
+    // Which clients there are is for those who see them.
+    for client in ["elsewhere", "nobody"] {
+        let about = json!({ "clientId": client });
+        assert_eq!(viewer.post(&evaluate, about).await.status, 403);
     }
     // Evaluating somebody takes seeing users.
     let about = json!({ "userId": ana });

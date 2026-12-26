@@ -27,6 +27,10 @@ const MAX_NAMED: usize = 1_000;
 /// How many scopes they can name, all together.
 const MAX_SCOPES: usize = 10_000;
 
+/// How many different sets of scopes can be asked for of whatever has them:
+/// each is a search of its own.
+const MAX_SEARCHES: usize = 100;
+
 /// How many attributes a context can have, and how many bytes in all.
 const MAX_ATTRIBUTES: usize = 100;
 const MAX_CONTEXT: usize = 64 * 1024;
@@ -174,14 +178,17 @@ async fn caller(
     let mut client = server.client.client_id.clone();
     if let Some(id) = given(&asked.client_id) {
         let named = server.directory.client(&id);
-        let named = named
-            .ok_or_else(|| KcError::bad_request(format!("Client [{id}] could not be found")))?;
-        if named.client_id != client && !admin.sees_clients() {
+        // The same for one there is not: whether there is, is for those who
+        // see clients.
+        let own = named.is_some_and(|named| named.client_id == client);
+        if !own && !admin.sees_clients() {
             return Err(KcError::new(
                 StatusCode::FORBIDDEN,
                 "You have no access to this client",
             ));
         }
+        let named = named
+            .ok_or_else(|| KcError::bad_request(format!("Client [{id}] could not be found")))?;
         client = named.client_id.clone();
     }
     let org_id = server.realm.org_id;
@@ -437,19 +444,37 @@ async fn questions(
             }
         }
     }
+    let kinds: BTreeSet<&str> = (wanted.iter())
+        .filter_map(|(name, _)| match name {
+            Named::Type(kind) => Some(*kind),
+            _ => None,
+        })
+        .collect();
+    if !kinds.is_empty() {
+        let query = ResourceQuery {
+            kinds: Some(kinds.iter().map(|kind| kind.to_string()).collect()),
+            ..ResourceQuery::default()
+        };
+        for resource in server.some(state, query, &mut left).await? {
+            let kind = resource.kind.as_deref().and_then(|kind| kinds.get(kind));
+            let place = keep(&mut questions.resources, resource.clone());
+            if let Some(kind) = kind {
+                found.entry(Named::Type(kind)).or_default().push(place);
+            }
+        }
+    }
+    let searches = wanted.iter().filter(|(n, _)| matches!(n, Named::Scopes(_)));
+    if searches.count() > MAX_SEARCHES {
+        return Err(KcError::bad_request(format!(
+            "resources: at most {MAX_SEARCHES} can be asked for by their scopes alone"
+        )));
+    }
     for (name, set) in &wanted {
-        let query = match name {
-            Named::Type(kind) => ResourceQuery {
-                kind: Some(kind.to_string()),
-                ..ResourceQuery::default()
-            },
-            Named::Scopes(set) => ResourceQuery {
+        if let Named::Scopes(set) = name {
+            let query = ResourceQuery {
                 any_scope: Some(questions.scopes[*set].iter().copied().collect()),
                 ..ResourceQuery::default()
-            },
-            _ => ResourceQuery::default(),
-        };
-        if query != ResourceQuery::default() && !found.contains_key(name) {
+            };
             let read = server.some(state, query, &mut left).await?;
             let read = read.into_iter();
             let read = read.map(|resource| keep(&mut questions.resources, resource));
@@ -492,9 +517,9 @@ async fn with_types(
         .filter_map(|resource| resource.kind.clone())
         .collect();
     let known: HashSet<Uuid> = questions.resources.iter().map(|r| r.id).collect();
-    for kind in kinds {
+    if !kinds.is_empty() {
         let query = ResourceQuery {
-            kind: Some(kind),
+            kinds: Some(kinds.into_iter().collect()),
             owner: Some(Owner::Server),
             ..ResourceQuery::default()
         };
@@ -710,7 +735,9 @@ fn answer(
         claims,
         authorization: Permissions { permissions },
     };
-    let all = status(decided.iter().all(|(_, decision)| decision.permitted));
+    // Nothing was decided: no grant, whatever Keycloak says there.
+    let all = !decided.is_empty() && decided.iter().all(|(_, decision)| decision.permitted);
+    let all = status(all);
     write!(
         out,
         "],\"entitlements\":false,\"status\":\"{all}\",\"rpt\":"

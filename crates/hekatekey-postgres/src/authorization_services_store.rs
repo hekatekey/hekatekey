@@ -126,10 +126,12 @@ CREATE INDEX IF NOT EXISTS hekatekey_authz_policy_resources_policy_idx
 CREATE INDEX IF NOT EXISTS hekatekey_authz_policy_resources_resource_idx
     ON hekatekey_authz_policy_resources (resource_id);
 
--- The policies a permission or an aggregated policy applies.
+-- The policies a permission or an aggregated policy applies. One that is
+-- applied stays: without its denial, what applies it could grant more. Looked
+-- at last, as a whole resource server goes with all of them.
 CREATE TABLE IF NOT EXISTS hekatekey_authz_policy_policies (
     policy_id   UUID NOT NULL REFERENCES hekatekey_authz_policies (policy_id) ON DELETE CASCADE,
-    applied_id  UUID NOT NULL REFERENCES hekatekey_authz_policies (policy_id) ON DELETE CASCADE,
+    applied_id  UUID NOT NULL REFERENCES hekatekey_authz_policies (policy_id) DEFERRABLE INITIALLY DEFERRED,
     PRIMARY KEY (policy_id, applied_id)
 );
 
@@ -571,8 +573,8 @@ pub(crate) async fn resources(
             .push_bind(name)
             .push(")");
     }
-    if let Some(kind) = &query.kind {
-        sql.push(" AND r.kind = ").push_bind(kind);
+    if let Some(kinds) = &query.kinds {
+        sql.push(" AND r.kind = ANY(").push_bind(kinds).push(")");
     }
     if let Some(uri) = &query.uri {
         sql.push(" AND EXISTS (SELECT 1 FROM unnest(r.uris) uri WHERE lower(uri) = lower(")
@@ -700,6 +702,14 @@ async fn changed(
         .bind(client_id)
         .execute(&mut *tx)
         .await?;
+    // Only one constraint waits until here: that of the policies applied.
+    match sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+        .execute(&mut *tx)
+        .await
+    {
+        Err(sqlx::Error::Database(e)) if e.is_foreign_key_violation() => return Ok(Applied::InUse),
+        done => done?,
+    };
     tx.commit().await?;
     Ok(Applied::Done)
 }
