@@ -48,8 +48,8 @@ use hekatekey_identity::keycloak_storage::{
 };
 use hekatekey_identity::oidc::{IdTokenClaims, ORGANIZATIONS};
 use hekatekey_identity::protocol_mapper::{
-    evaluate, Mapped, ProtocolMapper, SignIn, Subject, Target, TokenClient, APPLIED_SCOPES,
-    EXCHANGED,
+    evaluate, Mapped, ProtocolMapper, SignIn, Subject, Target, TokenClient, TokenRoles,
+    APPLIED_SCOPES, EXCHANGED,
 };
 use hekatekey_identity::role::Role;
 use hekatekey_identity::signing_key::SigningAlgorithm;
@@ -200,6 +200,19 @@ impl<'a> Scopes<'a> {
     }
 }
 
+/// The roles a token is made with, as in [`TokenRoles`] but before its
+/// client's scope bounds them.
+struct Held {
+    roles: RoleClaims,
+    only: Option<RoleClaims>,
+}
+
+impl From<RoleClaims> for Held {
+    fn from(roles: RoleClaims) -> Self {
+        Self { roles, only: None }
+    }
+}
+
 impl Source {
     pub(crate) async fn load(
         realm: &Realm,
@@ -250,18 +263,13 @@ impl Source {
         }
     }
 
-    /// Every role the live token `token` may have now: of one exchanged from
-    /// another, those it says.
-    fn held_by(
-        &self,
-        realm: &Realm,
-        token: &AccessTokenClaims,
-        allows_account: bool,
-    ) -> RoleClaims {
-        let held = self.held(realm, token.role, allows_account);
-        match token.extra.contains_key(EXCHANGED) {
-            true => held.common_with(&said_roles(&token.extra)),
-            false => held,
+    /// The roles of the live token `token` now: of one exchanged from another,
+    /// no more than it says.
+    fn held_by(&self, realm: &Realm, token: &AccessTokenClaims, allows_account: bool) -> Held {
+        let exchanged = token.extra.contains_key(EXCHANGED);
+        Held {
+            roles: self.held(realm, token.role, allows_account),
+            only: exchanged.then(|| said_roles(&token.extra)),
         }
     }
 
@@ -283,17 +291,16 @@ impl Source {
     }
 
     /// Run the mappers of the client and of the scopes that apply, for
-    /// `target` and at most so many bytes of claims. `held` are the roles the
-    /// token may have ([`Self::held`]).
+    /// `target` and at most so many bytes of claims.
     fn mapped(
         &self,
         (target, budget): (Target, usize),
         scopes: Scopes<'_>,
         sign_in: &SignIn,
-        held: &RoleClaims,
+        held: &Held,
     ) -> Mapped {
         let configuration = &self.configuration;
-        let applied = self.applied(scopes, held);
+        let applied = self.applied(scopes, &held.roles);
         let mappers: Vec<ProtocolMapper> = applied
             .iter()
             .flat_map(|scope| &scope.mappers)
@@ -305,14 +312,18 @@ impl Source {
             allowed_origins: allowed_origins(configuration),
             known_audiences: configuration.known_audiences.clone(),
         };
-        let roles = configuration.roles_in_scope(&applied, held.clone());
+        let roles = configuration.roles_in_scope(&applied, held.roles.clone());
+        let roles = TokenRoles {
+            held: &roles,
+            only: held.only.as_ref(),
+        };
         evaluate(
             &mappers,
             target,
             &client,
             &self.subject,
             sign_in,
-            &roles,
+            roles,
             budget,
         )
     }
@@ -357,9 +368,8 @@ pub(crate) async fn enrich_access_token(
         amr: claims.amr.take(),
         ..context.sign_in
     };
-    let mut held = source.held(realm, claims.role, allows_account);
-    if let Some(roles) = &context.roles {
-        held = held.common_with(roles);
+    let held = source.held(realm, claims.role, allows_account);
+    if context.roles.is_some() {
         claims.extra.insert(EXCHANGED.into(), json!(true));
     }
     // The one it is exchanged from may have been of a client with other
@@ -413,7 +423,10 @@ pub(crate) async fn enrich_access_token(
         (Target::Access, claim_budget(alg, claims)?),
         scopes,
         &sign_in,
-        &held,
+        &Held {
+            roles: held,
+            only: context.roles,
+        },
     );
     // A token asked for one resource, or handed to another party, is for
     // that alone.
@@ -574,7 +587,7 @@ impl ClientScopes {
             issued: None,
         };
         let target = (Target::Access, usize::MAX);
-        let mapped = source.mapped(target, asked, &SignIn::default(), &held);
+        let mapped = source.mapped(target, asked, &SignIn::default(), &held.clone().into());
         let (said, unsaid): (Vec<&TokenScope>, Vec<&TokenScope>) = applied
             .into_iter()
             .partition(|scope| scope.in_token_scope() && !scope.api);
@@ -689,7 +702,7 @@ pub(crate) fn enrich_id_token(
     sign_in.acr = claims.acr.clone();
     sign_in.amr = claims.amr.clone();
     let budget = claim_budget(alg, claims)?;
-    let held = source.held(realm, role, false);
+    let held = source.held(realm, role, false).into();
     let mapped = source.mapped((Target::Id, budget), scopes, &sign_in, &held);
     let kept = |name: &str| mapped.claims.contains_key(name) || asked(name);
     if !kept("auth_time") {

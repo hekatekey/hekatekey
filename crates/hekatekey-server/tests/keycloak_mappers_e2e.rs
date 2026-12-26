@@ -2279,8 +2279,10 @@ async fn an_exchange_never_adds_a_role() {
     let narrow = api
         .web(
             "narrow",
-            json!({ "fullScopeAllowed": false,
- "attributes": { "standard.token.exchange.enabled": "true" } }),
+            json!({
+                "fullScopeAllowed": false,
+                "attributes": { "standard.token.exchange.enabled": "true" }
+            }),
         )
         .await;
 
@@ -2335,9 +2337,14 @@ async fn an_exchange_never_adds_a_role() {
         }
     }
 
-    // Nor does its own client widening since then give it one.
+    // Nor does its own client, wider since then and with a hardcoded role.
     let seen = sign_in(&app, "narrow", "openid").await;
-    let widened = json!({ "fullScopeAllowed": true });
+    let boss = mapper(
+        "boss",
+        "oidc-hardcoded-role-mapper",
+        json!({ "role": "boss" }),
+    );
+    let widened = json!({ "fullScopeAllowed": true, "protocolMappers": [boss] });
     let widened = api.put(&format!("/clients/{narrow}"), widened).await;
     assert_eq!(widened.status, 204, "{}", widened.text);
     let form = [
@@ -2351,5 +2358,11 @@ async fn an_exchange_never_adds_a_role() {
     let claims = verify_with_jwks(&app, raw).await;
     assert!(claims.get("realm_access").is_none(), "{claims}");
     assert!(claims.get("role").is_none(), "{claims}");
+    let now = sign_in(&app, "narrow", "openid").await;
+    let held = strings(&now.access["realm_access"]["roles"]);
+    assert!(
+        held.contains(&"boss") && held.contains(&"auditor"),
+        "{held:?}"
+    );
     db.cleanup().await;
 }

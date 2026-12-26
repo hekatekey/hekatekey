@@ -701,8 +701,24 @@ pub fn client_audiences(mappers: &[ProtocolMapper]) -> Vec<String> {
         .collect()
 }
 
-/// Run `mappers` for `target`. `roles` are the ones the token may carry;
-/// hardcoded and renamed roles change them for this token only. What is
+/// The roles a token is made with.
+#[derive(Clone, Copy, Debug)]
+pub struct TokenRoles<'a> {
+    /// Those its subject has and its client may see.
+    pub held: &'a RoleClaims,
+    /// For a token exchanged from another, those of that one: whatever its
+    /// mappers do, it has no other.
+    pub only: Option<&'a RoleClaims>,
+}
+
+impl<'a> From<&'a RoleClaims> for TokenRoles<'a> {
+    fn from(held: &'a RoleClaims) -> Self {
+        Self { held, only: None }
+    }
+}
+
+/// Run `mappers` for `target` with `roles`; hardcoded and renamed roles
+/// change them for this token only. What is
 /// written takes at most `budget` bytes: a claim that does not fit is left
 /// out, and so is what a mapper past the limits of [`validate`] says.
 pub fn evaluate(
@@ -711,7 +727,7 @@ pub fn evaluate(
     client: &TokenClient,
     subject: &Subject,
     sign_in: &SignIn,
-    roles: &RoleClaims,
+    roles: TokenRoles<'_>,
     budget: usize,
 ) -> Mapped {
     let mut ordered: Vec<(Kind, &ProtocolMapper)> = mappers
@@ -731,19 +747,24 @@ pub fn evaluate(
         client,
         subject,
         sign_in,
-        roles: roles.clone(),
+        roles: roles.held.clone(),
         out: Mapped::default(),
         budget,
     };
-    for (kind, mapper) in ordered {
+    // Always: the role mappers after them decide what is written.
+    for (kind, mapper) in &ordered {
         match kind {
-            // Always: the role mappers after them decide what is written.
             Kind::HardcodedRole => run.hardcoded_role(mapper),
             Kind::RoleName => run.rename_role(mapper),
-            _ if applies(kind, target) && mapper.included(kind, target) => {
-                run.apply(kind, mapper);
-            }
             _ => {}
+        }
+    }
+    if let Some(only) = roles.only {
+        run.roles = run.roles.common_with(only);
+    }
+    for (kind, mapper) in ordered {
+        if applies(kind, target) && mapper.included(kind, target) {
+            run.apply(kind, mapper);
         }
     }
     run.out
@@ -1531,7 +1552,7 @@ mod tests {
                 &TokenClient::default(),
                 subject,
                 &SignIn::default(),
-                &RoleClaims::default(),
+                (&RoleClaims::default()).into(),
                 usize::MAX,
             )
             .claims,
@@ -1557,7 +1578,7 @@ mod tests {
             &client,
             &Subject::default(),
             &SignIn::default(),
-            &roles,
+            (&roles).into(),
             usize::MAX,
         )
     }
@@ -1614,7 +1635,7 @@ mod tests {
             &TokenClient::default(),
             &subject,
             &SignIn::default(),
-            &RoleClaims::default(),
+            (&RoleClaims::default()).into(),
             1200,
         );
         assert_eq!(mapped.claims.len(), 2);
@@ -1957,7 +1978,7 @@ mod tests {
             &TokenClient::default(),
             &Subject::default(),
             &sign_in,
-            &RoleClaims::default(),
+            (&RoleClaims::default()).into(),
             usize::MAX,
         );
         assert_eq!(
