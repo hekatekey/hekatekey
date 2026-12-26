@@ -2,8 +2,9 @@
 
 Baseline: Keycloak **26.8.4** (tag `26.8.4`, source read at that tag; `KC:` paths
 below are relative to the Keycloak repository root) and Hekatekey at branch
-`audit/2026-12-24`; the brokering, SAML and passkey rows at `main` `de89531`
-(2026-12-25). Hekatekey paths are relative to this repository.
+`audit/2026-12-24`; the token claim, account, required action, brokering, SAML
+and passkey rows, and §13, at `main` `db1cbd4` (2026-12-25). Hekatekey paths
+are relative to this repository.
 
 Evidence was gathered by reading both code bases and by running, against a
 scratch PostgreSQL server, the end-to-end suites `keycloak_oidc_e2e` (2),
@@ -32,7 +33,7 @@ in `WS-KC/mod.rs:22-38` and `RENAMED` (`WS-KC/mod.rs:97-117`).
 
 | Endpoint | Keycloak | Hekatekey status | Evidence | Pri | Effort |
 |---|---|---|---|---|---|
-| `GET /realms/{realm}` (public info: `realm`, `public_key`, `token-service`, `account-service`) | `KC:services/src/main/java/org/keycloak/services/resources/PublicRealmResource.java` | `implemented` (`public_key` only for an RSA key; ML-DSA default yields no `MII…`) | `WS-KC/oidc.rs:526`; test `keycloak_oidc_e2e::a_keycloak_client_signs_in_refreshes_introspects_and_logs_out` | P1 | — |
+| `GET /realms/{realm}` (public info: `realm`, `public_key`, `token-service`, `account-service`) | `KC:services/src/main/java/org/keycloak/services/resources/PublicRealmResource.java` | `implemented` (`public_key` is the deployment's RS256 key, which verifies access tokens only when `tokens.signingAlgorithm` is `RS256`) | `WS-KC/oidc.rs:526`; test `keycloak_oidc_e2e::a_keycloak_client_signs_in_refreshes_introspects_and_logs_out` | P1 | — |
 | `/.well-known/openid-configuration` | `KC-OIDC/OIDCWellKnownProvider.java:130-235` | `implemented` (content differs, see §2) | `WS-KC/mod.rs:27`; `crates/hekatekey-server/src/oauth/discovery.rs:193` | P0 | — |
 | `/.well-known/oauth-authorization-server` | `KC:services/.../protocol/oidc/OIDCWellKnownProvider.java` (also served as RFC 8414) | `implemented` | `WS-KC/mod.rs:28` | P1 | — |
 | `/.well-known/uma2-configuration` | `KC:services/src/main/java/org/keycloak/authorization/config/UmaWellKnownProviderFactory.java` | `missing` | no route | P2 | S (with UMA) |
@@ -221,10 +222,10 @@ Router: `WS-KC/admin/mod.rs:75-262`. Keycloak root: `KC-ADM/RealmAdminResource.j
 
 | Feature | Keycloak | Hekatekey status | Evidence | Pri | Effort |
 |---|---|---|---|---|---|
-| Account REST API (`/account/`, `sessions`, `credentials`, `applications`, `linked-accounts`, `groups`, `organizations`, `supportedLocales`) | `KC:services/src/main/java/org/keycloak/services/resources/account/AccountRestService.java:134-571` | `partial`: `GET`/`POST /` (UserRepresentation with `userProfileMetadata`; Keycloak's default-profile validation and `ErrorRepresentation`), `GET /credentials` (`password`, `otp` containers), `GET /sessions`, `GET /sessions/devices`, `DELETE /sessions[?current=true]`, `DELETE /sessions/{id}`, `GET /applications` (consented clients by Keycloak `clientId`), `GET /linked-accounts` (`[]`). Missing: `groups`, `organizations`, `supportedLocales`, `applications/{clientId}/consent`, `resources`, credential removal. Differences: the `account` audience and `manage-account`/`view-profile` roles are not checked (realm tokens do not carry the audience yet); sessions list no `clients` | `WS-KC/account.rs`; test `keycloak_account_e2e::the_account_api_reads_and_updates_the_signed_in_user` | P1 | M (rest) |
+| Account REST API (`/account/`, `sessions`, `credentials`, `applications`, `linked-accounts`, `groups`, `organizations`, `supportedLocales`) | `KC:services/src/main/java/org/keycloak/services/resources/account/AccountRestService.java:134-571` | `partial`: `GET`/`POST /` (UserRepresentation with `userProfileMetadata`; Keycloak's default-profile validation and `ErrorRepresentation`), `GET /credentials` (`password`, `otp`, `webauthn` containers), `GET /sessions`, `GET /sessions/devices`, `DELETE /sessions[?current=true]`, `DELETE /sessions/{id}`, `GET /applications` (consented clients by Keycloak `clientId`), `GET /linked-accounts` (`[]`). Missing: `groups`, `organizations`, `supportedLocales`, `applications/{clientId}/consent`, `resources`, credential removal. The token must be for the `account` audience and carry `manage-account` (or, to read the profile, `view-profile`). Difference: sessions list no `clients` | `WS-KC/account.rs`; test `keycloak_account_e2e::the_account_api_reads_and_updates_the_signed_in_user` | P1 | M (rest) |
 | Account console (UI) | `AccountConsole.java` | `different` (Hekatekey account pages) | `crates/hekatekey-server/src/ui` | P2 | — |
 | Login themes (FreeMarker `login`, `account`, `email`, `admin`) | Server Developer Guide, Themes | `different`: Hekatekey UI contract + CSS theme (`docs/ui-customization.md`) | `crates/hekatekey-server/src/ui/render.rs` | P1 (branded Keycloak themes need porting) | — |
-| Required actions (`VERIFY_EMAIL`, `UPDATE_PASSWORD`, `CONFIGURE_TOTP`, `UPDATE_PROFILE`, `TERMS_AND_CONDITIONS`, `webauthn-register`, `delete_account`) | Server Admin Guide, Required actions | `partial`: as application-initiated actions (`kc_action`), on `/login/action`: `UPDATE_PASSWORD` (`password-new`/`password-confirm`, sign out other sessions), `UPDATE_PROFILE`, `CONFIGURE_TOTP` (one authenticator per account: `error` when one exists), `TERMS_AND_CONDITIONS` (`terms_and_conditions` attribute; decline → `access_denied`), `delete_account` (leaves the realm; info page; an owner is refused); `VERIFY_EMAIL` succeeds for a verified address, `error` otherwise (no verification mail yet). Missing: required actions stored on the user (Admin `requiredActions`, enforced at login), per-realm enable/disable, `webauthn-register` | `crates/hekatekey-server/src/ui/required_action.rs`, `templates/required_action.html`; `WS-KC/admin/users.rs` (`execute-actions-email`) | P1 | M (stored actions) |
+| Required actions (`VERIFY_EMAIL`, `UPDATE_PASSWORD`, `CONFIGURE_TOTP`, `UPDATE_PROFILE`, `TERMS_AND_CONDITIONS`, `webauthn-register`, `delete_account`) | Server Admin Guide, Required actions | `partial`: as application-initiated actions (`kc_action`), on `/login/action`: `UPDATE_PASSWORD` (`password-new`/`password-confirm`, sign out other sessions), `UPDATE_PROFILE`, `CONFIGURE_TOTP` (one authenticator per account: `error` when one exists), `TERMS_AND_CONDITIONS` (`terms_and_conditions` attribute; decline → `access_denied`), `delete_account` (leaves the realm; info page; an owner is refused); `webauthn-register` (adds a passkey); `VERIFY_EMAIL` succeeds for a verified address, `error` otherwise (no verification mail yet). Missing: required actions stored on the user (Admin `requiredActions`, enforced at login), per-realm enable/disable | `crates/hekatekey-server/src/ui/required_action.rs`, `templates/required_action.html`; `WS-KC/admin/users.rs` (`execute-actions-email`) | P1 | M (stored actions) |
 | Identity brokering (OIDC, SAML, social: Google, GitHub, Microsoft, …), first-broker-login, account linking | `KC:services/src/main/java/org/keycloak/broker` | `partial`: OpenID Connect, Google, GitHub, Microsoft and SAML 2.0 sign-in, just-in-time provisioning and linking of members; first-broker-login flow, user-driven account linking, mappers and stored provider tokens `missing` | `crates/hekatekey-server/src/broker`, `src/saml/sp_routes.rs`; `oidc_broker_e2e`, `saml2_e2e` | P1 | L |
 | User federation (LDAP/AD, Kerberos), user storage SPI | `KC:federation/ldap` | `missing`; SCIM 2.0 inbound provisioning is offered instead | `crates/hekatekey-server/src/scim`; `scim_*_e2e` | P1 | XL |
 | SAML 2.0 IdP | `KC:services/src/main/java/org/keycloak/protocol/saml` | `partial`: signed responses and assertions, request signature checks, metadata, single logout, sign-in on the hosted pages (`ForceAuthn`, `IsPassive`); no encryption or IdP-initiated sign-on | `crates/hekatekey-server/src/saml/idp_routes.rs`; `saml2_e2e` | P1 | L |
@@ -310,10 +311,9 @@ Router: `WS-KC/admin/mod.rs:75-262`. Keycloak root: `KC-ADM/RealmAdminResource.j
 - Default signing is **ML-DSA-65** (`kty: AKP`). Keycloak client libraries that
   pick the first JWKS key or only understand RSA/EC (older keycloak-js
   `public_key` use, keycloak-connect, `python-jose`) fail to verify tokens
-  unless the realm is configured for RS256/ES256 tokens. Treat as **P0 for
-  compatibility**: document a per-realm "Keycloak-compatible classical
-  signing" switch or make `GET /realms/{r}` `public_key` and JWKS order
-  follow the realm's configured algorithm.
+  unless the deployment signs with RS256/ES256. Treat as **P0 for
+  compatibility**: `tokens.signingAlgorithm` (`RS256`, `ES256`, `PS256`)
+  switches the whole deployment; a per-realm switch is open.
 - OAuth 2.1: no implicit, no password grant, no `plain` PKCE, no wildcard
   redirect URIs.
 - Login is a fixed password + TOTP flow with Hekatekey's UI contract; no
@@ -340,28 +340,29 @@ Ranked by how many Keycloak-written applications break.
 
 | # | Gap | Pri | Section |
 |---|---|---|---|
-| 1 | `azp` and `aud` carry `wsc_…`, not the Keycloak `clientId` | P0 | §5 |
-| 2 | `preferred_username` is always the email, not the Keycloak username | P0 | §5 |
+| 1 | ~~`azp` and `aud` carry `wsc_…`, not the Keycloak `clientId`~~ closed by package A | P0 | §5 |
+| 2 | ~~`preferred_username` is always the email, not the Keycloak username~~ closed by package A; signing in by username is open | P0 | §5, §9 |
 | 3 | ~~`response_mode=fragment` missing (keycloak-js default)~~ closed by package B | P0 | §2 |
 | 4 | ~~`login-status-iframe.html` (+`/init`) not routed (keycloak-js default `checkLoginIframe`)~~ closed by package B | P0 | §1 |
-| 5 | ML-DSA default breaks RSA-only Keycloak libraries; no per-realm classical switch, `public_key` absent | P0 | §11 |
-| 6 | Imported users get a new `sub` (Keycloak user UUID not preserved) | P0 | §5, §9 |
+| 5 | ML-DSA default breaks RSA-only Keycloak libraries; `tokens.signingAlgorithm` switches the whole deployment, not one realm | P0 | §11 |
+| 6 | ~~Imported users get a new `sub` (Keycloak user UUID not preserved)~~ closed by package A | P0 | §5, §9 |
 | 7 | Password grant for realm clients (opt-in per client) | P0 | §3 |
 | 8 | ~~Realm representation only partly mapped~~ closed: round trip (package D) | P0 | §7 |
-| 9 | `allowed-origins` and `groups` claims | P1 | §5 |
+| 9 | ~~`allowed-origins` and `groups` claims~~ closed by package A | P1 | §5 |
 | 10 | Client scopes + default/optional scopes: Admin API done (package D); token side open (E) | P1 | §6, §7 |
 | 11 | Protocol mappers (attribute, hardcoded, audience, group) + Admin API | P1 | §6, §7 |
-| 12 | Account REST API under the realm | P1 | §8 |
-| 13 | `kc_action` application-initiated actions + required-action set | P1 | §4, §8 |
+| 12 | Account REST API under the realm: profile, credentials, sessions and applications done (package G); `groups`, `organizations`, consent and credential removal open | P1 | §8 |
+| 13 | `kc_action` application-initiated actions done (package G); required actions stored on the user and enforced at sign-in, and verification mail, open | P1 | §4, §8 |
 | 14 | ~~Realm sessions/logout-all/attack-detection/keys Admin endpoints~~ closed (package D); `client-session-stats`, key `publicKey` open | P1 | §7 |
 | 15 | ~~Events / admin-events API over the audit log~~ closed (package D) | P1 | §7, §8 |
 | 16 | User credentials Admin API (list, delete) and `users/profile` (stored, not enforced) done (package D); credential labels/order and profile enforcement open | P1 | §7 |
 | 17 | ~~`clients-registrations/openid-connect` alias; `registrations` endpoint; `prompt=create`~~ closed by package B (a realm sign-up page and the `default` registration provider stay open) | P1 | §1, §4 |
 | 18 | Offline tokens (`typ: Offline`, lifetimes, listing) | P1 | §3 |
-| 19 | Identity brokering, `kc_idp_hint` and SAML 2.0 done; mappers, first-broker-login flow and a full SAML identity provider open | P1 | §1, §7, §8 |
-| 20 | Passkeys on the hosted sign-in page; partial import REST endpoint; LDAP federation; UMA | P1 | §7, §8 |
+| 19 | Identity brokering, `kc_idp_hint`, SAML 2.0 and SAML sign-in on the hosted pages done; mappers, first-broker-login flow, SAML providers in the Admin API, SAML encryption and IdP-initiated sign-on open | P1 | §1, §7, §8 |
+| 20 | Passkeys done through the API and `webauthn-register`, open on the hosted sign-in page; partial import REST endpoint; LDAP federation; UMA | P1 | §7, §8 |
 
-Suggested parallel packages (disjoint file ownership):
+Packages B, D and G are merged, and A except `typ: Offline` (gap 18). Suggested parallel
+packages (disjoint file ownership):
 
 | Package | Gaps | Files owned |
 |---|---|---|
