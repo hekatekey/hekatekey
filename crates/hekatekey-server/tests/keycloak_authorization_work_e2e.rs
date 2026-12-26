@@ -42,21 +42,21 @@ async fn work_on_a_resource_server_waits_for_a_place() {
     assert_eq!(evaluate().await.status, 200);
 
     let held = hold_authorization_work().await;
-    let mut work = Box::pin(async {
-        tokio::join!(
-            evaluate(),
-            send(
-                Method::POST,
-                "/import",
-                json!({ "scopes": [{ "name": "lend" }] })
-            ),
-            get("/settings"),
-            get("/resource"),
-            get("/permission"),
-        )
-    });
-    let early = tokio::time::timeout(Duration::from_secs(2), &mut work).await;
-    assert!(early.is_err(), "answered without a place");
+    let lend = json!({ "scopes": [{ "name": "lend" }] });
+    let mut evaluated = Box::pin(evaluate());
+    let mut imported = Box::pin(send(Method::POST, "/import", lend));
+    let mut exported = Box::pin(get("/settings"));
+    let mut resources = Box::pin(get("/resource"));
+    let mut permissions = Box::pin(get("/permission"));
+    let early = tokio::select! {
+        _ = &mut evaluated => "an evaluation",
+        _ = &mut imported => "an import",
+        _ = &mut exported => "an export",
+        _ = &mut resources => "a list of resources",
+        _ = &mut permissions => "a list of permissions",
+        () = tokio::time::sleep(Duration::from_secs(2)) => "",
+    };
+    assert_eq!(early, "", "answered without a place");
     // What is not such work is answered.
     let scopes = get("/scope").await;
     assert_eq!(scopes.body.as_array().unwrap().len(), 1, "{}", scopes.text);
@@ -64,7 +64,8 @@ async fn work_on_a_resource_server_waits_for_a_place() {
     let gone = "DELETE FROM hekatekey_authz_resources WHERE name = 'Book'";
     world.sql(gone).await;
     drop(held);
-    let (evaluated, imported, exported, resources, permissions) = work.await;
+    let (evaluated, imported, exported, resources, permissions) =
+        tokio::join!(evaluated, imported, exported, resources, permissions);
     assert_eq!(evaluated.status, 400, "{}", evaluated.text);
     assert!(evaluated.text.contains("[Book] could not be found"));
     assert_eq!(imported.status, 204, "{}", imported.text);
