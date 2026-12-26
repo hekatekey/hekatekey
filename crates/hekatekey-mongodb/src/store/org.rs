@@ -1,0 +1,605 @@
+//! Organizations, accounts and memberships.
+//!
+//! Every write to a membership, a group or a member of a group goes through
+//! [`authorization_changed`]. It writes to the organization, so these writes
+//! happen one after the other, and none can add something to an organization
+//! that is being deleted.
+
+use async_trait::async_trait;
+use futures_util::TryStreamExt;
+use hekatekey_core::Error;
+use hekatekey_identity::org_store::{
+    check_email, one_organization_only, validate_timezone, Membership, Organization,
+    OrganizationStore, User,
+};
+use hekatekey_identity::role::{normalize_role, MemberStatus, Role};
+use hekatekey_identity::scim::precis::user_name_key;
+use mongodb::bson::{doc, Document};
+use mongodb::options::ReturnDocument;
+use uuid::Uuid;
+
+use super::{of_one_moment, GROUP_MEMBERS, MEMBERSHIPS, ORGANIZATIONS, USERS};
+use crate::db::{db_error, micros, Db};
+use crate::transaction;
+use crate::tx::{Tx, TxError};
+use crate::unique::{hashed, Unique};
+use crate::value::{now, uuid, uuids, Fields};
+use crate::work::{Job, Pending};
+
+#[derive(Clone, Debug)]
+pub struct MongoOrganizationStore {
+    db: Db,
+}
+
+fn organization_from(document: &Document) -> Result<Organization, Error> {
+    Ok(Organization {
+        org_id: document.uuid("_id")?,
+        name: document.text("name")?,
+        timezone: document.text("timezone")?,
+        created_at: document.at("created_at")?,
+    })
+}
+
+fn user_from(document: &Document) -> Result<User, Error> {
+    Ok(User {
+        user_id: document.uuid("_id")?,
+        email: document.opt_text("email")?,
+        display_name: document.opt_text("display_name")?,
+        created_at: document.at("created_at")?,
+    })
+}
+
+fn membership_from(document: &Document) -> Result<Membership, Error> {
+    let status = match document.text("status")?.as_str() {
+        "pending" => MemberStatus::Pending,
+        "active" => MemberStatus::Active,
+        other => {
+            return Err(Error::Internal(format!(
+                "membership: unrecognized status {other:?}"
+            )))
+        }
+    };
+    Ok(Membership {
+        org_id: document.uuid("org_id")?,
+        user_id: document.uuid("user_id")?,
+        role: normalize_role(&document.text("role")?),
+        status,
+        invited_at: document.at("invited_at")?,
+        joined_at: document.opt_at("joined_at")?,
+    })
+}
+
+fn member_id(org_id: Uuid, user_id: Uuid) -> String {
+    format!("{org_id}:{user_id}")
+}
+
+fn no_org(org_id: Uuid) -> Error {
+    Error::not_found("Organization", org_id.to_string())
+}
+
+fn no_user(user_id: Uuid) -> Error {
+    Error::not_found("User", user_id.to_string())
+}
+
+fn no_member(org_id: Uuid, user_id: Uuid) -> Error {
+    Error::not_found("Membership", format!("{org_id}/{user_id}"))
+}
+
+/// How emails are compared.
+fn normalized(email: &str) -> String {
+    email.to_lowercase()
+}
+
+fn email_value<'a>(normalized: &'a [&'a str]) -> Unique<'a> {
+    Unique {
+        kind: "email",
+        value: normalized,
+    }
+}
+
+/// The name of a member in an organization, by its [`user_name_key`].
+fn user_name_value<'a>(org_and_key: &'a [&'a str]) -> Unique<'a> {
+    Unique {
+        kind: "user_name",
+        value: org_and_key,
+    }
+}
+
+/// Conflict with every transaction that takes the same string, as an email or
+/// as a user name, in any organization: one may not be the other's.
+async fn lock_login(tx: &mut Tx, login: &str) -> Result<(), TxError> {
+    match user_name_key(login) {
+        Some(key) => tx.lock(&format!("login:{}", hashed(&[&key]))).await,
+        // It cannot be a user name.
+        None => Ok(()),
+    }
+}
+
+/// Mark that who may do what in the organization changes, and conflict with
+/// every other such change. Fails when there is no such organization.
+pub(crate) async fn authorization_changed(tx: &mut Tx, org_id: Uuid) -> Result<(), TxError> {
+    let changed = doc! { "$set": { "authz_rev": uuid(Uuid::new_v4()) } };
+    if tx.update(ORGANIZATIONS, uuid(org_id), changed).await? {
+        Ok(())
+    } else {
+        Err(no_org(org_id).into())
+    }
+}
+
+async fn create_org(tx: &mut Tx, org_id: Uuid, name: &str) -> Result<Organization, TxError> {
+    let taken = || Error::Database("the organization id is taken".into());
+    if Job::Organization(org_id).is_pending(tx).await? {
+        return Err(taken().into());
+    }
+    let organization = Organization {
+        org_id,
+        name: name.to_string(),
+        timezone: "UTC".to_string(),
+        created_at: now(),
+    };
+    let document = doc! {
+        "_id": uuid(org_id),
+        "name": name,
+        "timezone": &organization.timezone,
+        "created_at": micros(organization.created_at),
+        "authz_rev": uuid(Uuid::new_v4()),
+    };
+    tx.insert_new(ORGANIZATIONS, document, taken).await?;
+    Ok(organization)
+}
+
+/// Create the account, or replace its email and name.
+async fn put_user(
+    tx: &mut Tx,
+    user_id: Uuid,
+    email: Option<&str>,
+    display_name: Option<&str>,
+) -> Result<User, TxError> {
+    let taken = || Error::Database("the email belongs to another account".into());
+    let id = uuid(user_id);
+    let mut user = User {
+        user_id,
+        email: email.map(str::to_string),
+        display_name: display_name.map(str::to_string),
+        created_at: now(),
+    };
+    let new = email.map(normalized);
+    let found = tx.find(USERS, doc! { "_id": &id }).await?;
+    let old = match &found {
+        Some(found) => found.opt_text("email")?.as_deref().map(normalized),
+        None => None,
+    };
+    if found.is_none() {
+        if Job::Account(user_id).is_pending(tx).await? {
+            return Err(Error::Database("the account id is taken".into()).into());
+        }
+        // Before its email: two requests that create it conflict here, and
+        // not over the email, which would not be another account's.
+        let document = doc! {
+            "_id": &id,
+            "email": email,
+            "email_verified": false,
+            "display_name": display_name,
+            "created_at": micros(user.created_at),
+        };
+        tx.insert_missing(USERS, document).await?;
+    }
+    if new != old {
+        let owner = user_id.to_string();
+        if let Some(old) = &old {
+            email_value(&[old]).release(tx, &owner).await?;
+        }
+        if let (Some(new), Some(email)) = (&new, email) {
+            lock_login(tx, email).await?;
+            email_value(&[new]).claim(tx, &owner, taken).await?;
+        }
+    }
+    let Some(found) = found else { return Ok(user) };
+    user.created_at = found.at("created_at")?;
+    if email.is_none() {
+        let of_user = doc! { "user_id": &id };
+        if tx.count(MEMBERSHIPS, of_user).await? > 1 {
+            return Err(one_organization_only().into());
+        }
+    }
+    let same_email = found.opt_text("email")?.as_deref() == email;
+    let changed = doc! {
+        "$set": {
+            "email": email,
+            "email_verified": same_email && found.flag("email_verified")?,
+            "display_name": display_name,
+        },
+        "$inc": { "rev": 1_i64 },
+    };
+    tx.update(USERS, id, changed).await?;
+    Ok(user)
+}
+
+/// Require that the account may join `org_id`: without an email it is its
+/// first organization, and with one no member there goes by it.
+async fn check_join(tx: &mut Tx, org_id: Uuid, user_id: Uuid) -> Result<(), TxError> {
+    // Conflicts with a change of the email and with the deletion.
+    if !tx.touch(USERS, uuid(user_id)).await? {
+        return Err(no_user(user_id).into());
+    }
+    let user = tx.find(USERS, doc! { "_id": uuid(user_id) }).await?;
+    let user = user.ok_or_else(|| no_user(user_id))?;
+    let Some(email) = user.opt_text("email")? else {
+        let elsewhere = doc! {
+            "user_id": uuid(user_id),
+            "org_id": { "$ne": uuid(org_id) },
+        };
+        if tx.count(MEMBERSHIPS, elsewhere).await? > 0 {
+            return Err(one_organization_only().into());
+        }
+        return Ok(());
+    };
+    if let Some(key) = user_name_key(&email) {
+        let org = org_id.to_string();
+        let owner = user_name_value(&[&org, &key]).owner_in(tx).await?;
+        if owner.is_some_and(|owner| owner != user_id.to_string()) {
+            return Err(Error::bad_request(
+                "another member of this organization has this account's email as user name",
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+async fn create_member(
+    tx: &mut Tx,
+    org_id: Uuid,
+    user_id: Uuid,
+    role: Role,
+    status: MemberStatus,
+) -> Result<Membership, TxError> {
+    if role == Role::SuperAdmin {
+        return Err(
+            Error::bad_request("SuperAdmin cannot be persisted as an organization member").into(),
+        );
+    }
+    authorization_changed(tx, org_id).await?;
+    check_join(tx, org_id, user_id).await?;
+    let at = now();
+    let membership = Membership {
+        org_id,
+        user_id,
+        role,
+        status,
+        invited_at: at,
+        joined_at: (status == MemberStatus::Active).then_some(at),
+    };
+    let document = doc! {
+        "_id": member_id(org_id, user_id),
+        "org_id": uuid(org_id),
+        "user_id": uuid(user_id),
+        "role": role.as_str(),
+        "status": status.as_str(),
+        "invited_at": micros(at),
+        "joined_at": membership.joined_at.map(micros),
+    };
+    let already = || Error::Database("the account is a member already".into());
+    tx.insert_new(MEMBERSHIPS, document, already).await?;
+    Ok(membership)
+}
+
+/// End a membership, and the account with it when nobody could sign in to it
+/// any more: it has no email and no other organization. The caller has called
+/// [`authorization_changed`], unless the organization is already deleted.
+async fn end_membership(
+    tx: &mut Tx,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<Pending>, TxError> {
+    let of_member = doc! { "org_id": uuid(org_id), "user_id": uuid(user_id) };
+    if tx.delete(MEMBERSHIPS, of_member.clone()).await? == 0 {
+        return Err(no_member(org_id, user_id).into());
+    }
+    // Group memberships follow the membership.
+    tx.delete(GROUP_MEMBERS, of_member).await?;
+    let user = tx.find(USERS, doc! { "_id": uuid(user_id) }).await?;
+    let Some(user) = user else { return Ok(None) };
+    let elsewhere = doc! { "user_id": uuid(user_id) };
+    if user.opt_text("email")?.is_some() || tx.count(MEMBERSHIPS, elsewhere).await? > 0 {
+        return Ok(None);
+    }
+    // Conflicts with joining another organization, which writes to it.
+    tx.delete(USERS, doc! { "_id": uuid(user_id) }).await?;
+    Ok(Some(Job::Account(user_id).leave(tx).await?))
+}
+
+/// Delete what is left of the memberships of a deleted organization, for the
+/// job `work`.
+pub(crate) async fn delete_memberships(db: &Db, org_id: Uuid, work: &Pending) -> Result<(), Error> {
+    const BATCH: i64 = 500;
+    let memberships = db.collection::<Document>(MEMBERSHIPS);
+    loop {
+        let found: Vec<Document> = memberships
+            .find(doc! { "org_id": uuid(org_id) })
+            .limit(BATCH)
+            .await
+            .map_err(db_error)?
+            .try_collect()
+            .await
+            .map_err(db_error)?;
+        if found.is_empty() {
+            return Ok(());
+        }
+        let members = found
+            .iter()
+            .map(|member| member.uuid("user_id"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let unreachable: Vec<Document> = db
+            .collection::<Document>(USERS)
+            .find(doc! { "_id": { "$in": uuids(members.iter().copied()) }, "email": null })
+            .await
+            .map_err(db_error)?
+            .try_collect()
+            .await
+            .map_err(db_error)?;
+        for user in &unreachable {
+            let user_id = user.uuid("_id")?;
+            let ended: Result<_, Error> = transaction!(db, |tx| {
+                work.require(tx).await?;
+                end_membership(tx, org_id, user_id).await
+            });
+            match ended {
+                // Boxed: this function is itself part of a job.
+                Ok(Some(account)) => Box::pin(account.start(db)).await,
+                Ok(None) => {}
+                // Another instance did it.
+                Err(e) if e.is_not_found() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let read = doc! {
+            "org_id": uuid(org_id),
+            "user_id": { "$in": uuids(members) },
+        };
+        transaction!(db, |tx| {
+            work.require(tx).await?;
+            tx.delete(MEMBERSHIPS, read.clone()).await
+        })?;
+    }
+}
+
+impl MongoOrganizationStore {
+    pub fn new(db: Db) -> Self {
+        Self { db }
+    }
+
+    async fn set(&self, org_id: Uuid, fields: Document) -> Result<Organization, Error> {
+        let updated = self
+            .db
+            .collection::<Document>(ORGANIZATIONS)
+            .find_one_and_update(doc! { "_id": uuid(org_id) }, doc! { "$set": fields })
+            .return_document(ReturnDocument::After)
+            .await
+            .map_err(db_error)?;
+        organization_from(&updated.ok_or_else(|| no_org(org_id))?)
+    }
+
+    async fn change_member(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        change: impl Fn(&mut Membership) + Send + Sync,
+    ) -> Result<Membership, Error> {
+        transaction!(&self.db, |tx| {
+            let id = member_id(org_id, user_id);
+            let found = tx.find(MEMBERSHIPS, doc! { "_id": &id }).await?;
+            let mut member = membership_from(&found.ok_or_else(|| no_member(org_id, user_id))?)?;
+            change(&mut member);
+            authorization_changed(tx, org_id).await?;
+            let changed = doc! {
+                "$set": {
+                    "role": member.role.as_str(),
+                    "status": member.status.as_str(),
+                    "joined_at": member.joined_at.map(micros),
+                },
+                "$inc": { "rev": 1_i64 },
+            };
+            tx.update(MEMBERSHIPS, id, changed).await?;
+            Ok(member)
+        })
+    }
+}
+
+#[async_trait]
+impl OrganizationStore for MongoOrganizationStore {
+    #[tracing::instrument(skip(self))]
+    async fn create_organization(&self, name: &str) -> Result<Organization, Error> {
+        self.create_organization_with_id(Uuid::now_v7(), name).await
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn create_organization_with_id(
+        &self,
+        org_id: Uuid,
+        name: &str,
+    ) -> Result<Organization, Error> {
+        transaction!(&self.db, |tx| { create_org(tx, org_id, name).await })
+    }
+
+    #[tracing::instrument(skip(self, name), fields(%org_id))]
+    async fn rename_organization(&self, org_id: Uuid, name: &str) -> Result<Organization, Error> {
+        self.set(org_id, doc! { "name": name }).await
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn get_organization(&self, org_id: Uuid) -> Result<Organization, Error> {
+        let found: Option<Document> = self
+            .db
+            .authorizing_read(ORGANIZATIONS, uuid(org_id))
+            .await?;
+        organization_from(&found.ok_or_else(|| no_org(org_id))?)
+    }
+
+    #[tracing::instrument(skip(self, timezone), fields(%org_id))]
+    async fn update_organization_timezone(
+        &self,
+        org_id: Uuid,
+        timezone: &str,
+    ) -> Result<Organization, Error> {
+        validate_timezone(timezone)?;
+        self.set(org_id, doc! { "timezone": timezone }).await
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn delete_organization(&self, org_id: Uuid) -> Result<(), Error> {
+        let work = transaction!(&self.db, |tx| {
+            if tx
+                .delete(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+                .await?
+                == 0
+            {
+                return Err(no_org(org_id).into());
+            }
+            Job::Organization(org_id).leave(tx).await
+        })?;
+        work.start(&self.db).await;
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self, email, display_name), fields(%user_id))]
+    async fn upsert_user(
+        &self,
+        user_id: Uuid,
+        email: Option<&str>,
+        display_name: Option<&str>,
+    ) -> Result<User, Error> {
+        let email = check_email(email)?;
+        transaction!(&self.db, |tx| {
+            put_user(tx, user_id, email, display_name).await
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id))]
+    async fn get_user(&self, user_id: Uuid) -> Result<User, Error> {
+        let found: Option<Document> = self.db.authorizing_read(USERS, uuid(user_id)).await?;
+        user_from(&found.ok_or_else(|| no_user(user_id))?)
+    }
+
+    #[tracing::instrument(skip(self, email))]
+    async fn get_user_by_email(&self, email: &str) -> Result<User, Error> {
+        let wanted = normalized(email);
+        let value = [wanted.as_str()];
+        let found = email_value(&value)
+            .find(&self.db, USERS, |user| {
+                Ok(user.opt_text("email")?.as_deref().map(normalized).as_ref() == Some(&wanted))
+            })
+            .await?;
+        user_from(&found.ok_or_else(|| Error::not_found("User", email.to_string()))?)
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %user_id, role = role.as_str(), status = status.as_str()))]
+    async fn add_member(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        role: Role,
+        status: MemberStatus,
+    ) -> Result<Membership, Error> {
+        transaction!(&self.db, |tx| {
+            create_member(tx, org_id, user_id, role, status).await
+        })
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
+    async fn remove_member(&self, org_id: Uuid, user_id: Uuid) -> Result<(), Error> {
+        let account = transaction!(&self.db, |tx| {
+            let id = member_id(org_id, user_id);
+            if tx.find(MEMBERSHIPS, doc! { "_id": id }).await?.is_none() {
+                return Err(no_member(org_id, user_id).into());
+            }
+            authorization_changed(tx, org_id).await?;
+            end_membership(tx, org_id, user_id).await
+        })?;
+        if let Some(account) = account {
+            account.start(&self.db).await;
+        }
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %user_id, new_role = new_role.as_str()))]
+    async fn change_member_role(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        new_role: Role,
+    ) -> Result<Membership, Error> {
+        self.change_member(org_id, user_id, |member| member.role = new_role)
+            .await
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %user_id, status = status.as_str()))]
+    async fn set_member_status(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        status: MemberStatus,
+    ) -> Result<Membership, Error> {
+        let at = now();
+        self.change_member(org_id, user_id, |member| {
+            member.status = status;
+            // Only the first time: leaving and returning is not joining again.
+            if status == MemberStatus::Active {
+                member.joined_at.get_or_insert(at);
+            }
+        })
+        .await
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
+    async fn get_membership(&self, org_id: Uuid, user_id: Uuid) -> Result<Membership, Error> {
+        // Memberships go after their organization, so both have to be there.
+        let (member, org): (Option<Document>, Option<Document>) = tokio::try_join!(
+            self.db
+                .authorizing_read(MEMBERSHIPS, member_id(org_id, user_id)),
+            self.db.authorizing_read(ORGANIZATIONS, uuid(org_id)),
+        )?;
+        match (member, org) {
+            (Some(member), Some(_)) => membership_from(&member),
+            _ => Err(no_member(org_id, user_id)),
+        }
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn list_members(&self, org_id: Uuid) -> Result<Vec<Membership>, Error> {
+        let found = of_one_moment!(&self.db, org_id, |tx| {
+            tx.list(MEMBERSHIPS, doc! { "org_id": uuid(org_id) }).await
+        })?;
+        let found = found.unwrap_or_default();
+        let members: Result<Vec<_>, _> = found.iter().map(membership_from).collect();
+        let mut members = members?;
+        members.sort_by_key(|member| (member.invited_at, member.user_id));
+        Ok(members)
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id))]
+    async fn count_active_owners(&self, org_id: Uuid) -> Result<u32, Error> {
+        let owners = doc! {
+            "org_id": uuid(org_id),
+            "role": Role::Owner.as_str(),
+            "status": MemberStatus::Active.as_str(),
+        };
+        let owners = of_one_moment!(&self.db, org_id, |tx| {
+            tx.count(MEMBERSHIPS, owners.clone()).await
+        })?;
+        Ok(u32::try_from(owners.unwrap_or(0)).unwrap_or(u32::MAX))
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id))]
+    async fn list_organizations_for_user(&self, user_id: Uuid) -> Result<Vec<Organization>, Error> {
+        let of_user = doc! { "user_id": uuid(user_id) };
+        let memberships = self.db.list(MEMBERSHIPS, of_user).await?;
+        let ids: Result<Vec<_>, _> = memberships.iter().map(|m| m.uuid("org_id")).collect();
+        let theirs = doc! { "_id": { "$in": uuids(ids?) } };
+        let found = self.db.list(ORGANIZATIONS, theirs).await?;
+        let organizations: Result<Vec<_>, _> = found.iter().map(organization_from).collect();
+        let mut organizations = organizations?;
+        organizations.sort_by_key(|org| (org.created_at, org.org_id));
+        Ok(organizations)
+    }
+}

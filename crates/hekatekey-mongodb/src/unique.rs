@@ -6,9 +6,11 @@ use base64::Engine;
 use hekatekey_core::Error;
 use mongodb::bson::{doc, Document};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::db::Db;
 use crate::tx::{Tx, TxError};
+use crate::value::{uuid, Fields};
 
 pub(crate) const UNIQUE: &str = "unique";
 
@@ -67,17 +69,42 @@ impl Unique<'_> {
         }
     }
 
-    /// Who has the value.
+    /// Who has the value, as a majority has it. It may have changed since, so
+    /// nothing is allowed on this alone: see [`Self::find`].
     pub async fn owner(&self, db: &Db) -> Result<Option<String>, Error> {
-        let found: Option<Document> = db.authorizing_read(UNIQUE, self.id()).await?;
-        found
-            .map(|document| {
-                document
-                    .get_str("owner")
-                    .map(str::to_string)
-                    .map_err(|e| Error::Database(format!("a unique value: {e}")))
-            })
-            .transpose()
+        let found = db.read(UNIQUE, doc! { "_id": self.id() }).await?;
+        found.as_ref().map(|value| value.text("owner")).transpose()
+    }
+
+    /// Who has the value, inside a transaction.
+    pub(crate) async fn owner_in(&self, tx: &mut Tx) -> Result<Option<String>, TxError> {
+        let found = tx.find(UNIQUE, doc! { "_id": self.id() }).await?;
+        Ok(found
+            .as_ref()
+            .map(|value| value.text("owner"))
+            .transpose()?)
+    }
+
+    /// The document in `collection` that has the value, if `has_it` says that
+    /// it still does. The only way to find something by a unique value: the
+    /// second read, by `_id`, sees every revocation, and the first one can at
+    /// worst miss a value.
+    pub(crate) async fn find(
+        &self,
+        db: &Db,
+        collection: &str,
+        has_it: impl FnOnce(&Document) -> Result<bool, Error>,
+    ) -> Result<Option<Document>, Error> {
+        let Some(owner) = self.owner(db).await? else {
+            return Ok(None);
+        };
+        let id = Uuid::parse_str(&owner)
+            .map_err(|_| Error::Database(format!("the owner of a unique {}", self.kind)))?;
+        let found: Option<Document> = db.authorizing_read(collection, uuid(id)).await?;
+        match found {
+            Some(document) if has_it(&document)? => Ok(Some(document)),
+            _ => Ok(None),
+        }
     }
 }
 
