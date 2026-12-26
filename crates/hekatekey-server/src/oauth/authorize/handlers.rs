@@ -29,6 +29,13 @@ pub(crate) fn step_url(
     Some(format!("{}{path}?interaction={id}", config.issuer))
 }
 
+fn sealed() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "this server is sealed; an operator must unseal it before tokens can be issued",
+    )
+}
+
 /// Run the flow for a fresh request (no interaction yet): answer directly,
 /// or store an interaction and send the browser to its first page.
 pub(super) async fn start(
@@ -43,11 +50,7 @@ pub(super) async fn start(
         Err(e) => return e.into_response(),
     };
     if state.is_sealed() {
-        return ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "this server is sealed; an operator must unseal it before tokens can be issued",
-        )
-        .into_response();
+        return sealed().into_response();
     }
     let ui_locales: Vec<String> = params
         .get("ui_locales")
@@ -334,6 +337,10 @@ pub(crate) async fn flow_for(
     interaction: Interaction,
     in_browser: bool,
 ) -> Result<Flow, Rejection> {
+    // Refused here, the interaction stays open and can be resumed later.
+    if state.is_sealed() {
+        return Err(Rejection::Server(sealed()));
+    }
     let config = token_config(state, None).await?.ok_or_else(|| {
         Rejection::Server(ApiError::new(
             StatusCode::NOT_FOUND,

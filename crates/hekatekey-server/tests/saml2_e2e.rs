@@ -29,6 +29,7 @@ use hekatekey_identity::signing_key::{
 };
 use hekatekey_server::testing::oidc::{signup, Browser, Page, User};
 use hekatekey_server::testing::{isolated_pool, spawn, App};
+use hekatekey_server::{router, HekatekeyState};
 use reqwest::header::SET_COOKIE;
 use serde_json::{json, Value};
 
@@ -759,6 +760,11 @@ async fn assert_refused(acme: &Acme, page: &Page, id: &str, status: &str) {
     assert!(xml.contains(&format!("Value=\"{status}\"")), "{xml}");
     assert!(xml.contains(&format!("InResponseTo=\"{id}\"")), "{xml}");
     assert!(!xml.contains("Assertion "), "{xml}");
+    // It answers this request only.
+    assert!(matches!(
+        acme.assertion(page, "_another").await,
+        Err(SamlError::InResponseToMismatch)
+    ));
 }
 
 #[tokio::test]
@@ -897,6 +903,22 @@ async fn a_posted_request_is_resumed_by_a_navigation() {
         .await
         .unwrap();
 
+    // Signed in, the realm answers a Redirect itself, and audits from where.
+    let (id, xml) = acme.request(realm, &[]);
+    let url = encode_redirect_binding(&acme.app.url(realm), &xml, Some("deep/link")).unwrap();
+    let page = browser.open(&url).await.page();
+    acme.assertion_of("/realms/acme/protocol/saml/descriptor", &page, &id)
+        .await
+        .unwrap();
+    let addresses: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT ip::text FROM hekatekey_audit_events WHERE metadata->>'inResponseTo' = $1",
+    )
+    .bind(&id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(&addresses[..], [Some(_)]), "{addresses:?}");
+
     pool.close().await;
     db.cleanup().await;
 }
@@ -1008,6 +1030,20 @@ async fn a_sign_in_that_can_no_longer_finish_shows_an_error() {
     let (_, login) = acme.open(&browser, &[]).await;
     assert_eq!(Browser::new(&acme.app).get(&login.url).await.status, 400);
 
+    // The Service Provider must sign its requests now, and did not sign this.
+    let certificate = |pem: Option<String>| {
+        sqlx::query("UPDATE hekatekey_saml_service_providers SET sp_x509_cert_pem = $1")
+            .bind(pem)
+            .execute(&pool)
+    };
+    let signer = make_external_idp_signer(SigningAlgorithm::Rs256, "signing-sp");
+    certificate(Some(signer.cert_pem().to_string()))
+        .await
+        .unwrap();
+    let unsigned = browser.get(&login.url).await;
+    assert_eq!(unsigned.status, 400);
+    certificate(None).await.unwrap();
+
     // The Service Provider was disabled meanwhile.
     sqlx::query("UPDATE hekatekey_saml_service_providers SET enabled = false")
         .execute(&pool)
@@ -1019,6 +1055,194 @@ async fn a_sign_in_that_can_no_longer_finish_shows_an_error() {
         .page();
     assert_eq!(gone.status, 400);
     assert!(!gone.has("input[name=SAMLResponse]"));
+
+    pool.close().await;
+    db.cleanup().await;
+}
+
+/// The interaction a sign-in page is about.
+fn interaction_of(page: &Page) -> String {
+    page.attr("input[name=interaction]", "value").unwrap()
+}
+
+#[tokio::test]
+async fn a_passive_request_cannot_be_finished_by_signing_in() {
+    let Some((pool, db)) = isolated_pool("saml_passive_post").await else {
+        return;
+    };
+    let acme = Acme::new(&pool).await;
+    let sso = "/saml/acme/idp/sso";
+    let browser = Browser::new(&acme.app);
+    let post = async |flags: &[&str]| {
+        let (id, xml) = acme.request(sso, flags);
+        let fields = [
+            ("SAMLRequest".to_string(), encode_post_binding(&xml)),
+            ("RelayState".to_string(), "deep/link".to_string()),
+        ];
+        let page = browser.post_form(sso, &fields).await;
+        assert_eq!(page.status, 303, "{}", page.body);
+        (id, page.location().unwrap())
+    };
+
+    // No page is about it.
+    let (id, resume) = post(&["IsPassive"]).await;
+    for page in ["/login", "/login/mfa", "/login/organization", "/consent"] {
+        let url = resume.replace("/oauth/authorize/resume", page);
+        let shown = browser.get(&url).await;
+        assert_eq!(shown.status, 400, "{page}: {}", shown.body);
+    }
+    let resumed = browser.get(&resume).await;
+    assert_refused(&acme, &resumed, &id, STATUS_NO_PASSIVE).await;
+
+    // However the user signed in within it, the answer is the same.
+    let (id, resume) = post(&["IsPassive", "ForceAuthn"]).await;
+    let signed_in = json!({
+        "user_id": acme.owner.user_id, "auth_time": Utc::now(), "amr": ["pwd"]
+    });
+    sqlx::query(
+        "UPDATE hekatekey_interactions SET state = jsonb_set(state, '{authenticated}', $1)",
+    )
+    .bind(signed_in)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let resumed = browser.get(&resume).await;
+    assert_refused(&acme, &resumed, &id, STATUS_NO_PASSIVE).await;
+
+    pool.close().await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_session_another_organization_vouched_for_signs_in_again() {
+    let Some((pool, db)) = isolated_pool("saml_vouched").await else {
+        return;
+    };
+    let acme = Acme::new(&pool).await;
+    let browser = Browser::new(&acme.app);
+    let (_, login) = acme.open(&browser, &[]).await;
+    browser.login(&login, &acme.owner.email, PASSWORD).await;
+    let other = signup(&acme.app, "owner@other.test", "Other").await;
+    sqlx::query("UPDATE hekatekey_sessions SET amr = '{fed}', org_id = $1 WHERE user_id = $2")
+        .bind(other.org.parse::<uuid::Uuid>().unwrap())
+        .bind(acme.owner.user_id.parse::<uuid::Uuid>().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    add_membership(&pool, &acme.owner, &other).await;
+
+    let (id, login) = acme.open(&browser, &[]).await;
+    assert!(login.has("input[name=password]"), "{}", login.url);
+    let done = browser
+        .login(&login, &acme.owner.email, PASSWORD)
+        .await
+        .page();
+    acme.assertion(&done, &id).await.unwrap();
+
+    pool.close().await;
+    db.cleanup().await;
+}
+
+/// Make `user` a member of `other`'s organization.
+async fn add_membership(pool: &sqlx::PgPool, user: &User, other: &User) {
+    use hekatekey_identity::org_store::OrganizationStore as _;
+    use hekatekey_identity::role::Role;
+    hekatekey_postgres::PgOrganizationStore::new(pool.clone())
+        .add_member(
+            other.org.parse().unwrap(),
+            user.user_id.parse().unwrap(),
+            Role::Member,
+            hekatekey_identity::role::MemberStatus::Active,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn another_realm_does_not_continue_the_sign_in() {
+    let Some((pool, db)) = isolated_pool("saml_other_realm").await else {
+        return;
+    };
+    let acme = Acme::new(&pool).await;
+    let other = signup(&acme.app, "owner@other.test", "Other").await;
+    let slug = other
+        .api
+        .put(acme.app.url("/organizations/current/slug"))
+        .json(&json!({ "slug": "other" }));
+    assert_eq!(slug.send().await.unwrap().status().as_u16(), 200);
+    let browser = Browser::new(&acme.app);
+    let (id, login) = acme.open(&browser, &[]).await;
+
+    let shown = browser
+        .get(&format!(
+            "/realms/other/login?interaction={}",
+            interaction_of(&login)
+        ))
+        .await;
+    assert_eq!(shown.status, 400, "{}", shown.body);
+    let fields = [
+        ("interaction".to_string(), interaction_of(&login)),
+        (
+            "csrf".to_string(),
+            login.attr("input[name=csrf]", "value").unwrap(),
+        ),
+        ("email".to_string(), acme.owner.email.clone()),
+        ("password".to_string(), PASSWORD.to_string()),
+    ];
+    let posted = browser.post_form("/realms/other/login", &fields).await;
+    assert_eq!(posted.status, 400, "{}", posted.body);
+    let signed_in: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM hekatekey_interactions WHERE state->>'authenticated' IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(signed_in, 0);
+
+    // It is still open where it started.
+    let done = browser
+        .login(&login, &acme.owner.email, PASSWORD)
+        .await
+        .page();
+    acme.assertion(&done, &id).await.unwrap();
+
+    pool.close().await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_sealed_server_leaves_the_sign_in_open() {
+    let Some((pool, db)) = isolated_pool("saml_sealed").await else {
+        return;
+    };
+    let acme = Acme::new(&pool).await;
+    let browser = Browser::new(&acme.app);
+    let (id, login) = acme.open(&browser, &[]).await;
+
+    let sealed = HekatekeyState::new(pool.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router(sealed).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let resumed = browser
+        .get(&format!(
+            "http://{address}/oauth/authorize/resume?interaction={}",
+            interaction_of(&login)
+        ))
+        .await;
+    assert_eq!(resumed.status, 503, "{}", resumed.body);
+
+    let done = browser
+        .login(&login, &acme.owner.email, PASSWORD)
+        .await
+        .page();
+    acme.assertion(&done, &id).await.unwrap();
 
     pool.close().await;
     db.cleanup().await;

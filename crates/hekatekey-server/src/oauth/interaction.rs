@@ -179,7 +179,8 @@ pub(crate) async fn create(
 }
 
 /// The open interaction `id` of the browser presenting `headers`' binding
-/// cookie. `None` for unknown, expired, completed, or another browser's.
+/// cookie. `None` for unknown, expired, completed, or another browser's, and
+/// for a SAML sign-in to another organization than the realm being served.
 pub(crate) async fn load(
     state: &HekatekeyState,
     id: Uuid,
@@ -188,7 +189,12 @@ pub(crate) async fn load(
     let Some(secret) = cookie_value(headers, BROWSER_COOKIE) else {
         return Ok(None);
     };
-    load_bound(state, id, Some(&sha256_hex(secret))).await
+    let found = load_bound(state, id, Some(&sha256_hex(secret))).await?;
+    Ok(found.filter(|interaction| {
+        let saml = interaction.state.request.saml.as_ref();
+        saml.zip(crate::keycloak::current())
+            .is_none_or(|(sign_in, realm)| realm.org_id == sign_in.org_id)
+    }))
 }
 
 /// Load by id, checking the binding when `browser_hash` is given.

@@ -326,9 +326,13 @@ pub(super) async fn needs_fresh_login(
     // A Service Provider serves one organization: whoever is signed in
     // without belonging to it can still sign in as someone who does.
     if let Some(sign_in) = &request.saml {
-        if eligible_organizations(state, session.user_id, Some(sign_in.org_id))
-            .await?
-            .is_empty()
+        // Another organization's identity provider vouches for nobody here.
+        let vouched_elsewhere =
+            crate::auth::federated::is_federated(&session.amr) && session.org_id != sign_in.org_id;
+        if vouched_elsewhere
+            || eligible_organizations(state, session.user_id, Some(sign_in.org_id))
+                .await?
+                .is_empty()
         {
             return Ok(true);
         }
@@ -371,6 +375,15 @@ pub(crate) async fn advance(
     let prompt_none = request.prompt.none;
     if flow.interaction.as_ref().is_some_and(|i| i.state.denied) {
         return Err(error(flow, "access_denied", "the user declined"));
+    }
+
+    // Without a page there is no sign-in to finish: only a session counts.
+    if prompt_none
+        && flow.interaction.as_ref().is_some_and(|i| {
+            i.state.authenticated.is_some() || i.state.pending_second_factor.is_some()
+        })
+    {
+        return Err(error(flow, "login_required", "the user is not signed in"));
     }
 
     // 1. Who.

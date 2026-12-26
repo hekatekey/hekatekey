@@ -49,6 +49,8 @@ pub struct SamlSignIn {
     pub sp_entity_id: String,
     /// The assertion consumer service registered when the request arrived.
     pub acs_url: String,
+    /// The certificate registered then, which the request was checked against.
+    pub sp_x509_cert_pem: Option<String>,
     pub request_id: String,
     pub name_id_format: Option<String>,
     pub relay_state: Option<String>,
@@ -177,7 +179,12 @@ async fn service_provider(
         .get_service_provider_by_entity_id(sign_in.org_id, &sign_in.sp_entity_id)
         .await
         .map_err(|e| internal_error("loading SAML SP client", e))?
-        .filter(|sp| sp.id == sign_in.sp_id && sp.enabled && sp.acs_url == sign_in.acs_url)
+        .filter(|sp| {
+            sp.id == sign_in.sp_id
+                && sp.enabled
+                && sp.acs_url == sign_in.acs_url
+                && sp.sp_x509_cert_pem == sign_in.sp_x509_cert_pem
+        })
         .ok_or_else(|| {
             ApiError::new(
                 StatusCode::BAD_REQUEST,
