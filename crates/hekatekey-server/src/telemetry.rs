@@ -139,14 +139,14 @@ pub fn inject_trace_headers(builder: reqwest::RequestBuilder) -> reqwest::Reques
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct HttpRequestLabels {
-    method: String,
+    method: &'static str,
     route: String,
     status: String,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct HttpDurationLabels {
-    method: String,
+    method: &'static str,
     route: String,
 }
 
@@ -269,18 +269,20 @@ impl TelemetryMetrics {
         }
     }
 
-    /// Record a completed HTTP request with a normalized route template.
+    /// Record a completed HTTP request with a normalized route template; the
+    /// method is normalized here.
     pub fn record_http_request(&self, method: &str, route: &str, status: u16, duration_secs: f64) {
+        let method = normalize_method(method);
         self.http_requests
             .get_or_create(&HttpRequestLabels {
-                method: method.to_string(),
+                method,
                 route: route.to_string(),
                 status: status.to_string(),
             })
             .inc();
         self.http_request_duration_seconds
             .get_or_create(&HttpDurationLabels {
-                method: method.to_string(),
+                method,
                 route: route.to_string(),
             })
             .observe(duration_secs);
@@ -351,6 +353,23 @@ impl TelemetryMetrics {
     }
 }
 
+/// The method as a label: a request line can carry any token as its method,
+/// and each distinct one would be a series of its own.
+fn normalize_method(raw: &str) -> &'static str {
+    match raw {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "OPTIONS" => "OPTIONS",
+        "CONNECT" => "CONNECT",
+        "TRACE" => "TRACE",
+        _ => "OTHER",
+    }
+}
+
 fn normalize_grant_type(raw: &str) -> &'static str {
     match raw {
         "session" => "session",
@@ -413,7 +432,7 @@ pub async fn middleware(
     req.extensions_mut().insert(RequestId(request_id.clone()));
 
     let parent_cx = extract_trace_context(req.headers());
-    let method = req.method().as_str().to_string();
+    let method = normalize_method(req.method().as_str());
     let route = req
         .extensions()
         .get::<MatchedPath>()
@@ -463,7 +482,7 @@ pub async fn middleware(
 
     state
         .metrics
-        .record_http_request(&method, &route, status.as_u16(), elapsed.as_secs_f64());
+        .record_http_request(method, &route, status.as_u16(), elapsed.as_secs_f64());
 
     let _entered = span.enter();
     tracing::info!(
@@ -504,6 +523,28 @@ mod tests {
     use opentelemetry_sdk::propagation::TraceContextPropagator;
     use opentelemetry_sdk::trace::SdkTracerProvider;
     use tracing_subscriber::layer::SubscriberExt;
+
+    #[test]
+    fn any_other_http_method_shares_one_label() {
+        let metrics = TelemetryMetrics::new();
+        for method in ["GET", "OPTIONS", "PROPFIND", "get", "X1", "X2"] {
+            metrics.record_http_request(method, "/login", 405, 0.001);
+        }
+        let rendered = metrics.render();
+        let count = |method: &str, n: u8| {
+            let line = format!(
+                "hekatekey_http_requests_total{{method=\"{method}\",route=\"/login\",status=\"405\"}} {n}"
+            );
+            assert!(rendered.contains(&line), "{rendered}");
+        };
+        count("GET", 1);
+        count("OPTIONS", 1);
+        count("OTHER", 4);
+        assert_eq!(
+            rendered.matches("hekatekey_http_requests_total{").count(),
+            3
+        );
+    }
 
     #[test]
     fn request_id_preserves_valid_and_replaces_invalid() {

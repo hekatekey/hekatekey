@@ -5,7 +5,7 @@
 //! is decided here, on the tokens a real CSS tokenizer produces (so escapes
 //! like `\75 rl(` cannot sneak a function name past a text search):
 //!
-//! - at most [`MAX_CSS_BYTES`];
+//! - at most [`MAX_CSS_BYTES`], nested at most `MAX_DEPTH` deep;
 //! - no `@import`, `@charset`, `@namespace` or `@document` rules;
 //! - every `url()`, `src()` and `image-set()` reference is a same-origin
 //!   asset path, `/ui/assets/<uuid>` or `assets/<uuid>` — never another
@@ -55,10 +55,18 @@ fn reject<T>(message: impl Into<String>) -> Result<T, CssRejection> {
     Err(CssRejection(message.into()))
 }
 
-fn walk(parser: &mut Parser<'_, '_>, depth: usize) -> Result<(), CssRejection> {
-    if depth > 32 {
+/// How deep blocks and functions may nest; each level is a call.
+const MAX_DEPTH: usize = 32;
+
+fn check_depth(depth: usize) -> Result<(), CssRejection> {
+    if depth > MAX_DEPTH {
         return reject("the stylesheet nests too deeply");
     }
+    Ok(())
+}
+
+fn walk(parser: &mut Parser<'_, '_>, depth: usize) -> Result<(), CssRejection> {
+    check_depth(depth)?;
     loop {
         let token = match parser.next_including_whitespace_and_comments() {
             Ok(token) => token.clone(),
@@ -102,7 +110,7 @@ fn walk(parser: &mut Parser<'_, '_>, depth: usize) -> Result<(), CssRejection> {
                 parser
                     .parse_nested_block(|inner| {
                         let result = if checks_urls {
-                            check_url_arguments(inner, &name)
+                            check_url_arguments(inner, &name, depth + 1)
                         } else {
                             walk(inner, depth + 1)
                         };
@@ -142,7 +150,12 @@ fn unwrap_custom(error: cssparser::ParseError<'_, CssRejection>) -> CssRejection
 
 /// Inside `url(`/`src(`/`image-set(`: every string or nested url must be
 /// an asset reference; nothing else that could name a location is allowed.
-fn check_url_arguments(parser: &mut Parser<'_, '_>, function: &str) -> Result<(), CssRejection> {
+fn check_url_arguments(
+    parser: &mut Parser<'_, '_>,
+    function: &str,
+    depth: usize,
+) -> Result<(), CssRejection> {
+    check_depth(depth)?;
     loop {
         let token = match parser.next() {
             Ok(token) => token.clone(),
@@ -160,7 +173,7 @@ fn check_url_arguments(parser: &mut Parser<'_, '_>, function: &str) -> Result<()
                 let name = name.to_ascii_lowercase();
                 parser
                     .parse_nested_block(|inner| {
-                        check_url_arguments(inner, &name)
+                        check_url_arguments(inner, &name, depth + 1)
                             .map_err(|rejection| inner.new_custom_error(rejection))
                     })
                     .map_err(unwrap_custom)?;
@@ -248,6 +261,31 @@ mod tests {
         ] {
             assert!(validate_custom_css(css).is_err(), "accepted: {css}");
         }
+    }
+
+    #[test]
+    fn nesting_is_bounded_in_every_kind_of_block() {
+        let nested = |open: &str, close: &str, levels: usize| {
+            let css = format!(
+                "a {{ background: {}{} }}",
+                open.repeat(levels),
+                close.repeat(levels)
+            );
+            validate_custom_css(&css)
+        };
+        for (open, close) in [
+            ("image-set(", ")"),
+            ("src(", ")"),
+            ("calc(", ")"),
+            ("(", ")"),
+            ("{", "}"),
+        ] {
+            assert_eq!(nested(open, close, 8), Ok(()), "{open}");
+            let refused = nested(open, "", 6_000).unwrap_err();
+            assert!(refused.0.contains("nests too deeply"), "{open}: {refused}");
+        }
+        // What an attribute selector contains is skipped, not walked.
+        assert_eq!(nested("[", "]", 6_000), Ok(()));
     }
 
     #[test]

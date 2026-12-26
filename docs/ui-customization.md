@@ -88,7 +88,7 @@ pages' Content Security Policy can stay `style-src 'self'`. It is parsed
 with a CSS tokenizer (escapes cannot hide a forbidden name) and refused
 when it:
 
-- is larger than 64 KiB;
+- is larger than 64 KiB, or nests blocks and functions more than 32 deep;
 - contains `@import`, `@charset`, `@namespace` or `@document`;
 - references anything but an uploaded asset in `url()`, `src()` or
   `image-set()` (`/ui/assets/<id>` or `assets/<id>`);
@@ -169,12 +169,18 @@ with fixture data and checked. The output must:
   person must see what they approve;
 - on the device page, prefill `input[name=user_code]` with `user_code`;
 - post every form (`method="post"`) to this origin, each carrying hidden
-  `csrf` and `interaction` inputs;
+  `csrf` and `interaction` inputs, and let no button say otherwise
+  (`formaction` to another origin, a `formmethod` other than `post`);
 - contain no `<script>`, event-handler attributes, `javascript:` URLs,
   inline `style` attributes, `<style>`, `<iframe>`, `<object>`, `<embed>`,
-  `<base>` or `<meta http-equiv>`, and load nothing from another origin.
+  `<base>`, `<noscript>` or `<meta http-equiv>`, and load nothing from another
+  origin.
 
-A refused override comes back with the list of problems. If a stored
+A refused override comes back with the list of problems. A page an override
+has a part in is checked again each time it is shown, with the values it was
+rendered with: one that does not keep the contract is replaced by the built-in
+page, and the server logs an error that names the page, the scope and what is
+wrong. If a stored
 override stops compiling (it cannot, short of editing the database), the
 pages fall back to the global overrides, then to the built-in templates.
 

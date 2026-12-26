@@ -641,32 +641,30 @@ async fn check_binding(
     let Some(config) = token_config(auth, None).await? else {
         return Err(ApiError::invalid_token());
     };
-    let proof = auth
-        .dpop
+    auth.dpop
         .verify(
             &config,
             headers,
             method,
             path,
             Some(token),
-            ProofSite::Resource,
+            ProofSite::Resource { bound_to: bound },
         )
         .await
         .map_err(|e| match e {
             hekatekey_resource::dpop::DpopError::Unavailable => {
                 internal_error("verifying a DPoP proof", e)
             }
+            hekatekey_resource::dpop::DpopError::KeyMismatch => ApiError::dpop_challenge(
+                "invalid_token",
+                "the DPoP proof is not signed by the key this token is bound to",
+            ),
             other => ApiError::dpop_challenge("invalid_dpop_proof", &other.to_string()),
         })?
         .ok_or_else(|| {
             ApiError::dpop_challenge("invalid_dpop_proof", "a DPoP proof is required")
         })?;
-    hekatekey_resource::dpop::check_bound_key(Some(bound), Some(&proof)).map_err(|_| {
-        ApiError::dpop_challenge(
-            "invalid_token",
-            "the DPoP proof is not signed by the key this token is bound to",
-        )
-    })
+    Ok(())
 }
 
 /// For a user token issued to an OAuth client rather than to the user's own
