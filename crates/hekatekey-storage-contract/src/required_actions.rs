@@ -82,6 +82,8 @@ pub async fn a_realm_keeps_what_it_changed_of_its_actions(stores: &Stores) {
     assert_eq!(stored.get(TermsAndConditions), &terms);
     assert_eq!(stored.get(UpdatePassword), &password);
     assert!(store.realm_actions(globex).await.unwrap().is_empty());
+    let nowhere = store.set_realm_actions(Uuid::now_v7(), &[], &both).await;
+    assert_eq!(nowhere.unwrap_err().status_code(), 404);
 }
 
 pub async fn an_action_is_demanded_and_done_in_one_realm(stores: &Stores) {

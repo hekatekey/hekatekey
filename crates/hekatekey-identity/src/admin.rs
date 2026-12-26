@@ -271,22 +271,27 @@ pub struct AccessState {
     /// refused (a Keycloak realm's `notBefore`). It blocks nobody: signing
     /// in again is enough.
     pub tokens_not_before: Option<DateTime<Utc>>,
-    /// When sign-ins in progress were last ended for this user, the latest
-    /// of: everywhere (signed out everywhere, disabled, a second factor or a
-    /// passkey removed), in this organization (signed out of it or
-    /// suspended), and for the whole organization.
+    /// When this user's sign-ins in progress were last ended everywhere:
+    /// signed out everywhere, disabled, a second factor or a passkey removed.
+    /// Never moves back, like `sign_ins_since`.
+    pub account_sign_ins_since: Option<DateTime<Utc>>,
+    /// The same in this organization: signed out of it, suspended or removed
+    /// from it, or all of its members were.
     pub sign_ins_since: Option<DateTime<Utc>>,
-    /// The time of this answer by the clock of the other times.
+    /// The time of this answer by the clock of the other times, and after
+    /// the last two ([`first_after`]).
     pub read_at: DateTime<Utc>,
 }
 
-impl AccessState {
-    /// Whether a sign-in that began at `began_at`, which was a `read_at`, may
-    /// no longer be finished. At the same instant it may not.
-    pub fn has_ended(&self, began_at: DateTime<Utc>) -> bool {
-        self.sign_ins_since.is_some_and(|since| began_at <= since) || self.is_stale(began_at)
-    }
+/// `now`, or just after `event` if a clock says that is still to come: what
+/// begins now has not ended already, and an event is never before the last.
+pub fn first_after(now: DateTime<Utc>, event: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    event.map_or(now, |event| {
+        now.max(event + chrono::Duration::microseconds(1))
+    })
+}
 
+impl AccessState {
     /// Whether any of the three blocks applies.
     pub fn is_blocked(&self) -> bool {
         self.user_disabled_at.is_some()
@@ -496,6 +501,7 @@ mod tests {
             idle_expires_at: None,
             remember_me: false,
             proved_at: now,
+            own_event_at: None,
         };
         let list = vec![session.clone()];
         assert_eq!(

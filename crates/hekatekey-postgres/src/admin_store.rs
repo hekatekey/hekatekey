@@ -14,14 +14,15 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::{
-    AccessState, MemberQuery, MemberRecord, SessionAdminStore, UserAdminStore, MAX_MEMBER_PAGE,
+    first_after, AccessState, MemberQuery, MemberRecord, SessionAdminStore, UserAdminStore,
+    MAX_MEMBER_PAGE,
 };
 use hekatekey_identity::org_store::{Membership, User};
 use hekatekey_identity::session::Session;
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
-use crate::session_store::SIGN_INS_SINCE;
+use crate::session_store::{ACCOUNT_SIGN_INS_SINCE, NEXT_EVENT, SIGN_INS_SINCE};
 use crate::store::membership_from_row;
 
 pub struct PgAdminStore {
@@ -51,6 +52,7 @@ impl PgAdminStore {
                   WHERE org_id = $1) AS tokens_not_before, \
                (SELECT disabled_at FROM hekatekey_users \
                   WHERE user_id = $2) AS user_disabled_at, \
+               {ACCOUNT_SIGN_INS_SINCE} AS account_sign_ins_since, \
                {SIGN_INS_SINCE} AS sign_ins_since, \
                clock_timestamp() AS read_at \
              FROM (SELECT 1) AS one \
@@ -66,19 +68,7 @@ impl PgAdminStore {
             Some(_) => Some(membership_from_row(&row)?),
             None => None,
         };
-        Ok((
-            membership,
-            AccessState {
-                user_disabled_at: row.try_get("user_disabled_at").map_err(db_err)?,
-                membership_suspended_at: row.try_get("membership_suspended_at").map_err(db_err)?,
-                organization_suspended_at: row
-                    .try_get("organization_suspended_at")
-                    .map_err(db_err)?,
-                tokens_not_before: row.try_get("tokens_not_before").map_err(db_err)?,
-                sign_ins_since: row.try_get("sign_ins_since").map_err(db_err)?,
-                read_at: row.try_get("read_at").map_err(db_err)?,
-            },
-        ))
+        Ok((membership, access_from(&row)?))
     }
 }
 
@@ -134,7 +124,7 @@ fn member_record_from_row(row: &sqlx::postgres::PgRow) -> Result<MemberRecord, E
 pub(crate) const SESSION_COLUMNS: &str = "session_id, user_id, org_id, created_at, last_seen_at, \
                                expires_at, revoked_at, ip_address, user_agent, \
                                idle_expires_at, remember_me, \
-                               COALESCE(proved_at, created_at) AS proved_at";
+                               COALESCE(proved_at, created_at) AS proved_at, own_event_at";
 
 pub(crate) fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<Session, Error> {
     Ok(Session {
@@ -150,6 +140,7 @@ pub(crate) fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<Session, E
         idle_expires_at: row.try_get("idle_expires_at").map_err(db_err)?,
         remember_me: row.try_get("remember_me").map_err(db_err)?,
         proved_at: row.try_get("proved_at").map_err(db_err)?,
+        own_event_at: row.try_get("own_event_at").map_err(db_err)?,
     })
 }
 
@@ -171,7 +162,8 @@ pub(crate) async fn access_state(
               WHERE org_id = $1 AND user_id = $2) AS membership_suspended_at, \
            (SELECT disabled_at FROM hekatekey_users \
               WHERE user_id = $2) AS user_disabled_at, \
-           {SIGN_INS_SINCE} AS sign_ins_since, \
+           {ACCOUNT_SIGN_INS_SINCE} AS account_sign_ins_since, \
+               {SIGN_INS_SINCE} AS sign_ins_since, \
            clock_timestamp() AS read_at",
     ))
     .bind(org_id)
@@ -179,13 +171,24 @@ pub(crate) async fn access_state(
     .fetch_one(conn)
     .await
     .map_err(db_err)?;
+    access_from(&row)
+}
+
+fn access_from(row: &sqlx::postgres::PgRow) -> Result<AccessState, Error> {
+    let time = |name: &str| {
+        row.try_get::<Option<DateTime<Utc>>, _>(name)
+            .map_err(db_err)
+    };
+    let (account, here) = (time("account_sign_ins_since")?, time("sign_ins_since")?);
+    let read_at = row.try_get("read_at").map_err(db_err)?;
     Ok(AccessState {
-        user_disabled_at: row.try_get("user_disabled_at").map_err(db_err)?,
-        membership_suspended_at: row.try_get("membership_suspended_at").map_err(db_err)?,
-        organization_suspended_at: row.try_get("organization_suspended_at").map_err(db_err)?,
-        tokens_not_before: row.try_get("tokens_not_before").map_err(db_err)?,
-        sign_ins_since: row.try_get("sign_ins_since").map_err(db_err)?,
-        read_at: row.try_get("read_at").map_err(db_err)?,
+        user_disabled_at: time("user_disabled_at")?,
+        membership_suspended_at: time("membership_suspended_at")?,
+        organization_suspended_at: time("organization_suspended_at")?,
+        tokens_not_before: time("tokens_not_before")?,
+        account_sign_ins_since: account,
+        sign_ins_since: here,
+        read_at: first_after(read_at, account.max(here)),
     })
 }
 
@@ -266,12 +269,12 @@ impl UserAdminStore for PgAdminStore {
         suspended: bool,
     ) -> Result<(), Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        let result = sqlx::query(
+        let result = sqlx::query(&format!(
             "UPDATE hekatekey_memberships \
              SET suspended_at = CASE WHEN $3 THEN COALESCE(suspended_at, now()) ELSE NULL END, \
-                 sign_ins_since = CASE WHEN $3 THEN clock_timestamp() ELSE sign_ins_since END \
-             WHERE org_id = $1 AND user_id = $2",
-        )
+                 sign_ins_since = CASE WHEN $3 THEN {NEXT_EVENT} ELSE sign_ins_since END \
+             WHERE org_id = $1 AND user_id = $2"
+        ))
         .bind(org_id)
         .bind(user_id)
         .bind(suspended)
@@ -308,13 +311,13 @@ impl UserAdminStore for PgAdminStore {
 
     #[tracing::instrument(skip(self), fields(%user_id))]
     async fn set_user_disabled(&self, user_id: Uuid, disabled: bool) -> Result<(), Error> {
-        let result = sqlx::query(
+        let result = sqlx::query(&format!(
             "UPDATE hekatekey_users \
              SET disabled_at = CASE WHEN $2 THEN COALESCE(disabled_at, now()) ELSE NULL END, \
-                 sign_ins_since = CASE WHEN $2 THEN clock_timestamp() ELSE sign_ins_since END, \
+                 sign_ins_since = CASE WHEN $2 THEN {NEXT_EVENT} ELSE sign_ins_since END, \
                  updated_at = now() \
-             WHERE user_id = $1",
-        )
+             WHERE user_id = $1"
+        ))
         .bind(user_id)
         .bind(disabled)
         .execute(&self.pool)
@@ -328,13 +331,13 @@ impl UserAdminStore for PgAdminStore {
 
     #[tracing::instrument(skip(self), fields(%org_id))]
     async fn set_organization_suspended(&self, org_id: Uuid, suspended: bool) -> Result<(), Error> {
-        let result = sqlx::query(
+        let result = sqlx::query(&format!(
             "UPDATE hekatekey_organizations \
              SET suspended_at = CASE WHEN $2 THEN COALESCE(suspended_at, now()) ELSE NULL END, \
-                 sign_ins_since = CASE WHEN $2 THEN clock_timestamp() ELSE sign_ins_since END, \
+                 sign_ins_since = CASE WHEN $2 THEN {NEXT_EVENT} ELSE sign_ins_since END, \
                  updated_at = now() \
-             WHERE org_id = $1",
-        )
+             WHERE org_id = $1"
+        ))
         .bind(org_id)
         .bind(suspended)
         .execute(&self.pool)
@@ -465,10 +468,10 @@ impl SessionAdminStore for PgAdminStore {
     #[tracing::instrument(skip(self), fields(%org_id))]
     async fn revoke_all_sessions_for_org(&self, org_id: Uuid) -> Result<u64, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        sqlx::query(
-            "UPDATE hekatekey_organizations SET sign_ins_since = clock_timestamp() \
-             WHERE org_id = $1",
-        )
+        sqlx::query(&format!(
+            "UPDATE hekatekey_organizations SET sign_ins_since = {NEXT_EVENT} \
+             WHERE org_id = $1"
+        ))
         .bind(org_id)
         .execute(&mut *tx)
         .await

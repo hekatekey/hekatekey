@@ -1000,6 +1000,19 @@ async fn invitations_are_accepted_by_new_and_existing_accounts_once_and_can_be_r
 
     // ── an existing account, signed in ──
     let (token, _) = invite(&app, &owner, "eve@example.com", "admin").await;
+    // They left Acme since this sign-in, which opens no way back into it. The
+    // invitation waits for a new one.
+    let (status, ended) = call(eve.post(accept_url(&token))).await;
+    assert_eq!(status, 403, "{ended}");
+    let why = ended["error"].as_str().unwrap();
+    assert!(why.starts_with("invitation_sign_in_again: "), "{why}");
+    let still = call(anon.get(preview_url(&token))).await.1;
+    assert_eq!(still["state"], "pending");
+    let again = json!({
+        "email": "eve@example.com", "password": PASSWORD, "organizationId": eve_org,
+    });
+    let (status, me) = call(eve.post(app.url("/auth/login")).json(&again)).await;
+    assert_eq!(status, 200, "{me}");
     let (status, me) = call(eve.post(accept_url(&token))).await;
     assert_eq!(status, 200, "accept with no body while signed in: {me}");
     assert_eq!(me["organization"]["name"], "Acme");

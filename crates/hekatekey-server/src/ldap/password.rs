@@ -262,8 +262,9 @@ pub(crate) async fn set(
         let held = evidence.holds(state, user_id, None).await?;
         let keep = own.session.filter(|_| held);
         let ended = state.sessions.end_sign_ins(user_id, None, keep).await;
-        let next = ended.map_err(|e| internal_error("ending sign-ins in progress", e))?;
-        Ok(held.then(|| evidence.since_own(next)))
+        let ended = ended.map_err(|e| internal_error("ending sign-ins in progress", e))?;
+        // Or since it was asked, just before this one.
+        Ok(evidence.after_own(ended).filter(|_| held))
     };
     renewed.await.map_err(|error| NotSet {
         error,

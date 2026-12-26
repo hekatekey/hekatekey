@@ -1667,6 +1667,73 @@ async fn a_locked_account_does_not_come_in_by_the_provider() {
     corp.realm.finish().await;
 }
 
+/// A lock that comes while a sign-in waits at a page: by a password it ends
+/// it, by the provider only a permanent one does.
+#[tokio::test]
+async fn a_lock_during_the_sign_in_counts_by_how_it_was_made() {
+    let Some(corp) = Corp::new("saml_idp_late_lock").await else {
+        return;
+    };
+    let realm = &corp.realm;
+    let app = &realm.app;
+    corp.configure(json!({ "linkByEmail": true })).await;
+    make_operator(app, &realm.owner).await;
+    for name in ["ann@acme.test", "bob@acme.test", "eve@acme.test"] {
+        add_member(app, &realm.owner.api, name, "member").await;
+    }
+    let terms = "/admin/realms/acme/authentication/required-actions/TERMS_AND_CONDITIONS";
+    let enabled = json!({ "enabled": true, "defaultAction": false });
+    assert_eq!(realm.call("PUT", terms, enabled).await.status, 204);
+    let url = authorize_url(realm, &application(realm).await, AUTHORIZE[1]);
+    for (name, permanent, by_provider, goes_on) in [
+        ("ann@acme.test", false, true, true),
+        ("bob@acme.test", true, true, false),
+        ("eve@acme.test", false, false, false),
+    ] {
+        let locks = json!({
+            "bruteForceProtected": true, "failureFactor": 2, "waitIncrementSeconds": 600,
+            "maxFailureWaitSeconds": 1200, "maxDeltaTimeSeconds": 3600,
+            "quickLoginCheckMilliSeconds": 0, "minimumQuickLoginWaitSeconds": 0,
+            "permanentLockout": permanent,
+        });
+        let set = realm.call("PUT", "/admin/realms/acme", locks).await;
+        assert_eq!(set.status, 204, "{name}: {}", set.text);
+        let query = format!("/admin/realms/acme/users?email={name}");
+        let found = realm.call("GET", &query, Value::Null).await;
+        let id = found.body[0]["id"].as_str().unwrap();
+        let demanded = json!({ "requiredActions": ["TERMS_AND_CONDITIONS"] });
+        let user_path = format!("/admin/realms/acme/users/{id}");
+        assert_eq!(realm.call("PUT", &user_path, demanded).await.status, 204);
+        let browser = Browser::new(app);
+        let login = browser.open(&url).await.page();
+        let page = if by_provider {
+            let started = browser
+                .get(&login.attr("a#idp-corp", "href").unwrap())
+                .await;
+            let done = corp.answer(&browser, &started, user(name)).await;
+            browser.follow(done).await.page()
+        } else {
+            browser.login(&login, name, PASSWORD).await.page()
+        };
+        let action = page.attr("#kc-action", "data-action");
+        assert_eq!(action.as_deref(), Some("TERMS_AND_CONDITIONS"), "{name}");
+        for _ in 0..2 {
+            let wrong = json!({ "email": name, "password": "wrong" });
+            let login = reqwest::Client::new().post(app.url("/auth/login"));
+            assert_eq!(call(login.json(&wrong)).await.0, 401);
+        }
+        let landing = browser.submit(&page, &[], Some(("accept", "on"))).await;
+        if goes_on {
+            code(&browser, landing).await;
+        } else {
+            let error = landing.param("error");
+            assert_eq!(error.as_deref(), Some("access_denied"), "{name}");
+            assert_eq!(browser.get("/auth/me").await.status, 401);
+        }
+    }
+    corp.realm.finish().await;
+}
+
 #[tokio::test]
 async fn requests_that_expired_are_deleted() {
     let Some(corp) = Corp::new("saml_idp_purge").await else {

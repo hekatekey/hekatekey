@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_server::testing::grants::{CapturingMailer, DEVICE_GRANT};
 use hekatekey_server::testing::oidc::*;
 use hekatekey_server::testing::realm::{world, world_mailing, world_with, World, REDIRECT};
@@ -1114,6 +1115,10 @@ async fn a_device_is_not_approved_before_the_action_is_done() {
         page = browser.approve(&page).await.page();
     }
     assert!(at(&page).is_none(), "{}", page.body);
+    // And once more before the device comes for its tokens.
+    demand(&world, &bob, &["UPDATE_PROFILE"]).await;
+    let refused = poll().await;
+    assert_eq!(refused.body["error"], "invalid_grant", "{}", refused.text);
     world.done().await;
 }
 
@@ -1148,5 +1153,36 @@ async fn an_application_with_its_own_sign_in_page_does_not_skip_the_action() {
     assert!(!is_signed_in(&world, &browser).await);
     let landing = browser.submit(&page, &PROFILE, None).await;
     assert!(landing.param("code").is_some());
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_code_of_an_authenticator_is_limited_and_recorded() {
+    let Some(world) = world("ra_totp").await else {
+        return;
+    };
+    let asked = json!({ "requiredActions": ["CONFIGURE_TOTP"] });
+    for (name, wrong) in [("eve@example.com", 10), (BOB, 1)] {
+        member(&world, name, asked.clone()).await;
+        let browser = Browser::new(&world.app);
+        let (login, _) = world.authorize(&browser, "openid").await;
+        let mut page = browser.login(&login.page(), name, PASSWORD).await.page();
+        for _ in 0..wrong {
+            let typed = browser.submit(&page, &[("totp", "000000")], None);
+            page = typed.await.page();
+            assert!(page.has("#action-error"), "{}", page.body);
+        }
+        let secret = page.text("#totp-secret").expect("a new secret");
+        let code = generate_current_totp_code(secret.trim(), chrono::Utc::now()).unwrap();
+        let landing = browser.submit(&page, &[("totp", &code)], None).await;
+        if wrong == 10 {
+            // The right one is too late.
+            assert!(landing.page().has("#action-error"));
+        } else {
+            assert!(landing.param("code").is_some());
+        }
+        let enrolled = i64::from(wrong != 10);
+        assert_eq!(audited(&world, "mfa_enrolled").await, enrolled, "{name}");
+    }
     world.done().await;
 }
