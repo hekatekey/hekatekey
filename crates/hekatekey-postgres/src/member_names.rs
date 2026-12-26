@@ -209,6 +209,23 @@ pub(crate) async fn member_elsewhere(
     .map_err(db_err)
 }
 
+/// Whether the account is more than `org_id`'s: a member of another
+/// organization, or a platform operator.
+pub(crate) async fn relied_on_elsewhere(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, Error> {
+    if member_elsewhere(tx, org_id, user_id).await? {
+        return Ok(true);
+    }
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM hekatekey_platform_admins WHERE user_id = $1)")
+        .bind(user_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_err)
+}
+
 /// What must hold before the account joins `org_id`: without an email it is
 /// its first organization, and with one no member there goes by it. Takes
 /// the organization's lock and locks the account's row.

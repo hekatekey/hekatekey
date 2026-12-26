@@ -9,14 +9,19 @@
 //! (or its id, while it has none). `master` is the platform itself: only
 //! platform operators sign in to it, and its admin tokens administer every
 //! realm. An organization's own owners and admins administer their realm,
-//! and so does an API key of the organization holding [`ADMIN_SCOPE`];
-//! anyone else is answered 404 for a realm that is not theirs, exactly like
+//! and so does an API key of the organization holding [`ADMIN_SCOPE`]. A
+//! service account, or a member, with roles of the `realm-management`
+//! client may do what those roles allow and no more ([`permissions`]).
+//! Anyone else is answered 404 for a realm that is not theirs, exactly like
 //! one that does not exist.
 //!
 //! **Users and groups** are the organization's members and groups, written
 //! through the same service as SCIM (`crate::scim::service`): the same
 //! rules about owners, accounts other organizations share, passwords and
 //! sessions apply, and every change is an audit event of the organization.
+//!
+//! **Service accounts** ([`service_accounts`]) are users of this API only:
+//! no account, membership or credential stands behind one.
 //!
 //! **Roles.** Hekatekey's membership roles (`owner`, `admin`, `member`,
 //! `viewer`) are realm roles that cannot be edited; mapping one to a user
@@ -39,16 +44,18 @@ mod events;
 mod groups;
 mod identity_providers;
 mod keys;
+mod permissions;
 mod profile;
 mod realms;
 mod roles;
 mod scopes;
+pub(crate) mod service_accounts;
 mod sessions;
 pub mod settings;
 mod token;
 pub(super) mod users;
 
-use axum::extract::FromRequestParts;
+use axum::extract::{FromRequestParts, MatchedPath};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -61,6 +68,7 @@ use serde_json::{json, Value};
 use utoipa_axum::router::OpenApiRouter;
 use uuid::Uuid;
 
+use self::permissions::{Access, Need};
 use crate::auth::login_hardening::{record, ClientContext};
 use crate::scim::auth::{Actor, Caller};
 use crate::scim::render::Base;
@@ -68,8 +76,8 @@ use crate::scim::service::Ctx;
 use crate::{HekatekeyState, Principal};
 
 /// The scope an API key (or a client-credentials token) needs to administer
-/// its own organization through this API — the role Keycloak's
-/// `realm-management` client grants.
+/// its own organization through this API, all of it: what Keycloak's
+/// `realm-admin` role grants.
 pub const ADMIN_SCOPE: &str = "realm-admin";
 
 /// The platform's realm.
@@ -504,6 +512,10 @@ pub(crate) struct Admin {
     pub principal: Principal,
     /// A platform operator: administers every realm.
     pub operator: bool,
+    /// What the caller may do in their own organization.
+    access: Access,
+    /// What the route asks for.
+    need: Need,
     /// Where the request came from, for the audit log.
     pub client: ClientContext,
 }
@@ -521,7 +533,15 @@ impl FromRequestParts<HekatekeyState> for Admin {
                 "HTTP 401 Unauthorized",
             ));
         };
+        // A token a person gave an application administers only with the
+        // scope for it; on its own it is not the person at the keyboard.
+        let delegated = !principal.allows(ADMIN_SCOPE)
+            && parts
+                .extensions
+                .get::<crate::auth::DelegatedToken>()
+                .is_some();
         let operator = match &principal {
+            Principal::User { .. } if delegated => false,
             Principal::User {
                 user_id,
                 session_id,
@@ -531,9 +551,17 @@ impl FromRequestParts<HekatekeyState> for Admin {
             // An agent never administers identities.
             Principal::Agent { .. } => return Err(KcError::forbidden()),
         };
+        let access = Admin::access_of(state, &principal, operator, delegated).await?;
+        let need = parts
+            .extensions
+            .get::<MatchedPath>()
+            .and_then(|path| permissions::need(&parts.method, path.as_str()))
+            .unwrap_or(Need::Full);
         Ok(Admin {
             principal,
             operator,
+            access,
+            need,
             client: ClientContext::from_request_parts(parts, state).await?,
         })
     }
@@ -581,7 +609,7 @@ fn realm_not_found() -> KcError {
 }
 
 impl Admin {
-    /// Whether the caller administers `org_id`: `Ok(true)` yes, `Ok(false)`
+    /// Whether the caller may do this in `org_id`: `Ok(true)` yes, `Ok(false)`
     /// it is the caller's organization but they may not, `Err` not theirs.
     fn manages(&self, org_id: Uuid) -> Result<bool, ()> {
         if self.operator {
@@ -590,14 +618,10 @@ impl Admin {
         if self.principal.org_id() != org_id {
             return Err(());
         }
-        Ok(match &self.principal {
-            Principal::User { role, .. } => role.can_manage(),
-            Principal::ApiKey { .. } => self.principal.allows(ADMIN_SCOPE),
-            Principal::Agent { .. } => false,
-        })
+        Ok(self.meets(self.need))
     }
 
-    /// The realm `name`, if the caller administers it (404 when it is not
+    /// The realm `name`, if the caller may do this there (404 when it is not
     /// theirs or does not exist, 403 when it is theirs but they may not).
     pub async fn realm(&self, state: &HekatekeyState, name: &str) -> KcResult<Realm> {
         let realm = find_realm(state, name).await?.ok_or_else(realm_not_found)?;
@@ -721,8 +745,11 @@ pub(crate) fn object(body: Value) -> KcResult<serde_json::Map<String, Value>> {
 
 /// `GET /admin/serverinfo`: enough of Keycloak's for the tools that check
 /// the version before they talk.
-async fn server_info(_admin: Admin) -> Json<Value> {
-    Json(json!({
+async fn server_info(admin: Admin) -> KcResult<Json<Value>> {
+    if !admin.meets(Need::AnyRole) {
+        return Err(KcError::forbidden());
+    }
+    Ok(Json(json!({
         "systemInfo": {
             "version": COMPATIBLE_VERSION,
             "serverTime": chrono::Utc::now().to_rfc2822(),
@@ -753,7 +780,7 @@ async fn server_info(_admin: Admin) -> Json<Value> {
             "clientSignatureSymmetricAlgorithms": [],
             "clientSignatureAsymmetricAlgorithms": []
         }
-    }))
+    })))
 }
 
 /// A query-string boolean as clients send it (`true`, `True`, `1`, ...).

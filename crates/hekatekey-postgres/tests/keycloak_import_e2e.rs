@@ -156,6 +156,24 @@ async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed()
     );
     assert_eq!(summary.passwords_imported, 4);
     assert_eq!(summary.totp_imported, 1);
+    assert_eq!(summary.service_accounts, 1, "webapp");
+    let (id, username): (uuid::Uuid, String) =
+        sqlx::query_as("SELECT user_id, username FROM hekatekey_keycloak_service_accounts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(id.to_string(), "78838b69-e5d4-4735-9528-070f357715ad");
+    assert_eq!(username, "service-account-webapp");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM hekatekey_users WHERE user_id = \
+             (SELECT user_id FROM hekatekey_keycloak_service_accounts)"
+        )
+        .await,
+        0,
+        "not an account that can sign in"
+    );
 
     // The hashes are Keycloak's, as PHC strings.
     assert!(stored_hash(&pool, "alice@acme.example.test")
@@ -408,6 +426,8 @@ async fn re_import_is_idempotent_and_keeps_changed_passwords() {
         "hekatekey_oauth_clients",
         "hekatekey_keycloak_roles",
         "hekatekey_mfa",
+        "hekatekey_keycloak_service_accounts",
+        "hekatekey_keycloak_service_account_roles",
     ];
     let mut before = Vec::new();
     for t in tables {
@@ -468,6 +488,7 @@ async fn dry_run_reports_real_counts_and_writes_nothing() {
         "hekatekey_users",
         "hekatekey_oauth_clients",
         "hekatekey_credentials",
+        "hekatekey_keycloak_service_accounts",
     ] {
         assert_eq!(
             count(&pool, &format!("SELECT count(*) FROM {t}")).await,

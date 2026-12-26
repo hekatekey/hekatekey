@@ -1,18 +1,23 @@
 //! PostgreSQL storage for SAML 2.0 Identity Providers (SP broker),
-//! SAML 2.0 Service Providers (IdP clients), and single-use `InResponseTo` /
-//! assertion `ID` replay tracking.
+//! SAML 2.0 Service Providers (IdP clients), single-use `InResponseTo` /
+//! assertion `ID` replay tracking, and the SAML signing keys.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
+use hekatekey_identity::saml::keys::{
+    activation_step, retirement_step, KeyStep, NewSamlSigningKey, SamlSigningKey,
+};
 use hekatekey_identity::saml::models::{
     NewSamlIdentityProvider, NewSamlServiceProvider, SamlAuthRequestRecord, SamlIdentityProvider,
     SamlServiceProvider, UpdateSamlIdentityProvider, UpdateSamlServiceProvider,
 };
 use hekatekey_identity::saml::store::{
-    SamlProviderStore, SamlRequestStore, SamlServiceProviderStore,
+    KeyStepOutcome, SamlProviderStore, SamlRequestStore, SamlServiceProviderStore,
+    SamlSigningKeyStore,
 };
-use sqlx::{PgPool, Row};
+use hekatekey_identity::signing_key::{SealedPrivateKey, SigningKeyState};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 /// SAML 2.0 schema migrations. Run idempotently by `schema::migrate`.
@@ -74,6 +79,52 @@ CREATE INDEX IF NOT EXISTS hekatekey_hekatekey_saml_auth_requests_expires_idx
     ON hekatekey_saml_auth_requests (expires_at);
 "#;
 
+/// The deployment's SAML signing keys, and every certificate an upstream
+/// identity provider may sign with instead of one.
+pub const SIGNING_KEY_MIGRATIONS: &str = r#"
+-- SAML signing keys (RSA), apart from the access-token keys. The private half
+-- is sealed like a token signing key's and destroyed when the key stops
+-- signing. The certificate is kept as it was made: Service Providers compare it.
+CREATE TABLE IF NOT EXISTS hekatekey_saml_signing_keys (
+    kid                 TEXT        PRIMARY KEY,
+    state               TEXT        NOT NULL CHECK (state IN ('next', 'active', 'retiring', 'retired')),
+    certificate_pem     TEXT        NOT NULL,
+    kek_id              TEXT,
+    wrapped_dek         BYTEA,
+    dek_nonce           BYTEA,
+    private_ciphertext  BYTEA,
+    private_nonce       BYTEA,
+    created_at          TIMESTAMPTZ NOT NULL,
+    activated_at        TIMESTAMPTZ,
+    retired_at          TIMESTAMPTZ
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_saml_signing_keys_one_active_idx
+    ON hekatekey_saml_signing_keys (state) WHERE state = 'active';
+
+CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_saml_signing_keys_one_next_idx
+    ON hekatekey_saml_signing_keys (state) WHERE state = 'next';
+
+-- The first statement only matters when the bundle runs again: the UPDATE
+-- names a column the last one dropped.
+ALTER TABLE hekatekey_saml_identity_providers ADD COLUMN IF NOT EXISTS x509_cert_pem TEXT;
+
+ALTER TABLE hekatekey_saml_identity_providers ADD COLUMN IF NOT EXISTS x509_certs_pem TEXT[];
+
+UPDATE hekatekey_saml_identity_providers
+    SET x509_certs_pem = ARRAY[x509_cert_pem] WHERE x509_certs_pem IS NULL;
+
+ALTER TABLE hekatekey_saml_identity_providers ALTER COLUMN x509_certs_pem SET NOT NULL;
+
+ALTER TABLE hekatekey_saml_identity_providers DROP COLUMN x509_cert_pem;
+"#;
+
+/// Serializes changes of the SAML signing keys — distinct from every other
+/// lock key.
+const SAML_KEY_LOCK_KEY: i64 = 0x5341_4d4c_4b45_5953;
+
+const KEY_COLUMNS: &str = "kid, state, certificate_pem, created_at, activated_at, retired_at";
+
 const KIND_AUTHN_REQUEST: &str = "authn_request";
 const KIND_ASSERTION_REPLAY: &str = "assertion_replay";
 
@@ -111,7 +162,7 @@ fn idp_from_row(row: &sqlx::postgres::PgRow) -> Result<SamlIdentityProvider, Err
         display_name: row.try_get("display_name").map_err(db_err)?,
         entity_id: row.try_get("entity_id").map_err(db_err)?,
         sso_url: row.try_get("sso_url").map_err(db_err)?,
-        x509_cert_pem: row.try_get("x509_cert_pem").map_err(db_err)?,
+        x509_certs_pem: row.try_get("x509_certs_pem").map_err(db_err)?,
         name_id_format: row.try_get("name_id_format").map_err(db_err)?,
         want_assertions_signed: row.try_get("want_assertions_signed").map_err(db_err)?,
         enabled: row.try_get("enabled").map_err(db_err)?,
@@ -160,7 +211,7 @@ impl SamlProviderStore for PgSamlStore {
         let now = Utc::now();
         let row = sqlx::query(
             "INSERT INTO hekatekey_saml_identity_providers \
-                (id, org_id, alias, display_name, entity_id, sso_url, x509_cert_pem, \
+                (id, org_id, alias, display_name, entity_id, sso_url, x509_certs_pem, \
                  name_id_format, want_assertions_signed, enabled, jit_provisioning, \
                  created_at, updated_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12) \
@@ -172,7 +223,7 @@ impl SamlProviderStore for PgSamlStore {
         .bind(&input.display_name)
         .bind(&input.entity_id)
         .bind(&input.sso_url)
-        .bind(&input.x509_cert_pem)
+        .bind(&input.x509_certs_pem)
         .bind(&input.name_id_format)
         .bind(input.want_assertions_signed)
         .bind(input.enabled)
@@ -236,7 +287,7 @@ impl SamlProviderStore for PgSamlStore {
         let now = Utc::now();
         let row = sqlx::query(
             "UPDATE hekatekey_saml_identity_providers \
-                SET display_name = $3, entity_id = $4, sso_url = $5, x509_cert_pem = $6, \
+                SET display_name = $3, entity_id = $4, sso_url = $5, x509_certs_pem = $6, \
                     name_id_format = $7, want_assertions_signed = $8, enabled = $9, \
                     jit_provisioning = $10, updated_at = $11 \
               WHERE org_id = $1 AND id = $2 \
@@ -247,7 +298,7 @@ impl SamlProviderStore for PgSamlStore {
         .bind(&input.display_name)
         .bind(&input.entity_id)
         .bind(&input.sso_url)
-        .bind(&input.x509_cert_pem)
+        .bind(&input.x509_certs_pem)
         .bind(&input.name_id_format)
         .bind(input.want_assertions_signed)
         .bind(input.enabled)
@@ -484,5 +535,221 @@ impl SamlRequestStore for PgSamlStore {
             .await
             .map_err(db_err)?;
         Ok(result.rows_affected())
+    }
+}
+
+fn key_from_row(row: &sqlx::postgres::PgRow) -> Result<SamlSigningKey, Error> {
+    let state: String = row.try_get("state").map_err(db_err)?;
+    Ok(SamlSigningKey {
+        kid: row.try_get("kid").map_err(db_err)?,
+        state: SigningKeyState::parse(&state)
+            .ok_or_else(|| Error::Internal(format!("SAML signing key with state {state:?}")))?,
+        certificate_pem: row.try_get("certificate_pem").map_err(db_err)?,
+        created_at: row.try_get("created_at").map_err(db_err)?,
+        activated_at: row.try_get("activated_at").map_err(db_err)?,
+        retired_at: row.try_get("retired_at").map_err(db_err)?,
+    })
+}
+
+/// The key in `state`, of which there is at most one.
+async fn key_in(
+    tx: &mut Transaction<'_, Postgres>,
+    state: SigningKeyState,
+) -> Result<Option<SamlSigningKey>, Error> {
+    let row = sqlx::query(&format!(
+        "SELECT {KEY_COLUMNS} FROM hekatekey_saml_signing_keys WHERE state = $1"
+    ))
+    .bind(state.as_str())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    row.as_ref().map(key_from_row).transpose()
+}
+
+async fn insert_key(
+    tx: &mut Transaction<'_, Postgres>,
+    key: &NewSamlSigningKey,
+    state: SigningKeyState,
+) -> Result<SamlSigningKey, Error> {
+    let activated_at = (state == SigningKeyState::Active).then_some(key.created_at);
+    let sealed = &key.sealed_private;
+    let row = sqlx::query(&format!(
+        "INSERT INTO hekatekey_saml_signing_keys \
+            (kid, state, certificate_pem, kek_id, wrapped_dek, dek_nonce, private_ciphertext, \
+             private_nonce, created_at, activated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         RETURNING {KEY_COLUMNS}"
+    ))
+    .bind(&key.kid)
+    .bind(state.as_str())
+    .bind(&key.certificate_pem)
+    .bind(&sealed.kek_id)
+    .bind(&sealed.wrapped_dek)
+    .bind(&sealed.dek_nonce)
+    .bind(&sealed.ciphertext)
+    .bind(&sealed.nonce)
+    .bind(key.created_at)
+    .bind(activated_at)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    key_from_row(&row)
+}
+
+/// Move `kid` to a state it does not sign in, destroying its private half.
+async fn stop_signing(
+    tx: &mut Transaction<'_, Postgres>,
+    kid: &str,
+    state: SigningKeyState,
+    retired_at: Option<DateTime<Utc>>,
+) -> Result<SamlSigningKey, Error> {
+    let row = sqlx::query(&format!(
+        "UPDATE hekatekey_saml_signing_keys \
+            SET state = $2, retired_at = $3, kek_id = NULL, wrapped_dek = NULL, \
+                dek_nonce = NULL, private_ciphertext = NULL, private_nonce = NULL \
+          WHERE kid = $1 \
+         RETURNING {KEY_COLUMNS}"
+    ))
+    .bind(kid)
+    .bind(state.as_str())
+    .bind(retired_at)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    key_from_row(&row)
+}
+
+impl PgSamlStore {
+    /// A transaction no other change of the SAML signing keys runs beside.
+    async fn key_change(&self) -> Result<Transaction<'static, Postgres>, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(SAML_KEY_LOCK_KEY)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        Ok(tx)
+    }
+}
+
+/// `kid`, and what `step` says of the state it is in.
+async fn step_of(
+    tx: &mut Transaction<'_, Postgres>,
+    kid: &str,
+    step: fn(SigningKeyState) -> KeyStep,
+) -> Result<Option<(SamlSigningKey, KeyStep)>, Error> {
+    let row = sqlx::query(&format!(
+        "SELECT {KEY_COLUMNS} FROM hekatekey_saml_signing_keys WHERE kid = $1"
+    ))
+    .bind(kid)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    let Some(row) = row else { return Ok(None) };
+    let key = key_from_row(&row)?;
+    let step = step(key.state);
+    Ok(Some((key, step)))
+}
+
+#[async_trait]
+impl SamlSigningKeyStore for PgSamlStore {
+    async fn list_saml_keys(&self) -> Result<Vec<SamlSigningKey>, Error> {
+        let rows = sqlx::query(&format!(
+            "SELECT {KEY_COLUMNS} FROM hekatekey_saml_signing_keys ORDER BY created_at DESC, kid"
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.iter().map(key_from_row).collect()
+    }
+
+    async fn active_saml_key(&self) -> Result<Option<(SamlSigningKey, SealedPrivateKey)>, Error> {
+        let row = sqlx::query(&format!(
+            "SELECT {KEY_COLUMNS}, kek_id, wrapped_dek, dek_nonce, private_ciphertext, \
+                    private_nonce \
+             FROM hekatekey_saml_signing_keys WHERE state = 'active'"
+        ))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = row else { return Ok(None) };
+        let sealed = SealedPrivateKey {
+            kek_id: row.try_get("kek_id").map_err(db_err)?,
+            wrapped_dek: row.try_get("wrapped_dek").map_err(db_err)?,
+            dek_nonce: row.try_get("dek_nonce").map_err(db_err)?,
+            ciphertext: row.try_get("private_ciphertext").map_err(db_err)?,
+            nonce: row.try_get("private_nonce").map_err(db_err)?,
+        };
+        Ok(Some((key_from_row(&row)?, sealed)))
+    }
+
+    async fn ensure_active_saml_key(&self, candidate: &NewSamlSigningKey) -> Result<(), Error> {
+        let mut tx = self.key_change().await?;
+        if key_in(&mut tx, SigningKeyState::Active).await?.is_none() {
+            insert_key(&mut tx, candidate, SigningKeyState::Active).await?;
+        }
+        tx.commit().await.map_err(db_err)
+    }
+
+    async fn prepare_saml_key(
+        &self,
+        candidate: &NewSamlSigningKey,
+    ) -> Result<(SamlSigningKey, bool), Error> {
+        let mut tx = self.key_change().await?;
+        let prepared = match key_in(&mut tx, SigningKeyState::Next).await? {
+            Some(next) => (next, false),
+            None => {
+                let next = insert_key(&mut tx, candidate, SigningKeyState::Next).await?;
+                (next, true)
+            }
+        };
+        tx.commit().await.map_err(db_err)?;
+        Ok(prepared)
+    }
+
+    async fn activate_saml_key(
+        &self,
+        kid: &str,
+        now: DateTime<Utc>,
+    ) -> Result<KeyStepOutcome, Error> {
+        let mut tx = self.key_change().await?;
+        match step_of(&mut tx, kid, activation_step).await? {
+            None => return Ok(KeyStepOutcome::Unknown),
+            Some((key, KeyStep::Done)) => return Ok(KeyStepOutcome::Unchanged(key)),
+            Some((key, KeyStep::Refuse)) => return Ok(KeyStepOutcome::Refused(key)),
+            Some((_, KeyStep::Take)) => {}
+        }
+        if let Some(previous) = key_in(&mut tx, SigningKeyState::Active).await? {
+            stop_signing(&mut tx, &previous.kid, SigningKeyState::Retiring, None).await?;
+        }
+        let row = sqlx::query(&format!(
+            "UPDATE hekatekey_saml_signing_keys SET state = 'active', activated_at = $2 \
+              WHERE kid = $1 RETURNING {KEY_COLUMNS}"
+        ))
+        .bind(kid)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let key = key_from_row(&row)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(KeyStepOutcome::Changed(key))
+    }
+
+    async fn retire_saml_key(
+        &self,
+        kid: &str,
+        now: DateTime<Utc>,
+    ) -> Result<KeyStepOutcome, Error> {
+        let mut tx = self.key_change().await?;
+        match step_of(&mut tx, kid, retirement_step).await? {
+            None => return Ok(KeyStepOutcome::Unknown),
+            Some((key, KeyStep::Done)) => return Ok(KeyStepOutcome::Unchanged(key)),
+            Some((key, KeyStep::Refuse)) => return Ok(KeyStepOutcome::Refused(key)),
+            Some((_, KeyStep::Take)) => {}
+        }
+        let key = stop_signing(&mut tx, kid, SigningKeyState::Retired, Some(now)).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(KeyStepOutcome::Changed(key))
     }
 }

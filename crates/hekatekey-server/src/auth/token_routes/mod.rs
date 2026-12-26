@@ -436,6 +436,8 @@ pub(crate) struct ClaimExtras {
     pub audience: Option<Audience>,
     /// RFC 9396 §9.1: the authorization details the token carries.
     pub authorization_details: Option<serde_json::Value>,
+    /// Claims only a token of a Keycloak-compatible realm carries.
+    pub realm_claims: serde_json::Map<String, serde_json::Value>,
 }
 
 mod service;

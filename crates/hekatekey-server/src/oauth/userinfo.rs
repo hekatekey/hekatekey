@@ -291,7 +291,13 @@ async fn respond(
         Err(_) => return invalid_token(),
     };
     let claims = &resolved.claims;
-    if claims.kind != TokenSubjectKind::User || claims.client_id == FIRST_PARTY_CLIENT_ID {
+    // A client's own token (`client_credentials` with `openid`) is about
+    // its service account.
+    let service_account = claims.kind == TokenSubjectKind::Client
+        && hekatekey_identity::oauth_client::looks_like_client_id(&claims.client_id);
+    if !service_account
+        && (claims.kind != TokenSubjectKind::User || claims.client_id == FIRST_PARTY_CLIENT_ID)
+    {
         return bearer_error(
             StatusCode::FORBIDDEN,
             "insufficient_scope",
@@ -323,6 +329,11 @@ async fn respond(
         }
         Err(_) => return invalid_token(),
     };
+    let mut body: Map<String, Value> = Map::new();
+    if service_account {
+        body.insert("sub".into(), json!(claims.sub));
+        return answer(state, &config, &client, body).await;
+    }
     let subjects = match state.oauth.subject_resolver().await {
         Ok(subjects) => subjects,
         Err(e) => return crate::internal_error("subject identifiers", e).into_response(),
@@ -341,7 +352,6 @@ async fn respond(
         Ok(None) => return invalid_token(),
         Err(e) => return e.into_response(),
     };
-    let mut body: Map<String, Value> = Map::new();
     body.insert("sub".into(), json!(subjects.subject_for(&client, user_id)));
     let userinfo = (!requested.userinfo.is_empty()).then_some(&requested.userinfo);
     body.extend(claims_for(&profile, &scopes, userinfo));
@@ -353,6 +363,17 @@ async fn respond(
             Err(e) => return e.into_response(),
         }
     }
+    answer(state, &config, &client, body).await
+}
+
+/// `body` as JSON, or as a JWT for a client registered for signed
+/// responses.
+async fn answer(
+    state: &HekatekeyState,
+    config: &crate::auth::token_routes::TokenConfig,
+    client: &hekatekey_identity::oauth_client::OAuthClient,
+    mut body: Map<String, Value>,
+) -> Response {
     let mut signed = client
         .metadata
         .userinfo_signed_response_alg
@@ -360,7 +381,7 @@ async fn respond(
         .and_then(hekatekey_identity::signing_key::SigningAlgorithm::parse);
     // FAPI 2.0 §5.4.1: a FAPI client's signed UserInfo uses PS256 or ES256.
     if signed.is_some() {
-        match crate::fapi::profile_for(state, &client).await {
+        match crate::fapi::profile_for(state, client).await {
             Ok(profile) if profile.is_fapi() => {
                 signed = Some(crate::fapi::fapi_signing_algorithm(signed))
             }

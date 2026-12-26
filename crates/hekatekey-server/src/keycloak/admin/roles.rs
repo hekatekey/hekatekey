@@ -6,6 +6,10 @@
 //! exactly one, and mapping another to them changes their membership role
 //! (owners stay out of reach, as with SCIM). Every other role is stored in
 //! `hekatekey_keycloak_roles`.
+//!
+//! The roles of the `realm-management` client administer the realm
+//! ([`super::permissions`]): a caller gives and takes only the ones they
+//! hold, whether named directly or inside a composite.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -22,6 +26,8 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::clients::{client_by_uuid, client_uuid, org_clients, ClientIds};
+use super::permissions::check_not_built_in;
+use super::service_accounts::{self, account};
 use super::users::{all_records, record, representations};
 use super::{created, db, object, page, search_term, Admin, KcError, KcResult, Realm};
 use crate::auth::login_hardening::ClientContext;
@@ -60,6 +66,10 @@ impl AnyRole {
             AnyRole::BuiltIn(role) => built_in_id(org_id, *role),
             AnyRole::Stored(row) => row.role_id,
         }
+    }
+
+    fn of_client(&self) -> bool {
+        matches!(self, AnyRole::Stored(row) if row.client_id.is_some())
     }
 }
 
@@ -276,6 +286,7 @@ async fn create_role(
     container: &Container,
     body: Value,
 ) -> KcResult<(String, Uuid)> {
+    check_not_built_in(realm, container.client_id())?;
     let body = object(body)?;
     let (name, description, attributes) = representation_fields(&body)?;
     let name = name
@@ -285,6 +296,20 @@ async fn create_role(
     if matches!(container, Container::Realm) && built_in_named(&name).is_some() {
         return Err(taken());
     }
+    // Resolved before anything is written: a refused composite leaves no
+    // role behind.
+    let children = match body
+        .get("composites")
+        .and_then(|c| c.get("realm"))
+        .and_then(Value::as_array)
+    {
+        Some(names) => {
+            let named: Vec<Value> = names.iter().map(|n| json!({ "name": n })).collect();
+            resolve(state, realm, Some(&Container::Realm), &Value::Array(named)).await?
+        }
+        None => Vec::new(),
+    };
+    check_roles(state, admin, realm, &children).await?;
     let id = Uuid::now_v7();
     let role = KeycloakRole {
         role_id: id,
@@ -310,28 +335,7 @@ async fn create_role(
             role_metadata(&role),
         )
         .await;
-    if let Some(Value::Array(children)) =
-        body.get("composites")
-            .and_then(|c| c.get("realm"))
-            .map(|r| {
-                Value::Array(
-                    r.as_array()
-                        .map(|names| names.iter().map(|n| json!({ "name": n })).collect())
-                        .unwrap_or_default(),
-                )
-            })
-    {
-        if !children.is_empty() {
-            let children = resolve(
-                state,
-                realm,
-                Some(&Container::Realm),
-                &Value::Array(children),
-            )
-            .await?;
-            add_composites(state, realm, id, &children).await?;
-        }
-    }
+    add_composites(state, realm, id, &children).await?;
     Ok((name, id))
 }
 
@@ -360,6 +364,7 @@ async fn update_role(
     let AnyRole::Stored(row) = role else {
         return Err(built_in_refused());
     };
+    check_not_built_in(realm, row.client_id.as_deref())?;
     let body = object(body)?;
     let (name, description, attributes) = representation_fields(&body)?;
     let name = name.filter(|n| !n.is_empty()).unwrap_or(row.name.clone());
@@ -409,6 +414,7 @@ async fn delete_role(
     let AnyRole::Stored(row) = role else {
         return Err(built_in_refused());
     };
+    check_not_built_in(realm, row.client_id.as_deref())?;
     state
         .keycloak()
         .delete_role(realm.org_id, row.role_id)
@@ -612,38 +618,38 @@ async fn group_chain(state: &HekatekeyState, realm: &Realm, group_id: Uuid) -> K
     Ok(chain)
 }
 
-/// Every stored role a member holds: directly, through their groups (and
-/// those groups' parents), and through composites.
-async fn effective_stored(
+/// The roles a member of the group gets: its own and its parents', with
+/// their composites.
+pub(super) async fn group_grants(
     state: &HekatekeyState,
     realm: &Realm,
-    user_id: Uuid,
+    group_id: Uuid,
 ) -> KcResult<HashSet<Uuid>> {
-    let mut ids: Vec<Uuid> = direct(state, realm, RoleHolder::User(user_id))
-        .await?
-        .into_iter()
-        .map(|r| r.role_id)
-        .collect();
-    let groups = state
-        .storage
-        .groups
-        .list_groups_for_user(realm.org_id, user_id)
-        .await?;
-    for group in groups {
-        for id in group_chain(state, realm, group.group_id).await? {
-            ids.extend(
-                direct(state, realm, RoleHolder::Group(id))
-                    .await?
-                    .into_iter()
-                    .map(|r| r.role_id),
-            );
-        }
+    let mut ids = Vec::new();
+    for id in group_chain(state, realm, group_id).await? {
+        ids.extend(
+            direct(state, realm, RoleHolder::Group(id))
+                .await?
+                .into_iter()
+                .map(|r| r.role_id),
+        );
     }
     closure(state, realm, &ids).await
 }
 
-async fn user_id(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<Uuid> {
-    Ok(record(state, realm.org_id, raw).await?.user_id)
+/// Refuse roles that hold, themselves or through composites, an admin role
+/// the caller does not.
+async fn check_roles(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    roles: &[AnyRole],
+) -> KcResult<()> {
+    let ids: Vec<Uuid> = roles.iter().map(|r| r.id(realm.org_id)).collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    admin.check_grants(realm, &closure(state, realm, &ids).await?)
 }
 
 async fn group_id(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<Uuid> {
@@ -760,14 +766,26 @@ async fn change_mappings(
     add: bool,
 ) -> KcResult<()> {
     let Target { holder, container } = target;
+    admin.check_user(state, realm, holder).await?;
     let roles = resolve(state, realm, Some(container), body).await?;
+    check_roles(state, admin, realm, &roles).await?;
     let (built_in, stored) = split(roles);
     if !built_in.is_empty() {
-        let RoleHolder::User(user_id) = holder else {
-            return Err(KcError::not_implemented(
-                "Hekatekey's membership roles are held by members, not groups",
-            ));
+        let user_id = match holder {
+            RoleHolder::User(user_id) => user_id,
+            RoleHolder::ServiceAccount(_) => {
+                return Err(KcError::bad_request(
+                    "owner, admin, member and viewer are held by members: a service account \
+                     administers the realm with the roles of the realm-management client",
+                ))
+            }
+            RoleHolder::Group(_) => {
+                return Err(KcError::not_implemented(
+                    "Hekatekey's membership roles are held by members, not groups",
+                ))
+            }
         };
+        admin.check_membership_roles(&built_in)?;
         let current = membership_role(state, realm, user_id).await?;
         let wanted = if add {
             match built_in.as_slice() {
@@ -804,7 +822,7 @@ async fn change_mappings(
         metadata["clientId"] = json!(client);
     }
     let user = match holder {
-        RoleHolder::User(user) => Some(user),
+        RoleHolder::User(user) | RoleHolder::ServiceAccount(user) => Some(user),
         RoleHolder::Group(group) => {
             metadata["groupId"] = json!(group);
             None
@@ -829,10 +847,8 @@ pub(super) async fn user_mappings(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
-    let user = user_id(&state, &realm, &id).await?;
-    Ok(Json(
-        all_mappings(&state, &realm, RoleHolder::User(user)).await?,
-    ))
+    let holder = account(&state, realm.org_id, &id).await?.holder();
+    Ok(Json(all_mappings(&state, &realm, holder).await?))
 }
 
 async fn user_in_container(
@@ -841,9 +857,9 @@ async fn user_in_container(
     realm: &str,
     id: &str,
     client: Option<&str>,
-) -> KcResult<(Realm, Uuid, Container)> {
+) -> KcResult<(Realm, RoleHolder, Container)> {
     let realm = admin.realm(state, realm).await?;
-    let user = user_id(state, &realm, id).await?;
+    let user = account(state, realm.org_id, id).await?.holder();
     let container = match client {
         None => Container::Realm,
         Some(raw) => Container::Client(Box::new(client_by_uuid(state, &realm, raw).await?)),
@@ -864,13 +880,20 @@ async fn list_holder(
 async fn effective(
     state: &HekatekeyState,
     realm: &Realm,
-    user: Uuid,
+    user: RoleHolder,
     container: &Container,
 ) -> KcResult<Vec<AnyRole>> {
-    let held = effective_stored(state, realm, user).await?;
+    let held = match user {
+        RoleHolder::User(id) | RoleHolder::ServiceAccount(id) => state
+            .keycloak()
+            .effective_roles(realm.org_id, id)
+            .await
+            .map_err(db("reading role mappings"))?,
+        RoleHolder::Group(id) => group_grants(state, realm, id).await?,
+    };
     let mut roles = Vec::new();
-    if matches!(container, Container::Realm) {
-        roles.push(AnyRole::BuiltIn(membership_role(state, realm, user).await?));
+    if let (Container::Realm, RoleHolder::User(id)) = (container, user) {
+        roles.push(AnyRole::BuiltIn(membership_role(state, realm, id).await?));
     }
     roles.extend(
         stored_roles(state, realm.org_id, container)
@@ -882,10 +905,12 @@ async fn effective(
     Ok(roles)
 }
 
+/// The roles of `container` the caller could still map to `user`.
 async fn available(
     state: &HekatekeyState,
+    admin: &Admin,
     realm: &Realm,
-    user: Uuid,
+    user: RoleHolder,
     container: &Container,
 ) -> KcResult<Vec<AnyRole>> {
     let held: HashSet<Uuid> = effective(state, realm, user, container)
@@ -893,11 +918,22 @@ async fn available(
         .iter()
         .map(|r| r.id(realm.org_id))
         .collect();
-    Ok(container_roles(state, realm, container)
-        .await?
-        .into_iter()
-        .filter(|r| !held.contains(&r.id(realm.org_id)))
-        .collect())
+    let mut roles = Vec::new();
+    for role in container_roles(state, realm, container).await? {
+        let mappable = match &role {
+            AnyRole::BuiltIn(built_in) => {
+                matches!(user, RoleHolder::User(_))
+                    && admin.check_membership_roles(&[*built_in]).is_ok()
+            }
+            AnyRole::Stored(_) => check_roles(state, admin, realm, std::slice::from_ref(&role))
+                .await
+                .is_ok(),
+        };
+        if mappable && !held.contains(&role.id(realm.org_id)) {
+            roles.push(role);
+        }
+    }
+    Ok(roles)
 }
 
 pub(super) async fn user_realm_mappings(
@@ -906,7 +942,7 @@ pub(super) async fn user_realm_mappings(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<Json<Value>> {
     let (realm, user, container) = user_in_container(&state, &admin, &realm, &id, None).await?;
-    list_holder(&state, &realm, RoleHolder::User(user), &container).await
+    list_holder(&state, &realm, user, &container).await
 }
 
 pub(super) async fn user_client_mappings(
@@ -916,7 +952,7 @@ pub(super) async fn user_client_mappings(
 ) -> KcResult<Json<Value>> {
     let (realm, user, container) =
         user_in_container(&state, &admin, &realm, &id, Some(&client)).await?;
-    list_holder(&state, &realm, RoleHolder::User(user), &container).await
+    list_holder(&state, &realm, user, &container).await
 }
 
 pub(super) async fn user_realm_effective(
@@ -946,7 +982,7 @@ pub(super) async fn user_realm_available(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<Json<Value>> {
     let (realm, user, container) = user_in_container(&state, &admin, &realm, &id, None).await?;
-    let roles = available(&state, &realm, user, &container).await?;
+    let roles = available(&state, &admin, &realm, user, &container).await?;
     Ok(Json(Value::Array(render(&state, &realm, &roles).await?)))
 }
 
@@ -957,7 +993,7 @@ pub(super) async fn user_client_available(
 ) -> KcResult<Json<Value>> {
     let (realm, user, container) =
         user_in_container(&state, &admin, &realm, &id, Some(&client)).await?;
-    let roles = available(&state, &realm, user, &container).await?;
+    let roles = available(&state, &admin, &realm, user, &container).await?;
     Ok(Json(Value::Array(render(&state, &realm, &roles).await?)))
 }
 
@@ -975,7 +1011,7 @@ pub(super) async fn add_user_realm_mappings(
         &realm,
         client,
         Target {
-            holder: RoleHolder::User(user),
+            holder: user,
             container: &container,
         },
         &body,
@@ -999,7 +1035,7 @@ pub(super) async fn remove_user_realm_mappings(
         &realm,
         client,
         Target {
-            holder: RoleHolder::User(user),
+            holder: user,
             container: &container,
         },
         &body,
@@ -1024,7 +1060,7 @@ pub(super) async fn add_user_client_mappings(
         &realm,
         context,
         Target {
-            holder: RoleHolder::User(user),
+            holder: user,
             container: &container,
         },
         &body,
@@ -1049,7 +1085,7 @@ pub(super) async fn remove_user_client_mappings(
         &realm,
         context,
         Target {
-            holder: RoleHolder::User(user),
+            holder: user,
             container: &container,
         },
         &body,
@@ -1338,6 +1374,7 @@ pub(super) async fn get_by_id(
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
     let role = by_id(&state, &realm, &id).await?;
+    admin.check_role(role.of_client(), false)?;
     one(&state, &realm, &role).await
 }
 
@@ -1374,6 +1411,7 @@ pub(super) async fn update_by_id(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let role = by_id(&state, &realm, &id).await?;
+    admin.check_role(role.of_client(), true)?;
     update_role(&state, &admin, &realm, &role, body).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1408,6 +1446,7 @@ pub(super) async fn delete_by_id(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let role = by_id(&state, &realm, &id).await?;
+    admin.check_role(role.of_client(), true)?;
     delete_role(&state, &admin, &realm, &role).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1438,7 +1477,9 @@ async fn change_composites(
     let AnyRole::Stored(row) = role else {
         return Err(composites_refused());
     };
+    check_not_built_in(realm, row.client_id.as_deref())?;
     let roles = resolve(state, realm, None, body).await?;
+    check_roles(state, admin, realm, &roles).await?;
     if add {
         add_composites(state, realm, row.role_id, &roles).await?;
     } else {
@@ -1486,6 +1527,7 @@ pub(super) async fn composites_by_id(
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
     let role = by_id(&state, &realm, &id).await?;
+    admin.check_role(role.of_client(), false)?;
     list_composites(&state, &realm, &role).await
 }
 
@@ -1543,6 +1585,7 @@ pub(super) async fn add_composites_by_id(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let role = by_id(&state, &realm, &id).await?;
+    admin.check_role(role.of_client(), true)?;
     change_composites(&state, &admin, &realm, &role, &body, true).await
 }
 
@@ -1554,6 +1597,7 @@ pub(super) async fn remove_composites_by_id(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let role = by_id(&state, &realm, &id).await?;
+    admin.check_role(role.of_client(), true)?;
     change_composites(&state, &admin, &realm, &role, &body, false).await
 }
 
@@ -1561,11 +1605,16 @@ pub(super) async fn remove_composites_by_id(
 
 async fn role_users(
     state: &HekatekeyState,
+    admin: &Admin,
     realm: &Realm,
     role: &AnyRole,
     q: &RoleQuery,
 ) -> KcResult<Json<Value>> {
+    if !admin.sees_users() {
+        return Ok(Json(json!([])));
+    }
     let records = all_records(state, realm.org_id).await?;
+    let mut service = Vec::new();
     let holders: Vec<_> = match role {
         AnyRole::BuiltIn(r) => {
             let members = state.orgs.list_members(realm.org_id).await?;
@@ -1584,13 +1633,20 @@ async fn role_users(
                 .role_members(realm.org_id, row.role_id)
                 .await
                 .map_err(db("reading role holders"))?;
+            let clients = ClientIds::load(state, realm).await?;
+            for account in service_accounts::all(state, realm).await? {
+                if ids.contains(&account.user_id) {
+                    service.push(service_accounts::representation(&account, &clients));
+                }
+            }
             records
                 .into_iter()
                 .filter(|rec| ids.contains(&rec.user_id))
                 .collect()
         }
     };
-    let users = representations(state, realm.org_id, &holders).await?;
+    let mut users = representations(state, realm.org_id, &holders).await?;
+    users.extend(service);
     Ok(Json(Value::Array(page(
         users,
         q.first,
@@ -1606,7 +1662,7 @@ pub(super) async fn realm_role_users(
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
     let role = by_name(&state, &realm, &Container::Realm, &name).await?;
-    role_users(&state, &realm, &role, &q).await
+    role_users(&state, &admin, &realm, &role, &q).await
 }
 
 pub(super) async fn client_role_users(
@@ -1618,5 +1674,5 @@ pub(super) async fn client_role_users(
     let realm = admin.realm(&state, &realm).await?;
     let container = client_container(&state, &realm, &id).await?;
     let role = by_name(&state, &realm, &container, &name).await?;
-    role_users(&state, &realm, &role, &q).await
+    role_users(&state, &admin, &realm, &role, &q).await
 }

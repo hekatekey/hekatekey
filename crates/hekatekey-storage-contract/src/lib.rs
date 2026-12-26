@@ -15,6 +15,7 @@ use hekatekey_identity::credential::CredentialStore;
 use hekatekey_identity::device::DeviceAuthorizationStore;
 use hekatekey_identity::group::GroupStore;
 use hekatekey_identity::invitation::InvitationStore;
+use hekatekey_identity::keycloak_storage::KeycloakStore;
 use hekatekey_identity::lockout::LockoutStore;
 use hekatekey_identity::mfa::MfaStore;
 use hekatekey_identity::org_store::OrganizationStore;
@@ -34,10 +35,12 @@ pub mod administration;
 pub mod clients;
 pub mod grants;
 pub mod identity;
+pub mod keycloak;
 pub mod login_hardening;
 pub mod member_names;
 pub mod password_reset;
 pub mod provision;
+pub mod saml;
 pub mod tokens;
 
 /// The stores the scenarios use, all of one backend.
@@ -70,6 +73,8 @@ pub struct Stores {
     pub jwt_replay: Arc<dyn JwtReplayStore>,
     pub federated_identities: Arc<dyn FederatedIdentityStore>,
     pub subject_salt: Arc<dyn SubjectSaltStore>,
+    /// `None` for a backend without Keycloak's realms.
+    pub keycloak: Option<Arc<dyn KeycloakStore>>,
 }
 
 impl From<Storage> for Stores {
@@ -103,6 +108,7 @@ impl From<Storage> for Stores {
             jwt_replay: s.jwt_replay,
             federated_identities: s.federated_identities,
             subject_salt: s.subject_salt,
+            keycloak: s.keycloak,
         }
     }
 }
@@ -211,6 +217,31 @@ macro_rules! member_name_contract {
             member_names::a_name_and_an_email_never_name_two_members,
             member_names::a_user_without_an_email_goes_with_the_membership,
             member_names::an_account_shared_with_another_organization_keeps_its_email,
+        }
+    };
+}
+
+/// [`identity_contract!`] for a backend that has a `KeycloakStore`.
+#[macro_export]
+macro_rules! keycloak_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            keycloak::a_service_account_is_stored_in_its_realm,
+            keycloak::a_service_account_goes_with_its_client_and_the_grant,
+            keycloak::a_service_account_holds_roles_and_groups,
+            keycloak::a_realm_gets_its_admin_roles_once,
+        }
+    };
+}
+
+/// The same for SAML, which a backend may not have yet: `$open` returns
+/// `Option<(Arc<dyn SamlStorage>, Guard)>`.
+#[macro_export]
+macro_rules! saml_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            saml::a_saml_key_is_rolled_over_one_step_at_a_time,
+            saml::instances_agree_on_one_saml_key,
         }
     };
 }

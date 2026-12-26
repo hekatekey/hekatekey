@@ -639,7 +639,7 @@ impl ScimStore for PgScimStore {
         }
         guard_owner(Some(role), write)?;
         let exclusive =
-            owns_account && !member_names::member_elsewhere(&mut tx, org_id, user_id).await?;
+            owns_account && !member_names::relied_on_elsewhere(&mut tx, org_id, user_id).await?;
         let changes_email = write.account_email != AccountEmail::Keep
             && write.account_email.address().map(str::to_lowercase)
                 != email.as_deref().map(str::to_lowercase);
@@ -662,7 +662,7 @@ impl ScimStore for PgScimStore {
         if write.password_hash.is_some() && !exclusive {
             return Err(ScimStoreError::Mutability(
                 "the password can only be set for an account this organization provisioned and \
-                 that belongs to no other organization"
+                 that nothing outside it relies on"
                     .into(),
             ));
         }
@@ -782,7 +782,7 @@ impl ScimStore for PgScimStore {
             .await
             .map_err(store_err)?;
         let account_deleted = owns_account.unwrap_or(false)
-            && !member_names::member_elsewhere(&mut tx, org_id, user_id).await?;
+            && !member_names::relied_on_elsewhere(&mut tx, org_id, user_id).await?;
         if account_deleted {
             sqlx::query("DELETE FROM hekatekey_users WHERE user_id = $1")
                 .bind(user_id)
