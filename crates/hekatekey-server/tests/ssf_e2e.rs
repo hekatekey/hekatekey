@@ -1031,9 +1031,14 @@ async fn polling_pages_acknowledges_takes_errors_and_can_wait() {
     assert_eq!((status, waited), (200, json!({"sets": {}})));
     assert!(started.elapsed() >= StdDuration::from_millis(900));
     // A broken body is an RFC 8936 error.
-    let (status, error) = poll_stream(&app, &rx, &id, json!({"maxEvents": -1})).await;
-    assert_eq!(status, 400);
-    assert_eq!(error["err"], "invalid_request");
+    let too_many: serde_json::Map<String, Value> = (0..1001)
+        .map(|i| (format!("j{i}"), json!({"err": "invalid_key"})))
+        .collect();
+    for body in [json!({"maxEvents": -1}), json!({"setErrs": too_many})] {
+        let (status, error) = poll_stream(&app, &rx, &id, body).await;
+        assert_eq!(status, 400);
+        assert_eq!(error["err"], "invalid_request");
+    }
     db.cleanup().await;
 }
 

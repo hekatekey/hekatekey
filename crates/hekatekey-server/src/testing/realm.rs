@@ -134,6 +134,9 @@ impl World {
         oidc.set_session_authentication(id, then, &amr)
             .await
             .unwrap();
+        let mut session = session.clone();
+        session.proved_at = then;
+        self.db.set_session_times(&session).await;
     }
 
     pub async fn set(&self, settings: Value) -> Resp {
