@@ -551,6 +551,7 @@ fn upstream_identity(assertion: &ValidatedSamlAssertion) -> VerifiedUpstreamIden
     });
     VerifiedUpstreamIdentity {
         subject: assertion.name_id.clone(),
+        former_subject: None,
         email,
         email_verified: true,
         display_name,

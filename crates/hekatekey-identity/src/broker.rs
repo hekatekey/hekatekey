@@ -33,7 +33,7 @@ pub use client_auth::{
 };
 pub use preset::{Endpoints, ProviderPreset};
 pub use profile::{identity_from_profile, profile_request, ProfileRequest};
-pub use settings::{claim, AssertionAlgorithm, ClaimFilter, ClaimNames, ProviderSettings};
+pub use settings::{claim, ClaimFilter, ClaimNames, ProviderSettings};
 pub use token::{parse_token_response, refresh_due, refreshed_token, token_to_keep};
 
 use async_trait::async_trait;
@@ -180,10 +180,32 @@ impl IdentityProvider {
     /// links are somebody else's: user 5 of one site is not user 5 of another.
     pub fn keeps_subjects(&self, update: &UpdateIdentityProvider) -> bool {
         let preset = self.provider_preset;
-        preset == update.provider_preset
-            // Microsoft's `sub` does not depend on the tenants allowed.
-            && (preset == ProviderPreset::Microsoft || self.issuer_url == update.issuer_url)
+        if preset != update.provider_preset {
+            return false;
+        }
+        let same_issuer = self.issuer_url == update.issuer_url;
+        if preset == ProviderPreset::Microsoft {
+            return microsoft::same_cloud(&self.issuer_url, &update.issuer_url);
+        }
+        if preset.signs_id_tokens() {
+            return same_issuer;
+        }
+        // Whoever answers there says who the user is, whatever the issuer.
+        same_issuer
+            && self.userinfo_endpoint == update.userinfo_endpoint
+            && self.settings.same_place(&update.settings)
             && self.settings.claims.subject == update.settings.claims.subject
+    }
+
+    /// Whether the provider's word that it verified an email counts. A GitHub
+    /// or GitLab of one's own may confirm none, and mark them all the same.
+    pub fn confirms_emails(&self) -> bool {
+        let preset = self.provider_preset;
+        if !matches!(preset, ProviderPreset::Github | ProviderPreset::Gitlab) {
+            return true;
+        }
+        let public = preset.endpoints(&ProviderSettings::default()).userinfo;
+        self.settings.confirms_emails || self.userinfo_endpoint == public
     }
 }
 
@@ -575,11 +597,15 @@ pub fn build_authorization_url(
     let mut url = validate_https_url("authorization_endpoint", &provider.authorization_endpoint)?;
     let preset = provider.provider_preset;
     let settings = &provider.settings;
-    let scope = if provider.scopes.is_empty() {
-        preset.default_scopes().join(" ")
-    } else {
-        provider.scopes.join(" ")
-    };
+    let mut scopes: Vec<&str> = provider.scopes.iter().map(String::as_str).collect();
+    if scopes.is_empty() {
+        scopes = preset.default_scopes().to_vec();
+    }
+    // Without `profile` Microsoft leaves `oid` out.
+    if preset == ProviderPreset::Microsoft && !scopes.contains(&"profile") {
+        scopes.push("profile");
+    }
+    let scope = scopes.join(" ");
     {
         let mut pairs = url.query_pairs_mut();
         pairs.append_pair("response_type", "code");
@@ -638,6 +664,9 @@ pub fn verify_broker_state(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedUpstreamIdentity {
     pub subject: String,
+    /// What this server knew the user by before `subject`. A link that has it
+    /// is the user's, and gets `subject` instead.
+    pub former_subject: Option<String>,
     pub email: Option<String>,
     pub email_verified: bool,
     pub display_name: Option<String>,
@@ -702,7 +731,8 @@ pub struct IdTokenRules<'a> {
 /// 4. `exp` (required), `nbf`, `iat` pass [`check_times`] with leeway.
 /// 5. `nonce` matches in constant time; it is required, except of a provider
 ///    that sends none ([`ProviderPreset::requires_nonce`]).
-/// 6. `sub` is present and non-empty.
+/// 6. `sub` is present and non-empty; Microsoft's users are known by `tid` and
+///    `oid` instead.
 /// 7. `hd` is one of the hosted domains, when the settings have any.
 pub fn verify_upstream_id_token(
     raw_id_token: &str,
@@ -767,9 +797,14 @@ pub fn verify_upstream_id_token(
         check_hosted_domain(domains, claims.get("hd").and_then(Value::as_str))?;
     }
 
-    let subject = string_claim(&claims, "sub")
+    let mut subject = string_claim(&claims, "sub")
         .map_err(|e| BrokerError::InvalidClaims(e.to_string()))?
         .to_string();
+    let mut former_subject = None;
+    if rules.preset == ProviderPreset::Microsoft {
+        let known = microsoft::subject(iss, &claims)?;
+        former_subject = Some(std::mem::replace(&mut subject, known));
+    }
     let email = claims
         .get("email")
         .and_then(Value::as_str)
@@ -784,6 +819,7 @@ pub fn verify_upstream_id_token(
 
     Ok(VerifiedUpstreamIdentity {
         subject,
+        former_subject,
         email,
         email_verified,
         display_name,
@@ -1004,6 +1040,10 @@ pub trait FederatedIdentityStore: Send + Sync {
         external_email: Option<&str>,
     ) -> Result<FederatedIdentityLink, Error>;
 
+    /// Give the link with the subject `from` the subject `to`, unless a link
+    /// has it already. Returns whether there was one to change.
+    async fn rename_subject(&self, provider_id: Uuid, from: &str, to: &str) -> Result<bool, Error>;
+
     async fn unlink(
         &self,
         org_id: Uuid,
@@ -1033,7 +1073,7 @@ pub fn broker_token_label(org_id: Uuid, link_id: Uuid) -> String {
 #[async_trait]
 pub trait BrokerTokenStore: Send + Sync {
     /// Keep `sealed` for `link_id`, in place of what was kept. `false` when
-    /// there is no such link.
+    /// there is no such link, or its provider no longer keeps tokens.
     async fn put(&self, link_id: Uuid, sealed: &SealedPrivateKey) -> Result<bool, Error>;
 
     /// What is kept for `account_id` at `provider_id`: the newest, when the
@@ -1052,6 +1092,20 @@ pub trait BrokerTokenStore: Send + Sync {
         revision: Uuid,
         sealed: &SealedPrivateKey,
     ) -> Result<bool, Error>;
+
+    /// Take the refresh of what is kept, if it still is `revision` and nobody
+    /// has it at `now`. It is the caller's until `until`, or until the token
+    /// is written or [`Self::release_refresh`] is called.
+    async fn claim_refresh(
+        &self,
+        link_id: Uuid,
+        revision: Uuid,
+        now: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<bool, Error>;
+
+    /// Let another refresh `revision`: this one failed.
+    async fn release_refresh(&self, link_id: Uuid, revision: Uuid) -> Result<(), Error>;
 
     /// Forget every token of `provider_id`. Returns how many there were.
     async fn forget(&self, org_id: Uuid, provider_id: Uuid) -> Result<u64, Error>;
@@ -1094,6 +1148,18 @@ mod tests {
             settings,
             created_at: now,
             updated_at: now,
+        }
+    }
+
+    #[test]
+    fn a_server_of_ones_own_confirms_emails_only_by_setting() {
+        for preset in [ProviderPreset::Github, ProviderPreset::Gitlab] {
+            let mut provider = sample_provider(preset);
+            assert!(provider.confirms_emails(), "{preset:?}");
+            provider.userinfo_endpoint = Some("https://git.test/user".into());
+            assert!(!provider.confirms_emails(), "{preset:?}");
+            provider.settings.confirms_emails = true;
+            assert!(provider.confirms_emails(), "{preset:?}");
         }
     }
 
@@ -1379,6 +1445,7 @@ mod tests {
 
         let verified_id = VerifiedUpstreamIdentity {
             subject: "sub-1".into(),
+            former_subject: None,
             email: Some("ada@example.com".into()),
             email_verified: true,
             display_name: Some("Ada".into()),

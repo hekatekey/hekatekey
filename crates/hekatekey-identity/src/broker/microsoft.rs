@@ -66,6 +66,33 @@ fn is_directory_id(raw: &str) -> bool {
     Uuid::try_parse(raw).is_ok_and(|id| id.hyphenated().to_string() == raw)
 }
 
+/// Who a token from `iss`, already checked, is about: `{tid}:{oid}`. Unlike
+/// `sub`, `oid` is the same for every application registered there.
+pub(super) fn subject(iss: &str, claims: &Map<String, Value>) -> Result<String, BrokerError> {
+    let refused = |reason: &str| BrokerError::InvalidClaims(reason.to_string());
+    let id = |name: &str| {
+        let value = claims.get(name).and_then(Value::as_str);
+        value.filter(|value| is_directory_id(value))
+    };
+    let tid = id("tid")
+        .filter(|tid| split(iss).is_some_and(|(_, tenant, _)| tenant == *tid))
+        .ok_or_else(|| refused("the token does not say which directory it is from (tid)"))?;
+    let oid = id("oid")
+        .ok_or_else(|| refused("the token does not say who the user is in the directory (oid)"))?;
+    Ok(format!("{tid}:{oid}"))
+}
+
+/// Whether both issuers are of one Microsoft, whatever their tenants: a
+/// [`subject`] of one is the same person at the other.
+pub(super) fn same_cloud(one: &str, other: &str) -> bool {
+    match (split(one), split(other)) {
+        (Some((host, _, rest)), Some((other_host, _, other_rest))) => {
+            (host, rest) == (other_host, other_rest)
+        }
+        _ => one == other,
+    }
+}
+
 /// What the tenant in an issuer URL is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tenant {
@@ -162,6 +189,33 @@ mod tests {
         ] {
             assert!(expected("common", tid.clone()).is_err(), "{tid}");
         }
+    }
+
+    #[test]
+    fn a_user_is_known_by_directory_and_object() {
+        const ADA: &str = "00000000-0000-0000-66f3-3332eca7ea81";
+        let of_token = |tid: Value, oid: Value| {
+            let claims = json!({ "tid": tid, "oid": oid, "sub": "pairwise" });
+            subject(&of(CONTOSO), claims.as_object().unwrap())
+        };
+        assert_eq!(
+            of_token(json!(CONTOSO), json!(ADA)),
+            Ok(format!("{CONTOSO}:{ADA}"))
+        );
+        for (tid, oid) in [
+            (json!(CONTOSO), json!(null)),
+            (json!(CONTOSO), json!("ada")),
+            (json!(null), json!(ADA)),
+            // Not the directory that signed.
+            (json!(PERSONAL_TENANT), json!(ADA)),
+        ] {
+            assert!(of_token(tid.clone(), oid.clone()).is_err(), "{tid} {oid}");
+        }
+        assert!(same_cloud(&of("common"), &of(CONTOSO)));
+        assert!(!same_cloud(
+            &of(CONTOSO),
+            &format!("https://login.microsoftonline.us/{CONTOSO}/v2.0")
+        ));
     }
 
     #[test]

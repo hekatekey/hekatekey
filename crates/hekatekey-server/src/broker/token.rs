@@ -17,6 +17,13 @@ use crate::{internal_error, ApiError, HekatekeyState};
 /// given.
 const MIN_VALIDITY: Duration = Duration::seconds(5);
 
+/// How long one request has a refresh to itself: longer than the provider has
+/// to answer.
+const REFRESH_LEASE: Duration = Duration::seconds(30);
+
+/// How often the others look whether it is done.
+const REFRESH_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
 fn seal(
     state: &HekatekeyState,
     org_id: Uuid,
@@ -57,49 +64,87 @@ pub(super) async fn keep(
         &token_to_keep(answer, Utc::now()),
     )?;
     let kept = state.storage.broker_tokens.put(link_id, &sealed).await;
-    // Unlinked meanwhile: there is nobody to keep it for.
+    // Unlinked meanwhile, or the provider no longer keeps tokens: none is kept.
     kept.map(|_| ())
         .map_err(|e| internal_error("keeping an upstream token", e))
 }
 
-/// What is kept for `account_id`, refreshed when it is about to end.
+/// What is kept for `account_id`, refreshed when it is about to end. A
+/// refresh token may be good for one use, so one request alone refreshes it
+/// and the others wait for what it gets.
 pub(crate) async fn current(
     state: &HekatekeyState,
     provider: &IdentityProvider,
     account_id: Uuid,
 ) -> Result<Option<Map<String, Value>>, ApiError> {
     let store = &state.storage.broker_tokens;
-    let org_id = provider.org_id;
-    let read = || async {
-        let stored = store.get(org_id, account_id, provider.id).await;
-        stored.map_err(|e| internal_error("reading an upstream token", e))
-    };
-    let Some(stored) = read().await? else {
-        return Ok(None);
-    };
-    let kept = open(state, org_id, &stored)?;
-    let Some(refresh_token) = refresh_due(&kept, Utc::now(), MIN_VALIDITY) else {
-        return Ok(Some(kept));
-    };
+    let give_up = Utc::now() + REFRESH_LEASE;
+    loop {
+        let stored = store.get(provider.org_id, account_id, provider.id).await;
+        let stored = stored.map_err(|e| internal_error("reading an upstream token", e))?;
+        let Some(stored) = stored else {
+            return Ok(None);
+        };
+        let kept = open(state, provider.org_id, &stored)?;
+        let now = Utc::now();
+        let Some(refresh_token) = refresh_due(&kept, now, MIN_VALIDITY) else {
+            return Ok(Some(kept));
+        };
+        let claimed = store
+            .claim_refresh(stored.link_id, stored.revision, now, now + REFRESH_LEASE)
+            .await
+            .map_err(|e| internal_error("claiming a token refresh", e))?;
+        if claimed {
+            let refresh_token = refresh_token.to_string();
+            let (state, provider) = (state.clone(), provider.clone());
+            // To its end, even if whoever asked goes away: the provider may
+            // have changed the refresh token already.
+            let refreshed = tokio::spawn(async move {
+                refresh(&state, &provider, &stored, &kept, &refresh_token).await
+            });
+            let refreshed = refreshed.await;
+            let refreshed =
+                refreshed.map_err(|e| internal_error("refreshing an upstream token", e))??;
+            if refreshed.is_some() {
+                return Ok(refreshed);
+            }
+        } else if now >= give_up {
+            return Err(not_renewed());
+        } else {
+            tokio::time::sleep(REFRESH_POLL).await;
+        }
+    }
+}
+
+fn not_renewed() -> ApiError {
+    bad_gateway("the identity provider's token was not renewed")
+}
+
+/// Refresh `stored`, which the caller has claimed, and keep the answer.
+/// `None` when what is kept changed or went meanwhile: that has the last word.
+async fn refresh(
+    state: &HekatekeyState,
+    provider: &IdentityProvider,
+    stored: &StoredBrokerToken,
+    kept: &Map<String, Value>,
+    refresh_token: &str,
+) -> Result<Option<Map<String, Value>>, ApiError> {
+    let store = &state.storage.broker_tokens;
     let grant = [
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
     ];
-    let refreshed = request_token(state, provider, &grant).await;
-    let refreshed = refreshed.ok().filter(|t| t.contains_key("access_token"));
-    if let Some(answer) = refreshed {
-        let next = refreshed_token(&kept, answer, Utc::now());
-        let sealed = seal(state, org_id, stored.link_id, &next)?;
-        let replaced = store.replace(stored.link_id, stored.revision, &sealed);
-        let replaced = replaced.await;
-        if replaced.map_err(|e| internal_error("keeping an upstream token", e))? {
-            return Ok(Some(next));
-        }
-    }
-    // Another request may have refreshed it first.
-    match read().await? {
-        Some(newer) if newer.revision != stored.revision => open(state, org_id, &newer).map(Some),
-        Some(_) => Err(bad_gateway("the identity provider's token was not renewed")),
-        None => Ok(None),
-    }
+    let answer = request_token(state, provider, &grant).await;
+    let Some(answer) = answer.ok().filter(|t| t.contains_key("access_token")) else {
+        let released = store.release_refresh(stored.link_id, stored.revision).await;
+        released.map_err(|e| internal_error("releasing a token refresh", e))?;
+        return Err(not_renewed());
+    };
+    let next = refreshed_token(kept, answer, Utc::now());
+    let sealed = seal(state, provider.org_id, stored.link_id, &next)?;
+    let replaced = store.replace(stored.link_id, stored.revision, &sealed);
+    let replaced = replaced.await;
+    replaced
+        .map(|replaced| replaced.then_some(next))
+        .map_err(|e| internal_error("keeping an upstream token", e))
 }

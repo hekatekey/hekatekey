@@ -697,8 +697,11 @@ async fn verify_upstream_identity(
             Some(url) => client::read_json(state, url, bearer).await.ok(),
             None => None,
         };
-        return identity_from_profile(preset, &provider.settings, profile, emails.as_ref())
-            .map_err(claims_error);
+        let mut identity =
+            identity_from_profile(preset, &provider.settings, profile, emails.as_ref())
+                .map_err(claims_error)?;
+        identity.email_verified &= provider.confirms_emails();
+        return Ok(identity);
     }
 
     let jwks_uri = provider.jwks_uri.as_deref().ok_or_else(|| {
@@ -745,7 +748,8 @@ async fn verify_upstream_identity(
             let info = info.as_ref().and_then(Value::as_object);
             // OIDC Core §5.3.4: userinfo sub MUST match ID token sub.
             let same = |info: &&Map<String, Value>| {
-                info.get("sub").and_then(Value::as_str) == Some(verified.subject.as_str())
+                let sub = verified.raw_claims.get("sub");
+                sub.is_some_and(Value::is_string) && info.get("sub") == sub
             };
             if let Some(info) = info.filter(same) {
                 let text = |name: &str| given(info.get(name).and_then(Value::as_str));

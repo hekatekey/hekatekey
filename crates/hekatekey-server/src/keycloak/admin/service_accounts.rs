@@ -212,19 +212,25 @@ pub(super) fn is_enabled(metadata: &ClientMetadata) -> bool {
         .any(|g| g == GRANT_CLIENT_CREDENTIALS)
 }
 
-/// Before a client `keycloak_id` is written: its name is not a built-in
-/// client's, and its service account's username is free.
+/// Refuse a new client the name of a built-in one. A client that has it
+/// already, from before it was built in, stays its administrator's.
+pub(super) fn check_name(keycloak_id: &str) -> KcResult<()> {
+    if keycloak_id == REALM_MANAGEMENT || keycloak_id == BROKER {
+        return Err(KcError::conflict(format!(
+            "Client {keycloak_id} already exists"
+        )));
+    }
+    Ok(())
+}
+
+/// Before a client `keycloak_id` is written: its service account's username
+/// is free.
 pub(super) async fn check(
     state: &HekatekeyState,
     realm: &Realm,
     keycloak_id: &str,
     metadata: &ClientMetadata,
 ) -> KcResult<()> {
-    if keycloak_id == REALM_MANAGEMENT || keycloak_id == BROKER {
-        return Err(KcError::conflict(format!(
-            "Client {keycloak_id} already exists"
-        )));
-    }
     if !is_enabled(metadata) {
         return Ok(());
     }

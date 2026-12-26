@@ -151,7 +151,7 @@ impl ProviderPreset {
             | ProviderPreset::Linkedin
             | ProviderPreset::Paypal
             | ProviderPreset::GenericOidc => &["openid", "email", "profile"],
-            ProviderPreset::Github => &["read:user", "user:email"],
+            ProviderPreset::Github => &["user:email"],
             ProviderPreset::Apple => &["openid", "email", "name"],
             ProviderPreset::Facebook => &["email"],
             ProviderPreset::Gitlab => &["read_user"],

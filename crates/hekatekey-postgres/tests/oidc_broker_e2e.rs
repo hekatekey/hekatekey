@@ -1517,6 +1517,7 @@ async fn github_signs_in_with_the_verified_primary_email() {
             "userinfoEndpoint": format!("{base}/user"),
             "discover": false,
             "linkByVerifiedEmail": true,
+            "settings": { "confirmsEmails": true },
         }),
     )
     .await;
@@ -1692,7 +1693,7 @@ async fn the_keycloak_admin_api_manages_identity_providers() {
         owner
             .put(&one)
             .json(&json!({ "trustEmail": false, "config": {
-                "clientSecret": "another", "jitProvisioning": true, "linkByVerifiedEmail": "?" } })),
+                "clientSecret": "another", "jitProvisioning": true, "linkByVerifiedEmail": "" } })),
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);

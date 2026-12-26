@@ -849,6 +849,7 @@ pub(super) async fn create(
     } else {
         None
     };
+    service_accounts::check_name(&keycloak_id)?;
     service_accounts::check(&state, &realm, &keycloak_id, &metadata).await?;
     let client = state
         .oauth
@@ -990,6 +991,8 @@ pub(super) async fn update(
     )
     .await
     .map_err(|reply| KcError::raw(reply.into_response()))?;
+    // Before anything is written.
+    service_accounts::check(&state, &realm, ids.of(&client.client_id), &metadata).await?;
     let wants_secret = metadata.auth_method().uses_secret();
     let given = body
         .get("secret")
@@ -1018,7 +1021,6 @@ pub(super) async fn update(
             set_secret(&state, &client.client_id, &settings, plaintext).await?;
         }
     }
-    service_accounts::check(&state, &realm, ids.of(&client.client_id), &metadata).await?;
     let updated = state
         .oauth
         .store

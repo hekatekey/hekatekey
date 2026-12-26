@@ -106,6 +106,8 @@ CREATE TABLE IF NOT EXISTS hekatekey_broker_tokens (
     link_id      UUID        PRIMARY KEY
                  REFERENCES hekatekey_broker_federated_identities (id) ON DELETE CASCADE,
     revision     UUID        NOT NULL,
+    -- Until when one request alone refreshes it.
+    refreshing_until TIMESTAMPTZ,
     kek_id       TEXT        NOT NULL,
     wrapped_dek  BYTEA       NOT NULL,
     dek_nonce    BYTEA       NOT NULL,
@@ -668,6 +670,28 @@ impl FederatedIdentityStore for PgBrokerFederatedIdentityStore {
         link_from_row(&row)
     }
 
+    async fn rename_subject(&self, provider_id: Uuid, from: &str, to: &str) -> Result<bool, Error> {
+        let table = self.table;
+        let sql = format!(
+            "UPDATE {table} SET external_subject = $3 \
+             WHERE provider_id = $1 AND external_subject = $2 \
+               AND NOT EXISTS (SELECT 1 FROM {table} \
+                               WHERE provider_id = $1 AND external_subject = $3)"
+        );
+        let renamed = sqlx::query(&sql)
+            .bind(provider_id)
+            .bind(from)
+            .bind(to)
+            .execute(&self.pool)
+            .await;
+        match renamed {
+            Ok(renamed) => Ok(renamed.rows_affected() > 0),
+            // The subject was linked meanwhile.
+            Err(sqlx::Error::Database(db)) if db.is_unique_violation() => Ok(false),
+            Err(e) => Err(db_err(e)),
+        }
+    }
+
     async fn unlink(
         &self,
         org_id: Uuid,
@@ -705,13 +729,30 @@ impl PgBrokerTokenStore {
 #[async_trait]
 impl BrokerTokenStore for PgBrokerTokenStore {
     async fn put(&self, link_id: Uuid, sealed: &SealedPrivateKey) -> Result<bool, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // The provider before its link, as an update that drops links.
+        let keeps = sqlx::query(
+            "SELECT 1 FROM hekatekey_identity_providers provider \
+               JOIN hekatekey_broker_federated_identities link \
+                 ON link.provider_id = provider.id \
+              WHERE link.id = $1 AND provider.settings ->> 'storeTokens' = 'true' \
+                FOR SHARE OF provider",
+        )
+        .bind(link_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if keeps.is_none() {
+            return Ok(false);
+        }
         let written = sqlx::query(
             "INSERT INTO hekatekey_broker_tokens \
                  (link_id, revision, kek_id, wrapped_dek, dek_nonce, ciphertext, nonce) \
              SELECT id, gen_random_uuid(), $2, $3, $4, $5, $6 \
                FROM hekatekey_broker_federated_identities WHERE id = $1 FOR KEY SHARE \
              ON CONFLICT (link_id) DO UPDATE SET \
-                 revision = EXCLUDED.revision, kek_id = EXCLUDED.kek_id, \
+                 revision = EXCLUDED.revision, refreshing_until = NULL, \
+                 kek_id = EXCLUDED.kek_id, \
                  wrapped_dek = EXCLUDED.wrapped_dek, dek_nonce = EXCLUDED.dek_nonce, \
                  ciphertext = EXCLUDED.ciphertext, nonce = EXCLUDED.nonce, updated_at = now()",
         )
@@ -721,9 +762,10 @@ impl BrokerTokenStore for PgBrokerTokenStore {
         .bind(&sealed.dek_nonce)
         .bind(&sealed.ciphertext)
         .bind(&sealed.nonce)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(written.rows_affected() > 0)
     }
 
@@ -769,7 +811,7 @@ impl BrokerTokenStore for PgBrokerTokenStore {
     ) -> Result<bool, Error> {
         let written = sqlx::query(
             "UPDATE hekatekey_broker_tokens SET \
-                 revision = gen_random_uuid(), kek_id = $3, wrapped_dek = $4, dek_nonce = $5, \
+                 revision = gen_random_uuid(), refreshing_until = NULL, kek_id = $3, wrapped_dek = $4, dek_nonce = $5, \
                  ciphertext = $6, nonce = $7, updated_at = now() \
              WHERE link_id = $1 AND revision = $2",
         )
@@ -784,6 +826,41 @@ impl BrokerTokenStore for PgBrokerTokenStore {
         .await
         .map_err(db_err)?;
         Ok(written.rows_affected() > 0)
+    }
+
+    async fn claim_refresh(
+        &self,
+        link_id: Uuid,
+        revision: Uuid,
+        now: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<bool, Error> {
+        let claimed = sqlx::query(
+            "UPDATE hekatekey_broker_tokens SET refreshing_until = $4 \
+             WHERE link_id = $1 AND revision = $2 \
+               AND (refreshing_until IS NULL OR refreshing_until <= $3)",
+        )
+        .bind(link_id)
+        .bind(revision)
+        .bind(now)
+        .bind(until)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(claimed.rows_affected() > 0)
+    }
+
+    async fn release_refresh(&self, link_id: Uuid, revision: Uuid) -> Result<(), Error> {
+        sqlx::query(
+            "UPDATE hekatekey_broker_tokens SET refreshing_until = NULL \
+             WHERE link_id = $1 AND revision = $2",
+        )
+        .bind(link_id)
+        .bind(revision)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(db_err)
     }
 
     async fn forget(&self, org_id: Uuid, provider_id: Uuid) -> Result<u64, Error> {

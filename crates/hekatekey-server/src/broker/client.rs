@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use chrono::Utc;
 use hekatekey_identity::broker::{
     apple_client_secret, assertion_claims, broker_secret_label, parse_token_response,
-    secret_assertion, AssertionAlgorithm, ClientAuthMethod, ClientCredentials, IdentityProvider,
+    secret_assertion, ClientAuthMethod, ClientCredentials, IdentityProvider,
 };
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
@@ -41,11 +41,10 @@ fn client_secret(
     Ok(Some(Zeroizing::new(text)))
 }
 
-async fn credentials(
+fn credentials(
     state: &HekatekeyState,
     provider: &IdentityProvider,
 ) -> Result<ClientCredentials, ApiError> {
-    let failed = |e| internal_error("signing an upstream client assertion", e);
     let settings = &provider.settings;
     let preset = provider.provider_preset;
     let client_id = provider.client_id.as_str();
@@ -61,32 +60,26 @@ async fn credentials(
             .map_err(|e| internal_error("signing the Apple client secret", e))?;
         return Ok(ClientCredentials::post(client_id, Some(&jwt)));
     }
-    let audience = settings.client_assertion_audience.as_deref();
-    let claims = assertion_claims(client_id, audience.unwrap_or(&provider.token_endpoint), now);
-    let assertion = match settings
+    let algorithm = settings
         .assertion_algorithm(preset)
-        .map_err(|e| internal_error("reading the client authentication", e))?
-    {
-        Some(AssertionAlgorithm::Secret(alg)) => {
-            secret_assertion(alg, required()?, &claims).map_err(failed)?
+        .map_err(|e| internal_error("reading the client authentication", e))?;
+    if let Some(alg) = algorithm {
+        let audience = settings.client_assertion_audience.as_deref();
+        let audience = audience.unwrap_or(&provider.token_endpoint);
+        let claims = assertion_claims(client_id, audience, now);
+        let assertion = secret_assertion(alg, required()?, &claims)
+            .map_err(|e| internal_error("signing an upstream client assertion", e))?;
+        return Ok(ClientCredentials::assertion(client_id, assertion));
+    }
+    Ok(match settings.client_auth(preset) {
+        ClientAuthMethod::ClientSecretBasic => {
+            ClientCredentials::basic(client_id, required()?, false)
         }
-        Some(AssertionAlgorithm::ServerKey(alg)) => {
-            let signed = state.tokens.sign(alg, Some("JWT"), &claims).await;
-            signed.map_err(failed)?
+        ClientAuthMethod::ClientSecretBasicUnencoded => {
+            ClientCredentials::basic(client_id, required()?, true)
         }
-        None => {
-            return Ok(match settings.client_auth(preset) {
-                ClientAuthMethod::ClientSecretBasic => {
-                    ClientCredentials::basic(client_id, required()?, false)
-                }
-                ClientAuthMethod::ClientSecretBasicUnencoded => {
-                    ClientCredentials::basic(client_id, required()?, true)
-                }
-                _ => ClientCredentials::post(client_id, secret),
-            })
-        }
-    };
-    Ok(ClientCredentials::assertion(client_id, assertion))
+        _ => ClientCredentials::post(client_id, secret),
+    })
 }
 
 /// Ask the provider's token endpoint for tokens. `grant` is the form without
@@ -96,7 +89,7 @@ pub(super) async fn request_token(
     provider: &IdentityProvider,
     grant: &[(&str, &str)],
 ) -> Result<Map<String, Value>, ApiError> {
-    let credentials = credentials(state, provider).await?;
+    let credentials = credentials(state, provider)?;
     let mut form: Vec<(String, String)> = grant
         .iter()
         .map(|(name, value)| (name.to_string(), value.to_string()))

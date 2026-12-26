@@ -21,6 +21,7 @@ pub const APPLE_AUDIENCE: &str = "https://appleid.apple.com";
 
 /// A client authentication method, by its registered name (OpenID Connect
 /// Core §9). Keycloak has one more, `client_secret_basic_unencoded`.
+/// `private_key_jwt` is not one: it needs a key of the organization's own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientAuthMethod {
@@ -31,16 +32,14 @@ pub enum ClientAuthMethod {
     /// that do not undo it.
     ClientSecretBasicUnencoded,
     ClientSecretJwt,
-    PrivateKeyJwt,
 }
 
 impl ClientAuthMethod {
-    pub const ALL: [ClientAuthMethod; 5] = [
+    pub const ALL: [ClientAuthMethod; 4] = [
         ClientAuthMethod::ClientSecretPost,
         ClientAuthMethod::ClientSecretBasic,
         ClientAuthMethod::ClientSecretBasicUnencoded,
         ClientAuthMethod::ClientSecretJwt,
-        ClientAuthMethod::PrivateKeyJwt,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -49,7 +48,6 @@ impl ClientAuthMethod {
             ClientAuthMethod::ClientSecretBasic => "client_secret_basic",
             ClientAuthMethod::ClientSecretBasicUnencoded => "client_secret_basic_unencoded",
             ClientAuthMethod::ClientSecretJwt => "client_secret_jwt",
-            ClientAuthMethod::PrivateKeyJwt => "private_key_jwt",
         }
     }
 
@@ -177,7 +175,9 @@ mod tests {
             assert_eq!(ClientAuthMethod::parse(method.as_str()), Some(method));
             assert_eq!(json!(method), method.as_str());
         }
-        assert_eq!(ClientAuthMethod::parse("none"), None);
+        for other in ["none", "private_key_jwt"] {
+            assert_eq!(ClientAuthMethod::parse(other), None);
+        }
     }
 
     #[test]

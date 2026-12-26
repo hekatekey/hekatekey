@@ -97,6 +97,30 @@ impl Voucher<'_> {
             .map_err(|e| internal_error("looking up a federated identity", e))
     }
 
+    /// The link of `identity`, found by what it was known by before if need
+    /// be.
+    async fn link_of(
+        &self,
+        state: &HekatekeyState,
+        identity: &VerifiedUpstreamIdentity,
+    ) -> Result<Option<FederatedIdentityLink>, ApiError> {
+        let subject = &identity.subject;
+        let linked = self.linked(state, subject).await?;
+        let Some(former) = identity
+            .former_subject
+            .as_deref()
+            .filter(|_| linked.is_none())
+        else {
+            return Ok(linked);
+        };
+        self.links(state)
+            .rename_subject(self.provider_id, former, subject)
+            .await
+            .map_err(|e| internal_error("renaming a federated identity", e))?;
+        // Another sign-in may have been the one to rename it.
+        self.linked(state, subject).await
+    }
+
     async fn link(
         &self,
         state: &HekatekeyState,
@@ -164,6 +188,21 @@ async fn is_active_member(state: &HekatekeyState, org_id: Uuid, user_id: Uuid) -
         .is_ok_and(|membership| membership.status == MemberStatus::Active)
 }
 
+/// Whether `name` is the user name of a client's service account.
+async fn is_service_account_name(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    name: &str,
+) -> Result<bool, ApiError> {
+    let Some(keycloak) = &state.storage.keycloak else {
+        return Ok(false);
+    };
+    let accounts = keycloak.service_accounts(org_id).await;
+    let accounts = accounts.map_err(|e| internal_error("listing service accounts", e))?;
+    let name = name.to_lowercase();
+    Ok(accounts.iter().any(|account| account.username == name))
+}
+
 /// Create a member known by `username`, or, when that is missing or
 /// somebody's, by the provider and the subject.
 async fn create_named(
@@ -183,6 +222,9 @@ async fn create_named(
         let Some(user_name_key) = user_name_key(&user_name) else {
             continue;
         };
+        if is_service_account_name(state, voucher.org_id, &user_name).await? {
+            continue;
+        }
         let write = UserWrite {
             user_name,
             user_name_key,
@@ -219,7 +261,7 @@ pub(crate) async fn resolve(
     identity: &VerifiedUpstreamIdentity,
 ) -> Result<Resolved, Refusal> {
     let org_id = voucher.org_id;
-    let linked = voucher.linked(state, &identity.subject).await?;
+    let linked = voucher.link_of(state, identity).await?;
     let same_email = match identity.email.as_deref() {
         Some(email) if linked.is_none() => account_with_email(state, org_id, email).await?,
         _ => None,

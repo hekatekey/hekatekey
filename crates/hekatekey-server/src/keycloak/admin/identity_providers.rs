@@ -15,7 +15,7 @@
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{
@@ -25,7 +25,7 @@ use hekatekey_identity::broker::{
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::{created, db, object, Admin, KcError, KcResult};
+use super::{created, db, log_without_effect, object, without_effect, Admin, KcError, KcResult};
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::broker::{prepare_provider, ProviderInput};
 use crate::HekatekeyState;
@@ -63,8 +63,10 @@ fn config_texts(settings: &mut ProviderSettings) -> [(&'static str, &mut Option<
 }
 
 /// The settings that are on or off in Keycloak's `config`.
-fn config_switches(settings: &mut ProviderSettings) -> [(&'static str, &mut bool); 2] {
+fn config_switches(settings: &mut ProviderSettings) -> [(&'static str, &mut bool); 4] {
     [
+        ("confirmsEmails", &mut settings.confirms_emails),
+        ("shareRefreshToken", &mut settings.share_refresh_token),
         ("offlineAccess", &mut settings.offline_access),
         ("sandbox", &mut settings.sandbox),
     ]
@@ -83,6 +85,141 @@ fn switches(settings: &mut ProviderSettings) -> [(&'static str, &mut bool); 4] {
 /// What Keycloak would do and this server does not: refused, not ignored.
 const UNSUPPORTED: [&str; 3] = ["userIp", "jwtX509HeadersEnabled", "doNotStoreUsers"];
 
+/// The other members of `config` this server reads.
+const CONFIG_KNOWN: [&str; 16] = [
+    "issuer",
+    "authorizationUrl",
+    "tokenUrl",
+    "jwksUrl",
+    "userInfoUrl",
+    "clientId",
+    "clientSecret",
+    "clientAuthMethod",
+    "defaultScope",
+    "discover",
+    "jitProvisioning",
+    "linkByVerifiedEmail",
+    "filteredByClaim",
+    "claimFilterName",
+    "claimFilterValue",
+    TOKEN_READERS,
+];
+
+/// The applications that may read the tokens kept, in one text.
+const TOKEN_READERS: &str = "tokenReaders";
+const SEPARATOR: &str = "##";
+
+/// What this server does whatever `config` says, and the value that says it.
+const CONFIG_IN_FORCE: [(&str, &str); 5] = [
+    ("useJwksUrl", "true"),
+    ("validateSignature", "true"),
+    ("pkceEnabled", "true"),
+    ("pkceMethod", "S256"),
+    ("syncMode", "IMPORT"),
+];
+
+/// The members of an instance this server reads or repeats.
+const KNOWN: [&str; 14] = [
+    "alias",
+    "displayName",
+    "internalId",
+    "providerId",
+    "enabled",
+    "trustEmail",
+    "linkOnly",
+    "config",
+    "storeToken",
+    "addReadTokenRoleOnCreate",
+    "authenticateByDefault",
+    "hideOnLogin",
+    "firstBrokerLoginFlowAlias",
+    "postBrokerLoginFlowAlias",
+];
+
+const FIRST_LOGIN_FLOW: &str = "first broker login";
+
+/// Whether the name of an unknown setting says that it keeps somebody out:
+/// `hostedDomains`, or the domain of an organization.
+fn restricts(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let words = ["domain", "tenant", "filter", "restrict"];
+    words.iter().any(|word| name.contains(word))
+}
+
+/// `null`, an empty text and a switch that is off ask for nothing.
+fn asks(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(text) => !matches!(text.trim(), "" | "false"),
+        _ => true,
+    }
+}
+
+/// `body`'s `config`, as Keycloak reads it: all of it text.
+fn read_config(body: &Map<String, Value>) -> KcResult<Map<String, Value>> {
+    let mut config = match body.get("config") {
+        None | Some(Value::Null) => return Ok(Map::new()),
+        Some(Value::Object(config)) => config.clone(),
+        Some(_) => return Err(KcError::bad_request("`config` must be an object")),
+    };
+    config.retain(|_, value| !value.is_null());
+    for (key, value) in config.iter_mut() {
+        match value {
+            Value::Bool(_) | Value::Number(_) => *value = json!(value.to_string()),
+            Value::String(_) => {}
+            _ => {
+                return Err(KcError::bad_request(format!(
+                    "`config.{key}` must be a text"
+                )))
+            }
+        }
+    }
+    Ok(config)
+}
+
+/// The members of `body` that ask for something this server does not do.
+/// Those that would keep somebody out, or add a step to the sign-in, are
+/// refused.
+fn unread(body: &Map<String, Value>, config: &Map<String, Value>) -> KcResult<Vec<String>> {
+    if body.get("postBrokerLoginFlowAlias").is_some_and(asks) {
+        return Err(KcError::bad_request(
+            "`postBrokerLoginFlowAlias` is not supported",
+        ));
+    }
+    let mut settings = ProviderSettings::default();
+    let mut known: Vec<&str> = CONFIG_KNOWN.to_vec();
+    known.extend(config_texts(&mut settings).map(|(name, _)| name));
+    known.extend(config_switches(&mut settings).map(|(name, _)| name));
+    let mut unread = Vec::new();
+    for (name, value) in body {
+        let default = name == "firstBrokerLoginFlowAlias"
+            && value.as_str().is_none_or(|v| v == FIRST_LOGIN_FLOW);
+        let known = KNOWN.contains(&name.as_str()) && name != "firstBrokerLoginFlowAlias";
+        if !known && !default && asks(value) {
+            unread.push(name.clone());
+        }
+    }
+    for (name, value) in config {
+        if known.contains(&name.as_str()) {
+            continue;
+        }
+        let in_force = CONFIG_IN_FORCE.iter().find(|(known, _)| known == name);
+        let ignored = match in_force {
+            Some((_, says)) => value.as_str().is_some_and(|v| !v.is_empty() && v != *says),
+            None => asks(value),
+        };
+        if ignored && restricts(name) {
+            return Err(KcError::bad_request(format!(
+                "`config.{name}` is not a setting this server knows"
+            )));
+        }
+        if ignored {
+            unread.push(format!("config.{name}"));
+        }
+    }
+    Ok(unread)
+}
+
 /// The settings in `body`, over what `settings` has already.
 fn read_settings(
     body: &Map<String, Value>,
@@ -91,7 +228,7 @@ fn read_settings(
 ) -> KcResult<ProviderSettings> {
     let text = |key: &str| config.get(key).and_then(Value::as_str);
     for key in UNSUPPORTED {
-        if cfg_bool(config, key) == Some(true) || body.get(key) == Some(&Value::Bool(true)) {
+        if switch(config, key)? == Some(true) || switch(body, key)? == Some(true) {
             return Err(KcError::bad_request(format!("`{key}` is not supported")));
         }
     }
@@ -101,28 +238,45 @@ fn read_settings(
         }
     }
     for (key, value) in config_switches(&mut settings) {
-        *value = cfg_bool(config, key).unwrap_or(*value);
+        *value = switch(config, key)?.unwrap_or(*value);
     }
     for (key, value) in switches(&mut settings) {
-        let given = body.get(key).and_then(Value::as_bool);
-        *value = given.unwrap_or(*value);
+        *value = switch(body, key)?.unwrap_or(*value);
+    }
+    if let Some(readers) = text(TOKEN_READERS) {
+        settings.token_readers = readers.split(SEPARATOR).map(str::to_string).collect();
     }
     if let Some(method) = text("clientAuthMethod").filter(|m| !m.is_empty()) {
-        let known = ClientAuthMethod::parse(method);
-        settings.client_auth = Some(known.ok_or_else(|| {
-            KcError::bad_request(format!("unsupported clientAuthMethod {method:?}"))
-        })?);
-    }
-    match cfg_bool(config, "filteredByClaim") {
-        Some(true) => {
-            settings.claim_filter = Some(ClaimFilter {
-                name: text("claimFilterName").unwrap_or_default().to_string(),
-                value: text("claimFilterValue").unwrap_or_default().to_string(),
+        let known = ClientAuthMethod::parse(method).ok_or_else(|| {
+            KcError::bad_request(match method {
+                "private_key_jwt" => "clientAuthMethod private_key_jwt is not supported: a realm \
+                                      has no signing key of its own for it"
+                    .to_string(),
+                _ => format!("unsupported clientAuthMethod {method:?}"),
             })
+        })?;
+        settings.client_auth = Some(known);
+        // What was kept for the method of before goes with it.
+        if known != ClientAuthMethod::ClientSecretJwt {
+            if text("clientAssertionSigningAlg").is_none() {
+                settings.client_assertion_alg = None;
+            }
+            if text("clientAssertionAudience").is_none() {
+                settings.client_assertion_audience = None;
+            }
         }
-        Some(false) => settings.claim_filter = None,
-        None => {}
     }
+    let part = |key: &str, kept: fn(&ClaimFilter) -> &String| {
+        let kept = settings.claim_filter.as_ref().map(kept).cloned();
+        text(key).map(str::to_string).or(kept)
+    };
+    let name = part("claimFilterName", |filter| &filter.name);
+    let value = part("claimFilterValue", |filter| &filter.value);
+    let filtered = switch(config, "filteredByClaim")?.unwrap_or(settings.claim_filter.is_some());
+    settings.claim_filter = filtered.then(|| ClaimFilter {
+        name: name.unwrap_or_default(),
+        value: value.unwrap_or_default(),
+    });
     Ok(settings)
 }
 
@@ -165,6 +319,9 @@ fn representation(p: &IdentityProvider) -> Value {
             set(key, on_off(true));
         }
     }
+    if !settings.token_readers.is_empty() {
+        set(TOKEN_READERS, &settings.token_readers.join(SEPARATOR));
+    }
     if let Some(filter) = &settings.claim_filter {
         set("filteredByClaim", on_off(true));
         set("claimFilterName", &filter.name);
@@ -179,7 +336,7 @@ fn representation(p: &IdentityProvider) -> Value {
         "enabled": p.enabled,
         "trustEmail": p.link_by_verified_email,
         "linkOnly": !p.jit_provisioning,
-        "firstBrokerLoginFlowAlias": "first broker login",
+        "firstBrokerLoginFlowAlias": FIRST_LOGIN_FLOW,
         "config": Value::Object(config),
     });
     for (key, value) in switches(&mut settings) {
@@ -197,23 +354,32 @@ fn cfg_str(config: &Map<String, Value>, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn cfg_bool(config: &Map<String, Value>, key: &str) -> Option<bool> {
-    config.get(key).and_then(|v| match v {
-        Value::Bool(b) => Some(*b),
-        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" => Some(true),
-            "false" | "0" => Some(false),
-            _ => None,
-        },
-        _ => None,
-    })
+/// A switch of `values`, if it is there. One that is neither on nor off is
+/// refused, not taken for the default.
+fn switch(values: &Map<String, Value>, key: &str) -> KcResult<Option<bool>> {
+    let text = match values.get(key) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Bool(on)) => return Ok(Some(*on)),
+        Some(Value::String(text)) => text.trim().to_ascii_lowercase(),
+        Some(other) => other.to_string(),
+    };
+    match text.as_str() {
+        "" => Ok(None),
+        "true" | "1" => Ok(Some(true)),
+        "false" | "0" => Ok(Some(false)),
+        _ => Err(KcError::bad_request(format!(
+            "`{key}` must be true or false"
+        ))),
+    }
 }
 
 fn parse_kc_input(
     body: &Map<String, Value>,
     alias_override: Option<&str>,
     existing: Option<&IdentityProvider>,
-) -> KcResult<ProviderInput> {
+) -> KcResult<(ProviderInput, Vec<String>)> {
+    let config = read_config(body)?;
+    let unread = unread(body, &config)?;
     let alias = alias_override
         .map(str::to_string)
         .or_else(|| {
@@ -231,12 +397,6 @@ fn parse_kc_input(
     let preset = ProviderPreset::parse(provider_id_raw).ok_or_else(|| {
         KcError::bad_request(format!("unsupported providerId {provider_id_raw:?}"))
     })?;
-
-    let config = body
-        .get("config")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
 
     let display_name = body
         .get("displayName")
@@ -258,28 +418,34 @@ fn parse_kc_input(
         .map(|s| s.split_whitespace().map(str::to_string).collect::<Vec<_>>())
         .or_else(|| existing.map(|p| p.scopes.clone()));
 
-    let enabled = body
-        .get("enabled")
-        .and_then(Value::as_bool)
+    let enabled = switch(body, "enabled")?
         .or_else(|| existing.map(|p| p.enabled))
         .unwrap_or(true);
 
-    let link_only = body.get("linkOnly").and_then(Value::as_bool);
-    let jit_provisioning = cfg_bool(&config, "jitProvisioning")
+    let link_only = switch(body, "linkOnly")?;
+    let jit_provisioning = switch(&config, "jitProvisioning")?
         .or_else(|| link_only.map(|lo| !lo))
         .or_else(|| existing.map(|p| p.jit_provisioning))
         .unwrap_or(true);
 
-    let link_by_verified_email = cfg_bool(&config, "linkByVerifiedEmail")
-        .or_else(|| body.get("trustEmail").and_then(Value::as_bool))
+    let trust_email = switch(body, "trustEmail")?;
+    let link_by_verified_email = switch(&config, "linkByVerifiedEmail")?
+        .or(trust_email)
         .or_else(|| existing.map(|p| p.link_by_verified_email))
         .unwrap_or(false);
 
-    let discover = cfg_bool(&config, "discover").unwrap_or(false);
+    let discover = switch(&config, "discover")?.unwrap_or(false);
     let settings = existing.map(|p| p.settings.clone()).unwrap_or_default();
     let settings = read_settings(body, &config, settings)?;
 
-    Ok(ProviderInput {
+    if preset == ProviderPreset::X && existing.is_none_or(|p| p.provider_preset != preset) {
+        tracing::warn!(
+            alias,
+            "keycloak admin: X is OAuth 2.0 here; the consumer key and secret that \
+             Keycloak's twitter uses do not work"
+        );
+    }
+    let input = ProviderInput {
         alias,
         display_name,
         preset,
@@ -299,7 +465,8 @@ fn parse_kc_input(
         link_by_verified_email,
         settings,
         discover,
-    })
+    };
+    Ok((input, unread))
 }
 
 /// An identity provider signs in whoever it vouches for, administrators
@@ -356,7 +523,7 @@ pub(super) async fn create(
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
     let body = object(body)?;
-    let input = parse_kc_input(&body, None, None)?;
+    let (input, unread) = parse_kc_input(&body, None, None)?;
     let id = Uuid::now_v7();
     let prepared = prepare_provider(&state, realm.org_id, id, input, None).await?;
     check_trust(&admin, None, &prepared)?;
@@ -382,14 +549,12 @@ pub(super) async fn create(
     }
     login_hardening::record(&state, event).await;
 
-    Ok(created(
-        &state,
-        &format!(
-            "/admin/realms/{}/identity-provider/instances/{}",
-            realm.name, created_idp.alias
-        ),
-    )
-    .await)
+    log_without_effect("identity provider", &created_idp.alias, &unread);
+    let path = format!(
+        "/admin/realms/{}/identity-provider/instances/{}",
+        realm.name, created_idp.alias
+    );
+    Ok(without_effect(created(&state, &path).await, &unread))
 }
 
 /// `GET /admin/realms/{realm}/identity-provider/instances/{alias}`.
@@ -416,7 +581,7 @@ pub(super) async fn update(
     client_ctx: ClientContext,
     Path((realm, alias)): Path<(String, String)>,
     Json(body): Json<Value>,
-) -> KcResult<StatusCode> {
+) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
     let existing = state
         .storage
@@ -426,7 +591,7 @@ pub(super) async fn update(
         .map_err(db("loading identity provider"))?
         .ok_or_else(|| KcError::not_found("Identity provider not found"))?;
     let body = object(body)?;
-    let input = parse_kc_input(&body, Some(&existing.alias), Some(&existing))?;
+    let (input, unread) = parse_kc_input(&body, Some(&existing.alias), Some(&existing))?;
     let prepared =
         prepare_provider(&state, realm.org_id, existing.id, input, Some(&existing)).await?;
     check_trust(&admin, Some(&existing), &prepared)?;
@@ -446,7 +611,11 @@ pub(super) async fn update(
     }
     login_hardening::record(&state, event).await;
 
-    Ok(StatusCode::NO_CONTENT)
+    log_without_effect("identity provider", &updated.alias, &unread);
+    Ok(without_effect(
+        StatusCode::NO_CONTENT.into_response(),
+        &unread,
+    ))
 }
 
 /// `DELETE /admin/realms/{realm}/identity-provider/instances/{alias}`.

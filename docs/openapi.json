@@ -11690,7 +11690,8 @@
               "null"
             ]
           }
-        }
+        },
+        "additionalProperties": false
       },
       "CreateInvitationRequest": {
         "type": "object",
@@ -12907,7 +12908,8 @@
           "value": {
             "type": "string"
           }
-        }
+        },
+        "additionalProperties": false
       },
       "IdentityProviderClaimNames": {
         "type": "object",
@@ -12949,7 +12951,8 @@
               "null"
             ]
           }
-        }
+        },
+        "additionalProperties": false
       },
       "IdentityProviderSettings": {
         "type": "object",
@@ -12993,7 +12996,8 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "description": "`client_secret_jwt`: `HS256`, `HS384` or `HS512`."
           },
           "clientAssertionAudience": {
             "type": [
@@ -13007,7 +13011,14 @@
               "string",
               "null"
             ],
-            "description": "`client_secret_post`, `client_secret_basic`,\n`client_secret_basic_unencoded`, `client_secret_jwt` or\n`private_key_jwt`."
+            "description": "`client_secret_post`, `client_secret_basic`,\n`client_secret_basic_unencoded` or `client_secret_jwt`."
+          },
+          "confirmsEmails": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "GitHub and GitLab: the installation confirms its users' emails, so\nthat one it marks verified counts as such."
           },
           "defaultProvider": {
             "type": [
@@ -13070,6 +13081,13 @@
             ],
             "description": "PayPal."
           },
+          "shareRefreshToken": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Those applications get the refresh token too."
+          },
           "storeTokens": {
             "type": [
               "boolean",
@@ -13090,8 +13108,19 @@
               "null"
             ],
             "description": "Microsoft: a directory's id or domain, `common`, `organizations` or\n`consumers`."
+          },
+          "tokenReaders": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The applications that may read them, by `clientId`. None unless named."
           }
-        }
+        },
+        "additionalProperties": false
       },
       "IdentityProviderView": {
         "type": "object",
@@ -16706,6 +16735,13 @@
           "clientId"
         ],
         "properties": {
+          "alias": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The alias it has: an alias does not change."
+          },
           "authorizationEndpoint": {
             "type": [
               "string",
@@ -16790,7 +16826,8 @@
               "null"
             ]
           }
-        }
+        },
+        "additionalProperties": false
       },
       "UpdateOrganizationRequest": {
         "type": "object",

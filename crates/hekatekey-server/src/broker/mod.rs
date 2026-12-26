@@ -168,6 +168,11 @@ fn refused(error: impl std::fmt::Display) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, error.to_string())
 }
 
+fn origin(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    Some(url.origin().ascii_serialization())
+}
+
 /// The JSON document a provider describes itself with.
 async fn metadata(state: &HekatekeyState, url: &str) -> Result<Value, ApiError> {
     let fetched = get_json(state.oauth.fetcher.as_ref(), url, BROKER_FETCH_LIMITS).await;
@@ -229,6 +234,15 @@ pub(crate) async fn prepare_provider(
         known.userinfo.is_some(),
     );
 
+    if preset == ProviderPreset::GenericOauth2 {
+        // An issuer that only is where the server was goes with the server.
+        let stood_for = existing.filter(|e| {
+            e.provider_preset == preset
+                && origin(&e.authorization_endpoint) == Some(e.issuer_url.clone())
+        });
+        issuer_url = issuer_url.filter(|given| stood_for.is_none_or(|e| &e.issuer_url != given));
+    }
+
     let mut discover = input.discover && preset.signs_id_tokens();
     if preset == ProviderPreset::Microsoft {
         // The tenant decides who may sign in, so nothing contradicts it.
@@ -284,9 +298,8 @@ pub(crate) async fn prepare_provider(
         .or(known.issuer)
         // An OAuth 2.0 server need not have an issuer.
         .or_else(|| {
-            let url = url::Url::parse(&authorization_endpoint).ok()?;
             let oauth2 = preset == ProviderPreset::GenericOauth2;
-            oauth2.then(|| url.origin().ascii_serialization())
+            origin(&authorization_endpoint).filter(|_| oauth2)
         })
         .ok_or_else(|| refused("issuerUrl is required"))?;
     let jwks_uri = jwks_uri.or(known.jwks).filter(|_| preset.signs_id_tokens());
@@ -359,11 +372,7 @@ pub(crate) async fn prepare_provider(
     };
     let method = settings.client_auth(preset);
     if encrypted_client_secret.is_none()
-        && (settings.secret_is_apple_key()
-            || !matches!(
-                method,
-                ClientAuthMethod::ClientSecretPost | ClientAuthMethod::PrivateKeyJwt
-            ))
+        && (settings.secret_is_apple_key() || method != ClientAuthMethod::ClientSecretPost)
     {
         return Err(refused(format!(
             "{} needs a client secret",

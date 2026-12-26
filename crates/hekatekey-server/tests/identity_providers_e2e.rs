@@ -4,15 +4,17 @@
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::Arc;
+use std::time::Duration;
 
 use hekatekey_identity::jose::{JwsAlgorithm, JwsSigningKey};
+use hekatekey_server::outbound::{Outbound, OutboundConfig, ProxyMappings};
 use hekatekey_server::testing::oauth::now;
-use hekatekey_server::testing::oidc::{
-    decode_jwt, query_params, verify_with_jwks, Browser, Landing, Page, PASSWORD,
-};
-use hekatekey_server::testing::realm::{world_reaching, World};
+use hekatekey_server::testing::oidc::{decode_jwt, query_params, Browser, Landing, Page, PASSWORD};
+use hekatekey_server::testing::realm::{world_on, world_reaching, World};
 use hekatekey_server::testing::scim::{bearer, send, Resp};
-use hekatekey_server::testing::tls::{Route, TestHttps};
+use hekatekey_server::testing::tls::{Route, TestHttps, TestProxy};
+use hekatekey_server::testing::{isolated_pool, spawn_with_outbound};
 use reqwest::Method;
 use serde_json::{json, Map, Value};
 
@@ -92,6 +94,15 @@ impl Net {
         assert_eq!(done.status, 204, "{}", done.text);
     }
 
+    /// A member who is no operator: an operator is never linked by email.
+    async fn member(&self) {
+        let ada = json!({
+            "username": "member", "email": MEMBER, "emailVerified": true, "enabled": true,
+        });
+        let created = self.world.admin(Method::POST, "/users", ada).await;
+        assert_eq!(created.status, 201, "{}", created.text);
+    }
+
     /// What the token endpoint answers from now on.
     fn issues(&self, tokens: Value) {
         self.up.set("/token", Route::json(&tokens));
@@ -169,6 +180,8 @@ impl Net {
         self.world.done().await;
     }
 }
+
+const MEMBER: &str = "member@example.com";
 
 fn authorization(head: &str) -> Option<String> {
     head.lines().find_map(|line| {
@@ -372,21 +385,46 @@ async fn an_unverified_email_links_nobody_and_a_taken_name_is_not_shared() {
     let Some(net) = Net::new("idp_unverified").await else {
         return;
     };
+    net.member().await;
     let userinfo = net.up.url("/user");
     net.create("gitlab", json!({ "userinfoEndpoint": userinfo }))
         .await;
-    let owner = |confirmed: Value| json!({"id": 1, "username": "o", "email": "owner@example.com", "confirmed_at": confirmed});
-    net.up.set("/user", Route::json(&owner(Value::Null)));
+    let member = |confirmed: Value| json!({"id": 1, "username": "o", "email": MEMBER, "confirmed_at": confirmed});
+    net.up.set("/user", Route::json(&member(Value::Null)));
     let (browser, page) = net.with_profile().await;
     refused(&browser, &page, 403).await;
+    // A GitLab of one's own confirms emails only if its administrator says so.
+    let confirmed = member(json!("2026-01-01T00:00:00Z"));
+    net.up.set("/user", Route::json(&confirmed));
+    let (browser, page) = net.with_profile().await;
+    refused(&browser, &page, 403).await;
+    let settings = json!({"confirmsEmails": true});
+    net.change(
+        "gitlab",
+        json!({ "userinfoEndpoint": userinfo, "settings": settings }),
+    )
+    .await;
+    let (browser, page) = net.with_profile().await;
+    signed_in(&page);
+    assert_eq!(net.user(&browser).await["email"], MEMBER);
     net.delete().await;
 
     // Two people of one name: the second has the name of their own there.
     net.create("openshift", json!({ "userinfoEndpoint": userinfo }))
         .await;
+    let robot = json!({
+        "clientId": "robot", "secret": "s", "serviceAccountsEnabled": true,
+        "standardFlowEnabled": false,
+    });
+    let created = net.world.admin(Method::POST, "/clients", robot).await;
+    assert_eq!(created.status, 201, "{}", created.text);
     let mut ids = Vec::new();
-    for (uid, username) in [("u-1", "ada"), ("u-2", "up.u-2")] {
-        let person = json!({"metadata": {"name": "ada", "uid": uid}});
+    for (name, uid, username) in [
+        ("ada", "u-1", "ada"),
+        ("ada", "u-2", "up.u-2"),
+        ("Service-Account-Robot", "u-4", "up.u-4"),
+    ] {
+        let person = json!({"metadata": {"name": name, "uid": uid}});
         net.up.set("/user", Route::json(&person));
         let (browser, page) = net.with_profile().await;
         signed_in(&page);
@@ -434,9 +472,9 @@ async fn the_server_authenticates_as_each_provider_asks() {
             json!({"clientAuth": "client_secret_jwt", "clientAssertionAlg": "HS512"}),
             None,
         ),
-        (json!({"clientAuth": "private_key_jwt"}), None),
         (
-            json!({"clientAuth": "private_key_jwt", "clientAssertionAudience": "https://up.test"}),
+            json!({"clientAuth": "client_secret_jwt", "clientAssertionAlg": "HS512",
+                   "clientAssertionAudience": "https://up.test"}),
             None,
         ),
     ] {
@@ -457,15 +495,10 @@ async fn the_server_authenticates_as_each_provider_asks() {
         if let Some(assertion) = assertion {
             let kind = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
             assert_eq!(form["client_assertion_type"], kind);
-            let claims = if method == "private_key_jwt" {
-                verify_with_jwks(&net.world.app, assertion).await
-            } else {
-                let (header, claims) = decode_jwt(assertion);
-                assert_eq!(header["alg"], "HS512");
-                let key = JwsSigningKey::hmac(JwsAlgorithm::Hs512, SECRET.as_bytes());
-                assert_eq!(&key.sign(&header, &claims).unwrap(), assertion);
-                claims
-            };
+            let (header, claims) = decode_jwt(assertion);
+            assert_eq!(header["alg"], "HS512");
+            let key = JwsSigningKey::hmac(JwsAlgorithm::Hs512, SECRET.as_bytes());
+            assert_eq!(&key.sign(&header, &claims).unwrap(), assertion);
             let audience = settings["clientAssertionAudience"].as_str();
             assert_eq!(claims["aud"], audience.unwrap_or(&token_endpoint));
             assert_eq!(
@@ -484,6 +517,38 @@ async fn the_server_authenticates_as_each_provider_asks() {
     );
     let answer = net.owner(Method::POST, PROVIDERS, body).await;
     assert_eq!(answer.status, 400, "{}", answer.text);
+    // What a method would ignore, a method there is no key for, and what
+    // nobody knows: it may be a restriction with its name misspelled.
+    for patch in [
+        json!({"settings": {"clientAssertionAudience": "https://up.test"}}),
+        json!({"settings": {"clientAuth": "private_key_jwt"}}),
+        json!({"settings": {"hostedDomains": "acme.test"}}),
+        json!({"settings": {"claimFilter": {"name": "a", "value": "b", "not": true}}}),
+        json!({"hostedDomain": "acme.test"}),
+    ] {
+        let body = net.described("generic_oidc", patch.clone());
+        let answer = net.owner(Method::POST, PROVIDERS, body).await;
+        assert!(
+            matches!(answer.status, 400 | 422),
+            "{patch}: {}",
+            answer.text
+        );
+    }
+    net.create("generic_oidc", json!({})).await;
+    for patch in [
+        json!({"alias": "other"}),
+        json!({"settings": {"claimfilter": {"name": "a", "value": "b"}}}),
+    ] {
+        let mut body = net.described("generic_oidc", patch.clone());
+        body.as_object_mut().unwrap().remove("clientSecret");
+        let path = format!("{PROVIDERS}/up");
+        let answer = net.owner(Method::PUT, &path, body).await;
+        assert!(
+            matches!(answer.status, 400 | 422),
+            "{patch}: {}",
+            answer.text
+        );
+    }
     net.done().await;
 }
 
@@ -625,6 +690,7 @@ async fn microsoft_signs_in_the_tenants_allowed() {
         return;
     };
     let issuer = |tenant: &str| net.up.url(&format!("/{tenant}/v2.0"));
+    let oid = |n: i32| format!("00000000-0000-0000-0000-{n:012}");
     let mut n = 0;
     for (tenant, tid, iss, allowed) in [
         ("common", CONTOSO, CONTOSO, true),
@@ -642,8 +708,7 @@ async fn microsoft_signs_in_the_tenants_allowed() {
             .await;
         n += 1;
         let email = format!("m{n}@acme.test");
-        let claims =
-            json!({"tid": tid, "iss": issuer(iss), "sub": format!("m-{n}"), "email": email});
+        let claims = json!({"tid": tid, "iss": issuer(iss), "oid": oid(n), "sub": format!("m-{n}"), "email": email});
         let (browser, page) = net.with_claims(claims).await;
         if allowed {
             signed_in(&page);
@@ -655,14 +720,109 @@ async fn microsoft_signs_in_the_tenants_allowed() {
     }
 
     // Any directory can write any address: only `xms_edov` vouches for it.
+    net.member().await;
     net.create("microsoft", json!({ "issuerUrl": issuer("common") }))
         .await;
-    let owner = json!({
-        "tid": CONTOSO, "iss": issuer(CONTOSO), "sub": "o", "email": "owner@example.com",
+    let member = json!({
+        "tid": CONTOSO, "iss": issuer(CONTOSO), "oid": oid(99), "sub": "o",
+        "email": MEMBER,
     });
-    let claimed = merge(owner.clone(), json!({"email_verified": true}));
+    let claimed = merge(member.clone(), json!({"email_verified": true}));
     let (browser, page) = net.with_claims(claimed).await;
     refused(&browser, &page, 403).await;
+    let vouched = merge(member.clone(), json!({"xms_edov": true}));
+    let (browser, page) = net.with_claims(vouched).await;
+    signed_in(&page);
+    assert_eq!(net.user(&browser).await["email"], MEMBER);
+
+    // Known by `oid`, which `sub` stood for before: that link is hers, once.
+    let subjects = "SELECT external_subject FROM hekatekey_broker_federated_identities";
+    let subjects = || async {
+        let all = sqlx::query_scalar::<_, String>(subjects);
+        all.fetch_all(&net.world.pool).await.unwrap()
+    };
+    let known = format!("{CONTOSO}:{}", oid(99));
+    assert_eq!(subjects().await, std::slice::from_ref(&known));
+    sqlx::query("UPDATE hekatekey_broker_federated_identities SET external_subject = 'o'")
+        .execute(&net.world.pool)
+        .await
+        .unwrap();
+    let unverified = merge(member.clone(), json!({"email": null}));
+    for _ in 0..2 {
+        let (browser, page) = net.with_claims(unverified.clone()).await;
+        signed_in(&page);
+        assert_eq!(net.user(&browser).await["email"], MEMBER);
+    }
+    assert_eq!(subjects().await, [known]);
+    let another = merge(member.clone(), json!({"oid": oid(100)}));
+    let (browser, page) = net.with_claims(another).await;
+    refused(&browser, &page, 403).await;
+    let nobody = merge(member, json!({"oid": null}));
+    let (browser, page) = net.with_claims(nobody).await;
+    refused(&browser, &page, 400).await;
+    net.done().await;
+}
+
+/// The preset's own addresses, with Microsoft behind a proxy.
+#[tokio::test]
+async fn a_microsoft_tenant_may_be_named_by_its_domain() {
+    let host = "login.microsoftonline.com";
+    let up = TestHttps::start_for(&["localhost", host], false).await;
+    let proxy = TestProxy::start(Some(up.port)).await;
+    let outbound = Outbound::new(OutboundConfig {
+        trusted_cas: vec![up.ca_der.clone().into()],
+        proxies: ProxyMappings::parse(&[format!(".*;http://127.0.0.1:{}", proxy.port)]).unwrap(),
+        ..OutboundConfig::default()
+    });
+    let Some((pool, db)) = isolated_pool("idp_domain").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn_with_outbound(&pool, json!({}), Arc::new(outbound.unwrap())).await;
+    let world = world_on(app, pool, db).await;
+    let key = JwsSigningKey::generate_ec(JwsAlgorithm::Es256).unwrap();
+    let net = Net { world, up, key };
+
+    let issuer = format!("https://{host}/{CONTOSO}/v2.0");
+    let body = json!({
+        "alias": "up", "providerPreset": "microsoft", "clientId": "app:1", "clientSecret": SECRET,
+        "jitProvisioning": true, "settings": {"tenantId": "contoso.com"},
+    });
+    let unknown = net.owner(Method::POST, PROVIDERS, body.clone()).await;
+    assert_eq!(unknown.status, 400, "{}", unknown.text);
+    net.up.set(
+        "/contoso.com/v2.0/.well-known/openid-configuration",
+        Route::json(&json!({ "issuer": issuer })),
+    );
+    let created = net.owner(Method::POST, PROVIDERS, body).await;
+    assert_eq!(created.status, 201, "{}", created.text);
+    assert_eq!(created.body["issuerUrl"], issuer);
+
+    let jwk = net.key.public_jwk("k1").unwrap();
+    net.up.set(
+        "/contoso.com/discovery/v2.0/keys",
+        Route::json(&json!({ "keys": [jwk] })),
+    );
+    for (tenant, status) in [(CONTOSO, 303), (PERSONAL, 400)] {
+        let browser = Browser::new(&net.world.app);
+        let location = browser.get(LOGIN).await.location().unwrap();
+        let authorize = format!("https://{host}/contoso.com/oauth2/v2.0/authorize?");
+        assert!(location.starts_with(&authorize), "{location}");
+        let asked: HashMap<String, String> = query_params(&location).into_iter().collect();
+        assert_eq!(asked["scope"], "openid email profile");
+        let id_token = net.id_token(
+            &asked,
+            json!({
+                "iss": format!("https://{host}/{tenant}/v2.0"), "tid": tenant,
+                "oid": "00000000-0000-0000-0000-000000000001", "email": "ada@contoso.com",
+            }),
+        );
+        let tokens = json!({ "access_token": "at", "id_token": id_token });
+        net.up
+            .set("/contoso.com/oauth2/v2.0/token", Route::json(&tokens));
+        let page = net.answer(&browser, &asked).await;
+        assert_eq!(page.status, status, "{}", page.body);
+    }
     net.done().await;
 }
 
@@ -838,14 +998,34 @@ async fn applications_read_the_tokens_a_provider_issued() {
     let settings = json!({"storeTokens": true, "grantReadToken": true});
     net.create("generic_oidc", json!({ "settings": settings }))
         .await;
+    let keeps = |more: Value| {
+        let named = json!({"storeTokens": true, "grantReadToken": true, "tokenReaders": ["web"]});
+        json!({ "settings": merge(named, more) })
+    };
     let ada = json!({"sub": "ada", "email": "ada@acme.test"});
     let issued = json!({
         "access_token": "upstream-1", "refresh_token": "refresh-1", "expires_in": 300,
         "token_type": "Bearer",
     });
     let token = net.application_token(ada.clone(), issued).await;
+    // No application, until an administrator names it.
+    assert_eq!(net.stored(&token).await.status, 403);
+    net.change("generic_oidc", keeps(json!({"tokenReaders": ["other"]})))
+        .await;
+    assert_eq!(net.stored(&token).await.status, 403);
+    let events = "/events?type=IDENTITY_PROVIDER_RETRIEVE_TOKEN";
+    let events = || net.world.admin(Method::GET, events, Value::Null);
+    assert_eq!(events().await.body, json!([]));
+    net.change("generic_oidc", keeps(json!({}))).await;
     let stored = net.stored(&token).await;
     assert_eq!(stored.status, 200, "{}", stored.text);
+    assert_eq!(stored.body.get("refresh_token"), None);
+    let read = events().await.body;
+    assert_eq!(read.as_array().unwrap().len(), 1, "{read}");
+    assert_eq!(read[0]["clientId"], "web");
+    net.change("generic_oidc", keeps(json!({"shareRefreshToken": true})))
+        .await;
+    assert_eq!(net.stored(&token).await.body["refresh_token"], "refresh-1");
     assert_eq!(stored.body["access_token"], "upstream-1");
     assert_eq!(stored.header("cache-control").as_deref(), Some("no-store"));
     let text = "SELECT count(*) FROM hekatekey_broker_tokens t WHERE t::text LIKE '%upstream%'";
@@ -884,10 +1064,15 @@ async fn applications_read_the_tokens_a_provider_issued() {
     let short =
         json!({"access_token": "upstream-2", "refresh_token": "refresh-1", "expires_in": 1});
     let token = net.application_token(ada.clone(), short).await;
-    net.issues(json!({"access_token": "upstream-3", "expires_in": 300}));
+    // By one of those who ask at once.
+    let mut slow = Route::json(&json!({"access_token": "upstream-3", "expires_in": 300}));
+    slow.delay = Duration::from_millis(300);
+    net.up.set("/token", slow);
     let before = net.up.hits("/token");
-    for _ in 0..2 {
-        assert_eq!(net.stored(&token).await.body["access_token"], "upstream-3");
+    let read = || net.stored(&token);
+    let (one, two, three) = tokio::join!(read(), read(), read());
+    for answer in [one, two, three, read().await] {
+        assert_eq!(answer.body["access_token"], "upstream-3", "{}", answer.text);
     }
     assert_eq!(net.up.hits("/token"), before + 1);
     let (_, form) = net.token_request();
@@ -906,13 +1091,13 @@ async fn applications_read_the_tokens_a_provider_issued() {
     assert!(!failed.text.contains("refresh-2"));
 
     // Turned off, nothing is kept.
-    net.change("generic_oidc", json!({"settings": {}})).await;
+    let settings = json!({"tokenReaders": ["web"]});
+    net.change("generic_oidc", json!({ "settings": settings }))
+        .await;
     assert_eq!(net.stored(&token).await.status, 400);
     let kept = "SELECT count(*) FROM hekatekey_broker_tokens";
     assert_eq!(net.world.number(kept).await, 0);
-    let settings = json!({"storeTokens": true});
-    net.change("generic_oidc", json!({ "settings": settings }))
-        .await;
+    net.change("generic_oidc", keeps(json!({}))).await;
     assert_eq!(net.stored(&token).await.status, 404);
     net.done().await;
 }
@@ -947,7 +1132,14 @@ async fn the_keycloak_api_reads_and_writes_the_settings() {
             switches,
             json!({"clientAuthMethod": "client_secret_jwt", "clientAssertionSigningAlg": "HS384",
                    "clientAssertionAudience": "https://up.test", "filteredByClaim": "true",
-                   "claimFilterName": "groups", "claimFilterValue": "staff"}),
+                   "claimFilterName": "groups", "claimFilterValue": "staff",
+                   "tokenReaders": "web##other", "shareRefreshToken": "true"}),
+        ),
+        (
+            "microsoft",
+            json!({}),
+            json!({"tenantId": CONTOSO,
+                   "issuer": format!("https://login.microsoftonline.com/{CONTOSO}/v2.0")}),
         ),
         (
             "google",
@@ -964,7 +1156,8 @@ async fn the_keycloak_api_reads_and_writes_the_settings() {
         (
             "github",
             json!({}),
-            json!({"baseUrl": "https://git.test", "apiUrl": "https://git.test/api"}),
+            json!({"baseUrl": "https://git.test", "apiUrl": "https://git.test/api",
+                   "confirmsEmails": "true"}),
         ),
         ("facebook", json!({}), json!({"fetchedFields": "birthday"})),
         ("stackoverflow", json!({}), json!({"key": "K"})),
@@ -1003,6 +1196,11 @@ async fn the_keycloak_api_reads_and_writes_the_settings() {
         ("google", json!({"userIp": "true"})),
         ("oidc", json!({"jwtX509HeadersEnabled": "true"})),
         ("oidc", json!({"clientAuthMethod": "tls_client_auth"})),
+        ("oidc", json!({"clientAuthMethod": "private_key_jwt"})),
+        ("google", json!({"hostedDomains": "acme.test"})),
+        ("google", json!({"hostedDomain": ["acme.test"]})),
+        ("oidc", json!({"kc.org.domain": "acme.test"})),
+        ("oidc", json!({"filteredByClaim": "yes"})),
         ("oidc", json!({"hostedDomain": "acme.test"})),
         (
             "oidc",
@@ -1014,12 +1212,43 @@ async fn the_keycloak_api_reads_and_writes_the_settings() {
         assert_eq!(answer.status, 400, "{provider} {config}: {}", answer.text);
     }
 
-    // The kept secret does not go elsewhere, or another way, unseen.
-    let created = instance("oidc", json!({}), json!({}));
+    let flow = json!({"postBrokerLoginFlowAlias": "otp"});
+    let answer = world.admin(Method::POST, INSTANCES, instance("oidc", flow, json!({})));
+    let answer = answer.await;
+    assert_eq!(answer.status, 400, "{}", answer.text);
+
+    // What Keycloak has, and changes nothing here, is said.
+    let extra = json!({
+        "guiOrder": "1", "syncMode": "FORCE", "useJwksUrl": true, "pkceEnabled": "true",
+        "loginHint": "false",
+    });
+    let top = json!({"firstBrokerLoginFlowAlias": "ours", "postBrokerLoginFlowAlias": ""});
+    let created = world.admin(Method::POST, INSTANCES, instance("oidc", top, extra));
+    let created = created.await;
+    assert_eq!(created.status, 201, "{}", created.text);
     assert_eq!(
-        world.admin(Method::POST, INSTANCES, created).await.status,
-        201
+        created.header("hekatekey-without-effect").as_deref(),
+        Some("firstBrokerLoginFlowAlias, config.guiOrder, config.syncMode")
     );
+
+    // A server without an issuer is known by its address.
+    let oauth2 = |authorization: &str| {
+        json!({"alias": "plain", "providerId": "oauth2", "config": {
+            "clientId": "app", "authorizationUrl": authorization,
+            "tokenUrl": "https://one.test/token", "userInfoUrl": "https://one.test/user",
+        }})
+    };
+    let plain = format!("{INSTANCES}/plain");
+    let created = world.admin(Method::POST, INSTANCES, oauth2("https://one.test/a"));
+    assert_eq!(created.await.status, 201);
+    for at in ["https://one.test", "https://two.test"] {
+        let body = oauth2(&format!("{at}/a"));
+        assert_eq!(world.admin(Method::PUT, &plain, body).await.status, 204);
+        let read = world.admin(Method::GET, &plain, Value::Null).await;
+        assert_eq!(read.body["config"]["issuer"], at);
+    }
+
+    // The kept secret does not go elsewhere, or another way, unseen.
     for config in [
         json!({"tokenUrl": net.up.url("/other")}),
         json!({"clientAuthMethod": "client_secret_basic"}),
@@ -1051,6 +1280,32 @@ async fn the_keycloak_api_reads_and_writes_the_settings() {
         .admin(Method::POST, "/clients", json!({"clientId": "broker"}))
         .await;
     assert_eq!(taken.status, 409, "{}", taken.text);
+    let built_in = format!("/clients/{id}");
+    let change = world.admin(Method::PUT, &built_in, json!({"name": "x"}));
+    let change = change.await;
+    assert!((400..500).contains(&change.status), "{}", change.text);
+
+    // One an administrator made, before there was that, stays theirs.
+    let ours = json!({"clientId": "ours", "secret": "before", "redirectUris": ["https://a.test/"]});
+    let created = world.admin(Method::POST, "/clients", ours).await;
+    let ours = created.header("location").unwrap();
+    let ours = format!("/clients/{}", ours.rsplit('/').next().unwrap());
+    for sql in [
+        "DELETE FROM hekatekey_oauth_clients WHERE client_id = \
+         (SELECT client_id FROM hekatekey_keycloak_clients WHERE keycloak_client_id = 'broker')",
+        "UPDATE hekatekey_keycloak_clients SET keycloak_client_id = 'broker' \
+         WHERE keycloak_client_id = 'ours'",
+    ] {
+        sqlx::query(sql).execute(&world.pool).await.unwrap();
+    }
+    let change = json!({"clientId": "broker", "name": "Ours", "secret": "after"});
+    let changed = world.admin(Method::PUT, &ours, change).await;
+    assert_eq!(changed.status, 204, "{}", changed.text);
+    let read = world.admin(Method::GET, &ours, Value::Null).await.body;
+    assert_eq!(
+        (&read["clientId"], &read["name"], &read["secret"]),
+        (&json!("broker"), &json!("Ours"), &json!("after"))
+    );
     net.done().await;
 }
 

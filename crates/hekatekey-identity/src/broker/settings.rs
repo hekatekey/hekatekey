@@ -12,9 +12,9 @@ use super::client_auth::{check_apple_key, ClientAuthMethod};
 use super::preset::ProviderPreset;
 use super::{validate_https_url, BrokerError};
 use crate::jose::JwsAlgorithm;
-use crate::signing_key::SigningAlgorithm;
 
 const MAX_SETTING_LEN: usize = 512;
+const MAX_TOKEN_READERS: usize = 100;
 
 /// The settings of a provider. All of them have a default, which is what a
 /// provider from before they existed has.
@@ -25,7 +25,7 @@ pub struct ProviderSettings {
     /// when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_auth: Option<ClientAuthMethod>,
-    /// What signs the client assertion (`HS256`, `RS256`, …).
+    /// What the client secret signs the assertion with (`HS256`, …).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_assertion_alg: Option<String>,
     /// The assertion's `aud`; the token endpoint when absent.
@@ -61,6 +61,10 @@ pub struct ProviderSettings {
     /// GitHub: the address of an installation's API.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_url: Option<String>,
+    /// GitHub and GitLab: the installation confirms its users' emails, so
+    /// that its word on one counts ([`super::IdentityProvider::confirms_emails`]).
+    #[serde(skip_serializing_if = "is_false")]
+    pub confirms_emails: bool,
     /// PayPal: the sandbox.
     #[serde(skip_serializing_if = "is_false")]
     pub sandbox: bool,
@@ -73,6 +77,12 @@ pub struct ProviderSettings {
     /// Keep the tokens the provider issues, for applications to read.
     #[serde(skip_serializing_if = "is_false")]
     pub store_tokens: bool,
+    /// The applications that may read them, by `clientId`. None unless named.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub token_readers: Vec<String>,
+    /// Those applications get the refresh token too.
+    #[serde(skip_serializing_if = "is_false")]
+    pub share_refresh_token: bool,
     /// Give the users created through this provider the role that reads them.
     #[serde(skip_serializing_if = "is_false")]
     pub grant_read_token: bool,
@@ -206,13 +216,21 @@ impl ProviderSettings {
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty());
         }
+        let mut readers: Vec<String> = Vec::new();
+        for reader in std::mem::take(&mut self.token_readers) {
+            let reader = reader.trim();
+            if !reader.is_empty() && !readers.iter().any(|known| known == reader) {
+                readers.push(reader.to_string());
+            }
+        }
+        self.token_readers = readers;
         self
     }
 
     /// Whether the settings suit `preset`: nothing that it would ignore.
     pub fn validate(&self, preset: ProviderPreset) -> Result<(), BrokerError> {
         use ProviderPreset as P;
-        let only: [(&'static str, bool, bool); 11] = [
+        let only: [(&'static str, bool, bool); 12] = [
             (
                 "tenant_id",
                 self.tenant_id.is_some(),
@@ -232,6 +250,11 @@ impl ProviderSettings {
                 matches!(preset, P::Github | P::Gitlab | P::Openshift),
             ),
             ("api_url", self.api_url.is_some(), preset == P::Github),
+            (
+                "confirms_emails",
+                self.confirms_emails,
+                matches!(preset, P::Github | P::Gitlab),
+            ),
             ("sandbox", self.sandbox, preset == P::Paypal),
             (
                 "request_key",
@@ -293,6 +316,11 @@ impl ProviderSettings {
         {
             return Err(refuse("client_auth", "Apple takes only client_secret_post"));
         }
+        if self.token_readers.len() > MAX_TOKEN_READERS
+            || self.token_readers.iter().any(|r| r.len() > MAX_SETTING_LEN)
+        {
+            return Err(refuse("token_readers", "are too many or too long"));
+        }
         if self.grant_read_token && !self.store_tokens {
             return Err(refuse("grant_read_token", "needs store_tokens"));
         }
@@ -303,38 +331,37 @@ impl ProviderSettings {
         self.client_auth.unwrap_or(preset.default_client_auth())
     }
 
-    /// What signs the client assertion, if the method sends one.
+    /// What the client secret signs an assertion with, if the method sends
+    /// one.
     pub fn assertion_algorithm(
         &self,
         preset: ProviderPreset,
-    ) -> Result<Option<AssertionAlgorithm>, BrokerError> {
+    ) -> Result<Option<JwsAlgorithm>, BrokerError> {
         let alg = self.client_assertion_alg.as_deref();
-        match self.client_auth(preset) {
-            ClientAuthMethod::ClientSecretJwt => {
-                let known = [
-                    JwsAlgorithm::Hs256,
-                    JwsAlgorithm::Hs384,
-                    JwsAlgorithm::Hs512,
-                ];
-                let alg = alg.unwrap_or("HS256");
-                let found = known.into_iter().find(|a| a.as_str() == alg);
-                found
-                    .map(|a| Some(AssertionAlgorithm::Secret(a)))
-                    .ok_or_else(|| refuse("client_assertion_alg", "must be HS256, HS384 or HS512"))
+        if self.client_auth(preset) != ClientAuthMethod::ClientSecretJwt {
+            for (field, given) in [
+                ("client_assertion_alg", alg.is_some()),
+                (
+                    "client_assertion_audience",
+                    self.client_assertion_audience.is_some(),
+                ),
+            ] {
+                if given {
+                    return Err(refuse(field, "is for client_secret_jwt"));
+                }
             }
-            ClientAuthMethod::PrivateKeyJwt => {
-                let alg = alg.unwrap_or("RS256");
-                let found = SigningAlgorithm::ALL
-                    .into_iter()
-                    .find(|a| a.as_str() == alg);
-                found
-                    .map(|a| Some(AssertionAlgorithm::ServerKey(a)))
-                    .ok_or_else(|| {
-                        refuse("client_assertion_alg", "is not one this server signs with")
-                    })
-            }
-            _ => Ok(None),
+            return Ok(None);
         }
+        let known = [
+            JwsAlgorithm::Hs256,
+            JwsAlgorithm::Hs384,
+            JwsAlgorithm::Hs512,
+        ];
+        let alg = alg.unwrap_or("HS256");
+        let found = known.into_iter().find(|a| a.as_str() == alg);
+        found
+            .map(Some)
+            .ok_or_else(|| refuse("client_assertion_alg", "must be HS256, HS384 or HS512"))
     }
 
     /// Whether the client secret is a key that signs, not a word to send.
@@ -357,6 +384,8 @@ impl ProviderSettings {
             offline_access: false,
             profile_fields: None,
             store_tokens: false,
+            token_readers: Vec::new(),
+            share_refresh_token: false,
             grant_read_token: false,
             default_provider: false,
             hide_on_login: false,
@@ -377,15 +406,6 @@ impl ProviderSettings {
             && self.api_url == other.api_url
             && self.sandbox == other.sandbox
     }
-}
-
-/// What signs a client assertion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AssertionAlgorithm {
-    /// The client secret.
-    Secret(JwsAlgorithm),
-    /// This server's own key, which its key set publishes.
-    ServerKey(SigningAlgorithm),
 }
 
 fn is_hostname(raw: &str) -> bool {
@@ -457,7 +477,16 @@ mod tests {
             (ProviderPreset::GenericOidc, json!({"grantReadToken": true})),
             (
                 ProviderPreset::GenericOidc,
-                json!({"clientAuth": "private_key_jwt", "clientAssertionAlg": "HS256"}),
+                json!({"clientAssertionAlg": "HS256"}),
+            ),
+            (
+                ProviderPreset::GenericOidc,
+                json!({"clientAuth": "client_secret_basic", "clientAssertionAudience": "a"}),
+            ),
+            (ProviderPreset::Google, json!({"confirmsEmails": true})),
+            (
+                ProviderPreset::GenericOidc,
+                json!({"tokenReaders": vec!["a".repeat(600)]}),
             ),
             (
                 ProviderPreset::GenericOidc,
@@ -529,6 +558,12 @@ mod tests {
             let found = claim(&claims, path).and_then(Value::as_i64);
             assert_eq!(found, value, "{path}");
         }
+    }
+
+    #[test]
+    fn readers_are_named_once() {
+        let given = settings(json!({"tokenReaders": [" app", "app", "", "other "]}));
+        assert_eq!(given.normalized().token_readers, ["app", "other"]);
     }
 
     #[test]

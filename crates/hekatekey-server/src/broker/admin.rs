@@ -14,8 +14,9 @@ use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{IdentityProvider, ProviderPreset, ProviderSettings};
 use hekatekey_identity::rules;
-use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{json, Value};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -26,15 +27,15 @@ use crate::{internal_error, ApiError, ErrorResponse, HekatekeyState};
 
 /// What sets a provider apart beyond its endpoints. A setting that the
 /// provider's kind does not have is refused.
-#[derive(ToSchema)]
+#[derive(Deserialize, ToSchema)]
 #[schema(as = IdentityProviderSettings)]
-#[serde(rename_all = "camelCase")]
-#[allow(dead_code)] // Describes `ProviderSettings`, which knows no OpenAPI.
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)] // The shape of a `ProviderSettings` in a request.
 pub struct ProviderSettingsBody {
     /// `client_secret_post`, `client_secret_basic`,
-    /// `client_secret_basic_unencoded`, `client_secret_jwt` or
-    /// `private_key_jwt`.
+    /// `client_secret_basic_unencoded` or `client_secret_jwt`.
     client_auth: Option<String>,
+    /// `client_secret_jwt`: `HS256`, `HS384` or `HS512`.
     client_assertion_alg: Option<String>,
     /// The token endpoint when absent.
     client_assertion_audience: Option<String>,
@@ -56,6 +57,9 @@ pub struct ProviderSettingsBody {
     base_url: Option<String>,
     /// GitHub: the address of an installation's API.
     api_url: Option<String>,
+    /// GitHub and GitLab: the installation confirms its users' emails, so
+    /// that one it marks verified counts as such.
+    confirms_emails: Option<bool>,
     /// PayPal.
     sandbox: Option<bool>,
     /// Stack Overflow: the application's request key.
@@ -64,6 +68,10 @@ pub struct ProviderSettingsBody {
     profile_fields: Option<String>,
     /// Keep the tokens the provider issues, for applications to read.
     store_tokens: Option<bool>,
+    /// The applications that may read them, by `clientId`. None unless named.
+    token_readers: Option<Vec<String>>,
+    /// Those applications get the refresh token too.
+    share_refresh_token: Option<bool>,
     /// Give the users this provider creates the role that reads them.
     grant_read_token: Option<bool>,
     /// Sign-in goes straight to this provider.
@@ -73,9 +81,9 @@ pub struct ProviderSettingsBody {
 
 /// Generic OAuth 2.0: the claims, or paths (`profile.email`), that describe
 /// the user.
-#[derive(ToSchema)]
+#[derive(Deserialize, ToSchema)]
 #[schema(as = IdentityProviderClaimNames)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[allow(dead_code)]
 pub struct ClaimNamesBody {
     subject: Option<String>,
@@ -88,12 +96,31 @@ pub struct ClaimNamesBody {
 
 /// Only users with this claim; `value` is a regular expression for the whole
 /// of it.
-#[derive(ToSchema)]
+#[derive(Deserialize, ToSchema)]
 #[schema(as = IdentityProviderClaimFilter)]
+#[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 pub struct ClaimFilterBody {
     name: String,
     value: String,
+}
+
+/// The settings of a request. One this server does not know is refused: it
+/// may be the misspelled name of one that keeps somebody out.
+fn known_settings<'de, D: Deserializer<'de>>(body: D) -> Result<ProviderSettings, D::Error> {
+    known_settings_if_any(body).map(Option::unwrap_or_default)
+}
+
+fn known_settings_if_any<'de, D: Deserializer<'de>>(
+    body: D,
+) -> Result<Option<ProviderSettings>, D::Error> {
+    let body = Value::deserialize(body)?;
+    if body.is_null() {
+        return Ok(None);
+    }
+    ProviderSettingsBody::deserialize(&body).map_err(D::Error::custom)?;
+    let settings = ProviderSettings::deserialize(body).map_err(D::Error::custom)?;
+    Ok(Some(settings))
 }
 
 /// An upstream Identity Provider as returned by the API — never exposes the
@@ -156,7 +183,7 @@ impl From<IdentityProvider> for IdentityProviderView {
 
 /// Request body for creating an upstream Identity Provider.
 #[derive(Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateIdentityProviderRequest {
     pub alias: String,
     pub display_name: Option<String>,
@@ -179,7 +206,7 @@ pub struct CreateIdentityProviderRequest {
     pub jit_provisioning: bool,
     #[serde(default)]
     pub link_by_verified_email: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known_settings")]
     #[schema(value_type = Option<ProviderSettingsBody>)]
     pub settings: ProviderSettings,
     /// When `true`, fetch `{issuerUrl}/.well-known/openid-configuration` to
@@ -190,8 +217,10 @@ pub struct CreateIdentityProviderRequest {
 
 /// Request body for replacing an upstream Identity Provider's configuration.
 #[derive(Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateIdentityProviderRequest {
+    /// The alias it has: an alias does not change.
+    pub alias: Option<String>,
     pub display_name: Option<String>,
     pub provider_preset: Option<String>,
     pub issuer_url: Option<String>,
@@ -211,6 +240,7 @@ pub struct UpdateIdentityProviderRequest {
     #[serde(default)]
     pub link_by_verified_email: bool,
     /// Omit to keep the existing settings.
+    #[serde(default, deserialize_with = "known_settings_if_any")]
     #[schema(value_type = Option<ProviderSettingsBody>)]
     pub settings: Option<ProviderSettings>,
     #[serde(default)]
@@ -432,6 +462,12 @@ pub async fn update_identity_provider(
         Some(raw) => parse_preset(raw)?,
         None => existing.provider_preset,
     };
+    if body.alias.is_some_and(|given| given != existing.alias) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "the alias of an identity provider does not change",
+        ));
+    }
 
     let before = existing.clone();
     let prepared = prepare_provider(

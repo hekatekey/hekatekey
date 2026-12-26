@@ -264,6 +264,7 @@ pub fn identity_from_profile(
     let email = email.map(|e| e.to_ascii_lowercase());
     Ok(VerifiedUpstreamIdentity {
         subject,
+        former_subject: None,
         email_verified: email_verified && email.is_some(),
         email,
         display_name: display_name.or_else(|| username.clone()),
