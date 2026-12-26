@@ -210,8 +210,9 @@ event handlers, `ping`, and whatever is not listed here.
 | Text and tables | `open`, `datetime`, `start`, `reversed`, `colspan`, `rowspan`, `headers`, `scope`, `span` |
 | SVG | `xmlns`, `xmlns:xlink`, `version`, `viewBox`, `preserveAspectRatio`, `focusable`, `d`, `cx`, `cy`, `r`, `rx`, `ry`, `x`, `y`, `x1`, `y1`, `x2`, `y2`, `dx`, `dy`, `fx`, `fy`, `points`, `pathLength`, `transform`, `fill`, `fill-opacity`, `fill-rule`, `stroke`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`, `stroke-opacity`, `opacity`, `color`, `stop-color`, `stop-opacity`, `offset`, `gradientUnits`, `gradientTransform`, `spreadMethod`, `clip-path`, `clip-rule`, `clipPathUnits`, `mask`, `maskUnits`, `maskContentUnits`, `patternUnits`, `patternContentUnits`, `patternTransform`, `text-anchor`, `dominant-baseline`, `font-family`, `font-size`, `font-weight`, `vector-effect` |
 
-`href` outside `<a>`, `src`, `srcset`, `action` and `formaction` take a path of
-this origin (`href` also a fragment, such as `#shape`). `fill`, `stroke`,
+`src`, `srcset`, `action`, `formaction` and the `href` of `<link>` take a path
+of this origin. In a drawing, `href` outside `<a>` takes something of the page
+itself, such as `#shape`; show an uploaded SVG with `<img>`. `fill`, `stroke`,
 `clip-path` and `mask` take a color, a keyword or `url(#id)`.
 
 ## Custom domains

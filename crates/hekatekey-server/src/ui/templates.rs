@@ -458,6 +458,14 @@ fn same_origin(value: &str) -> bool {
         || (value.starts_with('/') && !value.starts_with("//") && !value.contains('\\'))
 }
 
+/// The first word of `value` as HTML separates words: by the white space of
+/// ASCII, which has no vertical tab.
+fn first_word(value: &str) -> Option<&str> {
+    value
+        .split(|c: char| c.is_ascii_whitespace())
+        .find(|word| !word.is_empty())
+}
+
 /// Whether `value` may be the target of a link: a relative URL, or one of a
 /// scheme that opens a page, a message, a call or an authenticator.
 fn linkable(value: &str) -> bool {
@@ -930,7 +938,7 @@ fn safety_problems(page: Page, document: &Html) -> Vec<String> {
     for element in document.select(&selector("*")) {
         let element = element.value();
         let Some(name) = listed(ELEMENTS, element.name()) else {
-            if !(form_post && matches!(element.name(), "script" | "noscript")) {
+            if !(form_post && element.name() == "script") {
                 problems.push(
                     "only the elements listed in docs/ui-customization.md are allowed".to_string(),
                 );
@@ -943,7 +951,7 @@ fn safety_problems(page: Page, document: &Html) -> Vec<String> {
                 .is_some_and(|name| name.trim().eq_ignore_ascii_case("referrer"))
             && !element
                 .attr("content")
-                .is_some_and(|policy| policy.trim().eq_ignore_ascii_case("no-referrer"))
+                .is_some_and(|policy| policy.eq_ignore_ascii_case("no-referrer"))
         {
             problems.push("`<meta name=referrer>` must say `no-referrer`".to_string());
         }
@@ -977,12 +985,9 @@ fn safety_problems(page: Page, document: &Html) -> Vec<String> {
                     }
                     true
                 }
-                (_, "href") => same_origin(value) || normalize_url(value).starts_with('#'),
-                (_, "src" | "action" | "formaction") => same_origin(value),
-                (_, "srcset") => value
-                    .split(',')
-                    .filter_map(|candidate| candidate.split_whitespace().next())
-                    .all(same_origin),
+                (_, "href") if name != "link" => normalize_url(value).starts_with('#'),
+                (_, "href" | "src" | "action" | "formaction") => same_origin(value),
+                (_, "srcset") => value.split(',').filter_map(first_word).all(same_origin),
                 (_, "fill" | "stroke" | "clip-path" | "mask") => is_local_paint(value),
                 (_, "formmethod") => {
                     if !value.eq_ignore_ascii_case("post") {
@@ -1349,7 +1354,7 @@ mod tests {
     #[test]
     fn a_page_has_only_what_is_listed() {
         for html in [
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><defs><linearGradient id="g"><stop offset="0" stop-color="#fff"/></linearGradient><path id="p" d="M0 0h9"/></defs><use href="#p" fill="url(#g)" stroke="rgb(1, 2, 3)"/><use xlink:href="/ui/assets/a#b"/></svg>"##,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><defs><linearGradient id="g"><stop offset="0" stop-color="#fff"/></linearGradient><path id="p" d="M0 0h9"/></defs><use href="#p" fill="url(#g)" stroke="rgb(1, 2, 3)"/><use xlink:href="#p"/></svg>"##,
             r#"<table class="x"><tr><th scope="row" data-a="https://b.example" aria-label="c">d</th></tr></table>"#,
             r#"<meta name="referrer" content="no-referrer">"#,
         ] {
@@ -1358,6 +1363,8 @@ mod tests {
         for html in [
             r#"<svg><image href="https://other.example/x.png"/></svg>"#,
             r#"<svg><image href="/ui/assets/a"/></svg>"#,
+            r#"<svg><use href="/ui/assets/a#b"/></svg>"#,
+            r#"<svg><use xlink:href="/ui/assets/a#b"/></svg>"#,
             r#"<svg><use href="https://other.example/x.svg#a"/></svg>"#,
             r#"<svg><use xlink:href="//other.example/x.svg#a"/></svg>"#,
             r#"<svg><pattern href="https://other.example/x.svg#a"/></svg>"#,
@@ -1379,8 +1386,38 @@ mod tests {
             r#"<meta name="referrer" content="unsafe-url">"#,
             r#"<meta name=" Referrer" content="">"#,
             r#"<meta name="referrer">"#,
+            r#"<meta name="referrer" content="no-referrer&nbsp;">"#,
         ] {
             assert!(!safety(html).is_empty(), "accepted: {html}");
+        }
+    }
+
+    #[test]
+    fn a_source_set_is_read_in_the_words_of_html() {
+        let image = |srcset: &str| safety(&format!("<img srcset=\"{srcset}\">"));
+        for srcset in [
+            "/ui/assets/a",
+            " /ui/assets/a 1x,\n/ui/assets/b\t2x",
+            "&#12;/ui/assets/a&#13;1x",
+        ] {
+            assert_eq!(image(srcset), Vec::<String>::new(), "{srcset}");
+        }
+        for url in [
+            "https://other.example/x",
+            "//other.example/x",
+            "data:image/png,x",
+        ] {
+            for before in [
+                "",
+                "&#11;",
+                "&#1;&#11;",
+                "&#1;&#x85;",
+                "&#1;&#8232;",
+                "/a 1x,&#1;&#11;",
+            ] {
+                let srcset = format!("{before}{url} 1x");
+                assert_eq!(image(&srcset).len(), 1, "accepted: {srcset}");
+            }
         }
     }
 
