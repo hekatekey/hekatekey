@@ -6,7 +6,7 @@ use std::str::FromStr;
 use hekatekey_identity::storage::Storage;
 use hekatekey_storage_contract::configuration::ConfigurationStores;
 use hekatekey_storage_contract::saml::SamlStores;
-use hekatekey_storage_contract::{DirectoryStores, MemberNameStores, Stores};
+use hekatekey_storage_contract::{DirectoryStores, MemberNameStores, SsfStores, Stores};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use uuid::Uuid;
@@ -102,12 +102,22 @@ async fn open_configuration() -> Option<(ConfigurationStores, TestDb)> {
     Some((stores, db))
 }
 
+async fn open_ssf() -> Option<(SsfStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let stores = SsfStores {
+        orgs: storage.orgs,
+        ssf: storage.ssf,
+    };
+    Some((stores, db))
+}
+
 hekatekey_storage_contract::identity_contract!(open);
 hekatekey_storage_contract::configuration_contract!(open_configuration);
 hekatekey_storage_contract::member_name_contract!(open_member_names);
 hekatekey_storage_contract::directory_contract!(open_directories);
 hekatekey_storage_contract::keycloak_contract!(open);
 hekatekey_storage_contract::saml_contract!(open_saml);
+hekatekey_storage_contract::ssf_stream_contract!(open_ssf);
 
 /// Over what is there, two groups of one name included.
 #[tokio::test]

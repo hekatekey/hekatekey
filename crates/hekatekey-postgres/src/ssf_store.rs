@@ -19,7 +19,7 @@ use hekatekey_identity::security_event::{SecurityEvent, SecurityEventSink};
 use hekatekey_identity::signing_key::{SealedPrivateKey, SigningKeyState};
 use hekatekey_identity::ssf::keys::SetSigningKey;
 use hekatekey_identity::ssf::store::{
-    Delivery, DeliveryMethod, FanOutPlan, NewDelivery, NewStream, SsfStore, Stream,
+    Delivery, DeliveryMethod, FanOutPlan, NewDelivery, NewStream, SsfStore, StatusActor, Stream,
     StreamProperties,
 };
 use hekatekey_identity::ssf::stream::StreamStatus;
@@ -28,6 +28,11 @@ use serde_json::Value;
 use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
+
+/// An administrator paused or disabled the stream, so its receiver cannot
+/// change its status until an administrator enables it.
+pub(crate) const STOPPED_MIGRATIONS: &str = "ALTER TABLE hekatekey_ssf_streams \
+     ADD COLUMN IF NOT EXISTS stopped_by_administrator BOOLEAN NOT NULL DEFAULT false";
 
 /// The transmitter's tables. Run by [`crate::schema::migrate`] after the
 /// core schema. Same rules as that file: idempotent statements, no `;`
@@ -192,7 +197,7 @@ impl SecurityEventSink for PgSecurityEventSink {
 const STREAM_COLUMNS: &str = "stream_id, org_id, receiver_id, audience, events_requested, \
      events_delivered, delivery_method, endpoint_url, auth_kek_id, auth_wrapped_dek, \
      auth_dek_nonce, auth_ciphertext, auth_nonce, description, status, status_reason, \
-     created_at, updated_at, last_verification_at";
+     stopped_by_administrator, created_at, updated_at, last_verification_at";
 
 const DELIVERY_COLUMNS: &str =
     "seq, jti, stream_id, event_type, control, claims, set_jwt, attempts";
@@ -226,6 +231,7 @@ fn stream_from_row(row: &sqlx::postgres::PgRow) -> Result<Stream, Error> {
         status: StreamStatus::parse(&status)
             .ok_or_else(|| Error::Internal(format!("stream with status {status:?}")))?,
         status_reason: row.try_get("status_reason").map_err(db_err)?,
+        stopped_by_administrator: row.try_get("stopped_by_administrator").map_err(db_err)?,
         created_at: row.try_get("created_at").map_err(db_err)?,
         updated_at: row.try_get("updated_at").map_err(db_err)?,
         last_verification_at: row.try_get("last_verification_at").map_err(db_err)?,
@@ -455,20 +461,31 @@ impl SsfStore for PgSsfStore {
         stream_id: &str,
         status: StreamStatus,
         reason: Option<String>,
+        by: StatusActor,
         announce: Option<NewDelivery>,
-    ) -> Result<Stream, Error> {
+    ) -> Result<Option<Stream>, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let row = sqlx::query(&format!(
-            "UPDATE hekatekey_ssf_streams SET status = $2, status_reason = $3, updated_at = now() \
-             WHERE stream_id = $1 RETURNING {STREAM_COLUMNS}"
+            "UPDATE hekatekey_ssf_streams SET status = $2, status_reason = $3, \
+                stopped_by_administrator = $4 AND $5, updated_at = now() \
+             WHERE stream_id = $1 AND ($4 OR NOT stopped_by_administrator) \
+             RETURNING {STREAM_COLUMNS}"
         ))
         .bind(stream_id)
         .bind(status.as_str())
         .bind(&reason)
+        .bind(by == StatusActor::Administrator)
+        .bind(status != StreamStatus::Enabled)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(db_err)?
-        .ok_or_else(|| Error::not_found("Stream", stream_id))?;
+        .map_err(db_err)?;
+        let Some(row) = row else {
+            tx.rollback().await.map_err(db_err)?;
+            return match self.get_stream(stream_id).await? {
+                Some(_) => Ok(None),
+                None => Err(Error::not_found("Stream", stream_id)),
+            };
+        };
         if status == StreamStatus::Disabled {
             // A disabled stream holds nothing (SSF 1.0 §8.1.2.1).
             sqlx::query(
@@ -485,7 +502,7 @@ impl SsfStore for PgSsfStore {
         }
         let stream = stream_from_row(&row)?;
         tx.commit().await.map_err(db_err)?;
-        Ok(stream)
+        Ok(Some(stream))
     }
 
     async fn record_verification(
@@ -522,10 +539,22 @@ impl SsfStore for PgSsfStore {
         stream_id: &str,
         subject: &SubjectIdentifier,
         included: bool,
-    ) -> Result<(), Error> {
-        sqlx::query(
+        max_per_stream: u32,
+    ) -> Result<bool, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // One change at a time per stream, so the limit holds under races.
+        sqlx::query("SELECT 1 FROM hekatekey_ssf_streams WHERE stream_id = $1 FOR NO KEY UPDATE")
+            .bind(stream_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| Error::not_found("Stream", stream_id))?;
+        let stored = sqlx::query(
             "INSERT INTO hekatekey_ssf_stream_subjects (stream_id, subject_key, subject, included) \
-             VALUES ($1, $2, $3, $4) \
+             SELECT $1, $2, $3, $4 \
+             WHERE EXISTS (SELECT 1 FROM hekatekey_ssf_stream_subjects \
+                           WHERE stream_id = $1 AND subject_key = $2) \
+                OR (SELECT count(*) FROM hekatekey_ssf_stream_subjects WHERE stream_id = $1) < $5 \
              ON CONFLICT (stream_id, subject_key) \
              DO UPDATE SET included = EXCLUDED.included, subject = EXCLUDED.subject, \
                            updated_at = now()",
@@ -534,10 +563,12 @@ impl SsfStore for PgSsfStore {
         .bind(subject.key())
         .bind(Json(subject.as_value()))
         .bind(included)
-        .execute(&self.pool)
+        .bind(i64::from(max_per_stream))
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        Ok(())
+        tx.commit().await.map_err(db_err)?;
+        Ok(stored.rows_affected() > 0)
     }
 
     async fn list_subjects(&self, stream_id: &str) -> Result<Vec<StreamSubject>, Error> {

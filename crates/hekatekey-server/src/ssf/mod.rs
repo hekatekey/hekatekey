@@ -89,9 +89,14 @@ pub(crate) struct SetSigner {
 pub struct SsfService {
     pub(crate) store: Arc<dyn SsfStore>,
     pub(crate) outbox: Arc<dyn SecurityEventSink>,
-    /// Woken on every emitted event and queued SET, so this process
-    /// delivers at once instead of at the next tick.
+    /// Wakes this process's delivery worker, and only it, on every emitted
+    /// event and queued SET, so it delivers at once instead of at the next
+    /// tick.
     pub(crate) wake: Notify,
+    /// Wakes every poll waiting in this process when SETs were signed.
+    pub(crate) signed: Notify,
+    /// Held while signing queued SETs: one task of this process at a time.
+    pub(crate) signing: tokio::sync::Mutex<()>,
     signer: Mutex<Option<(Arc<SetSigner>, Instant)>>,
     pub(crate) last_prune: Mutex<Option<Instant>>,
 }
@@ -113,6 +118,8 @@ impl SsfService {
             store: storage.ssf.clone(),
             outbox: storage.security_events.clone(),
             wake: Notify::new(),
+            signed: Notify::new(),
+            signing: tokio::sync::Mutex::new(()),
             signer: Mutex::new(None),
             last_prune: Mutex::new(None),
         }

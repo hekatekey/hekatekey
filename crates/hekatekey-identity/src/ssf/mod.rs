@@ -316,6 +316,7 @@ mod tests {
             description: None,
             status,
             status_reason: None,
+            stopped_by_administrator: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             last_verification_at: None,

@@ -1099,6 +1099,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Group memberships and provider links that end with the membership",
         sql: crate::memberships::MIGRATIONS,
     },
+    Migration {
+        version: "0027_ssf_streams",
+        description: "Shared Signals streams an administrator stopped",
+        sql: crate::ssf_store::STOPPED_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

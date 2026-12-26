@@ -28,7 +28,9 @@ use chrono::{DateTime, Utc};
 use hekatekey_identity::admin::{authorize_admin_read, effective_admin_role};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::ssf::delivery::{poll_response, PollRequest};
-use hekatekey_identity::ssf::store::{DeliveryMethod, NewStream, Stream, StreamProperties};
+use hekatekey_identity::ssf::store::{
+    DeliveryMethod, NewStream, StatusActor, Stream, StreamProperties,
+};
 use hekatekey_identity::ssf::stream::{
     apply_update, check_transmitter_supplied, events_delivered, generate_stream_id, parse_create,
     parse_object, parse_replace, parse_status_update, parse_subject_request, parse_verification,
@@ -92,14 +94,17 @@ enum Need {
     Manage,
 }
 
-/// The client id in a bearer JWT the middleware already verified, or the
-/// API key's client uuid.
+/// The client id in an access token the middleware already verified, sent
+/// under the `Bearer` or the `DPoP` scheme (RFC 9449 §7.1), or the API
+/// key's client uuid.
 fn client_id_of(headers: &HeaderMap, fallback: Uuid) -> String {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .filter(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("dpop")
+        })
         .map(|(_, token)| token.trim());
     token
         .filter(|token| hekatekey_identity::token::looks_like_jwt(token))
@@ -615,7 +620,8 @@ pub async fn read_status(
 }
 
 /// Change a stream's status at the receiver's request (SSF 1.0 §8.1.2.2):
-/// `paused` holds events, `disabled` drops them, `enabled` resumes.
+/// `paused` holds events, `disabled` drops them, `enabled` resumes. While
+/// an administrator has the stream paused or disabled, 403.
 #[utoipa::path(
     post,
     path = "/ssf/status",
@@ -627,7 +633,7 @@ pub async fn read_status(
         (status = 200, description = "The new status", body = Object),
         (status = 400, description = "Unparseable, no stream_id or an unknown status", body = ErrorResponse),
         (status = 401, description = "No or bad credential", body = ErrorResponse),
-        (status = 403, description = "Lacks ssf.manage", body = ErrorResponse),
+        (status = 403, description = "Lacks ssf.manage, or an administrator stopped the stream", body = ErrorResponse),
         (status = 404, description = "No such stream for this receiver", body = ErrorResponse),
     )
 )]
@@ -645,9 +651,21 @@ pub async fn update_status(
     let updated = state
         .ssf
         .store
-        .set_status(&stream.stream_id, status, reason, None)
+        .set_status(
+            &stream.stream_id,
+            status,
+            reason,
+            StatusActor::Receiver,
+            None,
+        )
         .await
-        .map_err(|e| store_error("changing a stream's status", e))?;
+        .map_err(|e| store_error("changing a stream's status", e))?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::FORBIDDEN,
+                "an administrator stopped this stream; only an administrator can resume it",
+            )
+        })?;
     state.ssf.wake();
     Ok(json_response(StatusCode::OK, status_body(&updated)))
 }
@@ -669,6 +687,7 @@ pub async fn update_status(
         (status = 401, description = "No or bad credential", body = ErrorResponse),
         (status = 403, description = "Lacks ssf.manage", body = ErrorResponse),
         (status = 404, description = "No such stream for this receiver", body = ErrorResponse),
+        (status = 409, description = "The stream names as many subjects as allowed", body = ErrorResponse),
     )
 )]
 pub async fn add_subject(
@@ -696,6 +715,7 @@ pub async fn add_subject(
         (status = 401, description = "No or bad credential", body = ErrorResponse),
         (status = 403, description = "Lacks ssf.manage", body = ErrorResponse),
         (status = 404, description = "No such stream for this receiver", body = ErrorResponse),
+        (status = 409, description = "The stream names as many subjects as allowed", body = ErrorResponse),
     )
 )]
 pub async fn remove_subject(
@@ -715,7 +735,7 @@ async fn change_subject(
     body: &Bytes,
     included: bool,
 ) -> Result<(), ApiError> {
-    enabled(state).await?;
+    let (settings, _) = enabled(state).await?;
     let receiver = receiver(principal, headers, Need::Manage)?;
     let body = parse_object(body).map_err(bad_request)?;
     let (stream_id, subject, _verified) = parse_subject_request(&body).map_err(bad_request)?;
@@ -725,12 +745,23 @@ async fn change_subject(
             "the stream's own subject (verification events) cannot be removed",
         ));
     }
-    state
+    let stored = state
         .ssf
         .store
-        .set_subject(&stream.stream_id, &subject, included)
+        .set_subject(
+            &stream.stream_id,
+            &subject,
+            included,
+            settings.ssf.max_subjects_per_stream,
+        )
         .await
-        .map_err(|e| internal_error("changing a stream's subjects", e))?;
+        .map_err(|e| store_error("changing a stream's subjects", e))?;
+    if !stored {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "this stream already names as many subjects as allowed",
+        ));
+    }
     Ok(())
 }
 
@@ -854,12 +885,17 @@ pub async fn poll(
     let deadline = tokio::time::Instant::now() + settings.ssf.poll_max_wait;
     let mut ack = request.ack.clone();
     let mut errors = errors;
+    // Sign what the worker has not signed yet, so a fresh event is returned
+    // by this poll rather than the next. From here on the worker signs.
+    if let Err(e) = super::worker::sign_pending(&state).await {
+        tracing::warn!(error = %e, "signing queued SETs for a poll");
+    }
     loop {
-        // Sign what the worker has not signed yet, so a fresh event is
-        // returned by this poll rather than the next.
-        if let Err(e) = super::worker::sign_pending(&state).await {
-            tracing::warn!(error = %e, "signing queued SETs for a poll");
-        }
+        // Listening before the queue is read: a SET signed in between is
+        // not missed.
+        let signed = state.ssf.signed.notified();
+        tokio::pin!(signed);
+        signed.as_mut().enable();
         let (deliveries, more) = state
             .ssf
             .store
@@ -879,9 +915,11 @@ pub async fn poll(
                 .collect();
             return Ok(json_response(StatusCode::OK, poll_response(&sets, more)));
         }
+        // Another instance's SETs wake nobody here: look at every tick.
+        let next_look = (tokio::time::Instant::now() + super::worker::TICK).min(deadline);
         tokio::select! {
-            _ = state.ssf.wake.notified() => {}
-            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+            () = signed => {}
+            () = tokio::time::sleep_until(next_look) => {}
         }
     }
 }
@@ -984,7 +1022,7 @@ pub struct AdminStatusRequest {
 
 /// Change a stream's status on the transmitter's side (SSF 1.0 §8.1.5):
 /// the receiver is told with a stream-updated event, sent even when the
-/// new status stops the stream.
+/// new status stops the stream. A stream stopped here is resumed only here.
 #[utoipa::path(
     post,
     path = "/admin/organizations/{org_id}/ssf/streams/{stream_id}/status",
@@ -1028,9 +1066,16 @@ pub async fn admin_set_stream_status(
     let updated = state
         .ssf
         .store
-        .set_status(&stream.stream_id, status, reason, announce)
+        .set_status(
+            &stream.stream_id,
+            status,
+            reason,
+            StatusActor::Administrator,
+            announce,
+        )
         .await
-        .map_err(|e| store_error("changing a stream's status", e))?;
+        .map_err(|e| store_error("changing a stream's status", e))?
+        .ok_or_else(|| not_found("stream"))?;
     tracing::warn!(stream_id = %updated.stream_id, %org_id, actor = %user.user_id,
         status = status.as_str(), "ssf stream status changed by an administrator");
     record_action(
@@ -1145,4 +1190,32 @@ pub async fn rotate_set_key(
     )
     .await;
     Ok(Json(key_view(key)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+
+    #[test]
+    fn a_stream_is_for_the_client_of_the_access_token_under_either_scheme() {
+        let part = |value: Value| URL_SAFE_NO_PAD.encode(value.to_string());
+        let token = format!(
+            "{}.{}.c2ln",
+            part(json!({ "alg": "ML-DSA-65", "typ": "at+jwt" })),
+            part(json!({ "client_id": "wsc_receiver" })),
+        );
+        let fallback = Uuid::from_u128(7);
+        let named = |authorization: String| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, authorization.parse().unwrap());
+            client_id_of(&headers, fallback)
+        };
+        for scheme in ["Bearer", "bearer", "DPoP", "dpop"] {
+            assert_eq!(named(format!("{scheme} {token}")), "wsc_receiver");
+        }
+        assert_eq!(named("Bearer an-api-key".into()), fallback.to_string());
+        assert_eq!(named(format!("Basic {token}")), fallback.to_string());
+    }
 }

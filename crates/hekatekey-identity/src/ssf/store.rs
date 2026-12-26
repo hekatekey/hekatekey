@@ -67,6 +67,15 @@ impl DeliveryMethod {
     }
 }
 
+/// Who changes a stream's status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StatusActor {
+    /// The receiver, over the Stream Management API.
+    Receiver,
+    /// An administrator of the organization, or a platform operator.
+    Administrator,
+}
+
 /// A stream as stored.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stream {
@@ -90,6 +99,9 @@ pub struct Stream {
     pub description: Option<String>,
     pub status: StreamStatus,
     pub status_reason: Option<String>,
+    /// An administrator paused or disabled the stream: until one enables it
+    /// again, its receiver cannot change its status.
+    pub stopped_by_administrator: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// The last verification request (for `min_verification_interval`).
@@ -203,13 +215,17 @@ pub trait SsfStore: Send + Sync {
     /// Change a stream's status, atomically: disabling drops its queue
     /// (control deliveries excepted), and `announce` (a stream-updated
     /// event, as a control delivery) is queued in the same transaction.
+    /// `None`, and nothing changes, when `by` is the receiver and an
+    /// administrator stopped the stream; the write itself decides that.
+    /// `NotFound` if the stream is gone.
     async fn set_status(
         &self,
         stream_id: &str,
         status: StreamStatus,
         reason: Option<String>,
+        by: StatusActor,
         announce: Option<NewDelivery>,
-    ) -> Result<Stream, Error>;
+    ) -> Result<Option<Stream>, Error>;
 
     /// Record a verification request at `now` and queue `verification` —
     /// unless the previous one was less than `min_interval` ago, then
@@ -225,13 +241,16 @@ pub trait SsfStore: Send + Sync {
     // ── subjects ─────────────────────────────────────────────────────────
 
     /// Add (`included`) or remove (not `included`) `subject`, replacing any
-    /// earlier entry for the same subject.
+    /// earlier entry for the same subject. `false`, and nothing changes,
+    /// when the subject would be one more than `max_per_stream`; atomic.
+    /// `NotFound` if the stream is gone.
     async fn set_subject(
         &self,
         stream_id: &str,
         subject: &SubjectIdentifier,
         included: bool,
-    ) -> Result<(), Error>;
+        max_per_stream: u32,
+    ) -> Result<bool, Error>;
 
     async fn list_subjects(&self, stream_id: &str) -> Result<Vec<StreamSubject>, Error>;
 

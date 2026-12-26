@@ -14,7 +14,7 @@ use hekatekey_identity::security_event::{
 };
 use hekatekey_identity::signing_key::SealedPrivateKey;
 use hekatekey_identity::ssf::store::{
-    DeliveryMethod, NewDelivery, NewStream, SsfStore, Stream, StreamProperties,
+    DeliveryMethod, NewDelivery, NewStream, SsfStore, StatusActor, Stream, StreamProperties,
 };
 use hekatekey_identity::ssf::stream::StreamStatus;
 use hekatekey_identity::ssf::subject::{DefaultSubjects, SubjectFormat, SubjectIdentifier};
@@ -317,9 +317,11 @@ async fn paused_streams_hold_disabled_streams_drop_and_announcements_still_go_ou
             &s.stream_id,
             StreamStatus::Paused,
             Some("maint".into()),
+            StatusActor::Administrator,
             Some(announce),
         )
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(paused.status, StreamStatus::Paused);
     assert_eq!(paused.status_reason.as_deref(), Some("maint"));
@@ -340,7 +342,13 @@ async fn paused_streams_hold_disabled_streams_drop_and_announcements_still_go_ou
     // Re-enabled: the held events come out in the order they happened.
     let announce = stream_updated_delivery(&transmitter(), &s, StreamStatus::Enabled, None);
     store
-        .set_status(&s.stream_id, StreamStatus::Enabled, None, Some(announce))
+        .set_status(
+            &s.stream_id,
+            StreamStatus::Enabled,
+            None,
+            StatusActor::Administrator,
+            Some(announce),
+        )
         .await
         .unwrap();
     sign_all(&store).await;
@@ -365,7 +373,13 @@ async fn paused_streams_hold_disabled_streams_drop_and_announcements_still_go_ou
     fan_out(&store).await;
     let announce = stream_updated_delivery(&transmitter(), &s, StreamStatus::Disabled, None);
     store
-        .set_status(&s.stream_id, StreamStatus::Disabled, None, Some(announce))
+        .set_status(
+            &s.stream_id,
+            StreamStatus::Disabled,
+            None,
+            StatusActor::Administrator,
+            Some(announce),
+        )
         .await
         .unwrap();
     sink.emit(revoked(org, "four@a.test")).await.unwrap();
@@ -507,11 +521,11 @@ async fn streams_are_limited_per_receiver_and_subjects_upsert() {
         .is_empty());
 
     let email = SubjectIdentifier::email("Ada@A.test");
-    store.set_subject("s1", &email, true).await.unwrap();
-    store
-        .set_subject("s1", &SubjectIdentifier::email("ada@a.test"), false)
+    assert!(store.set_subject("s1", &email, true, 1).await.unwrap());
+    assert!(store
+        .set_subject("s1", &SubjectIdentifier::email("ada@a.test"), false, 1)
         .await
-        .unwrap();
+        .unwrap());
     let subjects = store.list_subjects("s1").await.unwrap();
     assert_eq!(subjects.len(), 1, "same subject, one entry");
     assert!(!subjects[0].included);
