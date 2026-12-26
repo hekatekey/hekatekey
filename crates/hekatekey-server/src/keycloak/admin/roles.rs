@@ -18,14 +18,15 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::keycloak_representation::{client::client_uuid, role};
 use hekatekey_identity::keycloak_storage::{KeycloakRole, RoleHolder};
 use hekatekey_identity::oauth_client::OAuthClient;
 use hekatekey_identity::role::Role;
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::clients::{any_client_by_uuid, client_uuid, org_clients, ClientIds};
+use super::clients::{any_client_by_uuid, org_clients, ClientIds};
 use super::permissions::check_not_built_in;
 use super::service_accounts::{self, account};
 use super::users::{all_records, record, representations};
@@ -38,19 +39,12 @@ use crate::HekatekeyState;
 
 const PATCH_OP: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
 
-/// Hekatekey's membership roles, most privileged first.
-const BUILT_IN: [Role; 4] = [Role::Owner, Role::Admin, Role::Member, Role::Viewer];
-
 const ROLE_NAMESPACE: Uuid = Uuid::from_u128(0x2c4e_6a8b_0d1f_4a3c_8e5b_7d9f_1b3d_0a02);
 
 fn built_in_id(org_id: Uuid, role: Role) -> Uuid {
     let mut name = org_id.as_bytes().to_vec();
     name.extend_from_slice(role.as_str().as_bytes());
     Uuid::new_v5(&ROLE_NAMESPACE, &name)
-}
-
-fn built_in_named(name: &str) -> Option<Role> {
-    BUILT_IN.into_iter().find(|r| r.as_str() == name)
 }
 
 pub(super) type RoleRow = KeycloakRole;
@@ -175,7 +169,7 @@ async fn container_roles(
     container: &Container,
 ) -> KcResult<Vec<AnyRole>> {
     let mut roles: Vec<AnyRole> = match container {
-        Container::Realm => BUILT_IN.into_iter().map(AnyRole::BuiltIn).collect(),
+        Container::Realm => role::MEMBERSHIP.into_iter().map(AnyRole::BuiltIn).collect(),
         Container::Client(_) => Vec::new(),
     };
     roles.extend(
@@ -198,7 +192,7 @@ async fn by_name(
     name: &str,
 ) -> KcResult<AnyRole> {
     if matches!(container, Container::Realm) {
-        if let Some(role) = built_in_named(name) {
+        if let Some(role) = role::membership(name) {
             return Ok(AnyRole::BuiltIn(role));
         }
     }
@@ -212,7 +206,7 @@ async fn by_name(
 
 async fn by_id(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<AnyRole> {
     let id = Uuid::parse_str(raw).map_err(|_| role_not_found())?;
-    if let Some(role) = BUILT_IN
+    if let Some(role) = role::MEMBERSHIP
         .into_iter()
         .find(|r| built_in_id(realm.org_id, *r) == id)
     {
@@ -257,30 +251,6 @@ async fn resolve(
     Ok(out)
 }
 
-fn representation_fields(
-    body: &Map<String, Value>,
-) -> KcResult<(Option<String>, Option<String>, Option<Value>)> {
-    let name = body
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .map(str::to_string);
-    let description = body
-        .get("description")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let attributes = match body.get("attributes") {
-        None | Some(Value::Null) => None,
-        Some(Value::Object(map)) => Some(Value::Object(map.clone())),
-        Some(_) => {
-            return Err(KcError::bad_request(
-                "attributes is an object of names to lists of values",
-            ))
-        }
-    };
-    Ok((name, description, attributes))
-}
-
 async fn create_role(
     state: &HekatekeyState,
     admin: &Admin,
@@ -290,12 +260,16 @@ async fn create_role(
 ) -> KcResult<(String, Uuid)> {
     check_not_built_in(realm, container.client_id())?;
     let body = object(body)?;
-    let (name, description, attributes) = representation_fields(&body)?;
+    let role::Fields {
+        name,
+        description,
+        attributes,
+    } = role::fields(&body)?;
     let name = name
         .filter(|n| !n.is_empty())
         .ok_or_else(|| KcError::bad_request("Role name is missing"))?;
     let taken = || KcError::conflict(format!("Role with name {name} already exists"));
-    if matches!(container, Container::Realm) && built_in_named(&name).is_some() {
+    if matches!(container, Container::Realm) && role::membership(&name).is_some() {
         return Err(taken());
     }
     // Resolved before anything is written: a refused composite leaves no
@@ -368,9 +342,13 @@ async fn update_role(
     };
     check_not_built_in(realm, row.client_id.as_deref())?;
     let body = object(body)?;
-    let (name, description, attributes) = representation_fields(&body)?;
+    let role::Fields {
+        name,
+        description,
+        attributes,
+    } = role::fields(&body)?;
     let name = name.filter(|n| !n.is_empty()).unwrap_or(row.name.clone());
-    if row.client_id.is_none() && built_in_named(&name).is_some() {
+    if row.client_id.is_none() && role::membership(&name).is_some() {
         return Err(KcError::conflict(format!(
             "Role with name {name} already exists"
         )));
