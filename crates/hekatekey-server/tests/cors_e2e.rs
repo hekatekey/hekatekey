@@ -162,6 +162,37 @@ async fn client_endpoints_answer_the_clients_own_origins() {
         assert_eq!(response.status().as_u16(), 200);
         assert_eq!(allowed(response.headers()).as_deref(), expected);
     }
+    // A refused token is no client's: the page of any origin reads why.
+    let forged = format!("{}.AAAA", access.rsplit_once('.').unwrap().0);
+    for origin in [APP, EVIL] {
+        let refused = reqwest::Client::new()
+            .get(app.url("/oauth/userinfo"))
+            .header("origin", origin)
+            .bearer_auth(&forged)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status().as_u16(), 401);
+        assert_eq!(allowed(refused.headers()).as_deref(), Some(origin));
+        let exposed = &refused.headers()["access-control-expose-headers"];
+        assert!(exposed.to_str().unwrap().contains("WWW-Authenticate"));
+    }
+    // In the body of a POST it is the same token.
+    for (token, origin, status, expected) in [
+        (&access, APP, 200, Some(APP)),
+        (&access, EVIL, 200, None),
+        (&forged, EVIL, 401, Some(EVIL)),
+    ] {
+        let response = reqwest::Client::new()
+            .post(app.url("/oauth/userinfo"))
+            .header("origin", origin)
+            .form(&[("access_token", token)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(allowed(response.headers()).as_deref(), expected);
+    }
     // Introspection, revocation and PAR: the authenticating client.
     let pairs = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
         pairs
