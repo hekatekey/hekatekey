@@ -450,3 +450,168 @@ pub async fn a_backchannel_request_is_decided_by_its_user(stores: &Stores) {
     assert!(store.get("r2").await.unwrap().is_none());
     assert!(pending(at).await.is_empty());
 }
+
+pub async fn backchannel_deliveries_are_leased_retried_and_completed(stores: &Stores) {
+    let store = &stores.backchannel;
+    let (org, user) = account(stores).await;
+    let at = now();
+    let lease = Duration::seconds(30);
+    let make =
+        |hash: &str, approval_id: Uuid, mode: DeliveryMode, expires_at| NewBackchannelRequest {
+            auth_req_id_hash: hash.to_string(),
+            approval_id,
+            client_id: "bank".to_string(),
+            org_id: org,
+            user_id: user,
+            agent_id: None,
+            delivery_mode: mode,
+            notification_endpoint: mode
+                .notifies()
+                .then(|| "https://bank.example/cb".to_string()),
+            notification_token_sealed: mode.notifies().then(|| json!({"sealed": "x"})),
+            parameters: BackchannelParameters {
+                scopes: strings(&["openid"]),
+                resources: Vec::new(),
+                acr_values: Vec::new(),
+                binding_message: None,
+                authorization_details: None,
+                claims: None,
+            },
+            csrf: "csrf".to_string(),
+            interval_seconds: 5,
+            expires_at,
+        };
+
+    let long_exp = at + Duration::minutes(10);
+    let short_exp = at + Duration::seconds(10);
+    let id_poll = Uuid::now_v7();
+    let id_ping = Uuid::now_v7();
+    let id_push = Uuid::now_v7();
+    let id_denied = Uuid::now_v7();
+    let id_exp = Uuid::now_v7();
+    let id_race = Uuid::now_v7();
+
+    store
+        .create(make("q-poll", id_poll, DeliveryMode::Poll, long_exp))
+        .await
+        .unwrap();
+    store
+        .create(make("q-ping", id_ping, DeliveryMode::Ping, long_exp))
+        .await
+        .unwrap();
+    store
+        .create(make("q-push", id_push, DeliveryMode::Push, long_exp))
+        .await
+        .unwrap();
+    store
+        .create(make("q-denied", id_denied, DeliveryMode::Push, long_exp))
+        .await
+        .unwrap();
+    store
+        .create(make("q-exp", id_exp, DeliveryMode::Push, short_exp))
+        .await
+        .unwrap();
+
+    // Pending (undecided) requests are not in the delivery queue.
+    assert!(store
+        .claim_pending_deliveries(10, at, lease, None)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Approving/denying enqueues only ping and push requests, never poll.
+    let grant = approval(org, user);
+    assert!(store.approve(id_poll, &grant, at).await.unwrap());
+    assert!(store.approve(id_ping, &grant, at).await.unwrap());
+    assert!(store.approve(id_push, &grant, at).await.unwrap());
+    assert!(store.deny(id_denied, at).await.unwrap());
+    assert!(store.approve(id_exp, &grant, at).await.unwrap());
+
+    let claimed = store
+        .claim_pending_deliveries(10, at, lease, None)
+        .await
+        .unwrap();
+    let mut hashes: Vec<&str> = claimed
+        .iter()
+        .map(|d| d.request.auth_req_id_hash.as_str())
+        .collect();
+    hashes.sort();
+    assert_eq!(hashes, vec!["q-denied", "q-exp", "q-ping", "q-push"]);
+    assert!(claimed.iter().all(|d| d.attempts == 0));
+
+    // Active leases prevent double claiming.
+    assert!(store
+        .claim_pending_deliveries(10, at + Duration::seconds(1), lease, None)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Concurrent claims on one due item grant the lease to exactly one caller.
+    store
+        .create(make("q-race", id_race, DeliveryMode::Push, long_exp))
+        .await
+        .unwrap();
+    assert!(store.approve(id_race, &grant, at).await.unwrap());
+    let (a, b) = tokio::join!(
+        store.claim_pending_deliveries(10, at, lease, None),
+        store.claim_pending_deliveries(10, at, lease, None),
+    );
+    let winners: Vec<_> = a.unwrap().into_iter().chain(b.unwrap()).collect();
+    assert_eq!(winners.len(), 1);
+    assert_eq!(winners[0].request.auth_req_id_hash, "q-race");
+
+    // Retry schedules delivery for next_attempt_at and records attempt count.
+    let retry_at = at + Duration::seconds(20);
+    store
+        .retry_delivery("q-push", 1, retry_at, "HTTP 503")
+        .await
+        .unwrap();
+    assert!(store
+        .claim_pending_deliveries(10, at + Duration::seconds(10), lease, Some(id_push))
+        .await
+        .unwrap()
+        .is_empty());
+    let retried = store
+        .claim_pending_deliveries(10, retry_at, lease, Some(id_push))
+        .await
+        .unwrap();
+    assert_eq!(retried.len(), 1);
+    assert_eq!(retried[0].request.auth_req_id_hash, "q-push");
+    assert_eq!(retried[0].attempts, 1);
+
+    // Complete with consume=true transitions an approved push grant to consumed
+    // and removes it from the queue; consume=false keeps ping approved for polling.
+    store
+        .complete_delivery("q-push", retry_at + Duration::seconds(1), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get("q-push").await.unwrap().unwrap().status,
+        BackchannelStatus::Consumed
+    );
+    store
+        .complete_delivery("q-ping", retry_at + Duration::seconds(1), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get("q-ping").await.unwrap().unwrap().status,
+        BackchannelStatus::Approved
+    );
+
+    // Failing a delivery removes it from the queue permanently.
+    store
+        .fail_delivery("q-denied", 1, "HTTP 400")
+        .await
+        .unwrap();
+
+    // After the lease expires, q-race becomes claimable again; q-exp has
+    // expired past short_exp and is never returned; completed/failed items
+    // never return.
+    let after_lease = at + lease + Duration::seconds(5);
+    let redelivered = store
+        .claim_pending_deliveries(10, after_lease, lease, None)
+        .await
+        .unwrap();
+    assert_eq!(redelivered.len(), 1);
+    assert_eq!(redelivered[0].request.auth_req_id_hash, "q-race");
+}

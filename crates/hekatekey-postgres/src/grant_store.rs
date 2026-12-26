@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::backchannel::{
-    BackchannelParameters, BackchannelPoll, BackchannelRequest, BackchannelStatus,
-    BackchannelStore, DeliveryMode, NewBackchannelRequest,
+    BackchannelDelivery, BackchannelParameters, BackchannelPoll, BackchannelRequest,
+    BackchannelStatus, BackchannelStore, DeliveryMode, NewBackchannelRequest,
 };
 use hekatekey_identity::device::{
     poll_decision, ApprovedGrant, DeviceAuthorization, DeviceAuthorizationStore, DevicePoll,
@@ -87,6 +87,25 @@ CREATE INDEX IF NOT EXISTS hekatekey_backchannel_requests_user_idx
 
 CREATE INDEX IF NOT EXISTS hekatekey_backchannel_requests_expires_at_idx
     ON hekatekey_backchannel_requests (expires_at);
+
+ALTER TABLE hekatekey_backchannel_requests
+    ADD COLUMN IF NOT EXISTS delivery_status TEXT;
+
+ALTER TABLE hekatekey_backchannel_requests
+    ADD COLUMN IF NOT EXISTS delivery_attempts INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE hekatekey_backchannel_requests
+    ADD COLUMN IF NOT EXISTS delivery_next_attempt_at TIMESTAMPTZ;
+
+ALTER TABLE hekatekey_backchannel_requests
+    ADD COLUMN IF NOT EXISTS delivery_leased_until TIMESTAMPTZ;
+
+ALTER TABLE hekatekey_backchannel_requests
+    ADD COLUMN IF NOT EXISTS delivery_last_error TEXT;
+
+CREATE INDEX IF NOT EXISTS hekatekey_backchannel_requests_delivery_due_idx
+    ON hekatekey_backchannel_requests (delivery_next_attempt_at)
+    WHERE delivery_status = 'pending';
 "#;
 
 fn db_err(e: sqlx::Error) -> Error {
@@ -478,7 +497,14 @@ impl BackchannelStore for PgBackchannelStore {
     ) -> Result<bool, Error> {
         let result = sqlx::query(
             "UPDATE hekatekey_backchannel_requests \
-             SET status = 'approved', grant_data = $2, decided_at = $3 \
+             SET status = 'approved', \
+                 grant_data = $2, \
+                 decided_at = $3, \
+                 delivery_status = CASE WHEN delivery_mode IN ('ping', 'push') THEN 'pending' ELSE NULL END, \
+                 delivery_attempts = 0, \
+                 delivery_next_attempt_at = CASE WHEN delivery_mode IN ('ping', 'push') THEN $3 ELSE NULL END, \
+                 delivery_leased_until = NULL, \
+                 delivery_last_error = NULL \
              WHERE approval_id = $1 AND status = 'pending' AND expires_at > $3",
         )
         .bind(approval_id)
@@ -492,7 +518,14 @@ impl BackchannelStore for PgBackchannelStore {
 
     async fn deny(&self, approval_id: Uuid, now: DateTime<Utc>) -> Result<bool, Error> {
         let result = sqlx::query(
-            "UPDATE hekatekey_backchannel_requests SET status = 'denied', decided_at = $2 \
+            "UPDATE hekatekey_backchannel_requests \
+             SET status = 'denied', \
+                 decided_at = $2, \
+                 delivery_status = CASE WHEN delivery_mode IN ('ping', 'push') THEN 'pending' ELSE NULL END, \
+                 delivery_attempts = 0, \
+                 delivery_next_attempt_at = CASE WHEN delivery_mode IN ('ping', 'push') THEN $2 ELSE NULL END, \
+                 delivery_leased_until = NULL, \
+                 delivery_last_error = NULL \
              WHERE approval_id = $1 AND status = 'pending' AND expires_at > $2",
         )
         .bind(approval_id)
@@ -526,5 +559,131 @@ impl BackchannelStore for PgBackchannelStore {
                 Ok(grant.map(|Json(grant)| grant))
             }
         }
+    }
+
+    async fn claim_pending_deliveries(
+        &self,
+        limit: u32,
+        now: DateTime<Utc>,
+        lease: Duration,
+        only_approval: Option<Uuid>,
+    ) -> Result<Vec<BackchannelDelivery>, Error> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "WITH due AS ( \
+                 SELECT auth_req_id_hash \
+                 FROM hekatekey_backchannel_requests \
+                 WHERE delivery_status = 'pending' \
+                   AND status IN ('approved', 'denied') \
+                   AND expires_at > $1 \
+                   AND delivery_next_attempt_at <= $1 \
+                   AND (delivery_leased_until IS NULL OR delivery_leased_until <= $1) \
+                   AND ($4::uuid IS NULL OR approval_id = $4) \
+                 ORDER BY delivery_next_attempt_at ASC \
+                 LIMIT $3 \
+                 FOR UPDATE SKIP LOCKED \
+             ) \
+             UPDATE hekatekey_backchannel_requests r \
+             SET delivery_leased_until = $2 \
+             FROM due \
+             WHERE r.auth_req_id_hash = due.auth_req_id_hash \
+             RETURNING r.auth_req_id_hash, r.approval_id, r.client_id, r.org_id, r.user_id, \
+                       r.agent_id, r.delivery_mode, r.notification_endpoint, r.notification_token, \
+                       r.parameters, r.status, r.grant_data, r.csrf, r.interval_seconds, \
+                       r.last_polled_at, r.created_at, r.expires_at, r.decided_at, \
+                       r.delivery_attempts",
+        )
+        .bind(now)
+        .bind(now + lease)
+        .bind(i64::from(limit))
+        .bind(only_approval)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        rows.iter()
+            .map(|row| {
+                let request = backchannel_from_row(row)?;
+                let attempts: i32 = row.try_get("delivery_attempts").map_err(db_err)?;
+                Ok(BackchannelDelivery {
+                    request,
+                    attempts: u32::try_from(attempts.max(0)).unwrap_or(0),
+                })
+            })
+            .collect()
+    }
+
+    async fn complete_delivery(
+        &self,
+        auth_req_id_hash: &str,
+        now: DateTime<Utc>,
+        consume: bool,
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "UPDATE hekatekey_backchannel_requests \
+             SET delivery_status = 'delivered', \
+                 delivery_leased_until = NULL, \
+                 delivery_last_error = NULL, \
+                 status = CASE WHEN $3 AND status = 'approved' THEN 'consumed' ELSE status END, \
+                 consumed_at = CASE WHEN $3 AND status = 'approved' THEN $2 ELSE consumed_at END \
+             WHERE auth_req_id_hash = $1",
+        )
+        .bind(auth_req_id_hash)
+        .bind(now)
+        .bind(consume)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn retry_delivery(
+        &self,
+        auth_req_id_hash: &str,
+        attempts: u32,
+        next_attempt_at: DateTime<Utc>,
+        error: &str,
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "UPDATE hekatekey_backchannel_requests \
+             SET delivery_status = 'pending', \
+                 delivery_attempts = $2, \
+                 delivery_next_attempt_at = $3, \
+                 delivery_leased_until = NULL, \
+                 delivery_last_error = $4 \
+             WHERE auth_req_id_hash = $1 AND delivery_status = 'pending'",
+        )
+        .bind(auth_req_id_hash)
+        .bind(i32::try_from(attempts).unwrap_or(i32::MAX))
+        .bind(next_attempt_at)
+        .bind(error)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn fail_delivery(
+        &self,
+        auth_req_id_hash: &str,
+        attempts: u32,
+        error: &str,
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "UPDATE hekatekey_backchannel_requests \
+             SET delivery_status = 'failed', \
+                 delivery_attempts = $2, \
+                 delivery_leased_until = NULL, \
+                 delivery_last_error = $3 \
+             WHERE auth_req_id_hash = $1 AND delivery_status = 'pending'",
+        )
+        .bind(auth_req_id_hash)
+        .bind(i32::try_from(attempts).unwrap_or(i32::MAX))
+        .bind(error)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 }

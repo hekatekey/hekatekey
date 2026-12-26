@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::backchannel::{
-    BackchannelPoll, BackchannelRequest, BackchannelStatus, BackchannelStore, DeliveryMode,
-    NewBackchannelRequest,
+    BackchannelDelivery, BackchannelPoll, BackchannelRequest, BackchannelStatus, BackchannelStore,
+    DeliveryMode, NewBackchannelRequest,
 };
 use hekatekey_identity::device::{
     poll_decision, ApprovedGrant, DeviceAuthorization, DeviceAuthorizationStore, DevicePoll,
@@ -22,7 +22,7 @@ use super::{
 use crate::item::Item;
 use crate::key::Key;
 use crate::table::Table;
-use crate::tx::{backoff, Expr, Tx};
+use crate::tx::{backoff, Expr, Tx, TxError};
 
 /// How long a decided or expired request is kept, so that a late poll still
 /// reads `expired_token` or `access_denied` rather than `invalid_grant`.
@@ -255,11 +255,16 @@ store! {
 /// The most pending requests a user is shown.
 const MAX_PENDING: usize = 100;
 
+const CIBA_DELIVERY_PK: &str = "CIBADELIVERY#PENDING";
+
 fn ciba_key(auth_req_id_hash: &str) -> Key {
     Key::meta(format!("CIBA#{auth_req_id_hash}"))
 }
 fn approval_key(approval_id: Uuid) -> Key {
     Key::meta(format!("CIBAAPPROVAL#{approval_id}"))
+}
+fn delivery_pointer_key(auth_req_id_hash: &str) -> Key {
+    Key::new(CIBA_DELIVERY_PK, auth_req_id_hash)
 }
 
 fn backchannel_from(item: &Item) -> Result<BackchannelRequest, Error> {
@@ -303,9 +308,53 @@ impl DynamoBackchannelStore {
         grant: Option<&ApprovedGrant>,
         now: DateTime<Utc>,
     ) -> Result<bool, Error> {
-        match self.key_of_approval(approval_id).await? {
-            Some(key) => decide(&self.table, key, grant, now, false).await,
-            None => Ok(false),
+        let Some(key) = self.key_of_approval(approval_id).await? else {
+            return Ok(false);
+        };
+        let Some(item) = in_live_org(&self.table, self.table.get(key.clone()).await?).await? else {
+            return Ok(false);
+        };
+        let mode = DeliveryMode::parse(item.str("delivery_mode")?);
+        if !mode.is_some_and(DeliveryMode::notifies) {
+            return decide(&self.table, key, grant, now, false).await;
+        }
+        let hash = item.str("auth_req_id_hash")?;
+        let expires_at = item.time("expires_at")?;
+        let update = match grant {
+            Some(grant) => Expr::new(
+                "SET grant_status = :status, decided_at = :now, grant_data = :grant, \
+                     delivery_status = :d_pending, delivery_attempts = :zero, \
+                     delivery_next_attempt_at = :now \
+                 REMOVE delivery_leased_until, delivery_last_error",
+            )
+            .value(":status", "approved")
+            .value(":grant", &to_json(grant)?),
+            None => Expr::new(
+                "SET grant_status = :status, decided_at = :now, \
+                     delivery_status = :d_pending, delivery_attempts = :zero, \
+                     delivery_next_attempt_at = :now \
+                 REMOVE delivery_leased_until, delivery_last_error",
+            )
+            .value(":status", "denied"),
+        }
+        .value(":now", now)
+        .value(":d_pending", "pending")
+        .value(":zero", 0_i64);
+        let pending = Expr::new("grant_status = :pending AND expires_at > :now")
+            .value(":pending", "pending")
+            .value(":now", now);
+        let pointer = Item::new(delivery_pointer_key(hash), "ciba_delivery")
+            .with("auth_req_id_hash", hash)
+            .with("approval_id", approval_id)
+            .with("expires_at", expires_at)
+            .with_ttl(expires_at + retention());
+        let mut tx = Tx::new();
+        let req_idx = tx.update(&self.table, key, update, Some(pending));
+        tx.put(&self.table, pointer, None);
+        match self.table.commit(tx).await {
+            Ok(()) => Ok(true),
+            Err(e) if e.failed_at(req_idx) => Ok(false),
+            Err(e) => Err(e.unexpected("deciding a backchannel request")),
         }
     }
 }
@@ -435,5 +484,213 @@ impl BackchannelStore for DynamoBackchannelStore {
         now: DateTime<Utc>,
     ) -> Result<Option<ApprovedGrant>, Error> {
         consume(&self.table, ciba_key(auth_req_id_hash), now).await
+    }
+
+    async fn claim_pending_deliveries(
+        &self,
+        limit: u32,
+        now: DateTime<Utc>,
+        lease: Duration,
+        only_approval: Option<Uuid>,
+    ) -> Result<Vec<BackchannelDelivery>, Error> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stale_pointers = Vec::new();
+        let items: Vec<Option<Item>> = if let Some(approval_id) = only_approval {
+            match self.key_of_approval(approval_id).await? {
+                Some(key) => vec![self.table.get(key).await?],
+                None => return Ok(Vec::new()),
+            }
+        } else {
+            let mut keys = Vec::new();
+            for pointer in self.table.query(CIBA_DELIVERY_PK, "").await? {
+                let hash = pointer.str("auth_req_id_hash")?;
+                if pointer.time("expires_at")? <= now {
+                    stale_pointers.push(delivery_pointer_key(hash));
+                } else {
+                    keys.push(ciba_key(hash));
+                }
+            }
+            if keys.is_empty() {
+                if !stale_pointers.is_empty() {
+                    let _ = self.table.delete_many(&stale_pointers).await;
+                }
+                return Ok(Vec::new());
+            }
+            self.table.get_many(&keys).await?
+        };
+
+        let mut candidates: Vec<(DateTime<Utc>, BackchannelRequest, u32)> = Vec::new();
+        for item in items.into_iter().flatten() {
+            let hash = item.str("auth_req_id_hash")?.to_string();
+            let Some(item) = in_live_org(&self.table, Some(item)).await? else {
+                stale_pointers.push(delivery_pointer_key(&hash));
+                continue;
+            };
+            let request = backchannel_from(&item)?;
+            let is_pending_delivery = item.opt_str("delivery_status")? == Some("pending");
+            let eligible_status = matches!(
+                request.status,
+                BackchannelStatus::Approved | BackchannelStatus::Denied
+            );
+            if !is_pending_delivery || !eligible_status || request.expires_at <= now {
+                stale_pointers.push(delivery_pointer_key(&hash));
+                continue;
+            }
+            let next_at = item.opt_time("delivery_next_attempt_at")?.unwrap_or(now);
+            let lease_clear = item
+                .opt_time("delivery_leased_until")?
+                .is_none_or(|until| until <= now);
+            if next_at <= now && lease_clear {
+                let attempts =
+                    u32::try_from(item.opt_int("delivery_attempts")?.unwrap_or(0).max(0))
+                        .unwrap_or(0);
+                candidates.push((next_at, request, attempts));
+            }
+        }
+        candidates.sort_by_key(|(next_at, req, _)| (*next_at, req.approval_id));
+
+        let mut claimed = Vec::new();
+        for (_, request, attempts) in candidates {
+            if claimed.len() >= limit as usize {
+                break;
+            }
+            let lease_update =
+                Expr::new("SET delivery_leased_until = :lease").value(":lease", now + lease);
+            let condition = Expr::new(
+                "delivery_status = :pending AND expires_at > :now \
+                 AND delivery_next_attempt_at <= :now \
+                 AND (attribute_not_exists(delivery_leased_until) OR delivery_leased_until <= :now)",
+            )
+            .value(":pending", "pending")
+            .value(":now", now);
+            if change_once(
+                &self.table,
+                ciba_key(&request.auth_req_id_hash),
+                lease_update,
+                condition,
+            )
+            .await?
+            {
+                claimed.push(BackchannelDelivery { request, attempts });
+            }
+        }
+
+        if !stale_pointers.is_empty() {
+            let _ = self.table.delete_many(&stale_pointers).await;
+        }
+        Ok(claimed)
+    }
+
+    async fn complete_delivery(
+        &self,
+        auth_req_id_hash: &str,
+        now: DateTime<Utc>,
+        consume: bool,
+    ) -> Result<(), Error> {
+        let key = ciba_key(auth_req_id_hash);
+        let Some(item) = self.table.get(key.clone()).await? else {
+            let _ = self
+                .table
+                .delete_many(&[delivery_pointer_key(auth_req_id_hash)])
+                .await;
+            return Ok(());
+        };
+        let should_consume = consume && item.str("grant_status")? == "approved";
+        let (update, cond) = if should_consume {
+            (
+                Expr::new(
+                    "SET delivery_status = :delivered, grant_status = :consumed, \
+                         consumed_at = :now \
+                     REMOVE delivery_leased_until, delivery_last_error",
+                )
+                .value(":delivered", "delivered")
+                .value(":consumed", "consumed")
+                .value(":now", now),
+                Expr::new("grant_status = :approved").value(":approved", "approved"),
+            )
+        } else {
+            (
+                Expr::new(
+                    "SET delivery_status = :delivered \
+                     REMOVE delivery_leased_until, delivery_last_error",
+                )
+                .value(":delivered", "delivered"),
+                Expr::exists(),
+            )
+        };
+        let mut tx = Tx::new();
+        tx.update(&self.table, key.clone(), update, Some(cond));
+        tx.delete(&self.table, delivery_pointer_key(auth_req_id_hash), None);
+        match self.table.commit(tx).await {
+            Ok(()) => Ok(()),
+            Err(TxError::Condition(_)) if should_consume => {
+                // Status changed concurrently; still mark delivered and drop pointer.
+                let mut fallback = Tx::new();
+                fallback.update(
+                    &self.table,
+                    key,
+                    Expr::new(
+                        "SET delivery_status = :delivered \
+                         REMOVE delivery_leased_until, delivery_last_error",
+                    )
+                    .value(":delivered", "delivered"),
+                    Some(Expr::exists()),
+                );
+                fallback.delete(&self.table, delivery_pointer_key(auth_req_id_hash), None);
+                match self.table.commit(fallback).await {
+                    Ok(()) | Err(TxError::Condition(_)) => Ok(()),
+                    Err(TxError::Failed(e)) => Err(e),
+                }
+            }
+            Err(TxError::Condition(_)) => Ok(()),
+            Err(TxError::Failed(e)) => Err(e),
+        }
+    }
+
+    async fn retry_delivery(
+        &self,
+        auth_req_id_hash: &str,
+        attempts: u32,
+        next_attempt_at: DateTime<Utc>,
+        error: &str,
+    ) -> Result<(), Error> {
+        let update = Expr::new(
+            "SET delivery_status = :pending, delivery_attempts = :attempts, \
+                 delivery_next_attempt_at = :next, delivery_last_error = :err \
+             REMOVE delivery_leased_until",
+        )
+        .value(":pending", "pending")
+        .value(":attempts", i64::from(attempts))
+        .value(":next", next_attempt_at)
+        .value(":err", error);
+        let cond = Expr::new("delivery_status = :pending").value(":pending", "pending");
+        let _ = change_once(&self.table, ciba_key(auth_req_id_hash), update, cond).await?;
+        Ok(())
+    }
+
+    async fn fail_delivery(
+        &self,
+        auth_req_id_hash: &str,
+        attempts: u32,
+        error: &str,
+    ) -> Result<(), Error> {
+        let update = Expr::new(
+            "SET delivery_status = :failed, delivery_attempts = :attempts, \
+                 delivery_last_error = :err \
+             REMOVE delivery_leased_until",
+        )
+        .value(":failed", "failed")
+        .value(":attempts", i64::from(attempts))
+        .value(":err", error);
+        let cond = Expr::new("delivery_status = :pending").value(":pending", "pending");
+        let mut tx = Tx::new();
+        tx.update(&self.table, ciba_key(auth_req_id_hash), update, Some(cond));
+        tx.delete(&self.table, delivery_pointer_key(auth_req_id_hash), None);
+        match self.table.commit(tx).await {
+            Ok(()) | Err(TxError::Condition(_)) => Ok(()),
+            Err(TxError::Failed(e)) => Err(e),
+        }
     }
 }
