@@ -75,7 +75,6 @@ securityContext:
 service:
   type: ClusterIP
   port: 8080
-  targetPort: 8080
   annotations: {}
   # Headless Service with `publishNotReadyAddresses: true` so operators can
   # address individual pods directly (including sealed pods that are not Ready).
@@ -147,10 +146,40 @@ podDisruptionBudget:
 
 autoscaling:
   enabled: false
+  # Autoscaling requires unattended unsealing (`unsealSecretName`) so newly
+  # scaled pods become Ready automatically; set `allowManualUnseal: true` to
+  # override explicitly.
+  allowManualUnseal: false
   minReplicas: 2
   maxReplicas: 10
   targetCPUUtilizationPercentage: 70
   targetMemoryUtilizationPercentage: 80
+
+# Optional Kubernetes NetworkPolicy restricting ingress and egress for pods.
+networkPolicy:
+  enabled: false
+  # Custom ingress rules. When empty and `enabled: true`, only pods in the same
+  # namespace can reach `server.bindPort`; an Ingress controller or Prometheus
+  # scraper running in another namespace will be blocked until explicitly
+  # allowed here, for example:
+  #   ingress:
+  #     - from:
+  #         - namespaceSelector:
+  #             matchLabels:
+  #               kubernetes.io/metadata.name: ingress-nginx
+  #       ports:
+  #         - protocol: TCP
+  #           port: http
+  ingress: []
+  # Custom egress rules. When empty and `enabled: true`, egress is not
+  # restricted (only PolicyTypes: [Ingress] is applied unless egress rules are
+  # provided).
+  egress: []
+
+# Additional read-only Secrets/ConfigMaps (for example SMTP `password_file` or
+# `[outbound] trusted_ca_paths` PEM bundles) mounted into the container.
+extraVolumes: []
+extraVolumeMounts: []
 
 # NOTE: `GET /metrics` is unauthenticated on the same listener as application
 # traffic. When exposing `/` via Ingress, block `/metrics` at your Ingress
