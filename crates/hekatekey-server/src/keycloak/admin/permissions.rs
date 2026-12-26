@@ -192,7 +192,9 @@ impl Admin {
     ) -> KcResult<Access> {
         let subject = match principal {
             _ if operator => return Ok(Access::Full),
-            Principal::User { role, .. } if role.can_manage() => return Ok(Access::Full),
+            Principal::User { role, .. } if role.can_manage() && !delegated => {
+                return Ok(Access::Full)
+            }
             Principal::ApiKey { .. } if principal.allows(ADMIN_SCOPE) => return Ok(Access::Full),
             Principal::User { user_id, .. } if !delegated => *user_id,
             Principal::ApiKey { client_id, .. } => *client_id,

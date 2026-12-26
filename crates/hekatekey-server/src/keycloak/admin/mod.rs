@@ -530,7 +530,15 @@ impl FromRequestParts<HekatekeyState> for Admin {
                 "HTTP 401 Unauthorized",
             ));
         };
+        // A token a person gave an application administers only with the
+        // scope for it; on its own it is not the person at the keyboard.
+        let delegated = !principal.allows(ADMIN_SCOPE)
+            && parts
+                .extensions
+                .get::<crate::auth::DelegatedToken>()
+                .is_some();
         let operator = match &principal {
+            Principal::User { .. } if delegated => false,
             Principal::User {
                 user_id,
                 session_id,
@@ -540,10 +548,6 @@ impl FromRequestParts<HekatekeyState> for Admin {
             // An agent never administers identities.
             Principal::Agent { .. } => return Err(KcError::forbidden()),
         };
-        let delegated = parts
-            .extensions
-            .get::<crate::auth::DelegatedToken>()
-            .is_some();
         let access = Admin::access_of(state, &principal, operator, delegated).await?;
         let need = parts
             .extensions

@@ -581,9 +581,19 @@ async fn jwt_bearer(
     let mut granted = role_scopes(state, org_id, membership.role)
         .await
         .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
-    if client.client.metadata.scope.is_some() {
-        granted = granted.intersect(&registered_scopes(&client.client));
-    }
+    granted = if client.client.metadata.scope.is_some() {
+        granted.intersect(&registered_scopes(&client.client))
+    } else {
+        // What it never registered, it may still ask for, but not to
+        // administer the organization.
+        let scopes = granted.to_stored();
+        ScopeSet::from_stored(
+            &scopes
+                .iter()
+                .filter(|scope| !super::is_administrative_scope(scope))
+                .collect::<Vec<_>>(),
+        )
+    };
     let requested = request.scope.as_deref().or(grant.scope.as_deref());
     let scopes = match requested {
         None => granted,
