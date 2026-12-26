@@ -577,6 +577,20 @@ async fn apple_answers_with_a_form_and_takes_a_signed_secret() {
     );
     assert!(browser.open(&resume).await.param("code").is_some());
 
+    // Cancelled there, it goes back to the page.
+    let browser = Browser::new(&net.world.app);
+    let (login, _) = net.world.authorize(&browser, "openid").await;
+    let href = login.page().attr("a#idp-up", "href").unwrap();
+    let state = asked_with(&net, &browser, &href, json!({})).await["state"].clone();
+    let fields = vec![
+        ("error", "user_cancelled_authorize".to_string()),
+        ("state", state),
+    ];
+    let back = post(&browser, fields).await;
+    assert_eq!(back.status, 303, "{}", back.text);
+    let page = browser.open(&back.header("location").unwrap()).await.page();
+    assert!(page.body.contains("was cancelled"), "{}", page.body);
+
     // Only a provider that answers this way may.
     net.delete().await;
     net.create("generic_oidc", json!({})).await;
