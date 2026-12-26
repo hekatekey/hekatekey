@@ -13,6 +13,7 @@
 pub mod c14n;
 pub mod idp;
 pub mod keycloak;
+pub mod keycloak_key;
 pub mod keys;
 pub mod logout;
 pub mod metadata;

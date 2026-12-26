@@ -335,9 +335,10 @@ async fn an_openid_connect_logout_reaches_the_service_providers() {
         assert!(!realm.signed_in(&browser).await);
         if frames {
             // The frames load, then their page goes on to the chain.
-            assert!(page.body.contains("https://app.example.test/front"));
-            let at = page.body.find("/saml/logout/continue?step=").unwrap();
-            let step: String = page.body[at..].chars().take(27 + 36).collect();
+            let body = page.body.replace("&#x2f;", "/").replace("&#x3d;", "=");
+            assert!(body.contains("https://app.example.test/front"), "{body}");
+            let at = body.find("/saml/logout/continue?step=").unwrap();
+            let step: String = body[at..].chars().take(27 + 36).collect();
             page = browser.get(&step).await;
             assert_eq!(browser.get(&step).await.status, 400, "once");
         }

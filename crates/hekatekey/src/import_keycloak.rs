@@ -4,17 +4,22 @@
 //! database. See docs/migrating-from-keycloak.md.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use hekatekey_identity::keycloak_import::{
     parse_realm_export, plan_import, Finding, ImportOptions, ImportPlan, Severity,
 };
 use hekatekey_identity::role::Role;
+use hekatekey_identity::seal::{KeyProvider, PassphraseKeyProvider};
+use hekatekey_identity::signing_key::KeyEncryptionKey;
 use hekatekey_postgres::keycloak_import::{generate_secret, import, ImportRun, ImportSummary};
+use hekatekey_postgres::PgSealStore;
 use hekatekey_server::setup::{self, NotReady};
 
 use crate::cli::{ImportKeycloakArgs, ReportFormat};
-use crate::config::{connect, database_url};
+use crate::config::{connect, database_url, read_secret_file};
 
 /// Exit status when the report has errors (nothing was written).
 pub const EXIT_BLOCKED: u8 = 3;
@@ -71,7 +76,7 @@ fn print_plan(plan: &ImportPlan) {
     );
     println!(
         "  {} client(s), {} user(s), {} group(s), {} role(s)",
-        plan.clients.len(),
+        plan.clients.len() + plan.saml_clients.len(),
         plan.users.len(),
         plan.groups.len(),
         plan.roles.len()
@@ -81,6 +86,9 @@ fn print_plan(plan: &ImportPlan) {
             "  client {} -> {}",
             client.keycloak_client_id, client.client_id
         );
+    }
+    for client in &plan.saml_clients {
+        println!("  SAML client {}", client.keycloak_client_id);
     }
 }
 
@@ -125,6 +133,24 @@ fn print_summary(summary: &ImportSummary) {
     }
 }
 
+async fn key_encryption_key(
+    pool: &sqlx::PgPool,
+    passphrase_file: &Path,
+) -> Result<KeyEncryptionKey, String> {
+    let passphrase = read_secret_file(passphrase_file, "unseal passphrase")?;
+    let provider = PassphraseKeyProvider::new(&passphrase).map_err(|e| e.to_string())?;
+    let sealed = PgSealStore::new(pool.clone())
+        .get()
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| NotReady::NotInitialized.to_string())?;
+    let root = provider
+        .unseal(&sealed)
+        .await
+        .map_err(|e| format!("unsealing: {e}"))?;
+    Ok(root.key_encryption_key())
+}
+
 pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, String> {
     let raw = std::fs::read(&args.realm_file)
         .map_err(|e| format!("reading {}: {e}", args.realm_file.display()))?;
@@ -166,6 +192,10 @@ pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, Strin
         .map_err(|e| format!("reading the settings: {e}"))?
         .global();
     let policy = hekatekey_server::clients::registration_policy(&settings);
+    let kek = match &args.unseal_passphrase_file {
+        Some(path) => Some(Arc::new(key_encryption_key(&pool, path).await?)),
+        None => None,
+    };
     let summary = import(
         &pool,
         &plan,
@@ -173,6 +203,7 @@ pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, Strin
         &ImportRun {
             dry_run: args.dry_run,
             apply_global_settings: args.apply_global_settings,
+            kek,
         },
     )
     .await

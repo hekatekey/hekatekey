@@ -414,38 +414,82 @@ impl SamlProviderStore for PgSamlStore {
     }
 }
 
+/// [`SamlServiceProviderStore::create_service_provider`], in the caller's
+/// transaction.
+pub(crate) async fn insert_service_provider<'e>(
+    executor: impl PgExecutor<'e>,
+    input: &NewSamlServiceProvider,
+) -> Result<SamlServiceProvider, Error> {
+    let id = Uuid::now_v7();
+    let now = Utc::now();
+    let row = sqlx::query(
+        "INSERT INTO hekatekey_saml_service_providers \
+            (id, org_id, entity_id, acs_url, slo_url, sp_x509_cert_pem, \
+             sign_response, sign_assertion, name_id_format, enabled, \
+             created_at, updated_at, settings) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12) \
+         RETURNING *",
+    )
+    .bind(id)
+    .bind(input.org_id)
+    .bind(&input.entity_id)
+    .bind(&input.acs_url)
+    .bind(&input.slo_url)
+    .bind(&input.sp_x509_cert_pem)
+    .bind(input.sign_response)
+    .bind(input.sign_assertion)
+    .bind(&input.name_id_format)
+    .bind(input.enabled)
+    .bind(now)
+    .bind(settings_json(&input.settings)?)
+    .fetch_one(executor)
+    .await
+    .map_err(db_err)?;
+    sp_from_row(&row)
+}
+
+/// [`SamlServiceProviderStore::update_service_provider`], in the caller's
+/// transaction.
+pub(crate) async fn replace_service_provider<'e>(
+    executor: impl PgExecutor<'e>,
+    org_id: Uuid,
+    client_id: Uuid,
+    input: &UpdateSamlServiceProvider,
+) -> Result<Option<SamlServiceProvider>, Error> {
+    let now = Utc::now();
+    let row = sqlx::query(
+        "UPDATE hekatekey_saml_service_providers \
+            SET entity_id = $3, acs_url = $4, slo_url = $5, sp_x509_cert_pem = $6, \
+                sign_response = $7, sign_assertion = $8, name_id_format = $9, \
+                enabled = $10, updated_at = $11, settings = $12 \
+          WHERE org_id = $1 AND id = $2 \
+         RETURNING *",
+    )
+    .bind(org_id)
+    .bind(client_id)
+    .bind(&input.entity_id)
+    .bind(&input.acs_url)
+    .bind(&input.slo_url)
+    .bind(&input.sp_x509_cert_pem)
+    .bind(input.sign_response)
+    .bind(input.sign_assertion)
+    .bind(&input.name_id_format)
+    .bind(input.enabled)
+    .bind(now)
+    .bind(settings_json(&input.settings)?)
+    .fetch_optional(executor)
+    .await
+    .map_err(db_err)?;
+    row.as_ref().map(sp_from_row).transpose()
+}
+
 #[async_trait]
 impl SamlServiceProviderStore for PgSamlStore {
     async fn create_service_provider(
         &self,
         input: &NewSamlServiceProvider,
     ) -> Result<SamlServiceProvider, Error> {
-        let id = Uuid::now_v7();
-        let now = Utc::now();
-        let row = sqlx::query(
-            "INSERT INTO hekatekey_saml_service_providers \
-                (id, org_id, entity_id, acs_url, slo_url, sp_x509_cert_pem, \
-                 sign_response, sign_assertion, name_id_format, enabled, \
-                 created_at, updated_at, settings) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $12) \
-             RETURNING *",
-        )
-        .bind(id)
-        .bind(input.org_id)
-        .bind(&input.entity_id)
-        .bind(&input.acs_url)
-        .bind(&input.slo_url)
-        .bind(&input.sp_x509_cert_pem)
-        .bind(input.sign_response)
-        .bind(input.sign_assertion)
-        .bind(&input.name_id_format)
-        .bind(input.enabled)
-        .bind(now)
-        .bind(settings_json(&input.settings)?)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(db_err)?;
-        sp_from_row(&row)
+        insert_service_provider(&self.pool, input).await
     }
 
     async fn get_service_provider(
@@ -517,31 +561,7 @@ impl SamlServiceProviderStore for PgSamlStore {
         client_id: Uuid,
         input: &UpdateSamlServiceProvider,
     ) -> Result<Option<SamlServiceProvider>, Error> {
-        let now = Utc::now();
-        let row = sqlx::query(
-            "UPDATE hekatekey_saml_service_providers \
-                SET entity_id = $3, acs_url = $4, slo_url = $5, sp_x509_cert_pem = $6, \
-                    sign_response = $7, sign_assertion = $8, name_id_format = $9, \
-                    enabled = $10, updated_at = $11, settings = $12 \
-              WHERE org_id = $1 AND id = $2 \
-             RETURNING *",
-        )
-        .bind(org_id)
-        .bind(client_id)
-        .bind(&input.entity_id)
-        .bind(&input.acs_url)
-        .bind(&input.slo_url)
-        .bind(&input.sp_x509_cert_pem)
-        .bind(input.sign_response)
-        .bind(input.sign_assertion)
-        .bind(&input.name_id_format)
-        .bind(input.enabled)
-        .bind(now)
-        .bind(settings_json(&input.settings)?)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
-        row.as_ref().map(sp_from_row).transpose()
+        replace_service_provider(&self.pool, org_id, client_id, input).await
     }
 
     async fn delete_service_provider(&self, org_id: Uuid, client_id: Uuid) -> Result<bool, Error> {
