@@ -1,6 +1,6 @@
 # MongoDB storage backend: design
 
-Status: being built. Step 1 of section 9 is implemented. Issues: #137 (MongoDB),
+Status: being built. Section 9 says what is implemented. Issues: #137 (MongoDB),
 #138 (Firestore through its MongoDB compatibility).
 
 `crates/hekatekey-mongodb` builds a `hekatekey_identity::storage::Storage`, as
@@ -56,7 +56,9 @@ Two of these matter to the design:
   each step, and an instance that waits does so for as long as the lease is
   being renewed.
 
-Not tried: signing in with the service account of the runtime, and a failover.
+Not tried: signing in with the service account of the runtime, a failover, and a
+write concern with `j: true`, which this backend has set since and Firestore does
+not document.
 
 ## 2. Documents
 
@@ -65,7 +67,8 @@ One collection per PostgreSQL table, with the same name without the
 is unbounded (group members, sessions, tokens) is never an array.
 
 Tables that only extend one row are merged into it when they are always read
-with it: a SCIM user holds its external ids, and an account's password the
+with it: a SCIM user holds its external ids, a TOTP enrollment its unused backup
+codes, of which there are at most 255, and an account's password the
 previous ones the policy keeps, newest first. The policy of an OAuth client
 stays apart: a client known by its metadata document has one and is not stored.
 Password hashes, TOTP secrets and client secrets keep collections of their own,
@@ -101,7 +104,7 @@ account that has none, simply has no document, so no partial index is needed.
 | Members | user name per organization, one for SCIM and Keycloak |
 | Client names | per organization, one kind for OAuth client ids, Keycloak client ids and SAML entity ids |
 | Provider aliases | per organization, one kind for OpenID Connect and SAML |
-| Credentials found by hash | MFA challenge, WebAuthn challenge, SCIM token, initial access token, registration token |
+| Credentials found by hash | WebAuthn challenge, SCIM token, initial access token, registration token |
 | WebAuthn | credential id |
 | Grants | device user code; CIBA approval id |
 | Agents | one per client |
@@ -122,8 +125,8 @@ before.
 These are composite primary keys instead: a lockout, by account and organization
 or none; a participant of a SAML session, by session and client; the settings
 of an organization. A registration token has its client as primary key, so that
-a rotation replaces it. An invitation and a password reset have the hash of
-their token, which never changes, so one read finds them. A password reset has
+a rotation replaces it. An invitation, a password reset and an MFA challenge
+have the hash of their token, which never changes, so one read finds them. A password reset has
 no unique value for "one pending": the transaction that creates one increments
 `rev` on the account and ends the others.
 
@@ -191,7 +194,7 @@ again and sees the first one's result.
 | Row lock on a lockout | `rev` of the lockout |
 | Row lock on an account (password reset, joining an organization, a sign-in linked to a directory) | `rev` of the account |
 | Row lock on a membership | `rev` of the membership, also when the transaction leaves it as it was |
-| Row lock on a password | `rev` of the password document |
+| Row lock on a password | `rev` of the account |
 | Advisory lock on an organization's client names, provider aliases | none: one kind in `unique` |
 | Advisory lock on an organization's group names; advisory lock per organization (SCIM, user names) | `authz_rev` of the organization, which every write to a membership, a group or a member of a group changes (section 5) |
 | Advisory lock for the installation, token signing keys, SAML keys, security event keys, a template | `rev` of a lock document of that name |
@@ -412,7 +415,7 @@ Each is one pull request and leaves the main branch working.
    `migrate`.
 2. Accounts, organizations, groups, sessions, second factor, lockout, audit.
    Done so far: accounts, organizations, groups, lockout, rate limits, audit,
-   passwords and their resets, invitations, sign-up.
+   passwords and their resets, invitations, sign-up, TOTP and its challenges.
 3. OAuth clients, codes, refresh tokens, agents, CIBA, devices, signing keys;
    `initialize`, which writes accounts and clients.
 4. OpenID Connect, logout, settings, hosted pages, SAML, SCIM, shared signals.

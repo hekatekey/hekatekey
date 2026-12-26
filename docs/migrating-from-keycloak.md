@@ -1,23 +1,23 @@
 # Migrating from Keycloak
 
-`hekatekey import-keycloak` moves one Keycloak realm into a Hekatekey
+`hekatekey import-keycloak` moves Keycloak realms into Hekatekey, each into an
 organization: realm settings, clients, users with their **existing password
 hashes** (nobody resets a password), TOTP devices, realm and client roles, and
-groups. It runs in one database transaction, can be rehearsed with
+groups. It runs in one database transaction for each realm, can be rehearsed with
 `--dry-run`, and can be re-run as often as needed while both systems run side
 by side.
 
 ```sh
-# 1. Export the realm from Keycloak (with users, in the same file).
+# 1. Export the realm from Keycloak (with its users).
 #    Keycloak must not be using the database (stop it, or run the export from
 #    a copy); see "Exporting" below.
-kc.sh export --realm acme --users realm_file --dir /tmp/export
+kc.sh export --realm acme --dir /tmp/export
 
 # 2. Rehearse: the full import inside a transaction that is rolled back.
-hekatekey import-keycloak --realm-file /tmp/export/acme-realm.json --dry-run
+hekatekey import-keycloak --dir /tmp/export --dry-run
 
 # 3. Import.
-hekatekey import-keycloak --realm-file /tmp/export/acme-realm.json \
+hekatekey import-keycloak --dir /tmp/export \
     --map-role app-admin=admin
 ```
 
@@ -31,14 +31,16 @@ with a space or an accent). The case is kept, and is part of the URL.
 
 | Option | Effect |
 | --- | --- |
-| `--realm-file <path>` | The realm export (JSON). The admin console's *Partial export* works too (no users; masked secrets are replaced by fresh ones, printed once). |
+| `--dir <path>` | The directory `kc.sh export --dir` wrote: every `<realm>-realm.json` in it, with the users in `<realm>-users-<n>.json`. If one realm is refused, none is written; otherwise each is written in a transaction of its own, `master` first. |
+| `--realm-file <path>` | The realm export (JSON), or an array of several. The admin console's *Partial export* works too (no users; masked secrets are replaced by fresh ones, printed once). |
+| `--replace-placeholders` | Replaces `${NAME}` and `${NAME:default}` in the files with environment variables, as Keycloak does. The report names the variables that are not set, which stay as they are. One difference: a value with a quote, a backslash or a line break stays inside its string, where Keycloak breaks the file; outside quotes (`"enabled": ${FLAG}`) a variable must give one number, `true`, `false`, `null` or quoted string. |
 | `--dry-run` | Does every write in a transaction, prints the real counts and the report, then rolls back. |
 | `--drop-wildcard-redirects` | Drops redirect URIs containing `*` (reported) instead of refusing the import. |
 | `--map-role <keycloak>=<owner\|admin\|member\|viewer>` | Repeatable. Without it every user is a `member`. |
-| `--apply-global-settings` | Also writes the realm settings that are deployment-wide in Hekatekey (signup, secure cookies). They then apply to **every** organization. |
+| `--apply-global-settings` | Also writes the realm settings that are deployment-wide in Hekatekey (signup, secure cookies). They then apply to **every** organization. For one realm only. |
 | `--unseal-passphrase-file <path>` | Keeps the key and certificate the realm signs SAML with, sealed like the server's own keys. Without it they are reported and left out, and every service provider needs a new certificate. |
-| `--slug <slug>` | The organization slug when the realm name is not a valid one. |
-| `--format json` | Machine-readable report. |
+| `--slug <slug>` | The organization slug when the realm name is not a valid one. For one realm only. |
+| `--format json` | Machine-readable report, one line for each realm. |
 | `--database-url`, `--config` | As for `hekatekey serve`. |
 
 Exit status: `0` imported (or dry run done), `3` refused (the report has
@@ -274,11 +276,11 @@ container); with an external database, stop Keycloak or point the export at a
 replica:
 
 ```sh
-kc.sh export --realm acme --users realm_file --dir /tmp/export
+kc.sh export --realm acme --dir /tmp/export
 ```
 
-`--users realm_file` writes the users into the realm file, which is what
-`--realm-file` reads. The admin console's *Realm settings → Action → Partial
+Without `--realm` it writes every realm. `--users realm_file` or `--file` puts
+the users into the file of the realm, for `--realm-file`. The admin console's *Realm settings → Action → Partial
 export* has no users and masks client secrets.
 
 The test fixture `crates/hekatekey-postgres/tests/fixtures/keycloak/acme-realm.json`

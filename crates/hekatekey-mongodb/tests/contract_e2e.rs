@@ -5,6 +5,7 @@ mod support;
 
 use std::sync::Arc;
 
+use hekatekey_identity::mfa::MfaStore;
 use hekatekey_mongodb::store::*;
 use hekatekey_storage_contract::Stores;
 use support::{migrated, TestDb};
@@ -25,6 +26,8 @@ async fn open() -> Option<(Stores, Guard)> {
         .acquire_timeout(std::time::Duration::from_millis(100))
         .connect_lazy("postgres://127.0.0.1:1/none")
         .expect("pool");
+    let mfa = Arc::new(MongoMfaStore::new(db()));
+    mfa.install_seed_key(&[7; 32]);
     let stores = Stores {
         orgs: Arc::new(MongoOrganizationStore::new(db())),
         groups: Arc::new(MongoGroupStore::new(db())),
@@ -35,6 +38,8 @@ async fn open() -> Option<(Stores, Guard)> {
         invitations: Arc::new(MongoInvitationStore::new(db())),
         password_resets: Arc::new(MongoPasswordResetStore::new(db())),
         provisioner: Arc::new(MongoProvisioner::new(db())),
+        mfa,
+        mfa_challenges: Arc::new(MongoMfaChallengeStore::new(db())),
         ..hekatekey_postgres::storage(nowhere).into()
     };
     Some((stores, Guard(test)))
@@ -53,6 +58,13 @@ hekatekey_storage_contract::contract_tests! { open;
     identity::group_parent_must_belong_to_the_same_org,
     identity::authenticate_with_correct_wrong_and_unknown_credentials,
     identity::previous_passwords_are_kept_newest_first,
+    identity::totp_confirm_with_correct_code_activates,
+    identity::totp_confirm_with_wrong_code_is_rejected_and_does_not_activate,
+    identity::totp_verify_accepts_current_code_and_rejects_replay,
+    identity::totp_verify_refuses_codes_not_newer_than_the_last_accepted,
+    identity::totp_backup_code_is_single_use,
+    identity::totp_disable_deactivates_mfa_and_backup_codes,
+    identity::deleting_an_organization_deletes_the_second_factors_enrolled_in_it,
     identity::groups_end_with_the_membership,
     identity::the_last_owner_keeps_their_groups,
     identity::an_account_without_an_email_belongs_to_one_organization,
@@ -63,6 +75,8 @@ hekatekey_storage_contract::contract_tests! { open;
     login_hardening::an_organizations_count_is_apart_from_the_deployments,
     login_hardening::concurrent_failures_are_all_counted,
     login_hardening::rate_limit_counts_exactly_under_concurrency,
+    login_hardening::mfa_challenges_are_single_use_expire_and_burn_after_too_many_wrong_codes,
+    login_hardening::unused_backup_codes_are_counted,
     login_hardening::audit_events_are_recorded_sanitized_filtered_and_paginated,
     password_reset::a_reset_is_found_by_hash_and_redeemed_exactly_once,
     password_reset::a_new_reset_supersedes_the_previous_pending_one,

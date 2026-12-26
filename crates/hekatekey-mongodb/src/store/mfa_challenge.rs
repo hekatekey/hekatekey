@@ -1,0 +1,127 @@
+//! Sign-ins waiting for a second factor. The hash of the token, which never
+//! changes, is the `_id`.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Duration, Utc};
+use hekatekey_core::Error;
+use hekatekey_identity::mfa_challenge::{
+    is_challenge_open, MfaChallenge, MfaChallengeStore, MAX_MFA_CHALLENGE_ATTEMPTS,
+};
+use hekatekey_identity::storage::MfaChallengeStorage;
+use mongodb::bson::{self, doc, Document};
+use mongodb::options::ReturnDocument;
+use uuid::Uuid;
+
+use super::MFA_CHALLENGES;
+use crate::db::{db_error, is_duplicate, micros, Db};
+use crate::value::{now, uuid, Fields};
+
+#[derive(Clone, Debug)]
+pub struct MongoMfaChallengeStore {
+    db: Db,
+}
+
+fn challenge_from(document: &Document) -> Result<MfaChallenge, Error> {
+    Ok(MfaChallenge {
+        challenge_id: document.uuid("challenge_id")?,
+        user_id: document.uuid("user_id")?,
+        org_id: document.uuid("org_id")?,
+        created_at: document.at("created_at")?,
+        expires_at: document.at("expires_at")?,
+        failed_attempts: document.count("failed_attempts")?,
+        consumed_at: document.opt_at("consumed_at")?,
+    })
+}
+
+impl MongoMfaChallengeStore {
+    pub fn new(db: Db) -> Self {
+        Self { db }
+    }
+}
+
+#[async_trait]
+impl MfaChallengeStore for MongoMfaChallengeStore {
+    #[tracing::instrument(skip(self, token_hash, ttl), fields(%org_id, %user_id))]
+    async fn create_challenge(
+        &self,
+        user_id: Uuid,
+        org_id: Uuid,
+        token_hash: &str,
+        ttl: Duration,
+    ) -> Result<MfaChallenge, Error> {
+        let created_at = now();
+        let expires_at = created_at + ttl;
+        let document = doc! {
+            "_id": token_hash,
+            "challenge_id": uuid(Uuid::now_v7()),
+            "user_id": uuid(user_id),
+            "org_id": uuid(org_id),
+            "created_at": micros(created_at),
+            "expires_at": micros(expires_at),
+            "failed_attempts": 0_i64,
+            "consumed_at": null,
+            "ttl": bson::DateTime::from_millis(expires_at.timestamp_millis()),
+        };
+        let challenge = challenge_from(&document)?;
+        let challenges = self.db.collection(MFA_CHALLENGES);
+        match challenges.insert_one(document).await {
+            Err(e) if is_duplicate(&e) => Err(Error::Database("the token is taken".into())),
+            created => created.map(|_| challenge).map_err(db_error),
+        }
+    }
+
+    #[tracing::instrument(skip_all)]
+    async fn find_open_challenge(
+        &self,
+        token_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<MfaChallenge>, Error> {
+        let found: Option<Document> = self.db.authorizing_read(MFA_CHALLENGES, token_hash).await?;
+        let challenge = found.as_ref().map(challenge_from).transpose()?;
+        Ok(challenge.filter(|challenge| is_challenge_open(challenge, now)))
+    }
+
+    #[tracing::instrument(skip(self), fields(%challenge_id))]
+    async fn consume_challenge(
+        &self,
+        challenge_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<bool, Error> {
+        let open = doc! {
+            "challenge_id": uuid(challenge_id),
+            "consumed_at": null,
+            "expires_at": { "$gt": micros(now) },
+            "failed_attempts": { "$lt": i64::from(MAX_MFA_CHALLENGE_ATTEMPTS) },
+        };
+        let consumed = doc! { "$set": { "consumed_at": micros(now) } };
+        let challenges = self.db.collection::<Document>(MFA_CHALLENGES);
+        let updated = challenges.update_one(open, consumed).await;
+        Ok(updated.map_err(db_error)?.matched_count == 1)
+    }
+
+    /// The limit itself burns the challenge: nothing takes one that reached it
+    /// for open.
+    #[tracing::instrument(skip(self), fields(%challenge_id))]
+    async fn record_failed_attempt(&self, challenge_id: Uuid) -> Result<u32, Error> {
+        let failed = doc! { "$inc": { "failed_attempts": 1_i64 } };
+        self.db
+            .collection::<Document>(MFA_CHALLENGES)
+            .find_one_and_update(doc! { "challenge_id": uuid(challenge_id) }, failed)
+            .return_document(ReturnDocument::After)
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| Error::not_found("MfaChallenge", challenge_id.to_string()))?
+            .count("failed_attempts")
+    }
+}
+
+#[async_trait]
+impl MfaChallengeStorage for MongoMfaChallengeStore {
+    #[tracing::instrument(skip(self))]
+    async fn purge_expired(&self, before: DateTime<Utc>) -> Result<u64, Error> {
+        let expired = doc! { "expires_at": { "$lt": micros(before) } };
+        let challenges = self.db.collection::<Document>(MFA_CHALLENGES);
+        let deleted = challenges.delete_many(expired).await.map_err(db_error)?;
+        Ok(deleted.deleted_count)
+    }
+}

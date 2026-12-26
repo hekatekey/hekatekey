@@ -140,6 +140,7 @@ impl PasswordResetStore for MongoPasswordResetStore {
         let used = doc! {
             "reset_id": uuid(reset_id),
             "used_at": { "$ne": null },
+            "superseded_at": null,
             "newest": true,
         };
         self.update(used, doc! { "$set": { "used_at": null } })

@@ -14,7 +14,8 @@ use uuid::Uuid;
 
 use crate::db::{db_error, micros, Db};
 use crate::store::{
-    org, CREDENTIALS, GROUPS, GROUP_MEMBERS, INVITATIONS, LOCKOUTS, MEMBERSHIPS, PASSWORD_RESETS,
+    org, CREDENTIALS, GROUPS, GROUP_MEMBERS, INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA,
+    MFA_CHALLENGES, PASSWORD_RESETS,
 };
 use crate::transaction;
 use crate::tx::{Tx, TxError};
@@ -139,17 +140,32 @@ impl Pending {
             Job::Organization(org_id) => {
                 let of_org = doc! { "org_id": uuid(*org_id) };
                 org::delete_memberships(db, *org_id, self).await?;
-                for collection in [GROUP_MEMBERS, GROUPS, LOCKOUTS, INVITATIONS] {
+                for collection in [
+                    GROUP_MEMBERS,
+                    GROUPS,
+                    LOCKOUTS,
+                    INVITATIONS,
+                    MFA,
+                    MFA_CHALLENGES,
+                ] {
                     self.delete_all(db, collection, &of_org).await?;
                 }
             }
             Job::Account(user_id) => {
                 let of_user = doc! { "user_id": uuid(*user_id) };
-                for collection in [MEMBERSHIPS, GROUP_MEMBERS, LOCKOUTS, PASSWORD_RESETS] {
+                for collection in [
+                    MEMBERSHIPS,
+                    GROUP_MEMBERS,
+                    LOCKOUTS,
+                    PASSWORD_RESETS,
+                    MFA_CHALLENGES,
+                ] {
                     self.delete_all(db, collection, &of_user).await?;
                 }
                 let own = doc! { "_id": uuid(*user_id) };
-                self.delete_all(db, CREDENTIALS, &own).await?;
+                for collection in [CREDENTIALS, MFA] {
+                    self.delete_all(db, collection, &own).await?;
+                }
                 let sent = doc! { "invited_by": uuid(*user_id) };
                 self.delete_all(db, INVITATIONS, &sent).await?;
             }
