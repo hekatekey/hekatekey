@@ -9,7 +9,7 @@
 //! - A refusal names items and fields, never their values: a representation
 //!   carries secrets and password hashes.
 //!
-//! `hekatekey import` is lenient instead ([`crate::keycloak_import`]): it
+//! `hekatekey import-keycloak` is lenient instead ([`crate::keycloak_import`]): it
 //! writes what it can and reports the rest.
 
 mod limits;
@@ -425,7 +425,7 @@ impl Reader<'_> {
             } else if kind == STORAGE_PROVIDER {
                 refused.unsupported(
                     "components",
-                    "user federation (create it at components, or use `hekatekey import`)",
+                    "user federation (create it at components, or use `hekatekey import-keycloak`)",
                 );
             } else {
                 refused.unsupported("components", &format!("providers of {kind}"));

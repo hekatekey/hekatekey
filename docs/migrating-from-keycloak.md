@@ -96,7 +96,7 @@ errors, nothing was written), `1` any other failure.
 
 `POST /admin/realms` of the Admin REST API takes the same export, for a
 platform operator and a realm that does not exist yet. It differs from
-`hekatekey import` in this:
+`hekatekey import-keycloak` in this:
 
 - **All or nothing.** Every item is one its own endpoint would create, or the
   request is refused with the first 50 items that are not: `400` for what is
@@ -127,7 +127,7 @@ platform operator and a realm that does not exist yet. It differs from
   (role mappings, composites, groups of users, client scopes of clients) and
   credentials, 200 clients, identity providers and passwords in clear
   together, and 20 seconds to prepare those. Beyond them, use
-  `hekatekey import`.
+  `hekatekey import-keycloak`.
 
 ## Client ids
 

@@ -75,7 +75,7 @@ pub(super) async fn plan(
         .await
         .unwrap_or_else(|_| {
             let message = "its clients, passwords and identity providers took too long to \
-                           prepare: use `hekatekey import`, or fewer of them";
+                           prepare: use `hekatekey import-keycloak`, or fewer of them";
             let status = StatusCode::GATEWAY_TIMEOUT;
             Err(listed(status, vec![message.to_string()]))
         })

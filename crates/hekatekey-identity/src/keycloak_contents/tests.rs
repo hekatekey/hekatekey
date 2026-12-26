@@ -558,6 +558,6 @@ fn a_realm_has_a_limit() {
     ] {
         let refused = refused(body);
         assert_eq!(refused.invalid.len(), 1);
-        assert!(refused.invalid[0].contains("hekatekey import"));
+        assert!(refused.invalid[0].contains("hekatekey import-keycloak"));
     }
 }
