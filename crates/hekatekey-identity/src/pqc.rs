@@ -300,7 +300,7 @@ impl HybridMlKem768KeyProvider {
             let mut combiner = Sha256::new();
             combiner.update(b"hekatekey-hybrid-seal:v1:");
             combiner.update(argon_out.as_ref());
-            combiner.update(kem_shared.as_ref());
+            combiner.update(kem_shared.as_slice());
             Ok(Zeroizing::new(combiner.finalize().into()))
         })
         .await
