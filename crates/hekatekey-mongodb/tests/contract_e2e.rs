@@ -64,6 +64,7 @@ hekatekey_storage_contract::contract_tests! { open;
     identity::totp_backup_code_is_single_use,
     identity::totp_disable_deactivates_mfa_and_backup_codes,
     identity::deleting_an_organization_deletes_the_second_factors_enrolled_in_it,
+    identity::groups_end_with_the_membership,
     identity::an_account_without_an_email_belongs_to_one_organization,
     identity::an_empty_email_is_refused,
     identity::deleting_an_organization_deletes_its_accounts_without_an_email,
