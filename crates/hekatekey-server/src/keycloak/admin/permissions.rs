@@ -21,6 +21,7 @@ use hekatekey_identity::keycloak_admin_roles::AdminRole::{self, *};
 use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, AdminRoles};
 use hekatekey_identity::keycloak_storage::RoleHolder;
 use hekatekey_identity::oauth_client::OAuthClient;
+use hekatekey_identity::protocol_mapper::ProtocolMapper;
 use hekatekey_identity::role::Role;
 use uuid::Uuid;
 
@@ -93,11 +94,19 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         | "/default-default-client-scopes/{id}"
         | "/default-optional-client-scopes"
         | "/default-optional-client-scopes/{id}" => either(&[READ_CLIENTS], &[&[ManageRealm]]),
+        // Changing what tokens say takes the realm's administration too
+        // (`ProtocolMappersResource.requireManageProtocolMappers`;
+        // `Admin::check_token_settings`).
         "/clients/{id}/default-client-scopes"
         | "/clients/{id}/default-client-scopes/{scope}"
         | "/clients/{id}/optional-client-scopes"
         | "/clients/{id}/optional-client-scopes/{scope}" => {
-            either(&[READ_CLIENTS], &[&[ManageClients]])
+            either(&[READ_CLIENTS], &[&[ManageClients], &[ManageRealm]])
+        }
+        _ if route.starts_with("/clients/{id}/protocol-mappers/")
+            || route.starts_with("/client-scopes/{id}/protocol-mappers/") =>
+        {
+            either(&[READ_CLIENTS], &[&[ManageClients], &[ManageRealm]])
         }
         // users
         "/users/profile" | "/users/profile/metadata" => either(
@@ -268,6 +277,39 @@ impl Admin {
             Access::Limited(held) if held.covers_all() => Ok(()),
             Access::Limited(_) => Err(exceeds()),
         }
+    }
+
+    /// Refuse to change what tokens say to a caller who does not administer
+    /// the realm: every reader of a token believes it. That is protocol
+    /// mappers, the client scopes of a client and whether it has the full
+    /// scope; every route that writes one asks here. Keycloak's allowlist of
+    /// mappers for such callers
+    /// (`ALLOWED_PROTOCOL_MAPPER_TYPES_FOR_CLIENT_ADMINISTRATORS`) is empty
+    /// unless set, and is not kept here.
+    pub(super) fn check_token_settings(&self, changed: bool) -> KcResult<()> {
+        if changed && !self.holds(&[ManageRealm]) {
+            return Err(KcError::forbidden());
+        }
+        Ok(())
+    }
+
+    /// [`Self::check_token_settings`] for protocol mappers `from` that
+    /// become `to`.
+    pub(super) fn check_mappers(
+        &self,
+        from: &[ProtocolMapper],
+        to: &[ProtocolMapper],
+    ) -> KcResult<()> {
+        let within = |mappers: &[ProtocolMapper], others: &[ProtocolMapper]| {
+            mappers.iter().all(|m| {
+                let m = m.effective();
+                others
+                    .iter()
+                    .map(ProtocolMapper::effective)
+                    .any(|other| ProtocolMapper { id: m.id, ..other } == m)
+            })
+        };
+        self.check_token_settings(!(within(from, to) && within(to, from)))
     }
 
     /// Refuse membership roles that manage the organization to a caller who

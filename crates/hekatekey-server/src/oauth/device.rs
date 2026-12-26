@@ -114,7 +114,8 @@ fn not_enabled() -> OAuthError {
 }
 
 /// Validate a requested `scope` for `client` the way the authorization
-/// endpoint does: OpenID Connect scopes, and the API scopes the client
+/// endpoint does: OpenID Connect scopes (in a realm, the client's client
+/// scopes, the default ones added), and the API scopes the client
 /// registered (as far as the catalog still has them). `offline_access`
 /// is dropped unless it can yield a refresh token.
 pub(crate) async fn requested_scopes(
@@ -130,17 +131,26 @@ pub(crate) async fn requested_scopes(
         .scopes()
         .clone();
     let registered = crate::clients::jwt_bearer::registered_scopes(client).intersect(&catalog);
+    let api = |name: &str| is_valid_scope_name(name) && registered.allows(name);
+    let unavailable = |name: &str| {
+        OAuthError::invalid_scope(format!(
+            "the scope `{}` is not available to this client",
+            authorize::sanitize_description(name)
+        ))
+    };
+    let in_realm = crate::keycloak::current().is_some();
     let mut scopes: Vec<String> = Vec::new();
     for token in raw.unwrap_or_default().split(' ').filter(|t| !t.is_empty()) {
-        let known = OPENID_SCOPES.contains(&token)
-            || (is_valid_scope_name(token) && registered.allows(token));
-        if !known {
-            return Err(OAuthError::invalid_scope(format!(
-                "the scope `{}` is not available to this client",
-                authorize::sanitize_description(token)
-            )));
+        if !in_realm && !OPENID_SCOPES.contains(&token) && !api(token) {
+            return Err(unavailable(token));
         }
         scopes.push(token.to_string());
+    }
+    if let Some(found) = crate::keycloak::claims::requested_scopes(&client.client_id, &scopes, api)
+        .await
+        .map_err(|e| OAuthError::server("the client's scopes", e))?
+    {
+        scopes = found.map_err(|name| unavailable(&name))?;
     }
     scopes.sort();
     scopes.dedup();

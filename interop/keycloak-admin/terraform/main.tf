@@ -63,6 +63,45 @@ resource "keycloak_openid_client_scope" "reports" {
   include_in_token_scope = true
 }
 
+resource "keycloak_openid_user_attribute_protocol_mapper" "department" {
+  realm_id        = keycloak_realm.realm.id
+  client_scope_id = keycloak_openid_client_scope.reports.id
+  name            = "tf-department"
+  user_attribute  = "department"
+  claim_name      = "company.department"
+}
+
+resource "keycloak_openid_audience_protocol_mapper" "audience" {
+  realm_id                 = keycloak_realm.realm.id
+  client_id                = keycloak_openid_client.app.id
+  name                     = "tf-audience"
+  included_custom_audience = "https://api.example.test"
+}
+
+resource "keycloak_openid_group_membership_protocol_mapper" "groups" {
+  realm_id   = keycloak_realm.realm.id
+  client_id  = keycloak_openid_client.app.id
+  name       = "tf-groups"
+  claim_name = "groups"
+}
+
+resource "keycloak_openid_user_realm_role_protocol_mapper" "roles" {
+  realm_id    = keycloak_realm.realm.id
+  client_id   = keycloak_openid_client.app.id
+  name        = "tf-roles"
+  claim_name  = "roles"
+  multivalued = true
+}
+
+resource "keycloak_openid_hardcoded_claim_protocol_mapper" "tier" {
+  realm_id         = keycloak_realm.realm.id
+  client_id        = keycloak_openid_client.app.id
+  name             = "tf-tier"
+  claim_name       = "tier"
+  claim_value      = "3"
+  claim_value_type = "int"
+}
+
 locals {
   # A new realm's default scopes (Keycloak's and Hekatekey's), and its
   # optional ones plus tf-reports.

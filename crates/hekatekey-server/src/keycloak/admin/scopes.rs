@@ -6,158 +6,46 @@
 //!
 //! A realm starts with Keycloak's built-in OpenID Connect scopes and the
 //! same defaults (`OIDCLoginProtocolFactory.createDefaultClientScopesImpl`);
-//! a client starts with the realm's default and optional scopes. The
-//! representations are kept as written; the scopes' protocol mappers are
-//! not modelled here.
+//! a client starts with the realm's default and optional scopes. A scope
+//! acts on tokens through its protocol mappers ([`super::mappers`]) and its
+//! name ([`crate::keycloak::claims`]).
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::keycloak_storage::{BuiltinScope, ClientScopeRow};
+use hekatekey_identity::client_scope;
+use hekatekey_identity::keycloak_storage::{ClientScopeRow, KeycloakStore, MapperContainer};
+use hekatekey_identity::protocol_mapper::ProtocolMapper;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::clients::{client_by_uuid, org_clients};
-use super::{created, object, Admin, KcError, KcResult, Realm};
+use super::{created, mappers, object, Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
 
-const OPENID_CONNECT: &str = "openid-connect";
-
-fn builtin(
-    name: &'static str,
-    description: &str,
-    consent_text: Option<&str>,
-    include_in_token_scope: bool,
-    optional: Option<bool>,
-) -> BuiltinScope {
-    let mut attributes = Map::new();
-    attributes.insert(
-        "include.in.token.scope".into(),
-        Value::String(include_in_token_scope.to_string()),
-    );
-    attributes.insert(
-        "display.on.consent.screen".into(),
-        Value::String(consent_text.is_some().to_string()),
-    );
-    if let Some(text) = consent_text {
-        attributes.insert("consent.screen.text".into(), Value::String(text.into()));
-    }
-    BuiltinScope {
-        name,
-        representation: json!({
-            "description": description,
-            "protocol": OPENID_CONNECT,
-            "attributes": attributes,
-        }),
-        optional,
-    }
-}
-
-/// Keycloak's built-in OpenID Connect scopes of a new realm and whether
-/// each is a default (`Some(false)`) or optional (`Some(true)`) scope
-/// (`OIDCLoginProtocolFactory.java:438-640`,
-/// `DefaultClientScopes.java:49-57`).
-fn builtins() -> Vec<BuiltinScope> {
-    vec![
-        builtin(
-            "profile",
-            "OpenID Connect built-in scope: profile",
-            Some("${profileScopeConsentText}"),
-            true,
-            Some(false),
-        ),
-        builtin(
-            "email",
-            "OpenID Connect built-in scope: email",
-            Some("${emailScopeConsentText}"),
-            true,
-            Some(false),
-        ),
-        builtin(
-            "address",
-            "OpenID Connect built-in scope: address",
-            Some("${addressScopeConsentText}"),
-            true,
-            Some(true),
-        ),
-        builtin(
-            "phone",
-            "OpenID Connect built-in scope: phone",
-            Some("${phoneScopeConsentText}"),
-            true,
-            Some(true),
-        ),
-        builtin(
-            "offline_access",
-            "OpenID Connect built-in scope: offline_access",
-            Some("${offlineAccessScopeConsentText}"),
-            true,
-            Some(true),
-        ),
-        builtin(
-            "roles",
-            "OpenID Connect scope for add user roles to the access token",
-            Some("${rolesScopeConsentText}"),
-            false,
-            Some(false),
-        ),
-        builtin(
-            "web-origins",
-            "OpenID Connect scope for add allowed web origins to the access token",
-            None,
-            false,
-            Some(false),
-        ),
-        builtin(
-            "microprofile-jwt",
-            "Microprofile - JWT built-in scope",
-            None,
-            true,
-            Some(true),
-        ),
-        builtin(
-            "acr",
-            "OpenID Connect scope for add acr (authentication context class reference) to the token",
-            None,
-            false,
-            Some(false),
-        ),
-        builtin(
-            "basic",
-            "OpenID Connect scope for add all basic claims to the token",
-            None,
-            false,
-            Some(false),
-        ),
-        builtin(
-            "service_account",
-            "Specific scope for a client enabled for service accounts",
-            None,
-            false,
-            None,
-        ),
-        builtin(
-            "organization",
-            "Additional claims about the organization a subject belongs to",
-            Some("${organizationScopeConsentText}"),
-            true,
-            Some(true),
-        ),
-    ]
+/// Give the realm its built-in scopes and mappers, the first time.
+pub(crate) async fn seed(
+    store: &dyn KeycloakStore,
+    org_id: Uuid,
+) -> Result<(), hekatekey_core::Error> {
+    store
+        .seed_client_scopes(org_id, &client_scope::builtins())
+        .await
 }
 
 /// The realm's client scopes (seeding the built-in ones the first time).
-async fn all(state: &HekatekeyState, realm: &Realm) -> KcResult<Vec<ClientScopeRow>> {
-    state
-        .keycloak()
-        .seed_client_scopes(realm.org_id, &builtins())
-        .await?;
+pub(super) async fn all(state: &HekatekeyState, realm: &Realm) -> KcResult<Vec<ClientScopeRow>> {
+    seed(state.keycloak(), realm.org_id).await?;
     Ok(state.keycloak().client_scopes(realm.org_id).await?)
 }
 
-async fn find(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<ClientScopeRow> {
+pub(super) async fn find(
+    state: &HekatekeyState,
+    realm: &Realm,
+    raw: &str,
+) -> KcResult<ClientScopeRow> {
     let not_found = || KcError::not_found("Could not find client scope");
     let id = Uuid::parse_str(raw).map_err(|_| not_found())?;
     all(state, realm)
@@ -168,14 +56,16 @@ async fn find(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<Clie
 }
 
 /// A full ClientScopeRepresentation.
-fn representation(scope: &ClientScopeRow) -> Value {
+fn representation(scope: &ClientScopeRow, protocol_mappers: &[ProtocolMapper]) -> Value {
     let mut value = match &scope.representation {
         Value::Object(map) => map.clone(),
         _ => Map::new(),
     };
     value.insert("id".into(), json!(scope.scope_id));
     value.insert("name".into(), json!(scope.name));
-    Value::Object(value)
+    let mut value = Value::Object(value);
+    mappers::show(&mut value, protocol_mappers);
+    value
 }
 
 /// The summary Keycloak lists among a realm's or client's scopes.
@@ -198,29 +88,13 @@ fn summary(scope: &ClientScopeRow, with_description: bool) -> Value {
     value
 }
 
-/// `ClientScopeResource.scopeNamePattern`: printable ASCII except space,
-/// `"` and `\`.
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| (0x21..=0x7e).contains(&b) && b != b'"' && b != b'\\')
-}
-
-/// The stored part of a representation, and its name.
-fn parse(body: Value) -> KcResult<(String, Value)> {
+/// The stored part of a representation, its name and the mappers it gives.
+fn parse(body: Value) -> KcResult<(String, Value, Option<Vec<ProtocolMapper>>)> {
     let mut body = object(body)?;
-    let name = match body.remove("name") {
-        Some(Value::String(name)) => name,
-        _ => return Err(KcError::bad_request("name is required")),
-    };
-    if !valid_name(&name) {
-        return Err(KcError::bad_request(format!(
-            "Unexpected name \"{name}\" for ClientScope"
-        )));
-    }
-    body.remove("id");
-    Ok((name, Value::Object(body)))
+    let given = mappers::given(&body)?;
+    body.remove("protocolMappers");
+    let (name, representation) = client_scope::parse(body).map_err(KcError::bad_request)?;
+    Ok((name, representation, given))
 }
 
 pub(super) async fn list(
@@ -229,12 +103,16 @@ pub(super) async fn list(
     Path(realm): Path<String>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
+    let scopes = all(&state, &realm).await?;
+    let mappers = state.keycloak().all_protocol_mappers(realm.org_id).await?;
+    let of = |scope: &ClientScopeRow| {
+        mappers
+            .get(&MapperContainer::Scope(scope.scope_id))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    };
     Ok(Json(Value::Array(
-        all(&state, &realm)
-            .await?
-            .iter()
-            .map(representation)
-            .collect(),
+        scopes.iter().map(|s| representation(s, of(s))).collect(),
     )))
 }
 
@@ -245,7 +123,9 @@ pub(super) async fn create(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
-    let (name, representation) = parse(body)?;
+    let (name, representation, mappers) = parse(body)?;
+    let mappers = mappers.unwrap_or_default();
+    admin.check_mappers(&[], &mappers)?;
     all(&state, &realm).await?;
     let scope = ClientScopeRow {
         scope_id: Uuid::now_v7(),
@@ -254,7 +134,7 @@ pub(super) async fn create(
     };
     if !state
         .keycloak()
-        .create_client_scope(realm.org_id, &scope)
+        .create_client_scope(realm.org_id, &scope, &mappers)
         .await?
     {
         return Err(KcError::conflict(format!(
@@ -287,7 +167,12 @@ pub(super) async fn get(
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
-    Ok(Json(representation(&find(&state, &realm, &id).await?)))
+    let scope = find(&state, &realm, &id).await?;
+    let mappers = state
+        .keycloak()
+        .protocol_mappers(realm.org_id, &MapperContainer::Scope(scope.scope_id))
+        .await?;
+    Ok(Json(representation(&scope, &mappers)))
 }
 
 pub(super) async fn update(
@@ -298,7 +183,14 @@ pub(super) async fn update(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let current = find(&state, &realm, &id).await?;
-    let (name, representation) = parse(body)?;
+    let (name, representation, mappers) = parse(body)?;
+    if let Some(wanted) = &mappers {
+        let present = state
+            .keycloak()
+            .protocol_mappers(realm.org_id, &MapperContainer::Scope(current.scope_id))
+            .await?;
+        admin.check_mappers(&present, wanted)?;
+    }
     let scope = ClientScopeRow {
         scope_id: current.scope_id,
         name,
@@ -313,6 +205,17 @@ pub(super) async fn update(
             "Client Scope {} already exists",
             scope.name
         )));
+    }
+    // Keycloak ignores the list here; taking it is what the caller meant.
+    if let Some(mappers) = mappers {
+        state
+            .keycloak()
+            .replace_protocol_mappers(
+                realm.org_id,
+                &MapperContainer::Scope(scope.scope_id),
+                &mappers,
+            )
+            .await?;
     }
     admin
         .audit(
@@ -385,6 +288,7 @@ async fn set_realm_default(
     optional: bool,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(state, realm).await?;
+    admin.check_token_settings(true)?;
     let scope = find_or_404(state, &realm, id).await?;
     settle_clients(state, &realm).await?;
     state
@@ -411,6 +315,7 @@ async fn remove_realm_default(
     optional: bool,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(state, realm).await?;
+    admin.check_token_settings(true)?;
     let scope = find_or_404(state, &realm, id).await?;
     settle_clients(state, &realm).await?;
     state
@@ -532,6 +437,7 @@ async fn link(
     optional: bool,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(state, &realm).await?;
+    admin.check_token_settings(true)?;
     let client = client_by_uuid(state, &realm, &client).await?;
     let scope = find_or_404(state, &realm, &scope).await?;
     // The client's current scopes (the realm's, the first time).

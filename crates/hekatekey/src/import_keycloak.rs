@@ -76,8 +76,9 @@ fn print_plan(plan: &ImportPlan) {
         plan.realm, plan.display_name, plan.slug
     );
     println!(
-        "  {} client(s), {} user(s), {} group(s), {} role(s)",
+        "  {} client(s), {} client scope(s), {} user(s), {} group(s), {} role(s)",
         plan.clients.len() + plan.saml_clients.len(),
+        plan.client_scopes.len(),
         plan.users.len(),
         plan.groups.len(),
         plan.roles.len()
@@ -122,6 +123,7 @@ fn print_summary(summary: &ImportSummary) {
     );
     println!("  TOTP: {} imported", summary.totp_imported);
     println!("  service accounts: {}", summary.service_accounts);
+    println!("  client scopes: {}", summary.client_scopes);
     println!("  groups: {}, roles: {}", summary.groups, summary.roles);
     if summary.dry_run {
         println!("Dry run: nothing was written.");

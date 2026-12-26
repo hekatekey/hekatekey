@@ -133,6 +133,16 @@ impl SigningAlgorithm {
         }
     }
 
+    /// The length of a signature.
+    pub fn signature_bytes(self) -> usize {
+        match self {
+            SigningAlgorithm::Es256 => 64,
+            SigningAlgorithm::Rs256 | SigningAlgorithm::Ps256 => 256,
+            SigningAlgorithm::MlDsa65 => 3309,
+            SigningAlgorithm::MlDsa87 => 4627,
+        }
+    }
+
     /// Every algorithm a key can be generated for, in publication order.
     pub const ALL: [SigningAlgorithm; 5] = [
         SigningAlgorithm::Es256,

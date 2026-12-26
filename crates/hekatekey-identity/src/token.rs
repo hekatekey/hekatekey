@@ -395,7 +395,28 @@ pub async fn mint_access_token(
     signer: &dyn TokenSigner,
     claims: &AccessTokenClaims,
 ) -> Result<String, Error> {
-    sign_jws(signer, Some(ACCESS_TOKEN_TYP), claims).await
+    let token = sign_jws(signer, Some(ACCESS_TOKEN_TYP), claims).await?;
+    if token.len() > MAX_TOKEN_BYTES {
+        return Err(Error::Internal(format!(
+            "an access token of {} bytes would be refused: the limit is {MAX_TOKEN_BYTES}",
+            token.len()
+        )));
+    }
+    Ok(token)
+}
+
+/// How many bytes of further claims fit in a token signed under `alg` that
+/// says `claims` already, for it to stay within [`MAX_TOKEN_BYTES`].
+pub fn claim_budget<T: Serialize>(alg: SigningAlgorithm, claims: &T) -> Result<usize, Error> {
+    /// The header, whatever its `kid`, and the claims written after the
+    /// budget is taken.
+    const RESERVED: usize = 512;
+    let encoded = |bytes: usize| (bytes * 4).div_ceil(3);
+    let taken = serde_json::to_vec(claims)
+        .map_err(|e| Error::Internal(format!("encoding claims: {e}")))?
+        .len();
+    let payload = MAX_TOKEN_BYTES.saturating_sub(encoded(alg.signature_bytes())) / 4 * 3;
+    Ok(payload.saturating_sub(taken + RESERVED))
 }
 
 /// Whether a JOSE `typ` value names `expected` (a media type without the

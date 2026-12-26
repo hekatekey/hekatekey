@@ -191,7 +191,10 @@ async fn describe(
         Ok(Step::Consent { scopes, .. }) => json!({
             "step": "consent",
             "requiredInputs": ["decision"],
-            "scopes": authorize::scope_descriptions(&scopes, &strings),
+            "scopes": match authorize::scope_descriptions(&client.client_id, &scopes, &strings).await {
+                Ok(descriptions) => descriptions,
+                Err(e) => return e.into_response(),
+            },
         }),
         // An application-initiated action runs in the browser, after resume.
         Ok(Step::Resume) | Ok(Step::RequiredAction { .. }) | Ok(Step::Done(_)) => {

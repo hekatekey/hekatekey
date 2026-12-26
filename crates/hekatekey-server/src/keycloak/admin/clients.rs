@@ -35,9 +35,11 @@ use hekatekey_identity::keycloak_client::{
     POST_LOGOUT_REDIRECT_URIS,
 };
 use hekatekey_identity::keycloak_import::hekatekey_client_id;
+use hekatekey_identity::keycloak_storage::MapperContainer;
 use hekatekey_identity::oauth_client::{
     generate_client_secret, ClientSource, NewOAuthClient, OAuthClient, TokenEndpointAuthMethod,
 };
+use hekatekey_identity::protocol_mapper::ProtocolMapper;
 use hekatekey_identity::saml::keycloak::is_saml;
 use hekatekey_identity::storage::StoredClientPolicy;
 use serde::Deserialize;
@@ -46,7 +48,8 @@ use uuid::Uuid;
 
 use super::permissions::check_not_built_in;
 use super::{
-    created, db, object, page, saml_clients, service_accounts, Admin, KcError, KcResult, Realm,
+    created, db, mappers, object, page, saml_clients, scopes, service_accounts, Admin, KcError,
+    KcResult, Realm,
 };
 use crate::auth::login_hardening::ClientContext;
 use crate::clients::registration::{audit, current_secret, issue_given_secret, prepare_metadata};
@@ -148,7 +151,7 @@ pub(super) async fn client_by_uuid(
 
 /// The client whose representation id is `raw`, to change or to see the
 /// secret of ([`Admin::check_client`]).
-async fn client_to_change(
+pub(super) async fn client_to_change(
     state: &HekatekeyState,
     admin: &Admin,
     realm: &Realm,
@@ -184,7 +187,110 @@ async fn full(
             value["secret"] = Value::String(secret);
         }
     }
+    let tokens = state
+        .keycloak()
+        .token_configuration(realm.org_id, &client.client_id)
+        .await?;
+    let names = |optional: bool| -> Vec<&str> {
+        tokens
+            .scopes
+            .iter()
+            .filter(|s| s.optional == optional)
+            .map(|s| s.name.as_str())
+            .collect()
+    };
+    value["defaultClientScopes"] = json!(names(false));
+    value["optionalClientScopes"] = json!(names(true));
+    mappers::show(&mut value, &tokens.mappers);
     Ok(value)
+}
+
+/// The `defaultClientScopes` and `optionalClientScopes` a representation
+/// gives, as `(scope_id, optional)`; `None` when it gives neither. One list
+/// alone empties the other, and a scope in both is a default one
+/// (`RepresentationToModel.updateClientScopes`).
+async fn given_scopes(
+    state: &HekatekeyState,
+    realm: &Realm,
+    body: &Map<String, Value>,
+) -> KcResult<Option<Vec<(Uuid, bool)>>> {
+    let scopes = scopes::all(state, realm).await?;
+    let mut links: Vec<(Uuid, bool)> = Vec::new();
+    let mut given = false;
+    for (key, optional) in [
+        ("defaultClientScopes", false),
+        ("optionalClientScopes", true),
+    ] {
+        let Some(names) = body.get(key).filter(|names| !names.is_null()) else {
+            continue;
+        };
+        given = true;
+        for name in names.as_array().into_iter().flatten() {
+            let scope = scopes
+                .iter()
+                .find(|s| Some(s.name.as_str()) == name.as_str())
+                .ok_or_else(|| {
+                    KcError::bad_request(format!("{key}: the realm has no client scope {name}"))
+                })?;
+            if !links.iter().any(|(id, _)| *id == scope.scope_id) {
+                links.push((scope.scope_id, optional));
+            }
+        }
+    }
+    Ok(given.then_some(links))
+}
+
+/// Whether two lists of scope assignments are the same.
+fn same_links(a: &[(Uuid, bool)], b: &[(Uuid, bool)]) -> bool {
+    a.len() == b.len() && a.iter().all(|link| b.contains(link))
+}
+
+/// `fullScopeAllowed` of a client's representation or stored extras: on
+/// unless switched off.
+fn full_scope_allowed(client: &Map<String, Value>) -> bool {
+    !matches!(client.get("fullScopeAllowed"), Some(Value::Bool(false)))
+}
+
+/// Store the scopes and protocol mappers a representation gives. A client
+/// that just got its service account gets the scope of that name too
+/// (`ClientManager.enableServiceAccount`).
+async fn store_token_settings(
+    state: &HekatekeyState,
+    realm: &Realm,
+    client_id: &str,
+    scopes: Option<Vec<(Uuid, bool)>>,
+    protocol_mappers: Option<Vec<ProtocolMapper>>,
+    service_account_enabled: bool,
+) -> KcResult<()> {
+    let store = state.keycloak();
+    let links = match scopes {
+        Some(links) => {
+            store.set_client_scope_links(client_id, &links).await?;
+            links
+        }
+        // A client's scopes are the realm's of when it was created.
+        None => store.client_scope_links(realm.org_id, client_id).await?,
+    };
+    if service_account_enabled {
+        let scopes = scopes::all(state, realm).await?;
+        if let Some(scope) = scopes.iter().find(|s| s.name == "service_account") {
+            if !links.iter().any(|(id, _)| *id == scope.scope_id) {
+                store
+                    .set_client_scope_link(client_id, scope.scope_id, false)
+                    .await?;
+            }
+        }
+    }
+    if let Some(protocol_mappers) = protocol_mappers {
+        store
+            .replace_protocol_mappers(
+                realm.org_id,
+                &MapperContainer::Client(client_id.to_string()),
+                &protocol_mappers,
+            )
+            .await?;
+    }
+    Ok(())
 }
 
 async fn extras(state: &HekatekeyState, client_id: &str) -> KcResult<Map<String, Value>> {
@@ -345,8 +451,6 @@ pub(super) fn representation(
         "nodeReRegistrationTimeout": -1,
         "notBefore": 0,
         "attributes": attributes,
-        "defaultClientScopes": [],
-        "optionalClientScopes": [],
         "access": { "view": true, "configure": true, "manage": true }
     });
     if let Some(name) = metadata.get("client_name") {
@@ -632,6 +736,7 @@ pub(super) async fn list(
         return Ok(Json(json!([])));
     }
     let clients = org_clients(&state, &realm).await?;
+    scopes::all(&state, &realm).await?;
     let ids = ClientIds::load(&state, &realm).await?;
     let asked_for = |client_id: &str| match q.client_id.as_deref() {
         None => true,
@@ -665,6 +770,7 @@ pub(super) async fn get(
         return Ok(Json(saml_clients::representation(&sp)));
     }
     let client = client_by_uuid(&state, &realm, &id).await?;
+    scopes::all(&state, &realm).await?;
     let ids = ClientIds::load(&state, &realm).await?;
     Ok(Json(
         full(&state, &admin, &realm, &client, ids.of(&client.client_id)).await?,
@@ -721,6 +827,14 @@ pub(super) async fn create(
     {
         return Err(exists());
     }
+    let protocol_mappers = mappers::given(&body)?;
+    admin.check_mappers(&[], protocol_mappers.as_deref().unwrap_or_default())?;
+    let client_scopes = given_scopes(&state, &realm, &body).await?;
+    if let Some(wanted) = &client_scopes {
+        let defaults = state.keycloak().realm_default_scopes(realm.org_id).await?;
+        admin.check_token_settings(!same_links(&defaults, wanted))?;
+    }
+    admin.check_token_settings(!full_scope_allowed(&body))?;
     let settings = state.org_settings(realm.org_id).await?;
     let Parts {
         metadata: wanted,
@@ -809,7 +923,16 @@ pub(super) async fn create(
                 .set_enabled(&client.client_id, false)
                 .await?;
         }
-        store_extras(&state, &client.client_id, extras).await
+        store_extras(&state, &client.client_id, extras).await?;
+        store_token_settings(
+            &state,
+            &realm,
+            &client.client_id,
+            client_scopes,
+            protocol_mappers,
+            service_accounts::is_enabled(&client.metadata),
+        )
+        .await
     }
     .await;
     if let Err(e) = finished {
@@ -861,7 +984,27 @@ pub(super) async fn update(
         }
     }
     let enabled = flag(&body, "enabled").unwrap_or(client.enabled);
+    let protocol_mappers = mappers::given(&body)?;
+    if let Some(wanted) = &protocol_mappers {
+        let current = state
+            .keycloak()
+            .protocol_mappers(
+                realm.org_id,
+                &MapperContainer::Client(client.client_id.clone()),
+            )
+            .await?;
+        admin.check_mappers(&current, wanted)?;
+    }
+    let client_scopes = given_scopes(&state, &realm, &body).await?;
+    if let Some(wanted) = &client_scopes {
+        let current = state
+            .keycloak()
+            .client_scope_links(realm.org_id, &client.client_id)
+            .await?;
+        admin.check_token_settings(!same_links(&current, wanted))?;
+    }
     let current_policy = policy(&state, &client.client_id).await?;
+    let current_extras = extras(&state, &client.client_id).await?;
     let Parts {
         metadata: wanted,
         extras,
@@ -870,10 +1013,12 @@ pub(super) async fn update(
         &body,
         Parts {
             metadata: client.metadata.to_json(),
-            extras: extras(&state, &client.client_id).await?,
+            extras: current_extras.clone(),
             policy: current_policy.clone(),
         },
     )?;
+    admin
+        .check_token_settings(full_scope_allowed(&current_extras) != full_scope_allowed(&extras))?;
     let mut settings = (*state.org_settings(realm.org_id).await?).clone();
     settings.fapi_profile = fapi_profile(&settings, &current_policy);
     check_policy(
@@ -957,6 +1102,16 @@ pub(super) async fn update(
             .set_enabled(&client.client_id, enabled)
             .await?;
     }
+    store_token_settings(
+        &state,
+        &realm,
+        &client.client_id,
+        client_scopes,
+        protocol_mappers,
+        service_accounts::is_enabled(&updated.metadata)
+            && !service_accounts::is_enabled(&client.metadata),
+    )
+    .await?;
     // Last: the client no longer authenticates with it.
     if !wants_secret && client.has_secret {
         state

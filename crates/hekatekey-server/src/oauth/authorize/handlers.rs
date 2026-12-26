@@ -368,14 +368,36 @@ pub(crate) async fn flow_for(
     })
 }
 
-/// Descriptions for the consent screen, per scope.
-pub(crate) fn scope_descriptions(
+/// Descriptions for the consent screen, per scope. In a realm a client scope
+/// is shown with its own text, or not at all, as it says
+/// (`display.on.consent.screen`, `consent.screen.text`).
+pub(crate) async fn scope_descriptions(
+    client_id: &str,
     scopes: &[String],
     strings: &BTreeMap<String, String>,
-) -> Vec<Value> {
-    scopes
+) -> Result<Vec<Value>, ApiError> {
+    let client_scopes = match crate::keycloak::current() {
+        Some(realm) => {
+            crate::keycloak::claims::configuration(&realm, client_id)
+                .await
+                .map_err(|e| crate::internal_error("the client's scopes", e))?
+                .scopes
+        }
+        None => Vec::new(),
+    };
+    let client_scope = |name: &str| client_scopes.iter().find(|s| s.name == name && !s.api);
+    Ok(scopes
         .iter()
+        .filter(|name| client_scope(name).is_none_or(|s| s.on_consent_screen()))
         .map(|scope| {
+            // `${…}` names a message of Keycloak's themes: the built-in
+            // scopes, which have texts here.
+            if let Some(text) = client_scope(scope)
+                .and_then(|s| s.consent_text())
+                .filter(|text| !text.starts_with("${"))
+            {
+                return serde_json::json!({ "name": scope, "description": text });
+            }
             let key = format!("scope.{scope}");
             let description = strings.get(&key).cloned().unwrap_or_else(|| {
                 format!(
@@ -385,5 +407,5 @@ pub(crate) fn scope_descriptions(
             });
             serde_json::json!({ "name": scope, "description": description })
         })
-        .collect()
+        .collect())
 }

@@ -220,6 +220,16 @@ pub(super) async fn render_approval(
         .and_then(Value::as_array)
         .map(|entries| super::super::rar::describe(&settings.grants.details, entries))
         .unwrap_or_default();
+    let scopes = match authorize::scope_descriptions(
+        &client.client_id,
+        &request.parameters.scopes,
+        &strings,
+    )
+    .await
+    {
+        Ok(scopes) => scopes,
+        Err(e) => return e.into_response(),
+    };
     let base = render::base_path(state).await;
     render_page(
         state,
@@ -232,7 +242,7 @@ pub(super) async fn render_approval(
             "client": super::super::pages::client_context(&client, locale),
             "agent": agent.map(|a| json!({ "name": a.name, "description": a.description })),
             "binding_message": request.parameters.binding_message,
-            "scopes": authorize::scope_descriptions(&request.parameters.scopes, &strings),
+            "scopes": scopes,
             "authorization_details": details,
             "user": { "email": user.as_ref().map(|u| u.email.clone()) },
             "organization": { "name": organization.map(|o| o.name) },

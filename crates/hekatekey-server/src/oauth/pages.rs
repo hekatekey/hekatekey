@@ -952,7 +952,11 @@ pub async fn consent_page(
     let global = render::theme_for(&state, None).await;
     let own = render::theme_for(&state, Some(org_id)).await;
     let strings = i18n::strings(locale, &[&global.text, &own.text]);
-    let descriptions = authorize::scope_descriptions(&scopes, &strings);
+    let descriptions =
+        match authorize::scope_descriptions(&flow.client.client_id, &scopes, &strings).await {
+            Ok(descriptions) => descriptions,
+            Err(e) => return e.into_response(),
+        };
     // RFC 9396 §3.1: the details are asked together with the scopes; RFC
     // 8628 §5.4: a device's code is shown for the user to compare.
     let details = match &interaction.state.request.authorization_details {

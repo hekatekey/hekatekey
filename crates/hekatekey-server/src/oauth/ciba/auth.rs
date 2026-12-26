@@ -422,8 +422,12 @@ pub(super) async fn authenticate_request(
         ));
     }
     if let Some(agent) = &agent {
+        // An agent's ceiling is on API scopes: the client scopes of a realm
+        // release claims, as the OpenID Connect ones do.
+        let api = crate::clients::jwt_bearer::registered_scopes(&client);
         let outside = scopes.iter().find(|scope| {
             !hekatekey_identity::oidc::OPENID_SCOPES.contains(&scope.as_str())
+                && api.allows(scope)
                 && !agent.allowed_scopes.allows(scope)
         });
         if let Some(outside) = outside {
