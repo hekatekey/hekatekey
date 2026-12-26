@@ -1,0 +1,27 @@
+//! MongoDB storage for Hekatekey. The design, and why each guarantee holds, is
+//! in `docs/mongodb-design.md`.
+//!
+//! This crate is being built (#137): so far it has the foundation every store
+//! uses.
+//!
+//! - [`connect`]: which servers and URLs are accepted, and with what settings.
+//! - [`db`]: the collections, and the reads that authorize.
+//! - [`tx`]: transactions, run again on conflict.
+//! - [`unique`]: uniqueness across documents.
+//! - [`lease`]: work that one instance does at a time.
+//! - [`schema`]: collections, created in numbered steps.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
+pub mod connect;
+pub mod db;
+pub mod lease;
+pub mod schema;
+pub mod tx;
+pub mod unique;
+
+pub use db::Db;
+pub use mongodb::bson;
+pub use tx::{Tx, TxError};
+pub use unique::Unique;

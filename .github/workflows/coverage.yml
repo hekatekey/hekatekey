@@ -54,10 +54,19 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # A step, not a service: a service cannot be given arguments. The tests
+      # initiate the replica set.
+      - name: Start MongoDB
+        run: >-
+          docker run -d -p 127.0.0.1:27017:27017
+          mongo:9.0.9@sha256:798193aa1672bb8afd04afd2d1cca5db88e9f2f4a269215e984fbb9ecebcdee5
+          --replSet rs0 --bind_ip_all --setParameter enableTestCommands=1
+
       - name: Run workspace tests with LLVM coverage
         env:
           HEKATEKEY_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/hekatekey_test
           HEKATEKEY_TEST_DYNAMODB_ENDPOINT: http://127.0.0.1:8000
+          HEKATEKEY_TEST_MONGODB_URL: mongodb://127.0.0.1:27017/?replicaSet=rs0
         run: |
           cargo llvm-cov --workspace --no-report
           cargo llvm-cov report --lcov --output-path lcov.info
