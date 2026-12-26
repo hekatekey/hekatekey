@@ -812,12 +812,6 @@ async fn passkey_login_supports_email_hint_and_lookup_without_challenge_id() {
         assert_eq!(finished.headers().contains_key(SET_COOKIE), status == 200);
     }
 
-    // Keycloak required action alias `webauthn-register` parses cleanly.
-    assert_eq!(
-        hekatekey_server::ui::required_action::RequiredAction::parse("webauthn-register"),
-        Some(hekatekey_server::ui::required_action::RequiredAction::WebAuthnRegister)
-    );
-
     db.cleanup().await;
 }
 

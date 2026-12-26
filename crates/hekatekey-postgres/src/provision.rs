@@ -21,6 +21,7 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::invitation_store::MARK_ACCEPTED;
+use crate::required_action_store::demand_defaults;
 use crate::store::membership_from_row;
 
 pub struct PgProvisioner {
@@ -220,6 +221,7 @@ pub(crate) async fn insert_active_membership(
             "already a member of this organization",
         )
     })?;
+    demand_defaults(tx, org_id, user_id).await.map_err(db_err)?;
     membership_from_row(&row)
 }
 

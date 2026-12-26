@@ -52,6 +52,7 @@ use crate::oauth_client::{
 };
 use crate::org_store::usable_email;
 use crate::password_rules::PasswordRules;
+use crate::required_actions::{RealmAction, RealmActions, RequiredAction};
 use crate::role::Role;
 use crate::saml::keycloak as saml_client;
 use crate::saml::keycloak_key::{active_key, ExportedKey, KEY_PROVIDER};
@@ -170,10 +171,24 @@ pub struct RealmExport {
     pub identity_providers: Vec<Value>,
     pub smtp_server: BTreeMap<String, Value>,
     pub authentication_flows: Vec<FlowExport>,
+    pub required_actions: Vec<RequiredActionExport>,
     pub components: BTreeMap<String, Vec<Value>>,
     /// Everything else, by its Keycloak name.
     #[serde(flatten)]
     pub rest: Map<String, Value>,
+}
+
+/// Keycloak's `RequiredActionProviderRepresentation`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RequiredActionExport {
+    pub alias: String,
+    pub provider_id: Option<String>,
+    pub name: Option<String>,
+    pub enabled: bool,
+    pub default_action: bool,
+    pub priority: i32,
+    pub config: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -482,6 +497,9 @@ pub struct PlannedUser {
     pub totp_secret_base32: Option<String>,
     /// The directory entry the user comes from.
     pub directory: Option<PlannedLink>,
+    /// What the user must do before signing in, when the import makes them a
+    /// member.
+    pub required_actions: Vec<RequiredAction>,
 }
 
 impl std::fmt::Debug for PlannedUser {
@@ -522,6 +540,7 @@ pub struct ImportPlan {
     pub display_name: String,
     pub organization_settings: OrganizationSettingsPatch,
     pub global_settings: GlobalSettingsPatch,
+    pub required_actions: Vec<RealmAction>,
     pub roles: Vec<PlannedRole>,
     pub groups: Vec<PlannedGroup>,
     pub clients: Vec<PlannedClient>,
@@ -676,7 +695,16 @@ pub fn plan_import(
         );
     }
     let directories = plan_directories(export, &mut report);
-    let users = plan_users(export, options, &groups, &directories, &mut report);
+    let required_actions = plan_required_actions(export, &mut report);
+    let actions = RealmActions::new(required_actions.clone());
+    let users = plan_users(
+        export,
+        options,
+        &groups,
+        &directories,
+        &actions,
+        &mut report,
+    );
     let service_accounts = plan_service_accounts(export, &groups, &mut report);
     ImportPlan {
         realm,
@@ -684,6 +712,7 @@ pub fn plan_import(
         display_name,
         organization_settings,
         global_settings,
+        required_actions,
         roles,
         groups,
         clients,
@@ -1817,11 +1846,106 @@ fn plan_directories(export: &RealmExport, report: &mut Report) -> Vec<PlannedDir
     directories
 }
 
+/// The realm's required actions. One this server does not have is reported:
+/// nobody will be asked for it.
+fn plan_required_actions(export: &RealmExport, report: &mut Report) -> Vec<RealmAction> {
+    const SUBJECT: &str = "realm.requiredActions";
+    let mut actions = Vec::new();
+    let mut absent = Vec::new();
+    for exported in &export.required_actions {
+        let provider = exported.provider_id.as_deref().unwrap_or(&exported.alias);
+        let known = RequiredAction::parse(&exported.alias);
+        let Some(action) = known.filter(|action| action.alias() == provider) else {
+            if exported.enabled {
+                absent.push(match exported.default_action {
+                    true => format!("{} (a default action)", exported.alias),
+                    false => exported.alias.clone(),
+                });
+            }
+            continue;
+        };
+        if !exported.config.is_empty() {
+            report.push(
+                Severity::Unmapped,
+                SUBJECT,
+                format!(
+                    "the configuration of {} is not carried over",
+                    exported.alias
+                ),
+            );
+        }
+        if exported.default_action && !action.can_be_demanded() {
+            report.push(
+                Severity::Unmapped,
+                SUBJECT,
+                format!("{} cannot be a default action here", exported.alias),
+            );
+        }
+        let initial = RealmAction::initial(action);
+        actions.push(RealmAction {
+            action,
+            name: exported.name.clone().unwrap_or(initial.name),
+            enabled: exported.enabled,
+            default_action: exported.default_action && action.can_be_demanded(),
+            priority: exported.priority,
+        });
+    }
+    if !absent.is_empty() {
+        report.push(
+            Severity::Unmapped,
+            SUBJECT,
+            format!("actions this server does not have: {}", absent.join(", ")),
+        );
+    }
+    actions
+}
+
+/// What `user` must do before signing in; what is left out is reported.
+fn required_actions(
+    user: &UserExport,
+    subject: &str,
+    actions: &RealmActions,
+    report: &mut Report,
+) -> Vec<RequiredAction> {
+    let mut demanded = Vec::new();
+    let (mut left_out, mut disabled) = (Vec::new(), Vec::new());
+    for alias in &user.required_actions {
+        match RequiredAction::parse(alias).filter(|action| action.can_be_demanded()) {
+            None => left_out.push(alias.as_str()),
+            Some(action) if demanded.contains(&action) => {}
+            Some(action) => {
+                if !actions.get(action).enabled {
+                    disabled.push(alias.as_str());
+                }
+                demanded.push(action);
+            }
+        }
+    }
+    for (severity, aliases, what) in [
+        (
+            Severity::Unmapped,
+            left_out,
+            "required actions not carried over",
+        ),
+        (
+            Severity::Changed,
+            disabled,
+            "required actions the realm has disabled, asked only if it enables them",
+        ),
+    ] {
+        if !aliases.is_empty() {
+            report.push(severity, subject, format!("{what}: {}", aliases.join(", ")));
+        }
+    }
+    demanded
+}
+
 fn plan_users(
     export: &RealmExport,
     options: &ImportOptions,
     groups: &[PlannedGroup],
     directories: &[PlannedDirectory],
+    actions: &RealmActions,
     report: &mut Report,
 ) -> Vec<PlannedUser> {
     let mut users: Vec<PlannedUser> = Vec::new();
@@ -1860,16 +1984,7 @@ fn plan_users(
                 ),
             );
         }
-        if !user.required_actions.is_empty() {
-            report.push(
-                Severity::Unmapped,
-                subject.clone(),
-                format!(
-                    "required actions not carried over: {}",
-                    user.required_actions.join(", ")
-                ),
-            );
-        }
+        let required_actions = required_actions(user, &subject, actions, report);
         if !user.federated_identities.is_empty() {
             report.push(
                 Severity::Unmapped,
@@ -1994,6 +2109,7 @@ fn plan_users(
             password_hash,
             totp_secret_base32,
             directory: link,
+            required_actions,
         });
     }
     users

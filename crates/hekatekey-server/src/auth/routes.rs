@@ -33,6 +33,7 @@ use hekatekey_identity::password_policy::{
     PasswordPolicyViolation,
 };
 use hekatekey_identity::refresh::FamilyRevocationReason;
+use hekatekey_identity::required_actions::RequiredAction;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules;
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
@@ -46,6 +47,7 @@ use uuid::Uuid;
 
 use super::login_hardening::{self, record_action, ClientContext};
 use super::new_password::{self, Holder};
+use super::required_actions;
 use super::{
     clear_session_cookie, cookie_session_id, format_api_key, is_same_origin, session_cookie,
     CurrentUser, HekatekeyState, Principal, SignupPolicy,
@@ -578,7 +580,7 @@ pub(crate) struct OidcSession {
 /// authentication's time and methods). `remember_me`: the user asked for it;
 /// it counts only where the organization offers it. The session ends as if
 /// it had started at `auth_time`; a sign-in too old for the organization is
-/// refused.
+/// refused, and so is one of a member with required actions to do there.
 pub(crate) async fn start_oidc_session(
     auth: &HekatekeyState,
     user_id: Uuid,
@@ -594,6 +596,7 @@ pub(crate) async fn start_oidc_session(
     let limits = lifetimes
         .session_since(remember_me, auth_time, Utc::now())
         .ok_or_else(sign_in_again)?;
+    required_actions::require_none(auth, org_id, user_id).await?;
     // The address comes from `ClientContext`, which only believes a
     // forwarded-for header when the TCP peer is a trusted proxy — see
     // `super::client_ip`.
@@ -1155,6 +1158,8 @@ pub async fn change_password(
         ));
     }
     crate::ldap::password::set(auth, user.user_id, body.new_password).await?;
+    let done = RequiredAction::UpdatePassword;
+    required_actions::completed(auth, &client, user.org_id, user.user_id, done).await?;
 
     // The password has changed; a failure from here on is a 500 rather than
     // a silent success, because other sessions might still be alive.
@@ -1581,12 +1586,16 @@ pub async fn leave_organization(
     // Signed out when nothing is left, or what is left wants a new sign-in.
     let mut next = None;
     if let Some(first) = remaining.first() {
+        let asked = required_actions::outstanding(auth, first.organization_id, user.user_id);
+        let asked = asked.await?;
         let lifetimes = &auth
             .org_settings(first.organization_id)
             .await?
             .tokens
             .sessions;
-        if require_recent_sign_in(lifetimes, &authentication, remembered).is_ok() {
+        if asked.is_empty()
+            && require_recent_sign_in(lifetimes, &authentication, remembered).is_ok()
+        {
             next = Some(first);
         }
     }
@@ -2030,6 +2039,13 @@ pub async fn accept_invitation(
         }
     };
 
+    // They joined; a session waits for what the organization asks first, and
+    // the one they have stays.
+    let waiting = required_actions::require_none(auth, invitation.org_id, user_id).await;
+    if let Err(first) = waiting {
+        email_proved(auth, user_id).await;
+        return Err(first);
+    }
     if let Some(current) = signed_in {
         let next = crate::saml::logout::Replacement {
             user_id,

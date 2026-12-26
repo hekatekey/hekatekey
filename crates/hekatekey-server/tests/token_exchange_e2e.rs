@@ -69,6 +69,36 @@ async fn user_access_token(world: &World) -> String {
 }
 
 // req: rfc8693-2.1-e, rfc8693-2.1-f, rfc8693-2.1-g, rfc8693-2.1-h, rfc8693-2.2.2-a, rfc8693-2.2.2-b, rfc8693-2.2.2-d, rfc8693-2.1-i
+/// As in Keycloak: a required action is for the next sign-in, and what was
+/// issued before is ended by ending the session.
+#[tokio::test]
+async fn a_required_action_does_not_reach_back_to_a_token_already_issued() {
+    let Some(world) = setup("tx_required_action", json!({})).await else {
+        return;
+    };
+    let token = user_access_token(&world).await;
+    let id = |object: &str, id: &str| {
+        let id = world.owner_me[object][id].as_str().unwrap();
+        uuid::Uuid::parse_str(id).unwrap()
+    };
+    let (org, user) = (id("organization", "organizationId"), id("user", "userId"));
+    let actions = world.app.state.storage().required_actions.clone().unwrap();
+    let profile = [hekatekey_identity::required_actions::RequiredAction::UpdateProfile];
+    let demanded = actions.change_demanded(org, user, &profile, &[]).await;
+    assert_eq!(demanded.unwrap(), profile);
+    let form = [
+        ("subject_token", token.as_str()),
+        ("subject_token_type", ACCESS_TOKEN_TYPE),
+        ("resource", MCP),
+    ];
+    let (status, body) = exchange(&world.app, &form, None, None).await;
+    assert_eq!(status, 200, "{body}");
+    // No new one from the session.
+    let (status, _, _) = session_tokens(&world.app, &world.owner, None, ISSUER).await;
+    assert_eq!(status, 403);
+    world.db.cleanup().await;
+}
+
 #[tokio::test]
 async fn malformed_requests_and_invalid_tokens_are_invalid_request() {
     let Some(world) = setup("tx_errors", json!({})).await else {

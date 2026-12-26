@@ -177,8 +177,12 @@ import never takes an email away.
   (there is no way to add custom claims to tokens yet).
 - Identity providers, custom authentication flows, SMTP
   settings (an export masks the password: write the realm's `smtpServer` with
-  the Admin API, see [Mail](configuration.md#mail-of-an-organization)), user required actions and linked
-  identity-provider accounts.
+  the Admin API, see [Mail](configuration.md#mail-of-an-organization)) and
+  linked identity-provider accounts.
+- Required actions this server does not have, in the realm or on a user, and
+  the `config` of any. The others come with the realm: which are enabled, by
+  default and in what order, and what each new member still has to do. An
+  import again demands nothing of someone who is a member already.
 - Deployment-wide settings, unless `--apply-global-settings`.
 - Keycloak's `defaultSignatureAlgorithm` when set to an algorithm Hekatekey
   does not sign with (such as `RS512` or `ES384`); supported values (`RS256`,

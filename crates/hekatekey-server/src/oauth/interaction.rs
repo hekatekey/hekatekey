@@ -113,6 +113,18 @@ pub struct InteractionState {
     /// `error`), returned to the client as `kc_action_status`.
     #[serde(default)]
     pub kc_action_status: Option<String>,
+    /// The code the user was mailed to prove an address.
+    #[serde(default)]
+    pub email_code: Option<EmailCode>,
+}
+
+/// A mailed code, for the interaction it was asked in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailCode {
+    pub address: String,
+    /// SHA-256 of the code.
+    pub hash: String,
+    pub expires_at: DateTime<Utc>,
 }
 
 /// A loaded interaction.
@@ -166,6 +178,7 @@ pub(crate) async fn create(
         remember_me: false,
         flash: None,
         kc_action_status: None,
+        email_code: None,
     };
     let expires_at = Utc::now() + ttl;
     let document = serde_json::to_value(&interaction_state)

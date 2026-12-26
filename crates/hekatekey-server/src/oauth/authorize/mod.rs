@@ -54,6 +54,7 @@ use hekatekey_identity::oauth_client::{
 use hekatekey_identity::oidc::{
     acr_for, acr_level, verify_id_token_hint, ClaimsRequest, ACR_TWO_FACTOR, OPENID_SCOPES,
 };
+use hekatekey_identity::required_actions::RequiredAction;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -62,9 +63,11 @@ use super::interaction::{self, BrowserSession, Interaction};
 use super::params::Params;
 use super::resources::ClientPolicy;
 use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::required_actions::outstanding;
 use crate::auth::token_routes::{token_config, TokenConfig};
 use crate::auth::HekatekeyState;
 use crate::ui::i18n::Locale;
+use crate::ui::required_action;
 use crate::ApiError;
 
 // ── the validated request ────────────────────────────────────────────────

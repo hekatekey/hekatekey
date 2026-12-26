@@ -385,6 +385,59 @@ async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed()
 }
 
 #[tokio::test]
+async fn required_actions_come_with_the_realm_and_its_new_users() {
+    let Some((pool, db)) = isolated_pool("required_actions").await else {
+        return;
+    };
+    let mut export: serde_json::Value = serde_json::from_slice(FIXTURE).unwrap();
+    for action in export["requiredActions"].as_array_mut().unwrap() {
+        match action["alias"].as_str().unwrap() {
+            "UPDATE_PROFILE" => action["defaultAction"] = true.into(),
+            "VERIFY_EMAIL" => action["enabled"] = false.into(),
+            _ => {}
+        }
+    }
+    let asked = ["UPDATE_PASSWORD", "VERIFY_EMAIL", "of-a-plugin"];
+    for user in export["users"].as_array_mut().unwrap() {
+        if user["username"] == "alice" {
+            user["requiredActions"] = serde_json::json!(asked);
+        }
+    }
+    let export = parse_realm_export(export.to_string().as_bytes()).unwrap();
+    let plan = plan_import(&export, &options(), &mut || "generated-secret".to_string());
+    let told = told(&plan.findings, "user:alice");
+    assert!(told.contains("of-a-plugin") && told.contains("VERIFY_EMAIL"));
+    let run = ImportRun::default();
+    import(&pool, &plan, &administrator_policy(), &run)
+        .await
+        .unwrap();
+    let of_alice = async || -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT action FROM hekatekey_member_required_actions a \
+             JOIN hekatekey_users u USING (user_id) \
+             WHERE u.email ILIKE 'alice%' ORDER BY action",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    // Theirs, and no default action: the realm had them before.
+    assert_eq!(of_alice().await, ["UPDATE_PASSWORD", "VERIFY_EMAIL"]);
+    let realm = "SELECT count(*) FROM hekatekey_realm_required_actions \
+                 WHERE (action = 'UPDATE_PROFILE' AND default_action) \
+                    OR (action = 'VERIFY_EMAIL' AND NOT enabled)";
+    assert_eq!(count(&pool, realm).await, 2);
+    // What a member did since is not asked again.
+    let done = "DELETE FROM hekatekey_member_required_actions";
+    sqlx::query(done).execute(&pool).await.unwrap();
+    import(&pool, &plan, &administrator_policy(), &run)
+        .await
+        .unwrap();
+    assert_eq!(of_alice().await, Vec::<String>::new());
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn re_import_is_idempotent_and_keeps_changed_passwords() {
     let Some((pool, db)) = isolated_pool("rerun").await else {
         return;

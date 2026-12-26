@@ -203,6 +203,12 @@ pub enum AuditEventType {
     ComponentUpdated,
     /// A directory or a mapper was deleted.
     ComponentDeleted,
+    /// A realm changed how it uses a required action.
+    RequiredActionConfigured,
+    /// An administrator demanded actions of a member, or lifted some.
+    RequiredActionsDemanded,
+    /// A member did what the organization demanded.
+    RequiredActionCompleted,
     /// A SAML 2.0 upstream IdP was configured for an organization.
     SamlProviderCreated,
     /// A SAML 2.0 upstream IdP configuration was updated.
@@ -334,7 +340,7 @@ pub enum AuditEventType {
 }
 
 impl AuditEventType {
-    pub const ALL: [AuditEventType; 120] = [
+    pub const ALL: [AuditEventType; 123] = [
         AuditEventType::LoginSucceeded,
         AuditEventType::LoginFailed,
         AuditEventType::LockedOut,
@@ -396,6 +402,9 @@ impl AuditEventType {
         AuditEventType::ComponentCreated,
         AuditEventType::ComponentUpdated,
         AuditEventType::ComponentDeleted,
+        AuditEventType::RequiredActionConfigured,
+        AuditEventType::RequiredActionsDemanded,
+        AuditEventType::RequiredActionCompleted,
         AuditEventType::SamlProviderCreated,
         AuditEventType::SamlProviderUpdated,
         AuditEventType::SamlProviderDeleted,
@@ -520,6 +529,9 @@ impl AuditEventType {
             AuditEventType::ComponentCreated => "component_created",
             AuditEventType::ComponentUpdated => "component_updated",
             AuditEventType::ComponentDeleted => "component_deleted",
+            AuditEventType::RequiredActionConfigured => "required_action_configured",
+            AuditEventType::RequiredActionsDemanded => "required_actions_demanded",
+            AuditEventType::RequiredActionCompleted => "required_action_completed",
             AuditEventType::SamlProviderCreated => "saml_provider_created",
             AuditEventType::SamlProviderUpdated => "saml_provider_updated",
             AuditEventType::SamlProviderDeleted => "saml_provider_deleted",

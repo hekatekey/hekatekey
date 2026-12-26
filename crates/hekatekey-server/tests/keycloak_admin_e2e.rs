@@ -343,10 +343,10 @@ async fn an_operator_manages_a_realm_end_to_end() {
         &app,
         &api,
         &format!("/admin/realms/acme/users/{alice_id}/execute-actions-email"),
-        json!(["VERIFY_EMAIL"]),
+        json!(["idp_link"]),
     )
     .await;
-    assert_eq!(actions.status, 501, "{}", actions.text);
+    assert_eq!(actions.status, 400, "{}", actions.text);
     assert_eq!(
         put(
             &app,

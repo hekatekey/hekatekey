@@ -1,11 +1,15 @@
 //! A Keycloak realm for the end-to-end tests of what its settings do.
 
+use std::sync::Arc;
+
+use hekatekey_identity::mailer::Mailer;
+use hekatekey_identity::seal::RootKey;
 use reqwest::Method;
 use serde_json::{json, Value};
 
 use super::oidc::*;
 use super::scim::{bearer, send, Resp};
-use super::{isolated_pool, spawn, App, TestDb};
+use super::{isolated_pool, spawn_with, App, TestDb};
 
 pub const REDIRECT: &str = "https://app.example.test/callback";
 
@@ -26,11 +30,20 @@ pub async fn world(label: &str) -> Option<World> {
 
 /// [`world`] in a deployment with `settings`.
 pub async fn world_with(label: &str, settings: Value) -> Option<World> {
+    world_mailing(label, settings, None).await
+}
+
+/// [`world_with`] whose mail goes to `mailer`.
+pub async fn world_mailing(
+    label: &str,
+    settings: Value,
+    mailer: Option<Arc<dyn Mailer>>,
+) -> Option<World> {
     let Some((pool, db)) = isolated_pool(label).await else {
         eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
         return None;
     };
-    let app = spawn(&pool, settings).await;
+    let app = spawn_with(&pool, settings, mailer, Some(RootKey::generate())).await;
     Some(world_on(app, pool, db).await)
 }
 

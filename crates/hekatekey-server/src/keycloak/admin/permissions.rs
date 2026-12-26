@@ -100,7 +100,12 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
             either(&[READ_CLIENTS], &[&[ManageClients]])
         }
         // users
-        "/users/profile" | "/users/profile/metadata" => either(
+        "/authentication/required-actions"
+        | "/authentication/required-actions/{alias}"
+        | "/authentication/required-actions/{alias}/raise-priority"
+        | "/authentication/required-actions/{alias}/lower-priority"
+        | "/users/profile"
+        | "/users/profile/metadata" => either(
             &[&[ViewRealm, ManageRealm, QueryUsers, ViewUsers, ManageUsers]],
             &[&[ManageRealm]],
         ),

@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use crate::credential_store::replace_password;
 use crate::member_names;
+use crate::required_action_store::demand_defaults;
 
 pub struct PgScimStore {
     pool: PgPool,
@@ -351,6 +352,9 @@ pub(crate) async fn insert_membership(
     .execute(&mut **tx)
     .await
     .map_err(store_err)?;
+    demand_defaults(tx, org_id, user_id)
+        .await
+        .map_err(store_err)?;
     Ok(())
 }
 

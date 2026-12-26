@@ -374,6 +374,7 @@ pub async fn reset_password(
         }
         return Err(not_set.into());
     }
+    super::required_actions::password_reset(auth, &client, reset.user_id).await?;
     // The password has changed; failing to end the old sessions is a 500,
     // not a silent success, because a stolen session might still be alive.
     auth.tokens

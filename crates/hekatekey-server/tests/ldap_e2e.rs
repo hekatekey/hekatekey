@@ -1299,6 +1299,65 @@ async fn active_directory_makes_a_user_choose_a_new_password() {
         imported["attributes"]["LDAP_ID"],
         json!(["04030201-0605-0807-090a-0b0c0d0e0f10"])
     );
+
+    // The realm asks for one too: once does for both.
+    let user = format!("/users/{}", imported["id"].as_str().unwrap());
+    let demand = async |actions: Value| {
+        let body = json!({ "requiredActions": actions });
+        let done = world.admin(Method::PUT, &user, body).await;
+        assert_eq!(done.status, 204, "{}", done.text);
+    };
+    world.ldap.set(&ana, "pwdLastSet", &["0"]);
+    world.ldap.set(&ana, "userAccountControl", &["8389152"]);
+    demand(json!(["UPDATE_PASSWORD"])).await;
+    let browser = Browser::new(&world.app);
+    let sign_in = async |password: &str| {
+        let (login, _) = world.login_page(&browser).await;
+        browser.login(&login, "ana", password).await
+    };
+    let form = sign_in("a brand new password").await.page();
+    assert!(form.has("input[name=password-new]"), "{}", form.body);
+    let fields = [
+        ("password-new", "the third password"),
+        ("password-confirm", "the third password"),
+    ];
+    let landing = browser.submit(&form, &fields, None).await;
+    let landing = match landing {
+        Landing::Page(consent) => browser.approve(&consent).await,
+        landing => landing,
+    };
+    assert!(landing.param("code").is_some());
+    let now = world.user("ana").await.unwrap();
+    assert_eq!(now["requiredActions"], json!([]));
+
+    // The realm alone, of someone signed in some time ago: only after the
+    // password itself.
+    demand(json!(["UPDATE_PASSWORD"])).await;
+    let earlier = "UPDATE hekatekey_sessions SET auth_time = auth_time - interval '1 hour'";
+    sqlx::query(earlier).execute(&world.pool).await.unwrap();
+    let (page, _) = world.login_page(&browser).await;
+    assert!(page.has("input[name=password]"), "{}", page.body);
+    let form = browser.login(&page, "ana", "the third password").await;
+    let form = form.page();
+    assert!(form.has("input[name=password-new]"), "{}", form.body);
+    let fields = [
+        ("password-new", "the fourth password"),
+        ("password-confirm", "the fourth password"),
+    ];
+    let landing = browser.submit(&form, &fields, None).await;
+    assert!(landing.param("code").is_some());
+    assert_eq!(kept("userPassword"), ["the fourth password"]);
+    let now = world.user("ana").await.unwrap();
+    assert_eq!(now["requiredActions"], json!([]));
+
+    // Nobody is asked for what the directory would refuse.
+    let path = format!("/components/{directory}");
+    let read_only = world.settings(&settings("READ_ONLY"));
+    let changed = world.admin(Method::PUT, &path, read_only).await;
+    assert_eq!(changed.status, 204, "{}", changed.text);
+    let body = json!({ "requiredActions": ["UPDATE_PASSWORD"] });
+    let refused = world.admin(Method::PUT, &user, body).await;
+    assert_eq!(refused.status, 400, "{}", refused.text);
     world.done().await;
 }
 
