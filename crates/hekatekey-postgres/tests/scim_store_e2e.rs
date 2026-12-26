@@ -1,20 +1,14 @@
-//! Real-Postgres tests for `PgScimStore`: the revision guard on
-//! read-modify-write, organization scoping, owner protection inside the
-//! transaction, account linking and deletion, and rows following the
-//! membership. Isolated scratch database per test; skipped when
-//! `HEKATEKEY_TEST_DATABASE_URL` isn't set.
+//! What the shared contract cannot ask about `PgScimStore`, because it is
+//! about its tables. The behavior is in `contract_e2e.rs`. Isolated scratch
+//! database per test; skipped when `HEKATEKEY_TEST_DATABASE_URL` isn't set.
 
 use std::str::FromStr;
 
 use hekatekey_identity::org_store::OrganizationStore;
-use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::scim::precis::user_name_key;
-use hekatekey_identity::scim::store::{
-    GroupWrite, ScimStore, ScimStoreError, ScimTokenStore, UserWrite,
-};
-use hekatekey_identity::scim::token::{hash_scim_token, NewScimToken};
+use hekatekey_identity::scim::store::{ScimStore, UserWrite};
 use hekatekey_postgres::{PgOrganizationStore, PgScimStore};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Map};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use uuid::Uuid;
@@ -85,247 +79,27 @@ fn write(user_name: &str, email: &str) -> UserWrite {
 }
 
 #[tokio::test]
-async fn writes_check_the_revision_and_stay_in_their_organization() {
-    let Some((pool, db)) = isolated_pool("revision").await else {
+async fn removing_a_membership_deletes_its_scim_rows() {
+    let Some((pool, db)) = isolated_pool("rows").await else {
         eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
         return;
     };
     let orgs = PgOrganizationStore::new(pool.clone());
     let store = PgScimStore::new(pool.clone());
     let acme = orgs.create_organization("Acme").await.unwrap();
-    let other = orgs.create_organization("Other").await.unwrap();
-
     let created = store
         .create_user(acme.org_id, &write("ann", "ann@example.com"))
         .await
         .unwrap();
-    assert!(created.account_created);
-    let record = store
-        .get_user(acme.org_id, "default", created.user_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(record.revision, 1);
-    assert_eq!(record.role, Role::Member);
-    assert_eq!(record.status, MemberStatus::Active);
-
-    let mut next = write("ann", "ann@example.com");
-    next.document
-        .insert("title".into(), Value::String("Guide".into()));
-    store
-        .update_user(acme.org_id, created.user_id, 1, &next)
-        .await
-        .unwrap();
-    // A writer that read revision 1 lost the race.
-    let stale = store
-        .update_user(acme.org_id, created.user_id, 1, &next)
-        .await;
-    assert!(
-        matches!(stale, Err(ScimStoreError::RevisionMismatch)),
-        "{stale:?}"
-    );
-
-    // Another organization neither sees nor touches the user.
-    assert!(store
-        .get_user(other.org_id, "default", created.user_id)
-        .await
-        .unwrap()
-        .is_none());
-    let foreign = store
-        .update_user(other.org_id, created.user_id, 2, &next)
-        .await;
-    assert!(
-        matches!(foreign, Err(ScimStoreError::NotFound)),
-        "{foreign:?}"
-    );
-    let foreign = store.delete_user(other.org_id, created.user_id).await;
-    assert!(
-        matches!(foreign, Err(ScimStoreError::NotFound)),
-        "{foreign:?}"
-    );
-    assert!(store
-        .list_users(other.org_id, "default")
-        .await
-        .unwrap()
-        .is_empty());
-
-    // Groups too.
-    let group = store
-        .create_group(
-            acme.org_id,
-            &GroupWrite {
-                display_name: "Guides".into(),
-                members: vec![created.user_id],
-                domain: "default".into(),
-                external_id: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(store
-        .get_group(other.org_id, "default", group)
-        .await
-        .unwrap()
-        .is_none());
-    let foreign = store
-        .create_group(
-            other.org_id,
-            &GroupWrite {
-                display_name: "Stolen".into(),
-                members: vec![created.user_id],
-                domain: "default".into(),
-                external_id: None,
-            },
-        )
-        .await;
-    assert!(
-        matches!(foreign, Err(ScimStoreError::InvalidValue(_))),
-        "{foreign:?}"
-    );
-
-    // Removing the membership another way takes the SCIM rows with it.
+    let rows = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM hekatekey_scim_users WHERE user_id = $1")
+            .bind(created.user_id)
+            .fetch_one(&pool)
+    };
+    assert_eq!(rows().await.unwrap(), 1);
     orgs.remove_member(acme.org_id, created.user_id)
         .await
         .unwrap();
-    assert!(store
-        .get_user(acme.org_id, "default", created.user_id)
-        .await
-        .unwrap()
-        .is_none());
-    let rows: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM hekatekey_scim_users WHERE user_id = $1")
-            .bind(created.user_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(rows, 0);
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn owners_are_protected_and_linked_accounts_survive_deletion() {
-    let Some((pool, db)) = isolated_pool("owners").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
-        return;
-    };
-    let orgs = PgOrganizationStore::new(pool.clone());
-    let store = PgScimStore::new(pool.clone());
-    let acme = orgs.create_organization("Acme").await.unwrap();
-    let owner = orgs
-        .upsert_user(Uuid::now_v7(), "owner@example.com", None)
-        .await
-        .unwrap();
-    orgs.add_member(
-        acme.org_id,
-        owner.user_id,
-        Role::Owner,
-        MemberStatus::Active,
-    )
-    .await
-    .unwrap();
-
-    // Linking the owner keeps them owner; demoting or deactivating is refused.
-    let linked = store
-        .create_user(acme.org_id, &write("boss", "OWNER@example.com"))
-        .await
-        .unwrap();
-    assert_eq!(linked.user_id, owner.user_id);
-    assert!(!linked.account_created);
-    let mut demote = write("boss", "owner@example.com");
-    demote.role = Some(Role::Member);
-    assert!(matches!(
-        store
-            .update_user(acme.org_id, owner.user_id, 1, &demote)
-            .await,
-        Err(ScimStoreError::Forbidden(_))
-    ));
-    let mut deactivate = write("boss", "owner@example.com");
-    deactivate.active = Some(false);
-    assert!(matches!(
-        store
-            .update_user(acme.org_id, owner.user_id, 1, &deactivate)
-            .await,
-        Err(ScimStoreError::Forbidden(_))
-    ));
-    assert!(matches!(
-        store.delete_user(acme.org_id, owner.user_id).await,
-        Err(ScimStoreError::Forbidden(_))
-    ));
-    let mut promote = write("cat", "cat@example.com");
-    promote.role = Some(Role::Owner);
-    assert!(matches!(
-        store.create_user(acme.org_id, &promote).await,
-        Err(ScimStoreError::Forbidden(_))
-    ));
-
-    // A linked account is never deleted with its membership.
-    let other = orgs.create_organization("Other").await.unwrap();
-    let linked_elsewhere = store
-        .create_user(other.org_id, &write("o", "owner@example.com"))
-        .await
-        .unwrap();
-    assert!(!linked_elsewhere.account_created);
-    let deleted = store
-        .delete_user(other.org_id, owner.user_id)
-        .await
-        .unwrap();
-    assert!(!deleted.account_deleted);
-    assert!(orgs.get_user(owner.user_id).await.is_ok());
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn tokens_are_found_by_hash_and_revoked_per_organization() {
-    let Some((pool, db)) = isolated_pool("tokens").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
-        return;
-    };
-    let orgs = PgOrganizationStore::new(pool.clone());
-    let store = PgScimStore::new(pool.clone());
-    let acme = orgs.create_organization("Acme").await.unwrap();
-    let other = orgs.create_organization("Other").await.unwrap();
-    let token = store
-        .create_token(&NewScimToken {
-            org_id: acme.org_id,
-            name: "entra".into(),
-            provisioning_domain: "entra".into(),
-            read_only: false,
-            created_by: None,
-            expires_at: chrono::Utc::now() + chrono::Duration::days(1),
-            token_hash: hash_scim_token("wsscim_x"),
-        })
-        .await
-        .unwrap();
-    let found = store
-        .find_token(&hash_scim_token("wsscim_x"))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(found.token_id, token.token_id);
-    assert!(store
-        .find_token(&hash_scim_token("wsscim_y"))
-        .await
-        .unwrap()
-        .is_none());
-    // Another organization cannot revoke it.
-    assert!(!store
-        .revoke_token(other.org_id, token.token_id)
-        .await
-        .unwrap());
-    assert!(store
-        .revoke_token(acme.org_id, token.token_id)
-        .await
-        .unwrap());
-    assert!(!store
-        .revoke_token(acme.org_id, token.token_id)
-        .await
-        .unwrap());
-    let found = store
-        .find_token(&hash_scim_token("wsscim_x"))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(found.revoked_at.is_some());
-    store.touch_token(token.token_id).await.unwrap();
+    assert_eq!(rows().await.unwrap(), 0);
     db.cleanup().await;
 }

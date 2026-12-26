@@ -14,7 +14,7 @@ use hekatekey_identity::scim::schema::ResourceKind;
 use hekatekey_identity::scim::{ScimError, ScimType};
 use serde_json::Value;
 
-use super::service::{all_groups, all_users, Ctx};
+use super::service::{groups_for, users_for, Ctx};
 
 fn names_password(path: &AttrPath) -> bool {
     path.attr.eq_ignore_ascii_case("password")
@@ -40,8 +40,8 @@ pub(crate) async fn run(
     let mut resources: Vec<(ResourceKind, Value)> = Vec::new();
     for kind in kinds {
         let rendered = match kind {
-            ResourceKind::User => all_users(ctx).await?,
-            ResourceKind::Group => all_groups(ctx).await?,
+            ResourceKind::User => users_for(ctx, query.filter.as_ref()).await?,
+            ResourceKind::Group => groups_for(ctx, query.filter.as_ref()).await?,
         };
         resources.extend(rendered.into_iter().map(|resource| (*kind, resource)));
     }

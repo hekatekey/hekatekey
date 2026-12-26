@@ -87,5 +87,8 @@ pub fn stores(table: &Table) -> Stores {
         jwt_replay: Arc::new(DynamoJwtReplayStore::new(table())),
         federated_identities: Arc::new(DynamoFederatedIdentityStore::new(table())),
         subject_salt: Arc::new(DynamoSubjectSaltStore::new(table())),
+        scim: Arc::new(DynamoScimStore::new(table())),
+        ssf: Arc::new(DynamoSsfStore::new(table())),
+        security_events: Arc::new(DynamoSecurityEventSink::new(table())),
     }
 }

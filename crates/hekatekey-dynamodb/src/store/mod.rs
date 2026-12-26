@@ -26,13 +26,13 @@ macro_rules! store {
     };
 }
 
-mod admin;
-mod agent;
+pub(crate) mod admin;
+pub(crate) mod agent;
 mod audit;
 pub(crate) mod authorization;
 pub(crate) mod client;
-mod credential;
-mod federation;
+pub(crate) mod credential;
+pub(crate) mod federation;
 mod grant;
 pub(crate) mod group;
 pub(crate) mod invitation;
@@ -40,16 +40,18 @@ mod lockout;
 pub(crate) mod mfa;
 mod mfa_challenge;
 pub(crate) mod oauth_client;
-mod org;
+pub(crate) mod org;
 mod par;
-mod password_reset;
+pub(crate) mod password_reset;
 mod provision;
 mod rate_limit;
 pub(crate) mod refresh;
 pub(crate) mod registration;
 mod replay;
+pub(crate) mod scim;
 pub(crate) mod session;
 mod signing_key;
+pub(crate) mod ssf;
 mod token_binding;
 
 pub use admin::DynamoAdminStore;
@@ -74,8 +76,10 @@ pub use rate_limit::DynamoRateLimitStore;
 pub use refresh::DynamoRefreshTokenStore;
 pub use registration::DynamoInitialAccessTokenStore;
 pub use replay::DynamoJwtReplayStore;
+pub use scim::DynamoScimStore;
 pub use session::DynamoSessionStore;
 pub use signing_key::DynamoSigningKeyStore;
+pub use ssf::{DynamoSecurityEventSink, DynamoSsfStore};
 pub use token_binding::DynamoTokenBindingStore;
 
 /// How many times a read-decide-write is tried when others keep changing
@@ -169,6 +173,21 @@ pub(crate) async fn in_live_org(table: &Table, item: Option<Item>) -> Result<Opt
         Some(org_id) if !org_is_live(table, org_id).await? => Ok(None),
         _ => Ok(Some(item)),
     }
+}
+
+/// [`in_live_org`], and unless the user it names is gone.
+pub(crate) async fn in_live_account(
+    table: &Table,
+    item: Option<Item>,
+) -> Result<Option<Item>, Error> {
+    let Some(user_id) = (match &item {
+        Some(item) => item.opt_uuid("user_id")?,
+        None => return Ok(None),
+    }) else {
+        return in_live_org(table, item).await;
+    };
+    let (item, user) = tokio::try_join!(in_live_org(table, item), table.get(user_key(user_id)))?;
+    Ok(user.and(item))
 }
 
 /// An error when the organization or the user does not exist. For items that

@@ -347,9 +347,9 @@ async fn deleting_a_group_takes_its_whole_subtree_and_only_that() {
     finish(&table).await;
 
     let keys = all_keys(&table).await;
-    let leftovers = ["GM#", "UG#", "META"];
+    let leftovers = ["GM#", "GROUP#", "META"];
     assert!(!keys.iter().any(|(pk, sk)| sk.starts_with(leftovers[0])
-        || sk.starts_with(leftovers[1])
+        || (pk.starts_with("USER#") && sk.starts_with(leftovers[1]))
         || (pk.starts_with("WORK#") && sk == leftovers[2])));
     drop_table(table).await;
 }

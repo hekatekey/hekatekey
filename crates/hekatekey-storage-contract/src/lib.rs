@@ -21,12 +21,14 @@ use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::par::PushedRequestStore;
 use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::rate_limit::RateLimitStore;
+use hekatekey_identity::security_event::SecurityEventSink;
 use hekatekey_identity::session::SessionStore;
 use hekatekey_identity::signing_key::SigningKeyStore;
+use hekatekey_identity::ssf::store::SsfStore;
 use hekatekey_identity::storage::{
     AdminStorage, AuthorizationStorage, FederatedIdentityStore, InitialAccessTokenStore,
     JwtReplayStore, MfaChallengeStorage, OAuthClientStorage, Provisioner, RefreshTokenStorage,
-    Storage, SubjectSaltStore, TokenBindingStore,
+    ScimStorage, Storage, SubjectSaltStore, TokenBindingStore,
 };
 
 pub mod administration;
@@ -36,6 +38,8 @@ pub mod identity;
 pub mod login_hardening;
 pub mod password_reset;
 pub mod provision;
+pub mod scim;
+pub mod ssf;
 pub mod tokens;
 
 /// The stores the scenarios use, all of one backend.
@@ -68,6 +72,9 @@ pub struct Stores {
     pub jwt_replay: Arc<dyn JwtReplayStore>,
     pub federated_identities: Arc<dyn FederatedIdentityStore>,
     pub subject_salt: Arc<dyn SubjectSaltStore>,
+    pub scim: Arc<dyn ScimStorage>,
+    pub ssf: Arc<dyn SsfStore>,
+    pub security_events: Arc<dyn SecurityEventSink>,
 }
 
 impl From<Storage> for Stores {
@@ -100,6 +107,9 @@ impl From<Storage> for Stores {
             jwt_replay: s.jwt_replay,
             federated_identities: s.federated_identities,
             subject_salt: s.subject_salt,
+            scim: s.scim,
+            ssf: s.ssf,
+            security_events: s.security_events,
         }
     }
 }
@@ -176,6 +186,24 @@ macro_rules! identity_contract {
             tokens::a_family_is_bound_to_one_key_and_certificate,
             tokens::revoking_a_token_revokes_all_exchanged_from_it,
             tokens::signing_keys_rotate_and_retire,
+            scim::writes_check_the_revision_and_stay_in_their_organization,
+            scim::owners_are_protected_and_linked_accounts_survive_deletion,
+            scim::tokens_are_found_by_hash_and_revoked_per_organization,
+            scim::user_names_are_unique_in_their_organization,
+            scim::an_organization_manages_only_the_accounts_it_made,
+            scim::deleting_a_provisioned_user_deletes_the_account,
+            scim::groups_are_replaced_whole_and_guarded,
+            scim::concurrent_scim_writes_do_not_overwrite_each_other,
+            scim::scim_tokens_are_listed_and_go_with_their_organization,
+            scim::finding_users_and_groups_agrees_with_listing_them,
+            ssf::events_fan_out_once_to_their_organizations_streams_only,
+            ssf::polling_acknowledges_records_errors_and_pages,
+            ssf::paused_streams_hold_disabled_streams_drop_and_announcements_still_go_out,
+            ssf::push_heads_are_leased_in_order_and_retried,
+            ssf::streams_are_limited_per_receiver_and_subjects_upsert,
+            ssf::set_keys_bootstrap_once_and_rotate,
+            ssf::concurrent_workers_deliver_once,
+            ssf::streams_go_with_their_organization,
         }
     };
 }

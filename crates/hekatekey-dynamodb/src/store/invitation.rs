@@ -5,7 +5,7 @@ use hekatekey_identity::invitation::{Invitation, InvitationStore};
 use hekatekey_identity::role::{normalize_role, Role};
 use uuid::Uuid;
 
-use super::{live, now, org_key, org_pk, query_org, user_key};
+use super::{get_array, live, now, org_key, org_pk, query_org, user_key, user_pk};
 use crate::item::Item;
 use crate::key::Key;
 use crate::table::Table;
@@ -18,6 +18,13 @@ store! {
 
 fn invitation_key(invitation_id: Uuid) -> Key {
     Key::meta(format!("INVITE#{invitation_id}"))
+}
+/// Among the inviter's items: deleting an account deletes its invitations.
+fn inviter_key(invited_by: Uuid, invitation_id: Uuid) -> Key {
+    Key::new(user_pk(invited_by), format!("INVITED#{invitation_id}"))
+}
+fn org_invitation_key(org_id: Uuid, invitation_id: Uuid) -> Key {
+    Key::new(org_pk(org_id), format!("INVITE#{invitation_id}"))
 }
 fn token_key(token_hash: &str) -> Key {
     Key::meta(format!("INVITETOKEN#{token_hash}"))
@@ -49,12 +56,16 @@ pub(crate) fn accept(invitation_id: Uuid) -> (Key, Expr, Expr) {
     )
 }
 
-/// The keys invitations have outside their organization's partition.
+/// Every key of these invitations.
 pub(crate) async fn keys(table: &Table, invitations: &[Uuid]) -> Result<Vec<Key>, Error> {
     let own: Vec<Key> = invitations.iter().map(|id| invitation_key(*id)).collect();
-    let mut keys = Vec::with_capacity(own.len() * 2);
+    let mut keys = Vec::with_capacity(own.len() * 4);
     for item in table.get_many(&own).await?.into_iter().flatten() {
+        let invitation = invitation_from(&item)?;
+        let id = invitation.invitation_id;
         keys.push(token_key(item.str("token_hash")?));
+        keys.push(org_invitation_key(invitation.org_id, id));
+        keys.push(inviter_key(invitation.invited_by, id));
         keys.push(item.key()?);
     }
     Ok(keys)
@@ -89,7 +100,8 @@ impl InvitationStore for DynamoInvitationStore {
         tx.put(&self.table, item, Some(Expr::absent()));
         for key in [
             token_key(token_hash),
-            Key::new(org_pk(org_id), format!("INVITE#{invitation_id}")),
+            org_invitation_key(org_id, invitation_id),
+            inviter_key(invited_by, invitation_id),
         ] {
             let pointer = Item::new(key, "invitation_pointer").with("invitation_id", invitation_id);
             tx.put(&self.table, pointer, Some(Expr::absent()));
@@ -105,8 +117,12 @@ impl InvitationStore for DynamoInvitationStore {
         let pointer = self.table.get(token_key(token_hash)).await?;
         let key = invitation_key(pointer.ok_or_else(none)?.uuid("invitation_id")?);
         let invitation = invitation_from(&self.table.get(key).await?.ok_or_else(none)?)?;
-        let org = self.table.get(org_key(invitation.org_id)).await?;
-        live(org)?.map(|_| invitation).ok_or_else(none)
+        let keys = [org_key(invitation.org_id), user_key(invitation.invited_by)];
+        let [org, inviter] = get_array(&self.table, keys).await?;
+        live(org)?
+            .and(inviter)
+            .map(|_| invitation)
+            .ok_or_else(none)
     }
 
     async fn list_open_invitations(&self, org_id: Uuid) -> Result<Vec<Invitation>, Error> {
@@ -122,6 +138,9 @@ impl InvitationStore for DynamoInvitationStore {
                 open.push(invitation);
             }
         }
+        let inviters: Vec<Key> = open.iter().map(|i| user_key(i.invited_by)).collect();
+        let mut inviters = self.table.get_many(&inviters).await?.into_iter();
+        open.retain(|_| inviters.next().flatten().is_some());
         open.sort_by_key(|i| (i.created_at, i.invitation_id));
         Ok(open)
     }

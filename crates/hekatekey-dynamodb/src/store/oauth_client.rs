@@ -11,7 +11,7 @@ use hekatekey_identity::signing_key::SealedPrivateKey;
 use hekatekey_identity::storage::OAuthClientStorage;
 use uuid::Uuid;
 
-use super::agent::agent_key;
+use super::agent::{agent_key, sponsor_key};
 use super::signing_key::{sealed_from, with_sealed};
 use super::{
     from_json, get_array, in_live_org, lost_race, now, org_key, org_pk, query_org, time_key,
@@ -124,7 +124,19 @@ pub(crate) async fn delete_client(
                 return Ok(false);
             }
         }
+        let agent_item = match &agent {
+            Some(pointer) => {
+                let (org, id) = (pointer.uuid("org_id")?, pointer.uuid("agent_id")?);
+                table.get(agent_key(org, id)).await?
+            }
+            None => None,
+        };
         let mut tx = Tx::new();
+        if let Some(agent) = &agent_item {
+            // Neither ever changes.
+            let (sponsor, id) = (agent.uuid("sponsor_user_id")?, agent.uuid("agent_id")?);
+            tx.delete(table, sponsor_key(sponsor, id), None);
+        }
         // Whatever else is deleted here was read before; if it changed since,
         // one of these conditions fails.
         let token = client.opt_str("registration_token_hash")?;

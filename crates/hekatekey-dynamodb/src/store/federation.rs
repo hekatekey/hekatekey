@@ -5,7 +5,7 @@ use hekatekey_identity::storage::{FederatedIdentityStore, SubjectSaltStore};
 use uuid::Uuid;
 
 use super::org::{membership_from, user_by_email};
-use super::{get_array, live, member_key, org_key, org_pk, put_once, user_key};
+use super::{get_array, live, member_key, org_key, org_pk, put_once, user_key, user_pk};
 use crate::item::Item;
 use crate::key::{hashed, Key};
 use crate::tx::{Expr, Tx};
@@ -16,8 +16,17 @@ store! {
 }
 
 fn link_key(org_id: Uuid, issuer: &str, subject: &str) -> Key {
-    let subject = hashed(&[issuer, subject]);
-    Key::new(org_pk(org_id), format!("FEDERATED#{subject}"))
+    link_hash_key(org_id, &hashed(&[issuer, subject]))
+}
+pub(crate) fn link_hash_key(org_id: Uuid, subject_hash: &str) -> Key {
+    Key::new(org_pk(org_id), format!("FEDERATED#{subject_hash}"))
+}
+/// Among the user's items: deleting an account deletes its links.
+pub(crate) fn linked_key(user_id: Uuid, org_id: Uuid, subject_hash: &str) -> Key {
+    Key::new(
+        user_pk(user_id),
+        format!("FEDERATED#{org_id}#{subject_hash}"),
+    )
 }
 
 #[async_trait]
@@ -25,10 +34,12 @@ impl FederatedIdentityStore for DynamoFederatedIdentityStore {
     async fn find(&self, org_id: Uuid, issuer: &str, subject: &str) -> Result<Option<Uuid>, Error> {
         let keys = [link_key(org_id, issuer, subject), org_key(org_id)];
         let [link, org] = get_array(&self.table, keys).await?;
-        match (link, live(org)?) {
-            (Some(link), Some(_)) => link.uuid("user_id").map(Some),
-            _ => Ok(None),
-        }
+        let (Some(link), Some(_)) = (link, live(org)?) else {
+            return Ok(None);
+        };
+        let user_id = link.uuid("user_id")?;
+        let user = self.table.get(user_key(user_id)).await?;
+        Ok(user.map(|_| user_id))
     }
 
     async fn link(
@@ -42,7 +53,15 @@ impl FederatedIdentityStore for DynamoFederatedIdentityStore {
             .with("issuer", issuer)
             .with("subject", subject)
             .with("user_id", user_id);
+        let hash = hashed(&[issuer, subject]);
+        let linked = Item::new(
+            linked_key(user_id, org_id, &hash),
+            "user_federated_identity",
+        )
+        .with("org_id", org_id)
+        .with("subject_hash", hash);
         let mut tx = Tx::new();
+        tx.put(&self.table, linked, None);
         let put = tx.put(&self.table, item, Some(Expr::absent()));
         tx.check(&self.table, org_key(org_id), Expr::live());
         tx.check(&self.table, user_key(user_id), Expr::exists());

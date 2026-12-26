@@ -16,7 +16,7 @@ use hekatekey_identity::device::{
 use uuid::Uuid;
 
 use super::{
-    change_once, from_json, in_live_org, live, lost_race, now, opt_from_json, org_key,
+    change_once, from_json, in_live_account, live, lost_race, now, opt_from_json, org_key,
     require_account, time_key, to_json, user_pk, MAX_RACES,
 };
 use crate::item::Item;
@@ -39,7 +39,7 @@ async fn poll(
     now: DateTime<Utc>,
 ) -> Result<Option<(Item, PollDecision)>, Error> {
     for attempt in 0..MAX_RACES {
-        let Some(item) = in_live_org(table, table.get(key.clone()).await?).await? else {
+        let Some(item) = in_live_account(table, table.get(key.clone()).await?).await? else {
             return Ok(None);
         };
         let last = item.opt_time("last_polled_at")?;
@@ -75,7 +75,7 @@ async fn decide(
     now: DateTime<Utc>,
     even_expired: bool,
 ) -> Result<bool, Error> {
-    if in_live_org(table, table.get(key.clone()).await?)
+    if in_live_account(table, table.get(key.clone()).await?)
         .await?
         .is_none()
     {
@@ -108,7 +108,7 @@ async fn consume(
 ) -> Result<Option<ApprovedGrant>, Error> {
     // An approved grant does not change, so what is read here is what the
     // condition below finds.
-    let Some(item) = in_live_org(table, table.get(key.clone()).await?).await? else {
+    let Some(item) = in_live_account(table, table.get(key.clone()).await?).await? else {
         return Ok(None);
     };
     if item.str("grant_status")? != "approved" || item.time("expires_at")? <= now {
@@ -208,7 +208,7 @@ impl DeviceAuthorizationStore for DynamoDeviceAuthorizationStore {
 
     async fn get(&self, device_code_hash: &str) -> Result<Option<DeviceAuthorization>, Error> {
         let item = self.table.get(device_key(device_code_hash)).await?;
-        let item = in_live_org(&self.table, item).await?;
+        let item = in_live_account(&self.table, item).await?;
         item.as_ref().map(device_from).transpose()
     }
 
@@ -355,7 +355,7 @@ impl BackchannelStore for DynamoBackchannelStore {
 
     async fn get(&self, auth_req_id_hash: &str) -> Result<Option<BackchannelRequest>, Error> {
         let item = self.table.get(ciba_key(auth_req_id_hash)).await?;
-        let item = in_live_org(&self.table, item).await?;
+        let item = in_live_account(&self.table, item).await?;
         item.as_ref().map(backchannel_from).transpose()
     }
 
@@ -366,7 +366,7 @@ impl BackchannelStore for DynamoBackchannelStore {
         let Some(key) = self.key_of_approval(approval_id).await? else {
             return Ok(None);
         };
-        let item = in_live_org(&self.table, self.table.get(key).await?).await?;
+        let item = in_live_account(&self.table, self.table.get(key).await?).await?;
         item.as_ref().map(backchannel_from).transpose()
     }
 

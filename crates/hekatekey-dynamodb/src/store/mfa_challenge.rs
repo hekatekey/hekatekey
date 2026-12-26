@@ -7,7 +7,7 @@ use hekatekey_identity::mfa_challenge::{
 use hekatekey_identity::storage::MfaChallengeStorage;
 use uuid::Uuid;
 
-use super::now;
+use super::{in_live_account, now};
 use crate::item::Item;
 use crate::key::Key;
 use crate::tx::{Expr, Tx};
@@ -80,7 +80,8 @@ impl MfaChallengeStore for DynamoMfaChallengeStore {
             return Ok(None);
         };
         let key = challenge_key(pointer.uuid("challenge_id")?);
-        let Some(item) = self.table.get(key).await? else {
+        let item = self.table.get(key).await?;
+        let Some(item) = in_live_account(&self.table, item).await? else {
             return Ok(None);
         };
         let challenge = challenge_from(&item)?;

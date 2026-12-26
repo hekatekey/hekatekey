@@ -7,7 +7,9 @@
 use std::collections::HashMap;
 
 use aws_sdk_dynamodb::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
-use aws_sdk_dynamodb::types::{AttributeValue, DeleteRequest, KeysAndAttributes, WriteRequest};
+use aws_sdk_dynamodb::types::{
+    AttributeValue, DeleteRequest, KeysAndAttributes, PutRequest, WriteRequest,
+};
 use aws_sdk_dynamodb::Client;
 use hekatekey_core::Error;
 
@@ -313,19 +315,32 @@ impl Table {
         let mut keys = keys.to_vec();
         keys.sort_by(|a, b| (&a.pk, &a.sk).cmp(&(&b.pk, &b.sk)));
         keys.dedup();
-        for chunk in keys.chunks(BATCH_WRITE) {
-            let deletes = chunk
-                .iter()
-                .cloned()
-                .map(|key| {
-                    let delete = DeleteRequest::builder()
-                        .set_key(Some(key_attributes(key)))
-                        .build()
-                        .expect("key is set");
-                    WriteRequest::builder().delete_request(delete).build()
-                })
-                .collect();
-            let mut pending = Some(HashMap::from([(self.name.clone(), deletes)]));
+        let deletes = keys.into_iter().map(|key| {
+            let delete = DeleteRequest::builder()
+                .set_key(Some(key_attributes(key)))
+                .build()
+                .expect("key is set");
+            WriteRequest::builder().delete_request(delete).build()
+        });
+        self.write_many(deletes.collect()).await
+    }
+
+    /// Put `items`, whose keys all differ, in batches that are not atomic
+    /// together, replacing what is there.
+    pub async fn put_many(&self, items: Vec<Item>) -> Result<(), Error> {
+        let puts = items.into_iter().map(|item| {
+            let put = PutRequest::builder()
+                .set_item(Some(item.into_attributes()))
+                .build()
+                .expect("item is set");
+            WriteRequest::builder().put_request(put).build()
+        });
+        self.write_many(puts.collect()).await
+    }
+
+    async fn write_many(&self, writes: Vec<WriteRequest>) -> Result<(), Error> {
+        for chunk in writes.chunks(BATCH_WRITE) {
+            let mut pending = Some(HashMap::from([(self.name.clone(), chunk.to_vec())]));
             let mut attempt = 0;
             while let Some(request) = pending.take() {
                 let output = self

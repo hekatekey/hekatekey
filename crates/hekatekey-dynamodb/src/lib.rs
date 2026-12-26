@@ -2,7 +2,7 @@
 //! each guarantee holds, is in `docs/dynamodb-design.md`.
 //!
 //! This crate is being built (#48): so far it has the foundation every store
-//! uses, and the identity stores ([`store`]).
+//! uses, and the stores ([`store`]) but those only the server needs.
 //!
 //! - [`key`]: how keys are spelled, and hashing of outside strings.
 //! - [`item`]: reading and writing an item's attributes.

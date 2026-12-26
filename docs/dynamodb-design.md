@@ -1,7 +1,8 @@
 # DynamoDB storage backend: design
 
-Status: accepted; steps 1 to 3 of section 13 are done ([#48](https://github.com/hekatekey/hekatekey/issues/48)).
-The other stores, the command line and `work` are not implemented yet.
+Status: accepted; steps 1 to 5 of section 13 are done ([#48](https://github.com/hekatekey/hekatekey/issues/48)).
+The stores only the server uses, the command line and `work` are not
+implemented yet.
 
 An optional `hekatekey-dynamodb` crate stores everything `hekatekey-postgres`
 stores in one Amazon DynamoDB table, so a deployment on AWS Lambda has no
@@ -98,8 +99,9 @@ as not found.
 | Organization | `ORG#<org>` | `META` |
 | Membership (role, status, suspension) | `ORG#<org>` | `MEMBER#<user>` |
 | Activity (last sign-in, last seen, session epoch) | `ORG#<org>` | `ACTIVITY#<user>` |
-| Group | `ORG#<org>` | `GROUP#<group>` |
-| Group member / its reverse | `ORG#<org>` | `GM#<group>#<user>` / `UG#<user>#<group>` |
+| Group, with its SCIM revision and external ids | `ORG#<org>` | `GROUP#<group>` |
+| Group member | `ORG#<org>` | `GM#<group>#<members_rev>#<user>` |
+| A group a user may be in: only the member item decides | `USER#<user>` | `GROUP#<org>#<group>` |
 | Invitation (+ pointer by token hash, + `ORG#` pointer) | `INVITE#<id>` | `META` |
 | User profile and disabled flag | `USER#<user>` | `META` |
 | Password hash | `USER#<user>` | `CREDENTIAL` |
@@ -111,6 +113,7 @@ as not found.
 | The newest password reset, the only one that can be pending | `USER#<user>` | `LATESTRESET` |
 | Consent (+ `ORG#` pointer) | `USER#<user>` | `CONSENT#<org>#<h(client)>` |
 | Federated identity | `ORG#<org>` | `FEDERATED#<h(issuer, subject)>` |
+| What is deleted with an account but is not in its partition: invitations it made, agents it sponsors, federated links | `USER#<user>` | `INVITED#<id>`, `SPONSOR#<agent>`, `FEDERATED#<org>#<h>` |
 
 Password hashes and TOTP secrets are separate items, so no profile query can
 return them.
@@ -147,13 +150,18 @@ return them.
 
 | Item | `pk` | `sk` |
 |---|---|---|
-| SCIM user / group record | `ORG#<org>` | `SCIMUSER#<user>` / `SCIMGROUP#<group>` |
-| SCIM external id | `ORG#<org>` | `SCIMEXT#<h(domain)>#<kind>#<id>` |
+| SCIM user record, with its external ids | `ORG#<org>` | `SCIMUSER#<user>` |
+| Who has a SCIM `userName` | `ORG#<org>` | `SCIMNAME#<h(PRECIS key)>` |
 | SCIM write lock (a revision) | `ORG#<org>` | `SCIMLOCK` |
-| SCIM token (+ pointer by hash) | `ORG#<org>` | `SCIMTOKEN#<id>` |
-| SSF stream, subject, delivery | `STREAM#<id>` | `META`, `SUBJECT#<h>`, `D#<seq>` |
-| Pointer from a delivery's `seq` or `jti` | `DSEQ#<seq>`, `DJTI#<jti>` | `META` |
-| Security event outbox | `EVENT#<uuidv7>` | `META` |
+| SCIM token (+ pointer by hash, + `ORG#` pointer) | `SCIMTOKEN#<id>` | `META` |
+| SSF stream (+ `ORG#` pointer by receiver) and its subjects | `STREAM#<h(id)>` | `META`, `SUBJECT#<h>` |
+| Deliveries of a stream: control, others, failed | `STREAM#<h(id)>` | `C#<seq>`, `D#<seq>`, `F#<seq>` |
+| Pointer to a delivery from its `jti` / its `seq` once signed / before | `STREAM#<h(id)>` / `DSEQ#<seq>` / `UNSIGNED` | `J#<h(jti)>` / `META` / `<seq>` |
+| Push streams that may have something to send | `PUSHQUEUE` | `<h(id)>` |
+| How many streams a receiver has made (a revision) | `ORG#<org>` | `SSFRECEIVER#<receiver>` |
+| Last delivery number | `DEPLOYMENT` | `SSFSEQ` |
+| Security event not fanned out yet / that was | `EVENTS#<shard>` / `EVENTDONE#<id>` | `<time>#<id>` / `META` |
+| SET signing key, public / the active one, with its private half | `SETKEYS` | `KEY#<kid>` / `ACTIVE` |
 | Audit event | `AUDIT#<org or none>#<shard>` | `<time>#<event id>` |
 | Settings, seal, pairwise salt, installation marker | `DEPLOYMENT` | `SETTINGS#<scope>`, `SEAL`, `SALT`, `INSTALLED` |
 | There is an account | `DEPLOYMENT` | `ACCOUNTS` |
@@ -165,7 +173,7 @@ return them.
 
 | Index | Items | Used by |
 |---|---|---|
-| `work` (`wpk` = queue and shard, `wsk` = due time) | outbox events, pending deliveries, back-channel logouts, unfinished cascades | background workers |
+| `work` (`wpk` = queue and shard, `wsk` = due time) | back-channel logouts, unfinished cascades | background workers |
 | `scan` (`spk` = kind and shard, `ssk` = time) | organizations, dynamic clients by last use, audit events by shard | installation-wide listings and sweeps |
 
 Two of the default quota of 20. Both are sparse: an item leaves the `work`
@@ -181,7 +189,7 @@ The limit is 400 KB per item. The values that matter:
 | Client metadata with inline JWKS | 64 KiB of keys | one item |
 | Template, stylesheet | 64 KiB | one item per version |
 | Font, image | 2 MiB, 1 MiB | 256 KiB chunks; the `ASSET#` record is written last, so a partial upload is never visible |
-| SCIM user document | request body of 1 MiB | **limitation:** over 350 KB is refused with `413`; PostgreSQL accepts it |
+| SCIM user document | request body of 1 MiB | **limitation:** over 350 KB is refused with `400 invalidValue`; PostgreSQL accepts it |
 | Group members | unbounded | one item per member |
 
 ## 3. Uniqueness
@@ -195,8 +203,6 @@ still names this owner) and puts the new one, in one transaction.
 |---|---|
 | Account email, **across the deployment** | lowercased email |
 | Organization slug | lowercased slug |
-| SCIM `userName` per organization | organization and PRECIS key |
-| SCIM group name per organization | organization and lowercased name |
 | Custom domain | host name |
 | Device user code | user code; may be replaced a day after it expired, when PostgreSQL deletes the row |
 
@@ -337,6 +343,13 @@ There are no foreign keys. Deleting an organization, user or client:
 An OAuth client has few children (secret, registration token, agent), so it is
 deleted with them in one transaction, without a tombstone.
 
+An account is deleted by SCIM, when the organization made it and it is a
+member nowhere else. Its item, password, membership and sentinel go in one
+transaction, conditional on the user's revision; joining an organization moves
+that revision, so an account that joins another one meanwhile stays. The rest
+is found from its partition. What expires by itself (codes, challenges,
+refresh families) is left to TTL, and reads as absent without the account.
+
 Until step 2 ends, children can exist without a parent. So a read of a child
 whose parent matters also reads the parent, and listings drop entries whose
 parent is gone. A sign-in that read an organization just before its deletion
@@ -356,7 +369,8 @@ expression. Both backends therefore support the same filters.
 | Expression | Supported | How it is read |
 |---|---|---|
 | `GET /Users/{id}`, `GET /Groups/{id}` | yes | point reads |
-| `userName eq`, `externalId eq`, `id eq`, `displayName eq` on groups, alone or joined by `and` | yes | point reads through sentinels and pointers (below) |
+| `id eq`, `userName eq` on users, alone or joined to the rest by `and` | yes | point reads (below) |
+| `id eq`, `displayName eq` on groups, likewise | yes | the groups, and the members of those that match |
 | `eq` on any other attribute | yes | whole organization |
 | `ne co sw ew gt ge lt le pr` | yes | whole organization |
 | `or`, `not`, grouping, `emails[type eq "work"]` | yes | whole organization |
@@ -367,10 +381,16 @@ Reading the whole organization is a set of paginated, strongly consistent
 queries. As an estimate, 10,000 users at 1 KB each is about 10 MB: 10
 sequential pages and 2,560 read units. An identity provider that looks up
 each user by `userName` before updating would repeat that per user, so
-equality needs a shortcut. `ScimStore` gains `find_users` and `find_groups`,
+equality needs a shortcut. `ScimStore` has `find_users` and `find_groups`,
 which take an equality hint and by default return the full list. The complete
 filter is still applied to whatever they return, so a hint can only narrow the
 candidates, never change the answer.
+
+A member who is not provisioned goes by their account email, found through the
+email sentinel. That compares lowercased emails, while a filter also maps
+fullwidth characters and composes accents. The first account whose email
+differs in this puts a marker, `DEPLOYMENT` / `EMAILFORMS`, and from then on
+`userName eq` reads the whole organization.
 
 **Limitations:** paging has no snapshot (also true today, since each page is a
 new query), and cost grows with the organization, not with the page.
@@ -386,7 +406,8 @@ A group change that does not fit in one transaction is staged. The new member
 items are written under a new `members_rev`, then one transaction moves the
 group to that revision, then the old items are deleted. Readers ignore members
 whose revision is not the group's, so they see the old list or the new one,
-never a mixture.
+never a mixture. A work item written first deletes a list that no group got;
+the transaction that moves the group requires that this has not begun.
 
 ## 7. TTL
 
@@ -424,9 +445,29 @@ user or event type run on what was read, so a rare match in a long history
 reads many pages; `since` and `until` bound it. Listing across organizations
 goes through the `scan` index and can lag by a moment.
 
-**Delivery order.** `SsfStore` identifies deliveries by an increasing integer.
-A counter item allocates them during fan-out, which is background work. Emitting
-an event uses a UUIDv7 key instead, so the request path has no global counter.
+**Events and deliveries.** The outbox and the delivery queues are partitions
+of the base table, read consistently, and not the `work` index: a delayed
+index could hand out a stream's second delivery before its first.
+
+- Emitting puts the event in one of 4 partitions, by when it happened, unless
+  it is there or was processed in the last 7 days. The request path has no
+  global counter.
+- Fan-out removes the event in the transaction that inserts its deliveries, so
+  of concurrent workers one does it. An event for more than 19 streams takes
+  several transactions, and each records how far it got.
+- `SsfStore` identifies deliveries by an increasing integer. A counter item
+  allocates them during fan-out, which is background work. As with a
+  PostgreSQL sequence, numbers can be skipped.
+- Control deliveries are kept apart, so a paused stream is asked only for
+  those, however much it holds.
+- Disabling a stream moves its `queue_epoch`. Deliveries of an earlier epoch
+  are out of the queue at once, and deleted afterwards.
+- A push stream is listed in `PUSHQUEUE` when something is queued. A worker
+  that finds nothing to send removes it, unless something was queued since it
+  looked.
+
+A delivery nobody collected is deleted after 30 days and a failed one after 7,
+by TTL, as the workers do on PostgreSQL.
 
 **Lambda.** `serve` runs the Shared Signals and logout workers as background
 tasks. Lambda freezes an instance between requests, so there they would run

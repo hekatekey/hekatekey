@@ -5,7 +5,7 @@ use hekatekey_identity::client::ScopeSet;
 use uuid::Uuid;
 
 use super::oauth_client::{agent_pointer_key, client_key};
-use super::{change_once, get_array, live, now, org_key, org_pk, query_org, user_key};
+use super::{change_once, get_array, live, now, org_key, org_pk, query_org, user_key, user_pk};
 use crate::item::Item;
 use crate::key::Key;
 use crate::tx::{Expr, Tx};
@@ -17,6 +17,11 @@ store! {
 
 pub(crate) fn agent_key(org_id: Uuid, agent_id: Uuid) -> Key {
     Key::new(org_pk(org_id), format!("AGENT#{agent_id}"))
+}
+
+/// Among the sponsor's items: deleting an account deletes its agents.
+pub(crate) fn sponsor_key(sponsor: Uuid, agent_id: Uuid) -> Key {
+    Key::new(user_pk(sponsor), format!("SPONSOR#{agent_id}"))
 }
 
 fn agent_from(item: &Item) -> Result<Agent, Error> {
@@ -61,7 +66,13 @@ impl AgentStore for DynamoAgentStore {
         let pointer = Item::new(agent_pointer_key(&new.client_id), "client_agent")
             .with("org_id", new.org_id)
             .with("agent_id", agent_id);
+        let sponsored = sponsor_key(new.sponsor_user_id, agent_id);
+        let sponsored = Item::new(sponsored, "sponsored_agent")
+            .with("org_id", new.org_id)
+            .with("agent_id", agent_id)
+            .with("client_id", new.client_id.as_str());
         let mut tx = Tx::new();
+        tx.put(&self.table, sponsored, None);
         tx.check(&self.table, org_key(new.org_id), Expr::live());
         tx.check(&self.table, user_key(new.sponsor_user_id), Expr::exists());
         tx.check(&self.table, client_key(&new.client_id), Expr::exists());

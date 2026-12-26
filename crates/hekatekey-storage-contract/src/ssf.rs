@@ -1,0 +1,585 @@
+//! Shared Signals storage: the security event outbox, streams, their delivery
+//! queues (fan-out exactly once, order, leases, poll acknowledgement, status
+//! rules) and the SET signing keys.
+
+use std::sync::Arc;
+
+use chrono::{Duration, Utc};
+use hekatekey_identity::security_event::{
+    EventSubject, SecurityEvent, SecurityEventKind, CAEP_SESSION_REVOKED, RISC_ACCOUNT_DISABLED,
+};
+use hekatekey_identity::signing_key::SealedPrivateKey;
+use hekatekey_identity::ssf::store::{
+    DeliveryMethod, NewDelivery, NewStream, SsfStore, Stream, StreamProperties,
+};
+use hekatekey_identity::ssf::stream::StreamStatus;
+use hekatekey_identity::ssf::subject::{DefaultSubjects, SubjectFormat, SubjectIdentifier};
+use hekatekey_identity::ssf::{plan_delivery, stream_updated_delivery, Transmitter};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::Stores;
+
+/// Events are in the order they happened, so tests need them to differ.
+async fn tick() {
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+}
+
+const ISS: &str = "https://id.example.com";
+
+fn transmitter() -> Transmitter {
+    Transmitter {
+        issuer: ISS.into(),
+        subject_format: SubjectFormat::IssSub,
+        default_subjects: DefaultSubjects::All,
+    }
+}
+
+fn properties(delivered: &[&str], method: DeliveryMethod) -> StreamProperties {
+    StreamProperties {
+        events_requested: delivered.iter().map(|s| s.to_string()).collect(),
+        events_delivered: delivered.iter().map(|s| s.to_string()).collect(),
+        delivery_method: method,
+        endpoint_url: (method == DeliveryMethod::Push)
+            .then(|| "https://receiver.example.com/events".to_string()),
+        push_authorization: None,
+        description: Some("test".into()),
+    }
+}
+
+async fn stream(
+    store: &Arc<dyn SsfStore>,
+    org: Uuid,
+    receiver: Uuid,
+    delivered: &[&str],
+    method: DeliveryMethod,
+) -> Stream {
+    store
+        .create_stream(
+            NewStream {
+                stream_id: hekatekey_identity::ssf::stream::generate_stream_id(),
+                org_id: org,
+                receiver_id: receiver,
+                audience: receiver.to_string(),
+                properties: properties(delivered, method),
+            },
+            10,
+        )
+        .await
+        .unwrap()
+        .expect("under the limit")
+}
+
+fn revoked(org: Uuid, email: &str) -> SecurityEvent {
+    SecurityEvent::new(
+        SecurityEventKind::SessionRevoked,
+        EventSubject::user(Uuid::now_v7(), email).in_org(org),
+        vec![org],
+    )
+}
+
+async fn fan_out(store: &Arc<dyn SsfStore>) -> u32 {
+    let t = transmitter();
+    let plan = move |event: &SecurityEvent,
+                     stream: &Stream,
+                     subjects: &[hekatekey_identity::ssf::subject::StreamSubject]| {
+        plan_delivery(&t, event, stream, subjects)
+    };
+    store.fan_out(100, &plan).await.unwrap()
+}
+
+async fn sign_all(store: &Arc<dyn SsfStore>) {
+    for delivery in store.unsigned_deliveries(100).await.unwrap() {
+        store
+            .store_signed(delivery.seq, &format!("signed.{}", delivery.jti))
+            .await
+            .unwrap();
+    }
+}
+
+// req: ssf-8.1.1-i, ssf-8.1.2.1-c
+pub async fn events_fan_out_once_to_their_organizations_streams_only(stores: &Stores) {
+    let orgs = &stores.orgs;
+    let org_a = orgs.create_organization("A").await.unwrap().org_id;
+    let org_b = orgs.create_organization("B").await.unwrap().org_id;
+    let store = &stores.ssf;
+    let sink = &stores.security_events;
+    let a = stream(
+        store,
+        org_a,
+        Uuid::now_v7(),
+        &[CAEP_SESSION_REVOKED],
+        DeliveryMethod::Poll,
+    )
+    .await;
+    let b = stream(
+        store,
+        org_b,
+        Uuid::now_v7(),
+        &[CAEP_SESSION_REVOKED],
+        DeliveryMethod::Poll,
+    )
+    .await;
+    let a_other_type = stream(
+        store,
+        org_a,
+        Uuid::now_v7(),
+        &[RISC_ACCOUNT_DISABLED],
+        DeliveryMethod::Poll,
+    )
+    .await;
+
+    let event = revoked(org_a, "ada@a.test");
+    sink.emit(event.clone()).await.unwrap();
+    // Emitting the same event twice stores it once.
+    sink.emit(event.clone()).await.unwrap();
+    // An event nobody may see is not even stored.
+    sink.emit(SecurityEvent::new(
+        SecurityEventKind::AccountPurged,
+        EventSubject::user(Uuid::now_v7(), "x@x.test"),
+        vec![],
+    ))
+    .await
+    .unwrap();
+    assert_eq!(fan_out(store).await, 1);
+    assert_eq!(fan_out(store).await, 0, "each event is fanned out once");
+    sign_all(store).await;
+
+    let (got, more) = store.poll(&a.stream_id, &[], &[], 10).await.unwrap();
+    assert!(!more);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].claims["txn"], event.event_id.to_string());
+    assert!(store
+        .poll(&b.stream_id, &[], &[], 10)
+        .await
+        .unwrap()
+        .0
+        .is_empty());
+    assert!(store
+        .poll(&a_other_type.stream_id, &[], &[], 10)
+        .await
+        .unwrap()
+        .0
+        .is_empty());
+}
+
+// req: rfc8417-2.2-d
+pub async fn polling_acknowledges_records_errors_and_pages(stores: &Stores) {
+    let org = stores.orgs.create_organization("A").await.unwrap().org_id;
+    let store = &stores.ssf;
+    let sink = &stores.security_events;
+    let s = stream(
+        store,
+        org,
+        Uuid::now_v7(),
+        &[CAEP_SESSION_REVOKED],
+        DeliveryMethod::Poll,
+    )
+    .await;
+    for i in 0..3 {
+        sink.emit(revoked(org, &format!("u{i}@a.test")))
+            .await
+            .unwrap();
+        tick().await;
+    }
+    fan_out(store).await;
+    // Unsigned deliveries are not handed out.
+    assert!(store
+        .poll(&s.stream_id, &[], &[], 10)
+        .await
+        .unwrap()
+        .0
+        .is_empty());
+    sign_all(store).await;
+    let (first, more) = store.poll(&s.stream_id, &[], &[], 2).await.unwrap();
+    assert_eq!(first.len(), 2);
+    assert!(more);
+    assert!(first[0].seq < first[1].seq, "oldest first");
+    // Unacknowledged SETs come again, with the same jti.
+    let (again, _) = store.poll(&s.stream_id, &[], &[], 2).await.unwrap();
+    assert_eq!(again[0].jti, first[0].jti);
+    assert_eq!(again[0].set_jwt, first[0].set_jwt);
+    // Ack one, report an error on the other: both leave the queue.
+    let (rest, more) = store
+        .poll(
+            &s.stream_id,
+            &[first[0].jti.clone()],
+            &[(first[1].jti.clone(), "invalid_key".into())],
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest.len(), 1);
+    assert!(!more);
+    // maxEvents 0 only acknowledges.
+    let (none, _) = store
+        .poll(&s.stream_id, &[rest[0].jti.clone()], &[], 0)
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+    assert!(store
+        .poll(&s.stream_id, &[], &[], 10)
+        .await
+        .unwrap()
+        .0
+        .is_empty());
+}
+
+// req: ssf-8.1.2.1-d, ssf-8.1.2.1-e, ssf-8.1.2.1-g, ssf-8.1.2.1-h, ssf-8.1.5-b, ssf-8.1.5-c
+pub async fn paused_streams_hold_disabled_streams_drop_and_announcements_still_go_out(
+    stores: &Stores,
+) {
+    let org = stores.orgs.create_organization("A").await.unwrap().org_id;
+    let store = &stores.ssf;
+    let sink = &stores.security_events;
+    let s = stream(
+        store,
+        org,
+        Uuid::now_v7(),
+        &[CAEP_SESSION_REVOKED],
+        DeliveryMethod::Poll,
+    )
+    .await;
+
+    let announce = stream_updated_delivery(&transmitter(), &s, StreamStatus::Paused, None);
+    let paused = store
+        .set_status(
+            &s.stream_id,
+            StreamStatus::Paused,
+            Some("maint".into()),
+            Some(announce),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paused.status, StreamStatus::Paused);
+    assert_eq!(paused.status_reason.as_deref(), Some("maint"));
+    let first = revoked(org, "one@a.test");
+    tick().await;
+    let second = revoked(org, "two@a.test");
+    sink.emit(first.clone()).await.unwrap();
+    sink.emit(second.clone()).await.unwrap();
+    fan_out(store).await;
+    sign_all(store).await;
+    // While paused only the announcement is handed out.
+    let (held, _) = store.poll(&s.stream_id, &[], &[], 10).await.unwrap();
+    assert_eq!(held.len(), 1);
+    assert!(held[0].control);
+    store
+        .poll(&s.stream_id, &[held[0].jti.clone()], &[], 0)
+        .await
+        .unwrap();
+    // Re-enabled: the held events come out in the order they happened.
+    let announce = stream_updated_delivery(&transmitter(), &s, StreamStatus::Enabled, None);
+    store
+        .set_status(&s.stream_id, StreamStatus::Enabled, None, Some(announce))
+        .await
+        .unwrap();
+    sign_all(store).await;
+    let (released, _) = store.poll(&s.stream_id, &[], &[], 10).await.unwrap();
+    let txns: Vec<_> = released
+        .iter()
+        .filter(|d| !d.control)
+        .map(|d| d.claims["txn"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        txns,
+        vec![first.event_id.to_string(), second.event_id.to_string()]
+    );
+    assert!(
+        released.iter().any(|d| d.control),
+        "the re-enable announcement"
+    );
+
+    // Disabled: the queue is dropped and nothing new is recorded, but the
+    // announcement still goes out.
+    sink.emit(revoked(org, "three@a.test")).await.unwrap();
+    fan_out(store).await;
+    let announce = stream_updated_delivery(&transmitter(), &s, StreamStatus::Disabled, None);
+    store
+        .set_status(&s.stream_id, StreamStatus::Disabled, None, Some(announce))
+        .await
+        .unwrap();
+    sink.emit(revoked(org, "four@a.test")).await.unwrap();
+    fan_out(store).await;
+    sign_all(store).await;
+    let (left, _) = store.poll(&s.stream_id, &[], &[], 10).await.unwrap();
+    assert!(left.iter().all(|d| d.control), "{left:?}");
+    assert!(!left.is_empty());
+}
+
+pub async fn push_heads_are_leased_in_order_and_retried(stores: &Stores) {
+    let org = stores.orgs.create_organization("A").await.unwrap().org_id;
+    let store = &stores.ssf;
+    let sink = &stores.security_events;
+    let s = stream(
+        store,
+        org,
+        Uuid::now_v7(),
+        &[CAEP_SESSION_REVOKED],
+        DeliveryMethod::Push,
+    )
+    .await;
+    for i in 0..2 {
+        sink.emit(revoked(org, &format!("u{i}@a.test")))
+            .await
+            .unwrap();
+        tick().await;
+    }
+    fan_out(store).await;
+    let now = Utc::now();
+    assert!(
+        store
+            .claim_push(10, now, Duration::seconds(30))
+            .await
+            .unwrap()
+            .is_empty(),
+        "unsigned heads wait"
+    );
+    sign_all(store).await;
+    let claimed = store
+        .claim_push(10, now, Duration::seconds(30))
+        .await
+        .unwrap();
+    assert_eq!(claimed.len(), 1, "one head per stream");
+    let head = claimed[0].1.clone();
+    assert_eq!(claimed[0].0.stream_id, s.stream_id);
+    // Leased: nobody else gets it, and the second waits behind it.
+    assert!(store
+        .claim_push(10, now, Duration::seconds(30))
+        .await
+        .unwrap()
+        .is_empty());
+    // A failure schedules a retry of the same delivery.
+    store
+        .push_failed(head.seq, Some(now + Duration::seconds(5)), "HTTP 503")
+        .await
+        .unwrap();
+    assert!(store
+        .claim_push(10, now, Duration::seconds(30))
+        .await
+        .unwrap()
+        .is_empty());
+    let retried = store
+        .claim_push(10, now + Duration::seconds(6), Duration::seconds(30))
+        .await
+        .unwrap();
+    assert_eq!(retried[0].1.seq, head.seq);
+    assert_eq!(retried[0].1.attempts, 1);
+    assert_eq!(retried[0].1.set_jwt, head.set_jwt, "same bytes on retry");
+    // Giving up on it lets the next one through.
+    store.push_failed(head.seq, None, "gave up").await.unwrap();
+    let next = store
+        .claim_push(10, now + Duration::seconds(6), Duration::seconds(30))
+        .await
+        .unwrap();
+    assert_ne!(next[0].1.seq, head.seq);
+    store.push_succeeded(next[0].1.seq).await.unwrap();
+    assert!(store
+        .claim_push(10, now + Duration::minutes(1), Duration::seconds(30))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+// req: ssf-8.1.1.1-b, ssf-8.1.1.1-c
+pub async fn streams_are_limited_per_receiver_and_subjects_upsert(stores: &Stores) {
+    let org = stores.orgs.create_organization("A").await.unwrap().org_id;
+    let store = &stores.ssf;
+    let receiver = Uuid::now_v7();
+    let new = |id: &str| NewStream {
+        stream_id: id.to_string(),
+        org_id: org,
+        receiver_id: receiver,
+        audience: "r".into(),
+        properties: properties(&[], DeliveryMethod::Poll),
+    };
+    let first = store.create_stream(new("s1"), 2).await.unwrap().unwrap();
+    let second = store.create_stream(new("s2"), 2).await.unwrap().unwrap();
+    assert_ne!(first.stream_id, second.stream_id);
+    assert!(store.create_stream(new("s3"), 2).await.unwrap().is_none());
+    assert_eq!(
+        store.list_streams(org, Some(receiver)).await.unwrap().len(),
+        2
+    );
+    assert!(store
+        .list_streams(org, Some(Uuid::now_v7()))
+        .await
+        .unwrap()
+        .is_empty());
+
+    let email = SubjectIdentifier::email("Ada@A.test");
+    store.set_subject("s1", &email, true).await.unwrap();
+    store
+        .set_subject("s1", &SubjectIdentifier::email("ada@a.test"), false)
+        .await
+        .unwrap();
+    let subjects = store.list_subjects("s1").await.unwrap();
+    assert_eq!(subjects.len(), 1, "same subject, one entry");
+    assert!(!subjects[0].included);
+
+    let mut changed = properties(&[CAEP_SESSION_REVOKED], DeliveryMethod::Push);
+    changed.push_authorization = Some(SealedPrivateKey {
+        kek_id: "k".into(),
+        wrapped_dek: vec![1],
+        dek_nonce: vec![2],
+        ciphertext: vec![3],
+        nonce: vec![4],
+    });
+    let updated = store.update_stream("s1", changed).await.unwrap();
+    assert_eq!(updated.delivery_method, DeliveryMethod::Push);
+    assert_eq!(updated.push_authorization.unwrap().ciphertext, vec![3]);
+    assert!(store
+        .update_stream("nope", properties(&[], DeliveryMethod::Poll))
+        .await
+        .is_err());
+
+    // Verification requests respect the minimum interval.
+    let now = Utc::now();
+    let verification = || NewDelivery {
+        jti: hekatekey_identity::ssf::set::new_jti(),
+        stream_id: "s1".into(),
+        event_id: None,
+        event_type: hekatekey_identity::ssf::SSF_VERIFICATION.into(),
+        control: false,
+        claims: json!({}),
+    };
+    assert!(store
+        .record_verification("s1", now, Duration::seconds(30), Some(verification()))
+        .await
+        .unwrap());
+    assert!(!store
+        .record_verification(
+            "s1",
+            now + Duration::seconds(10),
+            Duration::seconds(30),
+            Some(verification())
+        )
+        .await
+        .unwrap());
+    assert!(store
+        .record_verification(
+            "s1",
+            now + Duration::seconds(31),
+            Duration::seconds(30),
+            Some(verification())
+        )
+        .await
+        .unwrap());
+    assert_eq!(store.unsigned_deliveries(10).await.unwrap().len(), 2);
+
+    assert!(store.delete_stream("s1").await.unwrap());
+    assert!(!store.delete_stream("s1").await.unwrap());
+    assert!(store.get_stream("s1").await.unwrap().is_none());
+    assert!(
+        store.unsigned_deliveries(10).await.unwrap().is_empty(),
+        "queue went with it"
+    );
+}
+
+pub async fn set_keys_bootstrap_once_and_rotate(stores: &Stores) {
+    let store = &stores.ssf;
+    let sealed = SealedPrivateKey {
+        kek_id: "k".into(),
+        wrapped_dek: vec![1],
+        dek_nonce: vec![2],
+        ciphertext: vec![3],
+        nonce: vec![4],
+    };
+    let now = Utc::now();
+    assert!(store.active_set_key().await.unwrap().is_none());
+    let first = store
+        .install_set_key("a", &json!({"kid": "a"}), &sealed, now, None)
+        .await
+        .unwrap();
+    // A second bootstrap keeps the first.
+    let again = store
+        .install_set_key("b", &json!({"kid": "b"}), &sealed, now, None)
+        .await
+        .unwrap();
+    assert_eq!(again.kid, first.kid);
+    let rotated = store
+        .install_set_key(
+            "c",
+            &json!({"kid": "c"}),
+            &sealed,
+            now,
+            Some(Duration::hours(1)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotated.kid, "c");
+    let keys = store.list_set_keys().await.unwrap();
+    assert_eq!(keys.len(), 2);
+    let old = keys.iter().find(|k| k.kid == "a").unwrap();
+    assert!(old.is_published(now), "retiring keys stay published");
+    assert!(!old.is_published(now + Duration::hours(2)));
+    assert_eq!(store.active_set_key().await.unwrap().unwrap().0.kid, "c");
+}
+
+/// Workers that run at the same time deliver each event once, sign it once,
+/// and send it once.
+pub async fn concurrent_workers_deliver_once(stores: &Stores) {
+    let org = stores.orgs.create_organization("A").await.unwrap().org_id;
+    let mut streams = Vec::new();
+    for _ in 0..3 {
+        let types = &[CAEP_SESSION_REVOKED];
+        let method = DeliveryMethod::Push;
+        streams.push(stream(&stores.ssf, org, Uuid::now_v7(), types, method).await);
+    }
+    for i in 0..8 {
+        let event = revoked(org, &format!("u{i}@a.test"));
+        stores.security_events.emit(event).await.unwrap();
+    }
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let store = stores.ssf.clone();
+            tokio::spawn(async move { fan_out(&store).await })
+        })
+        .collect();
+    let mut processed = 0;
+    for worker in workers {
+        processed += worker.await.unwrap();
+    }
+    assert_eq!(processed, 8);
+    let unsigned = stores.ssf.unsigned_deliveries(100).await.unwrap();
+    assert_eq!(unsigned.len(), 24);
+    sign_all(&stores.ssf).await;
+    let now = Utc::now();
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            let store = stores.ssf.clone();
+            tokio::spawn(async move { store.claim_push(10, now, Duration::seconds(30)).await })
+        })
+        .collect();
+    let mut claimed = Vec::new();
+    for worker in workers {
+        let heads = worker.await.unwrap().unwrap();
+        claimed.extend(heads.into_iter().map(|(stream, _)| stream.stream_id));
+    }
+    claimed.sort();
+    let mut ids: Vec<String> = streams.into_iter().map(|s| s.stream_id).collect();
+    ids.sort();
+    assert_eq!(claimed, ids, "each stream's head once");
+}
+
+/// A stream ends with its organization.
+pub async fn streams_go_with_their_organization(stores: &Stores) {
+    let org = stores.orgs.create_organization("A").await.unwrap().org_id;
+    let types = &[CAEP_SESSION_REVOKED];
+    let s = stream(
+        &stores.ssf,
+        org,
+        Uuid::now_v7(),
+        types,
+        DeliveryMethod::Poll,
+    )
+    .await;
+    let event = revoked(org, "ada@a.test");
+    stores.security_events.emit(event).await.unwrap();
+    assert_eq!(fan_out(&stores.ssf).await, 1);
+    stores.orgs.delete_organization(org).await.unwrap();
+    assert!(stores.ssf.get_stream(&s.stream_id).await.unwrap().is_none());
+    assert!(stores.ssf.list_streams(org, None).await.unwrap().is_empty());
+    let unsigned = stores.ssf.unsigned_deliveries(10).await.unwrap();
+    assert!(unsigned.is_empty());
+}

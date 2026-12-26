@@ -41,7 +41,7 @@ fn invalid(message: &str) -> Error {
 
 /// In the organization the user enrolled in: deleting it deletes the
 /// enrollment, as in PostgreSQL.
-fn org_mfa_key(org_id: Uuid, user_id: Uuid) -> Key {
+pub(crate) fn org_mfa_key(org_id: Uuid, user_id: Uuid) -> Key {
     Key::new(org_pk(org_id), format!("MFA#{user_id}"))
 }
 

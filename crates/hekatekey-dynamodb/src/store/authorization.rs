@@ -8,7 +8,7 @@ use hekatekey_identity::authorization::{
 use uuid::Uuid;
 
 use super::{
-    change_once, from_json, get_array, in_live_org, live, lost_race, now, org_key, org_pk,
+    change_once, from_json, get_array, in_live_account, live, lost_race, now, org_key, org_pk,
     put_once, query_org, require_account, to_json, user_key, user_pk, MAX_RACES,
 };
 use crate::item::{Item, REVISION};
@@ -39,6 +39,7 @@ impl AuthorizationCodeStore for DynamoAuthorizationStore {
         require_account(&self.table, code.org_id, code.user_id).await?;
         let item = Item::new(code_key(&code.code_hash), "authorization_code")
             .with("org_id", code.org_id)
+            .with("user_id", code.user_id)
             .with("grant_data", &to_json(code)?)
             .with("expires_at", code.expires_at)
             .with_ttl(code.expires_at + Duration::days(1));
@@ -55,7 +56,7 @@ impl AuthorizationCodeStore for DynamoAuthorizationStore {
     ) -> Result<CodeRedemption, Error> {
         loop {
             let item = self.table.get(code_key(code_hash)).await?;
-            let Some(item) = in_live_org(&self.table, item).await? else {
+            let Some(item) = in_live_account(&self.table, item).await? else {
                 return Ok(CodeRedemption::Unknown);
             };
             let mut code = code_from(&item)?;
@@ -125,7 +126,7 @@ pub(crate) fn consent_key(user_id: Uuid, org_id: Uuid, client_hash: &str) -> Key
     Key::new(user_pk(user_id), format!("CONSENT#{org_id}#{client_hash}"))
 }
 /// The reverse, for deleting an organization.
-fn org_consent_key(org_id: Uuid, user_id: Uuid, client_hash: &str) -> Key {
+pub(crate) fn org_consent_key(org_id: Uuid, user_id: Uuid, client_hash: &str) -> Key {
     Key::new(org_pk(org_id), format!("CONSENT#{user_id}#{client_hash}"))
 }
 

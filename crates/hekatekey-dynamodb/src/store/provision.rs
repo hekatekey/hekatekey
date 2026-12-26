@@ -7,8 +7,8 @@ use hekatekey_identity::storage::{NewAccount, Provisioner};
 use uuid::Uuid;
 
 use super::credential::credential_item;
-use super::org::{accounts_key, create_member, create_org, create_user, NewUser};
-use super::{invitation, org_key, user_key};
+use super::org::{accounts_key, create_member, create_org, create_user, touch_user, NewUser};
+use super::{invitation, org_key};
 use crate::table::Table;
 use crate::tx::{Expr, Tx};
 
@@ -65,6 +65,7 @@ impl Provisioner for DynamoProvisioner {
             new.user.user_id,
             Role::Owner,
             MemberStatus::Active,
+            None,
         )?;
         match table.commit(tx).await {
             Ok(()) => Ok((new.user, organization, membership)),
@@ -95,6 +96,7 @@ impl Provisioner for DynamoProvisioner {
             new.user.user_id,
             invitation.role,
             MemberStatus::Active,
+            None,
         )?;
         match table.commit(tx).await {
             Ok(()) => Ok((new.user, membership)),
@@ -113,7 +115,7 @@ impl Provisioner for DynamoProvisioner {
         let mut tx = Tx::new();
         let accepted = accept(table, &mut tx, invitation);
         let org = tx.check(table, org_key(invitation.org_id), Expr::live());
-        tx.check(table, user_key(user_id), Expr::exists());
+        touch_user(table, &mut tx, user_id);
         let (membership, member) = create_member(
             table,
             &mut tx,
@@ -121,6 +123,7 @@ impl Provisioner for DynamoProvisioner {
             user_id,
             invitation.role,
             MemberStatus::Active,
+            None,
         )?;
         match table.commit(tx).await {
             Ok(()) => Ok(membership),

@@ -51,6 +51,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::error::ScimError;
+use super::filter::Filter;
 use super::token::{NewScimToken, ScimToken};
 use crate::role::{MemberStatus, Role};
 
@@ -229,10 +230,62 @@ pub struct GroupWrite {
     pub external_id: Option<String>,
 }
 
+/// What a filter requires of every User it matches, when that finds them
+/// faster than reading them all: see [`ScimStore::find_users`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UserHint {
+    Id(Uuid),
+    /// As the filter has it: compare with [`fold`](super::precis::fold).
+    UserName(String),
+}
+
+impl UserHint {
+    pub fn of(filter: &Filter) -> Option<Self> {
+        let id = filter
+            .required("id")
+            .and_then(|id| Uuid::parse_str(id).ok());
+        let user_name = || filter.required("userName").map(str::to_string);
+        id.map(UserHint::Id)
+            .or_else(|| user_name().map(UserHint::UserName))
+    }
+}
+
+/// As [`UserHint`], for Groups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupHint {
+    Id(Uuid),
+    /// As the filter has it: compare with [`fold`](super::precis::fold).
+    DisplayName(String),
+}
+
+impl GroupHint {
+    pub fn of(filter: &Filter) -> Option<Self> {
+        let id = filter
+            .required("id")
+            .and_then(|id| Uuid::parse_str(id).ok());
+        let name = || filter.required("displayName").map(str::to_string);
+        id.map(GroupHint::Id)
+            .or_else(|| name().map(GroupHint::DisplayName))
+    }
+}
+
 /// SCIM Users and Groups of an organization. See the module doc comment.
 #[async_trait]
 pub trait ScimStore: Send + Sync {
     async fn list_users(&self, org_id: Uuid, domain: &str) -> Result<Vec<ScimUserRecord>, Error>;
+
+    /// The Users that may match a filter requiring `hint`, in the order of
+    /// [`Self::list_users`]: every one that does, and possibly others. The
+    /// caller still applies the whole filter, so a store that has no faster
+    /// way returns them all, which is the default.
+    async fn find_users(
+        &self,
+        org_id: Uuid,
+        domain: &str,
+        _hint: &UserHint,
+    ) -> Result<Vec<ScimUserRecord>, Error> {
+        self.list_users(org_id, domain).await
+    }
 
     async fn get_user(
         &self,
@@ -263,6 +316,16 @@ pub trait ScimStore: Send + Sync {
         -> Result<DeletedUser, ScimStoreError>;
 
     async fn list_groups(&self, org_id: Uuid, domain: &str) -> Result<Vec<ScimGroupRecord>, Error>;
+
+    /// As [`Self::find_users`], for Groups.
+    async fn find_groups(
+        &self,
+        org_id: Uuid,
+        domain: &str,
+        _hint: &GroupHint,
+    ) -> Result<Vec<ScimGroupRecord>, Error> {
+        self.list_groups(org_id, domain).await
+    }
 
     async fn get_group(
         &self,

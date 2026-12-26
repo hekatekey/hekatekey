@@ -11,13 +11,15 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::credential::{hash_password, verify_password};
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::role::Role;
+use hekatekey_identity::scim::filter::Filter;
 use hekatekey_identity::scim::patch;
 use hekatekey_identity::scim::precis::{prepare_password, user_name_key};
 use hekatekey_identity::scim::projection::Projection;
 use hekatekey_identity::scim::resource::{check_schemas, normalize};
 use hekatekey_identity::scim::schema::ResourceKind;
 use hekatekey_identity::scim::store::{
-    GroupWrite, ScimGroupRecord, ScimStoreError, ScimUserRecord, UserUpdate, UserWrite,
+    GroupHint, GroupWrite, ScimGroupRecord, ScimStoreError, ScimUserRecord, UserHint, UserUpdate,
+    UserWrite,
 };
 use hekatekey_identity::scim::{ScimError, ENTERPRISE_USER_SCHEMA};
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
@@ -688,13 +690,15 @@ pub(crate) async fn delete_user(
     Ok(())
 }
 
-/// Every User of the organization, rendered.
-pub(crate) async fn all_users(ctx: &Ctx) -> Result<Vec<Value>, ScimError> {
-    let records = ctx
-        .store()
-        .list_users(ctx.caller.org_id, &ctx.caller.domain)
-        .await
-        .map_err(|e| internal("listing users", e))?;
+/// The Users of the organization, rendered: at least all that `filter`
+/// matches, which the caller applies.
+pub(crate) async fn users_for(ctx: &Ctx, filter: Option<&Filter>) -> Result<Vec<Value>, ScimError> {
+    let (org_id, domain) = (ctx.caller.org_id, &ctx.caller.domain);
+    let records = match filter.and_then(UserHint::of) {
+        Some(hint) => ctx.store().find_users(org_id, domain, &hint).await,
+        None => ctx.store().list_users(org_id, domain).await,
+    };
+    let records = records.map_err(|e| internal("listing users", e))?;
     Ok(records
         .iter()
         .map(|record| render::user(&ctx.base, record).0)
@@ -966,13 +970,18 @@ pub(crate) async fn delete_group(
     Ok(())
 }
 
-/// Every Group of the organization, rendered.
-pub(crate) async fn all_groups(ctx: &Ctx) -> Result<Vec<Value>, ScimError> {
-    let records = ctx
-        .store()
-        .list_groups(ctx.caller.org_id, &ctx.caller.domain)
-        .await
-        .map_err(|e| internal("listing groups", e))?;
+/// The Groups of the organization, rendered: at least all that `filter`
+/// matches, which the caller applies.
+pub(crate) async fn groups_for(
+    ctx: &Ctx,
+    filter: Option<&Filter>,
+) -> Result<Vec<Value>, ScimError> {
+    let (org_id, domain) = (ctx.caller.org_id, &ctx.caller.domain);
+    let records = match filter.and_then(GroupHint::of) {
+        Some(hint) => ctx.store().find_groups(org_id, domain, &hint).await,
+        None => ctx.store().list_groups(org_id, domain).await,
+    };
+    let records = records.map_err(|e| internal("listing groups", e))?;
     Ok(records
         .iter()
         .map(|record| render::group(&ctx.base, record).0)

@@ -13,7 +13,7 @@ store! {
     DynamoCredentialStore
 }
 
-fn credential_key(user_id: Uuid) -> Key {
+pub(crate) fn credential_key(user_id: Uuid) -> Key {
     Key::new(user_pk(user_id), "CREDENTIAL")
 }
 

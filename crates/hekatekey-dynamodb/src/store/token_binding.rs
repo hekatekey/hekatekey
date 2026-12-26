@@ -6,7 +6,7 @@ use hekatekey_identity::storage::{ClientTokenSettings, TokenBindingStore};
 use uuid::Uuid;
 
 use super::client::api_key;
-use super::in_live_org;
+use super::{in_live_account, in_live_org};
 use super::refresh::{deny, family_key};
 use super::replay::remember;
 use crate::item::Item;
@@ -29,7 +29,7 @@ fn lineage_pk(parent: Uuid) -> String {
 impl DynamoTokenBindingStore {
     async fn binding(&self, family_id: Uuid, name: &str) -> Result<Option<String>, Error> {
         let family = self.table.get(family_key(family_id)).await?;
-        match in_live_org(&self.table, family).await? {
+        match in_live_account(&self.table, family).await? {
             Some(family) => Ok(family.opt_str(name)?.map(str::to_string)),
             None => Ok(None),
         }

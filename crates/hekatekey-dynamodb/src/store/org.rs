@@ -5,10 +5,11 @@ use hekatekey_identity::org_store::{
     validate_timezone, Membership, Organization, OrganizationStore, User,
 };
 use hekatekey_identity::role::{normalize_role, MemberStatus, Role};
+use hekatekey_identity::scim::precis::fold;
 use uuid::Uuid;
 
 use super::{
-    get_array, live, lost_race, member_key, now, org_key, query_org, user_key, user_org_key,
+    get_array, live, lost_race, member_key, now, org_key, query_org, scim, user_key, user_org_key,
     user_pk, MAX_RACES,
 };
 use crate::item::Item;
@@ -63,7 +64,7 @@ pub(crate) fn membership_from(item: &Item) -> Result<Membership, Error> {
 }
 
 /// How emails are compared.
-fn normalized(email: &str) -> String {
+pub(crate) fn normalized(email: &str) -> String {
     email.to_lowercase()
 }
 
@@ -98,6 +99,19 @@ pub(crate) fn accounts_key() -> Key {
     Key::new("DEPLOYMENT", "ACCOUNTS")
 }
 
+/// There may be an account whose email a SCIM filter compares in another
+/// form than [`normalized`] (fullwidth characters, decomposed accents), so
+/// looking for the email does not find what a filter would.
+pub(crate) fn email_forms_key() -> Key {
+    Key::new("DEPLOYMENT", "EMAILFORMS")
+}
+
+fn note_email_form(table: &Table, tx: &mut Tx, email: &str) {
+    if fold(email, false) != normalized(email) {
+        tx.put(table, Item::new(email_forms_key(), "email_forms"), None);
+    }
+}
+
 pub(crate) async fn create_user(
     table: &Table,
     tx: &mut Tx,
@@ -118,6 +132,7 @@ pub(crate) async fn create_user(
         .with("created_at", user.created_at);
     let put = tx.put(table, item, Some(Expr::absent()));
     let claim = email_sentinel(&[&normalized(email)]).claim(table, tx, &user_id.to_string());
+    note_email_form(table, tx, email);
     if table.get(accounts_key()).await?.is_none() {
         tx.put(table, Item::new(accounts_key(), "accounts"), None);
     }
@@ -147,8 +162,17 @@ pub(crate) fn create_org(
     (organization, put)
 }
 
+/// Require the account to exist, and move its revision. Whatever gives an
+/// account a membership does this, so that deciding something from "it is a
+/// member nowhere else" can be conditional on the revision.
+pub(crate) fn touch_user(table: &Table, tx: &mut Tx, user_id: Uuid) -> usize {
+    let moved = Expr::new("SET v = v + :one").value(":one", 1);
+    tx.update(table, user_key(user_id), moved, Some(Expr::exists()))
+}
+
 /// Add a member; the action's condition fails when they are one already.
-/// The caller checks that the organization and the user exist.
+/// The caller checks that the organization exists, and calls [`touch_user`]
+/// unless it creates the user.
 pub(crate) fn create_member(
     table: &Table,
     tx: &mut Tx,
@@ -156,6 +180,7 @@ pub(crate) fn create_member(
     user_id: Uuid,
     role: Role,
     status: MemberStatus,
+    suspended_at: Option<DateTime<Utc>>,
 ) -> Result<(Membership, usize), Error> {
     if role == Role::SuperAdmin {
         return Err(Error::bad_request(
@@ -170,12 +195,69 @@ pub(crate) fn create_member(
         .with("member_role", role.as_str())
         .with("member_status", status.as_str())
         .with("invited_at", at)
-        .with_opt("joined_at", joined_at);
+        .with_opt("joined_at", joined_at)
+        .with_opt("suspended_at", suspended_at);
     let membership = membership_from(&item)?;
     let put = tx.put(table, item, Some(Expr::absent()));
     let pointer = Item::new(user_org_key(user_id, org_id), "user_org").with("org_id", org_id);
     tx.put(table, pointer, None);
     Ok((membership, put))
+}
+
+/// Remove a member, if `condition` holds for the membership.
+pub(crate) fn delete_member(
+    table: &Table,
+    tx: &mut Tx,
+    org_id: Uuid,
+    user_id: Uuid,
+    condition: Expr,
+) -> usize {
+    tx.delete(table, user_org_key(user_id, org_id), None);
+    tx.delete(table, member_key(org_id, user_id), Some(condition))
+}
+
+/// Move an account from one email to another. The returned action's condition
+/// fails when the new one is taken; `None` when they compare equal.
+pub(crate) fn change_email(
+    table: &Table,
+    tx: &mut Tx,
+    user_id: Uuid,
+    old: &str,
+    new: &str,
+) -> Option<usize> {
+    let (old, new) = (normalized(old), normalized(new));
+    (old != new).then(|| {
+        release_email(table, tx, user_id, &old);
+        note_email_form(table, tx, &new);
+        email_sentinel(&[&new]).claim(table, tx, &user_id.to_string())
+    })
+}
+
+pub(crate) fn release_email(table: &Table, tx: &mut Tx, user_id: Uuid, email: &str) {
+    email_sentinel(&[&normalized(email)]).release(table, tx, &user_id.to_string());
+}
+
+/// Set an account's email and display name, if it is still at `revision`.
+pub(crate) fn update_profile(
+    table: &Table,
+    tx: &mut Tx,
+    user_id: Uuid,
+    revision: i64,
+    email: &str,
+    display_name: Option<&str>,
+) -> usize {
+    let update = Expr::new(match display_name {
+        Some(_) => "SET email = :email, display_name = :name, v = v + :one",
+        None => "SET email = :email, v = v + :one REMOVE display_name",
+    })
+    .value(":email", email)
+    .value(":one", 1);
+    let update = match display_name {
+        Some(name) => update.value(":name", name),
+        None => update,
+    };
+    let unchanged = Expr::at_revision(revision);
+    tx.update(table, user_key(user_id), update, Some(unchanged))
 }
 
 fn no_org(org_id: Uuid) -> Error {
@@ -269,6 +351,9 @@ impl OrganizationStore for DynamoOrganizationStore {
         for attempt in 0..MAX_RACES {
             let mut tx = Tx::new();
             let Some(current) = self.table.get(user_key(user_id)).await? else {
+                // What an unfinished deletion of the same id left must not
+                // become the new account's.
+                work::sweep_user(&self.table, user_id).await?;
                 let new = create_user(&self.table, &mut tx, user_id, email, display_name).await?;
                 match self.table.commit(tx).await {
                     Ok(()) => return Ok(new.user),
@@ -281,24 +366,9 @@ impl OrganizationStore for DynamoOrganizationStore {
                 continue;
             };
             let mut user = user_from(&current)?;
-            let (old, new) = (normalized(&user.email), normalized(email));
-            let update = Expr::new(match display_name {
-                Some(_) => "SET email = :email, display_name = :name, v = v + :one",
-                None => "SET email = :email, v = v + :one REMOVE display_name",
-            })
-            .value(":email", email)
-            .value(":one", 1);
-            let update = match display_name {
-                Some(name) => update.value(":name", name),
-                None => update,
-            };
-            let unchanged = Expr::at_revision(current.revision()?);
-            let put = tx.update(&self.table, user_key(user_id), update, Some(unchanged));
-            let claim = (old != new).then(|| {
-                let owner = user_id.to_string();
-                email_sentinel(&[&old]).release(&self.table, &mut tx, &owner);
-                email_sentinel(&[&new]).claim(&self.table, &mut tx, &owner)
-            });
+            let revision = current.revision()?;
+            let put = update_profile(&self.table, &mut tx, user_id, revision, email, display_name);
+            let claim = change_email(&self.table, &mut tx, user_id, &user.email, email);
             match self.table.commit(tx).await {
                 Ok(()) => {
                     user.email = email.to_string();
@@ -333,9 +403,10 @@ impl OrganizationStore for DynamoOrganizationStore {
         status: MemberStatus,
     ) -> Result<Membership, Error> {
         let mut tx = Tx::new();
-        let (membership, _) = create_member(&self.table, &mut tx, org_id, user_id, role, status)?;
+        let (membership, _) =
+            create_member(&self.table, &mut tx, org_id, user_id, role, status, None)?;
         tx.check(&self.table, org_key(org_id), Expr::live());
-        tx.check(&self.table, user_key(user_id), Expr::exists());
+        touch_user(&self.table, &mut tx, user_id);
         self.table.commit(tx).await.map_err(|e| {
             e.unexpected("the organization or user does not exist, or is a member already")
         })?;
@@ -343,17 +414,23 @@ impl OrganizationStore for DynamoOrganizationStore {
     }
 
     async fn remove_member(&self, org_id: Uuid, user_id: Uuid) -> Result<(), Error> {
-        let mut tx = Tx::new();
-        let key = member_key(org_id, user_id);
-        let member = tx.delete(&self.table, key, Some(Expr::exists()));
-        tx.delete(&self.table, user_org_key(user_id, org_id), None);
-        self.table.commit(tx).await.map_err(|e| {
-            if e.failed_at(member) {
-                no_member(org_id, user_id)
-            } else {
-                e.unexpected("remove member")
+        for attempt in 0..MAX_RACES {
+            let provisioned = self
+                .table
+                .get(scim::user_record_key(org_id, user_id))
+                .await?;
+            let mut tx = Tx::new();
+            let member = delete_member(&self.table, &mut tx, org_id, user_id, Expr::exists());
+            scim::delete_record(&self.table, &mut tx, org_id, user_id, provisioned.as_ref())?;
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                Err(e) if e.failed_at(member) => return Err(no_member(org_id, user_id)),
+                // Its SCIM record changed meanwhile.
+                Err(TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("remove member")),
             }
-        })
+        }
+        Err(lost_race("membership"))
     }
 
     async fn change_member_role(

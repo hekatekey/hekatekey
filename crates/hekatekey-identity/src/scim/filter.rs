@@ -695,6 +695,20 @@ impl Filter {
         evaluate(self, Scope::Resource(kind), node)
     }
 
+    /// The string a simple attribute must equal in everything this matches:
+    /// from `attr eq "..."`, alone or joined to the rest by `and`. `None`
+    /// when the filter does not say, or names the attribute by its schema.
+    pub fn required(&self, attr: &str) -> Option<&str> {
+        match self {
+            Filter::And(left, right) => left.required(attr).or_else(|| right.required(attr)),
+            Filter::Compare(path, CompareOp::Eq, CompValue::String(value)) => {
+                let plain = path.schema.is_none() && path.sub.is_none();
+                (plain && path.attr.eq_ignore_ascii_case(attr)).then_some(value)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether one value of a complex attribute matches (the filter of a
     /// PATCH path).
     pub fn matches_element(&self, parent: &'static AttrDef, element: &Value) -> bool {
@@ -1180,6 +1194,28 @@ mod tests {
             r#"((userName eq "a")) and ((title pr) or (nickName pr))"#,
         ] {
             assert_eq!(parse(variant).unwrap(), canonical, "{variant}");
+        }
+    }
+
+    #[test]
+    fn only_what_every_match_must_equal_is_required() {
+        let required = |filter: &str, attr: &str| {
+            let filter = parse(filter).unwrap();
+            filter.required(attr).map(str::to_string)
+        };
+        let ann = Some("ann".to_string());
+        assert_eq!(required(r#"username eq "ann""#, "userName"), ann);
+        let both = r#"active eq true and (title pr and userName eq "ann")"#;
+        assert_eq!(required(both, "userName"), ann);
+        for not_required in [
+            r#"userName eq "ann" or title pr"#,
+            r#"not (userName eq "ann")"#,
+            r#"userName sw "ann""#,
+            r#"name.userName eq "ann""#,
+            r#"emails[userName eq "ann"]"#,
+            r#"title eq "ann""#,
+        ] {
+            assert_eq!(required(not_required, "userName"), None, "{not_required}");
         }
     }
 }

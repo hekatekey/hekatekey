@@ -23,7 +23,7 @@ store! {
     DynamoAdminStore
 }
 
-fn platform_key(user_id: Uuid) -> Key {
+pub(crate) fn platform_key(user_id: Uuid) -> Key {
     Key::new(user_pk(user_id), "PLATFORM")
 }
 

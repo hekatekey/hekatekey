@@ -38,7 +38,7 @@ pub(crate) fn session_key(session_id: Uuid) -> Key {
 pub(crate) fn user_session_key(user_id: Uuid, session_id: Uuid) -> Key {
     Key::new(user_pk(user_id), format!("SESSION#{session_id}"))
 }
-fn org_session_key(org_id: Uuid, user_id: Uuid, session_id: Uuid) -> Key {
+pub(crate) fn org_session_key(org_id: Uuid, user_id: Uuid, session_id: Uuid) -> Key {
     Key::new(org_pk(org_id), format!("SESSION#{user_id}#{session_id}"))
 }
 
