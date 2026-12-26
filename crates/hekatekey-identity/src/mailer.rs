@@ -139,6 +139,52 @@ pub fn password_reset_email(to: &str, link: &str, ttl_minutes: i64) -> EmailMess
     }
 }
 
+/// The email with the code that proves an address.
+pub fn verification_email(to: &str, code: &str, ttl_minutes: i64) -> EmailMessage {
+    let text_body = format!(
+        "Your verification code is {code}\n\n\
+         Type it on the page that asked for it. It expires in {ttl_minutes} minutes.\n\n\
+         If you did not ask for this, ignore this email."
+    );
+    let html_body = format!(
+        "<p>Your verification code is <strong>{}</strong></p>\
+         <p>Type it on the page that asked for it. It expires in {ttl_minutes} minutes.</p>\
+         <p>If you did not ask for this, ignore this email.</p>",
+        html_escape(code)
+    );
+    EmailMessage {
+        to: to.to_string(),
+        subject: "Verify your email".to_string(),
+        text_body,
+        html_body: Some(html_body),
+    }
+}
+
+/// What an organization asks of a member, `actions` as they read, when they
+/// next sign in. It carries no credential.
+pub fn required_actions_email(to: &str, organization_name: &str, actions: &[&str]) -> EmailMessage {
+    let text_list: String = actions.iter().map(|a| format!("- {a}\n")).collect();
+    let html_list: String = actions
+        .iter()
+        .map(|a| format!("<li>{}</li>", html_escape(a)))
+        .collect();
+    let text_body = format!(
+        "{organization_name} asks you to complete the following the next time you sign in \
+         to one of its applications:\n\n{text_list}"
+    );
+    let html_body = format!(
+        "<p>{} asks you to complete the following the next time you sign in to one of its \
+         applications:</p><ul>{html_list}</ul>",
+        html_escape(organization_name)
+    );
+    EmailMessage {
+        to: to.to_string(),
+        subject: "Your account needs your attention".to_string(),
+        text_body,
+        html_body: Some(html_body),
+    }
+}
+
 /// The invitation email. `link` already carries the token.
 pub fn invitation_email(
     to: &str,

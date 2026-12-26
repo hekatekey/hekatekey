@@ -5,6 +5,8 @@ use hekatekey_identity::cimd::CimdError;
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use tracing::Instrument;
 
+use crate::auth::required_actions::outstanding;
+
 /// Maximum interval between background CIBA delivery passes.
 pub const CIBA_DELIVERY_TICK: StdDuration = StdDuration::from_secs(2);
 /// Maximum due ping/push deliveries claimed per batch.
@@ -36,13 +38,18 @@ pub struct CibaDeliveryReport {
 
 /// Whether `session` satisfies what `request` asks of the approver's
 /// authentication: the right user, and a second factor when its
-/// `acr_values` ask for one and the user has one.
+/// `acr_values` ask for one and the user has one. Nobody decides before doing
+/// what the organization demands: signing in again asks for it.
 pub(super) async fn session_fits(
     state: &HekatekeyState,
     request: &BackchannelRequest,
     session: &BrowserSession,
 ) -> Result<bool, ApiError> {
     if session.user_id != request.user_id {
+        return Ok(false);
+    }
+    let asked = outstanding(state, request.org_id, request.user_id).await?;
+    if !asked.is_empty() {
         return Ok(false);
     }
     let wants_two_factor = !request.parameters.acr_values.is_empty()

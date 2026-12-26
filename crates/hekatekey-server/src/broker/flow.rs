@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 use super::{resolve_org_id, BROKER_FETCH_LIMITS};
 use crate::auth::federated::{self, FederatedFlow, AMR_FEDERATED};
 use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::required_actions;
 use crate::auth::sign_in_name;
 use crate::oauth::authorize;
 use crate::oauth::interaction::{self, Authenticated};
@@ -634,16 +635,31 @@ pub async fn broker_callback(
 
     let auth_time = Utc::now();
     let amr = vec![AMR_FEDERATED.to_string()];
-    let session = crate::auth::routes::start_oidc_session(
-        &state,
-        user_id,
-        org_id,
-        &client_ctx,
-        auth_time,
-        &amr,
-        interaction.as_ref().is_some_and(|i| i.state.remember_me),
-    )
-    .await?;
+    // What the organization asks first has its pages in the authorization
+    // request, which starts the session after them. Without a request there is
+    // nowhere to ask, and no session.
+    let asked = required_actions::outstanding(&state, org_id, user_id).await?;
+    let waits = interaction.is_some() && !asked.is_empty();
+    let session = if waits {
+        None
+    } else {
+        let started = crate::auth::routes::start_oidc_session(
+            &state,
+            user_id,
+            org_id,
+            &client_ctx,
+            auth_time,
+            &amr,
+            interaction.as_ref().is_some_and(|i| i.state.remember_me),
+        );
+        match started.await {
+            Ok(session) => Some(session),
+            Err(e) => {
+                record_failure(&state, &client_ctx, org_id, &provider, "session_refused").await;
+                return Err(e);
+            }
+        }
+    };
 
     login_hardening::record(
         &state,
@@ -659,13 +675,16 @@ pub async fn broker_callback(
             })),
     )
     .await;
-    crate::ssf::events::session_established(&state, user_id, org_id, session.session_id, None)
-        .await;
-
-    let cookies = vec![
-        session.cookie,
-        federated::clear_binding_cookie(FederatedFlow::Oidc, raw_state, secure),
-    ];
+    let session_id = session.as_ref().map(|session| session.session_id);
+    if let Some(session_id) = session_id {
+        crate::ssf::events::session_established(&state, user_id, org_id, session_id, None).await;
+    }
+    let mut cookies: Vec<_> = session.map(|session| session.cookie).into_iter().collect();
+    cookies.push(federated::clear_binding_cookie(
+        FederatedFlow::Oidc,
+        raw_state,
+        secure,
+    ));
 
     // 7. Resume the OAuth interaction that started this broker login, or
     //    redirect to `return_to` (or `/`), carrying the session cookie.
@@ -677,7 +696,7 @@ pub async fn broker_callback(
             federated_org: Some(org_id),
         });
         interaction.state.organization_id = Some(org_id);
-        interaction.state.session_id = Some(session.session_id);
+        interaction.state.session_id = session_id;
         interaction.state.pending_second_factor = None;
         interaction::save(&state, &interaction).await?;
         let response = authorize::run_interaction(&state, &headers, &client_ctx, interaction).await;

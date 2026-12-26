@@ -184,6 +184,7 @@ pub mod proxy;
 pub mod rate_limit;
 pub mod refresh;
 pub mod request_object;
+pub mod required_actions;
 pub mod role;
 pub mod rules;
 pub mod saml;

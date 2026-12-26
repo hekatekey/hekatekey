@@ -51,6 +51,7 @@ use crate::keycloak_service_account_store;
 use crate::keycloak_store;
 use crate::member_names;
 use crate::oidc_store::{put_client_policy, StoredClientPolicy};
+use crate::required_action_store::{demand, write_realm_actions};
 use crate::saml_store::{insert_service_provider, replace_service_provider, set_realm_key};
 
 /// Hekatekey's membership roles, realm roles of every realm already.
@@ -137,6 +138,9 @@ pub async fn import(
     summary.org_id = org_id;
 
     write_settings(&mut tx, org_id, plan, run, &mut summary).await?;
+    write_realm_actions(&mut tx, org_id, &plan.required_actions)
+        .await
+        .map_err(db_err)?;
 
     let mut client_policy = policy.clone();
     if let Some(alg) = plan.organization_settings.signing_algorithm.as_deref() {
@@ -852,17 +856,24 @@ async fn write_user(
         }
     }
 
-    sqlx::query(
+    let joined: bool = sqlx::query_scalar(
         "INSERT INTO hekatekey_memberships (org_id, user_id, role, status, joined_at) \
          VALUES ($1, $2, $3, 'active', now()) \
-         ON CONFLICT (org_id, user_id) DO UPDATE SET role = EXCLUDED.role",
+         ON CONFLICT (org_id, user_id) DO UPDATE SET role = EXCLUDED.role \
+         RETURNING xmax = 0",
     )
     .bind(org_id)
     .bind(user_id)
     .bind(user.role.as_str())
-    .execute(&mut **tx)
+    .fetch_one(&mut **tx)
     .await
     .map_err(db_err)?;
+    // A member from before may have done them since.
+    if joined {
+        demand(tx, org_id, user_id, &user.required_actions)
+            .await
+            .map_err(db_err)?;
+    }
 
     for path in &user.groups {
         if let Some(group_id) = group_ids.get(path.as_str()) {

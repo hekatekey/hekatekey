@@ -340,6 +340,12 @@ fn admin_event_type(event: &AuditEvent) -> Option<(&'static str, &'static str, S
         T::IdentityProviderCreated => ("CREATE", "IDENTITY_PROVIDER", idp()),
         T::IdentityProviderUpdated => ("UPDATE", "IDENTITY_PROVIDER", idp()),
         T::IdentityProviderDeleted => ("DELETE", "IDENTITY_PROVIDER", idp()),
+        T::RequiredActionConfigured => (
+            "UPDATE",
+            "REQUIRED_ACTION",
+            format!("authentication/required-actions/{}", named("alias")),
+        ),
+        T::RequiredActionsDemanded => ("UPDATE", "USER", user()),
         T::ComponentCreated => ("CREATE", "COMPONENT", component()),
         T::ComponentUpdated => ("UPDATE", "COMPONENT", component()),
         T::ComponentDeleted => ("DELETE", "COMPONENT", component()),

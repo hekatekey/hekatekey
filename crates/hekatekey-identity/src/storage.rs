@@ -47,6 +47,7 @@ use crate::refresh::{
     AccessTokenDenylist, FamilyRevocationReason, FamilyStatus, RefreshExchange, RefreshRule,
     RefreshTokenRecord, RefreshTokenStore,
 };
+use crate::required_actions::RequiredActionStore;
 use crate::saml::store::SamlStorage;
 use crate::scim::store::{ScimStore, ScimTokenStore};
 use crate::seal::SealedRootKey;
@@ -984,6 +985,9 @@ pub struct Storage {
     /// LDAP directories and the members imported from them; `None` for a
     /// backend whose organizations cannot have one.
     pub directories: Option<Arc<dyn DirectoryStore>>,
+    /// Keycloak's required actions; `None` for a backend that cannot demand
+    /// any.
+    pub required_actions: Option<Arc<dyn RequiredActionStore>>,
     /// Backend health probe and optional connection-pool diagnostics.
     pub diagnostics: Arc<dyn StorageDiagnostics>,
     /// Unified background TTL / expired-row pruner.

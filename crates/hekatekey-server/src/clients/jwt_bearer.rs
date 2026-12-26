@@ -86,6 +86,7 @@ use super::authenticator::{
     authenticate, AuthEndpoint, AuthenticatedClient, ClientAuthError, PresentedCredentials,
 };
 use super::settings::{IssuerKeys, TrustedAssertionIssuer};
+use crate::auth::required_actions;
 use crate::auth::token_routes::{
     org_config, role_scopes, token_response, token_type_of, ClaimExtras, OAuthError, TokenConfig,
     TokenRequest, TokenResponse,
@@ -582,6 +583,12 @@ async fn jwt_bearer(
         return Err(OAuthError::invalid_grant(
             "the user may not act in this organization",
         ));
+    }
+    let asked = required_actions::outstanding(state, org_id, user_id)
+        .await
+        .map_err(|_| OAuthError::server("reading required actions", "lookup failed"))?;
+    if !asked.is_empty() {
+        return Err(OAuthError::invalid_grant(required_actions::NOT_SET_UP));
     }
 
     // Scopes: the role's, narrowed by the client's registration and the

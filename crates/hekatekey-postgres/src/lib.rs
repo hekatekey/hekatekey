@@ -28,6 +28,7 @@
 //! - SCIM provisioning: [`scim_store::PgScimStore`] (an organization's
 //!   provisioned Users and Groups, and SCIM tokens).
 //! - LDAP directories: [`directory_store::PgDirectoryStore`].
+//! - Required actions: [`required_action_store::PgRequiredActionStore`].
 //! - Shared Signals: [`ssf_store::PgSecurityEventSink`] (the security
 //!   event outbox) and [`ssf_store::PgSsfStore`] (streams, subjects, the
 //!   delivery queue, SET signing keys).
@@ -75,6 +76,7 @@ pub mod provision;
 pub mod prune;
 pub mod rate_limit_store;
 pub mod refresh_token_store;
+pub mod required_action_store;
 pub mod saml_store;
 pub mod schema;
 pub mod schema_delegation;
@@ -121,6 +123,7 @@ pub use provision::{NewAccount, PgProvisioner};
 pub use prune::PgPruner;
 pub use rate_limit_store::PgRateLimitStore;
 pub use refresh_token_store::{InspectedRefreshToken, PgRefreshTokenStore};
+pub use required_action_store::PgRequiredActionStore;
 pub use saml_store::PgSamlStore;
 pub use scim_store::PgScimStore;
 pub use seal_store::PgSealStore;

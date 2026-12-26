@@ -861,7 +861,7 @@ async fn kc_idp_hint_redirects_directly_and_login_page_renders_idp_buttons() {
         return;
     };
     let owner = server.client();
-    let (_owner_id, org_id) = server
+    let (owner_id, org_id) = server
         .signup_owner(&owner, "owner@hint.test", "Hint Org")
         .await;
 
@@ -1017,6 +1017,85 @@ async fn kc_idp_hint_redirects_directly_and_login_page_renders_idp_buttons() {
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
     let me = late.get(server.url("/auth/me")).send().await.unwrap();
     assert_eq!(me.status(), StatusCode::UNAUTHORIZED);
+
+    // What the organization demands of the member comes before the session,
+    // and has nowhere to be asked without an authorization request.
+    let demand = |action: &'static str| {
+        let demand = sqlx::query(
+            "INSERT INTO hekatekey_member_required_actions (org_id, user_id, action) \
+             SELECT org_id, user_id, $2 FROM hekatekey_memberships \
+             WHERE org_id = $1 AND user_id <> $3",
+        );
+        demand
+            .bind(org_id)
+            .bind(action)
+            .bind(owner_id)
+            .execute(&server.pool)
+    };
+    assert_eq!(demand("UPDATE_PROFILE").await.unwrap().rows_affected(), 1);
+    let alone = server.client();
+    let login = server.url(&format!("/auth/broker/{org_id}/corp-sso/login"));
+    let login = alone.get(login).send().await.unwrap();
+    let callback = upstream.simulate_authorize_redirect(&location(&login));
+    let refused = alone.get(&callback).send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        status_of(&alone, server.url("/auth/me")).await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let authorize = server.url(&format!(
+        "/realms/acme/protocol/openid-connect/auth?client_id={client_id}&response_type=code&redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid+email&state=rp-state-3&code_challenge={challenge}&code_challenge_method=S256&kc_idp_hint=corp-sso"
+    ));
+    let through = async || {
+        let browser = server.client();
+        let auth = browser.get(&authorize).send().await.unwrap();
+        let login = browser.get(location(&auth)).send().await.unwrap();
+        let callback = upstream.simulate_authorize_redirect(&location(&login));
+        let after = browser.get(&callback).send().await.unwrap();
+        (browser, location(&after))
+    };
+    let (browser, page) = through().await;
+    assert!(page.contains("/login/action"), "{page}");
+    let me = server.url("/auth/me");
+    assert_eq!(
+        status_of(&browser, me.clone()).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let html = browser.get(&page).send().await.unwrap();
+    let html = html.text().await.unwrap();
+    let mut form: Vec<(String, String)> = html
+        .split("<input")
+        .filter(|input| input.contains("type=\"hidden\""))
+        .map(|input| {
+            let value = |name: &str| {
+                let after = input.split(&format!("{name}=\"")).nth(1).unwrap();
+                after.split('"').next().unwrap().to_string()
+            };
+            (value("name"), value("value"))
+        })
+        .collect();
+    for (name, value) in [
+        ("email", "jit.user@example.com"),
+        ("firstName", "Jit"),
+        ("lastName", "User"),
+    ] {
+        form.push((name.to_string(), value.to_string()));
+    }
+    let done = browser.post(&page).form(&form).send().await.unwrap();
+    assert_eq!(done.status(), StatusCode::SEE_OTHER);
+    let mut next = location(&done);
+    while next.starts_with(&server.base_url) && !next.contains("/consent") {
+        let response = browser.get(&next).send().await.unwrap();
+        next = location(&response);
+    }
+    assert_eq!(status_of(&browser, me.clone()).await, StatusCode::OK);
+
+    // A password is not theirs to change: refused, not skipped.
+    demand("UPDATE_PASSWORD").await.unwrap();
+    let (browser, answer) = through().await;
+    assert!(answer.contains("error=access_denied"), "{answer}");
+    assert_eq!(status_of(&browser, me).await, StatusCode::UNAUTHORIZED);
 
     server.db.cleanup().await;
 }

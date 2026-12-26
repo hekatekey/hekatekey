@@ -1086,6 +1086,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "The sealed password of a realm's mail server",
         sql: crate::keycloak_admin_store::MAIL_MIGRATIONS,
     },
+    Migration {
+        version: "0024_required_actions",
+        description: "What members must do before signing in, and the actions each realm uses",
+        sql: crate::required_action_store::MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

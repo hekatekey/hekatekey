@@ -48,6 +48,7 @@ mod keys;
 mod permissions;
 mod profile;
 mod realms;
+mod required_actions;
 mod roles;
 mod saml_clients;
 mod scopes;
@@ -390,6 +391,23 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             get(identity_providers::get)
                 .put(identity_providers::update)
                 .delete(identity_providers::delete),
+        )
+        // required actions
+        .at(
+            &format!("{r}/authentication/required-actions"),
+            get(required_actions::list),
+        )
+        .at(
+            &format!("{r}/authentication/required-actions/{{alias}}"),
+            get(required_actions::get).put(required_actions::update),
+        )
+        .at(
+            &format!("{r}/authentication/required-actions/{{alias}}/raise-priority"),
+            post(required_actions::raise),
+        )
+        .at(
+            &format!("{r}/authentication/required-actions/{{alias}}/lower-priority"),
+            post(required_actions::lower),
         )
         // LDAP directories
         .at(

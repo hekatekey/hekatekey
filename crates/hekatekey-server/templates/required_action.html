@@ -11,7 +11,8 @@
   <input type="hidden" name="interaction" value="{{ interaction }}">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   {% if action.alias == "UPDATE_PASSWORD" %}
-  {% if not action.initiated %}<p class="ws-subtitle" id="password-expired">{{ t["action.password_expired"] }}</p>{% endif %}
+  {% if action.demanded %}<p class="ws-subtitle" id="password-demanded">{{ t["action.password_demanded"] }}</p>
+  {% elif not action.initiated %}<p class="ws-subtitle" id="password-expired">{{ t["action.password_expired"] }}</p>{% endif %}
   <div class="ws-field">
     <label class="ws-label" for="password-new">{{ t["action.password_new"] }}</label>
     <input class="ws-input" id="password-new" name="password-new" type="password" autocomplete="new-password" required autofocus>
@@ -34,6 +35,12 @@
     <label class="ws-label" for="lastName">{{ t["action.last_name"] }}</label>
     <input class="ws-input" id="lastName" name="lastName" type="text" autocomplete="family-name" value="{{ profile.lastName }}" required>
   </div>
+  {% elif action.alias == "VERIFY_EMAIL" %}
+  {% if verify.address %}<p class="ws-subtitle">{{ t["action.email_sent"] }} <strong id="email-address">{{ verify.address }}</strong></p>
+  <div class="ws-field">
+    <label class="ws-label" for="code">{{ t["action.email_code"] }}</label>
+    <input class="ws-input ws-input-code" id="code" name="code" type="text" autocomplete="one-time-code" autocapitalize="characters" required autofocus>
+  </div>{% endif %}
   {% elif action.alias == "CONFIGURE_TOTP" %}
   <p class="ws-subtitle">{{ t["action.totp_help"] }}</p>
   <p class="ws-code-display" id="totp-secret">{{ totp.secret }}</p>
@@ -65,6 +72,7 @@
     <button class="ws-button" id="kc-accept" type="submit" name="accept" value="on">{{ t["action.accept"] }}</button>
   {% else %}
     {% if action.initiated %}<button class="ws-button ws-button-secondary" id="cancel-aia" type="submit" name="cancel-aia" value="true" formnovalidate>{{ t["action.cancel"] }}</button>{% endif %}
+    {% if action.alias == "VERIFY_EMAIL" %}<button class="ws-button ws-button-secondary" id="email-resend" type="submit" name="resend" value="on" formnovalidate>{{ t["action.email_resend"] }}</button>{% endif %}
     <button class="ws-button" id="kc-submit" type="submit">{% if action.alias == "delete_account" %}{{ t["action.delete_confirm"] }}{% else %}{{ t["action.submit"] }}{% endif %}</button>
   {% endif %}
   </div>

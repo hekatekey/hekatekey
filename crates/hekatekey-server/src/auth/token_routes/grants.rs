@@ -1,4 +1,5 @@
 use super::*;
+use crate::auth::required_actions;
 
 // ── first pair from a session ────────────────────────────────────────────
 
@@ -49,6 +50,7 @@ pub async fn session_token(
     if cookie_session != Some(user.session_id) {
         return Err(unauthorized().into());
     }
+    required_actions::require_none(auth, user.org_id, user.user_id).await?;
     let session = auth
         .sessions
         .get_session(user.session_id)
@@ -978,6 +980,10 @@ pub(crate) async fn operator_password_grant(
         .get_membership(org_id, user.user_id)
         .await
         .map_err(|e| internal_error("reading a membership", e))?;
+    let asked = required_actions::outstanding(auth, org_id, user.user_id).await?;
+    if !asked.is_empty() {
+        return Err(OAuthError::invalid_grant(required_actions::NOT_SET_UP).into());
+    }
     let config = unsealed(auth, Some(org_id)).await?;
     let session = crate::auth::routes::start_session(
         auth,

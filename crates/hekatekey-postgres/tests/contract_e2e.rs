@@ -6,7 +6,7 @@ use std::str::FromStr;
 use hekatekey_identity::storage::Storage;
 use hekatekey_storage_contract::configuration::ConfigurationStores;
 use hekatekey_storage_contract::saml::SamlStores;
-use hekatekey_storage_contract::{DirectoryStores, MemberNameStores, Stores};
+use hekatekey_storage_contract::{DirectoryStores, MemberNameStores, RequiredActionStores, Stores};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use uuid::Uuid;
@@ -87,6 +87,17 @@ async fn open_directories() -> Option<(DirectoryStores, TestDb)> {
     Some((stores, db))
 }
 
+async fn open_required_actions() -> Option<(RequiredActionStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let stores = RequiredActionStores {
+        orgs: storage.orgs,
+        provisioner: storage.provisioner,
+        scim: storage.scim,
+        required_actions: storage.required_actions.expect("PostgreSQL has them"),
+    };
+    Some((stores, db))
+}
+
 async fn open_saml() -> Option<(SamlStores, TestDb)> {
     let (storage, db) = scratch().await?;
     Some((storage.into(), db))
@@ -106,6 +117,7 @@ hekatekey_storage_contract::identity_contract!(open);
 hekatekey_storage_contract::configuration_contract!(open_configuration);
 hekatekey_storage_contract::member_name_contract!(open_member_names);
 hekatekey_storage_contract::directory_contract!(open_directories);
+hekatekey_storage_contract::required_action_contract!(open_required_actions);
 hekatekey_storage_contract::keycloak_contract!(open);
 hekatekey_storage_contract::saml_contract!(open_saml);
 

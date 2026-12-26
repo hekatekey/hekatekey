@@ -511,8 +511,8 @@ async fn kc_action_runs_a_required_action_and_reports_its_status() {
     let (_, me) = get_json(&account(&app, "acme", "/"), access).await;
     assert_eq!(me["lastName"], "Byron");
 
-    // VERIFY_EMAIL on an unverified address: Hekatekey sends no
-    // verification mail, so the action ends `error` without a page.
+    // VERIFY_EMAIL on an unverified address asks for a code, and may be put
+    // off.
     let (landing, _) = start(
         &app,
         &other,
@@ -523,9 +523,42 @@ async fn kc_action_runs_a_required_action_and_reports_its_status() {
         &[("kc_action", "VERIFY_EMAIL"), ("prompt", "login")],
     )
     .await;
-    let landing = to_client(&other, landing).await;
+    let page = landing.page();
+    let put_off = other.submit(&page, &[], Some(("cancel-aia", "true")));
+    let landing = to_client(&other, put_off.await).await;
     assert_eq!(landing.param("kc_action").as_deref(), Some("VERIFY_EMAIL"));
-    assert!(landing.param("kc_action_status").is_some());
+    assert_eq!(
+        landing.param("kc_action_status").as_deref(),
+        Some("cancelled")
+    );
+
+    // An action the realm has not enabled, as these two are not in a new
+    // one: `error`, no page.
+    for disabled in ["TERMS_AND_CONDITIONS", "delete_account"] {
+        let asked = [("kc_action", disabled), ("prompt", "login")];
+        let password = "a brand new passphrase";
+        let started = start(
+            &app,
+            &other,
+            "acme",
+            &user.email,
+            password,
+            &client_id,
+            &asked,
+        );
+        let landing = to_client(&other, started.await.0).await;
+        assert_eq!(landing.param("kc_action_status").as_deref(), Some("error"));
+        assert!(landing.param("code").is_some());
+        sqlx::query(
+            "INSERT INTO hekatekey_realm_required_actions \
+             (org_id, action, name, enabled, default_action, priority) \
+             SELECT org_id, $1, $1, true, false, 20 FROM hekatekey_organizations",
+        )
+        .bind(disabled)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
 
     // TERMS_AND_CONDITIONS: accepting records the time in the attribute…
     let (landing, request) = start(

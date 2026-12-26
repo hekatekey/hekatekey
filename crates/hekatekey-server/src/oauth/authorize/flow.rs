@@ -272,9 +272,11 @@ pub(crate) enum Step {
         org_id: Uuid,
         scopes: Vec<String>,
     },
-    /// Keycloak's application-initiated action (`kc_action`): its page.
+    /// A required action's page: the organization's (`demanded`), or
+    /// Keycloak's application-initiated one (`kc_action`).
     RequiredAction {
-        action: crate::ui::required_action::RequiredAction,
+        action: RequiredAction,
+        demanded: bool,
         user_id: Uuid,
         org_id: Uuid,
     },
@@ -341,11 +343,8 @@ pub(super) async fn needs_fresh_login(
     }
     // Keycloak's `maxAuthAge` of an application-initiated action
     // (`RequiredActionProvider.getMaxAuthAge`, 300 s by default).
-    if let Some(action) = crate::ui::required_action::RequiredAction::requested(request) {
-        if action
-            .needs_login(state, session.org_id, session.auth_time)
-            .await?
-        {
+    if let Some(action) = required_action::requested(request) {
+        if required_action::needs_login(state, action, session.org_id, session.auth_time).await? {
             return Ok(true);
         }
     }
@@ -569,7 +568,8 @@ pub(crate) async fn advance(
             ));
         }
         return Ok(Step::RequiredAction {
-            action: crate::ui::required_action::RequiredAction::UpdatePassword,
+            action: RequiredAction::UpdatePassword,
+            demanded: false,
             user_id: identity.user_id,
             org_id,
         });
@@ -603,11 +603,8 @@ pub(crate) async fn advance(
     let expired = used_password
         && crate::auth::new_password::expired(state, org_id, identity.user_id).await?;
     if expired && !identity.fresh {
-        let change = crate::ui::required_action::RequiredAction::UpdatePassword;
-        if change
-            .needs_login(state, org_id, identity.auth_time)
-            .await?
-        {
+        let change = RequiredAction::UpdatePassword;
+        if required_action::needs_login(state, change, org_id, identity.auth_time).await? {
             if prompt_none {
                 return Err(error(
                     flow,
@@ -633,6 +630,13 @@ pub(crate) async fn advance(
         ));
     }
 
+    // What the organization demands of the user comes before any session of
+    // theirs, whichever way they signed in and whatever they opened.
+    let demanded = outstanding(state, org_id, identity.user_id).await?;
+    if let Some(action) = demanded.first() {
+        return demand(state, flow, &identity, org_id, *action).await;
+    }
+
     // 3. The session this authorization belongs to (`None` on the headless
     // API, which cannot set the cookie: the browser establishes it when it
     // resumes, after consent).
@@ -646,7 +650,7 @@ pub(crate) async fn advance(
                 "the user must change their password",
             ));
         }
-        return Ok(crate::ui::required_action::password_expired(
+        return Ok(required_action::password_expired(
             flow,
             identity.user_id,
             org_id,
@@ -690,11 +694,10 @@ pub(crate) async fn advance(
     if identity.federated_org.is_some() {
         let by_directory = crate::auth::federated::is_by_directory(&identity.amr);
         let user = by_directory.then_some(identity.user_id);
-        crate::ui::required_action::refuse_credential_change(state, flow, user).await?;
+        required_action::refuse_credential_change(state, flow, user).await?;
     }
-    if let Some(step) =
-        crate::ui::required_action::pending(flow, identity.user_id, org_id, session_id)
-    {
+    required_action::refuse_disabled(state, flow, org_id).await?;
+    if let Some(step) = required_action::pending(flow, identity.user_id, org_id, session_id) {
         return Ok(step);
     }
 
@@ -796,6 +799,57 @@ pub(crate) async fn advance(
     )
     .await?;
     Ok(Step::Done(response))
+}
+
+/// The step for `action`, which `org_id` demands of `identity`.
+async fn demand(
+    state: &HekatekeyState,
+    flow: &Flow,
+    identity: &Identity,
+    org_id: Uuid,
+    action: RequiredAction,
+) -> Result<Step, Rejection> {
+    if flow.request.prompt.none {
+        return Err(error(
+            flow,
+            "interaction_required",
+            "the user has required actions to complete",
+        ));
+    }
+    if action.changes_credentials() {
+        // An identity provider's word does not set the account's credentials;
+        // the user's own sign-in does.
+        let by_directory = crate::auth::federated::is_by_directory(&identity.amr);
+        let directory_user = by_directory.then_some(identity.user_id);
+        if identity.federated_org.is_some()
+            && !required_action::directory_password(state, action, directory_user).await?
+        {
+            if identity.fresh {
+                return Err(error(
+                    flow,
+                    "access_denied",
+                    "a required action needs the account's own credentials to sign in",
+                ));
+            }
+            return Ok(Step::Login);
+        }
+        // Set only by who has just signed in.
+        if !identity.fresh
+            && required_action::needs_login(state, action, org_id, identity.auth_time).await?
+        {
+            return Ok(Step::Login);
+        }
+    }
+    // The headless API has no page for it: the browser runs it on resume.
+    if !flow.in_browser {
+        return Ok(Step::Resume);
+    }
+    Ok(Step::RequiredAction {
+        action,
+        demanded: true,
+        user_id: identity.user_id,
+        org_id,
+    })
 }
 
 /// The organizations `user_id` may authorize this client in.
@@ -936,8 +990,12 @@ pub(super) async fn establish_session(
                 "totp"
             } else if identity.amr.iter().any(|m| m == "mfa") {
                 "backup_code"
-            } else {
+            } else if identity.amr.iter().any(|m| m == "pwd") {
                 "password"
+            } else if identity.federated_org.is_some() {
+                "federated"
+            } else {
+                "passkey"
             },
         )
         .await;

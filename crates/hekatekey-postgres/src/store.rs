@@ -20,6 +20,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::member_names;
+use crate::required_action_store::demand_defaults;
 
 pub struct PgOrganizationStore {
     pool: PgPool,
@@ -340,6 +341,9 @@ impl OrganizationStore for PgOrganizationStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
+        demand_defaults(&mut tx, org_id, user_id)
+            .await
+            .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
 
         membership_from_row(&row)

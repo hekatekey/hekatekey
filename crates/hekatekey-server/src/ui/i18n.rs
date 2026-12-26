@@ -315,6 +315,11 @@ pub const KEYS: &[(&str, &str, &str)] = &[
         "Your password has expired. Choose a new one to continue.",
         "Sua senha expirou. Escolha uma nova para continuar.",
     ),
+    (
+        "action.password_demanded",
+        "Choose a new password to continue.",
+        "Escolha uma nova senha para continuar.",
+    ),
     ("action.password_confirm", "Confirm password", "Confirmar senha"),
     ("action.logout_sessions", "Sign out from other devices", "Sair dos outros dispositivos"),
     ("action.error.password_mismatch", "Passwords don't match.", "As senhas não coincidem."),
@@ -334,6 +339,36 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("action.email", "Email", "E-mail"),
     ("action.error.email", "Enter a valid email address.", "Digite um e-mail válido."),
     ("action.error.profile", "These details could not be saved.", "Não foi possível salvar estes dados."),
+    ("action.VERIFY_EMAIL.heading", "Verify your email", "Verificar seu e-mail"),
+    ("action.email_sent", "Enter the code we sent to:", "Digite o código que enviamos para:"),
+    ("action.email_code", "Code", "Código"),
+    ("action.email_resend", "Send another code", "Enviar outro código"),
+    ("action.email_sent_again", "We sent you a new code.", "Enviamos um novo código."),
+    (
+        "action.error.email_code",
+        "Wrong or expired code.",
+        "Código errado ou expirado.",
+    ),
+    (
+        "action.error.email_tries",
+        "Too many tries. Sign in again later.",
+        "Tentativas demais. Entre de novo mais tarde.",
+    ),
+    (
+        "action.error.email_limit",
+        "Too many codes were sent. Try again later.",
+        "Muitos códigos foram enviados. Tente de novo mais tarde.",
+    ),
+    (
+        "action.error.email_not_sent",
+        "The code could not be sent. Try again later.",
+        "Não foi possível enviar o código. Tente de novo mais tarde.",
+    ),
+    (
+        "action.error.email_missing",
+        "Your account has no email address. Ask your organization's administrator.",
+        "Sua conta não tem e-mail. Fale com o administrador da sua organização.",
+    ),
     ("action.CONFIGURE_TOTP.heading", "Mobile authenticator setup", "Configurar autenticador"),
     (
         "action.totp_help",

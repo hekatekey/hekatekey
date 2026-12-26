@@ -1686,3 +1686,52 @@ async fn a_member_without_an_email_is_asked_by_user_name() {
     assert_eq!(id["sub"], bob.as_str());
     world.db.cleanup().await;
 }
+
+#[tokio::test]
+async fn nobody_approves_before_doing_what_the_organization_demands() {
+    let Some(world) = world("ciba_required_action", json!({}), None).await else {
+        return;
+    };
+    let demand = || {
+        sqlx::query(
+            "INSERT INTO hekatekey_member_required_actions (org_id, user_id, action) \
+             SELECT org_id, user_id, 'UPDATE_PROFILE' FROM hekatekey_memberships",
+        )
+        .execute(&world.pool)
+    };
+    let client = ciba_client(&world, "poll", json!({})).await;
+    let ask = [("scope", "openid"), ("login_hint", "ada@example.com")];
+    let (status, started) = bc_authorize(&world, &client, &ask).await;
+    assert_eq!(status, 200, "{started}");
+    let auth_req_id = started["auth_req_id"].as_str().unwrap();
+    demand().await.unwrap();
+
+    // The inbox of a session from before.
+    let requests = pending(&world).await;
+    let approval = requests[0]["id"].as_str().unwrap();
+    let (status, refused) = inbox_decide(&world, approval, "approve").await;
+    assert!(status >= 400, "{status} {refused}");
+
+    // The page: the action first.
+    let link = world.mailer.approve_link("ada@example.com").await;
+    let browser = Browser::new(&world.app);
+    let login = browser.open(&link).await.page();
+    let page = browser.login(&login, "ada@example.com", PASSWORD).await;
+    let page = page.page();
+    assert!(page.has("#kc-action"), "{}", page.body);
+    let profile = [
+        ("email", "ada@example.com"),
+        ("firstName", "Ada"),
+        ("lastName", "Lovelace"),
+    ];
+    let approval = browser.submit(&page, &profile, None).await.page();
+    assert!(approval.has("button#approve"), "{}", approval.body);
+    // Demanded again before they decide.
+    demand().await.unwrap();
+    let approve = Some(("decision", "approve"));
+    let again = browser.submit(&approval, &[], approve).await.page();
+    assert!(!again.has("#result"), "{}", again.body);
+    let (_, body) = poll(&world, &client, auth_req_id).await;
+    assert_eq!(body["error"], "authorization_pending");
+    world.db.cleanup().await;
+}

@@ -71,6 +71,7 @@ pub fn storage(pool: PgPool) -> Storage {
         keycloak_importer: Some(Arc::new(PgKeycloakImporter::new(pool.clone()))),
         installer: Arc::new(PgInstaller::new(pool.clone())),
         directories: Some(Arc::new(PgDirectoryStore::new(pool.clone()))),
+        required_actions: Some(Arc::new(PgRequiredActionStore::new(pool.clone()))),
         diagnostics: Arc::new(PgDiagnostics::new(pool.clone())),
         pruner: Arc::new(PgPruner::new(pool)),
     }

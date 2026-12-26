@@ -11,7 +11,10 @@ use axum::Json;
 use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_storage::RoleHolder;
+use hekatekey_identity::mailer::required_actions_email;
+use hekatekey_identity::org_store::User;
 use hekatekey_identity::refresh::FamilyRevocationReason;
+use hekatekey_identity::required_actions::RequiredAction;
 use hekatekey_identity::scim::store::ScimUserRecord;
 use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
 use hekatekey_identity::security_event::InitiatingEntity;
@@ -20,16 +23,20 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::groups::{group_brief, group_paths};
+use super::required_actions;
 use super::roles::group_grants;
 use super::service_accounts::{self, account, account_to_change, Account};
 use super::{created, db, millis, object, page, search_term, Admin, KcError, KcResult, Realm};
 use crate::auth::admin_routes::sign_out_in_org;
 use crate::auth::login_hardening::ClientContext;
 use crate::auth::password_reset_routes::{issue_password_reset, ResetMail};
+use crate::auth::required_actions::realm_actions;
+use crate::keycloak::mail::mailer_of;
 use crate::scim::service;
 use crate::HekatekeyState;
 
 const USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
+const UPDATE_PASSWORD: &str = "UPDATE_PASSWORD";
 const PATCH_OP: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
 
 // ── reading ──────────────────────────────────────────────────────────────
@@ -38,7 +45,16 @@ const PATCH_OP: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
 #[derive(Default)]
 pub(super) struct Extras {
     verified: HashMap<Uuid, bool>,
+    required: HashMap<Uuid, Vec<RequiredAction>>,
     attributes: HashMap<Uuid, Map<String, Value>>,
+}
+
+impl Extras {
+    fn demanded(&self, user_id: Uuid) -> Vec<&'static str> {
+        let actions = self.required.get(&user_id);
+        let actions = actions.into_iter().flatten();
+        actions.map(|action| action.alias()).collect()
+    }
 }
 
 pub(super) async fn extras(state: &HekatekeyState, org_id: Uuid, ids: &[Uuid]) -> KcResult<Extras> {
@@ -52,8 +68,16 @@ pub(super) async fn extras(state: &HekatekeyState, org_id: Uuid, ids: &[Uuid]) -
         .user_attributes(org_id, ids)
         .await
         .map_err(db("reading user attributes"))?;
+    let required = match &state.storage.required_actions {
+        Some(store) => store
+            .demanded(org_id, ids)
+            .await
+            .map_err(db("reading required actions"))?,
+        None => HashMap::new(),
+    };
     Ok(Extras {
         verified,
+        required,
         attributes: attributes
             .into_iter()
             .filter_map(|(id, v)| match v {
@@ -112,7 +136,7 @@ pub(super) fn representation(record: &ScimUserRecord, extras: &Extras) -> Value 
         "createdTimestamp": millis(record.member_since),
         "totp": false,
         "disableableCredentialTypes": [],
-        "requiredActions": [],
+        "requiredActions": extras.demanded(record.user_id),
         "notBefore": 0,
         "access": {
             "manageGroupMembership": true,
@@ -366,8 +390,9 @@ pub(super) async fn get(
 
 // ── writing ──────────────────────────────────────────────────────────────
 
-/// The password among a representation's `credentials`.
-fn password(body: &Map<String, Value>) -> KcResult<Option<String>> {
+/// The password among a representation's `credentials`, and whether it is
+/// temporary.
+fn password(body: &Map<String, Value>) -> KcResult<Option<(String, bool)>> {
     let Some(credentials) = body.get("credentials").and_then(Value::as_array) else {
         return Ok(None);
     };
@@ -382,7 +407,8 @@ fn password(body: &Map<String, Value>) -> KcResult<Option<String>> {
             )));
         }
         if let Some(value) = credential.get("value").and_then(Value::as_str) {
-            return Ok(Some(value.to_string()));
+            let temporary = credential.get("temporary").and_then(Value::as_bool);
+            return Ok(Some((value.to_string(), temporary == Some(true))));
         }
     }
     Ok(None)
@@ -539,8 +565,16 @@ pub(super) async fn create(
     if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
         scim["active"] = Value::Bool(enabled);
     }
-    if let Some(password) = password(&body)? {
+    let mut aliases = required_actions::listed(&body)?.unwrap_or_default();
+    if let Some((password, temporary)) = password(&body)? {
         scim["password"] = Value::String(password);
+        aliases.extend(temporary.then(|| UPDATE_PASSWORD.to_string()));
+    }
+    let actions = realm_actions(&state, realm.org_id).await?;
+    let demanded = required_actions::demandable(&actions, &aliases, &[])?;
+    required_actions::check_possible(&state, realm.org_id, None, &demanded).await?;
+    if !demanded.is_empty() {
+        required_actions::store(&state)?;
     }
     let ctx = admin.scim(&state, &realm, client).await?;
     let outcome = service::create_user(&ctx, &scim)
@@ -552,6 +586,12 @@ pub(super) async fn create(
         .and_then(Value::as_str)
         .and_then(|id| Uuid::parse_str(id).ok())
         .ok_or_else(|| KcError::internal("creating a user", "no id in the result"))?;
+    let asked = required_actions::demand(&state, &admin, realm.org_id, user_id, &demanded, &[]);
+    if let Err(e) = asked.await {
+        // Not to be left able to sign in without them.
+        service::delete_user(&ctx, &user_id.to_string(), None).await?;
+        return Err(e);
+    }
     apply_extras(&state, &realm, user_id, &body).await?;
     for group in groups {
         state
@@ -668,17 +708,44 @@ pub(super) async fn update(
     if let Some(enabled) = body.get("enabled").and_then(Value::as_bool) {
         operations.push(replace("active", Value::Bool(enabled)));
     }
-    if let Some(password) = password(&body)? {
+    let mut temporary = false;
+    if let Some((password, for_now)) = password(&body)? {
         operations.push(replace("password", Value::String(password)));
+        temporary = for_now;
     }
+    // The list replaces what is demanded; a temporary password adds to it.
+    let (org_id, user_id) = (realm.org_id, current.user_id);
+    let extras = extras(&state, org_id, &[user_id]).await?;
+    let now = extras.required.get(&user_id).cloned().unwrap_or_default();
+    let listed = required_actions::listed(&body)?;
+    let mut aliases = listed.clone().unwrap_or_default();
+    aliases.extend(temporary.then(|| UPDATE_PASSWORD.to_string()));
+    let actions = realm_actions(&state, org_id).await?;
+    let mut wanted = required_actions::demandable(&actions, &aliases, &now)?;
+    let lifted: Vec<RequiredAction> = match listed {
+        Some(_) => now
+            .iter()
+            .filter(|a| !wanted.contains(a))
+            .copied()
+            .collect(),
+        None => Vec::new(),
+    };
+    wanted.retain(|action| !now.contains(action));
+    required_actions::check_possible(&state, org_id, Some(user_id), &wanted).await?;
     let ctx = admin.scim(&state, &realm, client).await?;
     if current.provisioned.is_none() && !operations.is_empty() {
         // A member no identity provider wrote yet: the SCIM view starts
         // from the account (its email as the userName).
         operations.insert(0, replace("userName", Value::String(current.user_name())));
     }
-    patch(&ctx, current.user_id, operations, account_email).await?;
-    apply_extras(&state, &realm, current.user_id, &body).await?;
+    // Demanded before the password changes, lifted after everything else.
+    let added = required_actions::demand(&state, &admin, org_id, user_id, &wanted, &[]).await?;
+    if let Err(e) = patch(&ctx, user_id, operations, account_email).await {
+        required_actions::demand(&state, &admin, org_id, user_id, &[], &added).await?;
+        return Err(e);
+    }
+    apply_extras(&state, &realm, user_id, &body).await?;
+    required_actions::demand(&state, &admin, org_id, user_id, &[], &lifted).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -711,10 +778,11 @@ pub(super) struct Credential {
     #[serde(rename = "type")]
     kind: Option<String>,
     value: Option<String>,
+    temporary: Option<bool>,
 }
 
-/// `PUT /users/{id}/reset-password`: set the password. `temporary` is not
-/// supported (Hekatekey has no required actions) and is ignored.
+/// `PUT /users/{id}/reset-password`: set the password. A `temporary` one has
+/// to be changed at the next sign-in to this realm; any other lifts that.
 pub(super) async fn reset_password(
     State(state): State<HekatekeyState>,
     admin: Admin,
@@ -738,7 +806,25 @@ pub(super) async fn reset_password(
     if current.provisioned.is_none() {
         operations.insert(0, replace("userName", Value::String(current.user_name())));
     }
-    patch(&ctx, current.user_id, operations, None).await?;
+    let (org_id, user_id) = (realm.org_id, current.user_id);
+    let change = [RequiredAction::UpdatePassword];
+    let mut added = Vec::new();
+    if credential.temporary == Some(true) {
+        let actions = realm_actions(&state, org_id).await?;
+        required_actions::demandable(&actions, &[UPDATE_PASSWORD.to_string()], &[])?;
+        required_actions::check_possible(&state, org_id, Some(user_id), &change).await?;
+        added = required_actions::demand(&state, &admin, org_id, user_id, &change, &[]).await?;
+    }
+    if let Err(e) = patch(&ctx, user_id, operations, None).await {
+        required_actions::demand(&state, &admin, org_id, user_id, &[], &added).await?;
+        return Err(e);
+    }
+    if credential.temporary != Some(true) {
+        let extras = extras(&state, org_id, &[user_id]).await?;
+        if extras.demanded(user_id).contains(&UPDATE_PASSWORD) {
+            required_actions::demand(&state, &admin, org_id, user_id, &[], &change).await?;
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -747,10 +833,96 @@ pub(super) struct ActionsQuery {
     lifespan: Option<i64>,
 }
 
-/// `PUT /users/{id}/execute-actions-email`: `UPDATE_PASSWORD` sends the
-/// Hekatekey password-reset email, good for `lifespan` seconds or the
-/// realm's `actionTokenGeneratedByAdminLifespan`; other actions have no
-/// equivalent.
+/// The address mail to a member goes to: the account's, or the one its
+/// directory gives.
+async fn address_of(state: &HekatekeyState, org_id: Uuid, account: &User) -> KcResult<String> {
+    let address = match &account.email {
+        Some(address) => Some(address.clone()),
+        None => {
+            let (storage, org) = (&state.storage, Some(org_id));
+            crate::auth::sign_in_name::directory_email(storage, org, account.user_id).await?
+        }
+    };
+    // `UserResource.java`, `executeActionsEmail`.
+    address.ok_or_else(|| KcError::bad_request("User email missing"))
+}
+
+/// Ask a member for `aliases` by email. `UPDATE_PASSWORD` is the
+/// password-reset link, good for `lifespan`; the others are asked at the
+/// next sign-in, which the email says. All or none.
+async fn ask_by_email(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    user_id: Uuid,
+    aliases: &[String],
+    lifespan: Option<i64>,
+) -> KcResult<StatusCode> {
+    if aliases.is_empty() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let org_id = realm.org_id;
+    let actions = realm_actions(state, org_id).await?;
+    let mut asked = required_actions::demandable(&actions, aliases, &[])?;
+    required_actions::check_possible(state, org_id, Some(user_id), &asked).await?;
+    let account = state.orgs.get_user(user_id).await?;
+    let address = address_of(state, org_id, &account).await?;
+    let settings = state.org_settings(org_id).await?;
+    let lasting = match lifespan {
+        None => settings.admin_link_ttl,
+        Some(seconds) if (60..=86_400).contains(&seconds) => chrono::Duration::seconds(seconds),
+        Some(_) => {
+            return Err(KcError::bad_request(
+                "lifespan: between 60 and 86400 seconds",
+            ))
+        }
+    };
+    // Before the others, for it may be refused.
+    if asked.contains(&RequiredAction::UpdatePassword) {
+        match issue_password_reset(state, &account, lasting).await? {
+            ResetMail::Sent => {
+                let event = AuditEventType::PasswordResetRequested;
+                admin
+                    .audit(state, org_id, event, Some(user_id), json!({}))
+                    .await;
+            }
+            ResetMail::TooMany => {
+                return Err(KcError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "The account was sent as many password reset emails as it may within an hour",
+                ));
+            }
+            ResetMail::Pointless => {}
+        }
+        asked.retain(|action| *action != RequiredAction::UpdatePassword);
+    }
+    if asked.is_empty() {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let added = required_actions::demand(state, admin, org_id, user_id, &asked, &[]).await?;
+    let names: Vec<&str> = actions
+        .iter()
+        .filter(|own| asked.contains(&own.action))
+        .map(|own| own.name.as_str())
+        .collect();
+    let sent = async {
+        let organization = state.orgs.get_organization(org_id).await?.name;
+        let message = required_actions_email(&address, &organization, &names);
+        let mailer = mailer_of(state, org_id, &settings).await?;
+        mailer.send(&message).await
+    };
+    if let Err(e) = sent.await {
+        required_actions::demand(state, admin, org_id, user_id, &[], &added).await?;
+        tracing::warn!(error = %e, %user_id, "a required actions email was not sent");
+        return Err(KcError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to send execute actions email",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /users/{id}/execute-actions-email` ([`ask_by_email`]).
 pub(super) async fn execute_actions_email(
     State(state): State<HekatekeyState>,
     admin: Admin,
@@ -759,71 +931,22 @@ pub(super) async fn execute_actions_email(
     Json(actions): Json<Vec<String>>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
-    let current = account_to_change(&state, &admin, &realm, &id)
-        .await?
-        .member()?;
-    if let Some(other) = actions.iter().find(|a| a.as_str() != "UPDATE_PASSWORD") {
-        return Err(KcError::not_implemented(format!(
-            "required action {other:?} is not supported: only UPDATE_PASSWORD, which sends \
-             the password-reset email"
-        )));
-    }
-    if actions.is_empty() {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    let account = state.orgs.get_user(current.user_id).await?;
-    let storage = &state.storage;
-    let org = Some(realm.org_id);
-    if account.email.is_none()
-        && crate::auth::sign_in_name::directory_email(storage, org, account.user_id)
-            .await?
-            .is_none()
-    {
-        // `UserResource.java`, `executeActionsEmail`.
-        return Err(KcError::bad_request("User email missing"));
-    }
-    let lasting = match query.lifespan {
-        None => state.org_settings(realm.org_id).await?.admin_link_ttl,
-        Some(seconds) if (60..=86_400).contains(&seconds) => chrono::Duration::seconds(seconds),
-        Some(_) => {
-            return Err(KcError::bad_request(
-                "lifespan: between 60 and 86400 seconds",
-            ))
-        }
-    };
-    match issue_password_reset(&state, &account, lasting).await? {
-        ResetMail::Sent => {
-            admin
-                .audit(
-                    &state,
-                    realm.org_id,
-                    AuditEventType::PasswordResetRequested,
-                    Some(account.user_id),
-                    json!({}),
-                )
-                .await;
-        }
-        ResetMail::TooMany => {
-            return Err(KcError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "The account was sent as many password reset emails as it may within an hour",
-            ));
-        }
-        ResetMail::Pointless => {}
-    }
-    Ok(StatusCode::NO_CONTENT)
+    let current = account_to_change(&state, &admin, &realm, &id).await?;
+    let user_id = current.member()?.user_id;
+    ask_by_email(&state, &admin, &realm, user_id, &actions, query.lifespan).await
 }
 
+/// `PUT /users/{id}/send-verify-email`: [`ask_by_email`] for `VERIFY_EMAIL`.
 pub(super) async fn send_verify_email(
     State(state): State<HekatekeyState>,
     admin: Admin,
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
-    account(&state, realm.org_id, &id).await?.member()?;
-    Err(KcError::not_implemented(
-        "Hekatekey does not send verification emails through the admin API",
-    ))
+    let current = account_to_change(&state, &admin, &realm, &id).await?;
+    let user_id = current.member()?.user_id;
+    let actions = [RequiredAction::VerifyEmail.alias().to_string()];
+    ask_by_email(&state, &admin, &realm, user_id, &actions, None).await
 }
 
 /// `GET /users/{id}/sessions`: the member's active sessions in this

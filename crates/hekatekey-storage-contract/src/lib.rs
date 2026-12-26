@@ -23,6 +23,7 @@ use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::par::PushedRequestStore;
 use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::rate_limit::RateLimitStore;
+use hekatekey_identity::required_actions::RequiredActionStore;
 use hekatekey_identity::scim::store::ScimStore;
 use hekatekey_identity::session::SessionStore;
 use hekatekey_identity::signing_key::SigningKeyStore;
@@ -43,6 +44,7 @@ pub mod login_hardening;
 pub mod member_names;
 pub mod password_reset;
 pub mod provision;
+pub mod required_actions;
 pub mod saml;
 pub mod tokens;
 
@@ -256,6 +258,28 @@ macro_rules! directory_contract {
             directories::a_suspension_has_its_reasons,
             directories::a_mappers_group_is_created_once,
             directories::one_instance_synchronizes_a_directory,
+        }
+    };
+}
+
+/// What the [`required_actions`] scenarios use.
+#[derive(Clone)]
+pub struct RequiredActionStores {
+    pub orgs: Arc<dyn OrganizationStore>,
+    pub provisioner: Arc<dyn Provisioner>,
+    pub scim: Arc<dyn ScimStore>,
+    pub required_actions: Arc<dyn RequiredActionStore>,
+}
+
+/// [`identity_contract!`] for a backend that has a `RequiredActionStore`;
+/// `$open` returns [`RequiredActionStores`].
+#[macro_export]
+macro_rules! required_action_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            required_actions::a_realm_keeps_what_it_changed_of_its_actions,
+            required_actions::an_action_is_demanded_and_done_in_one_realm,
+            required_actions::new_members_have_the_default_actions,
         }
     };
 }

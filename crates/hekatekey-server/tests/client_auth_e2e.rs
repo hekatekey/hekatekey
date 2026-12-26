@@ -940,6 +940,23 @@ async fn a_trusted_assertion_becomes_a_user_token() {
         .sign(&json!({"kid": "idp"}), &grant_claims("idp-user-1", None))
         .unwrap();
     assert_eq!(jwt_grant(&app, &id, &secret, &assertion).await.0, 200);
+    // Not before they did what the organization demands of them.
+    let demand = |sql: &'static str| sqlx::query(sql).execute(&pool);
+    demand(
+        "INSERT INTO hekatekey_member_required_actions (org_id, user_id, action) \
+         SELECT org_id, user_id, 'UPDATE_PROFILE' FROM hekatekey_memberships",
+    )
+    .await
+    .unwrap();
+    let early = idp
+        .sign(&json!({"kid": "idp"}), &grant_claims("idp-user-1", None))
+        .unwrap();
+    let (status, body) = jwt_grant(&app, &id, &secret, &early).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error_description"], "Account is not fully set up");
+    demand("DELETE FROM hekatekey_member_required_actions")
+        .await
+        .unwrap();
     // Replay, unknown subject, untrusted issuer, bad client credentials.
     let (status, body) = jwt_grant(&app, &id, &secret, &assertion).await;
     assert_eq!(status, 400);
