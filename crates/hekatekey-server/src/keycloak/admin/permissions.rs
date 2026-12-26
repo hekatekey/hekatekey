@@ -255,6 +255,15 @@ impl Admin {
         }
     }
 
+    /// Refuse what only a full administrator may do.
+    pub(super) fn check_everything(&self) -> KcResult<()> {
+        match &self.access {
+            Access::Full => Ok(()),
+            Access::Limited(held) if held.covers_all() => Ok(()),
+            Access::Limited(_) => Err(exceeds()),
+        }
+    }
+
     /// Refuse membership roles that manage the organization to a caller who
     /// does not hold all of it.
     pub(super) fn check_membership_roles(&self, roles: &[Role]) -> KcResult<()> {
@@ -265,7 +274,7 @@ impl Admin {
     }
 
     /// Refuse to change a user who holds more than the caller: an owner or
-    /// admin, or someone with other admin roles.
+    /// admin, a platform operator, or someone with other admin roles.
     pub(super) async fn check_user(
         &self,
         state: &HekatekeyState,
@@ -278,7 +287,7 @@ impl Admin {
         let user_id = match holder {
             RoleHolder::User(id) => {
                 let role = state.orgs.get_membership(realm.org_id, id).await?.role;
-                if role.can_manage() {
+                if role.can_manage() || state.storage.admin.is_platform_admin(id).await? {
                     return Err(exceeds());
                 }
                 id
@@ -295,7 +304,7 @@ impl Admin {
 
     /// Refuse to change a client, or see its secret, when what it can do
     /// exceeds the caller: its service account holds more, a scope it
-    /// registered administers or provisions the organization, or it is an
+    /// registered administers the organization, or it is an
     /// agent's.
     pub(super) async fn check_client(
         &self,
@@ -309,7 +318,7 @@ impl Admin {
         let scopes = client.metadata.scope.as_deref().unwrap_or_default();
         if scopes
             .split(' ')
-            .any(|s| s == ADMIN_SCOPE || s == crate::scim::auth::SCIM_SCOPE)
+            .any(|s| crate::clients::is_administrative_scope(s))
             || state
                 .agents
                 .find_by_client(&client.client_id)

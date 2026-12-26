@@ -136,6 +136,11 @@ impl AdminRoles {
         roles.iter().any(|role| self.0.contains(role))
     }
 
+    /// Whether every admin role is held.
+    pub fn covers_all(&self) -> bool {
+        AdminRole::ALL.iter().all(|role| self.0.contains(role))
+    }
+
     /// Whether every role of `other` is held.
     pub fn covers(&self, other: &AdminRoles) -> bool {
         other.0.is_subset(&self.0)

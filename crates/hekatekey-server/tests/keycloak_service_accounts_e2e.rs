@@ -1118,3 +1118,139 @@ async fn a_limited_administrator_cannot_reach_more_than_it_holds() {
     assert_eq!(ada_api.get("/clients").await.status, 403);
     db.cleanup().await;
 }
+
+/// Roles that reach administrators by a longer way: who vouches for the
+/// members, the account of a platform operator, stored secrets, group names.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_narrow_role_does_not_lead_to_the_rest() {
+    let (app, db, _pool) = setup!("kc_sa_narrow");
+    let http = operator(&app, &["acme"]).await;
+    let acme = Api {
+        app: &app,
+        http,
+        realm: "acme",
+    };
+    let provider = |alias: &str, more: Value| {
+        let mut config = json!({
+            "clientId": "hekatekey", "clientSecret": "upstream-secret",
+            "issuer": "https://idp.example.com",
+            "authorizationUrl": "https://idp.example.com/authorize",
+            "tokenUrl": "https://idp.example.com/token",
+            "jwksUrl": "https://idp.example.com/jwks"
+        });
+        for (key, value) in more.as_object().unwrap() {
+            config[key] = value.clone();
+        }
+        json!({ "alias": alias, "providerId": "oidc", "displayName": alias, "config": config })
+    };
+    let instances = "/identity-provider/instances";
+    let made = acme.post(instances, provider("corp", json!({}))).await;
+    assert_eq!(made.status, 201, "{}", made.text);
+
+    let corp = format!("{instances}/corp");
+    let (idp, _) = acme.signed_in("idp", &["manage-identity-providers"]).await;
+    let masked = json!({ "clientSecret": "**********" });
+    for (what, answer) in [
+        ("add", idp.post(instances, provider("x", json!({}))).await),
+        (
+            "link by email",
+            idp.put(
+                &corp,
+                provider("corp", json!({ "linkByVerifiedEmail": "true" })),
+            )
+            .await,
+        ),
+        (
+            "move the keys",
+            idp.put(
+                &corp,
+                provider(
+                    "corp",
+                    json!({ "jwksUrl": "https://other.example.com/jwks" }),
+                ),
+            )
+            .await,
+        ),
+    ] {
+        assert_eq!(answer.status, 403, "{what}: {}", answer.text);
+    }
+    let mut renamed = provider("corp", masked.clone());
+    renamed["displayName"] = json!("Corporate");
+    let kept = idp.put(&corp, renamed).await;
+    assert_eq!(kept.status, 204, "{}", kept.text);
+    assert_eq!(idp.get(&corp).await.body["displayName"], "Corporate");
+
+    // The stored secret does not follow the token endpoint, for anyone.
+    let elsewhere = json!({ "tokenUrl": "https://other.example.com/token" });
+    let mut moved = provider("corp", elsewhere.clone());
+    moved["config"]["clientSecret"] = json!("**********");
+    let refused = acme.put(&corp, moved.clone()).await;
+    assert_eq!(refused.status, 400, "{}", refused.text);
+    moved["config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("clientSecret");
+    assert_eq!(acme.put(&corp, moved).await.status, 400);
+    let entered = acme.put(&corp, provider("corp", elsewhere)).await;
+    assert_eq!(entered.status, 204, "{}", entered.text);
+
+    // A platform operator is more than a member, whatever their role.
+    let olga = acme
+        .create(
+            "/users",
+            json!({ "username": "olga", "email": "olga@example.test" }),
+        )
+        .await;
+    app.state
+        .storage()
+        .admin
+        .grant_platform_admin(olga.parse().unwrap())
+        .await
+        .unwrap();
+    let (people, _) = acme.signed_in("people", &["manage-users"]).await;
+    let reset = json!({ "type": "password", "value": "olga horse battery staple" });
+    let path = format!("/users/{olga}/reset-password");
+    let refused = people.put(&path, reset.clone()).await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    // Nor is their account the organization's.
+    let refused = acme.put(&path, reset).await;
+    assert_eq!(refused.status, 400, "{}", refused.text);
+
+    // A group with admin roles keeps its name.
+    let management = acme.client_id("realm-management").await;
+    let realm_admin = acme.admin_role("realm-admin").await;
+    let chiefs = acme.create("/groups", json!({ "name": "chiefs" })).await;
+    acme.post(
+        &format!("/groups/{chiefs}/role-mappings/clients/{management}"),
+        json!([realm_admin]),
+    )
+    .await;
+    let staff = acme.create("/groups", json!({ "name": "staff" })).await;
+    for (group, status) in [(&chiefs, 403), (&staff, 204)] {
+        let answer = people
+            .put(&format!("/groups/{group}"), json!({ "name": "everyone" }))
+            .await;
+        assert_eq!(answer.status, status, "{}", answer.text);
+    }
+
+    // The mail server's password is written, never read back.
+    let realm = |smtp: Value| json!({ "realm": "acme", "smtpServer": smtp });
+    let smtp = json!({ "host": "smtp.acme.test", "user": "acme", "password": "hunter2" });
+    assert_eq!(acme.put("", realm(smtp.clone())).await.status, 204);
+    let read = acme.get("").await.body["smtpServer"].clone();
+    assert_eq!(read["password"], "**********");
+    assert_eq!(read["user"], "acme");
+    assert_eq!(acme.put("", realm(read)).await.status, 204);
+    let org: Value = acme.get("").await.body["id"].clone();
+    let stored = app
+        .state
+        .storage()
+        .keycloak
+        .as_ref()
+        .unwrap()
+        .realm_document(org.as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(stored["smtpServer"], smtp);
+    db.cleanup().await;
+}

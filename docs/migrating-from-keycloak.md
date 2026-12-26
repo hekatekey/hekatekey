@@ -58,7 +58,7 @@ errors, nothing was written), `1` any other failure.
 | `standardFlowEnabled` | `authorization_code` (+ `refresh_token` unless `use.refresh.tokens` is `false`), `response_types: [code]`. |
 | `serviceAccountsEnabled` | `client_credentials`, and a service account: a user of the realm that is no account of a person (it cannot sign in and is in no member list). |
 | Service-account user (`serviceAccountClientId`) | The client's service account, with the same id (its tokens' `sub`), its attributes, groups, realm and client roles, and `enabled`. |
-| `realm-management` roles of users, groups, roles and service accounts | The same roles in Hekatekey's `realm-management` client. The ones Hekatekey does not have (`create-client`, `impersonation`, `*-authorization`, `*-organizations`) are reported and left out. |
+| `realm-management` roles of users, groups, roles and service accounts | The same roles in Hekatekey's `realm-management` client. The ones Hekatekey does not have (`create-client`, `impersonation`, `*-authorization`, `*-organizations`) are reported and left out. Manage-identity-providers edits and deletes a provider, but adding one, changing its endpoints, keys or client id, or linking by email takes realm-admin. |
 | `redirectUris` | Exact `redirect_uris`; relative ones are resolved against an absolute `rootUrl`. |
 | `webOrigins` | The client's CORS `web_origins` policy (`+` is implicit: Hekatekey always allows the redirect URIs' origins). |
 | `pkce.code.challenge.method: S256` | PKCE required (`require_pkce`); public clients always require it. |

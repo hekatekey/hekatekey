@@ -19,11 +19,15 @@ use hekatekey_identity::storage::SettingsScope;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use super::identity_providers::MASKED_SECRET;
 use super::{
     created, db, find_realm, object, realm_name, Admin, KcError, KcResult, Realm, MASTER_REALM,
 };
 use crate::oauth::resources::is_valid_slug;
 use crate::{HekatekeyState, Principal};
+
+/// The members of `smtpServer` that are never read back.
+const SMTP_SECRETS: [&str; 2] = ["password", "authTokenClientSecret"];
 
 async fn load(state: &HekatekeyState, org_id: Uuid) -> KcResult<KeycloakRealm> {
     state
@@ -46,6 +50,11 @@ async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult
     if let Value::Object(stored) = state.keycloak().realm_document(org.org_id).await? {
         for (key, value) in stored {
             realm[key] = value;
+        }
+    }
+    for secret in SMTP_SECRETS {
+        if let Some(value) = realm.pointer_mut(&format!("/smtpServer/{secret}")) {
+            *value = json!(MASKED_SECRET);
         }
     }
     lifetimes(&mut realm, &*state.org_settings(org.org_id).await?);
@@ -282,7 +291,16 @@ async fn keep_fields(
         {
             continue;
         }
-        document[key] = value.clone();
+        let mut value = value.clone();
+        if key == "smtpServer" {
+            // A masked secret sent back is the one kept.
+            for secret in SMTP_SECRETS {
+                if value.get(secret).is_some_and(|v| v == MASKED_SECRET) {
+                    value[secret] = document[key][secret].clone();
+                }
+            }
+        }
+        document[key] = value;
     }
     state
         .keycloak()

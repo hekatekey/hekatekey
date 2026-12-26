@@ -208,9 +208,11 @@ pub fn registration_policy(settings: &EffectiveSettings) -> RegistrationPolicy {
 
 /// Scopes that administer an organization. Only its administrators give them
 /// to a client.
-const ADMINISTRATIVE_SCOPES: [&str; 2] = [
+const ADMINISTRATIVE_SCOPES: [&str; 4] = [
     crate::keycloak::admin::ADMIN_SCOPE,
     crate::scim::auth::SCIM_SCOPE,
+    hekatekey_identity::ssf::SCOPE_MANAGE,
+    hekatekey_identity::ssf::SCOPE_READ,
 ];
 
 pub(crate) fn is_administrative_scope(scope: &str) -> bool {
