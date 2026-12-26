@@ -24,7 +24,7 @@ const JWKS_DEFAULT_CACHE: Duration = Duration::from_secs(300);
 const JWKS_MIN_CACHE: Duration = Duration::from_secs(30);
 const JWKS_MAX_CACHE: Duration = Duration::from_secs(3600);
 const FORCED_REFETCH_INTERVAL: Duration = Duration::from_secs(10);
-/// Largest metadata or JWKS document read.
+/// Largest metadata or JWKS document read; nothing past it is waited for.
 const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 
 /// Why the authorization server's documents could not be used.
@@ -119,25 +119,32 @@ pub(crate) async fn fetch_json(
     http: &reqwest::Client,
     url: &str,
 ) -> Result<(Value, reqwest::header::HeaderMap), DiscoveryError> {
-    let response = http
+    let failed = |_| DiscoveryError::Fetch(url.to_string());
+    let invalid = || DiscoveryError::Invalid(url.to_string());
+    let mut response = http
         .get(url)
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|_| DiscoveryError::Fetch(url.to_string()))?;
+        .map_err(failed)?;
     if !response.status().is_success() {
         return Err(DiscoveryError::Fetch(url.to_string()));
     }
     let headers = response.headers().clone();
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| DiscoveryError::Fetch(url.to_string()))?;
-    if bytes.len() > MAX_DOCUMENT_BYTES {
-        return Err(DiscoveryError::Invalid(url.to_string()));
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_DOCUMENT_BYTES as u64)
+    {
+        return Err(invalid());
     }
-    let value =
-        serde_json::from_slice(&bytes).map_err(|_| DiscoveryError::Invalid(url.to_string()))?;
+    let mut document = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(failed)? {
+        if document.len() + chunk.len() > MAX_DOCUMENT_BYTES {
+            return Err(invalid());
+        }
+        document.extend_from_slice(&chunk);
+    }
+    let value = serde_json::from_slice(&document).map_err(|_| invalid())?;
     Ok((value, headers))
 }
 
@@ -389,6 +396,55 @@ mod tests {
         let abandoned = tokio::time::timeout(Duration::from_millis(20), discovery.jwks(true));
         assert!(abandoned.await.is_err());
         assert_eq!(discovery.jwks(true).await.unwrap().keys.len(), 2);
+    }
+
+    /// Fetches from a server that sends `answer` and keeps the connection.
+    async fn fetched(answer: String) -> Result<Value, DiscoveryError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = socket.read(&mut request).await;
+            let _ = socket.write_all(answer.as_bytes()).await;
+            std::future::pending::<()>().await;
+        });
+        let http = reqwest::Client::new();
+        let fetching = fetch_json(&http, &url);
+        tokio::time::timeout(Duration::from_secs(5), fetching)
+            .await
+            .expect("answered without the rest of the document")
+            .map(|(value, _)| value)
+    }
+
+    #[tokio::test]
+    async fn a_document_of_the_largest_size_is_read() {
+        let document = "{}".to_string() + &" ".repeat(MAX_DOCUMENT_BYTES - 2);
+        let answer = format!("HTTP/1.1 200 OK\r\ncontent-length: {MAX_DOCUMENT_BYTES}\r\n\r\n");
+        assert_eq!(fetched(answer + &document).await, Ok(serde_json::json!({})));
+    }
+
+    #[tokio::test]
+    async fn a_document_that_says_it_is_too_large_is_not_read() {
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
+            MAX_DOCUMENT_BYTES + 1
+        );
+        assert!(matches!(
+            fetched(answer).await,
+            Err(DiscoveryError::Invalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_document_is_read_no_further_than_the_limit() {
+        let document = " ".repeat(MAX_DOCUMENT_BYTES + 1);
+        assert!(matches!(
+            fetched(format!("HTTP/1.1 200 OK\r\n\r\n{document}")).await,
+            Err(DiscoveryError::Invalid(_))
+        ));
     }
 
     #[test]
