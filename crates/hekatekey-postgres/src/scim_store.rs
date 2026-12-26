@@ -331,7 +331,7 @@ async fn upsert_external_id(
     Ok(())
 }
 
-async fn insert_membership(
+pub(crate) async fn insert_membership(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
     user_id: Uuid,
@@ -353,7 +353,7 @@ async fn insert_membership(
     Ok(())
 }
 
-async fn insert_scim_user(
+pub(crate) async fn insert_scim_user(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
     user_id: Uuid,

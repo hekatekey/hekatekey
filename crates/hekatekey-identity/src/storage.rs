@@ -32,6 +32,7 @@ use crate::invitation::Invitation;
 use crate::invitation::InvitationStore;
 use crate::keycloak_import::KeycloakImporter;
 use crate::keycloak_storage::KeycloakStore;
+use crate::ldap::store::DirectoryStore;
 use crate::lockout::LockoutStore;
 use crate::mfa::MfaStore;
 use crate::mfa_challenge::MfaChallengeStore;
@@ -966,6 +967,9 @@ pub struct Storage {
     pub keycloak_importer: Option<Arc<dyn KeycloakImporter>>,
     /// Schema and first-time initialization.
     pub installer: Arc<dyn Installer>,
+    /// LDAP directories and the members imported from them; `None` for a
+    /// backend whose organizations cannot have one.
+    pub directories: Option<Arc<dyn DirectoryStore>>,
     /// Backend health probe and optional connection-pool diagnostics.
     pub diagnostics: Arc<dyn StorageDiagnostics>,
     /// Unified background TTL / expired-row pruner.

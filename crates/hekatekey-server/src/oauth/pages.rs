@@ -29,9 +29,11 @@ use uuid::Uuid;
 use super::authorize::{self, InteractionQuery, OrganizationChoice, Step};
 use super::interaction::{self, Authenticated, Interaction, PendingSecondFactor};
 use super::params::Params;
+use crate::auth::federated::vouched_by_directory;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::sign_in_name;
 use crate::auth::HekatekeyState;
+use crate::ldap::sign_in::{self, Checked, Verified};
 use crate::ui::i18n::{self, Locale};
 use crate::ui::render::{self, render_page};
 use crate::ui::templates::Page;
@@ -71,10 +73,21 @@ pub(crate) async fn login(
     let client = authorize::client_of(state, &interaction.state.request).await?;
     let org = sign_in_name::organization_of(state, &client).await?;
     let known = sign_in_name::resolve(state, org, &name).await?;
-    let Some(user) = login_hardening::check_password(state, known, password, client_ctx).await?
-    else {
-        interaction::save(state, interaction).await?;
-        return Ok(Outcome::Refused("login.error.credentials"));
+    let checked = sign_in::check(state, org, &name, known, password, client_ctx).await?;
+    let Verified {
+        user,
+        federated_org,
+        must_change,
+    } = match checked {
+        Checked::Verified(verified) => *verified,
+        Checked::Wrong => {
+            interaction::save(state, interaction).await?;
+            return Ok(Outcome::Refused("login.error.credentials"));
+        }
+        Checked::Unavailable => {
+            interaction::save(state, interaction).await?;
+            return Ok(Outcome::Refused("login.error.unavailable"));
+        }
     };
     if crate::auth::admin_routes::user_disabled(state, user.user_id).await? {
         interaction::save(state, interaction).await?;
@@ -87,6 +100,7 @@ pub(crate) async fn login(
     interaction.state.consented = false;
     interaction.state.authenticated = None;
     interaction.state.pending_second_factor = None;
+    interaction.state.must_change_password = must_change;
     let mfa = state
         .hardening
         .mfa
@@ -96,7 +110,10 @@ pub(crate) async fn login(
     if mfa {
         let policy = super::resources::client_policy(state, &client).await?;
         let client_org = client.org_id.filter(|_| !policy.all_organizations);
-        let orgs = authorize::eligible_organizations(state, user.user_id, client_org).await?;
+        let mut orgs = authorize::eligible_organizations(state, user.user_id, client_org).await?;
+        if let Some(only) = federated_org {
+            orgs.retain(|org| org.id == only);
+        }
         let Some(first) = orgs.first() else {
             interaction::save(state, interaction).await?;
             return Ok(Outcome::Refused("login.error.account"));
@@ -129,17 +146,25 @@ pub(crate) async fn login(
         interaction.state.pending_second_factor = Some(PendingSecondFactor {
             user_id: user.user_id,
             challenge_hash: hash,
+            federated_org,
         });
     } else {
         interaction.state.authenticated = Some(Authenticated {
             user_id: user.user_id,
             auth_time: Utc::now(),
-            amr: amr_for(None),
-            federated_org: None,
+            amr: signed_in_by(amr_for(None), federated_org),
+            federated_org,
         });
     }
     interaction::save(state, interaction).await?;
     Ok(Outcome::Advanced)
+}
+
+fn signed_in_by(amr: Vec<String>, directory: Option<Uuid>) -> Vec<String> {
+    match directory {
+        Some(_) => vouched_by_directory(amr),
+        None => amr,
+    }
 }
 
 /// Second-factor step: a TOTP code (replay-protected) or a backup code,
@@ -226,8 +251,8 @@ pub(crate) async fn second_factor(
     interaction.state.authenticated = Some(Authenticated {
         user_id: pending.user_id,
         auth_time: Utc::now(),
-        amr: amr_for(Some(method)),
-        federated_org: None,
+        amr: signed_in_by(amr_for(Some(method)), pending.federated_org),
+        federated_org: pending.federated_org,
     });
     interaction::save(state, interaction).await?;
     Ok(Outcome::Advanced)

@@ -348,7 +348,13 @@ pub(super) async fn get(
     Ok(Json(match account(&state, realm.org_id, &id).await? {
         Account::Member(record) => {
             let extras = extras(&state, realm.org_id, &[record.user_id]).await?;
-            representation(&record, &extras)
+            let mut user = representation(&record, &extras);
+            if let Some(store) = &state.storage.directories {
+                if let Some(link) = store.link_of(realm.org_id, record.user_id).await? {
+                    user["federationLink"] = json!(link.component_id);
+                }
+            }
+            user
         }
         Account::Service(account) => service_accounts::representation(
             &account,

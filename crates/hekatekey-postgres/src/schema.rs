@@ -1061,6 +1061,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Accounts without an email, and one table for members' user names",
         sql: member_names::MIGRATIONS,
     },
+    Migration {
+        version: "0030_ldap",
+        description: "LDAP directories, the members imported from them and their synchronization",
+        sql: crate::directory_store::MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

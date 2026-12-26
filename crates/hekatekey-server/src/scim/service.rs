@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::ldap::config::EditMode;
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::role::Role;
 use hekatekey_identity::scim::patch;
@@ -19,7 +20,7 @@ use hekatekey_identity::scim::store::{
     AccountEmail, GroupWrite, ScimGroupRecord, ScimStoreError, ScimUserRecord, UserUpdate,
     UserWrite,
 };
-use hekatekey_identity::scim::{ScimError, ENTERPRISE_USER_SCHEMA};
+use hekatekey_identity::scim::{ScimError, ScimType, ENTERPRISE_USER_SCHEMA};
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
 use hekatekey_identity::storage::ScimStorage;
 use serde_json::{Map, Value};
@@ -30,6 +31,7 @@ use super::http::{internal, tag_matches};
 use super::render::{self, Base};
 use crate::auth::login_hardening::{record, ClientContext};
 use crate::auth::routes::{normalize_email, validate_password_for_policy};
+use crate::ldap::password::{keeper, read_only, Keeper};
 use crate::settings::EffectiveSettings;
 use crate::HekatekeyState;
 
@@ -280,16 +282,42 @@ fn account_display_name(input: &UserInput) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
-/// Hash a password set through SCIM: the deployment's password rules,
-/// PRECIS OpaqueString preparation, then Argon2id off the async executor.
-async fn hash_new_password(ctx: &Ctx, password: &str) -> Result<String, ScimError> {
+/// The password as it is stored, if the deployment's rules accept it.
+async fn check_new_password(ctx: &Ctx, password: &str) -> Result<String, ScimError> {
     let prepared = prepare_password(password);
     validate_password_for_policy(&ctx.state, &prepared, false)
         .await
         .map_err(|e| ScimError::invalid_value(e.message().to_string()))?;
+    Ok(prepared)
+}
+
+/// Hash a password set through SCIM: the deployment's password rules,
+/// PRECIS OpaqueString preparation, then Argon2id off the async executor.
+async fn hash_new_password(ctx: &Ctx, password: &str) -> Result<String, ScimError> {
+    let prepared = check_new_password(ctx, password).await?;
     crate::auth::argon2_pool::hash_password(prepared)
         .await
         .map_err(|e| internal("hashing a password", e))
+}
+
+fn of_directory(e: crate::ApiError) -> ScimError {
+    let scim_type = (e.status() == StatusCode::BAD_REQUEST).then_some(ScimType::InvalidValue);
+    ScimError::new(e.status().as_u16(), scim_type, e.message())
+}
+
+/// Refuse a change to what the member's directory keeps: the next
+/// synchronization would undo it.
+async fn directory_allows(ctx: &Ctx, user_id: Uuid) -> Result<(), ScimError> {
+    let mode = crate::ldap::password::edit_mode(&ctx.state, user_id)
+        .await
+        .map_err(|e| internal("reading a member's directory", e))?;
+    match mode {
+        None | Some(EditMode::Unsynced) => Ok(()),
+        Some(EditMode::ReadOnly | EditMode::Writable) => Err(ScimError::mutability(
+            "the member's name and email are kept in the organization's directory: \
+             change them there",
+        )),
+    }
 }
 
 /// Whether `password` is already the account's password (an identity
@@ -588,7 +616,27 @@ async fn update_user(
                 user_location(ctx, id),
             ));
         }
+        let attributes_changed = next.user_name != now.user_name
+            || next.document != now.document
+            || next.external_id != now.external_id;
+        if next.user_name != now.user_name
+            || next.document != now.document
+            || required_email.is_some_and(|email| email != record.email.as_deref())
+        {
+            directory_allows(ctx, id).await?;
+        }
+        let keeper = match &next.password {
+            Some(_) => keeper(&ctx.state, id).await.map_err(of_directory)?,
+            None => Keeper::Here,
+        };
         let password_hash = match &next.password {
+            Some(_) if matches!(keeper, Keeper::ReadOnly) => {
+                return Err(ScimError::mutability(read_only().message().to_string()));
+            }
+            Some(password) if matches!(keeper, Keeper::Directory(..)) => {
+                check_new_password(ctx, password).await?;
+                None
+            }
             Some(password) => match &hashed {
                 Some((plain, hash)) if plain == password => Some(hash.clone()),
                 _ => {
@@ -599,16 +647,22 @@ async fn update_user(
             },
             None => None,
         };
-        let attributes_changed = next.user_name != now.user_name
-            || next.document != now.document
-            || next.external_id != now.external_id;
         let write = next.write(&ctx.caller, password_hash, email);
         match ctx
             .store()
             .update_user(ctx.caller.org_id, id, record.revision, &write)
             .await
         {
-            Ok(update) => {
+            Ok(mut update) => {
+                if let (Keeper::Directory(directory, link), Some(password)) =
+                    (&keeper, &next.password)
+                {
+                    let password = prepare_password(password);
+                    crate::ldap::password::write(&ctx.state, directory, link, &password)
+                        .await
+                        .map_err(of_directory)?;
+                    update.password_changed = true;
+                }
                 let updated = load_user(ctx, id).await?;
                 after_user_update(ctx, id, update, attributes_changed, &record, &updated).await?;
                 return Ok(Outcome::new(

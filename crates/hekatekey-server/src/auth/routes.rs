@@ -1064,14 +1064,7 @@ pub async fn change_password(
             "too many failed sign-in attempts; try again in a few minutes".to_string(),
         ));
     }
-    if super::argon2_pool::authenticate_password(
-        &auth.credentials,
-        Some(account),
-        &body.current_password,
-    )
-    .await
-    .is_none()
-    {
+    if !crate::ldap::password::verify(auth, account, &body.current_password).await? {
         login_hardening::record_credential_failure(auth, user.user_id, Some(user.org_id), &client)
             .await;
         return Err(ApiError::new(
@@ -1093,11 +1086,7 @@ pub async fn change_password(
             "the new password must be different from the current one",
         ));
     }
-    let password_hash = hash_secret(body.new_password, false).await?;
-    auth.credentials
-        .set_password_hash(user.user_id, &password_hash)
-        .await
-        .map_err(|e| platform("changing the password", e))?;
+    crate::ldap::password::set(auth, user.user_id, body.new_password).await?;
 
     // The password has changed; a failure from here on is a 500 rather than
     // a silent success, because other sessions might still be alive.

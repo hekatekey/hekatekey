@@ -136,8 +136,14 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 # Browser tests only (hekatekey-server's `browser-tests` feature): drives a
 # real headless Chrome through the hosted pages.
 chromiumoxide = { version = "0.9", default-features = false }
-futures-util = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12", "logging"] }
+# LDAP (`hekatekey-server::ldap`): typed, bounded BER messages only. The
+# connection, its TLS and its limits are this repository's own.
+rasn = { version = "0.30", default-features = false }
+rasn-ldap = "0.30"
+# The public roots for TLS that is not HTTP; reqwest and lettre bring the same.
+webpki-roots = "1"
 # Built-in SMTP mailer (`hekatekey-server::smtp`, over aws-lc-rs TLS).
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls", "aws-lc-rs", "webpki-roots", "smtp-transport", "builder", "hostname"] }
 # Property-based fuzzing for untrusted-input parsers (dev-dependency only).

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use hekatekey_identity::saml::store::SamlStorage;
 use hekatekey_identity::storage::Storage;
-use hekatekey_storage_contract::{MemberNameStores, Stores};
+use hekatekey_storage_contract::{DirectoryStores, MemberNameStores, Stores};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use uuid::Uuid;
@@ -69,6 +69,15 @@ async fn open_member_names() -> Option<(MemberNameStores, TestDb)> {
     Some((stores, db))
 }
 
+async fn open_directories() -> Option<(DirectoryStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let stores = DirectoryStores {
+        orgs: storage.orgs,
+        directories: storage.directories.expect("PostgreSQL has directories"),
+    };
+    Some((stores, db))
+}
+
 async fn open_saml() -> Option<(Arc<dyn SamlStorage>, TestDb)> {
     let (storage, db) = scratch().await?;
     Some((storage.saml, db))
@@ -76,5 +85,6 @@ async fn open_saml() -> Option<(Arc<dyn SamlStorage>, TestDb)> {
 
 hekatekey_storage_contract::identity_contract!(open);
 hekatekey_storage_contract::member_name_contract!(open_member_names);
+hekatekey_storage_contract::directory_contract!(open_directories);
 hekatekey_storage_contract::keycloak_contract!(open);
 hekatekey_storage_contract::saml_contract!(open_saml);

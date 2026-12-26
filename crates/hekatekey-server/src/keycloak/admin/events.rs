@@ -218,6 +218,7 @@ fn admin_event_type(event: &AuditEvent) -> Option<(&'static str, &'static str, S
     };
     let has_client = event.metadata.get("clientId").is_some();
     let named = |key: &str| text(&event.metadata, key).unwrap_or_default();
+    let component = || format!("components/{}", named("componentId"));
     let role = |path: &str| {
         let kind = if has_client {
             "CLIENT_ROLE"
@@ -339,6 +340,14 @@ fn admin_event_type(event: &AuditEvent) -> Option<(&'static str, &'static str, S
         T::IdentityProviderCreated => ("CREATE", "IDENTITY_PROVIDER", idp()),
         T::IdentityProviderUpdated => ("UPDATE", "IDENTITY_PROVIDER", idp()),
         T::IdentityProviderDeleted => ("DELETE", "IDENTITY_PROVIDER", idp()),
+        T::ComponentCreated => ("CREATE", "COMPONENT", component()),
+        T::ComponentUpdated => ("UPDATE", "COMPONENT", component()),
+        T::ComponentDeleted => ("DELETE", "COMPONENT", component()),
+        T::DirectorySynchronized => (
+            "ACTION",
+            "USER_STORAGE_PROVIDER",
+            format!("user-storage/{}/sync", named("componentId")),
+        ),
         T::ScimUserCreated => ("CREATE", "USER", user()),
         T::ScimUserUpdated => ("UPDATE", "USER", user()),
         T::ScimUserDeleted => ("DELETE", "USER", user()),

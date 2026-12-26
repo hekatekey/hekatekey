@@ -67,6 +67,9 @@ pub struct PendingSecondFactor {
     /// SHA-256 of the MFA challenge token (the token never leaves the
     /// server).
     pub challenge_hash: String,
+    /// See [`Authenticated::federated_org`].
+    #[serde(default)]
+    pub federated_org: Option<Uuid>,
 }
 
 /// What the interaction has established so far. Stored as JSON.
@@ -94,6 +97,10 @@ pub struct InteractionState {
     /// `access_denied`.
     #[serde(default)]
     pub denied: bool,
+    /// The organization's directory accepted the password and wants a new
+    /// one first: there is no session until it has one.
+    #[serde(default)]
+    pub must_change_password: bool,
     /// What was typed as the sign-in name last (to re-fill it after an error).
     #[serde(default)]
     pub login_name: Option<String>,
@@ -148,6 +155,7 @@ pub(crate) async fn create(
         locale: None,
         authenticated: None,
         pending_second_factor: None,
+        must_change_password: false,
         organization_id: None,
         session_id: None,
         consented: false,

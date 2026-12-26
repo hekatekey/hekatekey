@@ -16,6 +16,7 @@ use hekatekey_identity::device::DeviceAuthorizationStore;
 use hekatekey_identity::group::GroupStore;
 use hekatekey_identity::invitation::InvitationStore;
 use hekatekey_identity::keycloak_storage::KeycloakStore;
+use hekatekey_identity::ldap::store::DirectoryStore;
 use hekatekey_identity::lockout::LockoutStore;
 use hekatekey_identity::mfa::MfaStore;
 use hekatekey_identity::org_store::OrganizationStore;
@@ -33,6 +34,7 @@ use hekatekey_identity::storage::{
 
 pub mod administration;
 pub mod clients;
+pub mod directories;
 pub mod grants;
 pub mod identity;
 pub mod keycloak;
@@ -217,6 +219,28 @@ macro_rules! member_name_contract {
             member_names::a_name_and_an_email_never_name_two_members,
             member_names::a_user_without_an_email_goes_with_the_membership,
             member_names::an_account_shared_with_another_organization_keeps_its_email,
+        }
+    };
+}
+
+/// What the [`directories`] scenarios use.
+#[derive(Clone)]
+pub struct DirectoryStores {
+    pub orgs: Arc<dyn OrganizationStore>,
+    pub directories: Arc<dyn DirectoryStore>,
+}
+
+/// [`identity_contract!`] for a backend that has a `DirectoryStore`; `$open`
+/// returns [`DirectoryStores`].
+#[macro_export]
+macro_rules! directory_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            directories::components_are_one_organizations_and_go_together,
+            directories::an_entry_is_imported_once_and_never_into_an_account,
+            directories::concurrent_imports_of_an_entry_make_one_member,
+            directories::links_are_kept_per_organization,
+            directories::one_instance_synchronizes_a_directory,
         }
     };
 }

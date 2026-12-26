@@ -53,6 +53,7 @@ use uuid::Uuid;
 use super::login_hardening::{record, ClientContext};
 use super::routes::{normalize_email, validate_password_for_policy};
 use super::{clear_session_cookie, is_same_origin, HekatekeyState};
+use crate::ldap::password::{keeper, link_of, read_only, Keeper};
 use crate::{internal_error, ApiError, ErrorResponse};
 
 /// What every well-formed forgot-password request is told.
@@ -194,11 +195,21 @@ pub(crate) async fn issue_password_reset(
         tracing::warn!("the publicUrl setting is empty: password reset links cannot be sent");
         return Ok(false);
     };
-    match auth.credentials.get_password_hash(user.user_id).await {
-        Ok(_) => {}
-        // No first-party password: never let a reset create one.
-        Err(e) if e.status_code() == 404 => return Ok(false),
-        Err(e) => return Err(internal_error("password reset: credential lookup", e)),
+    let from_directory = link_of(auth, user.user_id)
+        .await
+        .map_err(|e| internal_error("password reset: directory lookup", e))?
+        .is_some();
+    if from_directory {
+        if matches!(keeper(auth, user.user_id).await?, Keeper::ReadOnly) {
+            return Ok(false);
+        }
+    } else {
+        match auth.credentials.get_password_hash(user.user_id).await {
+            Ok(_) => {}
+            // No first-party password: never let a reset create one.
+            Err(e) if e.status_code() == 404 => return Ok(false),
+            Err(e) => return Err(internal_error("password reset: credential lookup", e)),
+        }
     }
     let since = Utc::now() - Duration::minutes(PASSWORD_RESET_WINDOW_MINUTES);
     let recent = auth
@@ -282,11 +293,10 @@ pub async fn reset_password(
         .unwrap_or(false);
     validate_password_for_policy(auth, &body.new_password, has_mfa).await?;
 
-    // Hash first (slow, can fail) so the token is only spent once
-    // everything needed to use it is in hand.
-    let password_hash = super::argon2_pool::hash_password(body.new_password)
-        .await
-        .map_err(|e| internal_error("hashing a password", e))?;
+    // Refused before the token is spent.
+    if matches!(keeper(auth, reset.user_id).await?, Keeper::ReadOnly) {
+        return Err(read_only());
+    }
 
     // The single conditional update that makes the token single-use: of two
     // concurrent redemptions, only one gets past here.
@@ -299,10 +309,7 @@ pub async fn reset_password(
         return Err(invalid_link());
     }
 
-    auth.credentials
-        .set_password_hash(reset.user_id, &password_hash)
-        .await
-        .map_err(|e| internal_error("password reset: setting the password", e))?;
+    crate::ldap::password::set(auth, reset.user_id, body.new_password).await?;
     // The password has changed; failing to end the old sessions is a 500,
     // not a silent success, because a stolen session might still be alive.
     auth.tokens

@@ -461,6 +461,17 @@ pub(crate) async fn check_password(
     let known_id = known.as_ref().map(|user| user.user_id);
     let locked = is_account_locked(auth, known_id.unwrap_or(Uuid::nil())).await?;
 
+    // The password of a member of a directory is only tried where their
+    // organization is known (`crate::ldap::sign_in`).
+    let elsewhere = match &auth.storage.directories {
+        Some(store) => store
+            .organization_of(known_id.unwrap_or(Uuid::nil()))
+            .await
+            .map_err(|e| internal_error("reading where a password is kept", e))?
+            .is_some(),
+        None => false,
+    };
+    let known = known.filter(|_| !elsewhere);
     let verified =
         super::argon2_pool::authenticate_password(&auth.credentials, known, password).await;
 

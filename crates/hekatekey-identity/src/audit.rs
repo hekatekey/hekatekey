@@ -179,6 +179,21 @@ pub enum AuditEventType {
     BrokerIdentityLinked,
     /// A new local user was JIT-provisioned from an upstream Identity Provider.
     BrokerUserProvisioned,
+    /// A member was imported from an LDAP directory.
+    DirectoryUserImported,
+    /// A member was suspended because the directory they come from no longer
+    /// has them, or has them disabled.
+    DirectoryUserSuspended,
+    /// Such a suspension ended: the directory has the member again.
+    DirectoryUserRestored,
+    /// A directory was synchronized on an administrator's request.
+    DirectorySynchronized,
+    /// A directory, or a mapper of one, was added to an organization.
+    ComponentCreated,
+    /// A directory or a mapper was changed.
+    ComponentUpdated,
+    /// A directory or a mapper was deleted.
+    ComponentDeleted,
     /// A SAML 2.0 upstream IdP was configured for an organization.
     SamlProviderCreated,
     /// A SAML 2.0 upstream IdP configuration was updated.
@@ -310,7 +325,7 @@ pub enum AuditEventType {
 }
 
 impl AuditEventType {
-    pub const ALL: [AuditEventType; 110] = [
+    pub const ALL: [AuditEventType; 117] = [
         AuditEventType::LoginSucceeded,
         AuditEventType::LoginFailed,
         AuditEventType::LockedOut,
@@ -362,6 +377,13 @@ impl AuditEventType {
         AuditEventType::BrokerLoginFailed,
         AuditEventType::BrokerIdentityLinked,
         AuditEventType::BrokerUserProvisioned,
+        AuditEventType::DirectoryUserImported,
+        AuditEventType::DirectoryUserSuspended,
+        AuditEventType::DirectoryUserRestored,
+        AuditEventType::DirectorySynchronized,
+        AuditEventType::ComponentCreated,
+        AuditEventType::ComponentUpdated,
+        AuditEventType::ComponentDeleted,
         AuditEventType::SamlProviderCreated,
         AuditEventType::SamlProviderUpdated,
         AuditEventType::SamlProviderDeleted,
@@ -476,6 +498,13 @@ impl AuditEventType {
             AuditEventType::BrokerLoginFailed => "broker_login_failed",
             AuditEventType::BrokerIdentityLinked => "broker_identity_linked",
             AuditEventType::BrokerUserProvisioned => "broker_user_provisioned",
+            AuditEventType::DirectoryUserImported => "directory_user_imported",
+            AuditEventType::DirectoryUserSuspended => "directory_user_suspended",
+            AuditEventType::DirectoryUserRestored => "directory_user_restored",
+            AuditEventType::DirectorySynchronized => "directory_synchronized",
+            AuditEventType::ComponentCreated => "component_created",
+            AuditEventType::ComponentUpdated => "component_updated",
+            AuditEventType::ComponentDeleted => "component_deleted",
             AuditEventType::SamlProviderCreated => "saml_provider_created",
             AuditEventType::SamlProviderUpdated => "saml_provider_updated",
             AuditEventType::SamlProviderDeleted => "saml_provider_deleted",

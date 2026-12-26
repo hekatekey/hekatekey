@@ -160,6 +160,7 @@ pub mod keycloak_admin_roles;
 pub mod keycloak_client;
 pub mod keycloak_import;
 pub mod keycloak_storage;
+pub mod ldap;
 pub mod lockout;
 pub mod logout;
 pub mod mailer;

@@ -189,9 +189,7 @@ async fn require_step_up(
                 .get_user(user.user_id)
                 .await
                 .map_err(|e| internal_error("loading the user", e))?;
-            super::argon2_pool::authenticate_password(&auth.credentials, Some(account), password)
-                .await
-                .is_some()
+            crate::ldap::password::verify(auth, account, password).await?
         }
         (None, Some(code)) => {
             let passed = check_second_factor(auth, user.user_id, code)
