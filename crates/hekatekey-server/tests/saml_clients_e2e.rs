@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 macro_rules! realm {
     ($label:expr) => {
-        match SamlRealm::new($label, json!({})).await {
+        match SamlRealm::new($label).await {
             Some(realm) => realm,
             None => return,
         }

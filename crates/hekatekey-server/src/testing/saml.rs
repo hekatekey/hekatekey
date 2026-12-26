@@ -24,7 +24,8 @@ use serde_json::{json, Value};
 
 use super::oidc::{signup, Browser, Page, User, PASSWORD};
 use super::scim::{send, Resp};
-use super::{isolated_pool, spawn, App, TestDb};
+use super::tls::TestHttps;
+use super::{isolated_pool, spawn, spawn_with_outbound, App, TestDb};
 
 pub const ENDPOINT: &str = "/realms/acme/protocol/saml";
 pub const CLIENTS: &str = "/admin/realms/acme/clients";
@@ -157,12 +158,20 @@ pub struct SamlRealm {
 }
 
 impl SamlRealm {
-    pub async fn new(label: &str, settings: Value) -> Option<Self> {
+    pub async fn new(label: &str) -> Option<Self> {
+        Self::reaching(label, None).await
+    }
+
+    /// The realm of a deployment that connects to `server`, if any.
+    pub async fn reaching(label: &str, server: Option<&TestHttps>) -> Option<Self> {
         let Some((pool, db)) = isolated_pool(label).await else {
             eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
             return None;
         };
-        let app = spawn(&pool, settings).await;
+        let app = match server {
+            Some(server) => spawn_with_outbound(&pool, json!({}), server.outbound()).await,
+            None => spawn(&pool, json!({})).await,
+        };
         let owner = signup(&app, "owner@acme.test", "Acme").await;
         let slug = app.url("/organizations/current/slug");
         let named = send(owner.api.put(slug).json(&json!({ "slug": "acme" }))).await;

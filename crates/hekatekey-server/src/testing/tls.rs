@@ -101,7 +101,6 @@ pub fn acceptor(names: &[&str], cn_only: bool) -> (Vec<u8>, tokio_rustls::TlsAcc
 pub struct TestHttps {
     pub port: u16,
     pub ca_der: Vec<u8>,
-    pub ca_pem: String,
     routes: Arc<Mutex<HashMap<String, Handler>>>,
     hits: Arc<Mutex<HashMap<String, usize>>>,
     /// Every request: path, header block, body.
@@ -201,7 +200,6 @@ impl TestHttps {
         });
         TestHttps {
             port,
-            ca_pem: hekatekey_identity::saml::der_to_pem(&ca_der),
             ca_der,
             routes,
             hits,

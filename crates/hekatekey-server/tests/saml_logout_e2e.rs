@@ -18,17 +18,17 @@ use hekatekey_server::testing::oidc::{
 };
 use hekatekey_server::testing::saml::{posted, signer, SamlRealm, Sp, ENDPOINT};
 use hekatekey_server::testing::tls::{Route, TestHttps};
-use serde_json::{json, Value};
+use serde_json::json;
 
 macro_rules! realm {
-    ($label:expr, $settings:expr) => {
-        match SamlRealm::new($label, $settings).await {
+    ($label:expr, $server:expr) => {
+        match SamlRealm::reaching($label, $server).await {
             Some(realm) => realm,
             None => return,
         }
     };
     ($label:expr) => {
-        realm!($label, json!({}))
+        realm!($label, None)
     };
 }
 
@@ -68,13 +68,6 @@ fn answered(page: &Page, sp: &Sp, request: &str) -> bool {
     let response = parse_logout_response_xml(&posted(page, "SAMLResponse")).unwrap();
     assert_eq!(response.in_response_to, request);
     response.success
-}
-
-/// Settings that let the worker reach `server`.
-fn reaching(server: &TestHttps) -> Value {
-    json!({ "logout": { "backchannel": {
-        "trustedCertificates": [server.ca_pem], "allowedPrivateHosts": ["localhost"]
-    } } })
 }
 
 #[tokio::test]
@@ -355,7 +348,7 @@ async fn an_openid_connect_logout_reaches_the_service_providers() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_that_ends_without_a_browser_is_told_by_the_server() {
     let server = TestHttps::start().await;
-    let realm = realm!("saml_slo_backchannel", reaching(&server));
+    let realm = realm!("saml_slo_backchannel", Some(&server));
     let app = &realm.app;
     let (soap, posts, front) = (Sp::new("soap"), Sp::new("posts"), Sp::new("front"));
     let url = |path: &str| json!({ "saml_single_logout_service_url_soap": server.url(path) });
@@ -468,7 +461,7 @@ async fn a_session_that_ends_without_a_browser_is_told_by_the_server() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_browser_that_does_not_arrive_is_replaced_by_the_server() {
     let server = TestHttps::start().await;
-    let realm = realm!("saml_slo_abandoned", reaching(&server));
+    let realm = realm!("saml_slo_abandoned", Some(&server));
     let app = &realm.app;
     let sps = [Sp::new("a"), Sp::new("b"), Sp::new("c")];
     server.set("/front", Route::text("no", "text/plain").status(500));

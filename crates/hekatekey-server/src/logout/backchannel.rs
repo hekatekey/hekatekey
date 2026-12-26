@@ -366,15 +366,15 @@ pub async fn run_once(state: &HekatekeyState) -> Result<PassReport, Error> {
                         tracing::error!(error = %e, "back-channel logout task failed")
                     }
                 }
-                let (delivered, failures) =
-                    crate::saml::logout::deliver_ended(state, &client, &logout_settings).await?;
-                report.delivered += delivered;
-                report.failures += failures;
             }
             if count < BATCH as usize {
                 break;
             }
         }
+        let (delivered, failures) =
+            crate::saml::logout::deliver_ended(state, &client, &logout_settings).await?;
+        report.delivered += delivered;
+        report.failures += failures;
     }
 
     let prune_due = {
