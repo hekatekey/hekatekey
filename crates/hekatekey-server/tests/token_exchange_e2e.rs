@@ -338,6 +338,56 @@ async fn an_agents_tokens_last_as_long_as_its_client_says() {
     world.db.cleanup().await;
 }
 
+/// Agents do not administer identities, nor in the name of an administrator.
+#[tokio::test]
+async fn an_agent_does_not_administer_the_realm_for_its_sponsor() {
+    let settings = json!({
+        "scopeCatalog": ["reports:read", "realm-admin"],
+        "roleScopes": { "owner": ["reports:read", "realm-admin"] }
+    });
+    let Some(world) = setup("tx_admin", settings).await else {
+        return;
+    };
+    let app = &world.app;
+    let key = DpopKey::generate();
+    let agent = json!({ "scopes": ["reports:read", "realm-admin"], "mayActFor": "sponsor" });
+    let agent = create_agent(app, &world.owner, &key, agent).await;
+    let client = agent["clientId"].as_str().unwrap();
+    let user = user_access_token(&world).await;
+    let (status, delegated) = exchange(
+        app,
+        &[
+            ("subject_token", &user),
+            ("subject_token_type", ACCESS_TOKEN_TYPE),
+        ],
+        Some((client, &key)),
+        Some(&key),
+    )
+    .await;
+    assert_eq!(status, 200, "{delegated}");
+    let delegated = delegated["access_token"].as_str().unwrap().to_string();
+    let claims = claims_of(&delegated);
+    assert_eq!(claims["sub"], user_id(&world.owner_me));
+    assert_eq!(claims["act"]["sub"], agent["agentId"]);
+    let scope = claims["scope"].as_str().unwrap();
+    assert!(scope.split(' ').any(|s| s == "realm-admin"), "{scope}");
+
+    let org = claims["org_id"].as_str().unwrap();
+    let path = format!("/admin/realms/{org}/users");
+    let http = reqwest::Client::new();
+    let proof = key.proof("GET", &format!("{ISSUER}{path}"), Some(&delegated), None);
+    let request = http
+        .get(app.url(&path))
+        .header("Authorization", format!("DPoP {delegated}"))
+        .header("DPoP", proof);
+    let (status, _, body) = call(request).await;
+    assert_eq!(status, 403, "{body}");
+    // The sponsor may.
+    let (status, _, body) = call(http.get(app.url(&path)).bearer_auth(&user)).await;
+    assert_eq!(status, 200, "{body}");
+    world.db.cleanup().await;
+}
+
 #[tokio::test]
 async fn delegation_nests_actors_user_to_agent_to_sub_agent() {
     let Some(world) = setup("tx_chain", json!({})).await else {
