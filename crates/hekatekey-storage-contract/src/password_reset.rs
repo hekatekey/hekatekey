@@ -31,6 +31,7 @@ pub async fn a_reset_is_found_by_hash_and_redeemed_exactly_once(stores: &Stores)
             "ada@example.com",
             &hash_password_reset_token(&token),
             Duration::minutes(60),
+            None,
         )
         .await
         .unwrap();
@@ -87,6 +88,7 @@ pub async fn a_new_reset_supersedes_the_previous_pending_one(stores: &Stores) {
             "ada@example.com",
             &hash_password_reset_token("first"),
             Duration::minutes(60),
+            None,
         )
         .await
         .unwrap();
@@ -96,6 +98,7 @@ pub async fn a_new_reset_supersedes_the_previous_pending_one(stores: &Stores) {
             "bob@example.com",
             &hash_password_reset_token("bob"),
             Duration::minutes(60),
+            None,
         )
         .await
         .unwrap();
@@ -105,6 +108,7 @@ pub async fn a_new_reset_supersedes_the_previous_pending_one(stores: &Stores) {
             "ada@example.com",
             &hash_password_reset_token("second"),
             Duration::minutes(60),
+            None,
         )
         .await
         .unwrap();
@@ -148,6 +152,7 @@ pub async fn an_expired_reset_cannot_be_redeemed(stores: &Stores) {
             "ada@example.com",
             &hash_password_reset_token("old"),
             Duration::seconds(-1),
+            None,
         )
         .await
         .unwrap();
@@ -181,6 +186,7 @@ pub async fn requests_are_counted_per_user_within_the_window(stores: &Stores) {
                 "ada@example.com",
                 &hash_password_reset_token(&format!("t{i}")),
                 Duration::minutes(60),
+                None,
             )
             .await
             .unwrap();
@@ -218,6 +224,7 @@ pub async fn a_reset_for_an_unknown_user_is_not_found(stores: &Stores) {
             "ada@example.com",
             &hash_password_reset_token("x"),
             Duration::minutes(60),
+            None,
         )
         .await
         .unwrap_err();
@@ -240,6 +247,7 @@ pub async fn concurrent_requests_leave_exactly_one_pending_reset(stores: &Stores
                     "ada@example.com",
                     &hash_password_reset_token(&format!("c{i}")),
                     Duration::minutes(60),
+                    None,
                 )
                 .await
         }));
@@ -269,7 +277,7 @@ pub async fn a_reset_is_given_back_unless_there_is_a_newer_one(stores: &Stores) 
         async move {
             let ttl = Duration::minutes(60);
             let reset = store
-                .create_password_reset(user_id, "ada@example.com", &hash, ttl)
+                .create_password_reset(user_id, "ada@example.com", &hash, ttl, None)
                 .await;
             reset.unwrap().reset_id
         }
@@ -296,7 +304,7 @@ pub async fn a_reset_ends_when_the_account_gets_another_email(stores: &Stores) {
     let create = async |email: &str, token: &str| {
         let hash = hash_password_reset_token(token);
         store
-            .create_password_reset(user_id, email, &hash, hour)
+            .create_password_reset(user_id, email, &hash, hour, None)
             .await
     };
     let becomes = async |email: Option<&str>| {
@@ -347,6 +355,7 @@ pub async fn a_reset_and_another_email_at_once_leave_no_link(stores: &Stores) {
             &old,
             &hash,
             Duration::minutes(60),
+            None,
         );
         let changed = stores.orgs.upsert_user(user_id, Some(&new), None);
         let (made, changed) = tokio::join!(made, changed);
@@ -357,5 +366,20 @@ pub async fn a_reset_and_another_email_at_once_leave_no_link(stores: &Stores) {
                 .mark_password_reset_used(made.reset_id);
             assert!(!used.await.unwrap(), "round {round}");
         }
+    }
+}
+
+/// Who sent the link for a first password is kept with it.
+pub async fn a_link_for_a_first_password_says_whose_it_is(stores: &Stores) {
+    let store = stores.password_resets.clone();
+    let user_id = seed_user(stores, "ada@example.com").await;
+    for (token, organization) in [("one", Some(Uuid::now_v7())), ("two", None)] {
+        let hash = hash_password_reset_token(token);
+        let hour = Duration::minutes(60);
+        let made =
+            store.create_password_reset(user_id, "ada@example.com", &hash, hour, organization);
+        assert_eq!(made.await.unwrap().first_password_of, organization);
+        let found = store.get_password_reset_by_token_hash(&hash).await.unwrap();
+        assert_eq!(found.first_password_of, organization);
     }
 }

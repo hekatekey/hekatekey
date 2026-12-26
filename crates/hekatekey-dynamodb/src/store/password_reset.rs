@@ -73,6 +73,7 @@ fn reset_from(item: &Item) -> Result<PasswordReset, Error> {
         used_at: item.opt_time("used_at")?,
         superseded_at: item.opt_time("superseded_at")?,
         password_set_at: item.opt_time("password_set_at")?,
+        first_password_of: item.opt_uuid("first_password_of")?,
     })
 }
 
@@ -84,6 +85,7 @@ impl PasswordResetStore for DynamoPasswordResetStore {
         email: &str,
         token_hash: &str,
         ttl: Duration,
+        first_password_of: Option<Uuid>,
     ) -> Result<PasswordReset, Error> {
         let not_theirs = || Error::not_found("User", user_id.to_string());
         for attempt in 0..MAX_RACES {
@@ -114,6 +116,7 @@ impl PasswordResetStore for DynamoPasswordResetStore {
                 .with("created_at", created_at)
                 .with("expires_at", expires_at)
                 .with_opt("password_set_at", password_set_at)
+                .with_opt("first_password_of", first_password_of)
                 .with_ttl(garbage_at);
             let reset = reset_from(&item)?;
             let own = Key::new(user_pk(user_id), format!("RESET#{reset_id}"));

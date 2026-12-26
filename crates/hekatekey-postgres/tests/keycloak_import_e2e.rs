@@ -941,7 +941,7 @@ async fn a_re_import_never_removes_an_email() {
     // Another one ends the reset links mailed to the first.
     let resets = PgPasswordResetStore::new(pool.clone());
     let hour = chrono::Duration::hours(1);
-    let link = resets.create_password_reset(alice, "alice@acme.example.test", "hash", hour);
+    let link = resets.create_password_reset(alice, "alice@acme.example.test", "hash", hour, None);
     let link = link.await.unwrap();
     let export = String::from_utf8(FIXTURE.to_vec()).unwrap();
     let export = export.replace("alice@acme.example.test", "alice@new.example.test");

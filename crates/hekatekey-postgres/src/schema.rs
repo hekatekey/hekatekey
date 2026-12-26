@@ -1108,6 +1108,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "What members must do before signing in, and the actions each realm uses",
         sql: crate::required_action_store::MIGRATIONS,
     },
+    Migration {
+        version: "0028_first_password_links",
+        description: "Links an administrator sends for a first password",
+        sql: crate::password_reset_store::FIRST_PASSWORD_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

@@ -48,7 +48,11 @@ pub(crate) async fn end_links_to_other_addresses(
 
 const COLUMNS: &str =
     "reset_id, user_id, email, token_hash, created_at, expires_at, used_at, superseded_at, \
-     password_set_at";
+     password_set_at, first_password_of";
+
+pub(crate) const FIRST_PASSWORD_MIGRATIONS: &str = "\
+ALTER TABLE hekatekey_password_resets ADD COLUMN IF NOT EXISTS first_password_of UUID;
+";
 
 fn reset_from_row(row: &sqlx::postgres::PgRow) -> Result<PasswordReset, Error> {
     Ok(PasswordReset {
@@ -61,6 +65,7 @@ fn reset_from_row(row: &sqlx::postgres::PgRow) -> Result<PasswordReset, Error> {
         used_at: row.try_get("used_at").map_err(db_err)?,
         superseded_at: row.try_get("superseded_at").map_err(db_err)?,
         password_set_at: row.try_get("password_set_at").map_err(db_err)?,
+        first_password_of: row.try_get("first_password_of").map_err(db_err)?,
     })
 }
 
@@ -73,6 +78,7 @@ impl PasswordResetStore for PgPasswordResetStore {
         email: &str,
         token_hash: &str,
         ttl: Duration,
+        first_password_of: Option<Uuid>,
     ) -> Result<PasswordReset, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
 
@@ -107,9 +113,10 @@ impl PasswordResetStore for PgPasswordResetStore {
         let expires_at: DateTime<Utc> = Utc::now() + ttl;
         let row = sqlx::query(&format!(
             "INSERT INTO hekatekey_password_resets \
-                (reset_id, user_id, token_hash, expires_at, email, created_at, password_set_at) \
+                (reset_id, user_id, token_hash, expires_at, email, created_at, password_set_at, \
+                 first_password_of) \
              VALUES ($1, $2, $3, $4, $5, clock_timestamp(), \
-                (SELECT updated_at FROM hekatekey_credentials WHERE user_id = $2)) \
+                (SELECT updated_at FROM hekatekey_credentials WHERE user_id = $2), $6) \
              RETURNING {COLUMNS}"
         ))
         .bind(reset_id)
@@ -117,6 +124,7 @@ impl PasswordResetStore for PgPasswordResetStore {
         .bind(token_hash)
         .bind(expires_at)
         .bind(email)
+        .bind(first_password_of)
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;

@@ -938,6 +938,128 @@ async fn a_new_password_ends_the_sessions_whatever_becomes_of_the_demand() {
     world.done().await;
 }
 
+/// The token of the last link sent.
+fn mailed_token(mailer: &Arc<CapturingMailer>) -> String {
+    let body = mailed(mailer, "token=");
+    let token = body.split("token=").nth(1).unwrap();
+    token.split_whitespace().next().unwrap().to_string()
+}
+
+async fn redeem(world: &World, token: &str) -> Resp {
+    let body = json!({ "token": token, "newPassword": NEW });
+    let api = reqwest::Client::new();
+    send(api.post(world.app.url("/auth/password/reset")).json(&body)).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_made_without_a_password_chooses_it_by_link() {
+    let mailer = CapturingMailer::new();
+    let settings = json!({ "publicUrl": "https://id.example.test" });
+    let Some(world) = world_mailing("ra_first", settings, Some(mailer.clone())).await else {
+        return;
+    };
+    let new = json!({ "credentials": [], "requiredActions": ["UPDATE_PASSWORD"] });
+    let bob = member(&world, BOB, new).await;
+    let ask = async |user: &str| {
+        let path = format!("/users/{user}/execute-actions-email");
+        put(&world, &path, json!(["UPDATE_PASSWORD"])).await
+    };
+    let sent = ask(&bob).await;
+    assert_eq!(sent.status, 204, "{}", sent.text);
+    assert!(mailed(&mailer, "token=").contains("has an account for you"));
+    let older = mailed_token(&mailer);
+    let sent = ask(&bob).await;
+    assert_eq!(sent.status, 204, "{}", sent.text);
+    let token = mailed_token(&mailer);
+    assert_eq!(redeem(&world, &older).await.status, 400);
+    let done = redeem(&world, &token).await;
+    assert_eq!(done.status, 204, "{}", done.text);
+    assert_eq!(redeem(&world, &token).await.status, 400);
+    let (landing, _) = sign_in(&world, &Browser::new(&world.app), NEW).await;
+    assert!(landing.param("code").is_some());
+    let path = format!("/users/{bob}");
+    let user = world.admin(Method::GET, &path, Value::Null).await.body;
+    assert_eq!(user["emailVerified"], true);
+    assert_eq!(user["requiredActions"], json!([]));
+
+    // Another way in, another organization or more rights: none is sent, and
+    // one sent before is over.
+    let elsewhere = signup(&world.app, "eve@example.com", "Globex").await.org;
+    let acme = &world.owner.org;
+    world
+        .sql(
+            "ALTER TABLE hekatekey_saml_federated_identities \
+             DROP CONSTRAINT hekatekey_saml_federated_identities_provider_id_fkey",
+        )
+        .await;
+    world
+        .sql(
+            "ALTER TABLE hekatekey_broker_federated_identities \
+             DROP CONSTRAINT hekatekey_broker_federated_identities_provider_id_fkey",
+        )
+        .await;
+    let link = |table: &str| {
+        format!(
+            "INSERT INTO hekatekey_{table}_federated_identities \
+                 (id, account_id, org_id, provider_id, external_subject) \
+             VALUES (gen_random_uuid(), '$user', '{acme}', gen_random_uuid(), 'x')"
+        )
+    };
+    let changes = [
+        (
+            "passkey",
+            "INSERT INTO hekatekey_webauthn_credentials \
+                 (id, account_id, credential_id, public_key_cose, algorithm) \
+             VALUES (gen_random_uuid(), '$user', '\\x01', '\\x01', -7)"
+                .to_string(),
+        ),
+        ("oidc", link("broker")),
+        ("saml", link("saml")),
+        (
+            "member",
+            format!(
+                "INSERT INTO hekatekey_memberships (org_id, user_id, role, status) \
+                 VALUES ('{elsewhere}', '$user', 'member', 'active')"
+            ),
+        ),
+        (
+            "operator",
+            "INSERT INTO hekatekey_platform_admins (user_id) VALUES ('$user')".to_string(),
+        ),
+    ];
+    for (name, change) in changes {
+        let email = format!("{name}@example.com");
+        let user = member(&world, &email, json!({ "credentials": [] })).await;
+        let sent = ask(&user).await;
+        assert_eq!(sent.status, 204, "{name}: {}", sent.text);
+        let token = mailed_token(&mailer);
+        world.sql(change.replace("$user", &user)).await;
+        let late = redeem(&world, &token).await;
+        assert_eq!(late.status, 400, "{name}: {}", late.text);
+        let refused = ask(&user).await;
+        assert!(
+            [400, 403].contains(&refused.status),
+            "{name}: {}",
+            refused.text
+        );
+    }
+    let has_one = "SELECT count(*) FROM hekatekey_credentials c JOIN hekatekey_users u \
+                   USING (user_id) WHERE u.email IN ('passkey@example.com', \
+                   'oidc@example.com', 'saml@example.com', 'member@example.com', \
+                   'operator@example.com')";
+    assert_eq!(world.number(has_one).await, 0);
+
+    // Nor is there anything left of it once somebody set a password.
+    let ann = member(&world, "ann@example.com", json!({ "credentials": [] })).await;
+    assert_eq!(ask(&ann).await.status, 204);
+    let token = mailed_token(&mailer);
+    let set = json!({ "type": "password", "value": PASSWORD, "temporary": false });
+    let set = put(&world, &format!("/users/{ann}/reset-password"), set).await;
+    assert_eq!(set.status, 204, "{}", set.text);
+    assert_eq!(redeem(&world, &token).await.status, 400);
+    world.done().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn actions_are_asked_by_one_email_or_not_at_all() {
     let mailer = CapturingMailer::new();
