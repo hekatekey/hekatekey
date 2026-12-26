@@ -239,8 +239,10 @@ Changing what tokens say, through mappers, the client scopes of a client or
 for it on mappers only. Renaming or deleting a client scope that is in use, or
 that has mappers or roles, takes the same.
 
-A token exchanged from another never has a role that one did not say, whatever
-the scope of the client it is for. Offline access granted to a user the
+Token exchange is stricter than in Keycloak: a token exchanged from another
+never has a role that one did not say, while Keycloak gives it every role in the
+scope of the client that asks. An application that counts on the wider token
+needs the role in the scope of the client that signs the user in. Offline access granted to a user the
 `offline_access` scope is not for (roles mapped to it that they do not hold)
 ends with the session.
 
