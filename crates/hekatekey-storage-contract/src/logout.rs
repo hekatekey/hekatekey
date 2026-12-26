@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
+use chrono::{Duration, SubsecRound, Utc};
 use hekatekey_identity::client::ScopeSet;
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::refresh::{
@@ -74,14 +74,14 @@ pub async fn a_grant_ends_with_its_session_and_is_handled_once(stores: &LogoutSt
     let logout = &stores.logout;
     let member = member(stores).await;
     let session = sign_in(stores, &member, Duration::days(1)).await;
-    grant(stores, &member, session, "app-a").await;
     grant(stores, &member, session, "app-b").await;
+    grant(stores, &member, session, "app-a").await;
     // Again, now through a realm: one record, of the latest sign-in.
     let (user, org) = (member.user, member.org);
     let again = logout.record_session_client(session, "app-a", user, org, Some("acme"));
     again.await.unwrap();
     let clients = logout.clients_of_session(session).await.unwrap();
-    assert_eq!(clients, ["app-a", "app-b"]);
+    assert_eq!(clients, ["app-b", "app-a"], "oldest first");
     let other = logout.clients_of_session(Uuid::new_v4()).await.unwrap();
     assert!(other.is_empty());
     assert_eq!(logout.ended_grants(10).await.unwrap(), []);
@@ -225,7 +225,7 @@ pub async fn ending_offline_access_ends_the_sessions_offline_families_only(store
 
 pub async fn a_confirmation_is_of_one_browser_and_answered_once(stores: &LogoutStores) {
     let logout = &stores.logout;
-    let now = Utc::now();
+    let now = Utc::now().trunc_subsecs(3);
     let later = now + Duration::minutes(10);
     let id = Uuid::new_v4();
     let asked = json!({"client_id": "app"});
@@ -233,7 +233,7 @@ pub async fn a_confirmation_is_of_one_browser_and_answered_once(stores: &LogoutS
     create.await.unwrap();
     let open = logout.open_request(id, now).await.unwrap().unwrap();
     assert_eq!((open.request_id, open.browser_hash), (id, None));
-    assert_eq!(open.state, asked);
+    assert_eq!((open.state, open.expires_at), (asked.clone(), later));
 
     // The first browser has it, and stays.
     let seen = json!({"client_id": "app", "session": "s"});
@@ -249,6 +249,12 @@ pub async fn a_confirmation_is_of_one_browser_and_answered_once(stores: &LogoutS
     );
     assert_ne!(a.unwrap(), b.unwrap(), "one answer counts");
     assert!(logout.open_request(id, now).await.unwrap().is_none());
+    let unbound = Uuid::new_v4();
+    let create = logout.create_request(unbound, None, &asked, later);
+    create.await.unwrap();
+    assert!(logout.complete_request(unbound, now).await.unwrap());
+    let bound = logout.bind_request(unbound, "one", &seen).await;
+    assert!(!bound.unwrap(), "it was answered");
 
     let late = Uuid::new_v4();
     let create = logout.create_request(late, Some("one"), &asked, later);
@@ -264,39 +270,59 @@ pub async fn a_confirmation_is_of_one_browser_and_answered_once(stores: &LogoutS
 pub async fn housekeeping_drops_only_what_is_finished(stores: &LogoutStores) {
     let logout = &stores.logout;
     let member = member(stores).await;
-    let done = ended(stores, &member, "done").await;
-    assert!(logout.end_grant(&done, Some(URI)).await.unwrap());
-    let claimed = logout.claim_backchannel(1, Duration::minutes(5)).await;
-    let delivered = claimed.unwrap()[0].logout_id;
-    logout.backchannel_delivered(delivered).await.unwrap();
+    let mut finished = Vec::new();
+    for (client, delivered) in [("done", true), ("gone", false)] {
+        let grant = ended(stores, &member, client).await;
+        assert!(logout.end_grant(&grant, Some(URI)).await.unwrap());
+        let claimed = logout.claim_backchannel(1, Duration::minutes(5)).await;
+        let id = claimed.unwrap()[0].logout_id;
+        let settled = if delivered {
+            logout.backchannel_delivered(id).await
+        } else {
+            logout.backchannel_failed(id, None, "gone").await
+        };
+        settled.unwrap();
+        finished.push(grant.session_id);
+    }
     let queued = ended(stores, &member, "queued").await;
     assert!(logout.end_grant(&queued, Some(URI)).await.unwrap());
     let unhandled = ended(stores, &member, "unhandled").await;
     let active = sign_in(stores, &member, Duration::days(1)).await;
     grant(stores, &member, active, "active").await;
     let request = Uuid::new_v4();
-    let soon = Utc::now() + Duration::minutes(1);
+    let created = Utc::now();
     let state = json!({});
-    let create = logout.create_request(request, None, &state, soon);
+    let create = logout.create_request(request, None, &state, created + Duration::minutes(1));
     create.await.unwrap();
 
-    let before = Utc::now() - Duration::hours(1);
-    assert_eq!(logout.prune(before).await.unwrap(), 0, "all is recent");
-    // The delivery, two handled grants and the request.
-    let before = Utc::now() + Duration::hours(1);
-    assert_eq!(logout.prune(before).await.unwrap(), 4);
-    let of = async |session: Uuid| logout.backchannel_for_session(session).await.unwrap().len();
-    assert_eq!(
-        (of(done.session_id).await, of(queued.session_id).await),
-        (0, 1)
-    );
-    assert_eq!(logout.ended_grants(10).await.unwrap(), [unhandled]);
+    let deliveries = async |session: Uuid| {
+        let rows = logout.backchannel_for_session(session).await.unwrap();
+        rows.len()
+    };
+    // All of it is recent.
+    let before = created - Duration::hours(1);
+    assert_eq!(logout.prune(before).await.unwrap(), 0);
+    for session in &finished {
+        assert_eq!(deliveries(*session).await, 1);
+    }
+    let open = logout.open_request(request, created).await.unwrap();
+    assert!(open.is_some());
+
+    logout.prune(created + Duration::hours(1)).await.unwrap();
+    for session in &finished {
+        assert_eq!(deliveries(*session).await, 0);
+    }
+    let open = logout.open_request(request, created).await.unwrap();
+    assert!(open.is_none());
+    assert_eq!(deliveries(queued.session_id).await, 1);
+    let ended = logout.ended_grants(10).await.unwrap();
+    assert_eq!(ended, std::slice::from_ref(&unhandled));
     let clients = logout.clients_of_session(active).await.unwrap();
     assert_eq!(clients, ["active"]);
 
     // A session that simply expired notifies nobody.
-    let before = Utc::now() + Duration::days(2);
-    assert_eq!(logout.prune(before).await.unwrap(), 1);
+    logout.prune(created + Duration::days(2)).await.unwrap();
     let clients = logout.clients_of_session(active).await.unwrap();
     assert!(clients.is_empty());
+    assert_eq!(logout.ended_grants(10).await.unwrap(), [unhandled]);
 }

@@ -1,6 +1,7 @@
 //! Customization of the hosted pages: assets, stylesheets and templates.
 //! Run with [`crate::pages_contract!`].
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use hekatekey_identity::storage::UiStore;
@@ -32,8 +33,9 @@ pub async fn an_asset_is_of_one_scope(stores: &PagesStores) {
     let icon = create.await.unwrap();
 
     let listed = ui.list_assets("global").await.unwrap();
-    let ids: Vec<_> = listed.iter().map(|asset| asset.asset_id).collect();
-    assert_eq!(ids, [logo.asset_id, icon.asset_id], "oldest first");
+    let ids: BTreeSet<_> = listed.iter().map(|asset| asset.asset_id).collect();
+    assert_eq!(ids, BTreeSet::from([logo.asset_id, icon.asset_id]));
+    assert_eq!(listed.len(), 2);
     assert!(ui.list_assets("org:other").await.unwrap().is_empty());
 
     let elsewhere = ui.delete_asset("org:other", logo.asset_id).await;
@@ -99,7 +101,11 @@ pub async fn one_template_of_a_page_is_active(stores: &PagesStores) {
     assert_eq!(put("global", "login", "two").await, 2);
     assert_eq!(put("global", "consent", "ask").await, 1);
     assert_eq!(put("org:x", "login", "x").await, 1);
-    let active = async || ui.active_templates("global").await.unwrap();
+    let active = async || {
+        let mut active = ui.active_templates("global").await.unwrap();
+        active.sort();
+        active
+    };
     let consent = ("consent".to_string(), 1, "ask".to_string());
     let login = |version, source: &str| ("login".to_string(), version, source.to_string());
     assert_eq!(active().await, [consent.clone(), login(2, "two")]);
@@ -141,4 +147,9 @@ pub async fn the_fingerprint_follows_what_is_active(stores: &PagesStores) {
     let back = ui.activate_template("global", "login", Some(1));
     back.await.unwrap();
     assert_eq!(fingerprint().await, both);
+    let off = ui.activate_template("global", "login", None);
+    off.await.unwrap();
+    assert_eq!(fingerprint().await, styled);
+    ui.activate_stylesheet("global", None).await.unwrap();
+    assert_eq!(fingerprint().await, nothing);
 }

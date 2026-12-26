@@ -492,6 +492,7 @@ pub trait UiStore: Send + Sync {
     /// The active stylesheet of `scope`.
     async fn active_stylesheet(&self, scope: &str) -> Result<Option<UiVersion>, Error>;
 
+    /// Every stylesheet of `scope`, newest first.
     async fn stylesheet_versions(&self, scope: &str) -> Result<Vec<UiVersion>, Error>;
 
     /// Make `version` the active stylesheet again (`None`: deactivate all,
@@ -510,6 +511,7 @@ pub trait UiStore: Send + Sync {
     /// Every active template override of `scope`: `(page, version, source)`.
     async fn active_templates(&self, scope: &str) -> Result<Vec<(String, i32, String)>, Error>;
 
+    /// Every template of `page` in `scope`, newest first.
     async fn template_versions(&self, scope: &str, page: &str) -> Result<Vec<UiVersion>, Error>;
 
     async fn activate_template(

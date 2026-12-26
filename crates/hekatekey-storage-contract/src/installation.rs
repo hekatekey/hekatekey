@@ -6,7 +6,7 @@ use std::sync::Arc;
 use hekatekey_identity::credential::CredentialStore;
 use hekatekey_identity::install::{InitOutcome, Installation, Installer, Provisioning};
 use hekatekey_identity::org_store::OrganizationStore;
-use hekatekey_identity::role::Role;
+use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::seal::SealedRootKey;
 use hekatekey_identity::storage::{
     AdminStorage, NewAccount, SealStore, SettingsScope, SettingsStore,
@@ -113,6 +113,7 @@ pub async fn an_installation_writes_everything_once(stores: &InstallationStores)
     assert_eq!(password.unwrap(), "hash");
     let membership = stores.orgs.get_membership(org, operator).await.unwrap();
     assert_eq!(membership.role, Role::Owner);
+    assert_eq!(membership.status, MemberStatus::Active);
     for other in orgs.into_iter().filter(|id| *id != org) {
         let missing = stores.orgs.get_organization(other).await;
         assert_eq!(missing.unwrap_err().status_code(), 404);
@@ -141,6 +142,10 @@ pub async fn a_seed_is_written_with_the_installation(stores: &InstallationStores
     };
     let ada = stores.orgs.get_user_by_email("ada@example.test").await;
     let ada = ada.unwrap().user_id;
+    let password = stores.credentials.get_password_hash(ada).await;
+    assert_eq!(password.unwrap(), "hash");
+    let named = stores.orgs.get_organization(more).await.unwrap();
+    assert_eq!(named.name, "More");
     for (org, user, role) in [(org, ada, Role::Viewer), (more, operator_id, Role::Admin)] {
         let membership = stores.orgs.get_membership(org, user).await.unwrap();
         assert_eq!(membership.role, role);
@@ -154,10 +159,13 @@ pub async fn a_failed_installation_leaves_nothing(stores: &InstallationStores) {
     assert_empty(stores).await;
 
     // An error in the seed, which is written after the operator.
-    let mut install = installation(Uuid::now_v7(), 0);
+    let first = Uuid::now_v7();
+    let mut install = installation(first, 0);
     install.provisioning.organizations = vec![(taken.org_id, "Again")];
     assert!(stores.installer.initialize(install).await.is_err());
     assert_empty(stores).await;
+    let missing = stores.orgs.get_organization(first).await;
+    assert_eq!(missing.unwrap_err().status_code(), 404);
 
     let fresh = installation(Uuid::now_v7(), 0);
     let outcome = stores.installer.initialize(fresh).await.unwrap();
