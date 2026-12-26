@@ -1093,11 +1093,8 @@ async fn a_client_created_through_the_admin_api_gets_tokens_with_its_roles() {
         .url(&base)
         .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
     let login = browser.open(&url).await.page();
-    let consent = browser
-        .login(&login, &ada.email, oidc::PASSWORD)
-        .await
-        .page();
-    let landing = browser.approve(&consent).await;
+    // `consentRequired` is false unless asked for: no consent page.
+    let landing = browser.login(&login, &ada.email, oidc::PASSWORD).await;
     let code = landing.param("code").expect("a code");
     let tokens = send(
         reqwest::Client::new()

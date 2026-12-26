@@ -556,9 +556,7 @@ fn parse_pkce(
     }
     if code_challenge.is_none() {
         let confidential = client.client_type() == ClientType::Confidential;
-        let nonce_exception = confidential && openid && nonce.is_some();
-        let registered_exception = confidential && openid && !policy.require_pkce;
-        if !(nonce_exception || registered_exception) {
+        if !(confidential && openid && !policy.require_pkce) {
             return Err(target.error(
                 "invalid_request",
                 "code_challenge is required (PKCE with S256)",

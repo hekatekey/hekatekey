@@ -265,7 +265,7 @@ by platform operators at `GET|PUT /admin/oauth-clients/{client_id}/policy`:
 | Field | Default | Meaning |
 |---|---|---|
 | `firstParty` | `false` | A client the deployment operates itself: no consent screen (except under `prompt=consent`). |
-| `requirePkce` | `true` | `false` lets a *confidential* client make OpenID Connect requests without PKCE (OpenID Connect Core has no PKCE; certification test clients need this). Public clients always need PKCE. Even with `true`, a confidential client may omit PKCE on an OpenID Connect request that carries a `nonce` (OAuth 2.1 §7.5.1.1). |
+| `requirePkce` | `true` | `false` lets a *confidential* client make OpenID Connect requests without PKCE (OpenID Connect Core has no PKCE; certification test clients need this). Public clients always need PKCE. A client made through the Keycloak Admin API starts with `false`, and `pkce.code.challenge.method: S256` makes it `true`. |
 | `allOrganizations` | `false` | Members of any organization may authorize the client (they choose, or the `organization` parameter names, which one). Otherwise only members of the client's own organization. |
 | `headlessLoginUri` | `null` | First-party clients only: sign-in is sent here to the client's own UI, which drives the headless interaction API (see [integration.md](integration.md#headless-sign-in)). |
 | `headlessOrigins` | `[]` | Origins allowed to call the headless API from a browser (CORS). |

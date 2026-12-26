@@ -11,9 +11,14 @@
 //! `client_credentials`. The implicit flow and direct access grants
 //! (OAuth 2.1 removes both) are refused. A secret is kept sealed under the
 //! key-encryption key, so `GET .../client-secret` can show it as Keycloak
-//! does; parts of the representation client metadata has no place for
-//! (`webOrigins`, `rootUrl`, `description`, ...) are stored as they are and
-//! returned.
+//! does.
+//!
+//! What a representation sets goes where the server reads it: most
+//! attributes to the client's metadata
+//! ([`hekatekey_identity::keycloak_client`]), and `consentRequired`,
+//! `webOrigins` and the PKCE method to its provider policy. Reading a client
+//! takes them back from there. The parts without a place (`rootUrl`,
+//! `description`, other attributes, ...) are stored as they are and returned.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -21,11 +26,17 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use std::collections::HashMap;
 
+use crate::oauth::resources::ClientPolicy;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::keycloak_client::{
+    apply_attributes, attributes_of, post_logout_uris, set_grant, PKCE_METHOD,
+    POST_LOGOUT_REDIRECT_URIS,
+};
 use hekatekey_identity::keycloak_import::hekatekey_client_id;
 use hekatekey_identity::oauth_client::{
     generate_client_secret, ClientSource, NewOAuthClient, OAuthClient, TokenEndpointAuthMethod,
 };
+use hekatekey_identity::storage::StoredClientPolicy;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -45,8 +56,6 @@ const EXTRA_KEYS: &[&str] = &[
     "baseUrl",
     "adminUrl",
     "webOrigins",
-    "attributes",
-    "consentRequired",
     "frontchannelLogout",
     "alwaysDisplayInConsole",
     "fullScopeAllowed",
@@ -110,6 +119,7 @@ async fn full(state: &HekatekeyState, client: &OAuthClient, keycloak_id: &str) -
         client,
         keycloak_id,
         &extras(state, &client.client_id).await?,
+        &policy(state, &client.client_id).await?,
     );
     if client.auth_method().uses_secret() && !state.is_sealed() {
         if let Ok(Some(secret)) = current_secret(state, client).await {
@@ -134,49 +144,48 @@ async fn extras(state: &HekatekeyState, client_id: &str) -> KcResult<Map<String,
 async fn store_extras(
     state: &HekatekeyState,
     client_id: &str,
-    body: &Map<String, Value>,
-    mut current: Map<String, Value>,
+    extras: Map<String, Value>,
 ) -> KcResult<()> {
-    for key in EXTRA_KEYS {
-        if let Some(value) = body.get(*key) {
-            if *key == "attributes" {
-                // Keycloak's client attributes are strings; a null removes one.
-                let mut merged = current
-                    .get("attributes")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                for (name, v) in value.as_object().into_iter().flatten() {
-                    match v {
-                        Value::Null => {
-                            merged.remove(name);
-                        }
-                        Value::String(s) => {
-                            merged.insert(name.clone(), Value::String(s.clone()));
-                        }
-                        other => {
-                            merged.insert(name.clone(), Value::String(other.to_string()));
-                        }
-                    }
-                }
-                // Kept in client metadata, not here.
-                merged.remove("post.logout.redirect.uris");
-                current.insert("attributes".into(), Value::Object(merged));
-                continue;
-            }
-            if value.is_null() {
-                current.remove(*key);
-            } else {
-                current.insert((*key).to_string(), value.clone());
-            }
-        }
-    }
     state
         .keycloak()
-        .set_client_extras(client_id, &Value::Object(current))
+        .set_client_extras(client_id, &Value::Object(extras))
         .await
         .map_err(db("storing client extras"))
 }
+
+async fn policy(state: &HekatekeyState, client_id: &str) -> KcResult<StoredClientPolicy> {
+    Ok(state.provider.oidc.client_policy(client_id).await?)
+}
+
+/// The origins `webOrigins` names besides the redirect URIs' own (`+`),
+/// which are always allowed.
+fn origins(value: &Value) -> Result<Vec<String>, String> {
+    let mut origins = Vec::new();
+    for raw in value.as_array().into_iter().flatten() {
+        let raw = raw.as_str().unwrap_or_default();
+        if raw == "+" || raw.is_empty() {
+            continue;
+        }
+        let origin = raw.trim_end_matches('/').to_ascii_lowercase();
+        if origin.contains('*') || !crate::oauth::resources::is_origin(&origin) {
+            return Err(format!(
+                "webOrigins: {raw:?} is not an origin (scheme://host[:port], https unless \
+                 loopback; no wildcard)"
+            ));
+        }
+        if !origins.contains(&origin) {
+            origins.push(origin);
+        }
+    }
+    Ok(origins)
+}
+
+/// The algorithms responses to a client are signed with.
+const RESPONSE_ALGORITHMS: [&str; 3] = [
+    "id_token_signed_response_alg",
+    "userinfo_signed_response_alg",
+    "authorization_signed_response_alg",
+];
 
 fn authenticator(method: TokenEndpointAuthMethod) -> &'static str {
     match method {
@@ -188,11 +197,57 @@ fn authenticator(method: TokenEndpointAuthMethod) -> &'static str {
     }
 }
 
+/// Every attribute of a client: the stored ones under what its metadata and
+/// policy say.
+fn attributes(
+    metadata: &Map<String, Value>,
+    extras: &Map<String, Value>,
+    policy: &StoredClientPolicy,
+) -> Map<String, Value> {
+    let mut all = extras
+        .get("attributes")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    // `+` follows the redirect URIs: kept while it says what is in force.
+    let list = |name: &str| -> Vec<&str> {
+        metadata
+            .get(name)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect()
+    };
+    let written = all.remove(POST_LOGOUT_REDIRECT_URIS).filter(|raw| {
+        post_logout_uris(raw.as_str(), &list("redirect_uris")) == list("post_logout_redirect_uris")
+    });
+    all.extend(attributes_of(metadata));
+    if let Some(written) = written {
+        all.insert(POST_LOGOUT_REDIRECT_URIS.into(), written);
+    }
+    // A public client needs PKCE whatever its attributes say.
+    if metadata.get("token_endpoint_auth_method") != Some(&json!("none")) {
+        if policy.require_pkce {
+            all.insert(PKCE_METHOD.into(), "S256".into());
+        } else {
+            all.remove(PKCE_METHOD);
+        }
+    }
+    all
+}
+
+fn frontchannel_logout(metadata: &Map<String, Value>, extras: &Map<String, Value>) -> bool {
+    flag(extras, "frontchannelLogout")
+        .unwrap_or_else(|| metadata.contains_key("frontchannel_logout_uri"))
+}
+
 /// A ClientRepresentation.
 pub(super) fn representation(
     client: &OAuthClient,
     keycloak_id: &str,
     extras: &Map<String, Value>,
+    policy: &StoredClientPolicy,
 ) -> Value {
     let metadata = client.metadata.to_json();
     let grants = client.metadata.grant_types();
@@ -203,18 +258,13 @@ pub(super) fn representation(
             .cloned()
             .unwrap_or_else(|| Value::Array(vec![]))
     };
-    let mut attributes = extras
-        .get("attributes")
-        .and_then(Value::as_object)
+    let attributes = attributes(&metadata, extras, policy);
+    // As written (with `+`) while it still says what is in force.
+    let web_origins = extras
+        .get("webOrigins")
+        .filter(|raw| origins(raw).is_ok_and(|o| o == policy.web_origins))
         .cloned()
-        .unwrap_or_default();
-    if let Some(uris) = metadata
-        .get("post_logout_redirect_uris")
-        .and_then(Value::as_array)
-    {
-        let joined: Vec<&str> = uris.iter().filter_map(Value::as_str).collect();
-        attributes.insert("post.logout.redirect.uris".into(), joined.join("##").into());
-    }
+        .unwrap_or_else(|| json!(policy.web_origins));
     let mut value = json!({
         "id": client_uuid(&client.client_id),
         "clientId": keycloak_id,
@@ -224,13 +274,13 @@ pub(super) fn representation(
         "bearerOnly": false,
         "clientAuthenticatorType": authenticator(method),
         "redirectUris": list("redirect_uris"),
-        "webOrigins": extras.get("webOrigins").cloned().unwrap_or_else(|| json!([])),
+        "webOrigins": web_origins,
         "standardFlowEnabled": grants.iter().any(|g| g == GRANT_CODE),
         "implicitFlowEnabled": false,
         "directAccessGrantsEnabled": false,
         "serviceAccountsEnabled": grants.iter().any(|g| g == GRANT_CLIENT_CREDENTIALS),
-        "consentRequired": extras.get("consentRequired").cloned().unwrap_or(Value::Bool(false)),
-        "frontchannelLogout": extras.get("frontchannelLogout").cloned().unwrap_or(Value::Bool(false)),
+        "consentRequired": !policy.first_party,
+        "frontchannelLogout": frontchannel_logout(&metadata, extras),
         "fullScopeAllowed": extras.get("fullScopeAllowed").cloned().unwrap_or(Value::Bool(true)),
         "alwaysDisplayInConsole": extras.get("alwaysDisplayInConsole").cloned().unwrap_or(Value::Bool(false)),
         "surrogateAuthRequired": extras.get("surrogateAuthRequired").cloned().unwrap_or(Value::Bool(false)),
@@ -256,12 +306,77 @@ fn flag(body: &Map<String, Value>, name: &str) -> Option<bool> {
     body.get(name).and_then(Value::as_bool)
 }
 
-/// The client metadata a representation asks for, over `base` (the current
-/// metadata on an update: Keycloak changes only the fields given).
-fn metadata_from(
-    body: &Map<String, Value>,
-    base: Map<String, Value>,
-) -> KcResult<Map<String, Value>> {
+/// What a client is made of, across the places it is stored.
+struct Parts {
+    metadata: Map<String, Value>,
+    extras: Map<String, Value>,
+    policy: StoredClientPolicy,
+}
+
+impl Parts {
+    /// A client before its first representation: no consent page and no
+    /// demand for PKCE until asked for, as in Keycloak. Under a FAPI profile
+    /// the user consents to each request.
+    fn new(fapi: bool) -> Self {
+        Parts {
+            metadata: Map::new(),
+            extras: Map::new(),
+            policy: StoredClientPolicy {
+                first_party: !fapi,
+                require_pkce: false,
+                ..StoredClientPolicy::default()
+            },
+        }
+    }
+}
+
+/// The strictest FAPI profile of the organization and the client.
+fn fapi_profile(
+    settings: &crate::settings::EffectiveSettings,
+    policy: &StoredClientPolicy,
+) -> crate::fapi::FapiProfile {
+    settings.fapi_profile.max(
+        ClientPolicy::from(policy.clone())
+            .fapi_profile
+            .unwrap_or_default(),
+    )
+}
+
+/// Whether `admin` may change a client's policy from `current` to `wanted`,
+/// and whether that policy holds together.
+fn check_policy(
+    admin: &Admin,
+    current: &StoredClientPolicy,
+    wanted: &StoredClientPolicy,
+    fapi: bool,
+) -> KcResult<()> {
+    if wanted == current {
+        return Ok(());
+    }
+    // Members of other organizations use a client open to all: its policy is
+    // the platform's. So is skipping the consent FAPI asks for each time.
+    let skips_consent = fapi && wanted.first_party && !current.first_party;
+    if !admin.operator && (current.all_organizations || skips_consent) {
+        return Err(KcError::forbidden());
+    }
+    let problems = ClientPolicy::from(wanted.clone()).problems();
+    if !problems.is_empty() {
+        return Err(KcError::bad_request(problems.join("; ")));
+    }
+    Ok(())
+}
+
+/// The client a representation asks for, over `base` (the current one on an
+/// update: Keycloak changes only the fields given).
+fn apply(body: &Map<String, Value>, base: Parts) -> KcResult<Parts> {
+    let Parts {
+        metadata: base,
+        mut extras,
+        mut policy,
+    } = base;
+    let mut attributes = attributes(&base, &extras, &policy);
+    let uses_frontchannel =
+        flag(body, "frontchannelLogout").unwrap_or_else(|| frontchannel_logout(&base, &extras));
     if let Some(protocol) = body.get("protocol").and_then(Value::as_str) {
         if protocol != "openid-connect" {
             return Err(KcError::not_implemented(format!(
@@ -305,24 +420,22 @@ fn metadata_from(
         .unwrap_or_else(|| current_grants.iter().any(|g| g == GRANT_CODE));
     let service = flag(body, "serviceAccountsEnabled")
         .unwrap_or_else(|| current_grants.iter().any(|g| g == GRANT_CLIENT_CREDENTIALS));
-    let mut grants = Vec::new();
-    if standard {
-        grants.push(GRANT_CODE);
-        grants.push(GRANT_REFRESH);
+    if standard != current_grants.iter().any(|g| g == GRANT_CODE)
+        || !metadata.contains_key("grant_types")
+    {
+        metadata.insert("grant_types".into(), json!(current_grants));
+        set_grant(&mut metadata, GRANT_CODE, standard);
+        set_grant(&mut metadata, GRANT_REFRESH, standard);
     }
-    if service {
-        grants.push(GRANT_CLIENT_CREDENTIALS);
-    }
-    if grants.is_empty() {
-        return Err(KcError::bad_request(
-            "a client needs the standard flow or service accounts enabled",
-        ));
-    }
-    metadata.insert("grant_types".into(), json!(grants));
-    if standard {
-        metadata.insert("response_types".into(), json!(["code"]));
-    } else {
+    set_grant(&mut metadata, GRANT_CLIENT_CREDENTIALS, service);
+    if !standard {
         metadata.insert("response_types".into(), json!([]));
+    } else if metadata
+        .get("response_types")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty)
+    {
+        metadata.insert("response_types".into(), json!(["code"]));
     }
     if let Some(name) = body.get("name") {
         match name.as_str().filter(|n| !n.is_empty()) {
@@ -333,49 +446,107 @@ fn metadata_from(
     if let Some(uris) = body.get("redirectUris") {
         metadata.insert("redirect_uris".into(), uris.clone());
     }
-    if !standard {
-        metadata.remove("redirect_uris");
-    }
-    let public = flag(body, "publicClient");
     let kind = body.get("clientAuthenticatorType").and_then(Value::as_str);
     let current_method = metadata
         .get("token_endpoint_auth_method")
         .and_then(Value::as_str)
         .unwrap_or("client_secret_basic")
         .to_string();
-    let method = match (public, kind) {
-        (Some(true), _) => "none".to_string(),
-        (_, Some("client-jwt")) => "private_key_jwt".to_string(),
-        (_, Some("client-secret-jwt")) => "client_secret_jwt".to_string(),
-        (_, Some("client-x509")) => "tls_client_auth".to_string(),
-        (_, Some("client-secret")) => "client_secret_basic".to_string(),
-        (Some(false), None) if current_method == "none" => "client_secret_basic".to_string(),
-        _ => current_method,
+    let was_public = current_method == "none";
+    let public = flag(body, "publicClient").unwrap_or(was_public);
+    // The authenticator of a public client says nothing: Keycloak shows one
+    // all the same, and it comes back in an update.
+    let method = match kind {
+        _ if public => "none".to_string(),
+        // The same authenticator: basic or post, and the kind of
+        // certificate, stay as they are.
+        Some(kind)
+            if TokenEndpointAuthMethod::parse(&current_method).is_some_and(|m| {
+                m != TokenEndpointAuthMethod::None && authenticator(m) == kind
+            }) =>
+        {
+            current_method
+        }
+        Some("client-jwt") => "private_key_jwt".to_string(),
+        Some("client-secret-jwt") => "client_secret_jwt".to_string(),
+        Some("client-x509") => "tls_client_auth".to_string(),
+        Some("client-secret") => "client_secret_basic".to_string(),
+        Some(other) => {
+            return Err(KcError::bad_request(format!(
+                "clientAuthenticatorType: {other:?} is not supported"
+            )))
+        }
+        None if was_public => "client_secret_basic".to_string(),
+        None => current_method,
     };
-    if method == "none" && service {
+    if public && service {
         return Err(KcError::bad_request(
             "a public client cannot have service accounts enabled",
         ));
     }
     metadata.insert("token_endpoint_auth_method".into(), method.into());
-    if let Some(attributes) = body.get("attributes").and_then(Value::as_object) {
-        if let Some(uris) = attributes
-            .get("post.logout.redirect.uris")
-            .and_then(Value::as_str)
-        {
-            let uris: Vec<&str> = uris
-                .split("##")
-                .map(str::trim)
-                .filter(|u| !u.is_empty() && *u != "+")
-                .collect();
-            if uris.is_empty() {
-                metadata.remove("post_logout_redirect_uris");
-            } else {
-                metadata.insert("post_logout_redirect_uris".into(), json!(uris));
+
+    // Keycloak's attributes are strings; a null or an empty one is removed.
+    for (name, value) in body
+        .get("attributes")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        match value {
+            Value::Null => attributes.remove(name),
+            Value::String(s) if s.trim().is_empty() => attributes.remove(name),
+            Value::String(s) => attributes.insert(name.clone(), Value::String(s.clone())),
+            other => attributes.insert(name.clone(), Value::String(other.to_string())),
+        };
+    }
+    apply_attributes(&attributes, uses_frontchannel, &mut metadata)
+        .map_err(KcError::bad_request)?;
+    if metadata.get("grant_types") == Some(&json!([])) {
+        return Err(KcError::bad_request(
+            "a client needs a flow: the standard flow, service accounts, device or CIBA",
+        ));
+    }
+
+    let pkce_given = body
+        .get("attributes")
+        .and_then(Value::as_object)
+        .is_some_and(|a| a.contains_key(PKCE_METHOD));
+    // A client that becomes confidential keeps PKCE unless told otherwise.
+    policy.require_pkce = public
+        || attributes.get(PKCE_METHOD) == Some(&json!("S256"))
+        || (was_public && policy.require_pkce && !pkce_given);
+    if let Some(required) = flag(body, "consentRequired") {
+        policy.first_party = !required;
+    }
+    if let Some(raw) = body.get("webOrigins") {
+        policy.web_origins = origins(raw).map_err(KcError::bad_request)?;
+    }
+
+    for key in EXTRA_KEYS {
+        match body.get(*key) {
+            Some(Value::Null) => {
+                extras.remove(*key);
             }
+            Some(value) => {
+                extras.insert((*key).to_string(), value.clone());
+            }
+            None => {}
         }
     }
-    Ok(metadata)
+    // Only what has no other home, and a `+` that follows the redirect URIs.
+    let in_force = attributes_of(&metadata);
+    attributes.retain(|name, value| match name.as_str() {
+        POST_LOGOUT_REDIRECT_URIS => value.as_str().is_some_and(|v| v.contains('+')),
+        PKCE_METHOD => public,
+        _ => !in_force.contains_key(name),
+    });
+    extras.insert("attributes".into(), Value::Object(attributes));
+    Ok(Parts {
+        metadata,
+        extras,
+        policy,
+    })
 }
 
 fn valid_client_id(raw: &str) -> bool {
@@ -471,8 +642,23 @@ pub(super) async fn create(
     {
         return Err(exists());
     }
-    let wanted = metadata_from(&body, Map::new())?;
     let settings = state.org_settings(realm.org_id).await?;
+    let Parts {
+        metadata: wanted,
+        extras,
+        policy,
+    } = {
+        let base = Parts::new(settings.fapi_profile.is_fapi());
+        let before = base.policy.clone();
+        let parts = apply(&body, base)?;
+        check_policy(
+            &admin,
+            &before,
+            &parts.policy,
+            settings.fapi_profile.is_fapi(),
+        )?;
+        parts
+    };
     let metadata = prepare_metadata(&state, &settings, &wanted)
         .await
         .map_err(|reply| KcError::raw(reply.into_response()))?;
@@ -516,16 +702,28 @@ pub(super) async fn create(
             409 => exists(),
             _ => KcError::internal("creating a client", e),
         })?;
-    if !state
-        .keycloak()
-        .set_keycloak_client_id(realm.org_id, &keycloak_id, &client.client_id)
-        .await?
-    {
-        // Created concurrently under the same clientId.
-        state.oauth.store.delete(&client.client_id).await?;
-        return Err(exists());
+    let finished = async {
+        if !state
+            .keycloak()
+            .set_keycloak_client_id(realm.org_id, &keycloak_id, &client.client_id)
+            .await?
+        {
+            // Created concurrently under the same clientId.
+            return Err(exists());
+        }
+        state
+            .provider
+            .oidc
+            .set_client_policy(&client.client_id, &policy, actor(&admin))
+            .await?;
+        store_extras(&state, &client.client_id, extras).await
     }
-    store_extras(&state, &client.client_id, &body, Map::new()).await?;
+    .await;
+    if let Err(e) = finished {
+        // Half a client must not stay behind.
+        state.oauth.store.delete(&client.client_id).await?;
+        return Err(e);
+    }
     audit(
         &state,
         AuditEventType::ClientCreated,
@@ -565,8 +763,44 @@ pub(super) async fn update(
             ));
         }
     }
-    let wanted = metadata_from(&body, client.metadata.to_json())?;
-    let settings = state.org_settings(realm.org_id).await?;
+    let current_policy = policy(&state, &client.client_id).await?;
+    let Parts {
+        metadata: wanted,
+        extras,
+        policy,
+    } = apply(
+        &body,
+        Parts {
+            metadata: client.metadata.to_json(),
+            extras: extras(&state, &client.client_id).await?,
+            policy: current_policy.clone(),
+        },
+    )?;
+    let mut settings = (*state.org_settings(realm.org_id).await?).clone();
+    settings.fapi_profile = fapi_profile(&settings, &current_policy);
+    check_policy(
+        &admin,
+        &current_policy,
+        &policy,
+        settings.fapi_profile.is_fapi(),
+    )?;
+    let mut wanted = wanted;
+    if settings.fapi_profile.is_fapi() {
+        // Registered before the profile applied: responses are signed with
+        // one FAPI allows (`fapi_signing_algorithm`), so it is not kept.
+        let before = client.metadata.to_json();
+        for member in RESPONSE_ALGORITHMS {
+            let kept = wanted
+                .get(member)
+                .filter(|alg| before.get(member) == Some(alg));
+            if kept
+                .and_then(Value::as_str)
+                .is_some_and(|alg| !crate::fapi::is_fapi_algorithm_name(alg))
+            {
+                wanted.remove(member);
+            }
+        }
+    }
     let metadata = prepare_metadata(&state, &settings, &wanted)
         .await
         .map_err(|reply| KcError::raw(reply.into_response()))?;
@@ -575,7 +809,15 @@ pub(super) async fn update(
         .get("secret")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && !s.starts_with("**"));
-    if wants_secret && (!client.has_secret || given.is_some()) {
+    // A signed-JWT check reads the secret itself, which a client made
+    // elsewhere may have only as a hash.
+    let unreadable = metadata.auth_method() == TokenEndpointAuthMethod::ClientSecretJwt
+        && given.is_none()
+        && current_secret(&state, &client)
+            .await
+            .map_err(|reply| KcError::raw(reply.into_response()))?
+            .is_none();
+    if wants_secret && (!client.has_secret || given.is_some() || unreadable) {
         let plaintext = given
             .map(str::to_string)
             .unwrap_or_else(generate_client_secret);
@@ -589,25 +831,28 @@ pub(super) async fn update(
         if !same {
             set_secret(&state, &client.client_id, &settings, plaintext).await?;
         }
-    } else if !wants_secret && client.has_secret {
-        state
-            .oauth
-            .store
-            .set_secret(&client.client_id, None, None)
-            .await?;
     }
     state
         .oauth
         .store
         .update_metadata(&client.client_id, &metadata)
         .await?;
-    store_extras(
-        &state,
-        &client.client_id,
-        &body,
-        extras(&state, &client.client_id).await?,
-    )
-    .await?;
+    if policy != current_policy {
+        state
+            .provider
+            .oidc
+            .set_client_policy(&client.client_id, &policy, actor(&admin))
+            .await?;
+    }
+    store_extras(&state, &client.client_id, extras).await?;
+    // Last: the client no longer authenticates with it.
+    if !wants_secret && client.has_secret {
+        state
+            .oauth
+            .store
+            .set_secret(&client.client_id, None, None)
+            .await?;
+    }
     audit(
         &state,
         AuditEventType::ClientUpdated,

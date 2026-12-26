@@ -19,12 +19,10 @@
 //!
 //! # PKCE
 //!
-//! `S256` only. Required from every public client. A confidential client
-//! may omit it when the request is an OpenID Connect one carrying a `nonce`
-//! (OAuth 2.1 §7.5.1.1: the nonce binds the code to the client's session),
-//! and — only if an operator registered it with `requirePkce: false` —
-//! for any OpenID Connect request (OpenID Connect Core has no PKCE; the
-//! conformance suite's clients use this). A `code_challenge_method` other
+//! `S256` only. Required from every client, whether or not the request
+//! carries a `nonce`. A confidential client whose policy says
+//! `requirePkce: false` may omit it on OpenID Connect requests (OpenID
+//! Connect Core has no PKCE). A `code_challenge_method` other
 //! than `S256`, or a challenge that is not 43–128 unreserved characters,
 //! is `invalid_request`.
 //!

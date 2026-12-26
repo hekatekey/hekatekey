@@ -35,9 +35,9 @@ What is supported, in short:
   the usual `code`/`state` or `error` parameters. Verify it against the
   JWKS before reading anything in it. A client may restrict itself to some
   modes with the `response_modes` metadata.
-- PKCE with `S256` is required from public clients; see the client policy
-  `requirePkce` in [configuration.md](configuration.md) for confidential
-  clients. `plain` is never accepted.
+- PKCE with `S256` is required; the client policy `requirePkce` in
+  [configuration.md](configuration.md) can lift it for a confidential
+  client. `plain` is never accepted.
 - Redirect URIs are compared exactly; a loopback IP literal
   (`http://127.0.0.1/cb`, `http://[::1]/cb`) matches at any port (RFC 8252).
   An unregistered redirect URI is never redirected to: the browser sees an
