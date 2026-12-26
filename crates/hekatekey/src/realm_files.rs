@@ -19,10 +19,13 @@ const USER_FILES: [(&str, &str); 2] = [
 /// How deep the value of a variable may refer to others.
 const MAX_DEPTH: usize = 16;
 
+/// The value of a variable.
+type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
 /// Reads files, replacing the variables in them if there is a `lookup`.
 #[derive(Default)]
 pub struct Reader<'a> {
-    pub lookup: Option<&'a dyn Fn(&str) -> Option<String>>,
+    pub lookup: Option<Lookup<'a>>,
     /// The names of what looked like an environment variable and stayed.
     pub kept: BTreeSet<String>,
 }
@@ -160,11 +163,7 @@ fn user_file(name: &str) -> Option<(&str, &'static str, u64)> {
 /// `text` with each `${name}`, `${name:default}` and `${one,other:default}`
 /// replaced as Keycloak's `StringPropertyReplacer` does: from the inside
 /// out, in the values too, and left as it is when there is nothing for it.
-fn replaced(
-    text: &str,
-    lookup: &dyn Fn(&str) -> Option<String>,
-    depth: usize,
-) -> Result<String, String> {
+fn replaced(text: &str, lookup: Lookup, depth: usize) -> Result<String, String> {
     if depth > MAX_DEPTH {
         return Err("a variable refers to itself, or to too many others".to_string());
     }
@@ -207,7 +206,7 @@ fn closing(text: &str) -> Option<usize> {
     None
 }
 
-fn value(key: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+fn value(key: &str, lookup: Lookup) -> Option<String> {
     let find = |names: &str| {
         let either = || {
             let (one, other) = names.split_once(',')?;
