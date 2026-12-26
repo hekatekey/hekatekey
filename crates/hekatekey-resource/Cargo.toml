@@ -38,5 +38,13 @@ tower = { workspace = true, optional = true }
 [dev-dependencies]
 tokio = { workspace = true }
 
+[[example]]
+name = "mcp_server"
+required-features = ["axum"]
+
+[[example]]
+name = "protected_api"
+required-features = ["axum"]
+
 [lints]
 workspace = true
