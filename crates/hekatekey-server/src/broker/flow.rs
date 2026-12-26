@@ -503,9 +503,35 @@ async fn complete(
         verified.display_name = answer.user.as_deref().and_then(name_in_form);
     }
 
-    // Nothing about the account is looked at before.
+    // 4. The authorization request this sign-in was for must still be this
+    // browser's, and the sign-in as recent as it asked. A sign-in that is
+    // refused here leaves nothing behind.
+    let interaction = waiting(state, broker_state.interaction_id, headers, org_id, posted).await?;
+    if broker_state.interaction_id.is_some() && interaction.is_none() {
+        return Err(refused(
+            "the sign-in request has expired: start again from the application".into(),
+        ));
+    }
+
+    let now = Utc::now();
+    let started = broker_state.expires_at - Duration::seconds(DEFAULT_BROKER_STATE_TTL_SECONDS);
+    let since = freshness::since(interaction.as_ref(), started, now);
+    let auth_time = match freshness::auth_time(
+        provider.provider_preset.sign_in_age(),
+        &verified.raw_claims,
+        since,
+        now,
+    ) {
+        Ok(auth_time) => auth_time,
+        Err(error) => {
+            failed("sign_in_not_recent").await;
+            return Err(error);
+        }
+    };
+
+    // 5. Resolve, link, or JIT-provision the local account, and check its
+    // standing. Nothing about it is looked at before `began_at`.
     let began_at = evidence::begin(state).await?;
-    // 4. Resolve, link, or JIT-provision the local account, and check its standing.
     let resolved = match account::resolve(
         state,
         client_ctx,
@@ -553,30 +579,6 @@ async fn complete(
         }
     }
 
-    // The authorization request this sign-in was for must still be this
-    // browser's before a session starts.
-    let interaction = waiting(state, broker_state.interaction_id, headers, org_id, posted).await?;
-    if broker_state.interaction_id.is_some() && interaction.is_none() {
-        return Err(refused(
-            "the sign-in request has expired: start again from the application".into(),
-        ));
-    }
-
-    let now = Utc::now();
-    let started = broker_state.expires_at - Duration::seconds(DEFAULT_BROKER_STATE_TTL_SECONDS);
-    let since = freshness::since(interaction.as_ref(), started, now);
-    let auth_time = match freshness::auth_time(
-        provider.provider_preset.sign_in_age(),
-        &verified.raw_claims,
-        since,
-        now,
-    ) {
-        Ok(auth_time) => auth_time,
-        Err(error) => {
-            failed("sign_in_not_recent").await;
-            return Err(error);
-        }
-    };
     let by_provider = Evidence::since(state, user_id, began_at)
         .await?
         .map(|evidence| evidence.by_provider(org_id, provider.id, Protocol::Oidc));
@@ -626,7 +628,7 @@ async fn complete(
         federated::clear_binding_cookie(binding, raw_state, secure),
     ];
 
-    // 5. Resume the OAuth interaction that started this broker login, or
+    // 6. Resume the OAuth interaction that started this broker login, or
     //    redirect to `return_to` (or `/`), carrying the session cookie.
     if let Some(mut interaction) = interaction {
         account::authenticate(

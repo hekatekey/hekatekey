@@ -1278,21 +1278,45 @@ async fn a_suspended_organization_gets_no_new_account() {
     net.done().await;
 }
 
-/// The account is made, and the application's request is gone.
+/// Neither an account nor a link, nor the provider's token: of somebody new
+/// or of a member the provider's email would link.
 #[tokio::test]
-async fn an_interrupted_first_sign_in_still_gives_the_role() {
-    let Some(net) = Net::granting("idp_interrupted").await else {
+async fn a_refused_sign_in_leaves_nothing() {
+    let Some(net) = Net::granting("idp_nothing").await else {
         return;
     };
-    let browser = Browser::new(&net.world.app);
-    let (login, _) = net.world.authorize(&browser, "openid").await;
-    let href = login.page().attr("a#idp-up", "href").unwrap();
-    let asked = asked(&browser.get(&href).await);
-    let id_token = net.id_token(&asked, json!({"sub": "ada", "email": "ada@acme.test"}));
-    net.issues(json!({ "access_token": "upstream-1", "id_token": id_token }));
-    net.run("DELETE FROM hekatekey_interactions").await;
-    refused(&browser, &net.answer(&browser, &asked).await, 400).await;
-    assert_eq!(net.world.number(MADE).await, 1);
+    net.member().await;
+    let (_, request) = net
+        .world
+        .authorize(&Browser::new(&net.world.app), "openid")
+        .await;
+    let url = request.url(&net.world.app.url("/realms/acme"));
+    let url = url.replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let left = "SELECT (SELECT count(*) FROM hekatekey_users) \
+                     + (SELECT count(*) FROM hekatekey_broker_federated_identities) \
+                     + (SELECT count(*) FROM hekatekey_broker_tokens)";
+    let before = net.world.number(left).await;
+    let gone = "DELETE FROM hekatekey_interactions";
+    for email in ["ada@acme.test", MEMBER] {
+        for (wanted, ago, meanwhile) in [("", 0, gone), ("&prompt=login", 600, "SELECT 1")] {
+            let case = format!("{email}, {wanted}");
+            let browser = Browser::new(&net.world.app);
+            let landing = browser.open(&format!("{url}&kc_idp_hint=up{wanted}")).await;
+            let Landing::Client { params, .. } = landing else {
+                panic!("{case}: not sent to the provider");
+            };
+            let asked: HashMap<String, String> = params.into_iter().collect();
+            let claims = json!({
+                "sub": email, "email": email, "email_verified": true, "auth_time": now() - ago,
+            });
+            let id_token = net.id_token(&asked, claims);
+            net.issues(json!({ "access_token": "upstream-1", "id_token": id_token }));
+            net.run(meanwhile).await;
+            refused(&browser, &net.answer(&browser, &asked).await, 400).await;
+            assert_eq!(net.world.number(left).await, before, "{case}");
+        }
+    }
+    // The next one is the first, with the role.
     net.ada_reads().await;
     net.done().await;
 }
