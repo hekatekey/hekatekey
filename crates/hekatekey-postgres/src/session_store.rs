@@ -12,7 +12,7 @@ use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::session::{Session, SessionLimits, SessionStore};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 /// The idle limit and remember-me of a session, when a refresh token was
@@ -70,6 +70,42 @@ fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<Session, Error> {
         idle_expires_at: row.try_get("idle_expires_at").map_err(db_err)?,
         remember_me: row.try_get("remember_me").map_err(db_err)?,
     })
+}
+
+/// Sign-ins begun up to then may not be finished: `AccessState::has_ended`.
+pub(crate) const SIGN_IN_MIGRATIONS: &str = "\
+ALTER TABLE hekatekey_users ADD COLUMN IF NOT EXISTS sign_ins_since TIMESTAMPTZ;
+ALTER TABLE hekatekey_memberships ADD COLUMN IF NOT EXISTS sign_ins_since TIMESTAMPTZ;
+ALTER TABLE hekatekey_organizations ADD COLUMN IF NOT EXISTS sign_ins_since TIMESTAMPTZ;
+";
+
+/// End the sign-ins in progress of an account.
+pub(crate) async fn end_sign_ins(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE hekatekey_users SET sign_ins_since = clock_timestamp() WHERE user_id = $1")
+        .bind(user_id)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// [`end_sign_ins`] in one organization.
+pub(crate) async fn end_member_sign_ins(
+    conn: &mut PgConnection,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE hekatekey_memberships SET sign_ins_since = clock_timestamp() \
+         WHERE org_id = $1 AND user_id = $2",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .execute(conn)
+    .await
+    .map(|_| ())
 }
 
 #[async_trait]
@@ -171,16 +207,29 @@ impl SessionStore for PgSessionStore {
 
     #[tracing::instrument(skip(self), fields(%user_id))]
     async fn revoke_all_sessions_for_user(&self, user_id: Uuid) -> Result<u64, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let result = sqlx::query(
             "UPDATE hekatekey_sessions \
              SET revoked_at = now() \
              WHERE user_id = $1 AND revoked_at IS NULL",
         )
         .bind(user_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        end_sign_ins(&mut tx, user_id).await.map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(result.rows_affected())
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id))]
+    async fn end_sign_ins(&self, user_id: Uuid, org_id: Option<Uuid>) -> Result<(), Error> {
+        let mut conn = self.pool.acquire().await.map_err(db_err)?;
+        let ended = match org_id {
+            Some(org_id) => end_member_sign_ins(&mut conn, org_id, user_id).await,
+            None => end_sign_ins(&mut conn, user_id).await,
+        };
+        ended.map_err(db_err)
     }
 
     #[tracing::instrument(skip(self), fields(%user_id))]

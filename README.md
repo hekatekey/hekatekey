@@ -154,6 +154,9 @@ one (4.8 KB against 0.5 KB), which matters for cookies, headers
   never be removed, demoted, or leave.
 - Email invitations with single-use hashed tokens; self-service password reset
   (no account enumeration, per-account cap, single use, signs out everywhere).
+- A sign-in waiting at a page is asked for again once the password changed, a
+  factor or the identity provider behind it is gone, or the user was signed out,
+  suspended or disabled.
 - Server-side sessions in an `HttpOnly`, `SameSite=Lax` cookie, re-checked
   against membership on every request; cross-site cookie writes refused.
 

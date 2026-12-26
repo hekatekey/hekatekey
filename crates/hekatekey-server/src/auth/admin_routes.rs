@@ -455,6 +455,10 @@ pub async fn revoke_other_sessions(
 ) -> Result<Json<RevokedSessions>, ApiError> {
     let auth = &state;
     let sessions = own_sessions(&state, &user).await?;
+    let federated = crate::auth::federated::is_federated_session(auth, user.session_id).await?;
+    let only = federated.then_some(user.org_id);
+    let ended = auth.sessions.end_sign_ins(user.user_id, only).await;
+    ended.map_err(|e| internal_error("ending sign-ins in progress", e))?;
     let mut revoked = 0;
     for session in sessions
         .iter()

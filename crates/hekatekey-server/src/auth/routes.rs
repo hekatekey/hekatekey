@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::evidence::Evidence;
 use super::login_hardening::{self, record_action, ClientContext};
 use super::new_password::{self, Holder};
 use super::{
@@ -893,6 +894,10 @@ pub async fn login(
         return Ok(refused);
     }
     let known = super::sign_in_name::resolve(auth, None, &body.email).await?;
+    let before = match &known {
+        Some(user) => Some(Evidence::of(auth, user.user_id).await?),
+        None => None,
+    };
     let (name, wanted) = (&body.email, body.organization_id);
     let checked =
         login_hardening::check_password(auth, name, known, wanted, &body.password, &client);
@@ -919,9 +924,15 @@ pub async fn login(
         auth.metrics.record_auth_failure("login_failed");
         return Err(login_hardening::wrong_credentials());
     }
-    if let Some(challenge) =
-        super::mfa_routes::begin_mfa_challenge(auth, user.user_id, chosen, &client).await?
-    {
+    let challenge = super::mfa_routes::begin_mfa_challenge(auth, user.user_id, chosen, &client);
+    let challenge = challenge.await?;
+    // The password may have been replaced while it was being checked.
+    if let Some(before) = before {
+        if !before.holds(auth, user.user_id, Some(chosen)).await? {
+            return Err(login_hardening::wrong_credentials());
+        }
+    }
+    if let Some(challenge) = challenge {
         return Ok(challenge);
     }
     let session = start_session(
@@ -1975,16 +1986,16 @@ pub async fn accept_invitation(
                 return Ok(refused);
             }
             let (name, org_id) = (&invitation.email, Some(invitation.org_id));
+            let before = Evidence::of(auth, account.user_id).await?;
             let known = Some(account);
             let checked =
                 login_hardening::check_password(auth, name, known, org_id, password, &client);
-            let Some(verified) = checked.await? else {
-                return Err(ApiError::new(
-                    StatusCode::UNAUTHORIZED,
-                    "wrong password".to_string(),
-                ));
-            };
-            let account_id = verified.user_id;
+            let wrong = || ApiError::new(StatusCode::UNAUTHORIZED, "wrong password".to_string());
+            let account_id = checked.await?.ok_or_else(wrong)?.user_id;
+            // It may have been replaced while it was being checked.
+            if !before.holds(auth, account_id, org_id).await? {
+                return Err(wrong());
+            }
             super::admin_routes::refuse_disabled_account(auth, account_id).await?;
             auth.provisioner
                 .join_organization_from_invitation(account_id, &invitation)

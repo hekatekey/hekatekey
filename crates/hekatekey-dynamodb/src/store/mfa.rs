@@ -187,10 +187,13 @@ impl MfaStore for DynamoMfaStore {
         let mut tx = Tx::new();
         tx.delete(&self.table, mfa_key(user_id), None);
         tx.delete(&self.table, codes_key(user_id), None);
-        self.table
-            .commit(tx)
-            .await
-            .map_err(|e| e.unexpected("disable TOTP"))
+        let ended = Expr::new("SET sign_ins_since = :now").value(":now", now());
+        let user = tx.update(&self.table, user_key(user_id), ended, Some(Expr::exists()));
+        match self.table.commit(tx).await {
+            // Nobody has a factor without an account.
+            Err(e) if e.failed_at(user) => Ok(()),
+            done => done.map_err(|e| e.unexpected("disable TOTP")),
+        }
     }
 
     async fn is_totp_enabled(&self, user_id: Uuid) -> Result<bool, Error> {

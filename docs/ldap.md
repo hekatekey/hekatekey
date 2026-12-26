@@ -226,6 +226,14 @@ Deleting a directory, or `remove-imported-users`, deletes its users from the
 organization, except its owners. `unlink-users` keeps them as members of
 Hekatekey's own, without a password.
 
+## A password changed in the directory
+
+A sign-in that is waiting at a page (a second factor, an organization, consent)
+is not finished once the account's password was changed or reset through
+Hekatekey. A password changed in the directory by other means is not known
+here: until the next check of the password, a sign-in in progress goes on, as
+sessions do. Sign the user out to end both.
+
 ## Limits
 
 `maxUsers`, `removalGuardMinimum` and `removalGuardPercent` are settings of

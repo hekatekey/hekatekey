@@ -1091,6 +1091,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "One organization for each custom domain",
         sql: crate::settings_store::DOMAIN_MIGRATIONS,
     },
+    Migration {
+        version: "0025_sign_ins",
+        description: "When the sign-ins in progress of a user or an organization ended",
+        sql: crate::session_store::SIGN_IN_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

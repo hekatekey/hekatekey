@@ -15,7 +15,7 @@ use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::session::{Session, SessionLimits, SessionStore};
 use uuid::Uuid;
 
-use super::{activity_key, get_array, live, now, org_key, org_pk, user_key, user_pk};
+use super::{activity_key, get_array, live, member_key, now, org_key, org_pk, user_key, user_pk};
 use crate::item::Item;
 use crate::key::Key;
 use crate::table::Table;
@@ -169,7 +169,8 @@ impl Scope {
 pub(crate) async fn revoke_all(table: &Table, scope: Scope) -> Result<u64, Error> {
     let (key, _) = scope.gate();
     let moved = Expr::new(
-        "SET session_epoch = if_not_exists(session_epoch, :zero) + :one, epoch_at = :now",
+        "SET session_epoch = if_not_exists(session_epoch, :zero) + :one, epoch_at = :now, \
+         sign_ins_since = :now",
     )
     .value(":zero", 0)
     .value(":one", 1)
@@ -336,6 +337,17 @@ impl SessionStore for DynamoSessionStore {
 
     async fn revoke_all_sessions_for_user(&self, user_id: Uuid) -> Result<u64, Error> {
         revoke_all(&self.table, Scope::User(user_id)).await
+    }
+
+    async fn end_sign_ins(&self, user_id: Uuid, org_id: Option<Uuid>) -> Result<(), Error> {
+        let ended = Expr::new("SET sign_ins_since = :now").value(":now", now());
+        let known = Some(Expr::exists());
+        let key = match org_id {
+            Some(org_id) => member_key(org_id, user_id),
+            None => user_key(user_id),
+        };
+        self.table.update(key, ended, known).await?;
+        Ok(())
     }
 
     async fn list_active_sessions_for_user(&self, user_id: Uuid) -> Result<Vec<Session>, Error> {

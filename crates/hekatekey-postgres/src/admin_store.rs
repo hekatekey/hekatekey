@@ -49,7 +49,14 @@ impl PgAdminStore {
                (SELECT tokens_not_before FROM hekatekey_organizations \
                   WHERE org_id = $1) AS tokens_not_before, \
                (SELECT disabled_at FROM hekatekey_users \
-                  WHERE user_id = $2) AS user_disabled_at \
+                  WHERE user_id = $2) AS user_disabled_at, \
+               GREATEST( \
+                 (SELECT sign_ins_since FROM hekatekey_users WHERE user_id = $2), \
+                 (SELECT sign_ins_since FROM hekatekey_memberships \
+                    WHERE org_id = $1 AND user_id = $2), \
+                 (SELECT sign_ins_since FROM hekatekey_organizations WHERE org_id = $1) \
+               ) AS sign_ins_since, \
+               clock_timestamp() AS read_at \
              FROM (SELECT 1) AS one \
              LEFT JOIN hekatekey_memberships m ON m.org_id = $1 AND m.user_id = $2",
         )
@@ -72,6 +79,8 @@ impl PgAdminStore {
                     .try_get("organization_suspended_at")
                     .map_err(db_err)?,
                 tokens_not_before: row.try_get("tokens_not_before").map_err(db_err)?,
+                sign_ins_since: row.try_get("sign_ins_since").map_err(db_err)?,
+                read_at: row.try_get("read_at").map_err(db_err)?,
             },
         ))
     }
@@ -225,7 +234,8 @@ impl UserAdminStore for PgAdminStore {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let result = sqlx::query(
             "UPDATE hekatekey_memberships \
-             SET suspended_at = CASE WHEN $3 THEN COALESCE(suspended_at, now()) ELSE NULL END \
+             SET suspended_at = CASE WHEN $3 THEN COALESCE(suspended_at, now()) ELSE NULL END, \
+                 sign_ins_since = CASE WHEN $3 THEN clock_timestamp() ELSE sign_ins_since END \
              WHERE org_id = $1 AND user_id = $2",
         )
         .bind(org_id)
@@ -267,6 +277,7 @@ impl UserAdminStore for PgAdminStore {
         let result = sqlx::query(
             "UPDATE hekatekey_users \
              SET disabled_at = CASE WHEN $2 THEN COALESCE(disabled_at, now()) ELSE NULL END, \
+                 sign_ins_since = CASE WHEN $2 THEN clock_timestamp() ELSE sign_ins_since END, \
                  updated_at = now() \
              WHERE user_id = $1",
         )
@@ -286,6 +297,7 @@ impl UserAdminStore for PgAdminStore {
         let result = sqlx::query(
             "UPDATE hekatekey_organizations \
              SET suspended_at = CASE WHEN $2 THEN COALESCE(suspended_at, now()) ELSE NULL END, \
+                 sign_ins_since = CASE WHEN $2 THEN clock_timestamp() ELSE sign_ins_since END, \
                  updated_at = now() \
              WHERE org_id = $1",
         )
@@ -338,7 +350,14 @@ impl UserAdminStore for PgAdminStore {
                (SELECT suspended_at FROM hekatekey_memberships \
                   WHERE org_id = $1 AND user_id = $2) AS membership_suspended_at, \
                (SELECT disabled_at FROM hekatekey_users \
-                  WHERE user_id = $2) AS user_disabled_at",
+                  WHERE user_id = $2) AS user_disabled_at, \
+               GREATEST( \
+                 (SELECT sign_ins_since FROM hekatekey_users WHERE user_id = $2), \
+                 (SELECT sign_ins_since FROM hekatekey_memberships \
+                    WHERE org_id = $1 AND user_id = $2), \
+                 (SELECT sign_ins_since FROM hekatekey_organizations WHERE org_id = $1) \
+               ) AS sign_ins_since, \
+               clock_timestamp() AS read_at",
         )
         .bind(org_id)
         .bind(user_id)
@@ -350,6 +369,8 @@ impl UserAdminStore for PgAdminStore {
             membership_suspended_at: row.try_get("membership_suspended_at").map_err(db_err)?,
             organization_suspended_at: row.try_get("organization_suspended_at").map_err(db_err)?,
             tokens_not_before: row.try_get("tokens_not_before").map_err(db_err)?,
+            sign_ins_since: row.try_get("sign_ins_since").map_err(db_err)?,
+            read_at: row.try_get("read_at").map_err(db_err)?,
         })
     }
 
@@ -420,6 +441,7 @@ impl SessionAdminStore for PgAdminStore {
         org_id: Uuid,
         user_id: Uuid,
     ) -> Result<u64, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let result = sqlx::query(
             "UPDATE hekatekey_sessions SET revoked_at = now() \
              WHERE org_id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > now() \
@@ -427,23 +449,37 @@ impl SessionAdminStore for PgAdminStore {
         )
         .bind(org_id)
         .bind(user_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        crate::session_store::end_member_sign_ins(&mut tx, org_id, user_id)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(result.rows_affected())
     }
 
     #[tracing::instrument(skip(self), fields(%org_id))]
     async fn revoke_all_sessions_for_org(&self, org_id: Uuid) -> Result<u64, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let result = sqlx::query(
             "UPDATE hekatekey_sessions SET revoked_at = now() \
              WHERE org_id = $1 AND revoked_at IS NULL AND expires_at > now() \
                AND (idle_expires_at IS NULL OR idle_expires_at > now())",
         )
         .bind(org_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+        sqlx::query(
+            "UPDATE hekatekey_organizations SET sign_ins_since = clock_timestamp() \
+             WHERE org_id = $1",
+        )
+        .bind(org_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(result.rows_affected())
     }
 }

@@ -148,6 +148,7 @@ macro_rules! identity_contract {
             identity::deleting_an_organization_deletes_its_accounts_without_an_email,
             administration::member_directory_searches_filters_pages_and_reports_activity,
             administration::suspension_disable_and_org_suspension_drive_access_state_and_owner_count,
+            administration::sign_ins_in_progress_end_where_the_event_was,
             administration::tokens_are_refused_by_age,
             administration::platform_admin_registry_grants_and_revokes_idempotently,
             administration::session_administration_never_crosses_the_organization_boundary,

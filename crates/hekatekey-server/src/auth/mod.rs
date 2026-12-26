@@ -40,6 +40,7 @@ pub mod argon2_pool;
 pub mod audit_routes;
 pub mod client_ip;
 pub mod dpop;
+pub(crate) mod evidence;
 pub(crate) mod federated;
 pub mod login_hardening;
 pub mod mail;

@@ -999,7 +999,8 @@ async fn suspend_membership(
     suspended: bool,
 ) -> Result<(), Error> {
     sqlx::query(
-        "UPDATE hekatekey_memberships SET suspended_at = CASE WHEN $3 THEN now() END \
+        "UPDATE hekatekey_memberships SET suspended_at = CASE WHEN $3 THEN now() END, \
+         sign_ins_since = CASE WHEN $3 THEN clock_timestamp() ELSE sign_ins_since END \
          WHERE org_id = $1 AND user_id = $2",
     )
     .bind(link.org_id)

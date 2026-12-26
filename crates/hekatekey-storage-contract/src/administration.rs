@@ -203,6 +203,112 @@ pub async fn member_directory_searches_filters_pages_and_reports_activity(stores
     assert_eq!(err.status_code(), 404);
 }
 
+/// What ends an account's sign-ins in progress ends them in each of its
+/// organizations; what an organization does, only there.
+pub async fn sign_ins_in_progress_end_where_the_event_was(stores: &Stores) {
+    let (orgs, admin) = (&stores.orgs, &stores.admin);
+    let (here, [_, _, member, _]) = seeded_org(orgs, "Here").await;
+    let (there, _) = seeded_org(orgs, "There").await;
+    let (user, here, there) = (member.user_id, here.org_id, there.org_id);
+    orgs.add_member(there, user, Role::Member, MemberStatus::Active)
+        .await
+        .unwrap();
+    let other = self::user(orgs, "bystander@here.test", None).await.user_id;
+    orgs.add_member(here, other, Role::Member, MemberStatus::Active)
+        .await
+        .unwrap();
+
+    // Whether a sign-in begun before `event` ends: here, there, and of
+    // somebody else here.
+    let ends = async |event: &str| {
+        let state = async |user, org| admin.access_state(Some(user), org).await.unwrap();
+        let began = state(user, here).await.read_at;
+        assert!(!state(user, here).await.has_ended(began), "before {event}");
+        match event {
+            "signed out everywhere" => {
+                stores
+                    .sessions
+                    .revoke_all_sessions_for_user(user)
+                    .await
+                    .unwrap();
+            }
+            "ended everywhere" => stores.sessions.end_sign_ins(user, None).await.unwrap(),
+            "ended here" => stores
+                .sessions
+                .end_sign_ins(user, Some(here))
+                .await
+                .unwrap(),
+            "signed out here" => {
+                admin
+                    .revoke_sessions_for_user_in_org(here, user)
+                    .await
+                    .unwrap();
+            }
+            "all signed out here" => {
+                admin.revoke_all_sessions_for_org(here).await.unwrap();
+            }
+            "disabled" => {
+                admin.set_user_disabled(user, true).await.unwrap();
+                admin.set_user_disabled(user, false).await.unwrap();
+            }
+            "suspended here" => {
+                admin.set_member_suspended(here, user, true).await.unwrap();
+                admin.set_member_suspended(here, user, false).await.unwrap();
+            }
+            "organization suspended" => {
+                admin.set_organization_suspended(here, true).await.unwrap();
+                admin.set_organization_suspended(here, false).await.unwrap();
+            }
+            "second factor removed" => stores.mfa.disable_totp(user).await.unwrap(),
+            "password changed" => {
+                // Told by the password's own date.
+                stores
+                    .credentials
+                    .set_password_hash(user, "new", 0)
+                    .await
+                    .unwrap();
+                let set_at = stores.credentials.password_set_at(user).await.unwrap();
+                assert!(set_at.unwrap() > began);
+            }
+            _ => unreachable!("{event}"),
+        }
+        let ended = [
+            state(user, here).await,
+            state(user, there).await,
+            state(other, here).await,
+        ];
+        // A sign-in begun after it goes on.
+        assert!(!ended[0].has_ended(ended[0].read_at), "after {event}");
+        ended.map(|state| state.has_ended(began))
+    };
+    for (event, expected) in [
+        ("signed out everywhere", [true, true, false]),
+        ("ended everywhere", [true, true, false]),
+        ("ended here", [true, false, false]),
+        ("signed out here", [true, false, false]),
+        ("all signed out here", [true, false, true]),
+        ("disabled", [true, true, false]),
+        ("suspended here", [true, false, false]),
+        ("organization suspended", [true, false, true]),
+        ("second factor removed", [true, true, false]),
+        ("password changed", [false, false, false]),
+    ] {
+        assert_eq!(ends(event).await, expected, "{event}");
+    }
+
+    // At the very instant of the event it has ended.
+    let state = admin.access_state(Some(user), here).await.unwrap();
+    assert!(state.has_ended(state.sign_ins_since.unwrap()));
+    // Who is not known has nothing to end.
+    let nobody = Uuid::now_v7();
+    stores.sessions.end_sign_ins(nobody, None).await.unwrap();
+    stores
+        .sessions
+        .end_sign_ins(nobody, Some(here))
+        .await
+        .unwrap();
+}
+
 pub async fn suspension_disable_and_org_suspension_drive_access_state_and_owner_count(
     stores: &Stores,
 ) {
