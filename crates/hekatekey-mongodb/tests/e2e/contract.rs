@@ -57,6 +57,7 @@ async fn open() -> Option<(Stores, Guard)> {
         device: Arc::new(MongoDeviceAuthorizationStore::new(db())),
         backchannel: Arc::new(MongoBackchannelStore::new(db())),
         federated_identities: Arc::new(MongoFederatedIdentityStore::new(db())),
+        keycloak: None,
         ..hekatekey_postgres::storage(nowhere()).into()
     };
     Some((stores, Guard(test)))

@@ -164,6 +164,7 @@ hekatekey_storage_contract::logout_contract!(open_logout);
 hekatekey_storage_contract::operator_contract!(open_operator);
 hekatekey_storage_contract::pages_contract!(open_pages);
 hekatekey_storage_contract::saml_contract!(open_saml);
+hekatekey_storage_contract::saml_keycloak_contract!(open_saml);
 hekatekey_storage_contract::saml_session_contract!(open_saml_sessions);
 hekatekey_storage_contract::broker_contract!(open_broker);
 

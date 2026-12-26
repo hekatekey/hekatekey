@@ -26,8 +26,9 @@ use uuid::Uuid;
 use super::org::{member_id, no_member};
 use super::signing_key::{sealed_document, sealed_from};
 use super::{
-    find_live, in_live_org, live, purge, require_org, BROKER_LINKS, BROKER_STATES,
+    find_live, in_live_org, is_live_in, live, purge, require_org, BROKER_LINKS, BROKER_STATES,
     IDENTITY_PROVIDERS, KEPT, MEMBERSHIPS, ORGANIZATIONS, SAML_IDENTITY_PROVIDERS, SAML_LINKS,
+    USERS,
 };
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
@@ -279,6 +280,7 @@ impl IdentityProviderStore for MongoIdentityProviderStore {
         let fields = fields_of(&update)?;
         let (epoch, token_epoch) = (Uuid::new_v4(), Uuid::new_v4());
         let (updated, ended) = transaction!(&self.db, |tx| {
+            require_org(tx, org_id).await?;
             let Some(mut found) = by_alias(tx, org_id, alias).await? else {
                 return Err(Error::not_found("identity_provider", alias).into());
             };
@@ -461,7 +463,9 @@ fn link_from(document: &Document) -> Result<FederatedIdentityLink, Error> {
     })
 }
 
-/// The provider, unless it changed since it was read.
+/// The provider, unless it changed since it was read. Touches the provider so
+/// that any concurrent update or deletion conflicts with this transaction,
+/// even when it keeps `epoch`.
 async fn as_read(
     tx: &mut Tx,
     providers: &str,
@@ -469,8 +473,19 @@ async fn as_read(
 ) -> Result<Option<Document>, TxError> {
     let found = tx.find(providers, doc! { "_id": uuid(version.id) }).await?;
     let Some(found) = found else { return Ok(None) };
-    let same = found.at("updated_at")? == stored(version.updated_at);
-    Ok(same.then_some(found))
+    if found.at("updated_at")? != stored(version.updated_at) {
+        return Ok(None);
+    }
+    let org_id = found.uuid("org_id")?;
+    if tx
+        .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    tx.touch(providers, uuid(version.id)).await?;
+    Ok(Some(found))
 }
 
 impl MongoBrokerIdentityStore {
@@ -520,17 +535,26 @@ impl FederatedIdentityStore for MongoBrokerIdentityStore {
     ) -> Result<Vec<FederatedIdentityLink>, Error> {
         let of_member = doc! { "org_id": uuid(org_id), "user_id": uuid(account_id) };
         let (found, providers) = transaction!(&self.db, |tx| {
+            let org = tx.find(ORGANIZATIONS, doc! { "_id": uuid(org_id) }).await?;
+            let user = tx.find(USERS, doc! { "_id": uuid(account_id) }).await?;
+            if org.is_none() || user.is_none() {
+                return Ok((Vec::new(), Vec::new()));
+            }
             let found = tx.list(self.links, of_member.clone()).await?;
+            if found.is_empty() {
+                return Ok((found, Vec::new()));
+            }
             let ids: Result<Vec<_>, _> = found.iter().map(|l| l.uuid("provider_id")).collect();
             let theirs = doc! { "_id": { "$in": uuids(ids?) } };
             Ok((found, tx.list(self.providers, theirs).await?))
         })?;
         let mut links = Vec::new();
         for link in &found {
-            if providers
-                .iter()
-                .any(|p| p.get("epoch") == link.get("epoch"))
-            {
+            if providers.iter().any(|p| {
+                p.get("_id") == link.get("provider_id")
+                    && p.get("epoch").is_some()
+                    && p.get("epoch") == link.get("epoch")
+            }) {
                 links.push(link_from(link)?);
             }
         }
@@ -549,8 +573,8 @@ impl FederatedIdentityStore for MongoBrokerIdentityStore {
     ) -> Result<Option<FederatedIdentityLink>, Error> {
         let (id, at) = (Uuid::now_v7(), micros(now()));
         transaction!(&self.db, |tx| {
-            // Not written: a change of the provider gives it another epoch, and
-            // a link of this one is then none.
+            // `as_read` touches the provider so this conflicts with any
+            // concurrent update or deletion of it.
             let Some(provider) = as_read(tx, self.providers, provider).await? else {
                 return Ok(None);
             };
@@ -572,7 +596,12 @@ impl FederatedIdentityStore for MongoBrokerIdentityStore {
                 return Ok(Some(link_from(&found)?));
             }
             // Conflicts with the end of the membership, which deletes it.
-            if !tx.touch(MEMBERSHIPS, member_id(org_id, account_id)).await? {
+            if tx
+                .find(USERS, doc! { "_id": uuid(account_id) })
+                .await?
+                .is_none()
+                || !tx.touch(MEMBERSHIPS, member_id(org_id, account_id)).await?
+            {
                 return Err(no_member(org_id, account_id).into());
             }
             let document = doc! {
@@ -701,6 +730,9 @@ impl MongoBrokerTokenStore {
             let Some(link) = link.await? else {
                 return Ok(false);
             };
+            if !is_live_in(tx, &link).await? {
+                return Ok(false);
+            }
             let Some(token) = token_of(&link)? else {
                 return Ok(false);
             };
@@ -739,6 +771,9 @@ impl BrokerTokenStore for MongoBrokerTokenStore {
             let Some(link) = tx.find(BROKER_LINKS, link).await? else {
                 return Ok(false);
             };
+            if !is_live_in(tx, &link).await? {
+                return Ok(false);
+            }
             let token = new_token(found.uuid("token_epoch")?, sealed);
             let set = doc! { "$set": { "token": token } };
             tx.update(BROKER_LINKS, link.text("_id")?, set).await
@@ -764,12 +799,17 @@ impl BrokerTokenStore for MongoBrokerTokenStore {
         let Some(provider) = in_live_org(&self.db, provider).await? else {
             return Ok(None);
         };
+        if provider.uuid("org_id")? != org_id {
+            return Ok(None);
+        }
         let mut newest: Option<(DateTime<Utc>, Document, Document)> = None;
         for found in self.db.list(BROKER_LINKS, theirs).await? {
             // Again, by name: this gives a token away.
             let name = found.text("_id")?;
             let link: Option<Document> = self.db.authorizing_read(BROKER_LINKS, name).await?;
-            let Some(link) = link else { continue };
+            let Some(link) = live(&self.db, link).await? else {
+                continue;
+            };
             let Some(token) = token_of(&link)? else {
                 continue;
             };

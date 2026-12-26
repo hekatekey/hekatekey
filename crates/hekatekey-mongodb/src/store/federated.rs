@@ -4,14 +4,13 @@
 
 use async_trait::async_trait;
 use hekatekey_core::Error;
-use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::MemberStatus;
 use hekatekey_identity::storage::FederatedIdentityStore;
 use mongodb::bson::{doc, Document};
 use uuid::Uuid;
 
-use super::org::{member_id, no_member, MongoOrganizationStore};
-use super::{find_live, read_live, FEDERATED_IDENTITIES, MEMBERSHIPS};
+use super::org::{find_user_by_email, member_id, membership_from, no_member};
+use super::{find_live, read_live, FEDERATED_IDENTITIES, MEMBERSHIPS, ORGANIZATIONS};
 use crate::db::{micros, Db};
 use crate::transaction;
 use crate::unique::hashed;
@@ -79,16 +78,23 @@ impl FederatedIdentityStore for MongoFederatedIdentityStore {
 
     #[tracing::instrument(skip(self, email))]
     async fn member_by_email(&self, org_id: Uuid, email: &str) -> Result<Option<Uuid>, Error> {
-        let orgs = MongoOrganizationStore::new(self.db.clone());
-        let user = match orgs.get_user_by_email(email).await {
-            Ok(user) => user.user_id,
-            Err(e) if e.is_not_found() => return Ok(None),
-            Err(e) => return Err(e),
+        let Some(user) = find_user_by_email(&self.db, email).await? else {
+            return Ok(None);
         };
-        match orgs.get_membership(org_id, user).await {
-            Ok(member) => Ok((member.status == MemberStatus::Active).then_some(user)),
-            Err(e) if e.is_not_found() => Ok(None),
-            Err(e) => Err(e),
+        if user.opt_at("disabled_at")?.is_some() {
+            return Ok(None);
         }
+        let user_id = user.uuid("_id")?;
+        let (member, org): (Option<Document>, Option<Document>) = tokio::try_join!(
+            self.db
+                .authorizing_read(MEMBERSHIPS, member_id(org_id, user_id)),
+            self.db.authorizing_read(ORGANIZATIONS, uuid(org_id)),
+        )?;
+        let (Some(member), Some(_)) = (member, org) else {
+            return Ok(None);
+        };
+        let active = membership_from(&member)?.status == MemberStatus::Active
+            && member.opt_at("suspended_at")?.is_none();
+        Ok(active.then_some(user_id))
     }
 }

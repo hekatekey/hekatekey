@@ -304,14 +304,24 @@ macro_rules! saml_contract {
             saml::a_saml_key_is_rolled_over_one_step_at_a_time,
             saml::instances_agree_on_one_saml_key,
             saml::a_service_provider_keeps_its_settings,
-            saml::a_client_name_is_one_clients,
-            saml::a_persistent_name_id_is_given_once,
             saml::a_realm_may_have_its_own_saml_key,
             saml::an_identity_provider_keeps_its_settings,
             saml::provider_metadata_is_refreshed_once_and_not_over_a_change,
             saml::a_link_goes_with_its_provider,
             saml::an_alias_is_one_providers,
             saml::a_saml_request_is_answered_once_for_its_interaction,
+        }
+    };
+}
+
+/// [`saml_contract!`] for what SAML shares with Keycloak realms; `$open`
+/// returns `Option<(SamlStores, Guard)>`.
+#[macro_export]
+macro_rules! saml_keycloak_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            saml::a_client_name_is_one_clients,
+            saml::a_persistent_name_id_is_given_once,
         }
     };
 }

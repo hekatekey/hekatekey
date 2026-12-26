@@ -233,6 +233,19 @@ pub(crate) async fn read_live(
     live(db, db.authorizing_read(collection, id).await?).await
 }
 
+/// Whether the organization and account named by `document`, when it names
+/// them, are still there in `tx`.
+pub(crate) async fn is_live_in(tx: &mut Tx, document: &Document) -> Result<bool, TxError> {
+    for (parents, parent) in [(ORGANIZATIONS, "org_id"), (USERS, "user_id")] {
+        if let Some(id) = document.opt_uuid(parent)? {
+            if tx.find(parents, doc! { "_id": uuid(id) }).await?.is_none() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// As [`read_live`], in a transaction. It allows something only if the
 /// transaction also writes: the write needs a majority.
 pub(crate) async fn find_live(
@@ -243,12 +256,5 @@ pub(crate) async fn find_live(
     let Some(found) = tx.find(collection, doc! { "_id": id }).await? else {
         return Ok(None);
     };
-    for (parents, parent) in [(ORGANIZATIONS, "org_id"), (USERS, "user_id")] {
-        if let Some(id) = found.opt_uuid(parent)? {
-            if tx.find(parents, doc! { "_id": uuid(id) }).await?.is_none() {
-                return Ok(None);
-            }
-        }
-    }
-    Ok(Some(found))
+    Ok(is_live_in(tx, &found).await?.then_some(found))
 }

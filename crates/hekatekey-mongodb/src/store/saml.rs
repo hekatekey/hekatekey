@@ -129,6 +129,13 @@ impl MongoSamlStore {
             let Some(mut found) = tx.find(SAML_IDENTITY_PROVIDERS, own.clone()).await? else {
                 return Ok(None);
             };
+            if tx
+                .find(ORGANIZATIONS, doc! { "_id": uuid(provider.org_id) })
+                .await?
+                .is_none()
+            {
+                return Ok(None);
+            }
             let changed = found.at("updated_at")?;
             if changed != provider.updated_at {
                 return Ok(None);
