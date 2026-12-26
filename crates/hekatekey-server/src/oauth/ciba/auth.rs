@@ -459,6 +459,13 @@ pub(super) async fn authenticate_request(
             ));
         }
     }
+    // The user is asked for only what their role holds.
+    let role = member_in_good_standing(state, org_id, user_id)
+        .await
+        .map_err(|_| OAuthError::server("checking access", "access check failed"))?;
+    let scopes = within_role(state, org_id, role, &scopes)
+        .await
+        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
     let binding_message = source.get("binding_message")?;
     if let Some(message) = &binding_message {
         if !is_valid_binding_message(message) {
