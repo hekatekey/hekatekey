@@ -21,7 +21,7 @@ async fn work_on_a_resource_server_waits_for_a_place() {
         "scopes": [{ "name": "read" }],
         "resources": [{ "name": "Book", "scopes": [{ "name": "read" }] }, { "name": "Shed" }],
     });
-    let made = json!({ "clientId": "vault", "secret": "vault-secret-0123456789abcdef",
+    let made = json!({ "clientId": "vault", "secret": "vault-secret",
                        "redirectUris": ["https://app.example.test/callback"],
                        "authorizationServicesEnabled": true, "authorizationSettings": settings });
     let made = world.admin(Method::POST, "/clients", made).await;
