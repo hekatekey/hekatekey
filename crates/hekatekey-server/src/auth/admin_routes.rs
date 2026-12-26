@@ -851,11 +851,15 @@ pub async fn revoke_org_session(
     let session = find_by_ref(&sessions, wanted).ok_or_else(|| not_found("session"))?;
     // A session of someone no longer a member is harmless (authentication
     // re-checks membership), so it can be ended at the lowest protection.
-    let target_role = admin_store(auth)
+    // Any other failure to read the member leaves the session as it is.
+    let target_role = match admin_store(auth)
         .get_member_record(org_id, session.user_id)
         .await
-        .map(|record| record.membership.role)
-        .unwrap_or(Role::Viewer);
+    {
+        Ok(record) => record.membership.role,
+        Err(e) if e.is_not_found() => Role::Viewer,
+        Err(e) => return Err(internal_error("loading a member", e)),
+    };
     authorize_member_action(
         role,
         session.user_id == user.user_id,

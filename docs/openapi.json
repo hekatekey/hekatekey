@@ -2945,6 +2945,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "The settings kept changing meanwhile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }

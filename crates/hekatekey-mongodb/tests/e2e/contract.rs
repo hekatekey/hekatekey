@@ -10,6 +10,8 @@ use hekatekey_mongodb::bson::{doc, Document};
 use hekatekey_mongodb::store::*;
 use hekatekey_storage_contract::administration;
 use hekatekey_storage_contract::configuration::ConfigurationStores;
+use hekatekey_storage_contract::installation::InstallationStores;
+use hekatekey_storage_contract::pages::PagesStores;
 use hekatekey_storage_contract::Stores;
 use uuid::Uuid;
 
@@ -160,3 +162,25 @@ async fn passwords_are_in_order_whatever_the_clock_says() {
     administration::passwords_are_in_order_whatever_the_clock_says(&stores, ahead).await;
     guard.cleanup().await;
 }
+
+async fn open_installation() -> Option<(InstallationStores, Guard)> {
+    let test = migrated().await?;
+    let db = || test.db.clone();
+    let stores = InstallationStores {
+        installer: Arc::new(MongoInstaller::new(db())),
+        seal: Arc::new(MongoSealStore::new(db())),
+        settings: Arc::new(MongoSettingsStore::new(db())),
+        orgs: Arc::new(MongoOrganizationStore::new(db())),
+        credentials: Arc::new(MongoCredentialStore::new(db())),
+    };
+    Some((stores, Guard(test)))
+}
+
+async fn open_pages() -> Option<(PagesStores, Guard)> {
+    let test = migrated().await?;
+    let ui = Arc::new(MongoUiStore::new(test.db.clone()));
+    Some((PagesStores { ui }, Guard(test)))
+}
+
+hekatekey_storage_contract::installation_contract!(open_installation);
+hekatekey_storage_contract::pages_contract!(open_pages);

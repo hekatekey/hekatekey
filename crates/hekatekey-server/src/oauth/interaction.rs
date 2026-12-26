@@ -101,6 +101,9 @@ pub struct InteractionState {
     /// The user approved the consent screen in this interaction.
     #[serde(default)]
     pub consented: bool,
+    /// The scopes the consent screen showed: approving approves these.
+    #[serde(default)]
+    pub offered_scopes: Option<Vec<String>>,
     /// The user declined the consent screen: the client gets
     /// `access_denied`.
     #[serde(default)]
@@ -136,6 +139,7 @@ impl InteractionState {
         self.organization_id = None;
         self.session_id = None;
         self.consented = false;
+        self.offered_scopes = None;
         self.must_change_password = false;
         self.signs_in_again = false;
     }
@@ -188,6 +192,7 @@ pub(crate) async fn create(
         organization_id: None,
         session_id: None,
         consented: false,
+        offered_scopes: None,
         denied: false,
         login_name: None,
         remember_me: false,

@@ -63,7 +63,7 @@ use super::params::Params;
 use super::resources::ClientPolicy;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::routes::{try_start_session, SignedIn};
-use crate::auth::token_routes::{token_config, TokenConfig};
+use crate::auth::token_routes::{member_in_good_standing, token_config, within_role, TokenConfig};
 use crate::auth::HekatekeyState;
 use crate::ui::i18n::Locale;
 use crate::ApiError;
@@ -148,7 +148,7 @@ pub struct AuthorizationRequest {
     pub code_challenge_method: Option<String>,
     pub prompt: Prompt,
     pub max_age: Option<i64>,
-    /// `sub` of a verified `id_token_hint`.
+    /// `sub` of a verified `id_token_hint`: the user as this client sees them.
     pub id_token_hint_sub: Option<String>,
     pub login_hint: Option<String>,
     pub ui_locales: Vec<String>,

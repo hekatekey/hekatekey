@@ -736,3 +736,92 @@ async fn pruner_works_on_single_connection_pool_and_does_not_rollback_prior_tabl
     pool.close().await;
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn a_prune_pass_keeps_its_lock_past_idle_timeouts() {
+    let Some((pool, db)) = isolated_pool("prune_idle").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let now = Utc::now();
+    sqlx::query(
+        "INSERT INTO hekatekey_jwt_replay (namespace, jti, expires_at) VALUES ('t', 'j', $1)",
+    )
+    .bind(now - Duration::minutes(1))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // The delete waits here longer than the server lets a transaction idle.
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM hekatekey_jwt_replay FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let impatient = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET idle_in_transaction_session_timeout = '100ms'")
+                    .execute(conn)
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let pruning = tokio::spawn({
+        let pruner = PgPruner::new(impatient.clone());
+        async move { pruner.prune_expired(now).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+    let mut other = pool.begin().await.unwrap();
+    let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(PgPruner::LOCK_KEY)
+        .fetch_one(&mut *other)
+        .await
+        .unwrap();
+    other.rollback().await.unwrap();
+    assert!(!free, "one pass at a time");
+    blocker.rollback().await.unwrap();
+
+    assert_eq!(pruning.await.unwrap().unwrap().total_deleted, 1);
+    impatient.close().await;
+    pool.close().await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_organizations_pages_end_with_it() {
+    let Some((pool, db)) = isolated_pool("prune_pages").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let ui = hekatekey_postgres::storage(pool.clone()).ui;
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let gone = orgs.create_organization("Gone").await.unwrap().org_id;
+    let kept = orgs.create_organization("Kept").await.unwrap().org_id;
+    let scopes = [
+        format!("org:{gone}"),
+        format!("org:{kept}"),
+        "global".into(),
+    ];
+    for scope in &scopes {
+        ui.put_stylesheet(scope, "a{}", None).await.unwrap();
+        ui.put_template(scope, "login", "<p>", None).await.unwrap();
+        ui.create_asset(scope, "logo", "image/png", "x", b"x", None)
+            .await
+            .unwrap();
+    }
+    orgs.delete_organization(gone).await.unwrap();
+    for table in [
+        "hekatekey_ui_assets",
+        "hekatekey_ui_stylesheets",
+        "hekatekey_ui_templates",
+    ] {
+        assert_eq!(count(&pool, table).await, 2, "{table}");
+    }
+    pool.close().await;
+    db.cleanup().await;
+}

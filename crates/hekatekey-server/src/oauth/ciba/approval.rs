@@ -32,6 +32,14 @@ pub(super) async fn sign_in_for(
             .unwrap_or_default(),
         Err(_) => None,
     };
+    let client = match crate::clients::lookup_client(state, &request.client_id, None).await {
+        Ok(client) => client,
+        Err(e) => return crate::internal_error("client lookup", e).into_response(),
+    };
+    let subject = match crate::clients::subject_seen_by(state, &client, request.user_id).await {
+        Ok(subject) => subject,
+        Err(e) => return e.into_response(),
+    };
     let (secret, cookie) = interaction::browser_binding(headers, settings.auth.secure_cookies);
     let authorization = AuthorizationRequest {
         client_id: request.client_id.clone(),
@@ -46,7 +54,7 @@ pub(super) async fn sign_in_for(
         code_challenge_method: None,
         prompt: Prompt::default(),
         max_age: None,
-        id_token_hint_sub: Some(request.user_id.to_string()),
+        id_token_hint_sub: Some(subject),
         login_hint,
         ui_locales: Vec::new(),
         claims_locales: Vec::new(),
@@ -274,6 +282,10 @@ pub(super) async fn render_approval(
         .and_then(Value::as_array)
         .map(|entries| super::super::rar::describe(&settings.grants.details, entries))
         .unwrap_or_default();
+    let scopes = match scopes_now(state, request).await {
+        Ok(scopes) => scopes,
+        Err(e) => return e.into_response(),
+    };
     let base = render::base_path(state).await;
     let page = format!("{base}/approve/{}", request.approval_id);
     let sign_in = interaction.map(|id| format!("interaction={id}"));
@@ -292,7 +304,7 @@ pub(super) async fn render_approval(
             "client": super::super::pages::client_context(&client, locale),
             "agent": agent.map(|a| json!({ "name": a.name, "description": a.description })),
             "binding_message": request.parameters.binding_message,
-            "scopes": authorize::scope_descriptions(&request.parameters.scopes, &strings),
+            "scopes": authorize::scope_descriptions(&scopes, &strings),
             "authorization_details": details,
             "user": user,
             "organization": { "name": organization.map(|o| o.name) },
@@ -498,7 +510,7 @@ pub async fn list_approvals(
             agent_id: request.agent_id,
             agent_name: agent.map(|a| a.name),
             binding_message: request.parameters.binding_message.clone(),
-            scopes: request.parameters.scopes.clone(),
+            scopes: scopes_now(&state, &request).await?,
             authorization_details: request.parameters.authorization_details.clone(),
             described,
             acr_values: request.parameters.acr_values.clone(),

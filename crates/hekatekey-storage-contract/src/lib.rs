@@ -48,6 +48,7 @@ pub mod login_hardening;
 pub mod logout;
 pub mod member_names;
 pub mod pages;
+pub mod passkeys;
 pub mod password_reset;
 pub mod provision;
 pub mod saml;
@@ -443,6 +444,17 @@ macro_rules! pages_contract {
             pages::one_stylesheet_of_a_scope_is_active,
             pages::one_template_of_a_page_is_active,
             pages::the_fingerprint_follows_what_is_active,
+        }
+    };
+}
+
+/// [`identity_contract!`] for passkeys; `$open` returns
+/// [`PasskeyStores`](passkeys::PasskeyStores).
+#[macro_export]
+macro_rules! passkey_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            passkeys::removing_a_passkey_ends_the_sign_ins_begun,
         }
     };
 }

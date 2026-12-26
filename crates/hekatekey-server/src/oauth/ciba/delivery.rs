@@ -3,6 +3,7 @@ use chrono::DateTime;
 use hekatekey_identity::backchannel::BackchannelDelivery;
 use hekatekey_identity::cimd::CimdError;
 use hekatekey_identity::refresh::FamilyRevocationReason;
+use hekatekey_identity::role::Role;
 use tracing::Instrument;
 
 /// Maximum interval between background CIBA delivery passes.
@@ -67,6 +68,25 @@ pub(super) async fn session_fits(
         .await
 }
 
+/// The scopes of `request` a user whose role is now `role` is asked for, and
+/// can approve: what the role lost since the client asked is left out.
+pub(super) async fn scopes_within(
+    state: &HekatekeyState,
+    request: &BackchannelRequest,
+    role: Option<Role>,
+) -> Result<Vec<String>, ApiError> {
+    within_role(state, request.org_id, role, &request.parameters.scopes).await
+}
+
+/// [`scopes_within`] the role the user has now.
+pub(super) async fn scopes_now(
+    state: &HekatekeyState,
+    request: &BackchannelRequest,
+) -> Result<Vec<String>, ApiError> {
+    let role = member_in_good_standing(state, request.org_id, request.user_id).await?;
+    scopes_within(state, request, role).await
+}
+
 /// How a decision was made, for the audit log.
 #[derive(Clone, Copy)]
 pub(super) enum Channel {
@@ -112,9 +132,9 @@ pub(super) async fn decide(
         }
         None => None,
     };
-    let still_allowed = member_in_good_standing(state, request.org_id, request.user_id)
-        .await?
-        .is_some()
+    let role = member_in_good_standing(state, request.org_id, request.user_id).await?;
+    let scopes = scopes_within(state, request, role).await?;
+    let still_allowed = role.is_some()
         && client.is_some()
         && (request.agent_id.is_none()
             || agent
@@ -126,7 +146,7 @@ pub(super) async fn decide(
             "clientId": request.client_id,
             "agentId": request.agent_id,
             "approvalId": request.approval_id,
-            "scope": request.parameters.scopes.join(" "),
+            "scope": scopes.join(" "),
             "bindingMessage": request.parameters.binding_message,
             "authorizationDetails": request.parameters.authorization_details,
             "channel": channel.as_str(),
@@ -173,7 +193,7 @@ pub(super) async fn decide(
         user_id: request.user_id,
         org_id: request.org_id,
         session_id: grant_session.session_id,
-        scopes: request.parameters.scopes.clone(),
+        scopes: scopes.clone(),
         resources: request.parameters.resources.clone(),
         auth_time: session.auth_time,
         acr: Some(acr_for(&session.amr).to_string()),

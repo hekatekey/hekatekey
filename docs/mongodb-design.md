@@ -116,15 +116,15 @@ account that has none, simply has no document, so no partial index is needed.
 Names that span two tables on PostgreSQL, where a lock and a query keep them
 apart, are one kind here. A client whose ids are the same string takes it once.
 PostgreSQL also lets the Keycloak id of one client be the OAuth id of another;
-here the second one is refused. The name of the built-in client is refused
+here the second one is refused. The names of the built-in clients are refused
 before.
 
 These are composite primary keys instead: a lockout, by account and organization
 or none; a participant of a SAML session, by session and client; the settings
 of an organization; an agent, by its client; a consent, by account, organization
 and client; a resource server, by organization or none and URI; the private half
-of a token signing key, by algorithm and whether it is the active or the next
-one. A registration token is a field of
+of a token or SAML signing key, by algorithm or `saml` and whether it is the
+active or the next one. A registration token is a field of
 its client, so that a rotation replaces it. A stylesheet, by scope, and a
 template, by scope and page, have one document that says which version is active
 and which is the last: so one is active at most, and each number is given once.
@@ -440,7 +440,8 @@ Each is one pull request and leaves the main branch working.
    signing keys, authorization codes, consent, resource servers, pushed requests,
    devices, CIBA, `initialize`.
 4. OpenID Connect, logout, settings, hosted pages, SAML, SCIM, shared signals.
-   Done so far: settings, hosted pages.
+   Done so far: settings, hosted pages, SAML except who is signed in to a service
+   provider, which comes with the sessions.
 5. Keycloak API and import. `hekatekey init` and `serve` accept the URL from
    step 4 on, without the Keycloak routes until this one.
 6. Benchmark against PostgreSQL, with its method, in `performance.md`.

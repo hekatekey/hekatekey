@@ -88,10 +88,11 @@ pages' Content Security Policy can stay `style-src 'self'`. It is parsed
 with a CSS tokenizer (escapes cannot hide a forbidden name) and refused
 when it:
 
-- is larger than 64 KiB;
+- is larger than 64 KiB, or nests blocks and functions more than 32 deep;
 - contains `@import`, `@charset`, `@namespace` or `@document`;
 - references anything but an uploaded asset in `url()`, `src()` or
-  `image-set()` (`/ui/assets/<id>` or `assets/<id>`);
+  `image-set()` (`/ui/assets/<id>` or `assets/<id>`), written there: another
+  function inside them, such as `var()`, is refused;
 - uses `expression()`, `behavior` or `-moz-binding`;
 - has an attribute selector on `value` (`input[value^="a"]`: the classic
   CSS exfiltration of what a field contains).
@@ -169,14 +170,50 @@ with fixture data and checked. The output must:
   person must see what they approve;
 - on the device page, prefill `input[name=user_code]` with `user_code`;
 - post every form (`method="post"`) to this origin, each carrying hidden
-  `csrf` and `interaction` inputs;
-- contain no `<script>`, event-handler attributes, `javascript:` URLs,
-  inline `style` attributes, `<style>`, `<iframe>`, `<object>`, `<embed>`,
-  `<base>` or `<meta http-equiv>`, and load nothing from another origin.
+  `csrf` and `interaction` inputs, and let no button say otherwise
+  (`formaction` to another origin, a `formmethod` other than `post`);
+- have only the elements and attributes [below](#elements-and-attributes);
+- link (`<a href>`) to relative, `http:`, `https:`, `mailto:`, `tel:` or
+  `otpauth:` URLs, and load nothing from another origin;
+- if it has a `<meta name="referrer">`, say `no-referrer` in it.
 
-A refused override comes back with the list of problems. If a stored
+A refused override comes back with the list of problems. A page an override
+has a part in is checked again each time it is shown, with the values it was
+rendered with: one that does not keep the contract is replaced by the built-in
+page, and the server logs an error that names the page, the scope and what is
+wrong. If a stored
 override stops compiling (it cannot, short of editing the database), the
 pages fall back to the global overrides, then to the built-in templates.
+
+### Elements and attributes
+
+A page may have text, forms, images and still drawings. Anything else is
+refused: `<script>`, `<style>`, `<iframe>`, `<object>`, `<template>`,
+`<noscript>`, animations, audio and video, `<meta http-equiv>`, inline `style`,
+event handlers, `ping`, and whatever is not listed here.
+
+| | Elements |
+|---|---|
+| The document | `html`, `head`, `meta`, `title`, `link`, `body` |
+| Sections and text | `header`, `footer`, `main`, `nav`, `aside`, `section`, `article`, `div`, `p`, `span`, `h1`, `h2`, `h3`, `h4`, `h5`, `h6`, `hgroup`, `a`, `br`, `hr`, `wbr`, `strong`, `em`, `b`, `i`, `u`, `s`, `small`, `sub`, `sup`, `mark`, `abbr`, `cite`, `q`, `blockquote`, `code`, `pre`, `kbd`, `samp`, `var`, `time`, `del`, `ins`, `bdi`, `bdo`, `address`, `details`, `summary` |
+| Lists and tables | `ul`, `ol`, `li`, `dl`, `dt`, `dd`, `table`, `caption`, `colgroup`, `col`, `thead`, `tbody`, `tfoot`, `tr`, `th`, `td` |
+| Forms | `form`, `fieldset`, `legend`, `label`, `input`, `button`, `select`, `optgroup`, `option`, `datalist`, `textarea`, `output`, `progress`, `meter` |
+| Images | `figure`, `figcaption`, `picture`, `source`, `img` |
+| SVG | `svg`, `g`, `defs`, `symbol`, `use`, `desc`, `path`, `circle`, `ellipse`, `rect`, `line`, `polyline`, `polygon`, `text`, `tspan`, `linearGradient`, `radialGradient`, `stop`, `clipPath`, `mask`, `pattern` |
+
+| | Attributes |
+|---|---|
+| Everywhere | `id`, `class`, `lang`, `dir`, `title`, `role`, `hidden`, `tabindex`, `translate`, `aria-*`, `data-*` |
+| The head | `charset`, `name`, `content`, `rel`, `type`, `media` |
+| Links and images | `href`, `hreflang`, `target`, `src`, `srcset`, `sizes`, `alt`, `width`, `height`, `loading`, `decoding` |
+| Forms | `action`, `method`, `novalidate`, `autocomplete`, `autocapitalize`, `autocorrect`, `spellcheck`, `inputmode`, `enterkeyhint`, `autofocus`, `required`, `readonly`, `disabled`, `checked`, `selected`, `multiple`, `placeholder`, `pattern`, `min`, `max`, `step`, `low`, `high`, `optimum`, `minlength`, `maxlength`, `size`, `rows`, `cols`, `wrap`, `list`, `label`, `value`, `for`, `form`, `formaction`, `formmethod`, `formnovalidate` |
+| Text and tables | `open`, `datetime`, `start`, `reversed`, `colspan`, `rowspan`, `headers`, `scope`, `span` |
+| SVG | `xmlns`, `xmlns:xlink`, `version`, `viewBox`, `preserveAspectRatio`, `focusable`, `d`, `cx`, `cy`, `r`, `rx`, `ry`, `x`, `y`, `x1`, `y1`, `x2`, `y2`, `dx`, `dy`, `fx`, `fy`, `points`, `pathLength`, `transform`, `fill`, `fill-opacity`, `fill-rule`, `stroke`, `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`, `stroke-dasharray`, `stroke-dashoffset`, `stroke-opacity`, `opacity`, `color`, `stop-color`, `stop-opacity`, `offset`, `gradientUnits`, `gradientTransform`, `spreadMethod`, `clip-path`, `clip-rule`, `clipPathUnits`, `mask`, `maskUnits`, `maskContentUnits`, `patternUnits`, `patternContentUnits`, `patternTransform`, `text-anchor`, `dominant-baseline`, `font-family`, `font-size`, `font-weight`, `vector-effect` |
+
+`src`, `srcset`, `action`, `formaction` and the `href` of `<link>` take a path
+of this origin. In a drawing, `href` outside `<a>` takes something of the page
+itself, such as `#shape`; show an uploaded SVG with `<img>`. `fill`, `stroke`,
+`clip-path` and `mask` take a color, a keyword or `url(#id)`.
 
 ## Custom domains
 

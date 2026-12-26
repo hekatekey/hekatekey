@@ -282,6 +282,11 @@ pub(crate) async fn pick_organization(
     let Ok(org) = Uuid::parse_str(organization_id) else {
         return Ok(Outcome::Refused("organization.error.not_member"));
     };
+    // Consent is given for one organization, with the scopes of the role there.
+    if interaction.state.organization_id != Some(org) {
+        interaction.state.consented = false;
+        interaction.state.offered_scopes = None;
+    }
     interaction.state.organization_id = Some(org);
     // The request's own organization hint has been answered by a choice.
     interaction.state.request.organization = None;
@@ -307,6 +312,20 @@ pub(crate) fn consent_question(step: &Step) -> Option<ConsentQuestion> {
     }
 }
 
+/// Remember what a consent screen is about to show, for approving it to
+/// approve no more than that.
+pub(crate) async fn offer_scopes(
+    state: &HekatekeyState,
+    interaction: &mut Interaction,
+    scopes: &[String],
+) -> Result<(), ApiError> {
+    if interaction.state.offered_scopes.as_deref() == Some(scopes) {
+        return Ok(());
+    }
+    interaction.state.offered_scopes = Some(scopes.to_vec());
+    interaction::save(state, interaction).await
+}
+
 pub(crate) async fn decide_consent(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
@@ -316,6 +335,10 @@ pub(crate) async fn decide_consent(
 ) -> Result<Outcome, ApiError> {
     let (user_id, org_id, scopes) = question;
     if approve {
+        let mut scopes = scopes.clone();
+        if let Some(offered) = &interaction.state.offered_scopes {
+            scopes.retain(|scope| offered.contains(scope));
+        }
         state
             .provider
             .authorization
@@ -323,7 +346,7 @@ pub(crate) async fn decide_consent(
                 *user_id,
                 &interaction.state.request.client_id,
                 *org_id,
-                scopes,
+                &scopes,
             )
             .await
             .map_err(|e| crate::internal_error("storing consent", e))?;
@@ -340,6 +363,7 @@ pub(crate) async fn decide_consent(
         )
         .await;
         interaction.state.consented = true;
+        interaction.state.offered_scopes = Some(scopes);
     } else {
         interaction.state.denied = true;
     }
@@ -1024,7 +1048,10 @@ pub async fn consent_page(
         return elsewhere(flow, step);
     };
     let cookies = std::mem::take(&mut flow.cookies);
-    let interaction = flow.interaction.take().expect("an interaction flow");
+    let mut interaction = flow.interaction.take().expect("an interaction flow");
+    if let Err(e) = offer_scopes(&state, &mut interaction, &scopes).await {
+        return e.into_response();
+    }
     let user = match state.orgs.get_user(user_id).await {
         Ok(user) => user_context(&state, org_id, &user).await.ok(),
         Err(_) => None,
@@ -1047,7 +1074,6 @@ pub async fn consent_page(
     let device = interaction.state.request.device.as_ref().map(|device| {
         json!({ "user_code": hekatekey_identity::device::format_user_code(&device.user_code) })
     });
-    let mut interaction = interaction;
     interaction.state.organization_id.get_or_insert(org_id);
     let response = render_step_page(
         &state,

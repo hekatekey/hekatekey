@@ -166,7 +166,7 @@ pub async fn import(
         write_saml_key(&mut tx, org_id, key, run, &mut summary).await?;
     }
     member_names::lock_org(&mut tx, org_id).await?;
-    let had = owners::usable_owners(&mut tx, org_id).await?;
+    let (could_act, could_not) = owners::active_owners(&mut tx, org_id).await?;
     // Every realm's own admin roles, for the mappings that name them.
     let admin_roles =
         keycloak_service_account_store::seed_realm_management(&mut tx, org_id).await?;
@@ -244,33 +244,49 @@ pub async fn import(
         }
     }
 
-    let mut left = owners::usable_owners(&mut tx, org_id).await?;
+    let (mut left, _) = owners::active_owners(&mut tx, org_id).await?;
+    // Nobody who can act is made an owner, so those there were stay, also
+    // when none of them can.
+    let had = match could_act.is_empty() {
+        true => &could_not,
+        false => &could_act,
+    };
     if left.is_empty() && !had.is_empty() {
-        sqlx::query(
+        let restored = sqlx::query(
             "UPDATE hekatekey_memberships SET role = 'owner' \
-             WHERE org_id = $1 AND user_id = ANY($2)",
+             WHERE org_id = $1 AND user_id = ANY($2) AND role <> 'owner'",
         )
         .bind(org_id)
-        .bind(&had)
+        .bind(had)
         .execute(&mut *tx)
         .await
-        .map_err(db_err)?;
-        left = owners::usable_owners(&mut tx, org_id).await?;
-        if left.is_empty() {
+        .map_err(db_err)?
+        .rows_affected();
+        (left, _) = owners::active_owners(&mut tx, org_id).await?;
+        if left.is_empty() && !could_act.is_empty() {
             return Err(Error::bad_request(
                 "the import would leave the organization without an owner who can act: the realm \
                  disables the ones it has",
             ));
         }
+        if restored > 0 {
+            finding(
+                &mut summary,
+                Severity::Changed,
+                "organization".to_string(),
+                "no role of the realm makes an owner, so the organization's owners stay owners"
+                    .to_string(),
+            );
+        }
+    }
+    if left.is_empty() && !had.is_empty() {
         finding(
             &mut summary,
-            Severity::Changed,
+            Severity::Info,
             "organization".to_string(),
-            "no role of the realm makes an owner, so the organization's owners stay owners"
-                .to_string(),
+            "the organization's owners are suspended or disabled: none of them can act".to_string(),
         );
-    }
-    if left.is_empty() {
+    } else if left.is_empty() {
         finding(
             &mut summary,
             Severity::Info,
