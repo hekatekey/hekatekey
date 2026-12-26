@@ -339,6 +339,21 @@ pub(crate) async fn lookup_client_even_disabled(
         .map(|(client, _)| client)
 }
 
+/// The `sub` `client` sees for `user_id`: how it names the user to this
+/// server too, in an `id_token_hint` or a requested `sub`.
+pub(crate) async fn subject_seen_by(
+    state: &HekatekeyState,
+    client: &OAuthClient,
+    user_id: Uuid,
+) -> Result<String, crate::ApiError> {
+    let subjects = state
+        .oauth
+        .subject_resolver()
+        .await
+        .map_err(|e| crate::internal_error("subject identifiers", e))?;
+    Ok(subjects.subject_for(client, user_id))
+}
+
 type Found = (OAuthClient, Option<String>);
 
 fn usable(found: Found) -> Result<Found, ClientLookupError> {

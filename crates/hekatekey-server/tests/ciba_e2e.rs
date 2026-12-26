@@ -525,6 +525,30 @@ async fn declined_expired_and_foreign_requests() {
     world.db.cleanup().await;
 }
 
+#[tokio::test]
+async fn an_id_token_hint_names_the_user_of_a_pairwise_client() {
+    let Some(world) = world("ciba_pairwise", json!({}), None).await else {
+        return;
+    };
+    let pairwise =
+        json!({ "subject_type": "pairwise", "redirect_uris": ["https://pos.example.test/cb"] });
+    let client = ciba_client(&world, "poll", pairwise).await;
+    let by_name = [("scope", "openid"), ("login_hint", "ada@example.com")];
+    let (status, started) = bc_authorize(&world, &client, &by_name).await;
+    assert_eq!(status, 200, "{started}");
+    let approval_id = pending(&world).await[0]["id"].as_str().unwrap().to_string();
+    inbox_decide(&world, &approval_id, "approve").await;
+    let (_, tokens) = poll(&world, &client, started["auth_req_id"].as_str().unwrap()).await;
+    let id_token = tokens["id_token"].as_str().unwrap();
+
+    let by_token = [("scope", "openid"), ("id_token_hint", id_token)];
+    let (status, started) = bc_authorize(&world, &client, &by_token).await;
+    assert_eq!(status, 200, "{started}");
+    let asked = pending(&world).await;
+    assert_eq!(asked.len(), 1, "the same user is asked");
+    world.db.cleanup().await;
+}
+
 // req: oidc-ciba-7.1-d, oidc-ciba-9-b, oidc-ciba-10.2-a, oidc-ciba-10.2-b, oidc-ciba-10.2-c, oidc-ciba-10.1-d
 #[tokio::test]
 async fn ping_mode_the_client_is_told_to_poll() {
