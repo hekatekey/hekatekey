@@ -725,6 +725,19 @@ async fn kc_action_in_a_live_session_asks_for_no_sign_in() {
         let now: uuid::Uuid = sqlx::query_scalar(sessions).fetch_one(&pool).await.unwrap();
         assert_eq!(now, live, "{action}: the same session goes on");
     }
+
+    // By an identity provider's word nobody sets the account's password.
+    sqlx::query("UPDATE hekatekey_sessions SET amr = '{fed}' WHERE session_id = $1")
+        .bind(live)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let request = Authorize::new(&client_id, REDIRECT).set("kc_action", "UPDATE_PASSWORD");
+    let url = request
+        .url(&base(&app, "acme"))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let landing = to_client(&browser, browser.open(&url).await).await;
+    assert_eq!(landing.param("kc_action_status").as_deref(), Some("error"));
     db.cleanup().await;
 }
 

@@ -163,8 +163,10 @@ pub(crate) fn pending(
     session_id: Option<Uuid>,
 ) -> Option<Step> {
     let action = RequiredAction::requested(&flow.request)?;
-    let interaction = flow.interaction.as_ref()?;
-    if interaction.state.kc_action_status.is_some()
+    // Without an interaction, a live session signed its user in: the page
+    // starts one.
+    let interaction = flow.interaction.as_ref();
+    if interaction.is_some_and(|i| i.state.kc_action_status.is_some())
         || !flow.in_browser
         || session_id.is_none()
         || flow.request.prompt.none
