@@ -636,6 +636,31 @@ async fn an_evaluation_says_what_each_one_would_be_granted() {
     let (status, answer) = acme.evaluate(&server, book(&ana, "lend")).await;
     assert_eq!(status, "DENY", "{answer}");
     assert_eq!(result(&answer, "Book")["scopes"], json!([]));
+    // Asked for twice, a resource without scopes is granted, and not for the
+    // scope: both are said, and one denial is enough for all.
+    let shed = json!({ "name": "Shed" });
+    let shed = acme.add(&format!("{server}/resource"), shed).await;
+    let open = json!({ "name": "open", "resources": [shed["_id"]],
+                       "policies": ["librarians"] });
+    let open = acme
+        .add(&format!("{server}/permission/resource"), open)
+        .await;
+    let twice = json!({ "userId": ana, "resources": [
+        { "name": "Shed" }, { "name": "Shed", "scopes": [{ "name": "lend" }] }
+    ] });
+    let (status, answer) = acme.evaluate(&server, twice).await;
+    let results = answer["results"].as_array().unwrap();
+    let said: Vec<&Value> = results.iter().map(|result| &result["status"]).collect();
+    assert_eq!(
+        (status.as_str(), said),
+        ("DENY", vec![&json!("PERMIT"), &json!("DENY")])
+    );
+    for path in [
+        format!("{server}/permission/{}", open["id"].as_str().unwrap()),
+        format!("{server}/resource/{}", shed["_id"].as_str().unwrap()),
+    ] {
+        assert_eq!(acme.delete(&path).await.status, 204);
+    }
     let none = json!({ "userId": ana, "resources": [{ "type": "none" }] });
     let (status, answer) = acme.evaluate(&server, none).await;
     assert_eq!((status.as_str(), &answer["results"]), ("DENY", &json!([])));
@@ -1432,6 +1457,58 @@ async fn changes_at_the_same_time_are_all_made_or_refused() {
         }
     };
     tokio::join!(writer, reader);
+    db.cleanup().await;
+}
+
+/// Who removes a member takes the places policies name them in, one after the
+/// other; who removes the resource server takes the same in another order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resource_server_goes_while_something_its_policies_name_does() {
+    let (app, db, pool) = setup!("kc_authz_deletions");
+    let acme = acme(&app).await;
+    acme.user("ana").await;
+    let policy = |i: usize| {
+        json!({ "name": format!("p{i}"), "type": "user",
+                "config": { "users": "[\"ana\"]" } })
+    };
+    for whole in [false, true] {
+        let settings = json!({ "policies": (0..6).map(policy).collect::<Vec<_>>() });
+        let server = acme
+            .resource_server(&format!("vault-{whole}"), settings)
+            .await;
+        let client = server.strip_suffix("/authz/resource-server").unwrap();
+        let mut held = pool.begin().await.unwrap();
+        let named = "SELECT 1 FROM hekatekey_authz_policy_references r \
+                     JOIN hekatekey_authz_policies p USING (policy_id) \
+                     WHERE p.name = $1 FOR UPDATE OF r";
+        let last = sqlx::query(named).bind("p5").execute(&mut *held).await;
+        assert_eq!(last.unwrap().rows_affected(), 1);
+        let removed = async {
+            if whole {
+                return acme.delete(client).await;
+            }
+            let mut body = acme.get(client).await.body;
+            body["authorizationServicesEnabled"] = json!(false);
+            acme.put(client, body).await
+        };
+        let other = async {
+            let waiting = "SELECT count(*) FROM pg_stat_activity \
+                           WHERE datname = current_database() AND wait_event_type = 'Lock'";
+            loop {
+                let count: i64 = sqlx::query_scalar(waiting).fetch_one(&pool).await.unwrap();
+                if count > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let first = sqlx::query(named).bind("p0").execute(&mut *held).await;
+            assert_eq!(first.unwrap().rows_affected(), 1);
+            held.commit().await.unwrap();
+        };
+        let (removed, ()) = tokio::join!(removed, other);
+        assert_eq!(removed.status, 204, "{whole}: {}", removed.text);
+        assert_eq!(acme.get(&server).await.status, 404);
+    }
     db.cleanup().await;
 }
 

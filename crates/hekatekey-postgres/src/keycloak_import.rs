@@ -431,7 +431,7 @@ async fn write_client(
             return Ok(None);
         }
         Some(_) => {
-            if !allows(tx, &client_id, &metadata).await? {
+            if !allows(tx, &client_id, &metadata).await.map_err(db_err)? {
                 finding(
                     summary,
                     Severity::Skipped,

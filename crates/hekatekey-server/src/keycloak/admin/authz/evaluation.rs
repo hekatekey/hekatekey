@@ -16,12 +16,13 @@ use hekatekey_identity::token::{AccessTokenClaims, AccessTokenGrant, TokenSubjec
 
 use serde::Serialize;
 use serde_json::value::RawValue;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::*;
 use crate::keycloak::{claims, scoped};
 
-/// How many resources, types and sets of scopes can be asked for by name.
+/// How many resources, types and sets of scopes can be asked for by name,
+/// and how many roles.
 const MAX_NAMED: usize = 1_000;
 
 /// How many scopes they can name, all together.
@@ -82,6 +83,10 @@ pub(in crate::keycloak::admin) async fn evaluate(
         let error = format!("resources: at most {MAX_NAMED} can be asked for at once");
         return Err(KcError::bad_request(error));
     }
+    if asked.role_ids.iter().flatten().count() > MAX_NAMED {
+        let error = format!("roleIds: at most {MAX_NAMED} can be named at once");
+        return Err(KcError::bad_request(error));
+    }
     let attributes = asked.context.iter().flat_map(|context| &context.attributes);
     let bytes = attributes
         .clone()
@@ -91,40 +96,73 @@ pub(in crate::keycloak::admin) async fn evaluate(
             "context: at most {MAX_ATTRIBUTES} attributes and {MAX_CONTEXT} bytes"
         )));
     }
+    // What is read for an evaluation is a part of what it costs.
+    let place = place().await?;
     let moment = Moment::default();
     let (server, caller, questions) =
         consistently(|| read(&state, &admin, &realm, &id, &asked, &moment)).await?;
-    let answer = off_thread(move || {
+    let answer = in_place(place, move || {
         let (settings, groups) = (&server.settings, &server.directory.groups);
         let budget = Budget::default();
         let evaluator = Evaluator::new(settings, groups, &caller, &budget);
         let decisions = evaluator.decide(&questions).map_err(too_much)?;
         answer(settings, &caller, &questions.resources, &decisions)
     })
-    .await
-    .map_err(|e| KcError::internal("an evaluation", e))??;
+    .await??;
     Ok(([(header::CONTENT_TYPE, "application/json")], answer).into_response())
 }
 
-/// Evaluations at once in this process: fewer than there are processors, as
-/// the same threads check passwords.
-static EVALUATING: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+/// How much work on whole resource servers there is at once in this process:
+/// less than there are processors, as the same threads check passwords.
+static PLACES: LazyLock<usize> = LazyLock::new(|| {
     let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
-    Arc::new(Semaphore::new((processors / 2).clamp(1, 4)))
+    (processors / 2).clamp(1, 4)
 });
 
-/// Do `work`, an evaluation, where it holds up nothing else. It keeps its
-/// place until it ends, also when nobody waits for the answer any more.
-async fn off_thread<T: Send + 'static>(
+static FREE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(*PLACES)));
+
+/// How long a request waits for a place.
+const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Wait for a place to work in; 503 when there is none for long.
+async fn place() -> KcResult<OwnedSemaphorePermit> {
+    match tokio::time::timeout(MAX_WAIT, FREE.clone().acquire_owned()).await {
+        Ok(place) => place.map_err(|e| KcError::internal("work on a resource server", e)),
+        Err(_) => Err(KcError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too much is asked for at once: try again later",
+        )),
+    }
+}
+
+/// Do `work` where it holds up nothing else. It keeps its place until it
+/// ends, also when nobody waits for the answer any more.
+async fn in_place<T: Send + 'static>(
+    place: OwnedSemaphorePermit,
     work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, String> {
-    let place = (EVALUATING.clone().acquire_owned().await).map_err(|e| e.to_string())?;
+) -> KcResult<T> {
     tokio::task::spawn_blocking(move || {
         let _place = place;
         work()
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| KcError::internal("work on a resource server", e))
+}
+
+/// [`in_place`], once there is one. Not for who already has a place: it
+/// would wait for its own.
+pub(super) async fn off_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> KcResult<T> {
+    in_place(place().await?, work).await
+}
+
+/// Every place there is, for a test to see what waits for one.
+#[cfg(feature = "test-support")]
+#[allow(clippy::unwrap_used)]
+pub(crate) async fn every_place() -> OwnedSemaphorePermit {
+    let all = FREE.clone().acquire_many_owned(*PLACES as u32);
+    all.await.unwrap()
 }
 
 pub(super) fn too_much(limit: TooMuch) -> KcError {
@@ -336,7 +374,7 @@ async fn questions(
         KcError::bad_request(format!("{what} [{name}] could not be found"))
     };
     let mut questions = Questions::default();
-    let mut left = MAX_RESOURCES;
+    let mut left = Left::default();
     let named = asked.resources.as_deref().unwrap_or_default();
     if named.is_empty() {
         questions.scopes.push(BTreeSet::new());
@@ -510,7 +548,7 @@ async fn with_types(
     state: &HekatekeyState,
     server: &Server,
     mut questions: Questions,
-    mut left: usize,
+    mut left: Left,
 ) -> KcResult<Questions> {
     let kinds: BTreeSet<String> = (questions.resources.iter())
         .filter(|resource| resource.owner != Owner::Server)
@@ -606,10 +644,11 @@ fn answer(
     known: &[Resource],
     decisions: &[Decision],
 ) -> KcResult<Vec<u8>> {
-    // Asked for with scopes there are not, two can be the same.
+    // Asked for with scopes there are not, two can be the same, unless one is
+    // denied for just that.
     let mut seen = HashSet::new();
     let mut decided: Vec<(Option<&Resource>, &Decision)> = (decisions.iter())
-        .filter(|decision| seen.insert((decision.resource, &decision.asked)))
+        .filter(|decision| seen.insert((decision.resource, &decision.asked, decision.permitted)))
         .map(|decision| (decision.resource.map(|place| &known[place]), decision))
         .collect();
     let scopes: HashMap<Uuid, &str> = (settings.scopes.iter())
@@ -774,8 +813,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
-    async fn only_so_many_evaluations_run_at_once_also_when_nobody_waits() {
-        let most = EVALUATING.available_permits();
+    async fn only_so_much_is_worked_on_at_once_also_when_nobody_waits() {
+        let most = *PLACES;
         assert!((1..=4).contains(&most));
         let (now, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let run = || {
@@ -793,7 +832,7 @@ mod tests {
         // Whoever asked has gone: the work has not, and keeps its place.
         first.iter().for_each(|waiting| waiting.abort());
         for waiting in (0..2 * most).map(|_| run()).collect::<Vec<_>>() {
-            waiting.await.unwrap().unwrap();
+            assert!(waiting.await.unwrap().is_ok());
         }
         assert_eq!(peak.load(Ordering::SeqCst), most);
     }

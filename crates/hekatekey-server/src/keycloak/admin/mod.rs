@@ -976,6 +976,9 @@ pub(crate) fn object(body: Value) -> KcResult<serde_json::Map<String, Value>> {
     }
 }
 
+#[cfg(feature = "test-support")]
+pub(crate) use authz::evaluation::every_place as hold_authorization_work;
+
 /// `GET /admin/serverinfo`: enough of Keycloak's for the tools that check
 /// the version before they talk.
 async fn server_info(admin: Admin) -> KcResult<Json<Value>> {

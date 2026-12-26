@@ -23,11 +23,13 @@ use hekatekey_identity::oauth_client::{
 };
 use hekatekey_identity::signing_key::SealedPrivateKey;
 pub use hekatekey_identity::storage::InitialAccessToken;
+use sqlx::postgres::PgArguments;
+use sqlx::query::Query;
 use sqlx::types::Json;
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{PgConnection, PgPool, Postgres, Row};
 use uuid::Uuid;
 
-use crate::authorization_services_store::allows;
+use crate::authorization_services_store::{allows, giving_way, wait_briefly};
 use crate::memberships;
 
 fn db_err(e: sqlx::Error) -> Error {
@@ -193,28 +195,48 @@ impl PgOAuthClientStore {
     }
 }
 
+/// Delete the clients that `delete` says, each with its resource server.
+async fn delete_clients<'q>(
+    pool: &PgPool,
+    delete: impl Fn() -> Query<'q, Postgres, PgArguments>,
+) -> Result<u64, Error> {
+    let deleted = |gives_way| {
+        let delete = delete();
+        async move {
+            let mut tx = pool.begin().await?;
+            if gives_way {
+                wait_briefly(&mut tx).await?;
+            }
+            let deleted = delete.execute(&mut *tx).await?;
+            tx.commit().await?;
+            Ok(deleted.rows_affected())
+        }
+    };
+    giving_way(deleted).await.map_err(db_err)
+}
+
 /// Write a client's metadata in a transaction, which holds the client's row
-/// from here on.
+/// from here on. The outer error is the database's, the inner one says why
+/// the metadata cannot be written.
 pub(crate) async fn write_metadata(
     conn: &mut PgConnection,
     client_id: &str,
     metadata: &ClientMetadata,
-) -> Result<(), Error> {
+) -> Result<Result<(), Error>, sqlx::Error> {
     let updated = sqlx::query(
         "UPDATE hekatekey_oauth_clients SET metadata = $2, updated_at = now() WHERE client_id = $1",
     )
     .bind(client_id)
     .bind(Json(metadata))
     .execute(&mut *conn)
-    .await
-    .map_err(db_err)?;
+    .await?;
     if updated.rows_affected() == 0 {
-        return Err(Error::not_found("OAuth client", client_id));
+        return Ok(Err(Error::not_found("OAuth client", client_id)));
     }
     // The update holds the client's row: it is no resource server, or
     // becomes one after this and by this metadata.
     if !allows(conn, client_id, metadata).await? {
-        return Err(Error::bad_request(NEEDS_CONFIDENTIAL));
+        return Ok(Err(Error::bad_request(NEEDS_CONFIDENTIAL)));
     }
     // Without the grant there is no service account: its roles must not
     // come back with the grant (`ClientManager.disableServiceAccount`).
@@ -226,10 +248,9 @@ pub(crate) async fn write_metadata(
         sqlx::query("DELETE FROM hekatekey_keycloak_service_accounts WHERE client_id = $1")
             .bind(client_id)
             .execute(&mut *conn)
-            .await
-            .map_err(db_err)?;
+            .await?;
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 #[async_trait]
@@ -289,7 +310,8 @@ impl OAuthClientStore for PgOAuthClientStore {
         metadata: &ClientMetadata,
     ) -> Result<OAuthClient, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        write_metadata(&mut tx, client_id, metadata).await?;
+        let written = write_metadata(&mut tx, client_id, metadata).await;
+        written.map_err(db_err)??;
         tx.commit().await.map_err(db_err)?;
         self.get(client_id)
             .await?
@@ -413,12 +435,9 @@ impl OAuthClientStore for PgOAuthClientStore {
     }
 
     async fn delete(&self, client_id: &str) -> Result<bool, Error> {
-        let deleted = sqlx::query("DELETE FROM hekatekey_oauth_clients WHERE client_id = $1")
-            .bind(client_id)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-        Ok(deleted.rows_affected() > 0)
+        let delete = "DELETE FROM hekatekey_oauth_clients WHERE client_id = $1";
+        let deleted = delete_clients(&self.pool, || sqlx::query(delete).bind(client_id)).await?;
+        Ok(deleted > 0)
     }
 
     async fn touch(&self, client_id: &str) -> Result<(), Error> {
@@ -436,15 +455,9 @@ impl OAuthClientStore for PgOAuthClientStore {
     }
 
     async fn purge_abandoned(&self, unused_since: DateTime<Utc>) -> Result<u64, Error> {
-        let deleted = sqlx::query(
-            "DELETE FROM hekatekey_oauth_clients WHERE source = 'dynamic' \
-             AND coalesce(last_used_at, created_at) < $1",
-        )
-        .bind(unused_since)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
-        Ok(deleted.rows_affected())
+        let delete = "DELETE FROM hekatekey_oauth_clients WHERE source = 'dynamic' \
+                      AND coalesce(last_used_at, created_at) < $1";
+        delete_clients(&self.pool, || sqlx::query(delete).bind(unused_since)).await
     }
 }
 

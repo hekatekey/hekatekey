@@ -7,6 +7,7 @@
 //! so a plain id would mean whatever is created next under that name.
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 
 use async_trait::async_trait;
 use hekatekey_core::Error;
@@ -17,7 +18,8 @@ use hekatekey_identity::authorization_services::{
 };
 use hekatekey_identity::oauth_client::ClientMetadata;
 use hekatekey_identity::role::normalize_role;
-use sqlx::postgres::{PgQueryResult, PgRow};
+use sqlx::postgres::{PgArguments, PgQueryResult, PgRow};
+use sqlx::query::QueryAs;
 use sqlx::types::Json;
 use sqlx::{Acquire, PgConnection, PgPool, Postgres, QueryBuilder, Row, Transaction};
 use uuid::Uuid;
@@ -225,18 +227,8 @@ impl AuthorizationServicesStore for PgAuthorizationServicesStore {
         client_id: &str,
         metadata: Option<&ClientMetadata>,
     ) -> Result<bool, Error> {
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
-        lock_client(&mut tx, client_id).await.map_err(db_err)?;
-        let result = sqlx::query("DELETE FROM hekatekey_authz_servers WHERE client_id = $1")
-            .bind(client_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        if let Some(metadata) = metadata {
-            write_metadata(&mut tx, client_id, metadata).await?;
-        }
-        tx.commit().await.map_err(db_err)?;
-        Ok(result.rows_affected() > 0)
+        let disabled = |gives_way| disabled(&self.pool, client_id, metadata, gives_way);
+        giving_way(disabled).await.map_err(db_err)?
     }
 
     async fn settings(&self, client_id: &str) -> Result<Option<Settings>, Error> {
@@ -285,22 +277,72 @@ impl AuthorizationServicesStore for PgAuthorizationServicesStore {
         revision: i64,
         changes: &[Change],
     ) -> Result<Applied, Error> {
-        let mut conn = self.pool.acquire().await.map_err(db_err)?;
-        for _ in 1..ATTEMPTS {
-            match changed(&mut conn, client_id, revision, changes, true).await {
-                Err(e) if gave_way(&e) => {}
-                done => return done.map_err(db_err),
-            }
-        }
-        apply(&mut conn, client_id, revision, changes).await
+        let changed = |gives_way| async move {
+            let mut conn = self.pool.acquire().await?;
+            changed(&mut conn, client_id, revision, changes, gives_way).await
+        };
+        giving_way(changed).await.map_err(db_err)
     }
 }
 
-/// How often a change is tried while something that it names is being
-/// deleted. A deletion takes the thing and then what names it, a change the
-/// other way round, so the two could wait for each other. The change is what
-/// can be made again: it waits less than a deadlock takes to be noticed.
+/// How often `once` is tried in [`giving_way`].
 const ATTEMPTS: usize = 8;
+
+/// Do `once`, a transaction about a whole resource server or many of its
+/// rows, again when it met another one.
+///
+/// Whoever deletes a member, a role or another thing that policies name takes
+/// the thing and then what names it, wherever that is. A change to a resource
+/// server and its deletion take the same rows in another order, so each could
+/// wait for the other. These two can be made again: told `true`, `once` calls
+/// [`wait_briefly`] and waits less than a deadlock takes to be noticed, and
+/// what it met goes on. The last time it waits for as long as it takes.
+pub(crate) async fn giving_way<T, F>(once: impl Fn(bool) -> F) -> Result<T, sqlx::Error>
+where
+    F: Future<Output = Result<T, sqlx::Error>>,
+{
+    for _ in 1..ATTEMPTS {
+        match once(true).await {
+            Err(e) if gave_way(&e) => {}
+            done => return done,
+        }
+    }
+    once(false).await
+}
+
+/// From here to the end of the transaction. PostgreSQL looks for a deadlock
+/// after a second.
+pub(crate) async fn wait_briefly(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SET LOCAL lock_timeout = '400ms'")
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// The outer error is one to try again after; the inner one is the answer.
+async fn disabled(
+    pool: &PgPool,
+    client_id: &str,
+    metadata: Option<&ClientMetadata>,
+    gives_way: bool,
+) -> Result<Result<bool, Error>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    lock_client(&mut tx, client_id).await?;
+    if gives_way {
+        wait_briefly(&mut tx).await?;
+    }
+    let result = sqlx::query("DELETE FROM hekatekey_authz_servers WHERE client_id = $1")
+        .bind(client_id)
+        .execute(&mut *tx)
+        .await?;
+    if let Some(metadata) = metadata {
+        if let Err(refused) = write_metadata(&mut tx, client_id, metadata).await? {
+            return Ok(Err(refused));
+        }
+    }
+    tx.commit().await?;
+    Ok(Ok(result.rows_affected() > 0))
+}
 
 fn gave_way(e: &sqlx::Error) -> bool {
     let code = e.as_database_error().and_then(|e| e.code());
@@ -360,7 +402,7 @@ pub(crate) async fn allows(
     conn: &mut PgConnection,
     client_id: &str,
     metadata: &ClientMetadata,
-) -> Result<bool, Error> {
+) -> Result<bool, sqlx::Error> {
     if metadata.can_be_resource_server() {
         return Ok(true);
     }
@@ -370,7 +412,6 @@ pub(crate) async fn allows(
     .bind(client_id)
     .fetch_one(conn)
     .await
-    .map_err(db_err)
 }
 
 fn strategy(row: &PgRow) -> Result<Strategy, Error> {
@@ -460,7 +501,7 @@ pub(crate) async fn settings(
          JOIN hekatekey_authz_policies p ON p.policy_id = l.applied_id \
          WHERE l.policy_id = ANY($1) ORDER BY p.name",
     ] {
-        links.push(linked(conn, sql, &ids).await?);
+        links.push(linked(conn, sqlx::query_as(sql).bind(&ids)).await?);
     }
     let mut references: HashMap<Uuid, Vec<Reference>> = HashMap::new();
     for row in sqlx::query(
@@ -494,14 +535,9 @@ pub(crate) async fn settings(
 
 async fn linked(
     conn: &mut PgConnection,
-    sql: &str,
-    ids: &[Uuid],
+    query: QueryAs<'_, Postgres, (Uuid, Uuid), PgArguments>,
 ) -> Result<HashMap<Uuid, Vec<Uuid>>, Error> {
-    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(sql)
-        .bind(ids)
-        .fetch_all(conn)
-        .await
-        .map_err(db_err)?;
+    let rows = query.fetch_all(conn).await.map_err(db_err)?;
     let mut out: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
     for (from, to) in rows {
         out.entry(from).or_default().push(to);
@@ -631,13 +667,15 @@ pub(crate) async fn resources(
         });
     }
     let ids: Vec<Uuid> = found.iter().map(|resource| resource.id).collect();
-    let mut scopes = linked(
-        conn,
-        "SELECT l.resource_id, l.scope_id FROM hekatekey_authz_resource_scopes l \
-         JOIN hekatekey_authz_scopes s USING (scope_id) WHERE l.resource_id = ANY($1) ORDER BY s.name",
-        &ids,
-    )
-    .await?;
+    // The limit comes before the names, so that no more than it is read.
+    let scopes = sqlx::query_as(
+        "SELECT l.resource_id, l.scope_id FROM ( \
+             SELECT resource_id, scope_id FROM hekatekey_authz_resource_scopes \
+             WHERE resource_id = ANY($1) LIMIT $2 \
+         ) l JOIN hekatekey_authz_scopes s USING (scope_id) ORDER BY s.name",
+    );
+    let max = query.max_scopes.filter(|max| *max >= 0);
+    let mut scopes = linked(conn, scopes.bind(&ids).bind(max)).await?;
     for resource in &mut found {
         resource.scopes = scopes.remove(&resource.id).unwrap_or_default();
     }
@@ -679,9 +717,7 @@ async fn changed(
     }
     if gives_way {
         // Only from here on: before, it waits for its turn.
-        sqlx::query("SET LOCAL lock_timeout = '400ms'")
-            .execute(&mut *tx)
-            .await?;
+        wait_briefly(&mut tx).await?;
     }
     forget_orphans(&mut tx, client_id).await?;
     for change in changes {

@@ -98,33 +98,31 @@ impl Directory {
             .map(|(user, _)| *user)
     }
 
-    pub fn username(&self, id: Uuid) -> Option<&str> {
-        self.users
-            .iter()
-            .find(|(user, _)| *user == id)
-            .map(|(_, name)| name.as_str())
+    /// The users that `texts` name, each by id or username.
+    pub fn users_named(&self, texts: &[String]) -> BTreeSet<Uuid> {
+        let known = Lookup::new(self);
+        texts.iter().filter_map(|text| known.user(text)).collect()
     }
 
     /// The roles a token names in `realm_access` and `resource_access`.
     pub fn roles_in(&self, claims: &Map<String, Value>) -> HashSet<Target> {
-        let names = |access: Option<&Value>| -> Vec<String> {
-            access
-                .and_then(|access| access.get("roles"))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|name| name.as_str().map(str::to_string))
+        fn names(access: &Value) -> HashSet<&str> {
+            let roles = access.get("roles").and_then(Value::as_array);
+            (roles.into_iter().flatten())
+                .filter_map(Value::as_str)
                 .collect()
-        };
-        let realm = names(claims.get("realm_access"));
+        }
+        let realm = claims.get("realm_access").map(names).unwrap_or_default();
         let clients = claims.get("resource_access").and_then(Value::as_object);
+        let clients: HashMap<&str, HashSet<&str>> = (clients.into_iter().flatten())
+            .map(|(client, access)| (client.as_str(), names(access)))
+            .collect();
         self.roles
             .iter()
             .filter(|role| match &role.client {
-                None => realm.contains(&role.name),
-                Some(client) => clients
-                    .and_then(|clients| clients.get(client))
-                    .is_some_and(|access| names(Some(access)).contains(&role.name)),
+                None => realm.contains(role.name.as_str()),
+                Some(client) => (clients.get(client.as_str()))
+                    .is_some_and(|names| names.contains(role.name.as_str())),
             })
             .map(|role| role.target.clone())
             .collect()
@@ -592,10 +590,11 @@ impl<'a> Draft<'a> {
         for policy in list(body, "policies")?.into_iter().flatten() {
             policies.push(object(policy, "policy")?);
         }
+        let from = self.changes.len();
         for policy in in_order(&policies)? {
             self.write_policy(policy, Form::Generic, None)?;
         }
-        self.check_limits()
+        self.check(from)
     }
 
     /// Write a scope: over `target`, over the one with its id or name, or as
@@ -900,8 +899,9 @@ impl<'a> Draft<'a> {
         form: Form,
         target: Option<Uuid>,
     ) -> Result<Uuid, Refusal> {
+        let from = self.changes.len();
         let id = self.write_policy(body, form, target)?;
-        self.check_limits()?;
+        self.check(from)?;
         Ok(id)
     }
 
@@ -1024,7 +1024,7 @@ impl<'a> Draft<'a> {
                 return invalid(format!("{name} is longer than {MAX_SETTING} characters"));
             }
         }
-        self.check(&policy)?;
+        self.check_parts(&policy)?;
 
         let id = policy.id;
         let before = existing.map(|policy| policy.name);
@@ -1210,11 +1210,6 @@ impl<'a> Draft<'a> {
                 if claim_path(&policy.settings["targetClaim"]).is_none() {
                     return invalid("targetClaim is not the name of a claim or a path in one");
                 }
-                if let Err(why) = whole_match(&policy.settings["pattern"]) {
-                    return invalid(format!(
-                        "The pattern is not a regular expression this server can evaluate: {why}"
-                    ));
-                }
                 if given.flag("targetContextAttributes")? {
                     (policy.settings).insert("targetContextAttributes".into(), "true".into());
                 }
@@ -1238,8 +1233,83 @@ impl<'a> Draft<'a> {
         Ok(())
     }
 
-    /// What holds for the policy as a whole.
-    fn check(&self, policy: &Policy) -> Result<(), Refusal> {
+    /// What the changes made since `from` come to: first how much there is,
+    /// and only then what takes longer the more there is.
+    fn check(&self, from: usize) -> Result<(), Refusal> {
+        self.check_limits()?;
+        let mut of_types = None;
+        for change in &self.changes[from..] {
+            let (Change::AddPolicy(policy) | Change::SetPolicy(policy)) = change else {
+                continue;
+            };
+            if let Some(Err(why)) = policy.settings.get("pattern").map(|p| whole_match(p)) {
+                return invalid(format!(
+                    "The pattern is not a regular expression this server can evaluate: {why}"
+                ));
+            }
+            if policy.resource_type.is_none() && !policy.scopes.is_empty() {
+                let of_types = of_types.get_or_insert_with(|| self.scopes_of_types());
+                self.check_scopes(policy, of_types)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The scopes of the resource server's own resources, for each type that
+    /// somebody else has a resource of.
+    fn scopes_of_types(&self) -> HashMap<&str, HashSet<Uuid>> {
+        let (own, others): (Vec<&Resource>, Vec<&Resource>) =
+            (self.resources.iter()).partition(|resource| resource.owner == Owner::Server);
+        let mut types: HashMap<&str, HashSet<Uuid>> = (others.iter())
+            .filter_map(|resource| Some((resource.kind.as_deref()?, HashSet::new())))
+            .collect();
+        for resource in own {
+            if let Some(scopes) = resource.kind.as_deref().and_then(|k| types.get_mut(k)) {
+                scopes.extend(&resource.scopes);
+            }
+        }
+        types
+    }
+
+    /// The scopes of a permission are of one of its resources, if it has any.
+    fn check_scopes(
+        &self,
+        policy: &Policy,
+        of_types: &HashMap<&str, HashSet<Uuid>>,
+    ) -> Result<(), Refusal> {
+        if policy.resources.is_empty() {
+            return Ok(());
+        }
+        let mut left: HashSet<Uuid> = policy.scopes.iter().copied().collect();
+        let mut types: HashSet<&str> = HashSet::new();
+        for at in (policy.resources.iter()).filter_map(|id| self.resources_at.ids.get(id)) {
+            let resource = &self.resources[*at];
+            for scope in &resource.scopes {
+                left.remove(scope);
+            }
+            if left.is_empty() {
+                return Ok(());
+            }
+            // A resource of a user has the scopes of its type too.
+            types.extend((resource.kind.as_deref()).filter(|_| resource.owner != Owner::Server));
+        }
+        for scopes in types.iter().filter_map(|kind| of_types.get(kind)) {
+            left.retain(|scope| !scopes.contains(scope));
+        }
+        match policy.scopes.iter().find(|scope| left.contains(scope)) {
+            None => Ok(()),
+            Some(scope) => {
+                let name = self.settings.scope(*scope).map_or("", |s| s.name.as_str());
+                invalid(format!(
+                    "Scope [{name}] is not associated with any of the resources set to the \
+                     permission"
+                ))
+            }
+        }
+    }
+
+    /// What a policy of its kind can have.
+    fn check_parts(&self, policy: &Policy) -> Result<(), Refusal> {
         let kind = policy.kind;
         let combines = kind.is_permission() || kind == PolicyKind::Aggregate;
         for (given, allowed, what) in [
@@ -1275,32 +1345,6 @@ impl<'a> Draft<'a> {
             if let Some(applied) = applied.filter(|applied| applied.kind.is_permission()) {
                 return invalid(format!("[{}] is a permission, not a policy", applied.name));
             }
-        }
-        if policy.resource_type.is_some() || policy.resources.is_empty() {
-            return Ok(());
-        }
-        let resources: Vec<&Resource> = (policy.resources.iter())
-            .filter_map(|id| self.resources_at.ids.get(id))
-            .map(|at| &self.resources[*at])
-            .collect();
-        // A resource of a user has the scopes of its type too.
-        let types: HashSet<&str> = (resources.iter())
-            .filter(|resource| resource.owner != Owner::Server)
-            .filter_map(|resource| resource.kind.as_deref())
-            .collect();
-        let typed = (self.resources.iter()).filter(|other| {
-            !types.is_empty()
-                && other.owner == Owner::Server
-                && (other.kind.as_deref()).is_some_and(|kind| types.contains(kind))
-        });
-        let scopes: HashSet<Uuid> = (resources.iter().copied().chain(typed))
-            .flat_map(|resource| resource.scopes.iter().copied())
-            .collect();
-        if let Some(scope) = policy.scopes.iter().find(|scope| !scopes.contains(scope)) {
-            let name = self.settings.scope(*scope).map_or("", |s| s.name.as_str());
-            return invalid(format!(
-                "Scope [{name}] is not associated with any of the resources set to the permission"
-            ));
         }
         Ok(())
     }
@@ -1592,18 +1636,37 @@ pub fn server_json(server: &ResourceServer) -> Value {
     })
 }
 
+/// What representations of resources write by name or in full, found by id.
+pub struct Names<'a> {
+    pub scopes: HashMap<Uuid, &'a Scope>,
+    /// The client that is the resource server.
+    server: Option<&'a NamedClient>,
+    users: HashMap<Uuid, &'a str>,
+}
+
+impl<'a> Names<'a> {
+    pub fn new(settings: &'a Settings, directory: &'a Directory) -> Self {
+        let users = directory.users.iter();
+        Self {
+            scopes: settings.scopes.iter().map(|s| (s.id, s)).collect(),
+            server: (directory.clients.iter())
+                .find(|client| client.client_id == settings.server.client_id),
+            users: users.map(|(id, name)| (*id, name.as_str())).collect(),
+        }
+    }
+
+    /// What is known of these scopes.
+    pub fn scopes_json(&self, ids: &[Uuid]) -> Value {
+        let scopes = ids.iter().filter_map(|id| self.scopes.get(id));
+        scopes.map(|scope| scope_json(scope)).collect()
+    }
+}
+
 /// A `ResourceRepresentation`; `deep`: with its scopes and attributes.
-pub fn resource_json(
-    resource: &Resource,
-    settings: &Settings,
-    directory: &Directory,
-    deep: bool,
-) -> Value {
+pub fn resource_json(resource: &Resource, names: &Names<'_>, deep: bool) -> Value {
     let owner = match resource.owner {
-        Owner::Server => (directory.clients.iter())
-            .find(|client| client.client_id == settings.server.client_id)
-            .map(|client| json!({ "id": client.id, "name": client.name })),
-        Owner::User(id) => Some(json!({ "id": id, "name": directory.username(id) })),
+        Owner::Server => (names.server).map(|c| json!({ "id": c.id, "name": c.name })),
+        Owner::User(id) => Some(json!({ "id": id, "name": names.users.get(&id) })),
     };
     let mut value = json!({
         "_id": resource.id,
@@ -1616,8 +1679,7 @@ pub fn resource_json(
     optional(&mut value, "type", &resource.kind);
     optional(&mut value, "icon_uri", &resource.icon_uri);
     if deep {
-        let scopes = resource.scopes.iter().filter_map(|id| settings.scope(*id));
-        value["scopes"] = scopes.map(scope_json).collect();
+        value["scopes"] = names.scopes_json(&resource.scopes);
         value["attributes"] = json!(resource.attributes);
     }
     value
@@ -1757,8 +1819,9 @@ pub fn export(settings: &Settings, resources: &[Resource], directory: &Directory
         json!(json!(names).to_string())
     };
     let called = names_of(directory);
-    let scopes: HashMap<Uuid, &str> = (settings.scopes.iter())
-        .map(|scope| (scope.id, scope.name.as_str()))
+    let known = Names::new(settings, directory);
+    let scopes: HashMap<Uuid, &str> = (known.scopes.iter())
+        .map(|(id, scope)| (*id, scope.name.as_str()))
         .collect();
     let policies: HashMap<Uuid, &str> = (settings.policies.iter())
         .map(|policy| (policy.id, policy.name.as_str()))
@@ -1771,12 +1834,13 @@ pub fn export(settings: &Settings, resources: &[Resource], directory: &Directory
     value["resources"] = resources
         .iter()
         .map(|resource| {
-            let mut value = resource_json(resource, settings, directory, true);
+            let mut value = resource_json(resource, &known, false);
             match resource.owner {
                 Owner::Server => value = without_id(without_id(value, "owner"), "_id"),
                 // It keeps its id, the only way a permission can name it.
-                Owner::User(id) => value["owner"] = json!({ "name": directory.username(id) }),
+                Owner::User(id) => value["owner"] = json!({ "name": known.users.get(&id) }),
             }
+            value["attributes"] = json!(resource.attributes);
             value["scopes"] = (resource.scopes.iter())
                 .filter_map(|id| scopes.get(id))
                 .map(|name| json!({ "name": name }))
@@ -2341,6 +2405,100 @@ mod tests {
         let more = body(json!({ "name": "more", "users": ["alice"] }));
         let refusal = draft.create_policy(&more, Form::Typed(PolicyKind::User));
         assert!(refusal.unwrap_err().message.contains("at most"));
+    }
+
+    #[test]
+    fn how_much_there_is_comes_before_what_takes_long() {
+        use super::super::MAX_PATTERNS;
+        let directory = directory();
+        let import = |body: Value| {
+            let mut draft = Draft::new(empty(), Vec::new(), &directory);
+            draft.import(&body).unwrap_err().message
+        };
+        let regex = |name: String, pattern: &str| {
+            json!({ "name": name, "type": "regex",
+                    "config": { "targetClaim": "x", "pattern": pattern } })
+        };
+        // One that is no pattern is not even compiled when there are too many.
+        let wrong = regex("wrong".into(), "(");
+        let more = (0..MAX_PATTERNS).map(|i| regex(format!("r{i}"), "a"));
+        let error = import(json!({ "policies": [wrong.clone()] }));
+        assert!(error.contains("not a regular expression"), "{error}");
+        let all: Vec<Value> = [wrong].into_iter().chain(more).collect();
+        let error = import(json!({ "policies": all }));
+        assert!(error.contains("200 regex"), "{error}");
+
+        // Nor are the scopes of its resources looked at.
+        let about = json!({ "name": "about", "type": "scope",
+                            "config": { "resources": "[\"r\"]", "scopes": "[\"b\"]" } });
+        let body = |policies: Vec<Value>| {
+            json!({ "scopes": [{ "name": "a" }, { "name": "b" }], "policies": policies,
+                    "resources": [{ "name": "r", "scopes": [{ "name": "a" }] }] })
+        };
+        let error = import(body(vec![about.clone()]));
+        assert!(error.contains("Scope [b] is not associated"), "{error}");
+        let more = (0..=MAX_PATTERNS).map(|i| regex(format!("r{i}"), "a"));
+        let error = import(body([about].into_iter().chain(more).collect()));
+        assert!(error.contains("200 regex"), "{error}");
+    }
+
+    /// As many scopes and resources as there can be, or nearly: a second or
+    /// two, against minutes when each looked through all the others.
+    #[test]
+    fn many_scopes_are_written_and_checked_in_one_pass() {
+        let directory = directory();
+        let scope = |i: usize| Scope {
+            id: Uuid::from_u128(1_000_000 + i as u128),
+            name: format!("s{i}"),
+            display_name: None,
+            icon_uri: None,
+        };
+        let mut settings = empty();
+        settings.scopes = (0..MAX_SCOPES).map(scope).collect();
+        let last: Vec<Uuid> = (settings.scopes.iter().rev())
+            .take(MAX_PER_RESOURCE)
+            .map(|scope| scope.id)
+            .collect();
+        let resource = |i: usize, owner: Owner, scopes: &[Uuid]| Resource {
+            id: Uuid::from_u128(2_000_000 + i as u128),
+            name: format!("r{i}"),
+            display_name: None,
+            kind: Some("album".into()),
+            uris: Vec::new(),
+            icon_uri: None,
+            owner,
+            owner_managed_access: false,
+            attributes: BTreeMap::new(),
+            scopes: scopes.to_vec(),
+        };
+        let mut resources: Vec<Resource> = (1..1_000)
+            .map(|i| resource(i, Owner::Server, &last))
+            .collect();
+        let started = std::time::Instant::now();
+        let exported = export(&settings, &resources, &directory);
+        let written = exported["resources"][0]["scopes"].as_array().unwrap();
+        assert_eq!(written.len(), MAX_PER_RESOURCE);
+        let names = Names::new(&settings, &directory);
+        let written: Vec<Value> = (resources.iter())
+            .map(|resource| resource_json(resource, &names, true))
+            .collect();
+        assert_eq!(written[998]["scopes"][0]["name"], "s9999");
+
+        // Permissions about one of somebody else, which has the scopes of all
+        // of its type; every other one names no scope.
+        let theirs = resource(0, Owner::User(uuid(40)), &[]);
+        let about = theirs.id.to_string();
+        resources.push(theirs);
+        let policy = |i: usize| {
+            let scopes = if i % 2 == 0 { "[\"s9999\"]" } else { "[]" };
+            json!({ "name": format!("p{i}"), "type": "scope",
+                    "config": { "resources": json!([about]).to_string(), "scopes": scopes } })
+        };
+        let policies: Vec<Value> = (0..1_000).map(policy).collect();
+        let mut draft = Draft::new(settings, resources, &directory);
+        draft.import(&json!({ "policies": policies })).unwrap();
+        let taken = started.elapsed();
+        assert!(taken.as_secs() < 30, "{taken:?}");
     }
 
     #[test]

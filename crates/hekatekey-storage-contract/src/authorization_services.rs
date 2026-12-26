@@ -871,6 +871,23 @@ pub async fn settings_and_resources_are_read_at_one_moment(stores: &Authorizatio
         ..full
     };
     assert_eq!(resources(stores, &api, &brief).await, [short]);
+
+    // Only so many scopes, of all the resources together. Each has one.
+    let api = &api;
+    let read = |max_scopes: Option<i64>| {
+        let query = ResourceQuery {
+            max_scopes,
+            ..ResourceQuery::default()
+        };
+        async move {
+            let found = resources(stores, api, &query).await;
+            let scopes = found.iter().map(|resource| resource.scopes.len()).sum();
+            (found.len(), scopes)
+        }
+    };
+    for (most, expected) in [(None, 21), (Some(50), 21), (Some(5), 5), (Some(0), 0)] {
+        assert_eq!(read(most).await, (21, expected), "{most:?}");
+    }
 }
 
 pub async fn a_permission_goes_with_the_last_resource_it_was_about(

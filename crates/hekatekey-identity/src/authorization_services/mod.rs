@@ -390,6 +390,10 @@ pub struct ResourceQuery {
     pub brief: bool,
     pub first: i64,
     pub max: Option<i64>,
+    /// How many scopes to read of them all together, at most. When there are
+    /// as many, others may be missing: a reader asks for one more than it
+    /// can use.
+    pub max_scopes: Option<i64>,
 }
 
 /// One change to a resource server. An `Add` is of something new, a `Set`
