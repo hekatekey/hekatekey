@@ -329,6 +329,21 @@ fn admin_event_type(event: &AuditEvent) -> Option<(&'static str, &'static str, S
         T::ClientScopeDeleted => ("DELETE", "CLIENT_SCOPE", scope()),
         T::ClientScopeAssigned => with("CREATE", assigned_scope()),
         T::ClientScopeUnassigned => with("DELETE", assigned_scope()),
+        T::AuthorizationServicesUpdated => {
+            let operation = match named("operation").as_str() {
+                "CREATE" => "CREATE",
+                "DELETE" => "DELETE",
+                _ => "UPDATE",
+            };
+            let kind = match named("kind").as_str() {
+                "resource" => "AUTHORIZATION_RESOURCE",
+                "scope" => "AUTHORIZATION_SCOPE",
+                "policy" => "AUTHORIZATION_POLICY",
+                _ => "AUTHORIZATION_RESOURCE_SERVER",
+            };
+            let path = format!("{}/authz/resource-server{}", client(), named("path"));
+            (operation, kind, path)
+        }
         T::InitialAccessTokenCreated => ("CREATE", "CLIENT_INITIAL_ACCESS_MODEL", initial_access()),
         T::InitialAccessTokenRevoked => ("DELETE", "CLIENT_INITIAL_ACCESS_MODEL", initial_access()),
         T::ClientPolicyUpdated => ("UPDATE", "CLIENT", client()),

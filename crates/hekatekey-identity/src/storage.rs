@@ -19,6 +19,7 @@ use crate::agent::AgentStore;
 use crate::audit::AuditStore;
 use crate::audit::NewAuditEvent;
 use crate::authorization::{AuthorizationCodeStore, ConsentStore, ResourceStore};
+use crate::authorization_services::AuthorizationServicesStore;
 use crate::backchannel::BackchannelStore;
 use crate::broker::{
     BrokerStateStore, FederatedIdentityStore as BrokerFederatedIdentityStore, IdentityProviderStore,
@@ -975,6 +976,9 @@ pub struct Storage {
     pub saml: Arc<dyn SamlStorage>,
     /// The Keycloak-compatible surface; its routes exist only when it does.
     pub keycloak: Option<Arc<dyn KeycloakStore>>,
+    /// Keycloak's Authorization Services; without it no client can turn
+    /// them on.
+    pub authorization_services: Option<Arc<dyn AuthorizationServicesStore>>,
     /// Writes an imported Keycloak realm; `None` where that is unsupported.
     pub keycloak_importer: Option<Arc<dyn KeycloakImporter>>,
     /// Schema and first-time initialization.

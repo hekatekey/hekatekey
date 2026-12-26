@@ -4,6 +4,7 @@
 use std::str::FromStr;
 
 use hekatekey_identity::storage::Storage;
+use hekatekey_storage_contract::authorization_services::AuthorizationServicesStores;
 use hekatekey_storage_contract::configuration::ConfigurationStores;
 use hekatekey_storage_contract::saml::SamlStores;
 use hekatekey_storage_contract::{MemberNameStores, Stores};
@@ -85,7 +86,18 @@ async fn open_configuration() -> Option<(ConfigurationStores, TestDb)> {
     Some((stores, db))
 }
 
+async fn open_authorization_services() -> Option<(AuthorizationServicesStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let authorization_services = storage.authorization_services.clone()?;
+    let stores = AuthorizationServicesStores {
+        stores: storage.into(),
+        authorization_services,
+    };
+    Some((stores, db))
+}
+
 hekatekey_storage_contract::identity_contract!(open);
+hekatekey_storage_contract::authorization_services_contract!(open_authorization_services);
 hekatekey_storage_contract::configuration_contract!(open_configuration);
 hekatekey_storage_contract::member_name_contract!(open_member_names);
 hekatekey_storage_contract::keycloak_contract!(open);

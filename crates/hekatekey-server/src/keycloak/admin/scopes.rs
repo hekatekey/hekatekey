@@ -149,7 +149,7 @@ fn builtins() -> Vec<BuiltinScope> {
 }
 
 /// The realm's client scopes (seeding the built-in ones the first time).
-async fn all(state: &HekatekeyState, realm: &Realm) -> KcResult<Vec<ClientScopeRow>> {
+pub(super) async fn all(state: &HekatekeyState, realm: &Realm) -> KcResult<Vec<ClientScopeRow>> {
     state
         .keycloak()
         .seed_client_scopes(realm.org_id, &builtins())

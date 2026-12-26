@@ -44,6 +44,7 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::authorization_services_import;
 use crate::keycloak_service_account_store;
 use crate::keycloak_store;
 use crate::member_names;
@@ -201,6 +202,25 @@ pub async fn import(
                 &mut summary,
             )
             .await?;
+        }
+    }
+    // Last: policies name clients, roles, groups and users.
+    for client in &plan.clients {
+        let written = clients.get(client.keycloak_client_id.as_str());
+        if let (Some(client_id), Some(exported)) = (written, &client.authorization) {
+            let refused =
+                authorization_services_import::import(&mut tx, org_id, client_id, exported).await?;
+            if let Some(why) = refused {
+                finding(
+                    &mut summary,
+                    Severity::Unmapped,
+                    format!("client:{}", client.keycloak_client_id),
+                    format!(
+                        "none of its authorization settings are imported, so that no decision is \
+                         made on part of them: {why}"
+                    ),
+                );
+            }
         }
     }
     for account in &plan.service_accounts {

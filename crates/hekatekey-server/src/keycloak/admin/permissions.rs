@@ -56,6 +56,9 @@ const SEARCH_USERS: &[AdminRole] = &[QueryUsers, ViewUsers, ManageUsers];
 const SEARCH_GROUPS: &[AdminRole] = &[QueryGroups, ViewUsers, ManageUsers];
 const READ_CLIENTS: &[AdminRole] = &[ViewClients, ManageClients];
 
+const READ_AUTHORIZATION: &[AdminRole] = &[ViewAuthorization, ManageAuthorization];
+const MANAGE_AUTHORIZATION: &[AdminRole] = &[ManageAuthorization, ManageClients];
+
 /// The need of `method` on the matched route `path`; `None` when nobody
 /// decided one.
 pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
@@ -139,6 +142,17 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         | "/clients/{id}/roles"
         | "/clients/{id}/roles/{name}"
         | "/clients/{id}/roles/{name}/composites" => either(&[READ_CLIENTS], &[&[ManageClients]]),
+        // authorization services. An export is of the whole of it, for the
+        // one who manages it; asking what would be granted changes nothing.
+        "/clients/{id}/authz/resource-server/settings"
+        | "/clients/{id}/authz/resource-server/import" => Need::Each(&[MANAGE_AUTHORIZATION]),
+        "/clients/{id}/authz/resource-server/policy/evaluate"
+        | "/clients/{id}/authz/resource-server/permission/evaluate" => {
+            Need::Each(&[READ_AUTHORIZATION])
+        }
+        _ if route.starts_with("/clients/{id}/authz/resource-server") => {
+            either(&[READ_AUTHORIZATION], &[MANAGE_AUTHORIZATION])
+        }
         // identity providers
         "/identity-provider/instances" | "/identity-provider/instances/{alias}" => either(
             &[&[ViewIdentityProviders, ManageIdentityProviders]],

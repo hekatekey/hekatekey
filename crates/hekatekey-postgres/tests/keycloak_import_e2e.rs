@@ -961,3 +961,179 @@ async fn the_user_names_of_an_earlier_import_move_to_the_members() {
     assert_eq!(count(&pool, old_table).await, 0);
     db.cleanup().await;
 }
+
+/// A realm whose client `library` has these policies, besides a user, a
+/// role, a group and a client they can name.
+fn with_policies(policies: serde_json::Value) -> ImportPlan {
+    let export = serde_json::json!({
+        "realm": "books",
+        "roles": { "realm": [{ "name": "librarian" }],
+                   "client": { "desk": [{ "name": "clerk" }] } },
+        "groups": [{ "name": "staff", "path": "/staff" }],
+        "users": [{ "username": "ana", "email": "ana@books.example.test", "enabled": true }],
+        "clients": [
+            { "clientId": "desk", "secret": "desk-secret", "standardFlowEnabled": false,
+              "serviceAccountsEnabled": true },
+            { "clientId": "library", "secret": "library-secret", "standardFlowEnabled": false,
+              "authorizationServicesEnabled": true,
+              "authorizationSettings": {
+                  "policyEnforcementMode": "ENFORCING", "decisionStrategy": "UNANIMOUS",
+                  "scopes": [{ "name": "read" }],
+                  "resources": [{ "name": "Book", "uris": ["/book/*"],
+                                  "scopes": [{ "name": "read" }] }],
+                  "policies": policies } }
+        ]
+    });
+    let export = parse_realm_export(export.to_string().as_bytes()).expect("the export parses");
+    plan_import(&export, &ImportOptions::default(), &mut || {
+        "generated-secret".to_string()
+    })
+}
+
+#[tokio::test]
+async fn authorization_settings_are_imported_whole_or_not_at_all() {
+    let Some((pool, db)) = isolated_pool("authz").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let config = |name: &str, kind: &str, config: serde_json::Value| serde_json::json!({ "name": name, "type": kind, "config": config });
+    let good = serde_json::json!([
+        config(
+            "roles",
+            "role",
+            serde_json::json!({
+            "roles": "[{\"id\":\"librarian\"},{\"id\":\"desk/clerk\"}]" })
+        ),
+        config(
+            "staff",
+            "group",
+            serde_json::json!({ "groups": "[{\"path\":\"/staff\"}]" })
+        ),
+        config("ana", "user", serde_json::json!({ "users": "[\"ana\"]" })),
+        config(
+            "desk",
+            "client",
+            serde_json::json!({ "clients": "[\"desk\"]" })
+        ),
+        config(
+            "reading",
+            "scope",
+            serde_json::json!({
+            "resources": "[\"Book\"]", "scopes": "[\"read\"]",
+            "applyPolicies": "[\"roles\",\"staff\",\"ana\",\"desk\"]" })
+        ),
+    ]);
+    let kept = "SELECT (SELECT count(*) FROM hekatekey_authz_servers) * 100 \
+                + (SELECT count(*) FROM hekatekey_authz_resources) * 10 \
+                + (SELECT count(*) FROM hekatekey_authz_policies)";
+    // A policy that cannot be decided, or names nothing here, and the rest
+    // with it.
+    for (bad, why) in [
+        (
+            config(
+                "code",
+                "js",
+                serde_json::json!({ "code": "$evaluation.grant()" }),
+            ),
+            "js",
+        ),
+        (
+            config("gone", "user", serde_json::json!({ "users": "[\"bob\"]" })),
+            "bob",
+        ),
+        (
+            config(
+                "admins",
+                "role",
+                serde_json::json!({ "roles": "[{\"id\":\"admin\"}]" }),
+            ),
+            "admin",
+        ),
+    ] {
+        let mut policies = good.clone();
+        policies.as_array_mut().unwrap().push(bad);
+        let run = ImportRun::default();
+        let summary = import(
+            &pool,
+            &with_policies(policies),
+            &administrator_policy(),
+            &run,
+        )
+        .await
+        .unwrap();
+        let said = summary.findings.iter().find(|f| {
+            f.subject == "client:library" && f.message.contains("none of its authorization")
+        });
+        let said = said.unwrap_or_else(|| panic!("{:?}", summary.findings));
+        assert!(said.message.contains(why), "{}", said.message);
+        assert_eq!(count(&pool, kept).await, 0, "{why}");
+    }
+    // The same again changes nothing.
+    for _ in 0..2 {
+        let plan = with_policies(good.clone());
+        assert!(!plan
+            .findings
+            .iter()
+            .any(|f| f.message.contains("authorizationSe")));
+        let run = ImportRun::default();
+        let summary = import(&pool, &plan, &administrator_policy(), &run)
+            .await
+            .unwrap();
+        assert!(
+            !(summary.findings.iter()).any(|f| f.message.contains("authorization")),
+            "{:?}",
+            summary.findings
+        );
+        assert_eq!(count(&pool, kept).await, 115);
+    }
+    let references = "SELECT count(*) FROM hekatekey_authz_policy_references \
+                      WHERE num_nonnulls(role_id, group_id, user_id, client_id) = 1";
+    assert_eq!(count(&pool, references).await, 5);
+    // The resource server got the service account it needs.
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM hekatekey_keycloak_service_accounts \
+             WHERE username = 'service-account-library'"
+        )
+        .await,
+        1
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_upgraded_realm_gets_the_admin_roles_it_lacks() {
+    let Some((pool, db)) = isolated_pool("roles").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let plan = with_policies(serde_json::json!([]));
+    import(&pool, &plan, &administrator_policy(), &ImportRun::default())
+        .await
+        .unwrap();
+    let roles = "SELECT count(*) FROM hekatekey_keycloak_roles \
+                 WHERE name IN ('view-authorization', 'manage-authorization')";
+    let held = "SELECT count(*) FROM hekatekey_keycloak_role_composites c \
+                JOIN hekatekey_keycloak_roles p ON p.role_id = c.parent_id \
+                JOIN hekatekey_keycloak_roles r ON r.role_id = c.child_id \
+                WHERE p.name = 'realm-admin' \
+                  AND r.name IN ('view-authorization', 'manage-authorization')";
+    // As a release before them left it.
+    for sql in [
+        "DELETE FROM hekatekey_keycloak_roles WHERE name IN ('view-authorization', 'manage-authorization')",
+        "DELETE FROM hekatekey_schema_migrations WHERE version LIKE '%_authorization_services'",
+    ] {
+        assert!(sqlx::query(sql).execute(&pool).await.unwrap().rows_affected() > 0);
+    }
+    assert_eq!(
+        (count(&pool, roles).await, count(&pool, held).await),
+        (0, 0)
+    );
+    hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+    assert_eq!(
+        (count(&pool, roles).await, count(&pool, held).await),
+        (2, 2)
+    );
+    db.cleanup().await;
+}

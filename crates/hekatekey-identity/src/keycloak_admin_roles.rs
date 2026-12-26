@@ -7,8 +7,8 @@
 //! role an administrator creates cannot pass for one of these.
 //!
 //! Only the roles that open something here exist. Keycloak's `create-client`,
-//! `impersonation` and the `authorization` and `organizations` ones guard
-//! what Hekatekey does not serve, so granting one would mean nothing.
+//! `impersonation` and the `organizations` ones guard what Hekatekey does not
+//! serve, so granting one would mean nothing.
 
 use std::collections::HashSet;
 
@@ -35,6 +35,8 @@ pub enum AdminRole {
     ManageClients,
     ManageEvents,
     ManageIdentityProviders,
+    ViewAuthorization,
+    ManageAuthorization,
     QueryRealms,
     QueryUsers,
     QueryClients,
@@ -42,7 +44,7 @@ pub enum AdminRole {
 }
 
 impl AdminRole {
-    pub const ALL: [AdminRole; 15] = [
+    pub const ALL: [AdminRole; 17] = [
         AdminRole::RealmAdmin,
         AdminRole::ViewRealm,
         AdminRole::ViewUsers,
@@ -54,6 +56,8 @@ impl AdminRole {
         AdminRole::ManageClients,
         AdminRole::ManageEvents,
         AdminRole::ManageIdentityProviders,
+        AdminRole::ViewAuthorization,
+        AdminRole::ManageAuthorization,
         AdminRole::QueryRealms,
         AdminRole::QueryUsers,
         AdminRole::QueryClients,
@@ -73,6 +77,8 @@ impl AdminRole {
             AdminRole::ManageClients => "manage-clients",
             AdminRole::ManageEvents => "manage-events",
             AdminRole::ManageIdentityProviders => "manage-identity-providers",
+            AdminRole::ViewAuthorization => "view-authorization",
+            AdminRole::ManageAuthorization => "manage-authorization",
             AdminRole::QueryRealms => "query-realms",
             AdminRole::QueryUsers => "query-users",
             AdminRole::QueryClients => "query-clients",
@@ -176,6 +182,6 @@ mod tests {
         assert!(users.covers(&AdminRoles::default()));
         assert!(!users.covers(&of(&[AdminRole::ManageUsers, AdminRole::ViewRealm])));
         assert!(!of(&[AdminRole::ViewUsers]).covers(&users));
-        assert_eq!(AdminRole::RealmAdmin.composites().len(), 14);
+        assert_eq!(AdminRole::RealmAdmin.composites().len(), 16);
     }
 }

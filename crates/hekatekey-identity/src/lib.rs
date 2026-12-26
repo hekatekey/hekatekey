@@ -144,6 +144,7 @@ pub mod agent;
 pub mod audit;
 pub mod authorization;
 pub mod authorization_details;
+pub mod authorization_services;
 pub mod backchannel;
 pub mod broker;
 pub mod brute_force;
