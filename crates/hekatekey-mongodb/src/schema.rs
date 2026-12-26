@@ -15,7 +15,9 @@ use mongodb::IndexModel;
 use crate::db::{db_error, Db};
 use crate::lease::{Lease, LEASES};
 use crate::store::{
-    AUDIT_EVENTS, GROUPS, GROUP_MEMBERS, LOCKOUTS, MEMBERSHIPS, ORGANIZATIONS, RATE_LIMITS, USERS,
+    AGENTS, AUDIT_EVENTS, CLIENTS, CREDENTIALS, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS,
+    INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_SECRETS,
+    ORGANIZATIONS, PASSWORD_RESETS, RATE_LIMITS, USERS,
 };
 use crate::tx::LOCKS;
 use crate::unique::UNIQUE;
@@ -88,6 +90,47 @@ const STEPS: &[Step] = &[
                 AUDIT_EVENTS,
                 &[("target_user_id", 1), ("created_at", -1), ("_id", -1)],
             ),
+        ],
+    },
+    Step {
+        collections: &[CREDENTIALS, INVITATIONS, PASSWORD_RESETS],
+        indexes: &[
+            index(GROUP_MEMBERS, &[("org_id", 1)]),
+            index(INVITATIONS, &[("invitation_id", 1)]),
+            index(INVITATIONS, &[("org_id", 1)]),
+            index(INVITATIONS, &[("invited_by", 1)]),
+            index(PASSWORD_RESETS, &[("reset_id", 1)]),
+            index(PASSWORD_RESETS, &[("user_id", 1), ("created_at", 1)]),
+            index(PASSWORD_RESETS, &[(TTL, 1)]),
+        ],
+    },
+    Step {
+        collections: &[MFA, MFA_CHALLENGES],
+        indexes: &[
+            index(MFA, &[("org_id", 1)]),
+            index(MFA_CHALLENGES, &[("challenge_id", 1)]),
+            index(MFA_CHALLENGES, &[("org_id", 1)]),
+            index(MFA_CHALLENGES, &[("user_id", 1)]),
+            index(MFA_CHALLENGES, &[(TTL, 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            CLIENTS,
+            OAUTH_CLIENTS,
+            OAUTH_CLIENT_SECRETS,
+            AGENTS,
+            INITIAL_ACCESS_TOKENS,
+        ],
+        indexes: &[
+            index(CLIENTS, &[("org_id", 1)]),
+            index(OAUTH_CLIENTS, &[("org_id", 1)]),
+            index(OAUTH_CLIENTS, &[("source", 1), ("idle_since", 1)]),
+            index(AGENTS, &[("agent_id", 1)]),
+            index(AGENTS, &[("org_id", 1)]),
+            index(AGENTS, &[("sponsor_user_id", 1)]),
+            index(INITIAL_ACCESS_TOKENS, &[("token_id", 1)]),
+            index(INITIAL_ACCESS_TOKENS, &[("org_id", 1)]),
         ],
     },
 ];

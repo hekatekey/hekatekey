@@ -176,9 +176,15 @@ async fn work_that_fails_does_not_hold_up_the_rest() {
     let (ada, acme) = (user(&stores, "ada@example.com").await, org(&stores).await);
     let session = sign_in(&stores, ada, acme).await;
     let gate = Expr::new("SET session_epoch = :one").value(":one", 1);
-    let key = Key::meta(format!("USER#{ada}"));
-    table.update(key, gate, None).await.unwrap().unwrap();
-    left_over(&table, "from a newer version", None, None).await;
+    let user = Key::meta(format!("USER#{ada}"));
+    table.update(user, gate, None).await.unwrap().unwrap();
+    // First in line, and only one is taken at a time.
+    let key = Key::meta("WORK#newer");
+    let newer = Item::new(key.clone(), "work")
+        .with("wpk", "CASCADE")
+        .with("wsk", "00000000000000000000")
+        .with("job", "from a newer version");
+    table.put(newer, None).await.unwrap();
     left_over(&table, "revoke_user", None, Some(ada)).await;
 
     let stamped = || async {
@@ -186,15 +192,18 @@ async fn work_that_fails_does_not_hold_up_the_rest() {
         let item = item.unwrap().unwrap();
         item.opt_time("revoked_at").unwrap().is_some()
     };
+    let mut failures = 0;
     for _ in 0..50 {
-        let _ = work::finish_pending(&table, 10).await;
+        failures += usize::from(work::finish_pending(&table, 1).await.is_err());
         if stamped().await {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     assert!(stamped().await);
-    assert!(work::finish_pending(&table, 10).await.is_err());
+    // It failed, and is kept for later.
+    assert!(failures > 0);
+    assert!(table.get(key).await.unwrap().is_some());
     drop_table(table).await;
 }
 

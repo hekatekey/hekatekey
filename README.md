@@ -221,7 +221,7 @@ one (4.8 KB against 0.5 KB), which matters for cookies, headers
 
 ## Quickstart
 
-You need PostgreSQL and a recent stable Rust toolchain (or prebuilt release binaries from [GitHub Releases](https://github.com/hekatekey/hekatekey/releases)).
+You need PostgreSQL and a recent stable Rust toolchain (or prebuilt release binaries from [GitHub Releases](https://github.com/hekatekey/hekatekey/releases); Linux `x86_64` and `aarch64` archives require **glibc 2.34 or newer**, compatible with Amazon Linux 2023, RHEL 9, Debian 12, and Ubuntu 22.04+).
 
 ```sh
 # Install from crates.io (installs the `hekatekey` binary):

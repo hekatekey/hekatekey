@@ -18,10 +18,13 @@ use hekatekey_server::testing::scim::{bearer, send, signup, Resp, PASSWORD};
 use hekatekey_server::testing::{isolated_pool, spawn, App};
 use reqwest::Client;
 use serde_json::{json, Value};
+use sqlx::PgPool;
 
 const SECRET: &str = "web-secret-0123456789abcdef0123456789abcd";
 const REDIRECT: &str = "https://web.example.test/cb";
 const EMAIL: &str = "ada@example.test";
+const MCP: &str = "https://mcp.example.test/mcp";
+const DOCS: &str = "https://docs.example.test/api";
 
 macro_rules! setup {
     ($label:expr) => {
@@ -2244,17 +2247,14 @@ async fn offline_access_for_some_roles_is_theirs_alone() {
     db.cleanup().await;
 }
 
-/// A token exchanged from another has no role that one did not have, however
-/// wide the scope of the client it is issued to.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_exchange_never_adds_a_role() {
-    let (app, db, pool) = setup!("kc_mappers_exchange_roles");
-    let (owner, me) = signup(&app, "owner@example.com", "Acme").await;
+/// The realm `acme` with an owner of its own, and that owner, an operator too.
+async fn owned_acme<'a>(app: &'a App, pool: &PgPool) -> (Client, Api<'a>) {
+    let (owner, me) = signup(app, "owner@example.com", "Acme").await;
     let owner_id = me["user"]["userId"].as_str().unwrap().parse().unwrap();
     let admin = app.state.storage().admin.clone();
     admin.grant_platform_admin(owner_id).await.unwrap();
     let named = sqlx::query("UPDATE hekatekey_organizations SET slug = 'acme'");
-    named.execute(&pool).await.unwrap();
+    named.execute(pool).await.unwrap();
     let token = send(
         Client::new()
             .post(app.url("/realms/master/protocol/openid-connect/token"))
@@ -2266,10 +2266,64 @@ async fn an_exchange_never_adds_a_role() {
             ]),
     )
     .await;
-    let api = Api {
-        app: &app,
-        http: bearer(token.body["access_token"].as_str().unwrap()),
-    };
+    let http = bearer(token.body["access_token"].as_str().unwrap());
+    (owner, Api { app, http })
+}
+
+/// An agent of the realm `acme` that may act for its members.
+struct RealmAgent<'a> {
+    app: &'a App,
+    key: DpopKey,
+    id: String,
+    client: String,
+    issuer: String,
+    endpoint: String,
+}
+
+impl<'a> RealmAgent<'a> {
+    /// One for `resources`, or for the realm itself when there are none.
+    async fn create(app: &'a App, owner: &Client, resources: &[&str]) -> RealmAgent<'a> {
+        let key = DpopKey::generate();
+        let agent = json!({
+            "mayActFor": "members", "scopes": ["reports:read"], "resources": resources,
+        });
+        let agent = create_agent(app, owner, &key, agent).await;
+        let url = app.url("/realms/acme/.well-known/openid-configuration");
+        let discovered = send(Client::new().get(url)).await.body;
+        let text = |value: &Value| value.as_str().unwrap().to_string();
+        RealmAgent {
+            app,
+            key,
+            id: text(&agent["agentId"]),
+            client: text(&agent["clientId"]),
+            issuer: text(&discovered["issuer"]),
+            endpoint: text(&discovered["token_endpoint"]),
+        }
+    }
+
+    /// Exchange `subject` for a token to act with, for `audience`.
+    async fn act_with(&self, subject: &str, audience: &str) -> Resp {
+        let assertion = self.key.assertion(&self.client, &self.issuer);
+        let form = [
+            ("grant_type", TOKEN_EXCHANGE),
+            ("subject_token", subject),
+            ("subject_token_type", ACCESS_TOKEN_TYPE),
+            ("audience", audience),
+            ("client_assertion_type", JWT_BEARER),
+            ("client_assertion", assertion.as_str()),
+        ];
+        let url = self.app.url("/realms/acme/protocol/openid-connect/token");
+        let proof = self.key.proof("POST", &self.endpoint, None, None);
+        send(Client::new().post(url).header("DPoP", proof).form(&form)).await
+    }
+}
+
+/// A token exchanged from another has no role that one did not have, however
+/// wide the scope of the client it is issued to.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exchange_never_adds_a_role() {
+    let (app, db, pool) = setup!("kc_mappers_exchange_roles");
+    let (owner, api) = owned_acme(&app, &pool).await;
     let user = ada(&api, json!({})).await;
     api.create("/roles", json!({ "name": "auditor" })).await;
     let auditor = api.get("/roles/auditor").await;
@@ -2285,48 +2339,16 @@ async fn an_exchange_never_adds_a_role() {
             }),
         )
         .await;
-
-    let key = DpopKey::generate();
-    let agent = create_agent(
-        &app,
-        &owner,
-        &key,
-        json!({ "mayActFor": "members", "scopes": ["reports:read"] }),
-    )
-    .await;
-    let agent = agent["clientId"].as_str().unwrap();
-    let url = app.url("/realms/acme/protocol/openid-connect/token");
-    let discovered =
-        send(Client::new().get(app.url("/realms/acme/.well-known/openid-configuration")));
-    let discovered = discovered.await.body;
-    let issuer = discovered["issuer"].as_str().unwrap();
-    let endpoint = discovered["token_endpoint"].as_str().unwrap();
-    let delegate = |subject: String| {
-        let (key, url) = (&key, &url);
-        async move {
-            let assertion = key.assertion(agent, issuer);
-            let request = Client::new()
-                .post(url)
-                .header("DPoP", key.proof("POST", endpoint, None, None))
-                .form(&[
-                    ("grant_type", TOKEN_EXCHANGE),
-                    ("subject_token", subject.as_str()),
-                    ("subject_token_type", ACCESS_TOKEN_TYPE),
-                    ("audience", issuer),
-                    ("client_assertion_type", JWT_BEARER),
-                    ("client_assertion", assertion.as_str()),
-                ]);
-            let answer = send(request).await;
-            assert_eq!(answer.status, 200, "{}", answer.text);
-            answer.body["access_token"].as_str().unwrap().to_string()
-        }
-    };
+    let agent = RealmAgent::create(&app, &owner, &[]).await;
     for (client, roles) in [("wide", true), ("narrow", false)] {
         let seen = sign_in(&app, client, "openid").await;
         assert_eq!(seen.access.get("role").is_some(), roles, "{}", seen.access);
-        let raw = delegate(seen.raw["access_token"].as_str().unwrap().into()).await;
-        let claims = verify_with_jwks(&app, &raw).await;
-        let answer = introspect(&app, "wide", &raw).await;
+        let subject = seen.raw["access_token"].as_str().unwrap();
+        let answer = agent.act_with(subject, &agent.issuer).await;
+        assert_eq!(answer.status, 200, "{}", answer.text);
+        let raw = answer.body["access_token"].as_str().unwrap();
+        let claims = verify_with_jwks(&app, raw).await;
+        let answer = introspect(&app, "wide", raw).await;
         assert_eq!(claims["exchanged"], true);
         assert_eq!(claims.get("role").is_some(), roles, "{claims}");
         for seen in [&claims, &answer] {
@@ -2364,5 +2386,110 @@ async fn an_exchange_never_adds_a_role() {
         held.contains(&"boss") && held.contains(&"auditor"),
         "{held:?}"
     );
+    db.cleanup().await;
+}
+
+/// A token handed to an agent, and the one the agent gets for it, are for no
+/// audience and say no role that the user's token did not, whatever the
+/// client's mappers and scope mappings say by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_off_gains_nothing_from_mappers_or_scope_mappings() {
+    let Some((pool, db)) = isolated_pool("kc_mappers_hand_off").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let mut settings = settings();
+    settings["tokens"] = json!({ "resources": [MCP, DOCS] });
+    let app = spawn(&pool, settings).await;
+    let (owner, api) = owned_acme(&app, &pool).await;
+    let user = ada(&api, json!({})).await;
+    api.create("/roles", json!({ "name": "auditor" })).await;
+    let auditor = json!([api.get("/roles/auditor").await]);
+    let to_user = format!("/users/{user}/role-mappings/realm");
+    assert_eq!(api.post(&to_user, auditor.clone()).await.status, 204);
+    let exchanges = json!({
+        "fullScopeAllowed": false,
+        "attributes": { "standard.token.exchange.enabled": "true" }
+    });
+    let web = api.web("web", exchanges).await;
+    let agent = RealmAgent::create(&app, &owner, &[]).await;
+    // It may use either resource: what stops it below is the token.
+    let of_resources = RealmAgent::create(&app, &owner, &[MCP, DOCS]).await;
+    let exchange = |subject: String, more: (&'static str, String)| {
+        let app = &app;
+        async move {
+            let form = [
+                ("grant_type", TOKEN_EXCHANGE),
+                ("subject_token", subject.as_str()),
+                ("subject_token_type", ACCESS_TOKEN_TYPE),
+                (more.0, more.1.as_str()),
+            ];
+            let answer = token_request(app, "web", &form).await;
+            assert_eq!(answer.status, 200, "{}: {}", more.0, answer.text);
+            answer.body["access_token"].as_str().unwrap().to_string()
+        }
+    };
+    let seen = sign_in(&app, "web", "openid").await;
+    assert!(seen.access.get("realm_access").is_none(), "{}", seen.access);
+    let whole = seen.raw["access_token"].as_str().unwrap().to_string();
+    let for_mcp = exchange(whole.clone(), ("resource", MCP.to_string())).await;
+
+    // From now on the client's tokens say more.
+    let mapped = format!("/clients/{web}/scope-mappings/realm");
+    assert_eq!(api.post(&mapped, auditor).await.status, 204);
+    let mappers = format!("/clients/{web}/protocol-mappers/add-models");
+    let audience = |audience: &str| {
+        mapper(
+            audience,
+            "oidc-audience-mapper",
+            json!({ "included.custom.audience": audience, "access.token.claim": "true" }),
+        )
+    };
+    let more = json!([
+        audience(DOCS),
+        audience(&agent.endpoint),
+        mapper(
+            "boss",
+            "oidc-hardcoded-role-mapper",
+            json!({ "role": "boss" })
+        ),
+    ]);
+    let added = api.post(&mappers, more).await;
+    assert_eq!(added.status, 204, "{}", added.text);
+    let now = sign_in(&app, "web", "openid").await.access;
+    let held = strings(&now["realm_access"]["roles"]);
+    assert!(held.contains(&"boss") && held.contains(&"auditor"), "{now}");
+    let audiences = strings(&now["aud"]);
+    assert!(audiences.contains(&DOCS), "{now}");
+
+    let no_role = |claims: &Value| {
+        assert!(claims.get("realm_access").is_none(), "{claims}");
+        assert!(claims.get("role").is_none(), "{claims}");
+    };
+    let realm = agent.issuer.as_str();
+    for (subject, agent, audience) in [(whole, &agent, realm), (for_mcp, &of_resources, MCP)] {
+        let handed = exchange(subject, ("requested_actor", agent.id.clone())).await;
+        let claims = verify_with_jwks(&app, &handed).await;
+        assert_eq!(claims["aud"], json!([agent.endpoint]), "{claims}");
+        assert_eq!(claims["may_act"]["sub"], agent.id);
+        no_role(&claims);
+
+        let answer = agent.act_with(&handed, audience).await;
+        assert_eq!(answer.status, 200, "{}", answer.text);
+        let raw = answer.body["access_token"].as_str().unwrap();
+        let claims = verify_with_jwks(&app, raw).await;
+        assert_eq!(claims["act"]["sub"], agent.id);
+        let audiences = strings(&claims["aud"]);
+        assert!(audiences.contains(&audience), "{claims}");
+        for other in [DOCS, MCP, realm, agent.endpoint.as_str()] {
+            let same = other == audience;
+            assert_eq!(audiences.contains(&other), same, "{other}: {claims}");
+        }
+        no_role(&claims);
+
+        let answer = agent.act_with(&handed, DOCS).await;
+        assert_eq!(answer.status, 400, "{}", answer.text);
+        assert_eq!(answer.body["error"], "invalid_target");
+    }
     db.cleanup().await;
 }

@@ -150,10 +150,11 @@ fn string_claim(claims: &Map<String, Value>, name: &'static str) -> Option<Strin
     claims.get(name).and_then(Value::as_str).map(str::to_string)
 }
 
-fn int_claim(claims: &Map<String, Value>, name: &str) -> Option<i64> {
-    claims
-        .get(name)
-        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+pub(crate) fn int_claim(claims: &Map<String, Value>, name: &str) -> Option<i64> {
+    claims.get(name).and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+    })
 }
 
 impl AccessToken {
@@ -273,15 +274,21 @@ pub fn verify_jwt(
     if token.exp <= now - leeway {
         return Err(TokenError::Expired);
     }
-    for name in ["nbf", "iat"] {
-        if int_claim(&token.claims, name).is_some_and(|t| t > now + leeway) {
+    let iat = int_claim(&token.claims, "iat").ok_or(TokenError::MissingClaim("iat"))?;
+    if iat > now + leeway {
+        return Err(TokenError::NotYetValid);
+    }
+    if token.claims.contains_key("nbf") {
+        let nbf = int_claim(&token.claims, "nbf").ok_or(TokenError::Malformed)?;
+        if nbf > now + leeway {
             return Err(TokenError::NotYetValid);
         }
     }
-    for name in ["iat", "jti", "client_id"] {
-        if !token.claims.contains_key(name) {
-            return Err(TokenError::MissingClaim(name));
-        }
+    if !token.jti.as_deref().is_some_and(|s| !s.is_empty()) {
+        return Err(TokenError::MissingClaim("jti"));
+    }
+    if !token.client_id.as_deref().is_some_and(|s| !s.is_empty()) {
+        return Err(TokenError::MissingClaim("client_id"));
     }
     Ok(token)
 }
@@ -406,6 +413,46 @@ mod tests {
         assert_eq!(
             verify_jwt(&sign(&key, &c), &jwks, &validation(), NOW),
             Err(TokenError::MissingClaim("jti"))
+        );
+    }
+
+    #[test]
+    fn required_and_time_claims_must_have_their_specified_types() {
+        let (key, jwks) = setup();
+
+        let mut c = claims();
+        c["jti"] = json!(null);
+        assert_eq!(
+            verify_jwt(&sign(&key, &c), &jwks, &validation(), NOW),
+            Err(TokenError::MissingClaim("jti"))
+        );
+
+        let mut c = claims();
+        c["jti"] = json!("");
+        assert_eq!(
+            verify_jwt(&sign(&key, &c), &jwks, &validation(), NOW),
+            Err(TokenError::MissingClaim("jti"))
+        );
+
+        let mut c = claims();
+        c["client_id"] = json!(42);
+        assert_eq!(
+            verify_jwt(&sign(&key, &c), &jwks, &validation(), NOW),
+            Err(TokenError::MissingClaim("client_id"))
+        );
+
+        let mut c = claims();
+        c["iat"] = json!("not-a-number");
+        assert_eq!(
+            verify_jwt(&sign(&key, &c), &jwks, &validation(), NOW),
+            Err(TokenError::MissingClaim("iat"))
+        );
+
+        let mut c = claims();
+        c["nbf"] = json!("9999999999");
+        assert_eq!(
+            verify_jwt(&sign(&key, &c), &jwks, &validation(), NOW),
+            Err(TokenError::Malformed)
         );
     }
 }

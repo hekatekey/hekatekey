@@ -44,25 +44,30 @@ async fn serve_http(
     .map_err(|e| format!("serving: {e}"))
 }
 
-/// Broadcast shutdown signal triggered by SIGINT / SIGTERM.
+/// Broadcast shutdown signal triggered by SIGINT / SIGTERM, recording when the
+/// signal fired so the post-listener worker drain stays within one shared budget.
 #[derive(Clone)]
-struct Shutdown(watch::Receiver<bool>);
+struct Shutdown(watch::Receiver<Option<tokio::time::Instant>>);
 
 impl Shutdown {
     fn on_signal() -> Self {
-        let (tx, rx) = watch::channel(false);
+        let (tx, rx) = watch::channel(None);
         tokio::spawn(async move {
             shutdown_signal().await;
-            let _ = tx.send(true);
+            let _ = tx.send(Some(tokio::time::Instant::now()));
         });
         Self(rx)
     }
 
     async fn wait(&mut self) {
-        if *self.0.borrow() {
+        if self.0.borrow().is_some() {
             return;
         }
         let _ = self.0.changed().await;
+    }
+
+    fn triggered_at(&self) -> Option<tokio::time::Instant> {
+        *self.0.borrow()
     }
 }
 

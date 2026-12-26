@@ -1098,12 +1098,17 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: saml_store::PROVIDER_MIGRATIONS,
     },
     Migration {
-        version: "0026_keycloak_protocol_mappers",
+        version: "0026_memberships",
+        description: "Group memberships and provider links that end with the membership",
+        sql: crate::memberships::MIGRATIONS,
+    },
+    Migration {
+        version: "0028_keycloak_protocol_mappers",
         description: "Keycloak protocol mappers of client scopes and clients",
         sql: crate::keycloak_mapper_store::MIGRATIONS,
     },
     Migration {
-        version: "0027_keycloak_scope_mappings",
+        version: "0029_keycloak_scope_mappings",
         description: "Keycloak role scope mappings of client scopes and clients",
         sql: crate::keycloak_scope_mapping_store::MIGRATIONS,
     },
