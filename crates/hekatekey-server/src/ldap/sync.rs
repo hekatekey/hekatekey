@@ -79,12 +79,27 @@ struct Worker {
 }
 
 pub(crate) fn spawn(state: HekatekeyState) -> tokio::task::JoinHandle<()> {
+    spawn_with_shutdown(state, std::future::pending())
+}
+
+pub(crate) fn spawn_with_shutdown<F>(
+    state: HekatekeyState,
+    shutdown: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     tokio::spawn(async move {
+        tokio::pin!(shutdown);
         let mut worker = Worker::default();
         let mut ticks = tokio::time::interval_at(Instant::now() + TICK, TICK);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                _ = &mut shutdown => {
+                    tracing::info!("directory sync worker shutting down");
+                    break;
+                }
                 _ = ticks.tick() => {
                     if let Err(error) = worker.start_due(&state).await {
                         tracing::error!(%error, "looking for directories to synchronize failed");
@@ -94,6 +109,9 @@ pub(crate) fn spawn(state: HekatekeyState) -> tokio::task::JoinHandle<()> {
                     worker.ended(ended);
                 }
             }
+        }
+        while let Some(ended) = worker.tasks.join_next_with_id().await {
+            worker.ended(ended);
         }
     })
 }

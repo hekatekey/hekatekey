@@ -35,12 +35,27 @@ pub async fn run_once(state: &HekatekeyState) -> Result<Vec<SigningKey>, Error> 
 
 /// Run passes forever. Returns the task.
 pub fn spawn(state: HekatekeyState) -> tokio::task::JoinHandle<()> {
+    spawn_with_shutdown(state, std::future::pending())
+}
+
+/// Activate pending signing keys on schedule until `shutdown` resolves.
+pub fn spawn_with_shutdown<F>(state: HekatekeyState, shutdown: F) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     tokio::spawn(async move {
+        tokio::pin!(shutdown);
         loop {
             if let Err(e) = run_once(&state).await {
                 tracing::error!(error = %e, "activating the next signing keys failed");
             }
-            tokio::time::sleep(TICK).await;
+            tokio::select! {
+                _ = &mut shutdown => {
+                    tracing::info!("signing key rotation worker shutting down");
+                    break;
+                }
+                _ = tokio::time::sleep(TICK) => {}
+            }
         }
     })
 }

@@ -23,6 +23,10 @@ use crate::config::{database_url, read_secret_file, relative_to_config, ConfigFi
 /// Interval between background TTL garbage-collection passes.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
+/// Upper bound on startup jitter added before the periodic prune schedule so
+/// replicas booted together do not contend on the same prune window.
+const PRUNE_JITTER_MAX: Duration = Duration::from_secs(60);
+
 pub async fn serve(
     args: ServeArgs,
     config_path: Option<PathBuf>,
@@ -127,21 +131,25 @@ pub async fn serve(
         ),
     }
 
+    let listener = bind(args.bind).await?;
     let shutdown = Shutdown::on_signal();
+    let shutdown_signal = || {
+        let mut s = shutdown.clone();
+        async move {
+            s.wait().await;
+        }
+    };
 
     // Delivers Shared Signals events (a no-op pass while the transmitter is off).
-    let _ssf_worker = state.spawn_ssf_worker();
+    let ssf_worker = state.spawn_ssf_worker_with_shutdown(shutdown_signal());
     // Sends back-channel logouts for sessions that ended, however they ended.
-    let _logout_worker = state.spawn_logout_worker();
+    let logout_worker = state.spawn_logout_worker_with_shutdown(shutdown_signal());
     // Switches to the next signing keys once they have been published long enough.
-    let _signing_key_worker = state.spawn_signing_key_worker();
+    let signing_key_worker = state.spawn_signing_key_worker_with_shutdown(shutdown_signal());
     // Keeps the members who come from LDAP directories up to date.
-    let _directory_worker = state.spawn_directory_worker();
+    let directory_worker = state.spawn_directory_worker_with_shutdown(shutdown_signal());
     // Delivers queued CIBA ping/push callbacks with durable retries.
-    let mut ciba_shutdown = shutdown.clone();
-    let ciba_worker = state.spawn_ciba_worker_with_shutdown(async move {
-        ciba_shutdown.wait().await;
-    });
+    let ciba_worker = state.spawn_ciba_worker_with_shutdown(shutdown_signal());
     // Periodically prunes expired ephemeral rows; exits cleanly on shutdown.
     let prune_worker = spawn_prune_worker(state.clone(), shutdown.clone());
 
@@ -151,7 +159,6 @@ pub async fn serve(
     ));
     let app = hekatekey_server::router(state).merge(health);
 
-    let listener = bind(args.bind).await?;
     tracing::info!(
         address = %args.bind,
         tls = tls.is_some(),
@@ -164,21 +171,47 @@ pub async fn serve(
         "hekatekey listening"
     );
     let serve_result = listen(listener, app, tls, shutdown).await;
+    let workers = [
+        ssf_worker,
+        logout_worker,
+        signing_key_worker,
+        directory_worker,
+        ciba_worker,
+        prune_worker,
+    ];
     if serve_result.is_err() {
-        prune_worker.abort();
-        ciba_worker.abort();
+        for worker in &workers {
+            worker.abort();
+        }
     }
-    let _ = prune_worker.await;
-    let _ = ciba_worker.await;
+    for worker in workers {
+        let _ = worker.await;
+    }
     serve_result?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn prune_startup_jitter() -> Duration {
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    let sample = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    Duration::from_millis(sample % PRUNE_JITTER_MAX.as_millis() as u64)
 }
 
 fn spawn_prune_worker(
     state: HekatekeyState,
     mut shutdown: Shutdown,
 ) -> tokio::task::JoinHandle<()> {
+    let jitter = prune_startup_jitter();
     tokio::spawn(async move {
+        tokio::select! {
+            _ = shutdown.wait() => {
+                tracing::info!("storage prune worker shutting down");
+                return;
+            }
+            _ = tokio::time::sleep(jitter) => {}
+        }
         let mut interval = tokio::time::interval(PRUNE_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Skip the immediate startup tick so boot does not contend with
@@ -244,5 +277,23 @@ async fn readyz(State(state): State<HekatekeyState>) -> StatusCode {
             tracing::warn!(error = %e, "readiness check failed");
             StatusCode::SERVICE_UNAVAILABLE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_startup_jitter_stays_within_bounds() {
+        let mut saw_nonzero = false;
+        for _ in 0..64 {
+            let jitter = prune_startup_jitter();
+            assert!(jitter < PRUNE_JITTER_MAX, "{jitter:?}");
+            if !jitter.is_zero() {
+                saw_nonzero = true;
+            }
+        }
+        assert!(saw_nonzero);
     }
 }
