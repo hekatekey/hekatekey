@@ -311,11 +311,24 @@ revive revoked sessions.
 
 The sign-ins in progress of a user are ended by a time, `sign_ins_since` on the
 user, the membership, the activity item or the organization, because there is
-nothing of theirs to walk. The database has no clock to give, so here the
-instances' clocks have to agree (NTP): a sign-in begun less than their
-difference before the event may still be finished. A replaced password does not
-depend on it: a sign-in, a second factor challenge and a reset link each keep
-the date of the password they saw, which has to be the same at the end.
+nothing of theirs to walk. The write is conditional on the time it read, and
+the new time is later than that one whatever the instance's clock says: a mark
+never goes back, and of two events at once each is told of the other.
+
+The database has no clock to give, so the time a sign-in began and the time of
+an event may come from two instances, and their clocks have to agree (NTP).
+What a difference between them can still do:
+
+- A sign-in that began, by a clock that is ahead, less than the difference
+  before an event of an instance that is behind can still be finished. That is
+  the difference in clocks and no more, normally milliseconds.
+- A sign-in that begins after an event of an instance that is ahead may be
+  refused once, and works when it begins again after the difference.
+
+A replaced password does not depend on it: a sign-in, a second factor challenge
+and a reset link each keep the date of the password they saw, which has to be
+the same at the end. PostgreSQL gives one clock for all, and there too a mark
+never goes back if that clock does.
 
 After the gate, the same call walks the pointers and stamps `revoked_at` on
 each item. This gives the count the trait returns, and queues back-channel

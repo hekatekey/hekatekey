@@ -73,6 +73,7 @@ impl MfaChallenge {
         Proof {
             began_at: self.began_at,
             password: Some(PasswordSeen(self.password_set_at)),
+            own_event: None,
         }
     }
 }

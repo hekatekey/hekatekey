@@ -190,12 +190,14 @@ impl MfaStore for DynamoMfaStore {
             tx.delete(&self.table, mfa_key(user_id), None);
             tx.delete(&self.table, codes_key(user_id), None);
             let key = user_key(user_id);
-            let (user, _) = end_sign_ins(&self.table, &mut tx, user_id, key, keep).await?;
+            let ended = end_sign_ins(&self.table, &mut tx, user_id, key, keep).await?;
+            if ended.is_none() {
+                // Nobody has a factor without an account.
+                return Ok(());
+            }
             match self.table.commit(tx).await {
                 Ok(()) => return Ok(()),
-                // Nobody has a factor without an account.
-                Err(e) if e.failed_at(user) => return Ok(()),
-                // The session to keep changed meanwhile.
+                // Another event was first, or the session to keep changed.
                 Err(TxError::Condition(_)) => backoff(attempt).await,
                 Err(e) => return Err(e.unexpected("disable TOTP")),
             }
@@ -235,7 +237,7 @@ impl MfaStore for DynamoMfaStore {
             match self.table.commit(tx).await {
                 Ok(()) => return Ok(codes),
                 Err(e) if e.failed_at(active) => return Err(inactive()),
-                // The session to keep changed meanwhile.
+                // Another event was first, or the session to keep changed.
                 Err(TxError::Condition(_)) => backoff(attempt).await,
                 Err(e) => return Err(e.unexpected("generate backup codes")),
             }

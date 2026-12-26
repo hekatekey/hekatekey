@@ -142,6 +142,7 @@ pub fn started<'a>(
         proof: Proof {
             began_at: after_all(),
             password: None,
+            own_event: None,
         },
     }
 }
@@ -182,6 +183,7 @@ macro_rules! identity_contract {
             administration::sign_ins_in_progress_end_where_the_event_was,
             administration::no_session_starts_from_a_sign_in_that_ended,
             administration::the_session_its_user_acts_in_goes_on_proving_who_they_are,
+            administration::an_event_of_its_own_hides_no_other,
             administration::an_event_and_a_session_at_once_leave_none_open,
             administration::a_former_member_starts_over,
             administration::tokens_are_refused_by_age,

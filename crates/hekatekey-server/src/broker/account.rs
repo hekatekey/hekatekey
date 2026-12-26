@@ -295,6 +295,8 @@ pub(crate) async fn authenticate(
     signed_in: SignedIn,
     evidence: Evidence,
 ) -> Result<(), ApiError> {
+    // Whoever was signed in in it before: nothing of theirs is left.
+    interaction.state.forget_sign_in();
     interaction.state.authenticated = Some(Authenticated {
         user_id,
         auth_time: signed_in.auth_time,
@@ -304,6 +306,5 @@ pub(crate) async fn authenticate(
     });
     interaction.state.organization_id = Some(org_id);
     interaction.state.session_id = Some(session_id);
-    interaction.state.pending_second_factor = None;
     interaction::save(state, interaction).await
 }

@@ -4,6 +4,7 @@
 use std::str::FromStr;
 
 use hekatekey_identity::storage::Storage;
+use hekatekey_storage_contract::administration;
 use hekatekey_storage_contract::configuration::ConfigurationStores;
 use hekatekey_storage_contract::saml::SamlStores;
 use hekatekey_storage_contract::{DirectoryStores, MemberNameStores, Stores};
@@ -150,5 +151,29 @@ async fn the_directory_migration_runs_again() {
         assert_eq!(left, 1);
     }
     pool.close().await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn events_are_in_order_whatever_the_clock_says() {
+    let Some((pool, db)) = scratch_pool().await else {
+        return;
+    };
+    let storage = hekatekey_postgres::storage(pool.clone());
+    let ahead = async |user: Uuid, org: Uuid, at: chrono::DateTime<chrono::Utc>| {
+        for table in ["users", "memberships", "organizations"] {
+            let key = if table == "organizations" {
+                "org_id"
+            } else {
+                "user_id"
+            };
+            let set = format!("UPDATE hekatekey_{table} SET sign_ins_since = $2 WHERE {key} = $1");
+            let set = sqlx::query(&set).bind(if key == "org_id" { org } else { user });
+            let set = set.bind(at).execute(&pool).await.unwrap();
+            assert_eq!(set.rows_affected(), 1, "{table}");
+        }
+    };
+    let stores = Stores::from(storage);
+    administration::events_are_in_order_whatever_the_clock_says(&stores, ahead).await;
     db.cleanup().await;
 }

@@ -1,8 +1,9 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::{
-    AccessState, MemberQuery, MemberRecord, SessionAdminStore, UserAdminStore, MAX_MEMBER_PAGE,
+    first_after, AccessState, MemberQuery, MemberRecord, SessionAdminStore, UserAdminStore,
+    MAX_MEMBER_PAGE,
 };
 use hekatekey_identity::org_store::Membership;
 use hekatekey_identity::role::{MemberStatus, Role};
@@ -11,13 +12,15 @@ use hekatekey_identity::storage::AdminStorage;
 use uuid::Uuid;
 
 use super::org::{membership_from, user_from};
-use super::session::{list_active, revoke_all, Scope};
+use super::session::{list_active, next_event, revoke_all, same_mark, Scope};
 use super::{
-    activity_key, get_array, live, member_key, now, org_key, org_pk, query_org, user_key, user_pk,
+    activity_key, get_array, live, lost_race, member_key, now, org_key, org_pk, query_org,
+    user_key, user_pk, MAX_RACES,
 };
 use crate::item::Item;
 use crate::key::Key;
-use crate::tx::{Expr, Tx};
+use crate::table::Table;
+use crate::tx::{backoff, Expr, Tx};
 
 store! {
     /// User and session administration.
@@ -50,23 +53,36 @@ fn add_activity(record: &mut MemberRecord, activity: Option<&Item>) -> Result<()
     Ok(())
 }
 
-/// `now`, or just after `since` where another server's clock is ahead: a
-/// sign-in that begins here has not ended already.
-pub(super) fn after(now: DateTime<Utc>, since: Option<DateTime<Utc>>) -> DateTime<Utc> {
-    since.map_or(now, |since| now.max(since + Duration::microseconds(1)))
-}
-
 /// Set a block's time, keeping the first one, and end the sign-ins in
-/// progress; or remove it.
-fn block(attribute: &str, blocked: bool) -> Expr {
-    if blocked {
-        Expr::new(format!(
+/// progress; or remove it. `None` if there is no such item.
+async fn block(
+    table: &Table,
+    key: Key,
+    attribute: &str,
+    blocked: bool,
+) -> Result<Option<()>, Error> {
+    if !blocked {
+        let removed = Expr::new(format!("REMOVE {attribute}"));
+        let updated = table.update(key, removed, Some(Expr::live())).await?;
+        return Ok(updated.map(|_| ()));
+    }
+    for attempt in 0..MAX_RACES {
+        let Some(item) = live(table.get(key.clone()).await?)? else {
+            return Ok(None);
+        };
+        let (at, _) = next_event(Some(&item))?;
+        let set = Expr::new(format!(
             "SET {attribute} = if_not_exists({attribute}, :now), sign_ins_since = :now"
         ))
-        .value(":now", now())
-    } else {
-        Expr::new(format!("REMOVE {attribute}"))
+        .value(":now", at);
+        let same = same_mark(Some(&item))?.and(&Expr::live().text);
+        if table.update(key.clone(), set, Some(same)).await?.is_some() {
+            return Ok(Some(()));
+        }
+        // Another event was first.
+        backoff(attempt).await;
     }
+    Err(lost_race("suspension"))
 }
 
 /// A membership and what [`UserAdminStore::access_state`] says of it, of the
@@ -81,16 +97,18 @@ pub(super) fn standing(
         Some(item) => item.opt_time(name),
         None => Ok(None),
     };
-    let since = [&member, &user, &org, &activity].map(|item| time(item, "sign_ins_since"));
-    let since = since.into_iter().collect::<Result<Vec<_>, _>>()?;
-    let sign_ins_since = since.into_iter().flatten().max();
+    let account_sign_ins_since = time(&user, "sign_ins_since")?;
+    let here = [&member, &org, &activity].map(|item| time(item, "sign_ins_since"));
+    let here = here.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let sign_ins_since = here.into_iter().flatten().max();
     let state = AccessState {
         user_disabled_at: time(&user, "disabled_at")?,
         membership_suspended_at: time(&member, "suspended_at")?,
         organization_suspended_at: time(&org, "suspended_at")?,
         tokens_not_before: time(&org, "tokens_not_before")?,
+        account_sign_ins_since,
         sign_ins_since,
-        read_at: after(now(), sign_ins_since),
+        read_at: first_after(now(), account_sign_ins_since.max(sign_ins_since)),
     };
     Ok((member.as_ref().map(membership_from).transpose()?, state))
 }
@@ -176,11 +194,8 @@ impl UserAdminStore for DynamoAdminStore {
         suspended: bool,
     ) -> Result<(), Error> {
         let key = member_key(org_id, user_id);
-        let update = block("suspended_at", suspended);
-        self.table
-            .update(key, update, Some(Expr::exists()))
+        block(&self.table, key, "suspended_at", suspended)
             .await?
-            .map(|_| ())
             .ok_or_else(|| Error::not_found("Membership", user_id.to_string()))
     }
 
@@ -204,20 +219,16 @@ impl UserAdminStore for DynamoAdminStore {
     }
 
     async fn set_user_disabled(&self, user_id: Uuid, disabled: bool) -> Result<(), Error> {
-        let update = block("disabled_at", disabled);
-        self.table
-            .update(user_key(user_id), update, Some(Expr::exists()))
+        let key = user_key(user_id);
+        block(&self.table, key, "disabled_at", disabled)
             .await?
-            .map(|_| ())
             .ok_or_else(|| Error::not_found("User", user_id.to_string()))
     }
 
     async fn set_organization_suspended(&self, org_id: Uuid, suspended: bool) -> Result<(), Error> {
-        let update = block("suspended_at", suspended);
-        self.table
-            .update(org_key(org_id), update, Some(Expr::live()))
+        let key = org_key(org_id);
+        block(&self.table, key, "suspended_at", suspended)
             .await?
-            .map(|_| ())
             .ok_or_else(|| Error::not_found("Organization", org_id.to_string()))
     }
 
@@ -251,7 +262,7 @@ impl UserAdminStore for DynamoAdminStore {
                 organization_suspended_at: org.opt_time("suspended_at")?,
                 tokens_not_before: org.opt_time("tokens_not_before")?,
                 sign_ins_since: org.opt_time("sign_ins_since")?,
-                read_at: after(now(), org.opt_time("sign_ins_since")?),
+                read_at: first_after(now(), org.opt_time("sign_ins_since")?),
                 ..AccessState::default()
             },
             None => AccessState {

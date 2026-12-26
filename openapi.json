@@ -5708,7 +5708,7 @@
             }
           },
           "403": {
-            "description": "Signed in as a different email, or the existing account is disabled",
+            "description": "Signed in as a different email, or the existing account is disabled; with `invitation_sign_in_again` the sign-in has ended: the invitation is still valid, and is accepted after another one",
             "content": {
               "application/json": {
                 "schema": {
