@@ -290,7 +290,10 @@ pub fn fixture_context(page: Page) -> Value {
     });
     let extra = match page {
         Page::Login => {
-            json!({"form": {"email": "ada@fixture.example", "error": "Wrong email or password."}})
+            json!({
+                "form": {"email": "ada@fixture.example", "error": "Wrong username or password."},
+                "sign_in_with": "username_or_email",
+            })
         }
         Page::Mfa => json!({"form": {"error": null}}),
         Page::Organization => json!({
@@ -301,7 +304,7 @@ pub fn fixture_context(page: Page) -> Value {
             ],
         }),
         Page::Consent => json!({
-            "user": {"email": "ada@fixture.example", "name": "Ada"},
+            "user": {"email": "ada@fixture.example", "account": "ada@fixture.example", "name": "Ada"},
             "organization": {"name": "Fixture One"},
             "scopes": [
                 {"name": "openid", "description": "Confirm your identity"},
@@ -316,7 +319,7 @@ pub fn fixture_context(page: Page) -> Value {
             "confirm": true,
         }),
         Page::Approve => json!({
-            "user": {"email": "ada@fixture.example"},
+            "user": {"email": "ada@fixture.example", "account": "ada@fixture.example"},
             "organization": {"name": "Fixture One"},
             "agent": {"name": "Fixture Agent", "description": "pays suppliers"},
             "binding_message": FIXTURE_BINDING_MESSAGE,
@@ -335,7 +338,7 @@ pub fn fixture_context(page: Page) -> Value {
             json!({"form_post": {"action": "https://app.fixture.example/cb", "fields": [], "nonce": "n"}})
         }
         Page::Logout => json!({
-            "user": {"email": "ada@fixture.example"},
+            "user": {"email": "ada@fixture.example", "account": "ada@fixture.example"},
             "problem": "The application's sign-out request could not be verified.",
         }),
         Page::LoggedOut => json!({"cancelled": false, "problem": null}),

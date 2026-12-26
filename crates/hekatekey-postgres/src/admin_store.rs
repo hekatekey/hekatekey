@@ -86,9 +86,11 @@ fn db_err(e: sqlx::Error) -> Error {
 const MEMBER_RECORD_SELECT: &str = "\
     SELECT m.org_id, m.user_id, m.role, m.status, m.invited_at, m.joined_at, m.suspended_at, \
            u.email, u.display_name, u.created_at AS user_created_at, u.disabled_at, \
+           coalesce(n.user_name, u.email) AS user_name, \
            s.last_sign_in_at, s.last_seen_at \
     FROM hekatekey_memberships m \
     JOIN hekatekey_users u ON u.user_id = m.user_id \
+    LEFT JOIN hekatekey_scim_users n ON n.org_id = m.org_id AND n.user_id = m.user_id \
     LEFT JOIN LATERAL ( \
         SELECT max(created_at) AS last_sign_in_at, max(last_seen_at) AS last_seen_at \
         FROM hekatekey_sessions \
@@ -102,6 +104,7 @@ const MEMBER_FILTER: &str = "\
     WHERE m.org_id = $1 \
       AND ($2::text IS NULL \
            OR strpos(lower(u.email), lower($2)) > 0 \
+           OR strpos(lower(n.user_name), lower($2)) > 0 \
            OR strpos(lower(coalesce(u.display_name, '')), lower($2)) > 0) \
       AND ($3::text IS NULL OR m.status = $3) \
       AND ($4::bool IS NULL OR (m.suspended_at IS NOT NULL) = $4)";
@@ -114,6 +117,7 @@ fn member_record_from_row(row: &sqlx::postgres::PgRow) -> Result<MemberRecord, E
             display_name: row.try_get("display_name").map_err(db_err)?,
             created_at: row.try_get("user_created_at").map_err(db_err)?,
         },
+        user_name: row.try_get("user_name").map_err(db_err)?,
         membership: membership_from_row(row)?,
         suspended_at: row.try_get("suspended_at").map_err(db_err)?,
         disabled_at: row.try_get("disabled_at").map_err(db_err)?,
@@ -159,7 +163,9 @@ impl UserAdminStore for PgAdminStore {
         let total: i64 = sqlx::query(&format!(
             "SELECT COUNT(*) AS total \
              FROM hekatekey_memberships m \
-             JOIN hekatekey_users u ON u.user_id = m.user_id {MEMBER_FILTER}"
+             JOIN hekatekey_users u ON u.user_id = m.user_id \
+             LEFT JOIN hekatekey_scim_users n ON n.org_id = m.org_id AND n.user_id = m.user_id \
+             {MEMBER_FILTER}"
         ))
         .bind(org_id)
         .bind(search)

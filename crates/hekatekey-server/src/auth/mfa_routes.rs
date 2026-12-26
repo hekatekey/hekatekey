@@ -184,20 +184,14 @@ async fn require_step_up(
         .filter(|c| allow_code && !c.trim().is_empty());
     let passed = match (password, code) {
         (Some(password), _) => {
-            let email = auth
+            let account = auth
                 .orgs
                 .get_user(user.user_id)
                 .await
-                .map_err(|e| internal_error("loading the user", e))?
-                .email;
-            super::argon2_pool::authenticate_password(
-                &auth.orgs,
-                &auth.credentials,
-                &email,
-                password,
-            )
-            .await
-            .is_ok()
+                .map_err(|e| internal_error("loading the user", e))?;
+            super::argon2_pool::authenticate_password(&auth.credentials, Some(account), password)
+                .await
+                .is_some()
         }
         (None, Some(code)) => {
             let passed = check_second_factor(auth, user.user_id, code)
@@ -499,14 +493,14 @@ pub async fn enroll_mfa(
             ),
             _ => mfa_error(auth, "starting MFA enrollment", e),
         })?;
-    let email = auth
+    let account = auth
         .orgs
         .get_user(user.user_id)
         .await
-        .map_err(|e| internal_error("loading the user", e))?
-        .email;
+        .map_err(|e| internal_error("loading the user", e))?;
+    let label = super::sign_in_name::label(auth, user.org_id, &account).await?;
     let totp_issuer = auth.global_settings().await?.hardening.totp_issuer.clone();
-    let otpauth_url = otpauth_url_for(&enrollment.secret_base32, &totp_issuer, &email)
+    let otpauth_url = otpauth_url_for(&enrollment.secret_base32, &totp_issuer, &label)
         .map_err(|e| internal_error("building the otpauth URL", e))?;
     Ok(Json(MfaEnrollment {
         secret: enrollment.secret_base32.clone(),

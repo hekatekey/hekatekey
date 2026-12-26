@@ -127,11 +127,13 @@ impl PgOidcStore {
         else {
             return Ok(None);
         };
+        let email: Option<String> = row.try_get("email").map_err(db_err)?;
+        let verified: bool = row.try_get("email_verified").map_err(db_err)?;
         let Json(stored): Json<StoredProfile> = row.try_get("profile").map_err(db_err)?;
         Ok(Some(UserProfile {
             name: row.try_get("display_name").map_err(db_err)?,
-            email: Some(row.try_get("email").map_err(db_err)?),
-            email_verified: Some(row.try_get("email_verified").map_err(db_err)?),
+            email_verified: email.is_some().then_some(verified),
+            email,
             updated_at: Some(row.try_get("updated_at").map_err(db_err)?),
             given_name: stored.given_name,
             family_name: stored.family_name,
@@ -192,10 +194,11 @@ impl PgOidcStore {
         Ok(())
     }
 
-    /// Mark `user_id`'s email address verified (or not).
+    /// Mark `user_id`'s email address verified (or not). Without an email
+    /// there is nothing to verify and nothing changes.
     #[tracing::instrument(skip(self))]
     pub async fn set_email_verified(&self, user_id: Uuid, verified: bool) -> Result<(), Error> {
-        sqlx::query("UPDATE hekatekey_users SET email_verified = $2 WHERE user_id = $1")
+        sqlx::query("UPDATE hekatekey_users SET email_verified = $2 AND email IS NOT NULL WHERE user_id = $1")
             .bind(user_id)
             .bind(verified)
             .execute(&self.pool)

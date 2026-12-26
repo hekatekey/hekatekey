@@ -26,7 +26,7 @@ use hekatekey_identity::invitation::{
     Invitation, InvitationState, DEFAULT_INVITATION_TTL_DAYS,
 };
 use hekatekey_identity::oidc::amr_for;
-use hekatekey_identity::org_store::Membership;
+use hekatekey_identity::org_store::{usable_email, Membership};
 use hekatekey_identity::password_policy::{
     hibp_k_anonymity_prefix_and_suffix, hibp_response_contains_suffix, PasswordPolicy,
     PasswordPolicyViolation,
@@ -60,7 +60,11 @@ const HIBP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 #[serde(rename_all = "camelCase")]
 pub struct UserView {
     pub user_id: Uuid,
-    pub email: String,
+    /// `null` for an account without one.
+    pub email: Option<String>,
+    /// The user's name in the current organization, when it is not the
+    /// email.
+    pub user_name: Option<String>,
     pub display_name: Option<String>,
 }
 
@@ -146,7 +150,11 @@ pub struct UpdateOrganizationRequest {
 #[serde(rename_all = "camelCase")]
 pub struct MemberView {
     pub user_id: Uuid,
-    pub email: String,
+    /// `null` for an account without one.
+    pub email: Option<String>,
+    /// The member's user name in this organization, when it is not the
+    /// email.
+    pub user_name: Option<String>,
     pub display_name: Option<String>,
     pub role: String,
     pub status: String,
@@ -308,17 +316,7 @@ pub(crate) fn parse_role(raw: &str) -> Result<Role, ApiError> {
 }
 
 pub(crate) fn normalize_email(raw: &str) -> Result<String, ApiError> {
-    let email = raw.trim().to_ascii_lowercase();
-    let valid = email.len() <= 254
-        && !email.chars().any(char::is_whitespace)
-        && email
-            .split_once('@')
-            .is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.'));
-    if valid {
-        Ok(email)
-    } else {
-        Err(bad_request("enter a valid email address"))
-    }
+    usable_email(raw).ok_or_else(|| bad_request("enter a valid email address"))
 }
 
 pub(crate) fn validate_password(password: &str) -> Result<(), ApiError> {
@@ -548,6 +546,7 @@ pub(super) async fn me_response(
         user: UserView {
             user_id: user.user_id,
             email: user.email,
+            user_name: super::sign_in_name::user_name(auth, org_id, user_id).await?,
             display_name: user.display_name,
         },
         organization: current,
@@ -812,6 +811,9 @@ pub async fn signup(
 
 /// Sign in with email and password.
 ///
+/// Only an email signs in here: a user name names a member of one
+/// organization, and this endpoint is of none.
+///
 /// For an account with MFA the answer is 202 with a challenge instead of a
 /// session; `POST /auth/mfa/verify` completes the sign-in. After
 /// repeated failures the account is locked for a while, and a locked
@@ -845,8 +847,8 @@ pub async fn login(
         auth.metrics.record_auth_failure("rate_limited");
         return Ok(refused);
     }
-    let email = body.email.trim().to_ascii_lowercase();
-    let Some(user) = login_hardening::check_password(auth, &email, &body.password, &client).await?
+    let known = super::sign_in_name::resolve(auth, None, &body.email).await?;
+    let Some(user) = login_hardening::check_password(auth, known, &body.password, &client).await?
     else {
         auth.metrics.record_auth_failure("login_failed");
         return Err(login_hardening::wrong_credentials());
@@ -1049,12 +1051,11 @@ pub async fn change_password(
     // cookie session, and `authenticate` refuses cross-site writes carrying
     // one before this handler runs.
     let auth = &state;
-    let email = auth
+    let account = auth
         .orgs
         .get_user(user.user_id)
         .await
-        .map_err(|e| platform("loading the user", e))?
-        .email;
+        .map_err(|e| platform("loading the user", e))?;
     // The account lockout, not a separate counter: a wrong current password
     // here is a password guess like any other.
     if login_hardening::is_account_locked(auth, user.user_id).await? {
@@ -1064,13 +1065,12 @@ pub async fn change_password(
         ));
     }
     if super::argon2_pool::authenticate_password(
-        &auth.orgs,
         &auth.credentials,
-        &email,
+        Some(account),
         &body.current_password,
     )
     .await
-    .is_err()
+    .is_none()
     {
         login_hardening::record_credential_failure(auth, user.user_id, Some(user.org_id), &client)
             .await;
@@ -1321,6 +1321,8 @@ pub async fn list_members(
         members.push(MemberView {
             user_id: membership.user_id,
             email: profile.email,
+            user_name: super::sign_in_name::user_name(auth, user.org_id, membership.user_id)
+                .await?,
             display_name: profile.display_name,
             role: role_name(membership.role),
             status: membership.status.as_str().to_string(),
@@ -1417,6 +1419,7 @@ pub async fn remove_member(
     let owners = active_owner_count(auth, user.org_id).await?;
     rules::validate_member_removal(target.role, target.status, owners)
         .map_err(|violation| bad_request(violation.to_string()))?;
+    let leaving = crate::ssf::events::LeavingMember::read(auth, user_id, user.org_id).await;
     auth.orgs
         .remove_member(user.org_id, user_id)
         .await
@@ -1439,22 +1442,13 @@ pub async fn remove_member(
         serde_json::json!({}),
     )
     .await;
-    crate::ssf::events::sessions_revoked(
-        auth,
-        user_id,
-        crate::ssf::events::Audience::Organization(user.org_id),
-        InitiatingEntity::Admin,
-        "Removed from the organization",
-    )
-    .await;
-    crate::ssf::events::account_purged(
-        auth,
-        user_id,
-        user.org_id,
-        InitiatingEntity::Admin,
-        "Removed from the organization",
-    )
-    .await;
+    leaving
+        .removed(
+            auth,
+            InitiatingEntity::Admin,
+            "Removed from the organization",
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1483,6 +1477,7 @@ pub async fn leave_organization(
     let owners = active_owner_count(auth, user.org_id).await?;
     rules::validate_leave(membership.role, membership.status, owners)
         .map_err(|violation| bad_request(violation.to_string()))?;
+    let leaving = crate::ssf::events::LeavingMember::read(auth, user.user_id, user.org_id).await;
     auth.orgs
         .remove_member(user.org_id, user.user_id)
         .await
@@ -1505,22 +1500,9 @@ pub async fn leave_organization(
         serde_json::json!({}),
     )
     .await;
-    crate::ssf::events::sessions_revoked(
-        auth,
-        user.user_id,
-        crate::ssf::events::Audience::Organization(user.org_id),
-        InitiatingEntity::User,
-        "Left the organization",
-    )
-    .await;
-    crate::ssf::events::account_purged(
-        auth,
-        user.user_id,
-        user.org_id,
-        InitiatingEntity::User,
-        "Left the organization",
-    )
-    .await;
+    leaving
+        .removed(auth, InitiatingEntity::User, "Left the organization")
+        .await;
     // A federated session ends with the membership it was for.
     let remaining = if federated {
         Vec::new()
@@ -1872,7 +1854,8 @@ pub async fn accept_invitation(
                 .get_user(current.user_id)
                 .await
                 .map_err(|e| platform("loading the user", e))?;
-            if !profile.email.eq_ignore_ascii_case(&invitation.email) {
+            let invited = |email: &String| email.eq_ignore_ascii_case(&invitation.email);
+            if !profile.email.as_ref().is_some_and(invited) {
                 return Err(forbidden(format!(
                     "this invitation is for {}; sign in with that account",
                     invitation.email
@@ -1896,34 +1879,30 @@ pub async fn accept_invitation(
             {
                 return Ok(refused);
             }
-            if login_hardening::check_password(auth, &invitation.email, password, &client)
-                .await?
-                .is_none()
-            {
+            let Some(verified) =
+                login_hardening::check_password(auth, Some(account), password, &client).await?
+            else {
                 return Err(ApiError::new(
                     StatusCode::UNAUTHORIZED,
                     "wrong password".to_string(),
                 ));
-            }
-            super::admin_routes::refuse_disabled_account(auth, account.user_id).await?;
+            };
+            let account_id = verified.user_id;
+            super::admin_routes::refuse_disabled_account(auth, account_id).await?;
             auth.provisioner
-                .join_organization_from_invitation(account.user_id, &invitation)
+                .join_organization_from_invitation(account_id, &invitation)
                 .await
                 .map_err(|e| platform("accepting the invitation", e))?;
-            joined(auth, &client, &invitation, account.user_id).await;
-            if let Some(challenge) = super::mfa_routes::begin_mfa_challenge(
-                auth,
-                account.user_id,
-                invitation.org_id,
-                &client,
-            )
-            .await?
+            joined(auth, &client, &invitation, account_id).await;
+            if let Some(challenge) =
+                super::mfa_routes::begin_mfa_challenge(auth, account_id, invitation.org_id, &client)
+                    .await?
             {
-                email_proved(auth, account.user_id).await;
+                email_proved(auth, account_id).await;
                 return Ok(challenge);
             }
-            login_hardening::clear_failures(auth, account.user_id).await;
-            account.user_id
+            login_hardening::clear_failures(auth, account_id).await;
+            account_id
         }
         (None, None) => {
             let password = body
@@ -2124,6 +2103,8 @@ mod tests {
             "ada@localhost",
             "a da@example.com",
             "@example.com",
+            "ada@.example",
+            "ada@example.",
         ] {
             assert!(normalize_email(bad).is_err(), "{bad}");
         }

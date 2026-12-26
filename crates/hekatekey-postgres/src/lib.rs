@@ -60,6 +60,7 @@ pub mod keycloak_service_account_store;
 pub mod keycloak_store;
 pub mod lockout_store;
 pub mod logout_store;
+pub(crate) mod member_names;
 pub mod mfa_challenge_store;
 pub mod mfa_store;
 pub mod oauth_client_store;

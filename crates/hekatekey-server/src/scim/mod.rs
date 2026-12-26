@@ -123,6 +123,7 @@ async fn context(state: &HekatekeyState, request: &ScimRequest, org: &str) -> Re
         caller,
         settings,
         client: ClientContext { ip, user_agent },
+        user_name_is_email: true,
     })
 }
 

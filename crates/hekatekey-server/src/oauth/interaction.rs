@@ -94,9 +94,9 @@ pub struct InteractionState {
     /// `access_denied`.
     #[serde(default)]
     pub denied: bool,
-    /// The email the login form showed last (to re-fill it after an error).
+    /// What was typed as the sign-in name last (to re-fill it after an error).
     #[serde(default)]
-    pub login_email: Option<String>,
+    pub login_name: Option<String>,
     /// A string key of the error to show on the next render.
     #[serde(default)]
     pub flash: Option<String>,
@@ -152,7 +152,7 @@ pub(crate) async fn create(
         session_id: None,
         consented: false,
         denied: false,
-        login_email: None,
+        login_name: None,
         flash: None,
         kc_action_status: None,
     };

@@ -26,6 +26,8 @@ pub struct ProfileDocument {
     pub family_name: Option<String>,
     pub middle_name: Option<String>,
     pub nickname: Option<String>,
+    /// Clients of an organization where the user has a user name of their own
+    /// read that one instead.
     pub preferred_username: Option<String>,
     /// https URL of a profile page.
     pub profile: Option<String>,
@@ -72,6 +74,28 @@ fn document(profile: UserProfile) -> ProfileDocument {
         email: profile.email,
         email_verified: profile.email_verified,
     }
+}
+
+/// The profile the organization's clients read: a member's own user name
+/// there is their `preferred_username`, whatever the profile offers.
+pub(super) async fn member_profile(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<UserProfile>, ApiError> {
+    let profile = state.provider.oidc.user_profile(user_id).await;
+    let Some(mut profile) = profile.map_err(|e| internal_error("loading the profile", e))? else {
+        return Ok(None);
+    };
+    if let Some(realm) = crate::keycloak::current() {
+        // As in the realm's access tokens, also for a member without a name
+        // of their own.
+        let name = crate::keycloak::claims::username(&realm, user_id).await;
+        profile.preferred_username = name.map_err(|e| internal_error("reading a user name", e))?;
+    } else if let Some(name) = crate::auth::sign_in_name::user_name(state, org_id, user_id).await? {
+        profile.preferred_username = Some(name);
+    }
+    Ok(Some(profile))
 }
 
 fn valid_birthdate(raw: &str) -> bool {

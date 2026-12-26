@@ -567,7 +567,8 @@ async fn set_membership_role(
     let ctx = admin.scim(state, realm, client).await?;
     let mut operations = Vec::new();
     if record.provisioned.is_none() {
-        operations.push(json!({ "op": "replace", "path": "userName", "value": record.email }));
+        operations
+            .push(json!({ "op": "replace", "path": "userName", "value": record.user_name() }));
     }
     operations.push(json!({ "op": "replace", "path": "roles", "value": [{ "value": role.as_str(), "primary": true }] }));
     service::patch_user(

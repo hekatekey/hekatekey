@@ -32,6 +32,7 @@ use super::{audit_saml, effective_base_url, resolve_org};
 use crate::auth::admin_routes::access_blocked;
 use crate::auth::federated::{self, FederatedFlow, AMR_FEDERATED};
 use crate::auth::login_hardening::ClientContext;
+use crate::auth::sign_in_name;
 use crate::oauth::no_store;
 use crate::state::HekatekeyState;
 use crate::{internal_error, ApiError, ErrorResponse};
@@ -453,9 +454,15 @@ pub async fn sp_acs(
                     Err(e) if e.is_not_found() => {}
                     Err(e) => return Err(internal_error("looking up user by email", e)),
                 }
+                if sign_in_name::taken_by_a_member(&state, org_id, email_addr).await? {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "this email is another member's user name in this organization",
+                    ));
+                }
                 let created = state
                     .orgs
-                    .upsert_user(Uuid::now_v7(), email_addr, display_name.as_deref())
+                    .upsert_user(Uuid::now_v7(), Some(email_addr), display_name.as_deref())
                     .await
                     .map_err(|e| internal_error("JIT provisioning SAML user", e))?
                     .user_id;

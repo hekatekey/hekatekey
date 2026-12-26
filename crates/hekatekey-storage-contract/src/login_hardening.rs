@@ -16,7 +16,10 @@ use crate::Stores;
 async fn user_in_org(stores: &Stores, email: &str) -> (Uuid, Uuid) {
     let orgs = stores.orgs.clone();
     let org = orgs.create_organization("Acme").await.unwrap();
-    let user = orgs.upsert_user(Uuid::now_v7(), email, None).await.unwrap();
+    let user = orgs
+        .upsert_user(Uuid::now_v7(), Some(email), None)
+        .await
+        .unwrap();
     (user.user_id, org.org_id)
 }
 

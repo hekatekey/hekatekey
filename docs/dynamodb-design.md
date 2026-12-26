@@ -178,7 +178,7 @@ still names this owner) and puts the new one, in one transaction.
 
 | Constraint | Sentinel value |
 |---|---|
-| Account email, **across the deployment** | lowercased email |
+| Account email, **across the deployment** | lowercased email; none for an account without one |
 | Organization slug | lowercased slug |
 | SCIM `userName` per organization | organization and PRECIS key |
 | SCIM group name per organization | organization and lowercased name |
@@ -187,6 +187,8 @@ still names this owner) and puts the new one, in one transaction.
 
 One correction to the issue's list: email is unique across the deployment, not
 per organization. An account is global and may belong to many organizations.
+One without an email belongs to exactly one: the write that adds a member
+checks that, and moves the account's revision, so two of them cannot both pass.
 
 `customDomain` lives in the organization's settings document, not in a column.
 Today the settings route checks it against the cached settings, so two
@@ -367,8 +369,8 @@ new query), and cost grows with the organization, not with the page.
 
 Each write reads `SCIMLOCK`, checks the rules, and commits conditionally on
 its revision, so writes to one organization are serialized as they are by the
-advisory lock. A `userName` also must not equal the account email of a member
-who is not provisioned yet; that is a point read of the email sentinel.
+advisory lock. A `userName` also must not equal the account email of any other
+member; that is a point read of the email sentinel.
 
 A group change that does not fit in one transaction is staged. The new member
 items are written under a new `members_rev`, then one transaction moves the

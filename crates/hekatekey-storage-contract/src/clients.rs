@@ -21,7 +21,10 @@ async fn org(stores: &Stores, name: &str) -> Uuid {
 }
 
 async fn user(stores: &Stores, email: &str) -> Uuid {
-    let user = stores.orgs.upsert_user(Uuid::now_v7(), email, None).await;
+    let user = stores
+        .orgs
+        .upsert_user(Uuid::now_v7(), Some(email), None)
+        .await;
     user.unwrap().user_id
 }
 

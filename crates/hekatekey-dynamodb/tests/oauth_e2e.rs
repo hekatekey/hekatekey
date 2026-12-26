@@ -48,7 +48,11 @@ async fn account(stores: &Stores) -> Account {
     let org = org.org_id;
     let user = Uuid::now_v7();
     let email = format!("{user}@example.com");
-    stores.orgs.upsert_user(user, &email, None).await.unwrap();
+    stores
+        .orgs
+        .upsert_user(user, Some(&email), None)
+        .await
+        .unwrap();
     let session = stores
         .sessions
         .create_session(Uuid::new_v4(), user, org, DAY, None, None);

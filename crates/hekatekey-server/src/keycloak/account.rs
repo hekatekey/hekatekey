@@ -37,8 +37,10 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::admin::session_ref;
+use hekatekey_identity::org_store::usable_email;
 use hekatekey_identity::scim::store::ScimUserRecord;
 use hekatekey_identity::scim::token::DEFAULT_PROVISIONING_DOMAIN;
+use hekatekey_identity::scim::ScimType;
 use hekatekey_identity::session::Session;
 use hekatekey_identity::token::{looks_like_jwt, AccessTokenClaims};
 use serde_json::{json, Map, Value};
@@ -304,37 +306,11 @@ fn document_text<'a>(record: &'a ScimUserRecord, path: &[&str]) -> Option<&'a st
     value.as_str()
 }
 
-fn username(record: &ScimUserRecord) -> String {
-    record
-        .provisioned
-        .as_ref()
-        .map(|p| p.user_name.clone())
-        .unwrap_or_else(|| record.email.clone())
-}
-
-fn email(record: &ScimUserRecord) -> String {
-    record
-        .provisioned
-        .as_ref()
-        .and_then(|p| p.document.get("emails"))
-        .and_then(Value::as_array)
-        .and_then(|emails| {
-            emails
-                .iter()
-                .find(|e| e.get("primary") == Some(&Value::Bool(true)))
-                .or_else(|| emails.first())
-        })
-        .and_then(|e| e.get("value"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| record.email.clone())
-}
-
 /// The editable profile: `email`, `firstName`, `lastName` (what the
 /// `UPDATE_PROFILE` page shows).
 pub(crate) fn profile_fields(record: &ScimUserRecord) -> Value {
     json!({
-        "email": email(record),
+        "email": super::admin::users::email(record),
         "firstName": document_text(record, &["name", "givenName"]),
         "lastName": document_text(record, &["name", "familyName"]),
     })
@@ -386,7 +362,7 @@ async fn account(
     let fields = profile_fields(&record);
     let mut body = json!({
         "id": record.user_id,
-        "username": username(&record),
+        "username": record.user_name(),
         "email": fields["email"],
         "emailVerified": super::admin::users::email_verified(&record, verified),
         "attributes": attributes.filter(Value::is_object).unwrap_or_else(|| json!({})),
@@ -447,6 +423,7 @@ pub(crate) async fn self_service(
         },
         settings,
         client,
+        user_name_is_email: false,
     })
 }
 
@@ -458,8 +435,9 @@ pub(crate) fn scim_error(e: hekatekey_identity::scim::ScimError) -> ApiError {
 
 /// Update `email`, `firstName` and `lastName` from a UserRepresentation, as
 /// Keycloak's default user profile validates them (all three required, the
-/// email well-formed); the user name is read-only and other attributes are
-/// unmanaged, so both are ignored. `Ok(Err(…))` is a validation failure.
+/// email well-formed); the user name is read-only (it follows the email with
+/// `registrationEmailAsUsername`) and other attributes are unmanaged, so both
+/// are ignored. `Ok(Err(…))` is a validation failure.
 pub(crate) async fn update_profile(
     state: &HekatekeyState,
     org_id: Uuid,
@@ -481,7 +459,7 @@ pub(crate) async fn update_profile(
             field: "email",
             message: "error-user-attribute-required",
         }),
-        Some(e) if !is_email(e) => errors.push(FieldError {
+        Some(e) if usable_email(e).is_none() => errors.push(FieldError {
             field: "email",
             message: "error-invalid-email",
         }),
@@ -509,36 +487,44 @@ pub(crate) async fn update_profile(
     let replace =
         |path: &str, value: Value| json!({ "op": "replace", "path": path, "value": value });
     let mut operations = Vec::new();
-    if record.provisioned.is_none() {
-        operations.push(replace("userName", Value::String(username(&record))));
+    let settings = state.org_settings(org_id).await?;
+    // The user name is the account's email, so it changes with it or not at
+    // all (`DefaultAttributes.java:446`). Keycloak keeps both silently where
+    // the user may not change them; here the change is refused.
+    let email = email.to_ascii_lowercase();
+    let renames =
+        settings.registration_email_as_username && record.email.as_deref() != Some(email.as_str());
+    if renames {
+        operations.push(replace("userName", Value::String(email.clone())));
+    } else if record.provisioned.is_none() {
+        operations.push(replace("userName", Value::String(record.user_name())));
     }
     operations.push(replace("name.givenName", Value::String(first)));
     operations.push(replace("name.familyName", Value::String(last)));
     operations.push(replace(
         "emails",
-        json!([{ "value": email, "primary": true, "type": "work" }]),
+        json!([{ "value": &email, "primary": true, "type": "work" }]),
     ));
     let ctx = self_service(state, org_id, user_id, client).await?;
     let patch = json!({
         "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
         "Operations": operations,
     });
-    service::patch_user(&ctx, &user_id.to_string(), &patch, None)
-        .await
-        .map_err(scim_error)?;
-    Ok(Ok(()))
-}
-
-fn is_email(value: &str) -> bool {
-    match value.split_once('@') {
-        Some((local, domain)) => {
-            !local.is_empty()
-                && !domain.is_empty()
-                && !domain.starts_with('.')
-                && !domain.ends_with('.')
-                && !value.chars().any(char::is_whitespace)
-        }
-        None => false,
+    let id = user_id.to_string();
+    if !renames {
+        service::patch_user(&ctx, &id, &patch, None)
+            .await
+            .map_err(scim_error)?;
+        return Ok(Ok(()));
+    }
+    match service::patch_user_and_email(&ctx, &id, &patch, Some(&email)).await {
+        Ok(_) => Ok(Ok(())),
+        // `ImmutableAttributeValidator.java`'s message.
+        Err(e) if e.scim_type == Some(ScimType::Mutability) => Ok(Err(vec![FieldError {
+            field: "email",
+            message: "error-user-attribute-read-only",
+        }])),
+        Err(e) => Err(scim_error(e)),
     }
 }
 
@@ -840,8 +826,6 @@ mod tests {
         }]);
         assert_eq!(body["field"], "email");
         assert_eq!(body["errors"][0]["errorMessage"], "error-invalid-email");
-        assert!(is_email("a@b.test"));
-        assert!(!is_email("a@"));
     }
 
     #[test]

@@ -86,14 +86,20 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("login.heading", "Sign in", "Entrar"),
     ("login.continue_to", "to continue to", "para continuar em"),
     ("login.email", "Email", "E-mail"),
+    ("login.username", "Username", "Nome de usuário"),
+    (
+        "login.username_or_email",
+        "Username or email",
+        "Nome de usuário ou e-mail",
+    ),
     ("login.password", "Password", "Senha"),
     ("login.submit", "Sign in", "Entrar"),
     ("login.or", "or", "ou"),
     ("login.continue_with", "Continue with", "Continuar com"),
     (
         "login.error.credentials",
-        "Wrong email or password.",
-        "E-mail ou senha incorretos.",
+        "Wrong username or password.",
+        "Usuário ou senha incorretos.",
     ),
     (
         "login.error.rate_limited",

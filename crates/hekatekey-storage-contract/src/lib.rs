@@ -22,6 +22,7 @@ use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::par::PushedRequestStore;
 use hekatekey_identity::password_reset::PasswordResetStore;
 use hekatekey_identity::rate_limit::RateLimitStore;
+use hekatekey_identity::scim::store::ScimStore;
 use hekatekey_identity::session::SessionStore;
 use hekatekey_identity::signing_key::SigningKeyStore;
 use hekatekey_identity::storage::{
@@ -36,6 +37,7 @@ pub mod grants;
 pub mod identity;
 pub mod keycloak;
 pub mod login_hardening;
+pub mod member_names;
 pub mod password_reset;
 pub mod provision;
 pub mod saml;
@@ -136,6 +138,9 @@ macro_rules! identity_contract {
             identity::totp_backup_code_is_single_use,
             identity::totp_disable_deactivates_mfa_and_backup_codes,
             identity::deleting_an_organization_deletes_the_second_factors_enrolled_in_it,
+            identity::an_account_without_an_email_belongs_to_one_organization,
+            identity::an_empty_email_is_refused,
+            identity::deleting_an_organization_deletes_its_accounts_without_an_email,
             administration::member_directory_searches_filters_pages_and_reports_activity,
             administration::suspension_disable_and_org_suspension_drive_access_state_and_owner_count,
             administration::tokens_are_refused_by_age,
@@ -189,6 +194,29 @@ macro_rules! identity_contract {
             tokens::revoking_a_token_revokes_all_exchanged_from_it,
             tokens::signing_keys_rotate_and_retire,
             tokens::a_signing_key_is_published_before_it_signs,
+        }
+    };
+}
+
+/// What the [`member_names`] scenarios use. Apart from [`Stores`], which a
+/// backend without SCIM storage fills too.
+#[derive(Clone)]
+pub struct MemberNameStores {
+    pub orgs: Arc<dyn OrganizationStore>,
+    pub scim: Arc<dyn ScimStore>,
+}
+
+/// [`identity_contract!`] for the user names of members; `$open` returns
+/// [`MemberNameStores`].
+#[macro_export]
+macro_rules! member_name_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            member_names::a_member_is_found_by_user_name_or_email_in_the_organization_only,
+            member_names::a_member_without_a_user_name_goes_by_the_email,
+            member_names::a_name_and_an_email_never_name_two_members,
+            member_names::a_user_without_an_email_goes_with_the_membership,
+            member_names::an_account_shared_with_another_organization_keeps_its_email,
         }
     };
 }

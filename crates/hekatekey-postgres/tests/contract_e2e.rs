@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use hekatekey_identity::saml::store::SamlStorage;
 use hekatekey_identity::storage::Storage;
-use hekatekey_storage_contract::Stores;
+use hekatekey_storage_contract::{MemberNameStores, Stores};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use uuid::Uuid;
@@ -60,11 +60,21 @@ async fn open() -> Option<(Stores, TestDb)> {
     Some((storage.into(), db))
 }
 
+async fn open_member_names() -> Option<(MemberNameStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let stores = MemberNameStores {
+        orgs: storage.orgs,
+        scim: storage.scim,
+    };
+    Some((stores, db))
+}
+
 async fn open_saml() -> Option<(Arc<dyn SamlStorage>, TestDb)> {
     let (storage, db) = scratch().await?;
     Some((storage.saml, db))
 }
 
 hekatekey_storage_contract::identity_contract!(open);
+hekatekey_storage_contract::member_name_contract!(open_member_names);
 hekatekey_storage_contract::keycloak_contract!(open);
 hekatekey_storage_contract::saml_contract!(open_saml);

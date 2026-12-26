@@ -10,7 +10,9 @@
 //!    the hosted login page.
 //! 2. The application reads the interaction (`GET /interaction/{id}`: which
 //!    step, what it needs, the CSRF token) and posts each step as JSON:
-//!    `POST /interaction/{id}/login` `{email, password, csrf}`,
+//!    `POST /interaction/{id}/login` `{email, password, csrf}` (`email` may
+//!    be a user name when the state's `signInWith` says so: `email`,
+//!    `username` or `username_or_email`),
 //!    `/mfa` `{code, csrf}`, `/organization` `{organizationId, csrf}`,
 //!    `/consent` `{decision: "approve"|"deny", csrf}`. Every answer is the
 //!    new state.
@@ -49,6 +51,7 @@ use super::authorize::{self, Step};
 use super::interaction::{self, Interaction};
 use super::pages::{self, Outcome};
 use crate::auth::login_hardening::ClientContext;
+use crate::auth::sign_in_name;
 use crate::auth::HekatekeyState;
 use crate::ui::i18n;
 
@@ -177,7 +180,21 @@ async fn describe(
     });
     let step = authorize::advance(state, headers, client_ctx, &mut flow).await;
     let extra = match step {
-        Ok(Step::Login) => json!({ "step": "login", "requiredInputs": ["email", "password"] }),
+        Ok(Step::Login) => {
+            let org = sign_in_name::organization_of(state, client).await;
+            let asked_for = match org {
+                Ok(org) => sign_in_name::asked_for(state, org).await,
+                Err(e) => Err(e),
+            };
+            match asked_for {
+                Ok(asked_for) => json!({
+                    "step": "login",
+                    "requiredInputs": ["email", "password"],
+                    "signInWith": asked_for,
+                }),
+                Err(e) => return e.into_response(),
+            }
+        }
         Ok(Step::SecondFactor) => json!({ "step": "mfa", "requiredInputs": ["code"] }),
         Ok(Step::Organization {
             choices,
@@ -209,7 +226,7 @@ async fn describe(
 /// The current step of an interaction.
 #[utoipa::path(get, path = "/interaction/{id}", security(()), tag = "oauth",
     params(("id" = Uuid, Path, description = "The interaction id")),
-    responses((status = 200, description = "`step` (login, mfa, organization, consent, complete), the CSRF token, and what the step needs"),
+    responses((status = 200, description = "`step` (login, mfa, organization, consent, complete), the CSRF token, and what the step needs. On login, `signInWith` says what `email` takes: `email`, `username` or `username_or_email`"),
               (status = 403, description = "Not a headless client, or origin not allowed"),
               (status = 404, description = "Unknown or expired")))]
 pub async fn get_interaction(

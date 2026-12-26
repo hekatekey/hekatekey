@@ -11,6 +11,8 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
+use crate::member_names;
+
 pub const MIGRATIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS hekatekey_organizations (
     org_id      UUID        PRIMARY KEY,
@@ -1054,6 +1056,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Keycloak service accounts, their roles and groups",
         sql: crate::keycloak_service_account_store::MIGRATIONS,
     },
+    Migration {
+        version: member_names::VERSION,
+        description: "Accounts without an email, and one table for members' user names",
+        sql: member_names::MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.
@@ -1152,6 +1159,11 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
                 continue;
             }
             sqlx::query(statement).execute(&mut *conn).await?;
+        }
+        if migration.version == member_names::VERSION {
+            for note in member_names::move_imported_names(&mut *conn).await? {
+                tracing::warn!("{note}");
+            }
         }
 
         sqlx::query(

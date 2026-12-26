@@ -9,7 +9,10 @@
 //! emails, enterprise attributes and so on its identity provider manages —
 //! stored per `(organization, user)`, next to the membership. Every member
 //! is a User resource; a member no identity provider has touched yet reads
-//! with its account email as `userName`.
+//! with its account email as `userName`. The `userName` is the member's one
+//! user name in the organization: tokens carry it, the Keycloak Admin REST
+//! API and import write it, and it signs the member in
+//! ([`ScimStore::member_named`]).
 //!
 //! - `id` is the account's `user_id`: stable, never reassigned.
 //! - `active` is the membership not being suspended.
@@ -27,6 +30,10 @@
 //! instead (adding the membership when missing): the organization's view is
 //! its own, but the account's email, display name and password stay out of
 //! its reach, because other organizations (and the person) rely on them.
+//!
+//! **Accounts without an email.** A User with no email creates an account
+//! without one. No other organization can link it, so it belongs to the
+//! organization that created it alone, and is deleted with its membership.
 //!
 //! **Owners are out of SCIM's reach.** SCIM acts with an administrator's
 //! authority: it cannot grant the owner role, and it cannot demote,
@@ -115,8 +122,8 @@ pub struct ProvisionedUser {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScimUserRecord {
     pub user_id: Uuid,
-    /// The account's own email and display name.
-    pub email: String,
+    /// The account's own email (if it has one) and display name.
+    pub email: Option<String>,
     pub display_name: Option<String>,
     pub role: Role,
     pub status: MemberStatus,
@@ -143,12 +150,40 @@ impl ScimUserRecord {
             && self.disabled_at.is_none()
     }
 
-    /// The `userName`: the provisioned one, else the account email.
-    pub fn user_name(&self) -> &str {
-        self.provisioned
-            .as_ref()
-            .map(|p| p.user_name.as_str())
-            .unwrap_or(&self.email)
+    /// The `userName`: the provisioned one, else the account email. An
+    /// account without an email is only ever created with a name; if its
+    /// record is gone, its id stands in, which names nobody else.
+    pub fn user_name(&self) -> String {
+        match (&self.provisioned, &self.email) {
+            (Some(provisioned), _) => provisioned.user_name.clone(),
+            (None, Some(email)) => email.clone(),
+            (None, None) => self.user_id.to_string(),
+        }
+    }
+}
+
+/// What a write does to the email of the account itself. Only an
+/// organization that created the account and shares it with no other can
+/// change it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccountEmail {
+    /// Leave it as it is.
+    Keep,
+    /// Create the account with this email, or (`None`) without one; on an
+    /// update, change it where the organization can and leave it elsewhere.
+    Set(Option<String>),
+    /// As `Set`, but refuse the whole write
+    /// ([`ScimStoreError::Mutability`]) where the organization cannot.
+    Require(Option<String>),
+}
+
+impl AccountEmail {
+    /// The email asked for, if any.
+    pub fn address(&self) -> Option<&str> {
+        match self {
+            Self::Keep => None,
+            Self::Set(email) | Self::Require(email) => email.as_deref(),
+        }
     }
 }
 
@@ -167,9 +202,7 @@ pub struct UserWrite {
     pub active: Option<bool>,
     /// An Argon2id hash to set as the account password.
     pub password_hash: Option<String>,
-    /// The email the account is created with (and kept at, while the
-    /// organization owns it).
-    pub account_email: Option<String>,
+    pub account_email: AccountEmail,
     pub account_display_name: Option<String>,
 }
 
@@ -242,8 +275,26 @@ pub trait ScimStore: Send + Sync {
         user_id: Uuid,
     ) -> Result<Option<ScimUserRecord>, Error>;
 
-    /// Create (or link, see the module doc comment) a User. Needs
-    /// `account_email`; `password_hash` only applies to a new account.
+    /// The member's own `userName`; `None` for one that goes by the account
+    /// email.
+    async fn user_name(&self, org_id: Uuid, user_id: Uuid) -> Result<Option<String>, Error>;
+
+    /// The member `key` ([`super::precis::user_name_key`] of what was typed)
+    /// signs in as: the one whose account email it is, when `by_email`, else
+    /// the one whose user name it is (Keycloak's order,
+    /// `KeycloakModelUtils.java:341`).
+    ///
+    /// An answer tells whether a name exists: it must not reach the caller
+    /// before a password verified, and a miss must cost the same work.
+    async fn member_named(
+        &self,
+        org_id: Uuid,
+        key: &str,
+        by_email: bool,
+    ) -> Result<Option<Uuid>, Error>;
+
+    /// Create (or link, see the module doc comment) a User. `password_hash`
+    /// only applies to a new account.
     async fn create_user(
         &self,
         org_id: Uuid,

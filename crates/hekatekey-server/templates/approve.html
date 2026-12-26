@@ -8,7 +8,7 @@
   {% if agent %}<p class="ws-client-domain" id="approve-agent"><span class="ws-muted">{{ t["approve.agent"] }}:</span> <strong>{{ agent.name }}</strong>{% if agent.description %}<br><span class="ws-muted">{{ agent.description }}</span>{% endif %}</p>{% endif %}
 </div>
 {% if binding_message %}<div class="ws-binding"><span class="ws-muted">{{ t["approve.binding_message"] }}</span><span class="ws-code-display" id="binding-message">{{ binding_message }}</span></div>{% endif %}
-<p class="ws-account">{{ t["consent.as"] }} <strong>{{ user.email }}</strong>{% if organization.name %} {{ t["consent.in_organization"] }} <strong>{{ organization.name }}</strong>{% endif %}</p>
+<p class="ws-account">{{ t["consent.as"] }} <strong>{{ user.account }}</strong>{% if organization.name %} {{ t["consent.in_organization"] }} <strong>{{ organization.name }}</strong>{% endif %}</p>
 {% if authorization_details %}
 <h2 class="ws-section">{{ t["details.heading"] }}</h2>
 <ul class="ws-details">

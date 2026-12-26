@@ -12,11 +12,14 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::org_store::{
-    validate_timezone, Membership, Organization, OrganizationStore, User,
+    check_email, one_organization_only, validate_timezone, Membership, Organization,
+    OrganizationStore, User,
 };
 use hekatekey_identity::role::{normalize_role, MemberStatus, Role};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
+
+use crate::member_names;
 
 pub struct PgOrganizationStore {
     pool: PgPool,
@@ -189,41 +192,68 @@ impl OrganizationStore for PgOrganizationStore {
 
     #[tracing::instrument(skip(self), fields(%org_id))]
     async fn delete_organization(&self, org_id: Uuid) -> Result<(), Error> {
-        // Memberships cascade via the FK in schema.rs — one statement is
-        // enough, no separate DELETE against the memberships table needed.
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let unreachable: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT u.user_id FROM hekatekey_memberships m \
+             JOIN hekatekey_users u ON u.user_id = m.user_id \
+             WHERE m.org_id = $1 AND u.email IS NULL",
+        )
+        .bind(org_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        // Memberships cascade via the FK in schema.rs.
         let result = sqlx::query("DELETE FROM hekatekey_organizations WHERE org_id = $1")
             .bind(org_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         if result.rows_affected() == 0 {
             return Err(Error::not_found("Organization", org_id.to_string()));
         }
-        Ok(())
+        member_names::delete_unreachable(&mut tx, &unreachable).await?;
+        tx.commit().await.map_err(db_err)
     }
 
     #[tracing::instrument(skip(self, email, display_name), fields(%user_id))]
     async fn upsert_user(
         &self,
         user_id: Uuid,
-        email: &str,
+        email: Option<&str>,
         display_name: Option<&str>,
     ) -> Result<User, Error> {
+        let email = check_email(email)?;
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        if email.is_none() {
+            // The row lock keeps a membership from being added meanwhile
+            // (`check_join` takes it too).
+            member_names::lock_account(&mut tx, user_id).await?;
+            let organizations: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM hekatekey_memberships WHERE user_id = $1")
+                    .bind(user_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            if organizations > 1 {
+                return Err(one_organization_only());
+            }
+        }
         let row = sqlx::query(
             "INSERT INTO hekatekey_users (user_id, email, display_name) \
              VALUES ($1, $2, $3) \
              ON CONFLICT (user_id) DO UPDATE \
                 SET email = EXCLUDED.email, display_name = EXCLUDED.display_name, updated_at = now(), \
                     email_verified = hekatekey_users.email_verified \
-                        AND hekatekey_users.email = EXCLUDED.email \
+                        AND hekatekey_users.email IS NOT DISTINCT FROM EXCLUDED.email \
              RETURNING user_id, email, display_name, created_at",
         )
         .bind(user_id)
         .bind(email)
         .bind(display_name)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
 
         Ok(User {
             user_id: row.try_get("user_id").map_err(db_err)?,
@@ -295,6 +325,8 @@ impl OrganizationStore for PgOrganizationStore {
             MemberStatus::Active => Some(Utc::now()),
             MemberStatus::Pending => None,
         };
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        member_names::check_join(&mut tx, org_id, user_id).await?;
         let row = sqlx::query(
             "INSERT INTO hekatekey_memberships (org_id, user_id, role, status, joined_at) \
              VALUES ($1, $2, $3, $4, $5) \
@@ -305,20 +337,23 @@ impl OrganizationStore for PgOrganizationStore {
         .bind(role.as_str())
         .bind(status_as_str(status))
         .bind(joined_at)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
 
         membership_from_row(&row)
     }
 
     #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
     async fn remove_member(&self, org_id: Uuid, user_id: Uuid) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        member_names::lock_account(&mut tx, user_id).await?;
         let result =
             sqlx::query("DELETE FROM hekatekey_memberships WHERE org_id = $1 AND user_id = $2")
                 .bind(org_id)
                 .bind(user_id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
         if result.rows_affected() == 0 {
@@ -327,7 +362,8 @@ impl OrganizationStore for PgOrganizationStore {
                 format!("{org_id}/{user_id}"),
             ));
         }
-        Ok(())
+        member_names::delete_unreachable(&mut tx, &[user_id]).await?;
+        tx.commit().await.map_err(db_err)
     }
 
     #[tracing::instrument(skip(self), fields(%org_id, %user_id, new_role = new_role.as_str()))]

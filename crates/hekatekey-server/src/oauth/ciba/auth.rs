@@ -216,15 +216,10 @@ pub(super) async fn resolve_user(
             if let Ok(id) = Uuid::parse_str(hint.trim()) {
                 id
             } else {
-                match state
-                    .orgs
-                    .get_user_by_email(&hint.trim().to_ascii_lowercase())
+                crate::auth::sign_in_name::member_id(state, org_id, hint)
                     .await
-                {
-                    Ok(user) => user.user_id,
-                    Err(e) if e.is_not_found() => return Err(unknown()),
-                    Err(e) => return Err(OAuthError::server("looking up the user", e)),
-                }
+                    .map_err(|e| OAuthError::server("looking up the user", e.message()))?
+                    .ok_or_else(unknown)?
             }
         }
         UserHint::IdTokenHint(token) => {
@@ -694,6 +689,9 @@ pub(super) struct EmailNotifier(Arc<dyn hekatekey_identity::mailer::Mailer>);
 #[async_trait]
 impl ApprovalNotifier for EmailNotifier {
     async fn notify(&self, notice: &ApprovalNotice) -> Result<(), hekatekey_core::Error> {
-        self.0.send(&approval_email(notice)).await
+        match approval_email(notice) {
+            Some(message) => self.0.send(&message).await,
+            None => Ok(()),
+        }
     }
 }

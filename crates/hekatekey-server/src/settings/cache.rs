@@ -77,6 +77,8 @@ impl GlobalSettings {
                 &self.authorization_details,
             ),
             fapi_profile: self.fapi_profile,
+            login_with_email_allowed: true,
+            registration_email_as_username: false,
             logout: self.logout.to_effective(),
             password_policy: PasswordPolicy {
                 min_length: self.password_policy.min_length,
@@ -266,6 +268,12 @@ impl OrganizationSettings {
         if let Some(profile) = self.fapi_profile {
             effective.fapi_profile = global.fapi_profile.max(profile);
         }
+        if let Some(allowed) = self.login_with_email_allowed {
+            effective.login_with_email_allowed = allowed;
+        }
+        if let Some(email) = self.registration_email_as_username {
+            effective.registration_email_as_username = email;
+        }
         effective
     }
 }
@@ -303,6 +311,10 @@ pub struct EffectiveSettings {
     /// The FAPI 2.0 profile (for an organization: the stricter of its own
     /// and the deployment's).
     pub fapi_profile: crate::fapi::FapiProfile,
+    /// Whether an organization's members sign in to it with their email, and
+    /// whether that is their user name (per organization only).
+    pub login_with_email_allowed: bool,
+    pub registration_email_as_username: bool,
     /// OpenID Connect logout (deployment-wide).
     pub logout: crate::logout::settings::LogoutSettings,
     /// NIST SP 800-63B-4 password length and breached-password policy.

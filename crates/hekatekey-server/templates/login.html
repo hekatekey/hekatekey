@@ -8,8 +8,8 @@
   <input type="hidden" name="interaction" value="{{ interaction }}">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <div class="ws-field">
-    <label class="ws-label" for="email">{{ t["login.email"] }}</label>
-    <input class="ws-input" id="email" name="email" type="email" inputmode="email" autocomplete="username" autocapitalize="none" spellcheck="false" required value="{{ form.email or '' }}"{% if not form.email %} autofocus{% endif %}{% if form.error %} aria-invalid="true" aria-describedby="login-error"{% endif %}>
+    <label class="ws-label" for="email">{{ t["login." ~ sign_in_with] }}</label>
+    <input class="ws-input" id="email" name="email" type="{% if sign_in_with == 'email' %}email{% else %}text{% endif %}" autocomplete="username" autocapitalize="none" spellcheck="false" required value="{{ form.email or '' }}"{% if not form.email %} autofocus{% endif %}{% if form.error %} aria-invalid="true" aria-describedby="login-error"{% endif %}>
   </div>
   <div class="ws-field">
     <label class="ws-label" for="password">{{ t["login.password"] }}</label>

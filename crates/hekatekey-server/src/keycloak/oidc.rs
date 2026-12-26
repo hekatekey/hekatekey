@@ -674,7 +674,7 @@ fn userinfo_response(bearer: Option<&str>, mut body: Map<String, Value>) -> Map<
         .and_then(payload)
         .and_then(|claims| claims.get("preferred_username").cloned())
     {
-        body.entry("preferred_username").or_insert(username);
+        body.insert("preferred_username".into(), username);
     }
     body
 }

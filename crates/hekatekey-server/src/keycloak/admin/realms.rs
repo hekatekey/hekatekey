@@ -62,7 +62,9 @@ async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult
         }
     }
     realm["notBefore"] = json!(org.tokens_not_before.map_or(0, |at| at.timestamp()));
-    lifetimes(&mut realm, &*state.org_settings(org.org_id).await?);
+    let settings = state.org_settings(org.org_id).await?;
+    lifetimes(&mut realm, &settings);
+    sign_in(&mut realm, &settings);
     if let Some(obj) = realm.as_object_mut() {
         obj.remove(SIGNING_ALGORITHM);
     }
@@ -110,6 +112,13 @@ const LIFETIMES: [&str; 7] = [
     "offlineSessionMaxLifespanEnabled",
 ];
 
+/// How users sign in, from the settings (see [`sign_in`]).
+const SIGN_IN: [&str; 3] = [
+    "loginWithEmailAllowed",
+    "registrationEmailAsUsername",
+    "duplicateEmailsAllowed",
+];
+
 /// Managed through their own endpoints, never kept with the realm.
 const COLLECTIONS: [&str; 22] = [
     "users",
@@ -138,11 +147,12 @@ const COLLECTIONS: [&str; 22] = [
 
 /// Set the per-organization settings `body` changes: `accessTokenLifespan`
 /// (60 seconds to the deployment's lifetime), `ssoSessionMaxLifespan` (whole
-/// hours) and `defaultSignatureAlgorithm` (`ML-DSA-65`, `ML-DSA-87`, `ES256`,
-/// `RS256` or `PS256`); the other lifetimes are the deployment's and must be
-/// sent as they are. Changing settings is a platform operator's act, as at
+/// hours), `defaultSignatureAlgorithm` (`ML-DSA-65`, `ML-DSA-87`, `ES256`,
+/// `RS256` or `PS256`) and the sign-in switches (see [`sign_in_switches`]);
+/// the other lifetimes are the deployment's and must be sent as they are.
+/// Changing settings is a platform operator's act, as at
 /// `PUT /admin/organizations/{id}/settings`.
-async fn apply_lifetimes(
+async fn apply_settings(
     state: &HekatekeyState,
     admin: &Admin,
     org_id: Uuid,
@@ -223,7 +233,23 @@ async fn apply_lifetimes(
             )));
         }
     }
-    if access_token_ttl.is_none() && session_hours.is_none() && signing_alg.is_none() {
+    let switches = sign_in_switches(body)?;
+    let mut current = json!({});
+    sign_in(&mut current, &*state.org_settings(org_id).await?);
+    let changed = |name: &str, wanted: Option<bool>| {
+        wanted.filter(|wanted| current[name] != Value::Bool(*wanted))
+    };
+    let with_email = changed("loginWithEmailAllowed", switches.login_with_email_allowed);
+    let email_as_name = changed(
+        "registrationEmailAsUsername",
+        switches.registration_email_as_username,
+    );
+    if access_token_ttl.is_none()
+        && session_hours.is_none()
+        && signing_alg.is_none()
+        && with_email.is_none()
+        && email_as_name.is_none()
+    {
         return Ok(());
     }
     if !admin.operator {
@@ -252,6 +278,12 @@ async fn apply_lifetimes(
         settings.signing_algorithm = Some(alg.as_str().to_string());
         settings.response_signing_algorithm = None;
     }
+    if with_email.is_some() {
+        settings.login_with_email_allowed = with_email;
+    }
+    if email_as_name.is_some() {
+        settings.registration_email_as_username = email_as_name;
+    }
     settings
         .validate()
         .map_err(|e| KcError::bad_request(format!("{:?}", e.0)))?;
@@ -275,6 +307,31 @@ async fn apply_lifetimes(
         .await
         .map_err(|e| KcError::internal("reloading settings", e))?;
     Ok(())
+}
+
+struct SignInSwitches {
+    login_with_email_allowed: Option<bool>,
+    registration_email_as_username: Option<bool>,
+}
+
+/// The sign-in switches `body` sets. Two users of a realm never share an
+/// email here: an account is one person's in every realm, found by its email.
+fn sign_in_switches(body: &serde_json::Map<String, Value>) -> KcResult<SignInSwitches> {
+    let switch = |name: &str| match body.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(KcError::bad_request(format!("{name}: true or false"))),
+    };
+    if switch("duplicateEmailsAllowed")? == Some(true) {
+        return Err(KcError::bad_request(
+            "duplicateEmailsAllowed: not supported, because an email names one account in the \
+             whole deployment; users who share an address can have none and sign in by username",
+        ));
+    }
+    Ok(SignInSwitches {
+        login_with_email_allowed: switch("loginWithEmailAllowed")?,
+        registration_email_as_username: switch("registrationEmailAsUsername")?,
+    })
 }
 
 /// The `notBefore` of `body`, when it has one: whole seconds since the
@@ -312,6 +369,7 @@ async fn keep_fields(
             || key == SIGNING_ALGORITHM
             || LIVE.contains(&key)
             || LIFETIMES.contains(&key)
+            || SIGN_IN.contains(&key)
             || COLLECTIONS.contains(&key)
         {
             continue;
@@ -346,6 +404,12 @@ fn lifetimes(realm: &mut Value, settings: &crate::settings::EffectiveSettings) {
     // `defaultSignatureAlgorithm` is added by `representation` only when the
     // organization overrides it: when omitted, the Terraform provider sees no
     // drift on realms that leave `default_signature_algorithm` unset.
+}
+
+fn sign_in(realm: &mut Value, settings: &crate::settings::EffectiveSettings) {
+    realm["loginWithEmailAllowed"] = json!(settings.login_with_email_allowed);
+    realm["registrationEmailAsUsername"] = json!(settings.registration_email_as_username);
+    realm["duplicateEmailsAllowed"] = json!(false);
 }
 
 fn realm_json(id: &str, realm: &str, display_name: &str, enabled: bool) -> Value {
@@ -475,6 +539,8 @@ pub(super) async fn create(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&name)
         .to_string();
+    // Before anything is created.
+    sign_in_switches(&body)?;
     let org = state.orgs.create_organization(&display).await?;
     if let Err(e) = state
         .storage
@@ -507,7 +573,7 @@ pub(super) async fn create(
     if body.get("enabled") == Some(&Value::Bool(false)) {
         set_enabled(&state, &admin, org.org_id, false).await?;
     }
-    if let Err(e) = apply_lifetimes(&state, &admin, org.org_id, &body).await {
+    if let Err(e) = apply_settings(&state, &admin, org.org_id, &body).await {
         let _ = state.orgs.delete_organization(org.org_id).await;
         return Err(e);
     }
@@ -551,8 +617,9 @@ async fn set_enabled(
 
 /// Update a realm: `displayName` renames the organization, `realm` changes
 /// its slug, `enabled` suspends or reactivates it (operators), the
-/// lifetimes change its settings (see [`apply_lifetimes`]), `notBefore`
-/// refuses what was issued earlier, and every other field is kept (see [`keep_fields`]).
+/// lifetimes and sign-in switches change its settings (see
+/// [`apply_settings`]), `notBefore` refuses what was issued earlier, and
+/// every other field is kept (see [`keep_fields`]).
 pub(super) async fn update(
     State(state): State<HekatekeyState>,
     admin: Admin,
@@ -569,7 +636,7 @@ pub(super) async fn update(
     let current = load(&state, realm.org_id).await?;
     let before = representation(&state, &current).await?;
     let not_before = not_before(&body)?;
-    apply_lifetimes(&state, &admin, realm.org_id, &body).await?;
+    apply_settings(&state, &admin, realm.org_id, &body).await?;
     if let Some(at) = not_before.filter(|at| *at != current.tokens_not_before) {
         state
             .storage
