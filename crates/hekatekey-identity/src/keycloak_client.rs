@@ -1,0 +1,439 @@
+//! Keycloak client attributes and the client metadata they mean.
+//!
+//! Keycloak keeps most OpenID Connect settings of a client as string
+//! attributes (`OIDCConfigAttributes.java`). Here each one has a single home:
+//! the attributes this server acts on live in the client's metadata, and
+//! [`attributes_of`] reads them back from it, so what the Admin API shows is
+//! what is in force. The caller keeps the rest as they are.
+
+use serde_json::{json, Map, Value};
+
+use crate::backchannel::GRANT_CIBA;
+use crate::delegation::TOKEN_EXCHANGE_GRANT;
+use crate::device::GRANT_DEVICE_CODE;
+use crate::oauth_client::{GRANT_AUTHORIZATION_CODE, GRANT_REFRESH_TOKEN};
+
+pub const POST_LOGOUT_REDIRECT_URIS: &str = "post.logout.redirect.uris";
+pub const PKCE_METHOD: &str = "pkce.code.challenge.method";
+
+const FRONTCHANNEL_LOGOUT_URL: &str = "frontchannel.logout.url";
+const FRONTCHANNEL_LOGOUT_SESSION: &str = "frontchannel.logout.session.required";
+const JWKS_URL: &str = "jwks.url";
+const USE_JWKS_URL: &str = "use.jwks.url";
+const JWKS_STRING: &str = "jwks.string";
+const USE_JWKS_STRING: &str = "use.jwks.string";
+const USE_REFRESH_TOKENS: &str = "use.refresh.tokens";
+const REQUEST_OBJECT_REQUIRED: &str = "request.object.required";
+
+/// Attributes that are a metadata member with another name.
+const TEXT: &[(&str, &str)] = &[
+    ("backchannel.logout.url", "backchannel_logout_uri"),
+    ("logoUri", "logo_uri"),
+    ("tosUri", "tos_uri"),
+    ("policyUri", "policy_uri"),
+    ("sectorIdentifierUri", "sector_identifier_uri"),
+    ("x509.subjectdn", "tls_client_auth_subject_dn"),
+    (
+        "ciba.backchannel.token.delivery.mode",
+        "backchannel_token_delivery_mode",
+    ),
+    (
+        "ciba.backchannel.client.notification.endpoint",
+        "backchannel_client_notification_endpoint",
+    ),
+    (
+        "ciba.backchannel.auth.request.signing.alg",
+        "backchannel_authentication_request_signing_alg",
+    ),
+    (
+        "token.endpoint.auth.signing.alg",
+        "token_endpoint_auth_signing_alg",
+    ),
+    (
+        "id.token.signed.response.alg",
+        "id_token_signed_response_alg",
+    ),
+    (
+        "id.token.encrypted.response.alg",
+        "id_token_encrypted_response_alg",
+    ),
+    (
+        "id.token.encrypted.response.enc",
+        "id_token_encrypted_response_enc",
+    ),
+    (
+        "user.info.response.signature.alg",
+        "userinfo_signed_response_alg",
+    ),
+    (
+        "user.info.encrypted.response.alg",
+        "userinfo_encrypted_response_alg",
+    ),
+    (
+        "user.info.encrypted.response.enc",
+        "userinfo_encrypted_response_enc",
+    ),
+    ("request.object.signature.alg", "request_object_signing_alg"),
+    (
+        "request.object.encryption.alg",
+        "request_object_encryption_alg",
+    ),
+    (
+        "request.object.encryption.enc",
+        "request_object_encryption_enc",
+    ),
+    (
+        "authorization.signed.response.alg",
+        "authorization_signed_response_alg",
+    ),
+    (
+        "authorization.encrypted.response.alg",
+        "authorization_encrypted_response_alg",
+    ),
+    (
+        "authorization.encrypted.response.enc",
+        "authorization_encrypted_response_enc",
+    ),
+];
+
+const FLAGS: &[(&str, &str)] = &[
+    (
+        "backchannel.logout.session.required",
+        "backchannel_logout_session_required",
+    ),
+    ("dpop.bound.access.tokens", "dpop_bound_access_tokens"),
+    (
+        "tls.client.certificate.bound.access.tokens",
+        "tls_client_certificate_bound_access_tokens",
+    ),
+    (
+        "require.pushed.authorization.requests",
+        "require_pushed_authorization_requests",
+    ),
+];
+
+/// Lists Keycloak joins with `##`.
+const LISTS: &[(&str, &str)] = &[
+    ("request.uris", "request_uris"),
+    ("default.acr.values", "default_acr_values"),
+];
+
+const GRANTS: &[(&str, &str)] = &[
+    (
+        "oauth2.device.authorization.grant.enabled",
+        GRANT_DEVICE_CODE,
+    ),
+    ("oidc.ciba.grant.enabled", GRANT_CIBA),
+    ("standard.token.exchange.enabled", TOKEN_EXCHANGE_GRANT),
+];
+
+fn strings(value: Option<&Value>) -> Vec<&str> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
+}
+
+/// The value of an attribute; Keycloak reads an empty one as absent.
+fn text<'a>(attributes: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
+    attributes
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+fn put(metadata: &mut Map<String, Value>, member: &str, value: Option<Value>) {
+    match value {
+        Some(value) => metadata.insert(member.to_string(), value),
+        None => metadata.remove(member),
+    };
+}
+
+/// Add or remove `grant` in the metadata's grant types.
+pub fn set_grant(metadata: &mut Map<String, Value>, grant: &str, on: bool) {
+    let mut grants = strings(metadata.get("grant_types"));
+    grants.retain(|g| *g != grant);
+    if on {
+        grants.push(grant);
+    }
+    let grants = json!(grants);
+    metadata.insert("grant_types".into(), grants);
+}
+
+/// The URIs the attribute allows: `+` is the redirect URIs, `-` none, and
+/// without the attribute it is the redirect URIs
+/// (`OIDCAdvancedConfigWrapper.getPostLogoutRedirectUris`).
+pub fn post_logout_uris(attribute: Option<&str>, redirect_uris: &[&str]) -> Vec<String> {
+    let mut allowed: Vec<String> = Vec::new();
+    for uri in attribute.unwrap_or("+").split("##").map(str::trim) {
+        let uris = match uri {
+            "" | "-" => &[][..],
+            "+" => redirect_uris,
+            _ => &[uri][..],
+        };
+        for uri in uris {
+            if !allowed.iter().any(|a| a == uri) {
+                allowed.push(uri.to_string());
+            }
+        }
+    }
+    allowed
+}
+
+/// The attributes that say what `metadata` (a client's, as JSON) holds.
+pub fn attributes_of(metadata: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    let mut set = |name: &str, value: &str| {
+        out.insert(name.to_string(), Value::String(value.to_string()));
+    };
+    for (name, member) in TEXT
+        .iter()
+        .chain(&[(FRONTCHANNEL_LOGOUT_URL, "frontchannel_logout_uri")])
+    {
+        if let Some(value) = metadata.get(*member).and_then(Value::as_str) {
+            set(name, value);
+        }
+    }
+    for (name, member) in FLAGS.iter().chain(&[(
+        FRONTCHANNEL_LOGOUT_SESSION,
+        "frontchannel_logout_session_required",
+    )]) {
+        if let Some(value) = metadata.get(*member).and_then(Value::as_bool) {
+            set(name, if value { "true" } else { "false" });
+        }
+    }
+    for (name, member) in LISTS {
+        let list = strings(metadata.get(*member));
+        if !list.is_empty() {
+            set(name, &list.join("##"));
+        }
+    }
+    let grants = strings(metadata.get("grant_types"));
+    for (name, grant) in GRANTS {
+        if grants.contains(grant) {
+            set(name, "true");
+        }
+    }
+    if metadata.get("require_signed_request_object") == Some(&Value::Bool(true)) {
+        set(REQUEST_OBJECT_REQUIRED, "request or request_uri");
+    }
+    if let Some(uri) = metadata.get("jwks_uri").and_then(Value::as_str) {
+        set(JWKS_URL, uri);
+        set(USE_JWKS_URL, "true");
+    }
+    if let Some(jwks) = metadata.get("jwks") {
+        set(JWKS_STRING, &jwks.to_string());
+        set(USE_JWKS_STRING, "true");
+    }
+    // Without the attribute Keycloak allows the redirect URIs; `-` is none.
+    let redirects = strings(metadata.get("redirect_uris"));
+    let post_logout = strings(metadata.get("post_logout_redirect_uris"));
+    if post_logout != redirects {
+        let joined = post_logout.join("##");
+        set(
+            POST_LOGOUT_REDIRECT_URIS,
+            if joined.is_empty() { "-" } else { &joined },
+        );
+    }
+    out
+}
+
+/// Write what `attributes` (all of the client's, not only the changed ones)
+/// mean into `metadata`. The front-channel URL counts only while the client
+/// uses front-channel logout, as in Keycloak.
+pub fn apply_attributes(
+    attributes: &Map<String, Value>,
+    frontchannel_logout: bool,
+    metadata: &mut Map<String, Value>,
+) -> Result<(), String> {
+    for (name, member) in TEXT {
+        // Keycloak's names for "no preference".
+        let value = text(attributes, name).filter(|v| !matches!(*v, "any" | "unsigned"));
+        put(metadata, member, value.map(Value::from));
+    }
+    for (name, member) in FLAGS {
+        let value = text(attributes, name).map(|v| Value::Bool(v == "true"));
+        put(metadata, member, value);
+    }
+    for (name, member) in LISTS {
+        let value = text(attributes, name).map(|v| {
+            json!(v
+                .split("##")
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .collect::<Vec<_>>())
+        });
+        put(metadata, member, value);
+    }
+    for (name, grant) in GRANTS {
+        set_grant(metadata, grant, text(attributes, name) == Some("true"));
+    }
+    let code = strings(metadata.get("grant_types")).contains(&GRANT_AUTHORIZATION_CODE);
+    match text(attributes, USE_REFRESH_TOKENS) {
+        Some("false") => set_grant(metadata, GRANT_REFRESH_TOKEN, false),
+        Some("true") if code => set_grant(metadata, GRANT_REFRESH_TOKEN, true),
+        _ => {}
+    }
+
+    let front = text(attributes, FRONTCHANNEL_LOGOUT_URL).filter(|_| frontchannel_logout);
+    put(metadata, "frontchannel_logout_uri", front.map(Value::from));
+    let session = text(attributes, FRONTCHANNEL_LOGOUT_SESSION) != Some("false");
+    put(
+        metadata,
+        "frontchannel_logout_session_required",
+        front.map(|_| Value::Bool(session)),
+    );
+
+    let signed = text(attributes, REQUEST_OBJECT_REQUIRED).is_some_and(|v| v != "not required");
+    put(
+        metadata,
+        "require_signed_request_object",
+        signed.then_some(Value::Bool(true)),
+    );
+
+    // The URL goes first, unless it is switched off.
+    let url =
+        text(attributes, JWKS_URL).filter(|_| text(attributes, USE_JWKS_URL) != Some("false"));
+    let keys = text(attributes, JWKS_STRING)
+        .filter(|_| url.is_none() && text(attributes, USE_JWKS_STRING) != Some("false"))
+        .map(|raw| {
+            serde_json::from_str::<Value>(raw).map_err(|_| format!("{JWKS_STRING}: not a JWK Set"))
+        })
+        .transpose()?;
+    put(metadata, "jwks_uri", url.map(Value::from));
+    put(metadata, "jwks", keys);
+
+    if text(attributes, "x509.allow.regex.pattern.comparison") == Some("true") {
+        return Err(
+            "x509.allow.regex.pattern.comparison: the subject is compared exactly".to_string(),
+        );
+    }
+    if text(attributes, PKCE_METHOD).is_some_and(|m| m != "S256") {
+        return Err(format!("{PKCE_METHOD}: only S256 is supported"));
+    }
+
+    let allowed = post_logout_uris(
+        text(attributes, POST_LOGOUT_REDIRECT_URIS),
+        &strings(metadata.get("redirect_uris")),
+    );
+    let allowed = (!allowed.is_empty()).then(|| json!(allowed));
+    put(metadata, "post_logout_redirect_uris", allowed);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(value: Value) -> Map<String, Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    fn base() -> Map<String, Value> {
+        map(json!({
+            "redirect_uris": ["https://app.test/cb"],
+            "grant_types": ["authorization_code", "refresh_token"],
+        }))
+    }
+
+    #[test]
+    fn attributes_become_metadata_and_read_back_the_same() {
+        let attributes = map(json!({
+            "backchannel.logout.url": "https://app.test/bc",
+            "backchannel.logout.session.required": "true",
+            "dpop.bound.access.tokens": "true",
+            "require.pushed.authorization.requests": "false",
+            "oauth2.device.authorization.grant.enabled": "true",
+            "jwks.url": "https://app.test/jwks",
+            "use.jwks.url": "true",
+            "request.uris": "https://app.test/1##https://app.test/2",
+            "post.logout.redirect.uris": "https://app.test/bye",
+        }));
+        let mut metadata = base();
+        apply_attributes(&attributes, false, &mut metadata).unwrap();
+        assert_eq!(
+            metadata["backchannel_logout_uri"],
+            json!("https://app.test/bc")
+        );
+        assert_eq!(metadata["dpop_bound_access_tokens"], json!(true));
+        assert_eq!(
+            metadata["grant_types"],
+            json!(["authorization_code", "refresh_token", GRANT_DEVICE_CODE])
+        );
+        assert_eq!(attributes_of(&metadata), attributes);
+        // Again over its own output: nothing moves.
+        let before = metadata.clone();
+        apply_attributes(&attributes_of(&metadata), false, &mut metadata).unwrap();
+        assert_eq!(metadata, before);
+    }
+
+    #[test]
+    fn an_absent_or_empty_attribute_clears_its_member() {
+        let mut metadata = base();
+        metadata.insert(
+            "backchannel_logout_uri".into(),
+            "https://app.test/bc".into(),
+        );
+        metadata.insert("dpop_bound_access_tokens".into(), true.into());
+        let attributes = map(json!({ "backchannel.logout.url": "" }));
+        apply_attributes(&attributes, false, &mut metadata).unwrap();
+        assert!(!metadata.contains_key("backchannel_logout_uri"));
+        assert!(!metadata.contains_key("dpop_bound_access_tokens"));
+    }
+
+    #[test]
+    fn post_logout_uris_default_to_the_redirect_uris() {
+        for (value, expected) in [
+            (None, json!(["https://app.test/cb"])),
+            (Some("+"), json!(["https://app.test/cb"])),
+            (
+                Some("+##https://app.test/bye"),
+                json!(["https://app.test/cb", "https://app.test/bye"]),
+            ),
+            (Some("-"), Value::Null),
+        ] {
+            let mut metadata = base();
+            let attributes = value
+                .map(|v| map(json!({ POST_LOGOUT_REDIRECT_URIS: v })))
+                .unwrap_or_default();
+            apply_attributes(&attributes, false, &mut metadata).unwrap();
+            let got = metadata.get("post_logout_redirect_uris").cloned();
+            assert_eq!(got.unwrap_or(Value::Null), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn the_front_channel_url_and_the_key_source_follow_their_switches() {
+        let attributes = map(json!({
+            "frontchannel.logout.url": "https://app.test/fc",
+            "jwks.url": "https://app.test/jwks",
+            "use.jwks.url": "false",
+            "jwks.string": "{\"keys\":[]}",
+            "use.jwks.string": "true",
+        }));
+        let mut metadata = base();
+        apply_attributes(&attributes, false, &mut metadata).unwrap();
+        assert!(!metadata.contains_key("frontchannel_logout_uri"));
+        assert!(!metadata.contains_key("jwks_uri"));
+        assert_eq!(metadata["jwks"], json!({ "keys": [] }));
+        apply_attributes(&attributes, true, &mut metadata).unwrap();
+        assert_eq!(
+            metadata["frontchannel_logout_uri"],
+            json!("https://app.test/fc")
+        );
+    }
+
+    #[test]
+    fn what_cannot_be_honoured_is_an_error() {
+        for attributes in [
+            json!({ "pkce.code.challenge.method": "plain" }),
+            json!({ "x509.allow.regex.pattern.comparison": "true" }),
+            json!({ "jwks.string": "not json" }),
+        ] {
+            assert!(apply_attributes(&map(attributes), false, &mut base()).is_err());
+        }
+    }
+}
