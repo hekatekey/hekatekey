@@ -2,11 +2,10 @@
 //! `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
 use std::str::FromStr;
-use std::sync::Arc;
 
-use hekatekey_identity::saml::store::SamlStorage;
 use hekatekey_identity::storage::Storage;
 use hekatekey_storage_contract::configuration::ConfigurationStores;
+use hekatekey_storage_contract::saml::SamlStores;
 use hekatekey_storage_contract::{MemberNameStores, Stores};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
@@ -70,9 +69,9 @@ async fn open_member_names() -> Option<(MemberNameStores, TestDb)> {
     Some((stores, db))
 }
 
-async fn open_saml() -> Option<(Arc<dyn SamlStorage>, TestDb)> {
+async fn open_saml() -> Option<(SamlStores, TestDb)> {
     let (storage, db) = scratch().await?;
-    Some((storage.saml, db))
+    Some((storage.into(), db))
 }
 
 async fn open_configuration() -> Option<(ConfigurationStores, TestDb)> {

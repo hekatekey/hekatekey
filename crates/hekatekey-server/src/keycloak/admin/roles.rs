@@ -25,11 +25,13 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::clients::{client_by_uuid, client_uuid, org_clients, ClientIds};
+use super::clients::{any_client_by_uuid, client_uuid, org_clients, ClientIds};
 use super::permissions::check_not_built_in;
 use super::service_accounts::{self, account};
 use super::users::{all_records, record, representations};
-use super::{created, db, object, page, search_term, Admin, KcError, KcResult, Realm};
+use super::{
+    created, db, object, page, saml_clients, search_term, Admin, KcError, KcResult, Realm,
+};
 use crate::auth::login_hardening::ClientContext;
 use crate::scim::service;
 use crate::HekatekeyState;
@@ -701,7 +703,13 @@ async fn all_mappings(
 ) -> KcResult<Value> {
     let realm_roles = holder_mappings(state, realm, holder, &Container::Realm).await?;
     let mut result = json!({ "realmMappings": render(state, realm, &realm_roles).await? });
-    let clients = org_clients(state, realm).await?;
+    let mut clients = org_clients(state, realm).await?;
+    clients.extend(
+        saml_clients::all(state, realm)
+            .await?
+            .iter()
+            .map(saml_clients::as_client),
+    );
     let ids = ClientIds::load(state, realm).await?;
     let stored = direct(state, realm, holder).await?;
     let mut by_client: BTreeMap<String, Value> = BTreeMap::new();
@@ -862,7 +870,7 @@ async fn user_in_container(
     let user = account(state, realm.org_id, id).await?.holder();
     let container = match client {
         None => Container::Realm,
-        Some(raw) => Container::Client(Box::new(client_by_uuid(state, &realm, raw).await?)),
+        Some(raw) => Container::Client(Box::new(any_client_by_uuid(state, &realm, raw).await?)),
     };
     Ok((realm, user, container))
 }
@@ -1108,7 +1116,7 @@ async fn group_in_container(
     let group = group_id(state, &realm, id).await?;
     let container = match client {
         None => Container::Realm,
-        Some(raw) => Container::Client(Box::new(client_by_uuid(state, &realm, raw).await?)),
+        Some(raw) => Container::Client(Box::new(any_client_by_uuid(state, &realm, raw).await?)),
     };
     Ok((realm, group, container))
 }
@@ -1275,7 +1283,7 @@ async fn list_in(
 
 async fn client_container(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<Container> {
     Ok(Container::Client(Box::new(
-        client_by_uuid(state, realm, raw).await?,
+        any_client_by_uuid(state, realm, raw).await?,
     )))
 }
 

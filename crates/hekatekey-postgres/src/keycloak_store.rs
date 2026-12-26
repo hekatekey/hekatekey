@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 
 use hekatekey_core::Error;
 pub use hekatekey_identity::keycloak_storage::RoleClaims;
-use sqlx::{PgExecutor, PgPool};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 /// The schema (idempotent; run by [`crate::schema::migrate`]).
@@ -162,26 +162,47 @@ pub async fn keycloak_client_ids<'e>(
 }
 
 /// Record (or move) the Keycloak `clientId` of Hekatekey client `client_id`.
-/// `Ok(false)`: another client of the organization already has it.
-pub async fn set_keycloak_client_id<'e>(
-    executor: impl PgExecutor<'e>,
+/// `Ok(false)`: another client of the organization, a SAML one included,
+/// already has it.
+pub async fn set_keycloak_client_id(
+    tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
     keycloak_client_id: &str,
     client_id: &str,
 ) -> Result<bool, Error> {
+    lock_client_names(tx, org_id).await?;
     let written = sqlx::query(
-        "INSERT INTO hekatekey_keycloak_clients (org_id, keycloak_client_id, client_id) VALUES ($1, $2, $3) \
+        "INSERT INTO hekatekey_keycloak_clients (org_id, keycloak_client_id, client_id) \
+         SELECT $1, $2, $3 WHERE NOT EXISTS ( \
+            SELECT 1 FROM hekatekey_saml_service_providers WHERE org_id = $1 AND entity_id = $2) \
          ON CONFLICT (org_id, keycloak_client_id) DO UPDATE SET client_id = EXCLUDED.client_id \
          WHERE hekatekey_keycloak_clients.client_id = EXCLUDED.client_id",
     )
     .bind(org_id)
     .bind(keycloak_client_id)
     .bind(client_id)
-    .execute(executor)
+    .execute(&mut **tx)
     .await
     .map_err(db_err)?
     .rows_affected();
     Ok(written == 1)
+}
+
+/// Serialize the writes that name an organization's clients: an OAuth client
+/// and a SAML one cannot share a name, which spans two tables, so no index
+/// can hold it.
+pub(crate) async fn lock_client_names(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+) -> Result<(), Error> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('hekatekey-client-names:' || $1::text, 0))",
+    )
+    .bind(org_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    Ok(())
 }
 
 /// `held`: the roles member or service account `$2` holds in organization
@@ -230,9 +251,10 @@ pub async fn effective_roles(
 /// The roles `user_id` holds in organization `org_id` ([`RoleClaims`]).
 pub async fn role_claims(pool: &PgPool, org_id: Uuid, user_id: Uuid) -> Result<RoleClaims, Error> {
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(&format!(
-        "{HELD} SELECT DISTINCT r.name, coalesce(kc.keycloak_client_id, r.client_id) \
+        "{HELD} SELECT DISTINCT r.name, coalesce(kc.keycloak_client_id, sp.entity_id, r.client_id) \
          FROM held JOIN hekatekey_keycloak_roles r USING (role_id) \
          LEFT JOIN hekatekey_keycloak_clients kc ON kc.client_id = r.client_id \
+         LEFT JOIN hekatekey_saml_service_providers sp ON sp.id = r.saml_client_id \
          WHERE r.org_id = $1 ORDER BY 1",
     ))
     .bind(org_id)

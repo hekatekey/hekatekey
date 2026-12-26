@@ -187,6 +187,7 @@ pub fn generate_idp_metadata(
     entity_id: &str,
     sso_url: &str,
     slo_url: Option<&str>,
+    want_requests_signed: bool,
     signing_certs_pem: &[&str],
 ) -> Result<String, SamlError> {
     let key_descriptors = signing_certs_pem
@@ -207,7 +208,7 @@ pub fn generate_idp_metadata(
     Ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
          <md:EntityDescriptor xmlns:md=\"{NS_MD}\" entityID=\"{entity_id}\">\
-         <md:IDPSSODescriptor WantAuthnRequestsSigned=\"false\" \
+         <md:IDPSSODescriptor WantAuthnRequestsSigned=\"{want_requests_signed}\" \
          protocolSupportEnumeration=\"{NS_SAMLP}\">\
          {key_descriptors}\
          {slo_xml}\
