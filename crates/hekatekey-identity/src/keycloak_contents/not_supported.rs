@@ -21,6 +21,7 @@ pub(super) enum Of {
     Group,
     User,
     Credential,
+    Provider,
 }
 
 /// Whether a value asks for something.
@@ -56,21 +57,27 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
     // Identity providers.
     (
         Of::Realm,
-        "identityProviders",
-        holds,
-        "create them at identity-provider/instances",
-    ),
-    (
-        Of::Realm,
         "identityProviderMappers",
         holds,
-        "create them with their identity provider",
+        "mappers of an identity provider",
     ),
     (
         Of::User,
         "federatedIdentities",
         holds,
         "links to identity providers",
+    ),
+    (
+        Of::Provider,
+        "postBrokerLoginFlowAlias",
+        holds,
+        "a flow after its sign-in",
+    ),
+    (
+        Of::Provider,
+        "organizationLinks",
+        holds,
+        "Keycloak organizations",
     ),
     // Required actions.
     (
@@ -198,13 +205,20 @@ const NOT_SUPPORTED: &[(Of, &str, Asks, &str)] = &[
     (Of::Credential, "hashedSaltedValue", holds, LEGACY),
 ];
 
-/// Refuse every field of `body`, a part of `subject`, that asks for what is
-/// not supported.
+/// The entries `body` asks for: each field, and why it is not supported.
+pub(super) fn asked(
+    of: Of,
+    body: &Map<String, Value>,
+) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+    let entries = NOT_SUPPORTED.iter().filter(move |entry| entry.0 == of);
+    let asked = entries.filter(|entry| body.get(entry.1).is_some_and(entry.2));
+    asked.map(|(_, field, _, why)| (*field, *why))
+}
+
+/// Refuse the entries `body` asks for.
 pub(super) fn check(of: Of, subject: &str, body: &Map<String, Value>, refused: &mut Refused) {
-    for (_, field, asks, why) in NOT_SUPPORTED.iter().filter(|entry| entry.0 == of) {
-        if body.get(*field).is_some_and(asks) {
-            refused.unsupported(subject, &format!("{field} ({why})"));
-        }
+    for (field, why) in asked(of, body) {
+        refused.unsupported(subject, &format!("{field} ({why})"));
     }
 }
 

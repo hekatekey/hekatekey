@@ -90,6 +90,7 @@ fn every_collection_is_read_or_refused() {
         "defaultDefaultClientScopes",
         "defaultOptionalClientScopes",
         "groups",
+        "identityProviders",
         "roles",
         "users",
     ];
@@ -118,8 +119,18 @@ fn each_unsupported_part_is_named_without_its_value() {
     };
     let cases = [
         (
-            json!({ "identityProviders": [{ "alias": "hidden" }] }),
-            "identityProviders",
+            json!({ "identityProviders": [{ "alias": "up", "providerId": "saml",
+                "config": { "forceAuthn": "true" } }] }),
+            "forceAuthn",
+        ),
+        (
+            json!({ "identityProviders": [{ "alias": "up", "providerId": "oidc",
+                "firstBrokerLoginFlowAlias": "hidden" }] }),
+            "a flow of its own",
+        ),
+        (
+            json!({ "identityProviderMappers": [{ "name": "hidden" }] }),
+            "identityProviderMappers",
         ),
         (json!({ "defaultGroups": ["/hidden"] }), "defaultGroups"),
         (
@@ -261,6 +272,22 @@ fn two_items_cannot_share_a_name() {
         let refused = refused(body.clone());
         assert_eq!(refused.conflicts.len(), 1, "{body}: {refused:?}");
     }
+}
+
+#[test]
+fn a_provider_has_what_its_route_reads_and_the_rest_is_told() {
+    let provider = json!({ "alias": "up", "providerId": "oidc", "storeToken": true,
+        "config": { "clientId": "x", "clientSecret": "**********", "syncMode": "FORCE",
+            "pkceEnabled": "false", "clientAuthMethod": "client_secret_post" } });
+    let contents = read_body(json!({ "identityProviders": [provider] }))
+        .ok()
+        .unwrap();
+    assert_eq!(contents.identity_providers[0].alias, "up");
+    let told: Vec<&str> = contents.left_out.iter().map(String::as_str).collect();
+    let up = "identityProviders up";
+    let secret = format!("{up}: clientSecret (masked: set it again)");
+    let mode = format!("{up}: config.syncMode");
+    assert_eq!(told, [&secret, &mode, "identityProviders.storeToken"]);
 }
 
 /// As in Keycloak, a mapping makes the role it names.

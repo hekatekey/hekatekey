@@ -390,9 +390,6 @@ async fn try_settings(
     if settings == before {
         return Ok(true);
     }
-    if !admin.operator {
-        return Err(KcError::forbidden());
-    }
     let document = serde_json::to_value(&settings)
         .map_err(|e| KcError::internal("writing organization settings", e))?;
     let by = actor(admin);
@@ -461,9 +458,14 @@ fn changed_settings(
     ) {
         settings.registration_email_as_username = Some(email);
     }
-    settings
-        .validate()
-        .map_err(|e| KcError::bad_request(format!("{:?}", e.0)))?;
+    if settings != *before {
+        if !admin.operator {
+            return Err(KcError::forbidden());
+        }
+        settings
+            .validate()
+            .map_err(|e| KcError::bad_request(format!("{:?}", e.0)))?;
+    }
     Ok(settings)
 }
 
@@ -748,9 +750,10 @@ pub(super) async fn create(
     let own = OrganizationSettings::default();
     let settings = changed_settings(&admin, &own, &deployment, &body)?;
     let in_force = settings.apply(&deployment);
-    let (plan, left_out) = contents::plan(&state, &admin, &name, &in_force, &body).await?;
-
     let org_id = Uuid::now_v7();
+    let (plan, left_out) =
+        contents::plan(&state, &admin, (org_id, &name), &in_force, &body).await?;
+
     let mail = mail::change(&body, None).map_err(KcError::bad_request)?;
     let mail = mail.map(|mail| mail.seal(&state, org_id)).transpose()?;
     let settings = if settings == own {
@@ -774,12 +777,6 @@ pub(super) async fn create(
         document: kept_document(json!({}), &body),
     };
     let summary = contents::write(&state, &in_force, &plan, new_realm).await?;
-    state
-        .settings
-        .reload()
-        .await
-        .map_err(|e| KcError::internal("reloading settings", e))?;
-
     let created_event = AuditEventType::OrganizationCreated;
     // The answer has no place for what was left out: the log has.
     let told = json!({
@@ -788,6 +785,7 @@ pub(super) async fn create(
         "roles": summary.roles,
         "groups": summary.groups,
         "users": summary.users_created,
+        "identityProviders": plan.identity_providers.len() + plan.saml_identity_providers.len(),
         "leftOut": left_out,
     });
     admin.audit(&state, org_id, created_event, None, told).await;
@@ -803,6 +801,11 @@ pub(super) async fn create(
             "keycloak admin: not in the new realm"
         );
     }
+    state
+        .settings
+        .reload()
+        .await
+        .map_err(|e| KcError::internal("reloading settings", e))?;
     let mut inert = keycloak_realm::realm_without_effect(&body);
     inert.extend(idle_framing(&state, org_id, &body).await?);
     inert.extend(contradictions(&state, org_id, &body).await?);

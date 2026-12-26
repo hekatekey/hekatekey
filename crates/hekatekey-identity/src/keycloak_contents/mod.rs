@@ -13,12 +13,14 @@
 //! writes what it can and reports the rest.
 
 mod not_supported;
+mod providers;
 mod roles;
 mod stock;
 #[cfg(test)]
 mod tests;
 mod users;
 
+pub use providers::{unmapped, Unmapped};
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
@@ -41,8 +43,8 @@ use stock::Stock;
 /// How many items one representation may hold.
 pub const MAX_ITEMS: usize = 2_000;
 
-/// How many client secrets and passwords in clear it may hold: each is
-/// hashed before the realm is written.
+/// How many clients, identity providers and passwords in clear it may hold:
+/// each takes a hash, or a request to the provider's own server.
 pub const MAX_SECRETS: usize = 200;
 
 const USER_PROFILE_PROVIDER: &str = "org.keycloak.userprofile.UserProfileProvider";
@@ -86,6 +88,13 @@ pub struct NewUser {
     pub password: Option<Zeroizing<String>>,
 }
 
+/// An identity provider to create, as its own route reads it.
+#[derive(Clone)]
+pub struct NewProvider {
+    pub alias: String,
+    pub representation: Map<String, Value>,
+}
+
 /// What a realm starts with.
 #[derive(Clone, Default)]
 pub struct Contents {
@@ -96,6 +105,7 @@ pub struct Contents {
     pub saml_clients: Vec<PlannedSamlClient>,
     pub users: Vec<NewUser>,
     pub service_accounts: Vec<PlannedServiceAccount>,
+    pub identity_providers: Vec<NewProvider>,
     /// The configuration of its user profile, when it is not Keycloak's.
     pub user_profile: Option<Value>,
     /// What was in the representation and is not in the realm, by name.
@@ -189,6 +199,7 @@ pub fn read(
     reader.roles();
     reader.groups();
     reader.users();
+    reader.identity_providers();
     reader.role_cycles();
     reader.limits();
     if reader.refused.is_empty() {
@@ -236,6 +247,19 @@ impl Reader<'_> {
         dropped: &[&str],
     ) {
         not_supported::check(of, subject, body, &mut self.refused);
+        self.known_fields(of, class, subject, body, known, dropped);
+    }
+
+    /// Fields that Keycloak does not have are invalid; `dropped` ones are told.
+    fn known_fields(
+        &mut self,
+        of: Of,
+        class: &str,
+        subject: &str,
+        body: &Map<String, Value>,
+        known: &[&str],
+        dropped: &[&str],
+    ) {
         for (field, value) in body {
             let name = field.as_str();
             if dropped.contains(&name) {
@@ -549,8 +573,10 @@ impl Reader<'_> {
             + contents.groups.len()
             + contents.clients.len()
             + contents.saml_clients.len()
-            + contents.users.len();
+            + contents.users.len()
+            + contents.identity_providers.len();
         let secrets = contents.clients.len()
+            + contents.identity_providers.len()
             + contents
                 .users
                 .iter()
@@ -558,7 +584,11 @@ impl Reader<'_> {
                 .count();
         for (count, most, what) in [
             (items, MAX_ITEMS, "items"),
-            (secrets, MAX_SECRETS, "clients and passwords in clear"),
+            (
+                secrets,
+                MAX_SECRETS,
+                "clients, identity providers and passwords in clear",
+            ),
         ] {
             if count > most {
                 let message = format!("more than {most} {what}: use `hekatekey import`");

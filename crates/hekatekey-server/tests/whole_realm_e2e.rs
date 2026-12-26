@@ -7,6 +7,7 @@
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
 use hekatekey_server::testing::realm::{world, World};
+use hekatekey_server::testing::saml::signer;
 use hekatekey_server::testing::scim::{bearer, send, Resp};
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -67,6 +68,26 @@ impl<'w> Admin<'w> {
     }
 }
 
+fn hub() -> Value {
+    json!({ "alias": "hub", "providerId": "oidc", "enabled": true, "trustEmail": true,
+        "displayName": "Hub", "firstBrokerLoginFlowAlias": "first broker login",
+        "config": { "clientId": "bakery", "clientSecret": "hub-secret", "syncMode": "IMPORT",
+            "issuer": "https://hub.test", "authorizationUrl": "https://hub.test/auth",
+            "tokenUrl": "https://hub.test/token", "jwksUrl": "https://hub.test/keys",
+            "useJwksUrl": "true", "validateSignature": "true" } })
+}
+
+/// `corp` as Keycloak exports it: the certificate has no PEM armour.
+fn corp() -> Value {
+    let pem = signer("corp.test").cert_pem().to_string();
+    let certificate: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    json!({ "alias": "corp", "providerId": "saml", "enabled": false, "linkOnly": true,
+        "config": { "idpEntityId": "https://corp.test", "signingCertificate": certificate,
+            "singleSignOnServiceUrl": "https://corp.test/sso", "validateSignature": "true",
+            "wantAssertionsSigned": "true", "principalType": "SUBJECT",
+            "nameIDPolicyFormat": "urn:oasis:names:tc:SAML:2.0:nameid-format:persistent" } })
+}
+
 /// How many rows there are of everything a realm brings.
 async fn rows(world: &World) -> i64 {
     let tables = [
@@ -82,6 +103,8 @@ async fn rows(world: &World) -> i64 {
         "keycloak_realms",
         "groups",
         "scim_users",
+        "identity_providers",
+        "saml_identity_providers",
     ];
     let counts = tables.map(|table| format!("(SELECT count(*) FROM hekatekey_{table})"));
     world
@@ -255,12 +278,33 @@ async fn a_realm_with_one_item_refused_is_not_created() {
     };
     let admin = Admin::of(&world).await;
     let before = rows(&world).await;
-    let refusals: [Refusal; 15] = [
+    let refusals: [Refusal; 19] = [
         (501, "clients shop: fullScopeAllowed", |realm| {
             client(realm, "shop")["fullScopeAllowed"] = json!(false);
         }),
-        (501, "identityProviders", |realm| {
-            realm["identityProviders"] = json!([{ "alias": "x", "providerId": "oidc" }]);
+        (501, "identityProviderMappers", |realm| {
+            realm["identityProviderMappers"] = json!([{ "name": "x" }]);
+        }),
+        (
+            501,
+            "identityProviders hub: config.filteredByClaim",
+            |realm| {
+                realm["identityProviders"] = json!([hub()]);
+                realm["identityProviders"][0]["config"]["filteredByClaim"] = json!("true");
+            },
+        ),
+        (400, "identityProviders corp: x509CertsPem", |realm| {
+            realm["identityProviders"] = json!([hub(), { "alias": "corp", "providerId": "saml",
+                "config": { "idpEntityId": "https://corp.test",
+                    "singleSignOnServiceUrl": "https://corp.test/sso" } }]);
+        }),
+        (400, "identityProviders hub", |realm| {
+            realm["identityProviders"] = json!([hub()]);
+            realm["identityProviders"][0]["config"]["tokenUrl"] = json!("ftp://hidden-host.test");
+        }),
+        (409, "identityProviders HUB: named twice", |realm| {
+            realm["identityProviders"] = json!([hub(), hub()]);
+            realm["identityProviders"][1]["alias"] = json!("HUB");
         }),
         (501, "users ada: requiredActions", |realm| {
             realm["users"][0]["requiredActions"] = json!(["UPDATE_PASSWORD"]);
@@ -322,6 +366,8 @@ async fn a_realm_with_one_item_refused_is_not_created() {
             "a.example.test",
             "qwe123",
             "UPDATE_PASSWORD",
+            "hidden-host",
+            "hub-secret",
         ] {
             assert!(!said.contains(value), "{said}");
         }
@@ -352,6 +398,61 @@ async fn an_account_is_never_taken_by_a_new_realm() {
 
 /// What a mapping grants inside the realm stays inside it: no import makes a
 /// platform operator or an owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_realm_has_its_identity_providers() {
+    let Some(world) = world("wr_providers").await else {
+        return;
+    };
+    let admin = Admin::of(&world).await;
+    let corp = corp();
+    let realm = json!({ "realm": "bakery", "identityProviders": [hub(), corp] });
+    let created = admin.create(&realm).await;
+    assert_eq!(created.status, 201, "{}", created.text);
+
+    let instances = "/identity-provider/instances";
+    assert_eq!(admin.read(instances).await.as_array().unwrap().len(), 2);
+    let read = admin.read(&format!("{instances}/hub")).await;
+    assert_eq!(read["displayName"], "Hub");
+    assert_eq!(read["trustEmail"], true);
+    assert_eq!(read["config"]["tokenUrl"], "https://hub.test/token");
+    assert_eq!(read["config"]["clientSecret"], "**********");
+    let sealed = "SELECT count(*) FROM hekatekey_identity_providers p \
+                  WHERE p.alias = 'hub' AND strpos(p::text, 'hub-secret') = 0";
+    assert_eq!(world.number(sealed).await, 1);
+
+    let read = admin.read(&format!("{instances}/corp")).await;
+    for field in ["alias", "providerId", "enabled", "linkOnly"] {
+        assert_eq!(read[field], corp[field], "{field}");
+    }
+    for field in [
+        "idpEntityId",
+        "singleSignOnServiceUrl",
+        "signingCertificate",
+        "wantAssertionsSigned",
+        "nameIDPolicyFormat",
+    ] {
+        assert_eq!(read["config"][field], corp["config"][field], "{field}");
+    }
+
+    // Its own route reads the same, and gives back what it takes.
+    let path = format!("/bakery{instances}");
+    let one = format!("{path}/corp");
+    let none = Value::Null;
+    assert_eq!(admin.send(Method::PUT, &one, &corp).await.status, 501);
+    assert_eq!(admin.send(Method::DELETE, &one, &none).await.status, 204);
+    let mut filtered = corp.clone();
+    filtered["config"]["wantAssertionsEncrypted"] = json!("true");
+    assert_eq!(admin.send(Method::POST, &path, &filtered).await.status, 501);
+    assert_eq!(admin.send(Method::POST, &path, &corp).await.status, 201);
+    assert_eq!(admin.send(Method::POST, &path, &corp).await.status, 409);
+    let mut again = admin.read(&format!("{instances}/corp")).await;
+    let mut read = read;
+    again["internalId"] = Value::Null;
+    read["internalId"] = Value::Null;
+    assert_eq!(again, read);
+    world.done().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_realm_has_its_own_administrators_only() {
     let Some(world) = world("wr_admins").await else {

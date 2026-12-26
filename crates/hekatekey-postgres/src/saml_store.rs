@@ -384,46 +384,55 @@ fn req_from_row(row: &sqlx::postgres::PgRow) -> Result<SamlAuthRequestRecord, Er
     })
 }
 
+/// Create an identity provider in the caller's transaction.
+pub(crate) async fn insert_provider(
+    tx: &mut Transaction<'_, Postgres>,
+    input: &NewSamlIdentityProvider,
+) -> Result<SamlIdentityProvider, Error> {
+    let id = Uuid::now_v7();
+    let now = Utc::now();
+    check_alias(tx, input.org_id, &input.alias).await?;
+    let row = sqlx::query(
+        "INSERT INTO hekatekey_saml_identity_providers \
+            (id, org_id, alias, display_name, entity_id, sso_url, x509_certs_pem, \
+             name_id_format, want_assertions_signed, enabled, jit_provisioning, \
+             created_at, updated_at, settings, metadata_valid_until, metadata_refresh_at, \
+             metadata_signed) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13, $14, $15, $16) \
+         RETURNING *",
+    )
+    .bind(id)
+    .bind(input.org_id)
+    .bind(&input.alias)
+    .bind(&input.display_name)
+    .bind(&input.entity_id)
+    .bind(&input.sso_url)
+    .bind(&input.x509_certs_pem)
+    .bind(&input.name_id_format)
+    .bind(input.want_assertions_signed)
+    .bind(input.enabled)
+    .bind(input.jit_provisioning)
+    .bind(now)
+    .bind(settings_json(&input.settings)?)
+    .bind(input.metadata_valid_until)
+    .bind(input.metadata_refresh_at)
+    .bind(input.metadata_signed)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    idp_from_row(&row)
+}
+
 #[async_trait]
 impl SamlProviderStore for PgSamlStore {
     async fn create_provider(
         &self,
         input: &NewSamlIdentityProvider,
     ) -> Result<SamlIdentityProvider, Error> {
-        let id = Uuid::now_v7();
-        let now = Utc::now();
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        check_alias(&mut tx, input.org_id, &input.alias).await?;
-        let row = sqlx::query(
-            "INSERT INTO hekatekey_saml_identity_providers \
-                (id, org_id, alias, display_name, entity_id, sso_url, x509_certs_pem, \
-                 name_id_format, want_assertions_signed, enabled, jit_provisioning, \
-                 created_at, updated_at, settings, metadata_valid_until, metadata_refresh_at, \
-                 metadata_signed) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13, $14, $15, $16) \
-             RETURNING *",
-        )
-        .bind(id)
-        .bind(input.org_id)
-        .bind(&input.alias)
-        .bind(&input.display_name)
-        .bind(&input.entity_id)
-        .bind(&input.sso_url)
-        .bind(&input.x509_certs_pem)
-        .bind(&input.name_id_format)
-        .bind(input.want_assertions_signed)
-        .bind(input.enabled)
-        .bind(input.jit_provisioning)
-        .bind(now)
-        .bind(settings_json(&input.settings)?)
-        .bind(input.metadata_valid_until)
-        .bind(input.metadata_refresh_at)
-        .bind(input.metadata_signed)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let created = insert_provider(&mut tx, input).await?;
         tx.commit().await.map_err(db_err)?;
-        idp_from_row(&row)
+        Ok(created)
     }
 
     async fn get_provider(

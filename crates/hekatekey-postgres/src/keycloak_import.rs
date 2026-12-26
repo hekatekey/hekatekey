@@ -48,13 +48,14 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::broker_store;
 use crate::directory_store;
 use crate::keycloak_admin_store::{set_realm_document, set_realm_mail_server, set_user_profile};
 use crate::keycloak_service_account_store;
 use crate::keycloak_store;
 use crate::member_names;
 use crate::oidc_store::put_client_policy;
-use crate::saml_store::{insert_service_provider, replace_service_provider, set_realm_key};
+use crate::saml_store::{self, insert_service_provider, replace_service_provider, set_realm_key};
 use crate::settings_store::put_in;
 
 /// Hekatekey's membership roles, realm roles of every realm already.
@@ -199,6 +200,12 @@ pub async fn import(
     }
     if let Some(key) = &plan.saml_key {
         write_saml_key(&mut tx, org_id, key, run, &mut summary).await?;
+    }
+    for provider in &plan.identity_providers {
+        broker_store::insert_provider(&mut tx, provider).await?;
+    }
+    for provider in &plan.saml_identity_providers {
+        saml_store::insert_provider(&mut tx, provider).await?;
     }
     member_names::lock_org(&mut tx, org_id).await?;
     // Every realm's own admin roles, for the mappings that name them.

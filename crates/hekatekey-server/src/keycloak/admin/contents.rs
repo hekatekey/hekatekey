@@ -15,8 +15,10 @@ use hekatekey_identity::keycloak_representation::client::ClientParts;
 use hekatekey_identity::oauth_client::generate_client_secret;
 use hekatekey_identity::password_rules::PasswordOwner;
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 use super::clients::check_policy;
+use super::identity_providers::{prepare, NewProvider};
 use super::{Admin, KcError, KcResult};
 use crate::auth::{argon2_pool, new_password};
 use crate::clients::administrator_policy;
@@ -52,12 +54,12 @@ fn refused(refused: Refused) -> KcError {
     listed(status, problems.chain(unsupported).collect())
 }
 
-/// The plan for the new realm `name`, whose settings will be `settings`,
+/// The plan for the new realm `org_id`, whose settings will be `settings`,
 /// and what of `body` it leaves out.
 pub(super) async fn plan(
     state: &HekatekeyState,
     admin: &Admin,
-    name: &str,
+    (org_id, name): (Uuid, &str),
     settings: &EffectiveSettings,
     body: &Map<String, Value>,
 ) -> KcResult<(ImportPlan, BTreeSet<String>)> {
@@ -72,6 +74,7 @@ pub(super) async fn plan(
         saml_clients,
         users: new_users,
         service_accounts,
+        identity_providers: new_providers,
         user_profile,
         left_out,
     } = contents;
@@ -86,6 +89,18 @@ pub(super) async fn plan(
         }
         users.push(new.user);
     }
+    let (mut identity_providers, mut saml_identity_providers) = (Vec::new(), Vec::new());
+    for new in new_providers {
+        match prepare(state, org_id, &new.representation).await {
+            Ok(NewProvider::Oidc(provider)) => identity_providers.push(*provider),
+            Ok(NewProvider::Saml(provider)) => saml_identity_providers.push(*provider),
+            Err(e) => {
+                let message = without_values(e.message());
+                let problem = format!("identityProviders {}: {message}", new.alias);
+                return Err(listed(e.status(), vec![problem]));
+            }
+        }
+    }
     let plan = ImportPlan {
         realm: name.to_string(),
         slug: name.to_string(),
@@ -96,6 +111,8 @@ pub(super) async fn plan(
         saml_clients,
         users,
         service_accounts,
+        identity_providers,
+        saml_identity_providers,
         user_profile,
         ..ImportPlan::default()
     };

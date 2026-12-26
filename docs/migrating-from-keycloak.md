@@ -102,19 +102,24 @@ platform operator and a realm that does not exist yet. It differs from
   request is refused with the list of items that are not: `400` for what is
   wrong, `409` for what exists already (an account with the same email or id
   too), `501` for what is not supported. Nothing is left behind.
-- Not supported yet: identity providers, required actions and temporary
+- Not supported yet: mappers of identity providers and accounts linked to
+  them, provider settings that keep people out (claim filters, encrypted
+  assertions, sign-in flows of their own), required actions and temporary
   passwords, Authorization Services, protocol mappers, `fullScopeAllowed: false`
   and scope mappings, client policies, authentication flows other than
   Keycloak's own, default groups, organizations, user federation, consents,
   credentials other than a password and one TOTP device.
+- Identity providers of both protocols are created with their secret sealed. A
+  provider whose secret is masked in the export has none: set it again. A SAML
+  provider links nobody by email, whatever `trustEmail` says.
 - What every realm of Keycloak has (built-in clients, scopes, flows, roles) is
   left out if it is the same as in Keycloak 26.8.4, and refused if it was
   changed.
 - What was left out is in the audit event `organization_created` (`leftOut`)
   and in the log, by name: the answer has no place for it.
 - The realm gets its own signing keys: keys in the export are not taken.
-- The limits are 8 MB, 2,000 items, and 200 clients and passwords in clear
-  together. Beyond them, use `hekatekey import`.
+- The limits are 8 MB, 2,000 items, and 200 clients, identity providers and
+  passwords in clear together. Beyond them, use `hekatekey import`.
 
 ## Client ids
 

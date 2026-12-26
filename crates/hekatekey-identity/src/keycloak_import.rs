@@ -39,6 +39,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::broker::NewIdentityProvider;
 use crate::browser_headers::BrowserHeaders;
 use crate::brute_force::{self, BruteForce};
 use crate::credential::MAX_PBKDF2_ITERATIONS;
@@ -59,6 +60,7 @@ use crate::password_rules::PasswordRules;
 use crate::role::Role;
 use crate::saml::keycloak as saml_client;
 use crate::saml::keycloak_key::{active_key, ExportedKey, KEY_PROVIDER};
+use crate::saml::NewSamlIdentityProvider;
 use crate::saml::UpdateSamlServiceProvider;
 use crate::session_lifetimes::{
     ClientLifetimes, LifetimeOverrides, MAX_LIFETIME_SECONDS, WHILE_SIGNED_IN,
@@ -574,6 +576,8 @@ pub struct ImportPlan {
     pub saml_key: Option<ExportedKey>,
     pub users: Vec<PlannedUser>,
     pub service_accounts: Vec<PlannedServiceAccount>,
+    pub identity_providers: Vec<NewIdentityProvider>,
+    pub saml_identity_providers: Vec<NewSamlIdentityProvider>,
     pub findings: Vec<Finding>,
 }
 
@@ -729,6 +733,8 @@ pub fn plan_import(
         global_settings,
         scopes: None,
         user_profile: None,
+        identity_providers: Vec::new(),
+        saml_identity_providers: Vec::new(),
         roles,
         groups,
         clients,

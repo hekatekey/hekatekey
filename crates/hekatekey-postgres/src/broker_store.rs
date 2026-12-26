@@ -185,6 +185,53 @@ pub struct PgIdentityProviderStore {
     pool: PgPool,
 }
 
+/// Create a provider in the caller's transaction.
+pub(crate) async fn insert_provider(
+    tx: &mut Transaction<'_, Postgres>,
+    provider: &NewIdentityProvider,
+) -> Result<IdentityProvider, Error> {
+    let (kek_id, wrapped_dek, dek_nonce, ciphertext, nonce) =
+        secret_columns(provider.encrypted_client_secret.as_ref());
+    let sql = format!(
+        "INSERT INTO hekatekey_identity_providers ( \
+             id, org_id, alias, display_name, provider_preset, issuer_url, \
+             authorization_endpoint, token_endpoint, jwks_uri, userinfo_endpoint, \
+             client_id, secret_kek_id, secret_wrapped_dek, secret_dek_nonce, \
+             secret_ciphertext, secret_nonce, scopes, enabled, jit_provisioning, \
+             link_by_verified_email \
+         ) VALUES ( \
+             $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
+             $11, $12, $13, $14, $15, $16, $17, $18, $19, $20 \
+         ) RETURNING {PROVIDER_COLUMNS}"
+    );
+    check_alias(tx, provider.org_id, &provider.alias).await?;
+    let row = sqlx::query(&sql)
+        .bind(provider.id)
+        .bind(provider.org_id)
+        .bind(&provider.alias)
+        .bind(&provider.display_name)
+        .bind(provider.provider_preset.as_str())
+        .bind(&provider.issuer_url)
+        .bind(&provider.authorization_endpoint)
+        .bind(&provider.token_endpoint)
+        .bind(&provider.jwks_uri)
+        .bind(&provider.userinfo_endpoint)
+        .bind(&provider.client_id)
+        .bind(kek_id)
+        .bind(wrapped_dek)
+        .bind(dek_nonce)
+        .bind(ciphertext)
+        .bind(nonce)
+        .bind(&provider.scopes)
+        .bind(provider.enabled)
+        .bind(provider.jit_provisioning)
+        .bind(provider.link_by_verified_email)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    provider_from_row(&row)
+}
+
 /// Refuse an alias that a provider of the organization has, SAML ones
 /// included: it names the provider in URLs and in `kc_idp_hint`.
 pub(crate) async fn check_alias(
@@ -237,48 +284,10 @@ impl PgIdentityProviderStore {
 #[async_trait]
 impl IdentityProviderStore for PgIdentityProviderStore {
     async fn create(&self, provider: NewIdentityProvider) -> Result<IdentityProvider, Error> {
-        let (kek_id, wrapped_dek, dek_nonce, ciphertext, nonce) =
-            secret_columns(provider.encrypted_client_secret.as_ref());
-        let sql = format!(
-            "INSERT INTO hekatekey_identity_providers ( \
-                 id, org_id, alias, display_name, provider_preset, issuer_url, \
-                 authorization_endpoint, token_endpoint, jwks_uri, userinfo_endpoint, \
-                 client_id, secret_kek_id, secret_wrapped_dek, secret_dek_nonce, \
-                 secret_ciphertext, secret_nonce, scopes, enabled, jit_provisioning, \
-                 link_by_verified_email \
-             ) VALUES ( \
-                 $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
-                 $11, $12, $13, $14, $15, $16, $17, $18, $19, $20 \
-             ) RETURNING {PROVIDER_COLUMNS}"
-        );
         let mut tx = self.pool.begin().await.map_err(db_err)?;
-        check_alias(&mut tx, provider.org_id, &provider.alias).await?;
-        let row = sqlx::query(&sql)
-            .bind(provider.id)
-            .bind(provider.org_id)
-            .bind(&provider.alias)
-            .bind(&provider.display_name)
-            .bind(provider.provider_preset.as_str())
-            .bind(&provider.issuer_url)
-            .bind(&provider.authorization_endpoint)
-            .bind(&provider.token_endpoint)
-            .bind(&provider.jwks_uri)
-            .bind(&provider.userinfo_endpoint)
-            .bind(&provider.client_id)
-            .bind(kek_id)
-            .bind(wrapped_dek)
-            .bind(dek_nonce)
-            .bind(ciphertext)
-            .bind(nonce)
-            .bind(&provider.scopes)
-            .bind(provider.enabled)
-            .bind(provider.jit_provisioning)
-            .bind(provider.link_by_verified_email)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db_err)?;
+        let created = insert_provider(&mut tx, &provider).await?;
         tx.commit().await.map_err(db_err)?;
-        provider_from_row(&row)
+        Ok(created)
     }
 
     async fn get_by_id(&self, id: Uuid) -> Result<Option<IdentityProvider>, Error> {
