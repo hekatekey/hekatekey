@@ -101,7 +101,7 @@ impl SetSigningKey {
     /// for a while before checking it).
     pub fn is_published(&self, now: DateTime<Utc>) -> bool {
         match self.state {
-            SigningKeyState::Active => true,
+            SigningKeyState::Next | SigningKeyState::Active => true,
             SigningKeyState::Retiring => self.retire_after.is_some_and(|at| at > now),
             SigningKeyState::Retired => false,
         }

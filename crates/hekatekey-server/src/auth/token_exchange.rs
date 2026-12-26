@@ -1119,6 +1119,7 @@ mod tests {
             public_jwk: new.public_jwk,
             created_at: Utc::now(),
             activated_at: Some(Utc::now()),
+            activate_after: None,
             retire_after: None,
             retired_at: None,
         };

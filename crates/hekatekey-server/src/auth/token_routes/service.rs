@@ -62,13 +62,43 @@ impl TokenService {
             .ok_or_else(sealed_error)
     }
 
-    /// Rotate every algorithm's key now. Every instance picks the new keys
-    /// up within [`KEY_CACHE_SECONDS`].
-    pub async fn rotate_signing_key(&self, config: &TokenConfig) -> Result<Vec<SigningKey>, Error> {
+    /// Rotate every algorithm's key: publish the next keys now, to sign once
+    /// every cached key set has expired (see [`super::rotation`]). A rotation
+    /// already under way is left as it is. Returns the new keys.
+    pub async fn rotate_signing_keys(
+        &self,
+        config: &TokenConfig,
+    ) -> Result<Vec<SigningKey>, Error> {
         let keks = self.keks()?;
-        let mut rotated = Vec::new();
+        // A key that is due gives its place to a new one.
+        self.activate_due_keys(config).await?;
+        let mut published = Vec::new();
         for alg in SigningAlgorithm::ALL {
-            rotated.push(
+            let candidate = keks.current_key_generate(alg)?;
+            let now = Utc::now();
+            let activate_after = now + config.activation_delay();
+            published.push(
+                self.keys
+                    .publish_next(candidate, now, activate_after)
+                    .await?,
+            );
+        }
+        self.forget_keys();
+        Ok(published)
+    }
+
+    /// Replace every algorithm's key at once, for keys that must not sign any
+    /// more. Other instances stop signing with the old ones within
+    /// [`KEY_CACHE_SECONDS`]; a client that cached the key set refuses the
+    /// new tokens until it fetches it again.
+    pub async fn replace_signing_keys(
+        &self,
+        config: &TokenConfig,
+    ) -> Result<Vec<SigningKey>, Error> {
+        let keks = self.keks()?;
+        let mut replaced = Vec::new();
+        for alg in SigningAlgorithm::ALL {
+            replaced.push(
                 rotate_signing_key_for(
                     alg,
                     self.keys.as_ref(),
@@ -79,8 +109,29 @@ impl TokenService {
                 .await?,
             );
         }
+        self.forget_keys();
+        Ok(replaced)
+    }
+
+    /// Switch to the published keys whose time has come. Needs no private
+    /// key, so it works while sealed. Returns the keys that sign from now on.
+    pub async fn activate_due_keys(&self, config: &TokenConfig) -> Result<Vec<SigningKey>, Error> {
+        let now = Utc::now();
+        let mut activated = Vec::new();
+        for key in self.keys.list_keys().await? {
+            if is_due(&key, now) {
+                let switched = self.keys.activate_next(key.alg, now, config.retire_delay());
+                activated.extend(switched.await?);
+            }
+        }
+        if !activated.is_empty() {
+            self.forget_keys();
+        }
+        Ok(activated)
+    }
+
+    fn forget_keys(&self) {
         *self.cache.lock().expect("key cache lock") = KeyCache::default();
-        Ok(rotated)
     }
 
     pub async fn list_signing_keys(&self) -> Result<Vec<SigningKey>, Error> {
