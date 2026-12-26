@@ -7,6 +7,8 @@
 //! imported TOTP as second factor, rehashing to Argon2id on the way.
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
@@ -15,6 +17,8 @@ use std::time::Duration;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use uuid::Uuid;
+
+use support::Server;
 
 const BIN: &str = env!("CARGO_BIN_EXE_hekatekey");
 
@@ -255,20 +259,20 @@ async fn import_a_keycloak_realm_then_sign_in_with_the_original_passwords() {
     );
 
     // Serve and sign in.
-    let mut server = Command::new(BIN)
-        .args([
-            "serve",
-            "--bind",
-            &format!("127.0.0.1:{port}"),
-            "--unseal-passphrase-file",
-            "passphrase",
-        ])
-        .current_dir(&dir)
-        .env_clear()
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("start serve");
+    let server = Server::start(
+        Command::new(BIN)
+            .args([
+                "serve",
+                "--bind",
+                &format!("127.0.0.1:{port}"),
+                "--unseal-passphrase-file",
+                "passphrase",
+            ])
+            .current_dir(&dir)
+            .env_clear()
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let base = format!("http://127.0.0.1:{port}");
     let http = reqwest::Client::new();
@@ -450,8 +454,7 @@ async fn import_a_keycloak_realm_then_sign_in_with_the_original_passwords() {
         .unwrap();
     assert_eq!(wrong.status(), 401, "a wrong secret is still refused");
 
-    let _ = server.kill();
-    let _ = server.wait();
+    drop(server);
     pool.close().await;
     let _ = std::fs::remove_dir_all(&dir);
     db.drop().await;

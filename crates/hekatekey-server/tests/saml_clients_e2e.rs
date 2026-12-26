@@ -18,6 +18,7 @@ use hekatekey_server::testing::oauth::{add_member, user_id};
 use hekatekey_server::testing::oidc::{Browser, PASSWORD};
 use hekatekey_server::testing::saml::{posted, signer, SamlRealm, Sp, CLIENTS, ENDPOINT};
 use hekatekey_server::testing::scim::{provision, send};
+use hekatekey_server::testing::Stored as _;
 use serde_json::{json, Value};
 
 macro_rules! realm {
@@ -537,9 +538,8 @@ async fn a_name_id_is_the_members_present_user_name() {
         hekatekey_identity::oauth_client::RegistrationPolicy::default(),
         ImportRun::new(TotpSeeds::AsTheyCame),
     );
-    hekatekey_postgres::keycloak_import::import(&realm.pool, &plan, &policy, &run)
-        .await
-        .unwrap();
+    let importer = realm.db.storage().keycloak_importer.unwrap();
+    importer.import(&plan, &policy, &run).await.unwrap();
 
     let persistent = format!("saml.persistent.name.id.for.{}", sp.entity_id);
     for (name, renamed) in [("ada", "countess"), ("bob", "robert")] {
