@@ -167,11 +167,10 @@ pub(super) async fn verify_signed_request(
     .map_err(|e| invalid(e.to_string()))?;
     // A request object is a short-lived thing (FAPI-CIBA §5.2.2): valid
     // from at most an hour ago, for at most an hour.
-    let nbf = claims
-        .get("nbf")
-        .and_then(Value::as_i64)
+    let nbf = numeric_claim(&claims, "nbf")
+        .map_err(|e| invalid(e.to_string()))?
         .ok_or_else(|| invalid("nbf must be a number".into()))?;
-    if now.timestamp() - nbf > MAX_REQUEST_OBJECT_LIFETIME {
+    if now.timestamp().saturating_sub(nbf) > MAX_REQUEST_OBJECT_LIFETIME {
         return Err(invalid("nbf is more than 60 minutes in the past".into()));
     }
     if exp.is_some_and(|exp| exp - nbf > MAX_REQUEST_OBJECT_LIFETIME) {

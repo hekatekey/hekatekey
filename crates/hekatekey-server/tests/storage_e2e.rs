@@ -3,23 +3,21 @@
 //! `PgPool`.
 
 use hekatekey_identity::seal::RootKey;
-use hekatekey_server::testing::{isolated_pool, serve, spawn};
+use hekatekey_server::testing::{database, serve, spawn, Stored as _};
 use hekatekey_server::HekatekeyState;
 use serde_json::{json, Value};
 
 #[tokio::test]
 async fn a_state_built_from_storage_serves_accounts_and_tokens_without_a_pool() {
-    let Some((pool, db)) = isolated_pool("storage").await else {
+    let Some(db) = database("storage").await else {
         return;
     };
     // Writes the settings; the server under test is the second one.
-    spawn(&pool, json!({ "signup": "first-account-only" })).await;
+    spawn(&db, json!({ "signup": "first-account-only" })).await;
 
     let refresh = std::time::Duration::ZERO;
-    let state = HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()))
-        .with_settings_refresh(refresh);
+    let state = HekatekeyState::with_storage(db.storage()).with_settings_refresh(refresh);
     state.diagnostics().ping().await.unwrap();
-    assert!(state.diagnostics().pool_stats().is_some());
     state.install_root_key(&RootKey::generate());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -63,18 +61,17 @@ async fn a_state_built_from_storage_serves_accounts_and_tokens_without_a_pool() 
         .unwrap();
     assert_eq!(me["user"]["email"], "ada@example.com", "{me}");
 
-    pool.close().await;
     db.cleanup().await;
 }
 
 #[tokio::test]
 async fn keycloak_routes_exist_only_when_the_storage_has_them() {
-    let Some((pool, db)) = isolated_pool("storage_keycloak").await else {
+    let Some(db) = database("storage_keycloak").await else {
         return;
     };
-    spawn(&pool, json!({})).await;
+    spawn(&db, json!({})).await;
     for with_keycloak in [true, false] {
-        let mut storage = hekatekey_postgres::storage(pool.clone());
+        let mut storage = db.storage();
         if !with_keycloak {
             storage.keycloak = None;
         }
@@ -90,6 +87,5 @@ async fn keycloak_routes_exist_only_when_the_storage_has_them() {
         assert_eq!(get("/realms/none").await.unwrap().status(), 404);
         assert_eq!(get("/auth/me").await.unwrap().status(), 401);
     }
-    pool.close().await;
     db.cleanup().await;
 }

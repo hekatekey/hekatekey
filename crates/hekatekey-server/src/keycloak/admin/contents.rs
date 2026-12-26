@@ -13,7 +13,7 @@ use hekatekey_identity::keycloak_contents::{
 };
 use hekatekey_identity::keycloak_import::{
     hekatekey_client_id, ImportPlan, ImportRun, ImportSummary, IssuedSecret, NewRealm,
-    PlannedClient, PlannedUser, Severity,
+    PlannedClient, PlannedUser, Severity, TotpSeeds,
 };
 use hekatekey_identity::keycloak_representation::client::ClientParts;
 use hekatekey_identity::oauth_client::generate_client_secret;
@@ -58,6 +58,16 @@ fn refused(refused: Refused) -> KcError {
     listed(status, problems.chain(unsupported).collect())
 }
 
+/// What the TOTP seeds of the users are sealed with: nothing is imported by
+/// a server that cannot seal them.
+pub(super) fn totp_seeds(state: &HekatekeyState) -> KcResult<TotpSeeds> {
+    if state.is_sealed() {
+        let message = "this server is sealed; unseal it before creating or importing a realm";
+        return Err(KcError::new(StatusCode::SERVICE_UNAVAILABLE, message));
+    }
+    Ok(TotpSeeds::Sealed(state.totp_seeds.clone()))
+}
+
 /// How long the clients, passwords and providers of a realm may take to be
 /// made ready: less than a request may.
 const PREPARED_IN: Duration = Duration::from_secs(20);
@@ -70,6 +80,7 @@ pub(super) async fn plan(
     settings: &EffectiveSettings,
     body: &Map<String, Value>,
 ) -> KcResult<(ImportPlan, LeftOut)> {
+    totp_seeds(state)?;
     let prepared = prepared(state, admin, realm, settings, body);
     tokio::time::timeout(PREPARED_IN, prepared)
         .await
@@ -281,7 +292,7 @@ pub(super) async fn write(
     };
     let run = ImportRun {
         new_realm: Some(new_realm),
-        ..ImportRun::default()
+        ..ImportRun::new(totp_seeds(state)?)
     };
     let policy = administrator_policy(settings);
     let summary = importer.import(plan, &policy, &run).await?;
