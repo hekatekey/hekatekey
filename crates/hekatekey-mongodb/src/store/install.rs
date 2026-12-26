@@ -11,7 +11,7 @@ use hekatekey_identity::storage::{SealStore, SettingsScope, StoredClientPolicy};
 use mongodb::bson::{doc, Document};
 use uuid::Uuid;
 
-use super::org::{create_member, create_org};
+use super::org::{create_member, create_org, member_id};
 use super::provision::create_account;
 use super::{
     authorization, oauth_client, settings, INSTALLATION, MEMBERSHIPS, OAUTH_CLIENT_POLICIES,
@@ -174,7 +174,7 @@ async fn provision(
             let unknown = format!("{email} is neither the operator nor a seeded account");
             return Err(Error::bad_request(unknown).into());
         };
-        let same = doc! { "org_id": uuid(*org_id), "user_id": uuid(*user_id) };
+        let same = doc! { "_id": member_id(*org_id, *user_id) };
         if tx.find(MEMBERSHIPS, same).await?.is_some() {
             let twice = format!("{email} is already a member of this organization");
             return Err(Error::bad_request(twice).into());
