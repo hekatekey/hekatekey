@@ -371,6 +371,8 @@ async fn each_realm_of_a_shared_account_has_its_own_actions() {
     let invited = send(invited).await;
     assert_eq!(invited.status, 201, "{}", invited.text);
     enable(&world, "TERMS_AND_CONDITIONS", true).await;
+    // Done with the invitation itself, which reached the address.
+    enable(&world, "VERIFY_EMAIL", true).await;
     let token = invited.body["token"].as_str().unwrap();
     let accept = world.app.url(&format!("/invitations/{token}/accept"));
     // They join, and stay where they are until they did what is asked.
@@ -583,6 +585,16 @@ async fn a_member_without_an_email_gives_one_before_it_is_verified() {
     new["requiredActions"] = json!(["VERIFY_EMAIL", "UPDATE_PROFILE"]);
     let created = world.admin(Method::POST, "/users", new).await;
     assert_eq!(created.status, 201, "{}", created.text);
+    // What the request itself changes counts.
+    let ada = member(&world, "ada", json!({ "email": null })).await;
+    let ada = format!("/users/{ada}");
+    for (email, status) in [("ada@example.com", 204), ("", 400)] {
+        let lifted = put(&world, &ada, json!({ "requiredActions": [] })).await;
+        assert_eq!(lifted.status, 204, "{}", lifted.text);
+        let both = json!({ "email": email, "requiredActions": ["VERIFY_EMAIL"] });
+        let done = put(&world, &ada, both).await;
+        assert_eq!(done.status, status, "{email}: {}", done.text);
+    }
 
     let login = async |browser: &Browser| {
         let (login, _) = world.authorize(browser, "openid").await;
@@ -648,6 +660,90 @@ async fn only_the_address_that_was_proved_is_verified() {
         assert_eq!(demanded(&world, &bob).await, json!([]));
         assert_eq!(world.number(marked).await, i64::from(verified));
     }
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_is_for_the_address_it_was_sent_to() {
+    let mailer = CapturingMailer::new();
+    let Some(world) = world_mailing("ra_moved", json!({}), Some(mailer.clone())).await else {
+        return;
+    };
+    let bob = member(&world, BOB, json!({})).await;
+    demand(&world, &bob, &["VERIFY_EMAIL"]).await;
+    let browser = Browser::new(&world.app);
+    let page = sign_in(&world, &browser, PASSWORD).await.0.page();
+    let body = mailed(&mailer, "code");
+    let is_code =
+        |word: &&str| word.len() == 8 && *word == word.to_uppercase() && !word.contains(':');
+    let code = body.split_whitespace().find(is_code).unwrap();
+
+    let user = format!("/users/{bob}");
+    let moved = put(&world, &user, json!({ "email": "bob@new.example" })).await;
+    assert_eq!(moved.status, 204, "{}", moved.text);
+    let page = browser.submit(&page, &[("code", code)], None).await.page();
+    assert_eq!(
+        page.text("#email-address").as_deref(),
+        Some("bob@new.example")
+    );
+    let now = world.admin(Method::GET, &user, Value::Null).await.body;
+    assert_eq!(now["emailVerified"], false);
+    assert_eq!(now["requiredActions"], json!(["VERIFY_EMAIL"]));
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_of_the_realms_actions_do_not_undo_each_other() {
+    let Some(world) = world("ra_writers").await else {
+        return;
+    };
+    let name = async |action: &str, name: &str| {
+        put(
+            &world,
+            &format!("{ACTIONS}/{action}"),
+            json!({ "name": name }),
+        )
+        .await
+    };
+    let (one, other) = tokio::join!(name("UPDATE_PROFILE", "One"), name("VERIFY_EMAIL", "Two"));
+    assert_eq!((one.status, other.status), (204, 204));
+    for (action, name) in [("UPDATE_PROFILE", "One"), ("VERIFY_EMAIL", "Two")] {
+        let path = format!("{ACTIONS}/{action}");
+        let now = world.admin(Method::GET, &path, Value::Null).await;
+        assert_eq!(now.body["name"], name);
+    }
+    // Another change comes before each try of this one.
+    for change in [
+        "ALTER TABLE hekatekey_realm_required_actions RENAME TO kept",
+        "CREATE VIEW hekatekey_realm_required_actions AS SELECT org_id, action, name, enabled, \
+         default_action, (random() * 1000000000)::int AS priority FROM kept",
+    ] {
+        world.sql(change).await;
+    }
+    let late = name("UPDATE_PROFILE", "Three").await;
+    assert_eq!(late.status, 409, "{}", late.text);
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_is_not_made_without_what_is_demanded() {
+    let Some(world) = world("ra_create").await else {
+        return;
+    };
+    world
+        .sql(
+            "ALTER TABLE hekatekey_member_required_actions \
+             ADD CHECK (action <> 'UPDATE_PROFILE')",
+        )
+        .await;
+    let accounts = "SELECT count(*) FROM hekatekey_users";
+    let before = world.number(accounts).await;
+    let new = json!({
+        "username": "bob", "email": BOB, "requiredActions": ["UPDATE_PROFILE"]
+    });
+    let failed = world.admin(Method::POST, "/users", new).await;
+    assert_eq!(failed.status, 500, "{}", failed.text);
+    assert_eq!(world.number(accounts).await, before);
     world.done().await;
 }
 
@@ -739,6 +835,12 @@ async fn an_operator_answers_to_operators_only() {
     let mailed = format!("{}/execute-actions-email", ops.user_id);
     let refused = as_tenant(Method::PUT, &mailed, json!(["UPDATE_PROFILE"])).await;
     assert_eq!(refused.status, 403, "{}", refused.text);
+    let new = json!({
+        "username": "ops", "email": "ops@example.com",
+        "requiredActions": ["UPDATE_PROFILE"]
+    });
+    let refused = as_tenant(Method::POST, "", new).await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
     let own = as_tenant(Method::PUT, &tenant.user_id, actions).await;
     assert_eq!(own.status, 204, "{}", own.text);
 
@@ -764,6 +866,25 @@ async fn an_operator_answers_to_operators_only() {
     world.sql(demand(&tenant.org)).await;
     let granted = grant().await;
     assert_eq!(granted.status, 200, "{}", granted.text);
+    // Nor a new password that every member has to choose; one that somebody
+    // demanded of them does.
+    for (by_default, status) in [(true, 200), (false, 400)] {
+        world
+            .sql(format!(
+                "INSERT INTO hekatekey_member_required_actions \
+                     (org_id, user_id, action, by_default) \
+                 VALUES ('{}', '{}', 'UPDATE_PASSWORD', {by_default}) \
+                 ON CONFLICT (org_id, user_id, action) \
+                 DO UPDATE SET by_default = EXCLUDED.by_default",
+                tenant.org, ops.user_id
+            ))
+            .await;
+        let answer = grant().await;
+        assert_eq!(answer.status, status, "{by_default}: {}", answer.text);
+    }
+    world
+        .sql("DELETE FROM hekatekey_member_required_actions WHERE action = 'UPDATE_PASSWORD'")
+        .await;
     world.sql(demand(&ops.org)).await;
     let refused = grant().await;
     assert_eq!(refused.status, 400, "{}", refused.text);

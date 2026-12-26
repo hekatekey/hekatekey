@@ -1429,11 +1429,32 @@ async fn a_directorys_user_is_not_asked_for_what_they_cannot_do() {
         .unwrap();
     assert_eq!(count, 1);
 
-    // Something is missing, and the directory takes no change.
+    // Also where the email is the user name: the directory names its own.
+    let named = json!({ "registrationEmailAsUsername": true });
+    let named = world.admin(Method::PUT, "", named).await;
+    assert_eq!(named.status, 204, "{}", named.text);
     let id = world.id_of("ana").await;
+    let body = json!({ "requiredActions": ["UPDATE_PROFILE"] });
+    let path = format!("/users/{id}");
+    let asked = world.admin(Method::PUT, &path, body).await;
+    assert_eq!(asked.status, 204, "{}", asked.text);
+    let browser = Browser::new(&world.app);
+    let (login, _) = world.login_page(&browser).await;
+    let page = browser.login(&login, "ana", SECRET).await.page();
+    let profile = [
+        ("email", "ana@directory.example"),
+        ("firstName", "ana"),
+        ("lastName", "Silva"),
+    ];
+    if let Landing::Page(page) = browser.submit(&page, &profile, None).await {
+        assert!(page.has("button#consent-approve"), "{}", page.body);
+    }
+    let now = world.user("ana").await.unwrap();
+    assert_eq!(now["requiredActions"], json!([]));
+
+    // Something is missing, and the directory takes no change.
     let without = "UPDATE hekatekey_scim_users SET document = document #- '{name,familyName}'";
     sqlx::query(without).execute(&world.pool).await.unwrap();
-    let path = format!("/users/{id}");
     let lifted = json!({ "requiredActions": [] });
     let lifted = world.admin(Method::PUT, &path, lifted).await;
     assert_eq!(lifted.status, 204, "{}", lifted.text);

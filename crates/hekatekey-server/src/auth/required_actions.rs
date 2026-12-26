@@ -246,14 +246,11 @@ pub(crate) fn aliases(actions: &[RequiredAction]) -> String {
     aliases.join(", ")
 }
 
-/// Why each of `actions` waits, for the audit log.
-pub(crate) fn reasons(
-    actions: &[(RequiredAction, Barrier)],
-) -> serde_json::Map<String, serde_json::Value> {
-    actions
-        .iter()
-        .map(|(action, barrier)| (action.alias().to_string(), barrier.why().into()))
-        .collect()
+/// Why each of `actions` waits, for the audit log. The log hides what a name
+/// with "password" holds, so the alias is a value.
+pub(crate) fn reasons(actions: &[(RequiredAction, Barrier)]) -> Vec<serde_json::Value> {
+    let reason = |(action, barrier): &(RequiredAction, Barrier)| serde_json::json!({ "action": action.alias(), "reason": barrier.why() });
+    actions.iter().map(reason).collect()
 }
 
 /// A session of `user_id` started without `not_asked`: who demands it learns

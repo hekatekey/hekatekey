@@ -15,9 +15,10 @@ use hekatekey_identity::saml::{
 use hekatekey_server::testing::oauth::{add_member, call};
 use hekatekey_server::testing::oidc::{
     decode_jwt, exchange, make_operator, register, signup, web_client, Authorize, Browser, Landing,
-    Page,
+    Page, PASSWORD,
 };
 use hekatekey_server::testing::saml::{signer, SamlRealm, Sp};
+use hekatekey_server::testing::scim::{bearer, send};
 use hekatekey_server::testing::tls::{Route, TestHttps};
 use hekatekey_server::testing::App;
 use serde_json::{json, Value};
@@ -320,6 +321,86 @@ async fn the_sign_in_page_offers_the_provider_and_resumes_the_application() {
     assert_eq!(logins[1]["resolution"], "existing_link");
     assert_eq!(logins[1]["idpInitiated"], false);
 
+    corp.realm.finish().await;
+}
+
+/// What the organization demands has its page in the application's request.
+#[tokio::test]
+async fn a_required_action_comes_before_the_session() {
+    let Some(corp) = Corp::new("saml_idp_actions").await else {
+        return;
+    };
+    let realm = &corp.realm;
+    let token = send(realm.owner.api.post(realm.app.url("/auth/token"))).await;
+    let admin = bearer(token.body["access_token"].as_str().unwrap());
+    let api = async |method: &str, path: &str, body: Value| {
+        let url = realm.app.url(&format!("/admin/realms/acme{path}"));
+        let request = admin.request(method.parse().unwrap(), url).json(&body);
+        send(request).await
+    };
+    let terms = "/authentication/required-actions/TERMS_AND_CONDITIONS";
+    let default = json!({ "enabled": true, "defaultAction": true });
+    assert_eq!(api("PUT", terms, default).await.status, 204);
+
+    let request = application(realm).await;
+    let url = authorize_url(realm, &request, AUTHORIZE[1]);
+    let through = async |email: &str| {
+        let browser = Browser::new(&realm.app);
+        let page = browser.open(&url).await.page();
+        let href = page.attr("a#idp-corp", "href").unwrap();
+        let started = browser.get(&href).await;
+        let done = corp.answer(&browser, &started, user(email)).await;
+        let landing = browser.follow(done).await;
+        (browser, landing)
+    };
+    let (browser, landing) = through("ada@acme.test").await;
+    let page = landing.page();
+    let action = page.attr("#kc-action", "data-action");
+    assert_eq!(action.as_deref(), Some("TERMS_AND_CONDITIONS"));
+    assert_eq!(browser.get("/auth/me").await.status, 401);
+    let accepted = browser.submit(&page, &[], Some(("accept", "on"))).await;
+    code(&browser, accepted).await;
+    assert_eq!(signed_in_as(&browser).await, "ada@acme.test");
+
+    // With no application there is no page for it, and no session.
+    let (other, refused) = corp.sign_in(user("eve@acme.test")).await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(other.get("/auth/me").await.status, 401);
+
+    // Who has no password here is not asked for a new one, and whoever
+    // demands it is told that it waits.
+    let ada = api("GET", "/users?email=ada@acme.test", json!({})).await;
+    let ada = format!("/users/{}", ada.body[0]["id"].as_str().unwrap());
+    let demanded = json!({ "requiredActions": ["UPDATE_PASSWORD"] });
+    assert_eq!(api("PUT", &ada, demanded).await.status, 204);
+    let waiting = corp.audited("required_actions_not_asked").await;
+    assert_eq!(waiting.len(), 1);
+    let why = json!([{
+        "action": "UPDATE_PASSWORD",
+        "reason": "the user has no password or passkey here",
+    }]);
+    assert_eq!(waiting[0]["actions"], why);
+    let (browser, landing) = through("ada@acme.test").await;
+    code(&browser, landing).await;
+    let kept = api("GET", &ada, json!({})).await;
+    assert_eq!(kept.body["requiredActions"], json!(["UPDATE_PASSWORD"]));
+
+    // One made for them with the same request does not wait.
+    let bob = json!({ "username": "bob", "email": "bob@acme.test", "enabled": true });
+    let bob = api("POST", "/users", bob).await;
+    let bob = bob.header("location").unwrap();
+    let bob = format!("/users/{}", bob.rsplit('/').next().unwrap());
+    corp.configure(json!({ "linkByEmail": true })).await;
+    let (_, landing) = through("bob@acme.test").await;
+    landing.page();
+    let before = corp.audited("required_actions_not_asked").await.len();
+    let first = json!({ "type": "password", "value": PASSWORD, "temporary": true });
+    let done = api("PUT", &format!("{bob}/reset-password"), first.clone()).await;
+    assert_eq!(done.status, 204, "{}", done.text);
+    let done = api("PUT", &bob, json!({ "credentials": [first] })).await;
+    assert_eq!(done.status, 204, "{}", done.text);
+    let after = corp.audited("required_actions_not_asked").await.len();
+    assert_eq!(before, after);
     corp.realm.finish().await;
 }
 
