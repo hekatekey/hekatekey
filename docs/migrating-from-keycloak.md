@@ -79,7 +79,7 @@ errors, nothing was written), `1` any other failure.
 | `backchannel.logout.url`, `backchannel.logout.session.required` | `backchannel_logout_uri`, `backchannel_logout_session_required`. |
 | `post.logout.redirect.uris` (`##`-separated, `+`) | `post_logout_redirect_uris`. |
 | Default and optional client scopes `profile`, `email`, `address`, `phone`, `offline_access` | `scope` (plus `openid`), filtered by the deployment's scope catalog. |
-| User `email`, `firstName`, `lastName`, `enabled` | Account email, display name (`first last`), `disabled_at`. |
+| User `email`, `firstName`, `lastName`, `enabled` | Account email, display name (`first last`), and a disabled member (`"enabled": true` at the Admin REST API brings the member back; a later import does not). |
 | User `emailVerified` | The account's `email_verified`. |
 | User `username`, `firstName`, `lastName` | The member's user name and names in the organization (`hekatekey_scim_users`): what people sign in with, `preferred_username` in tokens, the Admin API's `username` and SCIM's `userName`. |
 | `loginWithEmailAllowed`, `registrationEmailAsUsername` | The organization's settings of the same names. |
@@ -88,8 +88,38 @@ errors, nothing was written), `1` any other failure.
 | Realm membership | An active membership, role `member` unless `--map-role` says otherwise. |
 | `password` credential: `pbkdf2` (SHA-1), `pbkdf2-sha256`, `pbkdf2-sha512`, `argon2` | The same hash as a PHC string (`$pbkdf2-sha256$i=27500$…`, `$argon2id$v=19$m=7168,t=5,p=1$…`), verified in constant time and **rehashed to Hekatekey's Argon2id at the first successful sign-in**. |
 | `otp` credential (TOTP, SHA-1, 6 digits, 30 s) | Confirmed TOTP enrollment with the same secret: the user's authenticator app keeps working. |
-| Realm roles, client roles, composites | `hekatekey_keycloak_roles` and `hekatekey_keycloak_role_composites`, the same model the Admin REST API manages; a holder of a composite holds what it contains. A realm role named `owner`, `admin`, `member` or `viewer` is skipped (map it with `--map-role`); The roles of Keycloak's built-in clients are left out, except `realm-management`'s. |
+| Client `name`, `description`, `rootUrl`, `baseUrl`, `adminUrl`, other attributes | Kept as they are, shown by the Admin REST API. |
+| Realm roles, client roles, composites | `hekatekey_keycloak_roles`, with their attributes, and `hekatekey_keycloak_role_composites`, the same model the Admin REST API manages; a holder of a composite holds what it contains. A realm role named `owner`, `admin`, `member` or `viewer` is skipped (map it with `--map-role`); The roles of Keycloak's built-in clients are left out, except `realm-management`'s. |
 | Groups and sub-groups | Hekatekey groups with the same hierarchy; membership by path. Group attributes in `hekatekey_keycloak_group_attributes`, role mappings in `hekatekey_keycloak_group_roles` (members of sub-groups hold them too). |
+
+## Creating a realm over HTTP
+
+`POST /admin/realms` of the Admin REST API takes the same export, for a
+platform operator and a realm that does not exist yet. It differs from
+`hekatekey import` in this:
+
+- **All or nothing.** Every item is one its own endpoint would create, or the
+  request is refused with the list of items that are not: `400` for what is
+  wrong, `409` for what exists already (an account with the same email or id
+  too), `501` for what is not supported. Nothing is left behind.
+- Not supported yet: mappers of identity providers and accounts linked to
+  them, provider settings that keep people out (claim filters, encrypted
+  assertions, sign-in flows of their own), required actions and temporary
+  passwords, Authorization Services, protocol mappers, `fullScopeAllowed: false`
+  and scope mappings, client policies, authentication flows other than
+  Keycloak's own, default groups, organizations, user federation, consents,
+  credentials other than a password and one TOTP device.
+- Identity providers of both protocols are created with their secret sealed. A
+  provider whose secret is masked in the export has none: set it again. A SAML
+  provider links nobody by email, whatever `trustEmail` says.
+- What every realm of Keycloak has (built-in clients, scopes, flows, roles) is
+  left out if it is the same as in Keycloak 26.8.4, and refused if it was
+  changed.
+- What was left out is in the audit event `organization_created` (`leftOut`)
+  and in the log, by name: the answer has no place for it.
+- The realm gets its own signing keys: keys in the export are not taken.
+- The limits are 8 MB, 2,000 items, and 200 clients, identity providers and
+  passwords in clear together. Beyond them, use `hekatekey import`.
 
 ## Client ids
 
@@ -118,7 +148,7 @@ second realm gets a client of the same name. Point the application at
 
 Every item below appears in the report with its severity. The report does not
 yet mention everything it leaves out, such as organizations, authorization
-settings, event settings, client descriptions and role attributes: see the
+settings and event settings: see the
 import rows of the
 [parity matrix](keycloak-parity/admin-api.md) before relying on it.
 

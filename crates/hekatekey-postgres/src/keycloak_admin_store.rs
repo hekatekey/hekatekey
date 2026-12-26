@@ -22,7 +22,7 @@ use hekatekey_identity::smtp_server::SmtpServer;
 use serde_json::{json, Map, Value};
 use sqlx::postgres::PgRow;
 use sqlx::types::Json;
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{PgConnection, PgExecutor, PgPool, Row};
 use uuid::Uuid;
 
 /// The schema (idempotent; run by [`crate::schema::migrate`]).
@@ -241,7 +241,7 @@ pub async fn realm_document(pool: &PgPool, org_id: Uuid) -> Result<Value, Error>
 
 /// Replace the stored fields of a realm's representation.
 pub async fn set_realm_document(
-    pool: &PgPool,
+    executor: impl PgExecutor<'_>,
     org_id: Uuid,
     document: &Value,
 ) -> Result<(), Error> {
@@ -251,7 +251,7 @@ pub async fn set_realm_document(
     )
     .bind(org_id)
     .bind(document)
-    .execute(pool)
+    .execute(executor)
     .await
     .map_err(db_err)?;
     Ok(())
@@ -289,14 +289,14 @@ pub async fn realm_mail_server(
 
 /// Replace, or forget, the realm's mail server.
 pub async fn set_realm_mail_server(
-    pool: &PgPool,
+    executor: impl PgExecutor<'_>,
     org_id: Uuid,
     server: Option<&RealmMailServer>,
 ) -> Result<(), Error> {
     let done = match server {
         None => {
             let forget = "DELETE FROM hekatekey_keycloak_realm_mail_servers WHERE org_id = $1";
-            sqlx::query(forget).bind(org_id).execute(pool).await
+            sqlx::query(forget).bind(org_id).execute(executor).await
         }
         Some(server) => {
             let password = server.password.as_ref();
@@ -316,7 +316,7 @@ pub async fn set_realm_mail_server(
             .bind(password.map(|sealed| &sealed.dek_nonce))
             .bind(password.map(|sealed| &sealed.ciphertext))
             .bind(password.map(|sealed| &sealed.nonce))
-            .execute(pool)
+            .execute(executor)
             .await
         }
     };
@@ -620,14 +620,18 @@ pub async fn user_profile(pool: &PgPool, org_id: Uuid) -> Result<Option<Value>, 
 }
 
 /// Replace the realm's user profile configuration.
-pub async fn set_user_profile(pool: &PgPool, org_id: Uuid, config: &Value) -> Result<(), Error> {
+pub async fn set_user_profile(
+    executor: impl PgExecutor<'_>,
+    org_id: Uuid,
+    config: &Value,
+) -> Result<(), Error> {
     sqlx::query(
         "INSERT INTO hekatekey_keycloak_user_profiles (org_id, config) VALUES ($1, $2) \
          ON CONFLICT (org_id) DO UPDATE SET config = EXCLUDED.config, updated_at = now()",
     )
     .bind(org_id)
     .bind(config)
-    .execute(pool)
+    .execute(executor)
     .await
     .map_err(db_err)?;
     Ok(())

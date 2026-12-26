@@ -1,6 +1,8 @@
 //! `/admin/realms/{realm}/groups`: the organization's groups and their
 //! hierarchy. Names are unique among siblings, as in Keycloak.
 
+use std::collections::HashMap;
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -70,8 +72,17 @@ pub(super) fn group_brief(group: &Group, path: &str) -> Value {
 }
 
 /// A GroupRepresentation with its sub-groups, recursively.
-fn group_tree(all: &[(String, Group)], group: &Group, path: &str, depth: usize) -> Value {
+fn group_tree(
+    all: &[(String, Group)],
+    attributes: &HashMap<Uuid, Value>,
+    group: &Group,
+    path: &str,
+    depth: usize,
+) -> Value {
     let mut value = group_brief(group, path);
+    if let Some(own) = attributes.get(&group.group_id) {
+        value["attributes"] = own.clone();
+    }
     let children: Vec<&(String, Group)> = all
         .iter()
         .filter(|(_, g)| g.parent_group_id == Some(group.group_id))
@@ -81,7 +92,7 @@ fn group_tree(all: &[(String, Group)], group: &Group, path: &str, depth: usize) 
         value["subGroups"] = Value::Array(
             children
                 .iter()
-                .map(|(p, g)| group_tree(all, g, p, depth + 1))
+                .map(|(p, g)| group_tree(all, attributes, g, p, depth + 1))
                 .collect(),
         );
     }
@@ -134,6 +145,7 @@ pub(super) async fn list(
         all.iter()
             .any(|(p, g)| (p == top || p.starts_with(&format!("{top}/"))) && name_matches(g))
     };
+    let attributes = state.keycloak().group_attributes(realm.org_id).await?;
     let brief = q.brief_representation.unwrap_or(false) && term.is_none();
     let top: Vec<Value> = all
         .iter()
@@ -148,7 +160,7 @@ pub(super) async fn list(
                     .count());
                 v
             } else {
-                group_tree(&all, g, p, 0)
+                group_tree(&all, &attributes, g, p, 0)
             }
         })
         .collect();
@@ -189,7 +201,8 @@ async fn with_roles(
     group: &Group,
     path: &str,
 ) -> KcResult<Value> {
-    let mut value = group_tree(all, group, path, 0);
+    let attributes = state.keycloak().group_attributes(realm.org_id).await?;
+    let mut value = group_tree(all, &attributes, group, path, 0);
     let (realm_roles, client_roles) = group_role_view(state, realm, group.group_id).await?;
     value["realmRoles"] = realm_roles;
     value["clientRoles"] = client_roles;
@@ -258,6 +271,7 @@ async fn create_in(
         }
     }
     let name = group::name(&body)?;
+    let attributes = group::attributes(&body)?;
     if sibling_taken(state, realm, parent, &name, None).await? {
         return Err(KcError::conflict(match parent {
             None => format!("Top level group named '{name}' already exists."),
@@ -269,6 +283,12 @@ async fn create_in(
         .groups
         .create_group(realm.org_id, &name, parent)
         .await?;
+    if let Some(attributes) = attributes {
+        state
+            .keycloak()
+            .set_group_attributes(realm.org_id, group.group_id, &attributes)
+            .await?;
+    }
     Ok(group.group_id)
 }
 
@@ -296,6 +316,7 @@ pub(super) async fn children(
     let (_, parent) = find(&state, &realm, &id).await?;
     let all = group_paths(&state, realm.org_id).await?;
     let term = q.search.as_deref().map(search_term);
+    let attributes = state.keycloak().group_attributes(realm.org_id).await?;
     let children: Vec<Value> = all
         .iter()
         .filter(|(_, g)| g.parent_group_id == Some(parent.group_id))
@@ -303,7 +324,7 @@ pub(super) async fn children(
             term.as_deref()
                 .is_none_or(|t| g.name.to_lowercase().contains(t))
         })
-        .map(|(p, g)| group_tree(&all, g, p, 0))
+        .map(|(p, g)| group_tree(&all, &attributes, g, p, 0))
         .collect();
     Ok(Json(Value::Array(page(children, q.first, q.max))))
 }
@@ -327,7 +348,8 @@ pub(super) async fn create_child(
     .await)
 }
 
-/// Rename a group (other fields are accepted and left as they are).
+/// Rename a group, and replace its attributes when `attributes` is given
+/// (other fields are accepted and left as they are).
 pub(super) async fn update(
     State(state): State<HekatekeyState>,
     admin: Admin,
@@ -338,6 +360,8 @@ pub(super) async fn update(
     let realm = admin.realm(&state, &realm).await?;
     let (_, group) = find(&state, &realm, &id).await?;
     let body = object(body)?;
+    let attributes = group::attributes(&body)?;
+    let mut changed = attributes.is_some();
     if body.contains_key("name") {
         let name = group::name(&body)?;
         if name != group.name {
@@ -364,9 +388,18 @@ pub(super) async fn update(
                 .rename_group(realm.org_id, group.group_id, &name)
                 .await
                 .map_err(db("renaming a group"))?;
-            let event = AuditEventType::ScimGroupUpdated;
-            audit(&state, &admin, &context, &realm, event, group.group_id).await;
+            changed = true;
         }
+    }
+    if let Some(attributes) = attributes {
+        state
+            .keycloak()
+            .set_group_attributes(realm.org_id, group.group_id, &attributes)
+            .await?;
+    }
+    if changed {
+        let event = AuditEventType::ScimGroupUpdated;
+        audit(&state, &admin, &context, &realm, event, group.group_id).await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

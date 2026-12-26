@@ -211,6 +211,7 @@ pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, Strin
                 dry_run: args.dry_run,
                 apply_global_settings: args.apply_global_settings,
                 kek,
+                new_realm: None,
             },
         )
         .await

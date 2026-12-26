@@ -302,3 +302,26 @@ pub async fn a_realm_keeps_its_mail_server_and_password_together(stores: &Stores
         assert!(read(acme).await.unwrap().is_none());
     }
 }
+
+/// The attributes of a group are replaced whole, by its own realm only, and
+/// go with it.
+pub async fn a_group_keeps_its_attributes_in_its_realm(stores: &Stores) {
+    let store = keycloak(stores);
+    let (acme, other) = (org(stores, "Acme").await, org(stores, "Other").await);
+    let group = stores.groups.create_group(acme, "bakers", None).await;
+    let group = group.unwrap().group_id;
+    let read = |org| store.group_attributes(org);
+    assert!(read(acme).await.unwrap().is_empty());
+    for wanted in [json!({ "floor": ["1"], "shift": ["a", "b"] }), json!({})] {
+        let set = store.set_group_attributes(acme, group, &wanted);
+        set.await.unwrap();
+        assert_eq!(read(acme).await.unwrap()[&group], wanted);
+    }
+    let foreign = json!({ "floor": ["9"] });
+    let set = store.set_group_attributes(other, group, &foreign);
+    set.await.unwrap();
+    assert_eq!(read(acme).await.unwrap()[&group], json!({}));
+    assert!(read(other).await.unwrap().is_empty());
+    stores.groups.delete_group(acme, group).await.unwrap();
+    assert!(read(acme).await.unwrap().is_empty());
+}

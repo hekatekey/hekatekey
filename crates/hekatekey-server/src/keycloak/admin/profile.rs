@@ -10,6 +10,7 @@
 use axum::extract::{Path, State};
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::keycloak_representation::profile;
 use serde_json::{json, Value};
 
 use super::{Admin, KcError, KcResult, Realm};
@@ -36,43 +37,6 @@ pub(super) async fn get(
     Ok(Json(current(&state, &realm).await?))
 }
 
-fn attributes(config: &Value) -> &[Value] {
-    config
-        .get("attributes")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-}
-
-/// What `DeclarativeUserProfileProvider` refuses: a configuration without
-/// attributes, an attribute without a name or named twice, and one
-/// without `username` or `email`.
-fn validate(config: &Value) -> KcResult<()> {
-    if !config.is_object() {
-        return Err(KcError::bad_request("the body must be a JSON object"));
-    }
-    let mut names = Vec::new();
-    for attribute in attributes(config) {
-        let Some(name) = attribute.get("name").and_then(Value::as_str) else {
-            return Err(KcError::bad_request("Attribute name is missing"));
-        };
-        if names.contains(&name) {
-            return Err(KcError::bad_request(format!(
-                "Duplicit attribute configuration with name '{name}'"
-            )));
-        }
-        names.push(name);
-    }
-    for required in ["username", "email"] {
-        if !names.contains(&required) {
-            return Err(KcError::bad_request(format!(
-                "The attribute '{required}' can not be removed"
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// `PUT /users/profile`: answers the configuration now in force.
 pub(super) async fn put(
     State(state): State<HekatekeyState>,
@@ -81,7 +45,7 @@ pub(super) async fn put(
     Json(config): Json<Value>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
-    validate(&config)?;
+    profile::check(&config)?;
     state
         .keycloak()
         .set_user_profile_config(realm.org_id, &config)
@@ -115,7 +79,7 @@ pub(super) async fn metadata(
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
     let config = current(&state, &realm).await?;
-    let attributes: Vec<Value> = attributes(&config)
+    let attributes: Vec<Value> = profile::attributes(&config)
         .iter()
         .map(|a| {
             let required = a.get("required").is_some_and(|r| {

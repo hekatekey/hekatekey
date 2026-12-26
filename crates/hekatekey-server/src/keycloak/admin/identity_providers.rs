@@ -21,12 +21,18 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{
     IdentityProvider, NewIdentityProvider, ProviderPreset, UpdateIdentityProvider,
 };
+use hekatekey_identity::keycloak_contents::{unmapped, Unmapped};
+use hekatekey_identity::keycloak_representation::string;
+use hekatekey_identity::saml::keycloak::certificate;
+use hekatekey_identity::saml::xmldsig::cert_pem_to_base64_body;
+use hekatekey_identity::saml::{NewSamlIdentityProvider, SamlIdentityProvider};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::{created, db, object, Admin, KcError, KcResult};
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::broker::{prepare_provider, PreparedProvider, ProviderInput};
+use crate::saml::admin as saml;
 use crate::HekatekeyState;
 
 /// What Keycloak shows in place of a stored secret.
@@ -199,17 +205,144 @@ fn parse_kc_input(
     })
 }
 
+/// A provider of either protocol, ready to be created.
+pub(super) enum NewProvider {
+    Oidc(Box<NewIdentityProvider>),
+    Saml(Box<NewSamlIdentityProvider>),
+}
+
+impl NewProvider {
+    fn alias(&self) -> &str {
+        match self {
+            NewProvider::Oidc(provider) => &provider.alias,
+            NewProvider::Saml(provider) => &provider.alias,
+        }
+    }
+}
+
+/// The provider an IdentityProviderRepresentation describes, for `org_id`,
+/// its secret sealed.
+pub(super) async fn prepare(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    body: &Map<String, Value>,
+) -> KcResult<NewProvider> {
+    if body.get("providerId").and_then(Value::as_str) == Some(SAML) {
+        let alias = body.get("alias").and_then(Value::as_str);
+        let alias = alias.ok_or_else(|| KcError::bad_request("`alias` is required"))?;
+        let provider = saml::new_provider(state, org_id, alias, saml_input(alias, body)?).await?;
+        return Ok(NewProvider::Saml(Box::new(provider)));
+    }
+    let input = parse_kc_input(body, None, None)?;
+    let id = Uuid::now_v7();
+    let prepared = prepare_provider(state, org_id, id, input, None).await?;
+    Ok(NewProvider::Oidc(Box::new(NewIdentityProvider {
+        id,
+        org_id,
+        alias: prepared.alias,
+        display_name: prepared.display_name,
+        provider_preset: prepared.preset,
+        issuer_url: prepared.issuer_url,
+        authorization_endpoint: prepared.authorization_endpoint,
+        token_endpoint: prepared.token_endpoint,
+        jwks_uri: prepared.jwks_uri,
+        userinfo_endpoint: prepared.userinfo_endpoint,
+        client_id: prepared.client_id,
+        encrypted_client_secret: prepared.encrypted_client_secret,
+        scopes: prepared.scopes,
+        enabled: prepared.enabled,
+        jit_provisioning: prepared.jit_provisioning,
+        link_by_verified_email: prepared.link_by_verified_email,
+    })))
+}
+
+/// Keycloak's `providerId` of a SAML provider.
+const SAML: &str = "saml";
+
+/// A SAML provider as its own API takes it. `trustEmail` does not link
+/// members by email: SAML does not say whether an email was verified.
+fn saml_input(alias: &str, body: &Map<String, Value>) -> KcResult<saml::ProviderInput> {
+    let empty = Map::new();
+    let config = body.get("config").and_then(Value::as_object);
+    let config = config.unwrap_or(&empty);
+    let follows = cfg_bool(config, "useMetadataDescriptorUrl") == Some(true);
+    let metadata_url = cfg_str(config, "metadataDescriptorUrl").filter(|_| follows);
+    // What the metadata says takes the place of these.
+    let own = |key: &str| cfg_str(config, key).filter(|_| metadata_url.is_none());
+    let certificates = own("signingCertificate").map(|list| {
+        let each = list.split(',').map(certificate);
+        each.collect::<Result<Vec<_>, _>>()
+    });
+    let certificates = certificates
+        .transpose()
+        .map_err(|e| KcError::bad_request(format!("config.signingCertificate: {e}")))?;
+    let flag = |key: &str| body.get(key).and_then(Value::as_bool);
+    Ok(saml::ProviderInput {
+        display_name: string(body, "displayName")
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(alias)
+            .to_string(),
+        metadata_xml: None,
+        entity_id: cfg_str(config, "idpEntityId"),
+        sso_url: own("singleSignOnServiceUrl"),
+        x509_certs_pem: certificates,
+        name_id_format: cfg_str(config, "nameIDPolicyFormat"),
+        want_assertions_signed: cfg_bool(config, "wantAssertionsSigned") == Some(true),
+        enabled: flag("enabled") != Some(false),
+        jit_provisioning: flag("linkOnly") != Some(true),
+        link_by_email: false,
+        allow_idp_initiated: false,
+        group_mappings: Vec::new(),
+        metadata_url,
+        metadata_certificate_pem: None,
+    })
+}
+
+fn saml_representation(p: &SamlIdentityProvider) -> Value {
+    let certificates = p.x509_certs_pem.iter();
+    let certificates = certificates.filter_map(|pem| cert_pem_to_base64_body(pem).ok());
+    let mut config = json!({
+        "idpEntityId": p.entity_id,
+        "singleSignOnServiceUrl": p.sso_url,
+        "signingCertificate": certificates.collect::<Vec<_>>().join(","),
+        "nameIDPolicyFormat": p.name_id_format,
+        "wantAssertionsSigned": p.want_assertions_signed.to_string(),
+        "validateSignature": "true",
+    });
+    if let Some(metadata) = &p.settings.metadata {
+        config["metadataDescriptorUrl"] = json!(metadata.url);
+        config["useMetadataDescriptorUrl"] = json!("true");
+    }
+    json!({
+        "alias": p.alias,
+        "displayName": p.display_name,
+        "internalId": p.id,
+        "providerId": SAML,
+        "enabled": p.enabled,
+        "trustEmail": false,
+        "storeToken": false,
+        "addReadTokenRoleOnCreate": false,
+        "authenticateByDefault": false,
+        "linkOnly": !p.jit_provisioning,
+        "firstBrokerLoginFlowAlias": "first broker login",
+        "config": config,
+    })
+}
+
+/// The SAML provider `alias` of the realm.
+async fn saml_provider(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    alias: &str,
+) -> KcResult<Option<SamlIdentityProvider>> {
+    let provider = state.saml.store.get_provider_by_alias(org_id, alias).await;
+    provider.map_err(db("loading identity provider"))
+}
+
 /// An identity provider signs in whoever it vouches for, administrators
 /// included. So a caller with less than the whole realm may not add one, nor
 /// change who answers for an existing one or have it link members by email.
-fn check_trust(
-    admin: &Admin,
-    before: Option<&IdentityProvider>,
-    after: &PreparedProvider,
-) -> KcResult<()> {
-    let Some(before) = before else {
-        return admin.check_everything();
-    };
+fn check_trust(admin: &Admin, before: &IdentityProvider, after: &PreparedProvider) -> KcResult<()> {
     let links = after.link_by_verified_email && !before.link_by_verified_email;
     let moved = before.provider_preset != after.preset
         || before.issuer_url != after.issuer_url
@@ -237,9 +370,11 @@ pub(super) async fn list(
         .list(realm.org_id)
         .await
         .map_err(db("listing identity providers"))?;
-    Ok(Json(Value::Array(
-        providers.iter().map(representation).collect(),
-    )))
+    let mut shown: Vec<Value> = providers.iter().map(representation).collect();
+    let saml = state.saml.store.list_providers(realm.org_id).await;
+    let saml = saml.map_err(db("listing identity providers"))?;
+    shown.extend(saml.iter().map(saml_representation));
+    Ok(Json(Value::Array(shown)))
 }
 
 /// `POST /admin/realms/{realm}/identity-provider/instances`.
@@ -252,38 +387,39 @@ pub(super) async fn create(
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
     let body = object(body)?;
-    let input = parse_kc_input(&body, None, None)?;
-    let id = Uuid::now_v7();
-    let prepared = prepare_provider(&state, realm.org_id, id, input, None).await?;
-    check_trust(&admin, None, &prepared)?;
-    if crate::broker::alias_taken(&state, realm.org_id, &prepared.alias).await? {
+    // An identity provider signs in whoever it vouches for.
+    admin.check_everything()?;
+    let saml = body.get("providerId").and_then(Value::as_str) == Some(SAML);
+    let Unmapped {
+        unsupported,
+        left_out,
+    } = unmapped(&body);
+    if saml && !unsupported.is_empty() {
+        let message = format!("not supported: {}", unsupported.join("; "));
+        return Err(KcError::not_implemented(message));
+    }
+    let provider = prepare(&state, realm.org_id, &body).await?;
+    let taken = provider.alias().to_string();
+    if crate::broker::alias_taken(&state, realm.org_id, &taken).await? {
         return Err(KcError::conflict(format!(
-            "Identity Provider {} already exists.",
-            prepared.alias
+            "Identity Provider {taken} already exists."
         )));
     }
-    let created_idp = state
-        .storage
-        .identity_providers
-        .create(NewIdentityProvider {
-            id,
-            org_id: realm.org_id,
-            alias: prepared.alias,
-            display_name: prepared.display_name,
-            provider_preset: prepared.preset,
-            issuer_url: prepared.issuer_url,
-            authorization_endpoint: prepared.authorization_endpoint,
-            token_endpoint: prepared.token_endpoint,
-            jwks_uri: prepared.jwks_uri,
-            userinfo_endpoint: prepared.userinfo_endpoint,
-            client_id: prepared.client_id,
-            encrypted_client_secret: prepared.encrypted_client_secret,
-            scopes: prepared.scopes,
-            enabled: prepared.enabled,
-            jit_provisioning: prepared.jit_provisioning,
-            link_by_verified_email: prepared.link_by_verified_email,
-        })
-        .await?;
+    let path = format!(
+        "/admin/realms/{}/identity-provider/instances/{taken}",
+        realm.name
+    );
+    let created_idp = match provider {
+        NewProvider::Oidc(provider) => state.storage.identity_providers.create(*provider).await?,
+        NewProvider::Saml(provider) => {
+            let made = state.saml.store.create_provider(&provider).await?;
+            let event = AuditEventType::SamlProviderCreated;
+            let mut told = saml::audited(&made);
+            told["leftOut"] = json!(left_out);
+            admin.audit(&state, realm.org_id, event, None, told).await;
+            return Ok(created(&state, &path).await);
+        }
+    };
 
     let mut event = client_ctx
         .event(AuditEventType::IdentityProviderCreated)
@@ -299,14 +435,7 @@ pub(super) async fn create(
     }
     login_hardening::record(&state, event).await;
 
-    Ok(created(
-        &state,
-        &format!(
-            "/admin/realms/{}/identity-provider/instances/{}",
-            realm.name, created_idp.alias
-        ),
-    )
-    .await)
+    Ok(created(&state, &path).await)
 }
 
 /// `GET /admin/realms/{realm}/identity-provider/instances/{alias}`.
@@ -316,6 +445,9 @@ pub(super) async fn get(
     Path((realm, alias)): Path<(String, String)>,
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
+    if let Some(provider) = saml_provider(&state, realm.org_id, &alias).await? {
+        return Ok(Json(saml_representation(&provider)));
+    }
     let provider = state
         .storage
         .identity_providers
@@ -335,6 +467,11 @@ pub(super) async fn update(
     Json(body): Json<Value>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
+    if saml_provider(&state, realm.org_id, &alias).await?.is_some() {
+        return Err(KcError::not_implemented(
+            "a SAML provider is changed at /organizations/current/saml/providers",
+        ));
+    }
     let existing = state
         .storage
         .identity_providers
@@ -346,7 +483,7 @@ pub(super) async fn update(
     let input = parse_kc_input(&body, Some(&existing.alias), Some(&existing))?;
     let prepared =
         prepare_provider(&state, realm.org_id, existing.id, input, Some(&existing)).await?;
-    check_trust(&admin, Some(&existing), &prepared)?;
+    check_trust(&admin, &existing, &prepared)?;
 
     let updated = state
         .storage
@@ -396,6 +533,17 @@ pub(super) async fn delete(
     Path((realm, alias)): Path<(String, String)>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
+    if let Some(provider) = saml_provider(&state, realm.org_id, &alias).await? {
+        state
+            .saml
+            .store
+            .delete_provider(realm.org_id, provider.id)
+            .await?;
+        let event = AuditEventType::SamlProviderDeleted;
+        let told = json!({ "providerId": provider.id, "alias": provider.alias });
+        admin.audit(&state, realm.org_id, event, None, told).await;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let deleted = state
         .storage
         .identity_providers

@@ -32,17 +32,22 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine;
+use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::broker::NewIdentityProvider;
 use crate::browser_headers::BrowserHeaders;
 use crate::brute_force::{self, BruteForce};
 use crate::credential::MAX_PBKDF2_ITERATIONS;
 use crate::keycloak_admin_roles::{AdminRole, REALM_MANAGEMENT};
+use crate::keycloak_contents::{NewScope, ScopeNames};
 use crate::keycloak_realm;
+use crate::keycloak_representation::client::kept_fields;
+use crate::keycloak_storage::RealmMailServer;
 use crate::languages::{self, Languages};
 use crate::ldap::component::STORAGE_PROVIDER;
 use crate::ldap::import::{self, PlannedDirectory, PlannedLink};
@@ -55,12 +60,14 @@ use crate::password_rules::PasswordRules;
 use crate::role::Role;
 use crate::saml::keycloak as saml_client;
 use crate::saml::keycloak_key::{active_key, ExportedKey, KEY_PROVIDER};
+use crate::saml::NewSamlIdentityProvider;
 use crate::saml::UpdateSamlServiceProvider;
 use crate::session_lifetimes::{
     ClientLifetimes, LifetimeOverrides, MAX_LIFETIME_SECONDS, WHILE_SIGNED_IN,
 };
-use crate::signing_key::KeyEncryptionKey;
+use crate::signing_key::{KeyEncryptionKey, SealedPrivateKey};
 use crate::slug::{is_valid_slug, SLUG_RULE};
+use crate::storage::StoredClientPolicy;
 
 // ── applying a plan ──────────────────────────────────────────────────────
 
@@ -104,6 +111,9 @@ pub struct ImportSummary {
     /// Findings only the database could tell (validation, existing data).
     pub findings: Vec<Finding>,
     pub dry_run: bool,
+    /// Nothing was written: `findings` says what stands in the way of the
+    /// realm [`ImportRun::new_realm`] asks for.
+    pub refused: bool,
 }
 
 #[derive(Clone)]
@@ -132,6 +142,25 @@ pub struct ImportRun {
     /// What the realm's SAML signing key is sealed with. Without it the key
     /// is reported and left out.
     pub kek: Option<Arc<KeyEncryptionKey>>,
+    /// The realm does not exist yet and is made as this says, with all of
+    /// the plan: whatever cannot be written as planned stops the import
+    /// ([`ImportSummary::refused`]).
+    pub new_realm: Option<NewRealm>,
+}
+
+/// What a realm the Admin API creates has besides its contents.
+#[derive(Clone, Debug)]
+pub struct NewRealm {
+    pub org_id: Uuid,
+    /// The administrator who creates it.
+    pub created_by: Option<Uuid>,
+    /// The organization's settings, as they are stored.
+    pub settings: Value,
+    pub mail_server: Option<RealmMailServer>,
+    pub tokens_not_before: Option<DateTime<Utc>>,
+    pub enabled: bool,
+    /// The fields of the representation kept as they are.
+    pub document: Value,
 }
 
 /// A random secret for clients whose export masked theirs.
@@ -394,7 +423,7 @@ pub struct GlobalSettingsPatch {
 }
 
 /// A client to create (or update on a re-run).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct PlannedClient {
     /// Keycloak's `clientId`, kept as an alias.
     pub keycloak_client_id: String,
@@ -408,14 +437,24 @@ pub struct PlannedClient {
     /// Whether [`Self::secret`] was generated because the export masked
     /// Keycloak's.
     pub secret_generated: bool,
-    /// No consent screen (Keycloak's `consentRequired: false`).
-    pub first_party: bool,
-    pub require_pkce: bool,
-    /// Token and session lifetimes of its own.
-    pub lifetimes: ClientLifetimes,
-    /// CORS origins besides the redirect URIs' own.
-    pub web_origins: Vec<String>,
+    /// [`Self::secret`] made ready before the import.
+    pub issued: Option<IssuedSecret>,
+    /// Consent, PKCE, its lifetimes, and its CORS origins besides the
+    /// redirect URIs' own.
+    pub policy: StoredClientPolicy,
+    /// The fields of the representation kept as they are.
+    pub extras: Map<String, Value>,
+    /// Its client scopes; `None` for the realm's.
+    pub scopes: Option<ScopeNames>,
     pub enabled: bool,
+}
+
+/// A client secret as it is stored.
+#[derive(Clone)]
+pub struct IssuedSecret {
+    pub hash: String,
+    pub sealed: Option<SealedPrivateKey>,
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 impl std::fmt::Debug for PlannedClient {
@@ -443,6 +482,8 @@ pub struct PlannedRole {
     pub client: Option<String>,
     pub name: String,
     pub description: Option<String>,
+    /// Attribute names to lists of values.
+    pub attributes: Value,
     /// Keycloak's composite definition, as exported.
     pub composites: Option<Value>,
 }
@@ -512,7 +553,7 @@ pub struct PlannedServiceAccount {
 }
 
 /// Everything the import writes, and everything it reports.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ImportPlan {
     /// The realm name.
     pub realm: String,
@@ -522,6 +563,10 @@ pub struct ImportPlan {
     pub display_name: String,
     pub organization_settings: OrganizationSettingsPatch,
     pub global_settings: GlobalSettingsPatch,
+    /// Its client scopes; `None` leaves them to the first use of the realm.
+    pub scopes: Option<Vec<NewScope>>,
+    /// The configuration of its user profile, when it is not Keycloak's.
+    pub user_profile: Option<Value>,
     pub roles: Vec<PlannedRole>,
     pub groups: Vec<PlannedGroup>,
     pub clients: Vec<PlannedClient>,
@@ -531,6 +576,8 @@ pub struct ImportPlan {
     pub saml_key: Option<ExportedKey>,
     pub users: Vec<PlannedUser>,
     pub service_accounts: Vec<PlannedServiceAccount>,
+    pub identity_providers: Vec<NewIdentityProvider>,
+    pub saml_identity_providers: Vec<NewSamlIdentityProvider>,
     pub findings: Vec<Finding>,
 }
 
@@ -684,6 +731,10 @@ pub fn plan_import(
         display_name,
         organization_settings,
         global_settings,
+        scopes: None,
+        user_profile: None,
+        identity_providers: Vec::new(),
+        saml_identity_providers: Vec::new(),
         roles,
         groups,
         clients,
@@ -1077,6 +1128,7 @@ fn plan_roles(
             client: None,
             name: role.name.clone(),
             description: role.description.clone(),
+            attributes: json!(role.attributes),
             composites: role.composites.clone(),
         });
     }
@@ -1089,6 +1141,7 @@ fn plan_roles(
                 client: Some(client.clone()),
                 name: role.name.clone(),
                 description: role.description.clone(),
+                attributes: json!(role.attributes),
                 composites: role.composites.clone(),
             });
         }
@@ -1684,17 +1737,33 @@ fn plan_client(
         );
     }
 
+    let mut body = client.rest.clone();
+    body.insert("webOrigins".into(), json!(client.web_origins));
+    if let Some(root) = client.root_url.as_deref().filter(|u| !u.starts_with("${")) {
+        body.insert("rootUrl".into(), root.into());
+    }
+    if client.frontchannel_logout {
+        body.insert("frontchannelLogout".into(), true.into());
+    }
+    let attributes = client.attributes.clone().into_iter().collect();
+    let extras = kept_fields(&body, attributes, &metadata.to_json(), Map::new());
     Some(PlannedClient {
         keycloak_client_id: client.client_id.clone(),
         client_id: hekatekey_client_id(realm, &client.client_id),
         metadata,
         secret,
         secret_generated,
-        first_party: !client.consent_required,
-        require_pkce,
-        lifetimes,
+        issued: None,
+        policy: StoredClientPolicy {
+            first_party: !client.consent_required,
+            require_pkce,
+            lifetimes,
+            web_origins,
+            ..StoredClientPolicy::default()
+        },
+        extras,
+        scopes: None,
         enabled: client.enabled != Some(false),
-        web_origins,
     })
 }
 
@@ -2269,7 +2338,7 @@ mod tests {
             plan.clients[0].metadata.redirect_uris,
             vec!["https://spa.test/cb"]
         );
-        assert!(plan.clients[0].require_pkce);
+        assert!(plan.clients[0].policy.require_pkce);
     }
 
     #[test]
@@ -2292,7 +2361,7 @@ mod tests {
             ]
         );
         assert_eq!(c.secret.as_deref(), Some("s"));
-        assert_eq!(c.web_origins, vec!["https://other.test"]);
+        assert_eq!(c.policy.web_origins, vec!["https://other.test"]);
         assert!(c.client_id.starts_with("wsc_"));
         assert!(crate::oauth_client::looks_like_client_id(&c.client_id));
         assert_eq!(c.client_id, hekatekey_client_id("test", "web"));
