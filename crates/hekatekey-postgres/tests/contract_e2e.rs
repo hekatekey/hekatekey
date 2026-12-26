@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use hekatekey_identity::storage::Storage;
 use hekatekey_storage_contract::configuration::ConfigurationStores;
-use hekatekey_storage_contract::installation::InstallationStores;
+use hekatekey_storage_contract::installation::{InstallationStores, OperatorStores};
 use hekatekey_storage_contract::logout::LogoutStores;
 use hekatekey_storage_contract::pages::PagesStores;
 use hekatekey_storage_contract::saml::SamlStores;
@@ -113,6 +113,15 @@ async fn open_installation() -> Option<(InstallationStores, TestDb)> {
         settings: storage.settings,
         orgs: storage.orgs,
         credentials: storage.credentials,
+    };
+    Some((stores, db))
+}
+
+async fn open_operator() -> Option<(OperatorStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let stores = OperatorStores {
+        installer: storage.installer,
+        orgs: storage.orgs,
         admin: storage.admin,
     };
     Some((stores, db))
@@ -141,6 +150,7 @@ hekatekey_storage_contract::directory_contract!(open_directories);
 hekatekey_storage_contract::installation_contract!(open_installation);
 hekatekey_storage_contract::keycloak_contract!(open);
 hekatekey_storage_contract::logout_contract!(open_logout);
+hekatekey_storage_contract::operator_contract!(open_operator);
 hekatekey_storage_contract::pages_contract!(open_pages);
 hekatekey_storage_contract::saml_contract!(open_saml);
 

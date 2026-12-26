@@ -344,6 +344,17 @@ macro_rules! installation_contract {
     };
 }
 
+/// [`identity_contract!`] for the rights `init` gives; `$open` returns
+/// [`OperatorStores`](installation::OperatorStores).
+#[macro_export]
+macro_rules! operator_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            installation::only_the_operator_administers_the_platform,
+        }
+    };
+}
+
 /// [`identity_contract!`] for OpenID Connect logout; `$open` returns
 /// [`LogoutStores`](logout::LogoutStores).
 #[macro_export]

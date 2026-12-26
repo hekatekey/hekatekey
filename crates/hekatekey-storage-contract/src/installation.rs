@@ -1,5 +1,5 @@
 //! What `hekatekey init` relies on. Run with
-//! [`crate::installation_contract!`].
+//! [`crate::installation_contract!`] and [`crate::operator_contract!`].
 
 use std::sync::Arc;
 
@@ -22,6 +22,13 @@ pub struct InstallationStores {
     pub settings: Arc<dyn SettingsStore>,
     pub orgs: Arc<dyn OrganizationStore>,
     pub credentials: Arc<dyn CredentialStore>,
+}
+
+/// What the scenario of the first operator's rights uses besides.
+#[derive(Clone)]
+pub struct OperatorStores {
+    pub installer: Arc<dyn Installer>,
+    pub orgs: Arc<dyn OrganizationStore>,
     pub admin: Arc<dyn AdminStorage>,
 }
 
@@ -102,7 +109,6 @@ pub async fn an_installation_writes_everything_once(stores: &InstallationStores)
     assert_eq!(stores.settings.list().await.unwrap().len(), 1);
     let user = stores.orgs.get_user_by_email("ops@example.test").await;
     assert_eq!(user.unwrap().user_id, operator);
-    assert!(stores.admin.is_platform_admin(operator).await.unwrap());
     let password = stores.credentials.get_password_hash(operator).await;
     assert_eq!(password.unwrap(), "hash");
     let membership = stores.orgs.get_membership(org, operator).await.unwrap();
@@ -135,7 +141,6 @@ pub async fn a_seed_is_written_with_the_installation(stores: &InstallationStores
     };
     let ada = stores.orgs.get_user_by_email("ada@example.test").await;
     let ada = ada.unwrap().user_id;
-    assert!(!stores.admin.is_platform_admin(ada).await.unwrap());
     for (org, user, role) in [(org, ada, Role::Viewer), (more, operator_id, Role::Admin)] {
         let membership = stores.orgs.get_membership(org, user).await.unwrap();
         assert_eq!(membership.role, role);
@@ -166,4 +171,17 @@ pub async fn storage_with_accounts_is_not_initialized(stores: &InstallationStore
     let refused = stores.installer.initialize(installation(Uuid::now_v7(), 0));
     assert_eq!(refused.await.unwrap_err().status_code(), 400);
     assert_empty(stores).await;
+}
+
+pub async fn only_the_operator_administers_the_platform(stores: &OperatorStores) {
+    let mut install = installation(Uuid::now_v7(), 0);
+    install.provisioning.accounts = vec![account("ada@example.test")];
+    let outcome = stores.installer.initialize(install).await.unwrap();
+    let InitOutcome::Initialized { operator_id, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    let ada = stores.orgs.get_user_by_email("ada@example.test").await;
+    let ada = ada.unwrap().user_id;
+    assert!(stores.admin.is_platform_admin(operator_id).await.unwrap());
+    assert!(!stores.admin.is_platform_admin(ada).await.unwrap());
 }
