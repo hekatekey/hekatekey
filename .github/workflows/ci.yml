@@ -67,6 +67,9 @@ jobs:
       - name: The server builds without a storage backend
         run: cargo check -p hekatekey-server --lib
 
+      - name: Resource server SDK builds without optional web framework features
+        run: cargo check -p hekatekey-resource --no-default-features --lib
+
       - name: Check OpenAPI document
         run: cargo run -p hekatekey -- openapi --check
 
@@ -155,6 +158,37 @@ jobs:
           cargo install cargo-audit --locked
           cargo audit
 
+  helm:
+    name: Helm chart (lint and template)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Lint and render Helm chart
+        run: |
+          helm lint deploy/helm/hekatekey
+          helm template hekatekey deploy/helm/hekatekey > /dev/null
+          helm template hekatekey deploy/helm/hekatekey \
+            --set server.tls.secretName=hekatekey-tls \
+            --set podDisruptionBudget.maxUnavailable=1 \
+            --set networkPolicy.enabled=true \
+            --set unsealSecretName=hekatekey-unseal \
+            --set autoscaling.enabled=true > /dev/null
+          # Verify maxUnavailable overrides minAvailable cleanly (never both).
+          pdb=$(helm template hekatekey deploy/helm/hekatekey \
+            --show-only templates/pdb.yaml \
+            --set podDisruptionBudget.maxUnavailable=1)
+          echo "$pdb" | grep -q "maxUnavailable: 1"
+          if echo "$pdb" | grep -q "minAvailable:"; then
+            echo "expected minAvailable to be omitted when maxUnavailable is set" >&2
+            exit 1
+          fi
+          # Verify autoscaling refuses empty unsealSecretName unless allowed.
+          if helm template hekatekey deploy/helm/hekatekey \
+            --set autoscaling.enabled=true >/dev/null 2>&1; then
+            echo "expected autoscaling without unsealSecretName to fail" >&2
+            exit 1
+          fi
+
   secrets:
     name: Secret scan (gitleaks)
     runs-on: ubuntu-latest
@@ -164,5 +198,8 @@ jobs:
           fetch-depth: 0
       - name: gitleaks
         run: |
-          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.28.0/gitleaks_8.28.0_linux_x64.tar.gz | tar -xz gitleaks
-          ./gitleaks dir . --no-banner --redact
+          curl -sSfL -o gitleaks.tar.gz \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.28.0/gitleaks_8.28.0_linux_x64.tar.gz
+          echo "a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          ./gitleaks git . --no-banner --redact

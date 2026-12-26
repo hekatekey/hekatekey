@@ -3750,6 +3750,7 @@ async fn a_token_given_to_an_application_administers_only_with_the_scope_for_it(
     let realm = app.url(&format!("/admin/realms/{}", user.org));
     // Operators are no exception.
     make_operator(&app, &user).await;
+    let globex = signup(&app, "eve@example.com", "Globex").await;
 
     let browser = Browser::new(&app);
     for (scope, status) in [
@@ -3765,6 +3766,29 @@ async fn a_token_given_to_an_application_administers_only_with_the_scope_for_it(
             .await
             .unwrap();
         assert_eq!(answer.status().as_u16(), status, "{scope}");
+        // It is the one organization's, though the person operates them all.
+        let bearer = tokens["access_token"].as_str().unwrap();
+        for (path, status) in [
+            (format!("/admin/realms/{}", globex.org), 404),
+            (format!("/admin/realms/{}/users", globex.org), 404),
+            ("/admin/realms/master".to_string(), 404),
+        ] {
+            let answer = reqwest::Client::new()
+                .get(app.url(&path))
+                .bearer_auth(bearer)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(answer.status().as_u16(), status, "{scope} {path}");
+        }
+        let made = reqwest::Client::new()
+            .post(app.url("/admin/realms"))
+            .bearer_auth(bearer)
+            .json(&json!({ "realm": "initech" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(made.status().as_u16(), 403, "{scope}");
     }
 
     // An application that registers itself does not get such a scope, even

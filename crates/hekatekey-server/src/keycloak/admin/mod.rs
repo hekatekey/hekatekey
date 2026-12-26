@@ -9,7 +9,9 @@
 //! (or its id, while it has none). `master` is the platform itself: only
 //! platform operators sign in to it, and its admin tokens administer every
 //! realm. An organization's own owners and admins administer their realm,
-//! and so does an API key of the organization holding [`ADMIN_SCOPE`]. A
+//! and so does an API key of the organization holding [`ADMIN_SCOPE`], or a
+//! token with that scope one of them gave an application: that realm alone,
+//! also when they operate the platform. A
 //! service account, or a member, with roles of the `realm-management`
 //! client may do what those roles allow and no more ([`permissions`]).
 //! Anyone else is answered 404 for a realm that is not theirs, exactly like
@@ -74,10 +76,11 @@ use uuid::Uuid;
 
 use self::permissions::{Access, Need};
 use crate::auth::login_hardening::{record, ClientContext};
+use crate::auth::DelegatedToken;
 use crate::scim::auth::{Actor, Caller};
 use crate::scim::render::Base;
 use crate::scim::service::Ctx;
-use crate::{HekatekeyState, Principal};
+use crate::{HekatekeyState, Principal, VerifiedToken};
 
 /// The scope an API key (or a client-credentials token) needs to administer
 /// its own organization through this API, all of it: what Keycloak's
@@ -625,22 +628,24 @@ impl FromRequestParts<HekatekeyState> for Admin {
                 "HTTP 401 Unauthorized",
             ));
         };
-        // A token a person gave an application administers only with the
-        // scope for it; on its own it is not the person at the keyboard.
-        let delegated = !principal.allows(ADMIN_SCOPE)
-            && parts
-                .extensions
-                .get::<crate::auth::DelegatedToken>()
-                .is_some();
+        // An agent never administers identities, nor in a person's name.
+        let acted = |token: &VerifiedToken| token.0.act.is_some() || token.0.agent_id.is_some();
+        if parts.extensions.get::<VerifiedToken>().is_some_and(acted) {
+            return Err(KcError::forbidden());
+        }
+        // A token a person gave an application is not the person at the
+        // keyboard. It administers their organization only with the scope for
+        // it, and never the platform.
+        let application = parts.extensions.get::<DelegatedToken>().is_some();
+        let delegated = application && !principal.allows(ADMIN_SCOPE);
         let operator = match &principal {
-            Principal::User { .. } if delegated => false,
+            Principal::User { .. } if application => false,
             Principal::User {
                 user_id,
                 session_id,
                 ..
             } => crate::auth::federated::is_operator(state, *user_id, *session_id).await?,
             Principal::ApiKey { .. } => false,
-            // An agent never administers identities.
             Principal::Agent { .. } => return Err(KcError::forbidden()),
         };
         let access = Admin::access_of(state, &principal, operator, delegated).await?;
