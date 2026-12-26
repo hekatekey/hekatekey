@@ -1091,11 +1091,15 @@ async fn kc_idp_hint_redirects_directly_and_login_page_renders_idp_buttons() {
     }
     assert_eq!(status_of(&browser, me.clone()).await, StatusCode::OK);
 
-    // A password is not theirs to change: refused, not skipped.
+    // A password is not theirs to change: not asked, and that is recorded.
     demand("UPDATE_PASSWORD").await.unwrap();
-    let (browser, answer) = through().await;
-    assert!(answer.contains("error=access_denied"), "{answer}");
-    assert_eq!(status_of(&browser, me).await, StatusCode::UNAUTHORIZED);
+    let (browser, page) = through().await;
+    assert!(page.contains("/consent"), "{page}");
+    assert_eq!(status_of(&browser, me).await, StatusCode::OK);
+    let recorded = sqlx::query(
+        "SELECT 1 FROM hekatekey_audit_events WHERE event_type = 'required_actions_not_asked'",
+    );
+    assert!(!recorded.fetch_all(&server.pool).await.unwrap().is_empty());
 
     server.db.cleanup().await;
 }
