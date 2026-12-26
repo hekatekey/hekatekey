@@ -88,6 +88,7 @@ async fn resets_cascade_with_their_user() {
             "ada@example.com",
             &hash_password_reset_token("x"),
             Duration::minutes(60),
+            None,
         )
         .await
         .unwrap();

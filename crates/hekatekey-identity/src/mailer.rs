@@ -139,6 +139,33 @@ pub fn password_reset_email(to: &str, link: &str, ttl_minutes: i64) -> EmailMess
     }
 }
 
+/// The link with which an administrator gives an account its first password.
+pub fn first_password_email(
+    to: &str,
+    organization_name: &str,
+    link: &str,
+    ttl_minutes: i64,
+) -> EmailMessage {
+    let text_body = format!(
+        "{organization_name} has an account for you.\n\n\
+         Choose its password here:\n{link}\n\n\
+         This link works once and expires in {ttl_minutes} minutes."
+    );
+    let html_body = format!(
+        "<p>{} has an account for you.</p>\
+         <p><a href=\"{}\">Choose its password</a></p>\
+         <p>This link works once and expires in {ttl_minutes} minutes.</p>",
+        html_escape(organization_name),
+        html_escape(link)
+    );
+    EmailMessage {
+        to: to.to_string(),
+        subject: "Choose the password of your account".to_string(),
+        text_body,
+        html_body: Some(html_body),
+    }
+}
+
 /// The email with the code that proves an address.
 pub fn verification_email(to: &str, code: &str, ttl_minutes: i64) -> EmailMessage {
     let text_body = format!(

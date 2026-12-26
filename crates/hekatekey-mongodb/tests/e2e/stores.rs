@@ -143,7 +143,7 @@ impl World {
         let (token, hour) = (format!("reset {user_id}"), Duration::hours(1));
         let reset = self
             .resets
-            .create_password_reset(user_id, &email, &token, hour);
+            .create_password_reset(user_id, &email, &token, hour, None);
         reset.await.expect("reset");
     }
 }
@@ -787,7 +787,13 @@ async fn deleted_parents_refuse_mfa_challenges_invitations_resets_and_name_ids()
     let invite = w.invite(org, ada, "grace@acme.test").await;
     let reset = w
         .resets
-        .create_password_reset(ada, "ada@acme.test", "reset-hash-1", Duration::minutes(10))
+        .create_password_reset(
+            ada,
+            "ada@acme.test",
+            "reset-hash-1",
+            Duration::minutes(10),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -837,7 +843,13 @@ async fn deleted_parents_refuse_mfa_challenges_invitations_resets_and_name_ids()
     let bob = w.user(Some("bob@acme.test")).await;
     let used = w
         .resets
-        .create_password_reset(bob, "bob@acme.test", "reset-hash-2", Duration::minutes(10))
+        .create_password_reset(
+            bob,
+            "bob@acme.test",
+            "reset-hash-2",
+            Duration::minutes(10),
+            None,
+        )
         .await
         .unwrap();
     assert!(w
@@ -847,7 +859,13 @@ async fn deleted_parents_refuse_mfa_challenges_invitations_resets_and_name_ids()
         .unwrap());
     let fresh = w
         .resets
-        .create_password_reset(ada, "ada@acme.test", "reset-hash-3", Duration::minutes(10))
+        .create_password_reset(
+            ada,
+            "ada@acme.test",
+            "reset-hash-3",
+            Duration::minutes(10),
+            None,
+        )
         .await
         .unwrap();
     for uid in [ada, bob] {

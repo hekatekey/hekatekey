@@ -391,6 +391,10 @@ without one, through the deployment's (`[smtp]` or `mailer`).
 - A password reset link opens the account in every organization it belongs to.
   For an account of several organizations, or of a platform operator, it goes
   through the deployment's server, never through one of theirs.
+- `execute-actions-email` with `UPDATE_PASSWORD` also gives a first password, to
+  a user of this organization alone who has no other way in: no passkey, no
+  identity provider, no directory. Never to a platform operator. That is asked
+  again when the link is used. "Forgot password" gives none.
 - An account gets up to three password reset emails an hour. One the mail server
   did not take counts too, unless the server could not even be looked for: a
   forbidden address, a name that does not resolve.

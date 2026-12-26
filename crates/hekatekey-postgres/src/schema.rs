@@ -1155,6 +1155,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Shared Signals streams an administrator stopped",
         sql: crate::ssf_store::STOPPED_MIGRATIONS,
     },
+    Migration {
+        version: "0035_first_password_links",
+        description: "Links an administrator sends for a first password",
+        sql: crate::password_reset_store::FIRST_PASSWORD_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.
