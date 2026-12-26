@@ -342,7 +342,10 @@ pub(super) async fn update(
         let name = group::name(&body)?;
         if name != group.name {
             // Other systems put people in a group by its name.
-            admin.check_grants(&realm, &group_grants(&state, &realm, group.group_id).await?)?;
+            admin.check_grants(
+                &realm,
+                &group_grants(&state, realm.org_id, group.group_id).await?,
+            )?;
             if sibling_taken(
                 &state,
                 &realm,

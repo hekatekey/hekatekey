@@ -59,6 +59,7 @@ pub fn storage(pool: PgPool) -> Storage {
         identity_providers: Arc::new(PgIdentityProviderStore::new(pool.clone())),
         broker_states: Arc::new(PgBrokerStateStore::new(pool.clone())),
         broker_identities: Arc::new(PgBrokerFederatedIdentityStore::new(pool.clone())),
+        saml_identities: Arc::new(PgBrokerFederatedIdentityStore::saml(pool.clone())),
         subject_salt: Arc::new(PgSubjectSaltStore::new(pool.clone())),
         scim: Arc::new(PgScimStore::new(pool.clone())),
         ssf: Arc::new(PgSsfStore::new(pool.clone())),

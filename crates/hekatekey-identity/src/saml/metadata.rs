@@ -1,26 +1,26 @@
 //! SAML 2.0 Metadata XML parsing (IdP metadata import) and generation
 //! (SP metadata and IdP metadata descriptors).
 
-use super::c14n::{element_text, parse_xml_strict, xml_escape};
+use chrono::Duration;
+use roxmltree::Node;
+
+use super::c14n::{element_text, parse_xml_strict, validate_unique_ids, xml_escape};
 use super::models::{validate_signing_certs, ParsedIdpMetadata};
-use super::xmldsig::{cert_pem_to_base64_body, der_to_pem, parse_x509_cert_der};
+use super::sp::parse_saml_instant;
+use super::xmldsig::{
+    cert_pem_to_base64_body, der_to_pem, extract_public_key_from_pem, parse_x509_cert_der,
+    verify_enveloped_signature,
+};
 use super::{
     SamlError, BINDING_HTTP_POST, BINDING_HTTP_REDIRECT, NAMEID_FORMAT_EMAIL,
     NAMEID_FORMAT_PERSISTENT, NAMEID_FORMAT_TRANSIENT, NAMEID_FORMAT_UNSPECIFIED, NS_DS, NS_MD,
     NS_SAMLP,
 };
 
-/// Parse an upstream IdP's SAML 2.0 `<md:EntityDescriptor>` metadata XML.
-///
-/// Rejects DTD/XXE declarations before parsing. Extracts `entityID`, HTTP-Redirect
-/// and HTTP-POST `SingleSignOnService` URLs, every signing X.509 certificate (normalized
-/// to PEM and validated for RSA/P-256 support), and advertised `NameIDFormat`s.
-pub fn parse_idp_metadata(xml: &str) -> Result<ParsedIdpMetadata, SamlError> {
-    let doc = parse_xml_strict(xml)?;
-    let root = doc.root_element();
-
-    // Locate <md:EntityDescriptor> (either root or first child inside <md:EntitiesDescriptor>).
-    let entity_desc = if root.tag_name().namespace() == Some(NS_MD)
+/// The `<md:EntityDescriptor>` read: the root, or the first of an
+/// `<md:EntitiesDescriptor>`.
+fn entity_descriptor<'a, 'input>(root: Node<'a, 'input>) -> Result<Node<'a, 'input>, SamlError> {
+    let descriptor = if root.tag_name().namespace() == Some(NS_MD)
         && root.tag_name().name() == "EntityDescriptor"
     {
         root
@@ -41,6 +41,76 @@ pub fn parse_idp_metadata(xml: &str) -> Result<ParsedIdpMetadata, SamlError> {
             "root element must be md:EntityDescriptor".into(),
         ));
     };
+    Ok(descriptor)
+}
+
+/// Whether one of the keys of `certs_pem` signed the metadata document: the
+/// whole of it, or the `<md:EntityDescriptor>` [`parse_idp_metadata`] reads.
+/// A certificate inside the document is never asked.
+pub fn metadata_is_signed_by(xml: &str, certs_pem: &[String]) -> bool {
+    signed_by(xml, certs_pem).unwrap_or(false)
+}
+
+fn signed_by(xml: &str, certs_pem: &[String]) -> Result<bool, SamlError> {
+    let doc = parse_xml_strict(xml)?;
+    validate_unique_ids(&doc)?;
+    let keys = certs_pem
+        .iter()
+        .map(|cert| extract_public_key_from_pem(cert))
+        .collect::<Result<Vec<_>, _>>()?;
+    let root = doc.root_element();
+    for element in [root, entity_descriptor(root)?] {
+        let mut signatures = element.children().filter(|c| {
+            c.tag_name().namespace() == Some(NS_DS) && c.tag_name().name() == "Signature"
+        });
+        if let (Some(signature), None) = (signatures.next(), signatures.next()) {
+            if verify_enveloped_signature(element, signature, &keys).is_ok() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// An `xs:duration` of days, hours, minutes and seconds. Months and years
+/// have no fixed length: such a cache time is longer than any used here.
+fn parse_duration(raw: &str) -> Option<Duration> {
+    let (days, time) = match raw.trim().strip_prefix('P')?.split_once('T') {
+        Some((days, time)) => (days, time),
+        None => (raw.trim().strip_prefix('P')?, ""),
+    };
+    let mut total = 0i64;
+    for (part, units) in [
+        (days, [('Y', 31_536_000), ('M', 2_592_000), ('D', 86_400)]),
+        (time, [('H', 3600), ('M', 60), ('S', 1)]),
+    ] {
+        let mut number = String::new();
+        for c in part.chars() {
+            if c.is_ascii_digit() || c == '.' {
+                number.push(c);
+                continue;
+            }
+            let (_, seconds) = units.iter().find(|(unit, _)| *unit == c)?;
+            let whole: i64 = number.split('.').next()?.parse().ok()?;
+            total = total.checked_add(whole.checked_mul(*seconds)?)?;
+            number.clear();
+        }
+        if !number.is_empty() {
+            return None;
+        }
+    }
+    Duration::try_seconds(total)
+}
+
+/// Parse an upstream IdP's SAML 2.0 `<md:EntityDescriptor>` metadata XML.
+///
+/// Rejects DTD/XXE declarations before parsing. Extracts `entityID`, HTTP-Redirect
+/// and HTTP-POST `SingleSignOnService` URLs, every signing X.509 certificate (normalized
+/// to PEM and validated for RSA/P-256 support), and advertised `NameIDFormat`s.
+pub fn parse_idp_metadata(xml: &str) -> Result<ParsedIdpMetadata, SamlError> {
+    let doc = parse_xml_strict(xml)?;
+    let root = doc.root_element();
+    let entity_desc = entity_descriptor(root)?;
 
     let entity_id = entity_desc
         .attribute("entityID")
@@ -120,12 +190,29 @@ pub fn parse_idp_metadata(xml: &str) -> Result<ParsedIdpMetadata, SamlError> {
     }
     let x509_certs_pem = validate_signing_certs(&signing_certs)?;
 
+    // Each limits what is inside it.
+    let covering = [root, entity_desc, idp_desc];
+    let valid_until = covering
+        .iter()
+        .filter_map(|element| element.attribute("validUntil"))
+        .map(parse_saml_instant)
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .min();
+    let cache_duration = covering
+        .iter()
+        .filter_map(|element| element.attribute("cacheDuration"))
+        .filter_map(parse_duration)
+        .min();
+
     Ok(ParsedIdpMetadata {
         entity_id,
         sso_redirect_url,
         sso_post_url,
         x509_certs_pem,
         name_id_formats,
+        valid_until,
+        cache_duration,
     })
 }
 
@@ -222,4 +309,88 @@ pub fn generate_idp_metadata(
          </md:EntityDescriptor>",
         entity_id = xml_escape(entity_id),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+
+    use super::*;
+    use crate::saml::xmldsig::sign_enveloped_xml;
+    use crate::saml::{build_self_signed_cert, SamlSigningAlgorithm, SamlXmlSigner};
+    use crate::signing_key::{
+        generate_signing_key_for, open_private_key, KeyEncryptionKey, KeyEncryptionKeyRing,
+        SigningAlgorithm,
+    };
+
+    fn signer() -> SamlXmlSigner {
+        let kek = KeyEncryptionKey::from_bytes(&[1; 32]).unwrap();
+        let alg = SigningAlgorithm::Es256;
+        let key = generate_signing_key_for(alg, &kek).unwrap();
+        let ring = KeyEncryptionKeyRing::new(kek);
+        let pkcs8 = open_private_key(&ring, &key.kid, &key.sealed_private).unwrap();
+        let cert = build_self_signed_cert(&pkcs8, alg, "idp", Utc::now(), &key.kid).unwrap();
+        SamlXmlSigner::from_pkcs8_and_cert(SamlSigningAlgorithm::EcdsaSha256, &pkcs8, &cert)
+            .unwrap()
+    }
+
+    fn document(cert: &str, attributes: &str) -> String {
+        generate_idp_metadata(
+            "https://idp.test",
+            "https://idp.test/sso",
+            None,
+            false,
+            &[cert],
+        )
+        .unwrap()
+        .replace(
+            "<md:EntityDescriptor ",
+            &format!("<md:EntityDescriptor ID=\"_m\" {attributes} "),
+        )
+    }
+
+    #[test]
+    fn a_document_is_vouched_for_by_a_key_known_beforehand() {
+        let (old, new) = (signer(), signer());
+        let known = [old.cert_pem().to_string()];
+        let plain = document(new.cert_pem(), "");
+        assert!(!metadata_is_signed_by(&plain, &known));
+        let by_old = sign_enveloped_xml(&plain, "_m", &old).unwrap();
+        assert!(metadata_is_signed_by(&by_old, &known));
+        // By the key it announces: anybody can do that.
+        let by_new = sign_enveloped_xml(&plain, "_m", &new).unwrap();
+        assert!(!metadata_is_signed_by(&by_new, &known));
+        let changed = by_old.replace("https://idp.test/sso", "https://evil.test/sso");
+        assert!(!metadata_is_signed_by(&changed, &known));
+        // The signed descriptor beside the one that is read.
+        let evil = document(new.cert_pem(), "").replace("ID=\"_m\"", "ID=\"_e\"");
+        let body = |xml: &str| xml.split_once("?>").unwrap().1.to_string();
+        let both = format!(
+            "<md:EntitiesDescriptor xmlns:md=\"{NS_MD}\">{}{}</md:EntitiesDescriptor>",
+            body(&evil),
+            body(&by_old),
+        );
+        assert!(!metadata_is_signed_by(&both, &known));
+        assert!(!metadata_is_signed_by("<not", &known));
+    }
+
+    #[test]
+    fn the_shortest_life_counts() {
+        let cert = signer();
+        let parsed = parse_idp_metadata(&document(
+            cert.cert_pem(),
+            "validUntil=\"2027-01-02T03:04:05Z\" cacheDuration=\"PT1H30M\"",
+        ))
+        .unwrap();
+        assert_eq!(parsed.valid_until.unwrap().timestamp(), 1_798_859_045);
+        assert_eq!(parsed.cache_duration, Some(Duration::minutes(90)));
+        let parsed = parse_idp_metadata(&document(cert.cert_pem(), "")).unwrap();
+        assert_eq!((parsed.valid_until, parsed.cache_duration), (None, None));
+        let bad = document(cert.cert_pem(), "validUntil=\"tomorrow\"");
+        assert!(parse_idp_metadata(&bad).is_err());
+        assert_eq!(parse_duration("P1DT2S"), Some(Duration::seconds(86_402)));
+        for bad in ["", "P1", "1D", "PT1X", "P99999999999999999999D"] {
+            assert_eq!(parse_duration(bad), None, "{bad}");
+        }
+    }
 }

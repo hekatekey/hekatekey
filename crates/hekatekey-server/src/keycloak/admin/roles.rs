@@ -18,6 +18,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::keycloak_admin_roles::AdminRoles;
 use hekatekey_identity::keycloak_representation::{client::client_uuid, role};
 use hekatekey_identity::keycloak_storage::{KeycloakRole, RoleHolder};
 use hekatekey_identity::oauth_client::OAuthClient;
@@ -440,7 +441,7 @@ async fn add_composites(
             return Err(KcError::bad_request("a role cannot contain itself"));
         }
         // No cycles: the parent must not be reachable from the child.
-        if closure(state, realm, &[row.role_id])
+        if closure(state, realm.org_id, &[row.role_id])
             .await?
             .contains(&parent)
         {
@@ -473,10 +474,10 @@ async fn remove_composites(
 }
 
 /// `ids` and every role they contain, transitively.
-async fn closure(state: &HekatekeyState, realm: &Realm, ids: &[Uuid]) -> KcResult<HashSet<Uuid>> {
+async fn closure(state: &HekatekeyState, org_id: Uuid, ids: &[Uuid]) -> KcResult<HashSet<Uuid>> {
     let edges = state
         .keycloak()
-        .composite_edges(realm.org_id)
+        .composite_edges(org_id)
         .await
         .map_err(db("reading composites"))?;
     let mut seen: HashSet<Uuid> = ids.iter().copied().collect();
@@ -501,12 +502,12 @@ struct Target<'a> {
 
 async fn direct(
     state: &HekatekeyState,
-    realm: &Realm,
+    org_id: Uuid,
     holder: RoleHolder,
 ) -> KcResult<Vec<RoleRow>> {
     state
         .keycloak()
-        .held_roles(realm.org_id, holder)
+        .held_roles(org_id, holder)
         .await
         .map_err(db("reading role mappings"))
 }
@@ -574,12 +575,8 @@ fn split(roles: Vec<AnyRole>) -> (Vec<Role>, Vec<RoleRow>) {
 }
 
 /// The group and its ancestors.
-async fn group_chain(state: &HekatekeyState, realm: &Realm, group_id: Uuid) -> KcResult<Vec<Uuid>> {
-    let groups = state
-        .storage
-        .groups
-        .list_groups_for_org(realm.org_id)
-        .await?;
+async fn group_chain(state: &HekatekeyState, org_id: Uuid, group_id: Uuid) -> KcResult<Vec<Uuid>> {
+    let groups = state.storage.groups.list_groups_for_org(org_id).await?;
     let mut chain = vec![group_id];
     let mut current = groups
         .iter()
@@ -602,19 +599,31 @@ async fn group_chain(state: &HekatekeyState, realm: &Realm, group_id: Uuid) -> K
 /// their composites.
 pub(super) async fn group_grants(
     state: &HekatekeyState,
-    realm: &Realm,
+    org_id: Uuid,
     group_id: Uuid,
 ) -> KcResult<HashSet<Uuid>> {
     let mut ids = Vec::new();
-    for id in group_chain(state, realm, group_id).await? {
+    for id in group_chain(state, org_id, group_id).await? {
         ids.extend(
-            direct(state, realm, RoleHolder::Group(id))
+            direct(state, org_id, RoleHolder::Group(id))
                 .await?
                 .into_iter()
                 .map(|r| r.role_id),
         );
     }
-    closure(state, realm, &ids).await
+    closure(state, org_id, &ids).await
+}
+
+/// Whether a member of the group administers the realm, in whole or part.
+pub(crate) async fn group_administers(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    group_id: Uuid,
+) -> Result<bool, crate::ApiError> {
+    let grants = group_grants(state, org_id, group_id)
+        .await
+        .map_err(|e| crate::ApiError::new(e.status(), e.message()))?;
+    Ok(!AdminRoles::among(org_id, &grants).is_empty())
 }
 
 /// Refuse roles that hold, themselves or through composites, an admin role
@@ -629,7 +638,7 @@ async fn check_roles(
     if ids.is_empty() {
         return Ok(());
     }
-    admin.check_grants(realm, &closure(state, realm, &ids).await?)
+    admin.check_grants(realm, &closure(state, realm.org_id, &ids).await?)
 }
 
 async fn group_id(state: &HekatekeyState, realm: &Realm, raw: &str) -> KcResult<Uuid> {
@@ -664,7 +673,7 @@ async fn holder_mappings(
         ));
     }
     roles.extend(
-        direct(state, realm, holder)
+        direct(state, realm.org_id, holder)
             .await?
             .into_iter()
             .filter(|r| r.client_id.as_deref() == container.client_id())
@@ -689,7 +698,7 @@ async fn all_mappings(
             .map(saml_clients::as_client),
     );
     let ids = ClientIds::load(state, realm).await?;
-    let stored = direct(state, realm, holder).await?;
+    let stored = direct(state, realm.org_id, holder).await?;
     let mut by_client: BTreeMap<String, Value> = BTreeMap::new();
     for client in clients {
         let rows: Vec<AnyRole> = stored
@@ -723,7 +732,7 @@ pub(super) async fn group_role_view(
     realm: &Realm,
     group_id: Uuid,
 ) -> KcResult<(Value, Value)> {
-    let rows = direct(state, realm, RoleHolder::Group(group_id)).await?;
+    let rows = direct(state, realm.org_id, RoleHolder::Group(group_id)).await?;
     let realm_roles: Vec<&str> = rows
         .iter()
         .filter(|r| r.client_id.is_none())
@@ -875,7 +884,7 @@ async fn effective(
             .effective_roles(realm.org_id, id)
             .await
             .map_err(db("reading role mappings"))?,
-        RoleHolder::Group(id) => group_grants(state, realm, id).await?,
+        RoleHolder::Group(id) => group_grants(state, realm.org_id, id).await?,
     };
     let mut roles = Vec::new();
     if let (Container::Realm, RoleHolder::User(id)) = (container, user) {

@@ -54,7 +54,7 @@
 //!    member whose email equals the assertion's `email` with
 //!    `email_verified: true`, which links the pair for next time. Never a
 //!    platform operator: an organization's issuer cannot vouch for one.
-//! 4. The user must be an active, unblocked member. The token carries
+//! 4. The user must be an active member, neither blocked nor locked. The token carries
 //!    what the member's role grants (narrowed by the client's registered
 //!    `scope`, and by the request's `scope`, which must be a subset).
 //! 5. The access token is backed by a server-side session and refresh
@@ -68,6 +68,7 @@
 use axum::http::StatusCode;
 use axum::response::Response;
 use chrono::{Duration, Utc};
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::client::ScopeSet;
 use hekatekey_identity::client_assertion::{
     grant_issuer, single_jwt, verify_authorization_grant, AssertionError, AssertionRules,
@@ -84,6 +85,7 @@ use hekatekey_identity::refresh::{
 use hekatekey_identity::role::MemberStatus;
 use hekatekey_identity::session::{SessionLimits, SessionToken};
 use hekatekey_identity::token::{parse_scope_string, AccessTokenGrant, TokenSubjectKind};
+use serde_json::json;
 use uuid::Uuid;
 
 use super::authenticator::{
@@ -91,6 +93,7 @@ use super::authenticator::{
 };
 use super::settings::{IssuerKeys, TrustedAssertionIssuer};
 use crate::auth::federated::AMR_FEDERATED;
+use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::token_routes::{
     org_config, role_scopes, token_response, token_type_of, ClaimExtras, OAuthError, TokenConfig,
     TokenRequest, TokenResponse,
@@ -157,7 +160,7 @@ pub(crate) fn missing_certificate() -> OAuthError {
 /// `POST /oauth/token` for an OAuth client. See the module doc comment.
 pub(crate) async fn oauth_client_grant(
     state: &HekatekeyState,
-    client_ctx: &crate::auth::login_hardening::ClientContext,
+    client_ctx: &ClientContext,
     credentials: &PresentedCredentials,
     request: &TokenRequest,
     proof: Option<&VerifiedProof>,
@@ -268,7 +271,7 @@ pub(crate) async fn oauth_client_grant(
         (_, Some(_)) => Err(unauthorized_client(
             "an agent obtains tokens with client_credentials and token exchange only",
         )),
-        (_, None) => jwt_bearer(state, &client, request, proof).await,
+        (_, None) => jwt_bearer(state, client_ctx, &client, request, proof).await,
     }
 }
 
@@ -278,7 +281,7 @@ const SERVICE_ACCOUNT_SCOPES: [&str; 3] = ["openid", "profile", "email"];
 
 async fn client_credentials(
     state: &HekatekeyState,
-    client_ctx: &crate::auth::login_hardening::ClientContext,
+    client_ctx: &ClientContext,
     client: &AuthenticatedClient,
     request: &TokenRequest,
     proof: Option<&VerifiedProof>,
@@ -415,6 +418,7 @@ fn grant_error(e: AssertionError) -> OAuthError {
 
 async fn jwt_bearer(
     state: &HekatekeyState,
+    client_ctx: &ClientContext,
     client: &AuthenticatedClient,
     request: &TokenRequest,
     proof: Option<&VerifiedProof>,
@@ -568,10 +572,22 @@ async fn jwt_bearer(
                     )
                 })?;
             refuse_operator(state, user_id).await?;
-            federation
+            let user_id = federation
                 .link(org_id, &grant.issuer, &grant.subject, user_id)
                 .await
-                .map_err(|e| OAuthError::server("linking an account", e))?
+                .map_err(|e| OAuthError::server("linking an account", e))?;
+            let linked = client_ctx
+                .event(AuditEventType::BrokerIdentityLinked)
+                .org(org_id)
+                .actor_user(user_id)
+                .target_user(user_id)
+                .metadata(json!({
+                    "issuer": grant.issuer,
+                    "subject": grant.subject,
+                    "clientId": client.client.client_id,
+                }));
+            login_hardening::record(state, linked).await;
+            user_id
         }
     };
     let membership = state
@@ -590,6 +606,13 @@ async fn jwt_bearer(
         return Err(OAuthError::invalid_grant(
             "the user may not act in this organization",
         ));
+    }
+    // As at any identity provider's sign-in.
+    if login_hardening::is_locked_at(state, user_id, org_id, client_ctx)
+        .await
+        .map_err(|_| OAuthError::server("checking the lockout", "lockout check failed"))?
+    {
+        return Err(OAuthError::invalid_grant("the account is locked"));
     }
 
     // Scopes: the role's, narrowed by the client's registration and the
@@ -713,6 +736,22 @@ async fn jwt_bearer(
         )
         .await
         .map_err(|e| OAuthError::server("minting an access token", e))?;
+    login_hardening::record(
+        state,
+        client_ctx
+            .event(AuditEventType::TokenIssued)
+            .org(org_id)
+            .actor_user(user_id)
+            .metadata(json!({
+                "grant": GRANT_JWT_BEARER,
+                "clientId": client.client.client_id,
+                "issuer": grant.issuer,
+                "subject": grant.subject,
+                "familyId": family.family_id,
+                "jti": claims.jti,
+            })),
+    )
+    .await;
     Ok(token_response(TokenResponse {
         access_token,
         token_type: token_type_of(&claims),
