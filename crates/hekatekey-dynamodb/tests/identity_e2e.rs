@@ -705,6 +705,56 @@ async fn a_disabled_owner_enabled_meanwhile_is_not_suspended_as_the_last() {
     drop_table(table).await;
 }
 
+/// An owner is being suspended, or removed. Before it is written, another
+/// event ends their sign-ins, by a clock that is ahead: the time that stays is
+/// later than that one, and the owner goes all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_while_an_owner_goes_is_not_undone() {
+    let Some(table) = test_table().await else {
+        return;
+    };
+    let stores = stores(&table);
+    let ahead = Utc::now() + Duration::hours(1);
+    // The item the other event marks, and the one whose mark stays.
+    for (n, (removed, marked, stays)) in [
+        (false, "MEMBER", "MEMBER"),
+        (true, "MEMBER", "ACTIVITY"),
+        (true, "ACTIVITY", "ACTIVITY"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let org = org(&stores).await;
+        let (going, other) = (
+            person(&stores, 2 * n).await,
+            person(&stores, 2 * n + 1).await,
+        );
+        own(&stores, org, going).await;
+        own(&stores, org, other).await;
+        let item = |kind| Key::new(format!("ORG#{org}"), format!("{kind}#{going}"));
+
+        let (slow, reached, go) = paused(&table);
+        let gone = tokio::spawn(async move {
+            match removed {
+                true => slow.orgs.remove_member(org, going).await,
+                false => slow.admin.set_member_suspended(org, going, true).await,
+            }
+        });
+        tokio::task::block_in_place(|| reached.recv()).unwrap();
+        let set = Expr::new("SET sign_ins_since = :at").value(":at", ahead);
+        table.update(item(marked), set, None).await.unwrap();
+        go.send(()).unwrap();
+        gone.await.unwrap().unwrap();
+
+        let kept = table.get(item(stays)).await.unwrap().unwrap();
+        let since = kept.opt_time("sign_ins_since").unwrap().unwrap();
+        assert!(since > ahead, "removed: {removed}, marked: {marked}");
+        let left = stores.admin.get_member_record(org, going).await;
+        assert!(left.map_or(removed, |left| left.suspended_at.is_some()));
+    }
+    drop_table(table).await;
+}
+
 /// The removal of an owner takes more than one transaction. After the rule
 /// was checked and before the first of them, the other owner leaves.
 #[tokio::test(flavor = "multi_thread")]
