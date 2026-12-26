@@ -276,10 +276,7 @@ pub(crate) async fn session_by_id(
         .get_membership(session.org_id, session.user_id)
         .await
         .is_ok_and(|membership| membership.status == MemberStatus::Active);
-    if !active_member
-        || crate::auth::admin_routes::access_blocked(state, Some(session.user_id), session.org_id)
-            .await?
-    {
+    if !active_member || crate::auth::admin_routes::session_blocked(state, &session).await? {
         return Ok(None);
     }
     let authentication = state

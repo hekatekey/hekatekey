@@ -197,10 +197,114 @@ pub enum AuditEventType {
     SamlLoginFailed,
     /// HekateKey (as SAML 2.0 IdP) issued a signed assertion to an SP.
     SamlAssertionIssued,
+    /// A password-reset link was sent to the account (`target_user_id`).
+    PasswordResetRequested,
+    /// A member was suspended from an organization (`target_user_id`).
+    MemberSuspended,
+    /// A member's suspension was lifted.
+    MemberReactivated,
+    /// A member was signed out of an organization, offline access included.
+    MemberSignedOut,
+    /// A member left an organization or was removed from it; the actor is
+    /// the member when they left themselves.
+    MemberRemoved,
+    /// A member's role changed. `metadata.from`, `metadata.to`.
+    MemberRoleChanged,
+    /// Sessions were ended by a person: one (`metadata.reference`, its
+    /// `sessionRef`) or every other session of theirs (`metadata.count`).
+    SessionRevoked,
+    /// An account was disabled in every organization.
+    UserDisabled,
+    /// A disabled account was enabled again.
+    UserEnabled,
+    /// A platform operator replaced an account's profile.
+    UserUpdated,
+    OrganizationCreated,
+    /// An organization's own fields changed. `metadata.changes` names them.
+    OrganizationUpdated,
+    OrganizationDeleted,
+    OrganizationSuspended,
+    OrganizationReactivated,
+    /// Everyone was signed out of an organization, offline access included.
+    OrganizationSignedOut,
+    /// Settings were replaced or removed: the deployment's (no `org_id`) or an
+    /// organization's. Never the values, which can hold credentials.
+    SettingsUpdated,
+    /// An API key was created. `metadata`: `credentialId`, `name`, `scopes`.
+    ApiKeyCreated,
+    /// An API key's token settings changed. `metadata.credentialId`.
+    ApiKeyUpdated,
+    /// An API key was revoked. `metadata.credentialId`.
+    ApiKeyRevoked,
+    /// Signing keys were rotated. `metadata.use` (`tokens` or
+    /// `shared_signals`) and `metadata.kids`.
+    SigningKeysRotated,
+    /// An instance was unsealed over HTTP.
+    ServerUnsealed,
+    /// An invitation was sent. `metadata`: `invitationId`, `role`.
+    InvitationCreated,
+    /// An open invitation was revoked. `metadata.invitationId`.
+    InvitationRevoked,
+    /// Someone joined an organization by invitation.
+    /// `metadata`: `invitationId`, `role`.
+    InvitationAccepted,
+    /// A client-registration credential was minted. `metadata.credentialId`.
+    InitialAccessTokenCreated,
+    /// A client-registration credential was revoked. `metadata.credentialId`.
+    InitialAccessTokenRevoked,
+    /// An OAuth client's provider policy was replaced. `metadata.clientId`.
+    ClientPolicyUpdated,
+    /// A resource indicator was registered. `metadata.resource`.
+    ResourceCreated,
+    /// A resource indicator was removed. `metadata.resource`.
+    ResourceDeleted,
+    /// The hosted pages' theme, stylesheet, templates or files changed.
+    /// `metadata`: `part`, `action`.
+    AppearanceUpdated,
+    /// An administrator changed a Shared Signals stream's status.
+    /// `metadata`: `streamId`, `status`.
+    SharedSignalsStreamUpdated,
+    /// A realm or client role was created. `metadata`: `roleId`, `role` and,
+    /// for a client role, `clientId`.
+    RoleCreated,
+    /// A role or its composites changed. `metadata` as for `RoleCreated`, and
+    /// `composites` (`added` or `removed`).
+    RoleUpdated,
+    /// A role was deleted. `metadata` as for `RoleCreated`.
+    RoleDeleted,
+    /// Roles were given to a user (`target_user_id`) or a group
+    /// (`metadata.groupId`). `metadata.roles`, `metadata.clientId`.
+    RoleMappingsAdded,
+    /// Roles were taken from a user or a group. `metadata` as for
+    /// `RoleMappingsAdded`.
+    RoleMappingsRemoved,
+    /// A user (`target_user_id`) joined a group. `metadata.groupId`.
+    GroupMemberAdded,
+    /// A user left a group. `metadata.groupId`.
+    GroupMemberRemoved,
+    /// A client scope was created. `metadata`: `scopeId`, `name`.
+    ClientScopeCreated,
+    /// A client scope was replaced. `metadata`: `scopeId`, `name`.
+    ClientScopeUpdated,
+    /// A client scope was deleted. `metadata`: `scopeId`, `name`.
+    ClientScopeDeleted,
+    /// A client scope became a client's (`metadata.clientId`), or a default
+    /// or optional one of the realm. `metadata`: `scopeId`, `optional`.
+    ClientScopeAssigned,
+    /// A client scope was taken from a client or from the realm's defaults.
+    /// `metadata` as for `ClientScopeAssigned`.
+    ClientScopeUnassigned,
+    /// An organization's user-profile configuration was replaced.
+    UserProfileUpdated,
+    /// An administrator removed a credential of a user. `metadata.kind`.
+    CredentialRemoved,
+    /// An administrator cleared the failed sign-ins of a user, or of every
+    /// member (no `target_user_id`).
+    LockoutCleared,
 }
 
 impl AuditEventType {
-    pub const ALL: [AuditEventType; 60] = [
+    pub const ALL: [AuditEventType; 107] = [
         AuditEventType::LoginSucceeded,
         AuditEventType::LoginFailed,
         AuditEventType::LockedOut,
@@ -261,6 +365,53 @@ impl AuditEventType {
         AuditEventType::SamlLoginSucceeded,
         AuditEventType::SamlLoginFailed,
         AuditEventType::SamlAssertionIssued,
+        AuditEventType::PasswordResetRequested,
+        AuditEventType::MemberSuspended,
+        AuditEventType::MemberReactivated,
+        AuditEventType::MemberSignedOut,
+        AuditEventType::MemberRemoved,
+        AuditEventType::MemberRoleChanged,
+        AuditEventType::SessionRevoked,
+        AuditEventType::UserDisabled,
+        AuditEventType::UserEnabled,
+        AuditEventType::UserUpdated,
+        AuditEventType::OrganizationCreated,
+        AuditEventType::OrganizationUpdated,
+        AuditEventType::OrganizationDeleted,
+        AuditEventType::OrganizationSuspended,
+        AuditEventType::OrganizationReactivated,
+        AuditEventType::OrganizationSignedOut,
+        AuditEventType::SettingsUpdated,
+        AuditEventType::ApiKeyCreated,
+        AuditEventType::ApiKeyUpdated,
+        AuditEventType::ApiKeyRevoked,
+        AuditEventType::SigningKeysRotated,
+        AuditEventType::ServerUnsealed,
+        AuditEventType::InvitationCreated,
+        AuditEventType::InvitationRevoked,
+        AuditEventType::InvitationAccepted,
+        AuditEventType::InitialAccessTokenCreated,
+        AuditEventType::InitialAccessTokenRevoked,
+        AuditEventType::ClientPolicyUpdated,
+        AuditEventType::ResourceCreated,
+        AuditEventType::ResourceDeleted,
+        AuditEventType::AppearanceUpdated,
+        AuditEventType::SharedSignalsStreamUpdated,
+        AuditEventType::RoleCreated,
+        AuditEventType::RoleUpdated,
+        AuditEventType::RoleDeleted,
+        AuditEventType::RoleMappingsAdded,
+        AuditEventType::RoleMappingsRemoved,
+        AuditEventType::GroupMemberAdded,
+        AuditEventType::GroupMemberRemoved,
+        AuditEventType::ClientScopeCreated,
+        AuditEventType::ClientScopeUpdated,
+        AuditEventType::ClientScopeDeleted,
+        AuditEventType::ClientScopeAssigned,
+        AuditEventType::ClientScopeUnassigned,
+        AuditEventType::UserProfileUpdated,
+        AuditEventType::CredentialRemoved,
+        AuditEventType::LockoutCleared,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -325,6 +476,53 @@ impl AuditEventType {
             AuditEventType::SamlLoginSucceeded => "saml_login_succeeded",
             AuditEventType::SamlLoginFailed => "saml_login_failed",
             AuditEventType::SamlAssertionIssued => "saml_assertion_issued",
+            AuditEventType::PasswordResetRequested => "password_reset_requested",
+            AuditEventType::MemberSuspended => "member_suspended",
+            AuditEventType::MemberReactivated => "member_reactivated",
+            AuditEventType::MemberSignedOut => "member_signed_out",
+            AuditEventType::MemberRemoved => "member_removed",
+            AuditEventType::MemberRoleChanged => "member_role_changed",
+            AuditEventType::SessionRevoked => "session_revoked",
+            AuditEventType::UserDisabled => "user_disabled",
+            AuditEventType::UserEnabled => "user_enabled",
+            AuditEventType::UserUpdated => "user_updated",
+            AuditEventType::OrganizationCreated => "organization_created",
+            AuditEventType::OrganizationUpdated => "organization_updated",
+            AuditEventType::OrganizationDeleted => "organization_deleted",
+            AuditEventType::OrganizationSuspended => "organization_suspended",
+            AuditEventType::OrganizationReactivated => "organization_reactivated",
+            AuditEventType::OrganizationSignedOut => "organization_signed_out",
+            AuditEventType::SettingsUpdated => "settings_updated",
+            AuditEventType::ApiKeyCreated => "api_key_created",
+            AuditEventType::ApiKeyUpdated => "api_key_updated",
+            AuditEventType::ApiKeyRevoked => "api_key_revoked",
+            AuditEventType::SigningKeysRotated => "signing_keys_rotated",
+            AuditEventType::ServerUnsealed => "server_unsealed",
+            AuditEventType::InvitationCreated => "invitation_created",
+            AuditEventType::InvitationRevoked => "invitation_revoked",
+            AuditEventType::InvitationAccepted => "invitation_accepted",
+            AuditEventType::InitialAccessTokenCreated => "initial_access_token_created",
+            AuditEventType::InitialAccessTokenRevoked => "initial_access_token_revoked",
+            AuditEventType::ClientPolicyUpdated => "client_policy_updated",
+            AuditEventType::ResourceCreated => "resource_created",
+            AuditEventType::ResourceDeleted => "resource_deleted",
+            AuditEventType::AppearanceUpdated => "appearance_updated",
+            AuditEventType::SharedSignalsStreamUpdated => "shared_signals_stream_updated",
+            AuditEventType::RoleCreated => "role_created",
+            AuditEventType::RoleUpdated => "role_updated",
+            AuditEventType::RoleDeleted => "role_deleted",
+            AuditEventType::RoleMappingsAdded => "role_mappings_added",
+            AuditEventType::RoleMappingsRemoved => "role_mappings_removed",
+            AuditEventType::GroupMemberAdded => "group_member_added",
+            AuditEventType::GroupMemberRemoved => "group_member_removed",
+            AuditEventType::ClientScopeCreated => "client_scope_created",
+            AuditEventType::ClientScopeUpdated => "client_scope_updated",
+            AuditEventType::ClientScopeDeleted => "client_scope_deleted",
+            AuditEventType::ClientScopeAssigned => "client_scope_assigned",
+            AuditEventType::ClientScopeUnassigned => "client_scope_unassigned",
+            AuditEventType::UserProfileUpdated => "user_profile_updated",
+            AuditEventType::CredentialRemoved => "credential_removed",
+            AuditEventType::LockoutCleared => "lockout_cleared",
         }
     }
 

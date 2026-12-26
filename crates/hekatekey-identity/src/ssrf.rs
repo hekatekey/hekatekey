@@ -4,8 +4,10 @@
 //! of the IANA registries RFC 6890 set up — loopback, private, link-local
 //! (including the cloud metadata address `169.254.169.254`), carrier-grade
 //! NAT, documentation, benchmarking, multicast, reserved — for IPv4 and
-//! IPv6, with IPv4-mapped, IPv4-compatible, NAT64 and 6to4 IPv6 forms
-//! judged by the IPv4 address they embed.
+//! IPv6, where everything outside global unicast is refused too.
+//! IPv4-mapped and NAT64 addresses are judged by the IPv4 address they
+//! embed; the other forms that embed one (IPv4-compatible,
+//! IPv4-translated, 6to4, Teredo) are always refused.
 //!
 //! [`PrivateHosts`] is the operator's list of exceptions.
 //!
@@ -63,30 +65,33 @@ pub fn is_special_use_v4(ip: Ipv4Addr) -> bool {
     BLOCKS.iter().any(|(net, prefix)| v4_in(ip, *net, *prefix))
 }
 
-/// Whether `ip` is in an IPv6 special-purpose block, or embeds an IPv4
-/// address that is.
+/// Whether `ip` is an IPv6 address off the public Internet: outside the
+/// global unicast space IANA allocates from (`2000::/3`), or in one of its
+/// special-purpose blocks. IPv4-mapped and NAT64 (`64:ff9b::/96`) addresses
+/// are judged by the IPv4 address they embed.
 pub fn is_special_use_v6(ip: Ipv6Addr) -> bool {
-    // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::/96, deprecated):
-    // judge the embedded address.
     if let Some(v4) = ip.to_ipv4_mapped() {
         return is_special_use_v4(v4);
     }
-    const BLOCKS: [([u16; 8], u32); 13] = [
-        ([0, 0, 0, 0, 0, 0, 0, 0], 96), // unspecified, loopback, v4-compatible
-        ([0x64, 0xff9b, 0, 0, 0, 0, 0, 0], 96), // NAT64 well-known prefix
-        ([0x64, 0xff9b, 1, 0, 0, 0, 0, 0], 48), // local-use NAT64
-        ([0x100, 0, 0, 0, 0, 0, 0, 0], 64), // discard-only
+    if v6_in(ip, NAT64, 96) {
+        return is_special_use_v4(low_v4(ip));
+    }
+    const BLOCKS: [([u16; 8], u32); 4] = [
         ([0x2001, 0, 0, 0, 0, 0, 0, 0], 23), // IETF protocol assignments (Teredo, ORCHID, ...)
         ([0x2001, 0xdb8, 0, 0, 0, 0, 0, 0], 32), // documentation
         ([0x2002, 0, 0, 0, 0, 0, 0, 0], 16), // 6to4
         ([0x3fff, 0, 0, 0, 0, 0, 0, 0], 20), // documentation (RFC 9637)
-        ([0x5f00, 0, 0, 0, 0, 0, 0, 0], 16), // segment routing SIDs
-        ([0xfc00, 0, 0, 0, 0, 0, 0, 0], 7), // unique local
-        ([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10), // link-local
-        ([0xfec0, 0, 0, 0, 0, 0, 0, 0], 10), // site-local (deprecated)
-        ([0xff00, 0, 0, 0, 0, 0, 0, 0], 8), // multicast
     ];
-    BLOCKS.iter().any(|(net, prefix)| v6_in(ip, *net, *prefix))
+    !v6_in(ip, [0x2000, 0, 0, 0, 0, 0, 0, 0], 3)
+        || BLOCKS.iter().any(|(net, prefix)| v6_in(ip, *net, *prefix))
+}
+
+/// The well-known NAT64 prefix (RFC 6052), a `/96`.
+const NAT64: [u16; 8] = [0x64, 0xff9b, 0, 0, 0, 0, 0, 0];
+
+/// The last 32 bits.
+fn low_v4(ip: Ipv6Addr) -> Ipv4Addr {
+    Ipv4Addr::from(u128::from(ip) as u32)
 }
 
 /// Whether a server-side fetch must refuse to connect to `ip`.
@@ -97,21 +102,23 @@ pub fn is_special_use(ip: IpAddr) -> bool {
     }
 }
 
-/// The IPv4 address an IPv6 one stands for: IPv4-mapped,
-/// IPv4-compatible, NAT64 (well-known and local-use prefixes) and 6to4.
+/// The IPv4 address an IPv6 one stands for: IPv4-mapped, IPv4-compatible,
+/// IPv4-translated, NAT64 (well-known and local-use prefixes) and 6to4.
 fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
-    let bits = u128::from(ip);
-    let low = Ipv4Addr::from(bits as u32);
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return Some(v4);
-    }
     if v6_in(ip, [0x2002, 0, 0, 0, 0, 0, 0, 0], 16) {
-        return Some(Ipv4Addr::from((bits >> 80) as u32));
+        return Some(Ipv4Addr::from((u128::from(ip) >> 80) as u32));
     }
-    (v6_in(ip, [0; 8], 96)
-        || v6_in(ip, [0x64, 0xff9b, 0, 0, 0, 0, 0, 0], 96)
-        || v6_in(ip, [0x64, 0xff9b, 1, 0, 0, 0, 0, 0], 48))
-    .then_some(low)
+    const LAST_32_BITS: [([u16; 8], u32); 5] = [
+        ([0, 0, 0, 0, 0, 0xffff, 0, 0], 96), // mapped
+        ([0, 0, 0, 0, 0, 0, 0, 0], 96),      // compatible (deprecated)
+        ([0, 0, 0, 0, 0xffff, 0, 0, 0], 96), // translated
+        (NAT64, 96),
+        ([0x64, 0xff9b, 1, 0, 0, 0, 0, 0], 48), // local-use NAT64
+    ];
+    LAST_32_BITS
+        .iter()
+        .any(|(net, prefix)| v6_in(ip, *net, *prefix))
+        .then(|| low_v4(ip))
 }
 
 /// Whether only an entry naming this very address opens it: link-local
@@ -133,10 +140,12 @@ fn needs_exact_entry(ip: IpAddr) -> bool {
             BLOCKS.iter().any(|(net, prefix)| v4_in(v4, *net, *prefix))
         }
         IpAddr::V6(v6) => {
-            const BLOCKS: [([u16; 8], u32); 5] = [
+            const BLOCKS: [([u16; 8], u32); 7] = [
                 ([0, 0, 0, 0, 0, 0, 0, 0], 128),
                 ([0xfd00, 0xec2, 0, 0, 0, 0, 0, 0], 32), // AWS metadata, credentials
                 ([0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254], 128), // Google Cloud metadata
+                ([0xfd00, 0xc1, 0, 0, 0, 0, 0xa9fe, 0xa9fe], 128), // Oracle Cloud metadata
+                ([0xfd00, 0x42, 0, 0, 0, 0, 0, 0x42], 128), // Scaleway metadata
                 ([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10),     // link-local
                 ([0xff00, 0, 0, 0, 0, 0, 0, 0], 8),      // multicast
             ];
@@ -159,8 +168,7 @@ pub struct PrivateHosts {
 
 /// A host name as allowances compare it: lower case, no root dot.
 fn normalized(host: &str) -> String {
-    let host = host.strip_suffix('.').unwrap_or(host);
-    host.to_ascii_lowercase()
+    host.trim_end_matches('.').to_ascii_lowercase()
 }
 
 fn is_host_name(name: &str) -> bool {
@@ -184,7 +192,7 @@ impl PrivateHosts {
     /// in CIDR form.
     pub fn parse<S: AsRef<str>>(entries: &[S]) -> Result<Self, String> {
         let mut hosts = PrivateHosts::default();
-        for entry in entries {
+        for (index, entry) in entries.iter().enumerate() {
             let entry = entry.as_ref().trim();
             if let Ok(ip) = entry.parse::<IpAddr>() {
                 hosts.addresses.insert(ip.to_canonical());
@@ -194,8 +202,9 @@ impl PrivateHosts {
             } else if is_host_name(&normalized(entry)) {
                 hosts.names.insert(normalized(entry));
             } else {
+                // Not repeated: a misplaced URL may carry a password.
                 return Err(format!(
-                    "`{entry}` is not a host name, an IP address or a network (CIDR)"
+                    "entry {index} is not a host name, an IP address or a network (CIDR)"
                 ));
             }
         }
@@ -278,6 +287,10 @@ mod tests {
             "::a9fe:a9fe",
             "fd00:ec2::254",
             "fd20:ce::254",
+            "fd00:c1::a9fe:a9fe",
+            "fd00:42::42",
+            "::ffff:0:169.254.169.254",
+            "64:ff9b:1::a9fe:a9fe",
             "100.100.100.200",
             "168.63.129.16",
             "192.0.0.192",
@@ -319,6 +332,7 @@ mod tests {
             "idp",
             "metadata.google.internal",
             "printer.local.",
+            "printer.local..",
             "x.LOCALHOST",
             "nas.home.arpa",
         ] {
@@ -365,6 +379,19 @@ mod tests {
             "ff02::1",
             "fec0::1",
             "100::1",
+            "5f00::1",
+            "3fff::1",
+            "::8.8.8.8",
+            "::ffff:0:8.8.8.8",
+            "::ffff:0:10.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::8.8.8.8",
+            "2002:808:808::1",
+            "1fff:ffff::1",
+            "4000::1",
+            "8000::1",
+            "e000::1",
         ] {
             assert!(is_special_use(blocked.parse().unwrap()), "{blocked}");
         }
@@ -377,6 +404,9 @@ mod tests {
             "2606:4700:4700::1111",
             "2a00:1450:4001::200e",
             "::ffff:8.8.8.8",
+            "64:ff9b::8.8.8.8",
+            "2000::1",
+            "2003::1",
         ] {
             assert!(!is_special_use(public.parse().unwrap()), "{public}");
         }

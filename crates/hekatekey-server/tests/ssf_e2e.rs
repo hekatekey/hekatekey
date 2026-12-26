@@ -28,7 +28,7 @@ use hekatekey_identity::ssf::set::{single_event, verify_set};
 use hekatekey_identity::ssf::{SSF_STREAM_UPDATED, SSF_VERIFICATION};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use serde_json::{json, Map, Value};
-use testing::{isolated_pool, spawn, spawn_with_outbound, App};
+use testing::{isolated_pool, oidc, spawn, spawn_with_outbound, App};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
@@ -1580,6 +1580,86 @@ async fn every_event_comes_from_its_trigger_to_the_right_organization() {
     let reuse = of_type(&events, CAEP_SESSION_REVOKED);
     assert_eq!(reuse.len(), 1);
     assert_eq!(reuse[0].1["initiating_entity"], "policy");
+
+    // The same for a refresh token issued to an OAuth client.
+    let owner = oidc::User {
+        email: "ada@a.test".into(),
+        user_id: user_id(&ada_me),
+        org: org_a.clone(),
+        api: ada.clone(),
+    };
+    let redirect = "https://app.example.test/callback";
+    let (client_id, secret) = oidc::register(&app, &owner, oidc::web_client(redirect)).await;
+    let request = oidc::Authorize::new(&client_id, redirect);
+    let mut web = oidc::Browser::new(&app);
+    web.alias = Some(ISSUER.into());
+    let page = web.open(&request.url(&app.base)).await.page();
+    let consent = web.login(&page, "ada@a.test", PASSWORD).await.page();
+    let code = web.approve(&consent).await.param("code").unwrap();
+    let (status, _, tokens) = oidc::exchange(
+        &app,
+        &client_id,
+        secret.as_deref(),
+        &code,
+        redirect,
+        request.verifier.as_deref(),
+        &[],
+    )
+    .await;
+    assert_eq!(status, 200, "{tokens}");
+    drain(&app, &rx_a, &stream_a).await;
+    let refresh = tokens["refresh_token"].as_str().unwrap();
+    for expected in [200, 400] {
+        let (status, _, body) = call(
+            reqwest::Client::new()
+                .post(app.url("/oauth/token"))
+                .basic_auth(&client_id, secret.as_deref())
+                .form(&[("grant_type", "refresh_token"), ("refresh_token", refresh)]),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}");
+    }
+    let events = drain(&app, &rx_a, &stream_a).await;
+    let reuse = of_type(&events, CAEP_SESSION_REVOKED);
+    assert_eq!(reuse.len(), 1, "{events:?}");
+    assert_eq!(reuse[0].1["initiating_entity"], "policy");
+
+    // Signing a member out through the Keycloak Admin API, as an owner; and
+    // everyone.
+    let (status, _, cy) = call(
+        ada.post(app.url("/organizations/current/invitations"))
+            .json(&json!({"email": "cy@a.test", "role": "member"})),
+    )
+    .await;
+    assert_eq!(status, 201, "{cy}");
+    let (status, _, cy) = call(
+        browser()
+            .post(app.url(&format!(
+                "/invitations/{}/accept",
+                cy["token"].as_str().unwrap()
+            )))
+            .json(&json!({"password": PASSWORD})),
+    )
+    .await;
+    assert_eq!(status, 200, "{cy}");
+    let cy = user_id(&cy);
+    let (status, _, pair) = call(ada.post(app.url("/auth/token"))).await;
+    assert_eq!(status, 200, "{pair}");
+    let keycloak = bearer(pair["access_token"].as_str().unwrap());
+    drain(&app, &rx_a, &stream_a).await;
+    let logout = app.url(&format!("/admin/realms/{org_a}/users/{cy}/logout"));
+    assert_eq!(call(keycloak.post(logout)).await.0, 204);
+    let events = drain(&app, &rx_a, &stream_a).await;
+    let signed_out = of_type(&events, CAEP_SESSION_REVOKED);
+    assert_eq!(signed_out.len(), 1, "{events:?}");
+    assert_eq!(signed_out[0].1["initiating_entity"], "admin");
+    assert_eq!(signed_out[0].2["sub_id"]["sub"], cy.as_str());
+    let logout_all = app.url(&format!("/admin/realms/{org_a}/logout-all"));
+    assert_eq!(call(keycloak.post(logout_all)).await.0, 200);
+    let events = drain(&app, &rx_a, &stream_a).await;
+    let everyone = of_type(&events, CAEP_SESSION_REVOKED);
+    assert_eq!(everyone.len(), 1, "{events:?}");
+    assert_eq!(everyone[0].2["sub_id"]["tenant"]["id"], org_a.as_str());
 
     // A platform operator disables and re-enables Ada (member of A only),
     // and suspends A.

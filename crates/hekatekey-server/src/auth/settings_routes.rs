@@ -16,15 +16,18 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::seal::{PassphraseKeyProvider, SealError};
 use hekatekey_postgres::SettingsScope;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::login_hardening::{enforce_rate_limit, ClientContext};
+use super::login_hardening::{enforce_rate_limit, record_action, ClientContext};
 use super::{CurrentUser, HekatekeyState};
-use crate::settings::{parse_global, parse_organization, GlobalSettings, OrganizationSettings};
+use crate::settings::{
+    load_stored, parse_global, parse_organization, GlobalSettings, OrganizationSettings,
+};
 use crate::state::UnsealError;
 use crate::{internal_error, ApiError, ErrorResponse};
 
@@ -118,8 +121,9 @@ async fn global_view(auth: &HekatekeyState) -> Result<GlobalSettingsView, ApiErr
             updated_by: None,
         },
         Some(row) => GlobalSettingsView {
-            settings: serde_json::from_value(row.document)
-                .map_err(|e| internal_error("the stored settings do not parse", e))?,
+            settings: load_stored(&row.document)
+                .map_err(|e| internal_error("the stored settings do not parse", e))?
+                .0,
             version: row.version,
             updated_at: Some(row.updated_at),
             updated_by: row.updated_by,
@@ -151,8 +155,9 @@ async fn organization_view(
         },
         Some(row) => OrganizationSettingsView {
             organization_id: org_id,
-            overrides: serde_json::from_value(row.document)
-                .map_err(|e| internal_error("the stored settings do not parse", e))?,
+            overrides: load_stored(&row.document)
+                .map_err(|e| internal_error("the stored settings do not parse", e))?
+                .0,
             version: row.version,
             updated_at: Some(row.updated_at),
             updated_by: row.updated_by,
@@ -195,6 +200,7 @@ pub async fn get_settings(
 )]
 pub async fn put_settings(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<GlobalSettingsView>, ApiError> {
@@ -209,6 +215,16 @@ pub async fn put_settings(
         .await
         .map_err(|e| platform("saving settings", e))?;
     reload(&state).await?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::SettingsUpdated,
+        None,
+        None,
+        serde_json::json!({}),
+    )
+    .await;
     tracing::info!(actor = %format!("user:{}", user.user_id), "deployment settings changed");
     Ok(Json(global_view(&state).await?))
 }
@@ -252,6 +268,7 @@ pub async fn get_organization_settings(
 )]
 pub async fn put_organization_settings(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(org_id): Path<Uuid>,
     Json(body): Json<serde_json::Value>,
@@ -286,6 +303,16 @@ pub async fn put_organization_settings(
         .await
         .map_err(|e| platform("saving settings", e))?;
     reload(&state).await?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::SettingsUpdated,
+        Some(org_id),
+        None,
+        serde_json::json!({}),
+    )
+    .await;
     tracing::info!(%org_id, actor = %format!("user:{}", user.user_id), "organization settings changed");
     Ok(Json(organization_view(&state, org_id).await?))
 }
@@ -304,6 +331,7 @@ pub async fn put_organization_settings(
 )]
 pub async fn delete_organization_settings(
     State(state): State<HekatekeyState>,
+    client: ClientContext,
     user: CurrentUser,
     Path(org_id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
@@ -315,6 +343,16 @@ pub async fn delete_organization_settings(
         .await
         .map_err(|e| internal_error("removing settings", e))?;
     reload(&state).await?;
+    record_action(
+        &state,
+        &client,
+        &user,
+        AuditEventType::SettingsUpdated,
+        Some(org_id),
+        None,
+        serde_json::json!({ "removed": true }),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -378,6 +416,16 @@ pub async fn unseal(
     match state.unseal(&provider).await {
         Ok(()) => {
             tracing::warn!(actor = %format!("user:{}", user.user_id), "unsealed over HTTP");
+            record_action(
+                &state,
+                &client,
+                &user,
+                AuditEventType::ServerUnsealed,
+                None,
+                None,
+                serde_json::json!({}),
+            )
+            .await;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         Err(UnsealError::Seal(SealError::WrongPassphrase)) => {

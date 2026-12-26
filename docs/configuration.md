@@ -79,6 +79,26 @@ What applies to which connection:
 | SMTP relay | yes | no | allowed |
 | PostgreSQL | yes, added to the URL's own `sslrootcert`; the URL's `sslmode` decides whether the certificate is checked (`verify-ca`, `verify-full`) | no | allowed |
 
+### Upgrading: the fields that moved here
+
+Six settings were replaced by this section. Their stored values are **not**
+carried over: they are ignored, with a warning in the log that names the
+key to use, and can still be read in the `hekatekey_settings` table until
+the settings are next saved.
+
+| Stored setting, no longer used | Key in `[outbound]` |
+|---|---|
+| `ssf.push.trustedCertificates`, `logout.backchannel.trustedCertificates`, `ciba.notification.trustedCertificates` | `trusted_ca_paths`: write the PEM certificates to files |
+| `ssf.push.allowedPrivateHosts`, `logout.backchannel.allowedPrivateHosts`, `ciba.notification.allowedPrivateHosts` | `allowed_private_hosts` |
+
+**The new keys reach further than the old settings.** A host that was
+allowed for one feature, say back-channel logout, is now open to every URL
+an organization or a client chooses: identity providers, `jwks_uri`,
+`request_uri`, push receivers and the rest. Before you copy a host over,
+check that it is safe to be reached by all of them, and prefer one exact
+host name to a network. The same goes for a certificate authority: it is
+trusted on every connection.
+
 ### Private addresses
 
 A direct connection to a URL another party chose resolves the name once,
@@ -124,9 +144,12 @@ reach it.
 - Every server keeps the parsed settings in memory and re-reads them at most
   every **10 seconds**, and immediately after a write it handled itself. A
   change made through one instance reaches the others within that interval.
-- A stored document that no longer parses is an error, never a silent
-  fallback to defaults: requests needing settings answer 500 and
-  `hekatekey serve` refuses to start.
+- A **stored** document may come from another version of Hekatekey. A field
+  this version does not know is ignored, and the log warns once with its
+  path (never its value) until the server restarts; the next time that
+  document is saved, the field is gone. A field it does know with an
+  invalid value is an error, never a silent fallback to defaults: requests
+  needing settings answer 500 and `hekatekey serve` refuses to start.
 
 ## API
 

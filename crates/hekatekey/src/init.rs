@@ -12,7 +12,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::cli::InitArgs;
-use crate::config::{connect, database_url, read_secret_file};
+use crate::config::{connect, database_url, parse_json, parse_toml, read_secret_file};
 
 /// Exit status of `hekatekey init` when the database was already
 /// initialized (nothing was changed).
@@ -211,9 +211,9 @@ fn parse_seed(path: &Path, raw: &str) -> Result<Seed, String> {
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
     if is_json {
-        serde_json::from_str(raw).map_err(|e| format!("{}: {e}", path.display()))
+        parse_json(raw).map_err(|e| format!("{}: {e}", path.display()))
     } else {
-        toml::from_str(raw).map_err(|e| format!("{}: {e}", path.display()))
+        parse_toml(raw).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 

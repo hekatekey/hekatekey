@@ -18,8 +18,9 @@ use hekatekey_server::outbound::{Outbound, OutboundConfig, ProxyMappings};
 use hekatekey_server::settings::GlobalSettings;
 use hekatekey_server::smtp::{SmtpConfig, SmtpMailer, SmtpTls};
 use serde_json::{json, Value};
+use testing::oidc::{make_operator, signup};
 use testing::tls::{acceptor, outbound, Route, TestHttps, TestProxy};
-use testing::{isolated_pool, spawn_with_outbound};
+use testing::{isolated_pool, spawn, spawn_with_outbound};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 async fn get(outbound: Arc<Outbound>, url: &str) -> Result<u16, FetchError> {
@@ -133,6 +134,11 @@ async fn a_proxy_serves_the_hosts_mapped_to_it() {
     let local = TestHttps::start().await;
     local.set("/", Route::json(&json!({})));
     let before = proxy.heads().len();
+    let rooted = format!("https://localhost.:{}/", local.port);
+    assert_eq!(
+        get(configured(&local.ca_der, &[], &mappings), &rooted).await,
+        Err(FetchError::ForbiddenAddress)
+    );
     assert_eq!(
         get(
             configured(&local.ca_der, &["localhost"], &mappings),
@@ -287,6 +293,79 @@ fn the_stored_settings_cannot_widen_what_is_reached() {
         let error = serde_json::from_value::<GlobalSettings>(document).unwrap_err();
         assert!(error.to_string().contains("unknown field"), "{error}");
     }
+}
+
+/// A document another version stored, with fields this one does not know:
+/// the server keeps answering, and only what is submitted is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_settings_of_another_version_do_not_stop_the_server() {
+    let Some((pool, db)) = isolated_pool("settings_unknown").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({"sessionTtlHours": 5})).await;
+    let user = signup(&app, "ada@example.com", "Acme").await;
+    make_operator(&app, &user).await;
+    let settings = app.url("/admin/settings");
+    let of_organization = app.url(&format!("/admin/organizations/{}/settings", user.org));
+    let get = |url: String| {
+        let api = user.api.clone();
+        async move {
+            let response = api.get(url).send().await.unwrap();
+            let status = response.status().as_u16();
+            (status, response.json::<Value>().await.unwrap_or_default())
+        }
+    };
+
+    sqlx::query(
+        "UPDATE hekatekey_settings SET document = document || $1::jsonb WHERE id = 'global'",
+    )
+    .bind(
+        r#"{"later": 1, "logout": {"backchannel": {"maxAttempts": 3,
+            "allowedPrivateHosts": ["rp.corp"]}}}"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_settings (id, org_id, document) \
+         VALUES ('org:' || $1::text, $1::uuid, '{\"sessionTtlHours\": 2, \"later\": {}}')",
+    )
+    .bind(user.org.parse::<uuid::Uuid>().unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    app.state.reload_settings().await.unwrap();
+
+    let (status, view) = get(settings.clone()).await;
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["settings"]["sessionTtlHours"], 5);
+    assert_eq!(view["settings"]["logout"]["backchannel"]["maxAttempts"], 3);
+    let (status, view) = get(of_organization.clone()).await;
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["overrides"]["sessionTtlHours"], 2);
+
+    // Changing the theme submits the theme only.
+    let theme = user
+        .api
+        .put(app.url("/admin/ui/global/theme"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(theme.status(), 200);
+
+    for url in [&settings, &of_organization] {
+        let refused = user.api.put(url).json(&json!({"later": 1}));
+        assert_eq!(refused.send().await.unwrap().status(), 400);
+    }
+
+    // A known field with an invalid value is still an error.
+    sqlx::query("UPDATE hekatekey_settings SET document = '{\"signup\": 3}' WHERE id = 'global'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(app.state.reload_settings().await.is_err());
+    db.cleanup().await;
 }
 
 /// An SMTPS relay that accepts one message per connection and keeps it.

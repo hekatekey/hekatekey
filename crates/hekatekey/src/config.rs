@@ -33,6 +33,7 @@ use hekatekey_identity::ssrf::PrivateHosts;
 use hekatekey_server::outbound::{
     load_trusted_cas, to_pem, Outbound, OutboundConfig, ProxyMappings,
 };
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use sqlx::postgres::PgConnectOptions;
 
@@ -206,10 +207,76 @@ pub struct SmtpSection {
     pub timeout_seconds: Option<u64>,
 }
 
+/// Parse TOML that may hold secrets: an error says where the problem is and
+/// what was expected, never the line or the value found there.
+pub fn parse_toml<T: DeserializeOwned>(raw: &str) -> Result<T, String> {
+    serde_path_to_error::deserialize(toml::Deserializer::new(raw)).map_err(|error| {
+        let path = error.path().to_string();
+        let error = error.into_inner();
+        let place = error.span().map_or(String::new(), |span| {
+            let before = raw.get(..span.start).unwrap_or(raw);
+            let line = before.matches('\n').count() + 1;
+            let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            format!("line {line}, column {column}: ")
+        });
+        format!("{place}{}", describe(&path, error.message()))
+    })
+}
+
+/// The same for JSON.
+pub fn parse_json<T: DeserializeOwned>(raw: &str) -> Result<T, String> {
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let place =
+        |error: &serde_json::Error| format!("line {}, column {}: ", error.line(), error.column());
+    let parsed = serde_path_to_error::deserialize(&mut deserializer).map_err(|error| {
+        let path = error.path().to_string();
+        let error = error.into_inner();
+        let problem = if error.is_data() {
+            describe(&path, &error.to_string())
+        } else {
+            "not valid JSON".to_string()
+        };
+        place(&error) + &problem
+    })?;
+    // Nothing may follow the document.
+    deserializer
+        .end()
+        .map_err(|error| place(&error) + "not valid JSON")?;
+    Ok(parsed)
+}
+
+/// What a deserializer's `message` says about the key at `path`, without
+/// the value it repeats ("invalid type: string \"...\", expected ...").
+/// Only the messages known to be safe are kept.
+fn describe(path: &str, message: &str) -> String {
+    let message = message.lines().next().unwrap_or("");
+    let expected = message
+        .rsplit_once(", expected ")
+        .map_or(String::new(), |(_, expected)| {
+            let expected = expected.split(" at line ").next().unwrap_or(expected);
+            format!(", expected {expected}")
+        });
+    if message.starts_with("unknown field ") {
+        format!("unknown key `{path}`{expected}")
+    } else if let Some(rest) = message.strip_prefix("missing field `") {
+        let field = rest.split('`').next().unwrap_or("");
+        match path {
+            "." => format!("`{field}` is missing"),
+            section => format!("`{field}` is missing in `{section}`"),
+        }
+    } else if message.starts_with("invalid ") && !expected.is_empty() && path != "." {
+        format!("`{path}` has the wrong type or value{expected}")
+    } else if path != "." {
+        format!("`{path}` is not valid")
+    } else {
+        "not valid".to_string()
+    }
+}
+
 pub fn parse_config_file(raw: &str) -> Result<ConfigFile, String> {
-    let config: ConfigFile = toml::from_str(raw).map_err(|e| {
+    let config: ConfigFile = parse_toml(raw).map_err(|e| {
         format!(
-            "{e}(the configuration file may only contain `database_url`, `[smtp]`, \
+            "{e} (the configuration file may only contain `database_url`, `[smtp]`, \
              `[outbound]` and `[telemetry]`; every other setting lives in the database)"
         )
     })?;
@@ -360,6 +427,72 @@ tls = "none"
         )
         .unwrap();
         assert!(!format!("{config:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn parse_errors_say_where_and_what_but_never_the_value() {
+        let error = |raw: &str| parse_config_file(raw).expect_err("refused");
+        let proxy = ".*;http://u:hunter2@proxy:3128";
+        for (raw, parts) in [
+            (
+                format!("[outbound]\nproxy_mapping = [\"{proxy}\"]\n"),
+                vec![
+                    "line 2, column 1: ",
+                    "`outbound.proxy_mapping`",
+                    "`proxy_mappings`",
+                ],
+            ),
+            (
+                format!("[outbound]\nproxy_mappings = \"{proxy}\"\n"),
+                vec![
+                    "line 2, column 18: ",
+                    "`outbound.proxy_mappings`",
+                    "expected a sequence",
+                ],
+            ),
+            (
+                format!("[outbound]\nproxy_mappings = \"{proxy}, expected x\"\n"),
+                vec!["line 2, column 18: ", "expected a sequence"],
+            ),
+            (
+                "database_url = [\"postgres://u:hunter2@db/x\"]\n".to_string(),
+                vec!["line 1, column 16: ", "`database_url`", "expected a string"],
+            ),
+            (
+                "\ndatabase_urll = \"postgres://u:hunter2@db/x\"\n".to_string(),
+                vec!["line 2, column 1: ", "`database_urll`", "`database_url`"],
+            ),
+            (
+                "database_url = postgres://u:hunter2@db/x\n".to_string(),
+                vec!["line 1, ", "not valid"],
+            ),
+            (
+                "database_url = \"postgres://u:hunter2@db/x\n".to_string(),
+                vec!["line 1, ", "not valid"],
+            ),
+            (
+                "[smtp]\nfrom = \"hunter2\"\n".to_string(),
+                vec!["`host` is missing in `smtp`"],
+            ),
+        ] {
+            let error = error(&raw);
+            assert!(!error.contains("hunter2"), "{error}");
+            assert!(!error.contains('\n'), "{error}");
+            for part in parts {
+                assert!(error.contains(part), "{part}: {error}");
+            }
+        }
+        let error = parse_json::<ConfigFile>("{\"database_url\": [\"hunter2\"]}")
+            .err()
+            .unwrap();
+        assert!(error.starts_with("line 1, column "), "{error}");
+        assert!(
+            error.contains("`database_url` has the wrong type"),
+            "{error}"
+        );
+        assert!(!error.contains("hunter2"), "{error}");
+        assert!(parse_json::<ConfigFile>("{}").is_ok());
+        assert!(parse_json::<ConfigFile>("{} x").is_err());
     }
 
     #[test]

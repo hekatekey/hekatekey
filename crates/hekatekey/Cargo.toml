@@ -40,6 +40,7 @@ async-trait = { workspace = true }
 url = { workspace = true }
 clap = { workspace = true }
 toml = { workspace = true }
+serde_path_to_error = { workspace = true }
 rpassword = { workspace = true }
 rustls = { workspace = true }
 mimalloc = { workspace = true }

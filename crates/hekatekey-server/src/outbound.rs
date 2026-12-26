@@ -120,7 +120,10 @@ impl ProxyMappings {
         Ok((pattern, Some(url)))
     }
 
+    /// The root dot of a fully qualified name is not part of what the
+    /// patterns match: with or without it, it is the same host.
     fn proxy_for(&self, host: &str) -> Option<&url::Url> {
+        let host = host.trim_end_matches('.');
         self.0
             .iter()
             .find(|(pattern, _)| pattern.is_match(host))
@@ -487,6 +490,9 @@ mod tests {
         assert_eq!(proxy("idp.acme.corp.com"), None);
         assert_eq!(proxy("10.0.0.7"), None);
         assert_eq!(proxy("a.example").as_deref(), Some("proxy.example"));
+        // The root dot changes nothing, for a proxy or for NO_PROXY.
+        assert_eq!(proxy("a.example.").as_deref(), Some("proxy.example"));
+        assert_eq!(proxy("idp.acme.corp.com."), None);
         // The whole name must match, and nothing matched is direct.
         assert_eq!(proxy("www.google.com.evil.test"), None);
         assert_eq!(proxy("elsewhere.test"), None);
