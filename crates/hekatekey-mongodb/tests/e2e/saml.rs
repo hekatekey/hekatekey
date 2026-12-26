@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Duration, SubsecRound, Utc};
 use futures_util::future::join_all;
-use hekatekey_identity::keycloak_admin_roles::REALM_MANAGEMENT;
+use hekatekey_identity::keycloak_admin_roles::{BROKER, REALM_MANAGEMENT};
 use hekatekey_identity::oauth_client::{
     ClientMetadata, ClientSource, NewOAuthClient, OAuthClientStore,
 };
@@ -164,7 +164,7 @@ async fn a_name_is_one_clients_whatever_its_protocol() {
         w.saml.create_service_provider(&new).await
     };
     w.clients.create(oauth(org, "web")).await.unwrap();
-    for taken in ["web", REALM_MANAGEMENT] {
+    for taken in ["web", BROKER, REALM_MANAGEMENT] {
         let refused = create(org, taken).await.unwrap_err();
         assert_eq!(refused.status_code(), 400, "{taken}");
     }

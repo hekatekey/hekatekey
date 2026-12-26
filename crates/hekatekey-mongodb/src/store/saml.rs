@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use futures_util::TryStreamExt;
 use hekatekey_core::Error;
-use hekatekey_identity::keycloak_admin_roles::REALM_MANAGEMENT;
+use hekatekey_identity::keycloak_admin_roles::{BROKER, REALM_MANAGEMENT};
 use hekatekey_identity::saml::models::{
     MetadataUpdate, NewSamlIdentityProvider, NewSamlServiceProvider, SamlAuthRequestRecord,
     SamlIdentityProvider, SamlServiceProvider, UpdateSamlIdentityProvider,
@@ -336,8 +336,8 @@ async fn rename(
         }
         if let Some(new) = new_id {
             let taken = || Error::bad_request(format!("already exists: a client called {new}"));
-            // The built-in client may not have been needed yet.
-            if new == REALM_MANAGEMENT {
+            // The built-in clients may not have been needed yet.
+            if [BROKER, REALM_MANAGEMENT].contains(&new) {
                 return Err(taken().into());
             }
             name_value(&[&org, new]).claim(tx, &owner, taken).await?;

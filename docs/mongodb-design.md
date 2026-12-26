@@ -116,7 +116,7 @@ account that has none, simply has no document, so no partial index is needed.
 Names that span two tables on PostgreSQL, where a lock and a query keep them
 apart, are one kind here. A client whose ids are the same string takes it once.
 PostgreSQL also lets the Keycloak id of one client be the OAuth id of another;
-here the second one is refused. The name of the built-in client is refused
+here the second one is refused. The names of the built-in clients are refused
 before.
 
 These are composite primary keys instead: a lockout, by account and organization
