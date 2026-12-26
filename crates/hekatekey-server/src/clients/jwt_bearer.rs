@@ -368,7 +368,7 @@ async fn client_credentials(
                 },
                 source: Some(Arc::new(source)),
                 requested: in_realm,
-                granted: None,
+                ..RealmContext::default()
             }
         }
         None => RealmContext::default(),

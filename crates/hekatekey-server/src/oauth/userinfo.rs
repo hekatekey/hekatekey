@@ -335,9 +335,7 @@ async fn respond(
     if service_account {
         body.insert("sub".into(), json!(claims.sub));
         if let Some(realm) = &realm {
-            match crate::keycloak::claims::userinfo_claims(realm, claims, None, SignIn::default())
-                .await
-            {
+            match crate::keycloak::claims::userinfo_claims(realm, claims, SignIn::default()).await {
                 Ok(mapped) => body.extend(mapped),
                 Err(e) => return crate::internal_error("UserInfo claims", e).into_response(),
             }
@@ -379,8 +377,7 @@ async fn respond(
                 claims_request: context.and_then(|context| context.claims.clone()),
                 ..SignIn::default()
             };
-            let granted = context.map(|context| context.scopes.as_slice());
-            match crate::keycloak::claims::userinfo_claims(realm, claims, granted, sign_in).await {
+            match crate::keycloak::claims::userinfo_claims(realm, claims, sign_in).await {
                 Ok(mapped) => {
                     for (name, value) in mapped {
                         body.entry(name).or_insert(value);

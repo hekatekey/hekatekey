@@ -179,6 +179,7 @@ async fn full(
             .map(|s| s.name.as_str())
             .collect()
     };
+    value["fullScopeAllowed"] = json!(!tokens.restricted);
     value["defaultClientScopes"] = json!(names(false));
     value["optionalClientScopes"] = json!(names(true));
     mappers::show(&mut value, &tokens.mappers);
@@ -218,6 +219,11 @@ async fn given_scopes(
         }
     }
     Ok(given.then_some(links))
+}
+
+/// Whether two lists of scope assignments are the same.
+fn same_links(a: &[(Uuid, bool)], b: &[(Uuid, bool)]) -> bool {
+    a.len() == b.len() && a.iter().all(|link| b.contains(link))
 }
 
 /// Store the scopes and protocol mappers a representation gives. A client
@@ -417,7 +423,6 @@ pub(super) fn representation(
         "serviceAccountsEnabled": grants.iter().any(|g| g == GRANT_CLIENT_CREDENTIALS),
         "consentRequired": !policy.first_party,
         "frontchannelLogout": frontchannel_logout(&metadata, extras),
-        "fullScopeAllowed": extras.get("fullScopeAllowed").cloned().unwrap_or(Value::Bool(true)),
         "alwaysDisplayInConsole": extras.get("alwaysDisplayInConsole").cloned().unwrap_or(Value::Bool(false)),
         "surrogateAuthRequired": extras.get("surrogateAuthRequired").cloned().unwrap_or(Value::Bool(false)),
         "nodeReRegistrationTimeout": -1,
@@ -783,6 +788,11 @@ pub(super) async fn create(
     let protocol_mappers = mappers::given(&body)?;
     admin.check_mappers(&[], protocol_mappers.as_deref().unwrap_or_default())?;
     let client_scopes = given_scopes(&state, &realm, &body).await?;
+    if let Some(wanted) = &client_scopes {
+        let defaults = state.keycloak().realm_default_scopes(realm.org_id).await?;
+        admin.check_token_settings(!same_links(&defaults, wanted))?;
+    }
+    admin.check_token_settings(flag(&body, "fullScopeAllowed") == Some(false))?;
     let settings = state.org_settings(realm.org_id).await?;
     let Parts {
         metadata: wanted,
@@ -940,6 +950,13 @@ pub(super) async fn update(
         admin.check_mappers(&current, wanted)?;
     }
     let client_scopes = given_scopes(&state, &realm, &body).await?;
+    if let Some(wanted) = &client_scopes {
+        let current = state
+            .keycloak()
+            .client_scope_links(realm.org_id, &client.client_id)
+            .await?;
+        admin.check_token_settings(!same_links(&current, wanted))?;
+    }
     let current_policy = policy(&state, &client.client_id).await?;
     let Parts {
         metadata: wanted,
@@ -953,6 +970,14 @@ pub(super) async fn update(
             policy: current_policy.clone(),
         },
     )?;
+    // What is stored is read in one place, for tokens and for this.
+    if let Some(wanted) = body.get("fullScopeAllowed") {
+        let current = state
+            .keycloak()
+            .token_configuration(realm.org_id, &client.client_id)
+            .await?;
+        admin.check_token_settings(current.restricted != (wanted == &json!(false)))?;
+    }
     let mut settings = (*state.org_settings(realm.org_id).await?).clone();
     settings.fapi_profile = fapi_profile(&settings, &current_policy);
     check_policy(

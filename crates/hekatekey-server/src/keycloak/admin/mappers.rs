@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::keycloak_storage::{MapperContainer, MapperWrite};
-use hekatekey_identity::protocol_mapper::ProtocolMapper;
+use hekatekey_identity::protocol_mapper::{check_count, ProtocolMapper};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
@@ -34,6 +34,7 @@ fn parse_all(body: &Value) -> KcResult<Vec<ProtocolMapper>> {
     let items = body
         .as_array()
         .ok_or_else(|| KcError::bad_request("the protocol mappers must be a list"))?;
+    check_count(items.len()).map_err(KcError::bad_request)?;
     let mut mappers: Vec<ProtocolMapper> = Vec::new();
     for item in items {
         let mapper = ProtocolMapper::parse(item).map_err(KcError::bad_request)?;
@@ -92,6 +93,7 @@ pub(super) async fn target(
     id: &str,
 ) -> KcResult<Target> {
     let realm = admin.realm(state, realm).await?;
+    admin.check_token_settings(change)?;
     let (container, path) = match on {
         On::Client => {
             let client = if change {
@@ -133,6 +135,8 @@ impl Target {
     }
 
     async fn add(&self, state: &HekatekeyState, mappers: &[ProtocolMapper]) -> KcResult<()> {
+        let present = self.mappers(state).await?.len();
+        check_count(present + mappers.len()).map_err(KcError::bad_request)?;
         let added = state
             .keycloak()
             .add_protocol_mappers(self.realm.org_id, &self.container, mappers)

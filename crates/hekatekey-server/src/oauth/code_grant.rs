@@ -666,6 +666,7 @@ async fn issue(
         source: source.clone(),
         requested: Some(scopes.to_vec()),
         granted: Some(context.scopes.clone()),
+        issued: None,
         sign_in: sign_in(context, nonce.clone()),
     };
     let (access_token, claims) = auth
@@ -841,16 +842,21 @@ async fn id_token_with(
     if let (Some(realm), Some((source, scopes, role))) = (crate::keycloak::current(), in_realm) {
         enrich_id_token(
             &realm,
-            source,
-            Scopes {
-                requested: scopes,
-                granted: Some(&context.scopes),
-            },
+            (
+                source,
+                Scopes {
+                    requested: scopes,
+                    granted: Some(&context.scopes),
+                    issued: None,
+                },
+            ),
             Some(role),
             sign_in(context, nonce),
             &|name| requested.id_token.contains_key(name),
             &mut claims,
-        );
+            alg,
+        )
+        .map_err(|e| crate::internal_error("the ID token's claims", e))?;
     }
     auth.tokens
         .sign(alg, Some(ID_TOKEN_TYP), &claims)
@@ -907,16 +913,18 @@ pub(crate) async fn service_account_id_token(
         let scopes = Scopes {
             requested: scopes,
             granted: None,
+            issued: None,
         };
         enrich_id_token(
             &realm,
-            source,
-            scopes,
+            (source, scopes),
             None,
             sign_in,
             &|_| false,
             &mut claims,
-        );
+            alg,
+        )
+        .map_err(|e| OAuthError::server("the ID token's claims", e))?;
     }
     auth.tokens
         .sign(alg, Some(ID_TOKEN_TYP), &claims)

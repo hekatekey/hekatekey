@@ -132,6 +132,13 @@ impl TokenScope {
         self.attributes.get(name).and_then(Value::as_str)
     }
 
+    /// Whether someone who holds `held` may have it: a scope for some roles
+    /// is only for who holds one of them
+    /// (`DefaultClientSessionContext.isClientScopePermittedForUser`).
+    pub fn is_for(&self, held: &RoleClaims) -> bool {
+        self.roles.is_empty() || self.roles.iter().any(|role| held.holds(role))
+    }
+
     /// Whether the scope's name goes in the token's `scope`
     /// (`ClientScopeModel.isIncludeInTokenScope`: on unless switched off).
     pub fn in_token_scope(&self) -> bool {
@@ -188,8 +195,6 @@ impl TokenConfiguration {
     }
 
     /// Those of [`Self::asked`] a token of someone who holds `held` has. A
-    /// scope for some roles is only for who holds one of them
-    /// (`DefaultClientSessionContext.isClientScopePermittedForUser`). A
     /// default scope the user is asked about counts only when they granted
     /// it: `granted` is what they did, `None` for a token no user is asked
     /// about.
@@ -200,7 +205,7 @@ impl TokenConfiguration {
         held: &'a RoleClaims,
     ) -> impl Iterator<Item = &'a TokenScope> {
         self.asked(requested).filter(move |scope| {
-            if !scope.roles.is_empty() && !scope.roles.iter().any(|role| held.holds(role)) {
+            if !scope.is_for(held) {
                 return false;
             }
             if scope.optional {
@@ -210,6 +215,11 @@ impl TokenConfiguration {
                 !self.asks_consent || !scope.on_consent_screen() || granted.contains(&scope.name)
             })
         })
+    }
+
+    /// The scopes of these names, default or not.
+    pub fn named<'a>(&'a self, names: &'a [String]) -> impl Iterator<Item = &'a TokenScope> {
+        self.scopes.iter().filter(|s| names.contains(&s.name))
     }
 
     /// `requested` with the default scopes that belong in the token's
@@ -229,19 +239,15 @@ impl TokenConfiguration {
 
     /// The token's `scope`: what was requested, less the client scopes kept
     /// out of it, and the applied scopes that belong in it.
-    pub fn scope_claim(
-        &self,
-        requested: &[String],
-        granted: Option<&[String]>,
-        held: &RoleClaims,
-    ) -> String {
+    pub fn scope_claim(&self, requested: &[String], applied: &[&TokenScope]) -> String {
         let mut names: Vec<&str> = requested
             .iter()
             .map(String::as_str)
             .filter(|name| !self.scopes.iter().any(|s| s.name == *name && !s.api))
             .collect();
         names.extend(
-            self.applied(requested, granted, held)
+            applied
+                .iter()
                 .filter(|s| s.in_token_scope() && !s.api)
                 .map(|s| s.name.as_str()),
         );
@@ -253,17 +259,12 @@ impl TokenConfiguration {
     /// The roles of `held` a token may carry (`TokenManager.getAccess`):
     /// all of them, or, for a restricted client, those in its scope and in
     /// the scope of the client scopes that apply.
-    pub fn roles_in_scope(
-        &self,
-        requested: &[String],
-        granted: Option<&[String]>,
-        held: RoleClaims,
-    ) -> RoleClaims {
+    pub fn roles_in_scope(&self, applied: &[&TokenScope], held: RoleClaims) -> RoleClaims {
         if !self.restricted {
             return held;
         }
         let mut allowed = self.roles.clone();
-        for scope in self.applied(requested, granted, &held) {
+        for scope in applied {
             allowed.extend(scope.roles.iter().cloned());
             // Keycloak maps the role to its built-in scope; the role is
             // everyone's here, and has no row to map.

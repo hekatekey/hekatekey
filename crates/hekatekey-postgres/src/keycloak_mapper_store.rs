@@ -305,7 +305,7 @@ pub async fn token_configuration(
          ), scope AS ( \
              SELECT EXISTS (SELECT 1 FROM hekatekey_keycloak_client_extras e \
                             WHERE e.client_id = $2 \
-                              AND e.extras ->> 'fullScopeAllowed' = 'false') AS restricted \
+                              AND lower(e.extras ->> 'fullScopeAllowed') = 'false') AS restricted \
          ), mapped AS ( \
              SELECT m.scope_id, m.role_id, m.membership_role \
              FROM hekatekey_keycloak_scope_mappings m CROSS JOIN scope \

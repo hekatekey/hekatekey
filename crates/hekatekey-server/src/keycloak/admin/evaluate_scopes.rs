@@ -240,7 +240,7 @@ impl Example {
             requested: Some(requested.clone()),
             ..RealmContext::default()
         };
-        enrich_access_token(&tokens, &mut claims, context).await?;
+        enrich_access_token(&tokens, &mut claims, config.access_token_alg(), context).await?;
         let mut example = Self {
             realm: tokens,
             source,
@@ -346,16 +346,20 @@ pub(super) async fn id_token(
     );
     enrich_id_token(
         &example.realm,
-        &example.source,
-        Scopes {
-            requested: &example.requested,
-            granted: example.role.map(|_| example.requested.as_slice()),
-        },
+        (
+            &example.source,
+            Scopes {
+                requested: &example.requested,
+                granted: example.role.map(|_| example.requested.as_slice()),
+                issued: None,
+            },
+        ),
         example.role,
         example.sign_in(),
         &|_| false,
         &mut claims,
-    );
+        SigningAlgorithm::Rs256,
+    )?;
     Ok(Json(json!(claims)))
 }
 
@@ -366,13 +370,7 @@ pub(super) async fn userinfo(
     Query(query): Query<Evaluated>,
 ) -> KcResult<Json<Value>> {
     let example = Example::new(&state, &admin, path, &query).await?;
-    let mut body = userinfo_claims(
-        &example.realm,
-        &example.claims,
-        Some(&example.requested),
-        example.sign_in(),
-    )
-    .await?;
+    let mut body = userinfo_claims(&example.realm, &example.claims, example.sign_in()).await?;
     body.insert("sub".into(), json!(example.claims.sub));
     Ok(Json(Value::Object(body)))
 }

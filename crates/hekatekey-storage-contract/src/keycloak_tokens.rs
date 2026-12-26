@@ -358,6 +358,20 @@ pub async fn role_scope_mappings_bound_a_clients_roles(stores: &Stores) {
     ];
     assert_eq!(names, expected);
 
+    // One stored as text restricts it too.
+    for (stored, restricted) in [
+        (json!("false"), true),
+        (json!("False"), true),
+        (json!("true"), false),
+        (json!(true), false),
+        (json!(null), false),
+    ] {
+        let extras = json!({ "fullScopeAllowed": stored });
+        store.set_client_extras(&web, &extras).await.unwrap();
+        let configuration = store.token_configuration(acme, &web).await.unwrap();
+        assert_eq!(configuration.restricted, restricted, "{extras}");
+    }
+
     let removed = store.change_scope_mappings(acme, &on_client, &all, false);
     removed.await.unwrap();
     let found = store.scope_mappings(acme, &on_client).await.unwrap();

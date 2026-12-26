@@ -186,6 +186,22 @@ pub(crate) async fn seed_client_scopes_in(
             &scope.mappers,
         )
         .await?;
+        // The clients that got their scopes before this one had mappers have
+        // a service account and not its scope.
+        if !first && scope.name == "service_account" {
+            sqlx::query(
+                "INSERT INTO hekatekey_keycloak_client_scope_links (client_id, scope_id, optional) \
+                 SELECT c.client_id, $2, FALSE FROM hekatekey_oauth_clients c \
+                 JOIN hekatekey_keycloak_client_scopes_initialized USING (client_id) \
+                 WHERE c.org_id = $1 AND c.metadata -> 'grant_types' ? 'client_credentials' \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(org_id)
+            .bind(scope_id)
+            .execute(&mut *connection)
+            .await
+            .map_err(db_err)?;
+        }
         if let (true, Some(optional)) = (first, scope.optional) {
             sqlx::query(
                 "INSERT INTO hekatekey_keycloak_realm_default_scopes (org_id, scope_id, optional) \

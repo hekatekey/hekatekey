@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::clients::{client_by_uuid, extras};
+use super::clients::client_by_uuid;
 use super::mappers::{target, On, Target};
 use super::roles::{
     brief, by_id, by_name, client_mappings, closure, container_roles, render, split, AnyRole,
@@ -112,8 +112,11 @@ pub(super) async fn client_scope(
     org_id: Uuid,
     client_id: &str,
 ) -> KcResult<Option<HashSet<Uuid>>> {
-    let extras = extras(state, client_id).await?;
-    if extras.get("fullScopeAllowed") != Some(&Value::Bool(false)) {
+    let tokens = state
+        .keycloak()
+        .token_configuration(org_id, client_id)
+        .await?;
+    if !tokens.restricted {
         return Ok(None);
     }
     let container = MapperContainer::Client(client_id.to_string());
@@ -251,6 +254,9 @@ async fn change(
             roles
         }
     };
+    // An admin role in a client's scope lets its tokens administer.
+    let ids: Vec<Uuid> = roles.iter().map(|role| role.id(realm.org_id)).collect();
+    admin.check_grants(realm, &closure(&state, realm.org_id, &ids).await?)?;
     let (membership, stored) = split(roles);
     let mappings = ScopeMappings {
         roles: stored.into_iter().map(|role| role.role_id).collect(),

@@ -659,8 +659,7 @@ async fn introspection_response(
         return body;
     }
     if let Some(token) = token {
-        let granted = token.granted.as_deref();
-        match super::claims::introspection_claims(realm, &token.claims, granted).await {
+        match super::claims::introspection_claims(realm, &token.claims).await {
             Ok(claims) => {
                 for name in ["auth_time", "acr", "amr"] {
                     body.remove(name);

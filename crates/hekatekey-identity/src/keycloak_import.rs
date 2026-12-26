@@ -41,7 +41,7 @@ use crate::oauth_client::{
     ClientMetadata, CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE, GRANT_CLIENT_CREDENTIALS,
     GRANT_REFRESH_TOKEN,
 };
-use crate::protocol_mapper::ProtocolMapper;
+use crate::protocol_mapper::{check_count, ProtocolMapper};
 use crate::role::Role;
 
 // ── the export ───────────────────────────────────────────────────────────
@@ -708,10 +708,13 @@ fn plan_mappers(mappers: &[Value], subject: &str, report: &mut Report) -> Vec<Pr
             Ok(mapper) if kept.iter().any(|m| m.name == mapper.name) => {
                 "another mapper has its name".to_string()
             }
-            Ok(mapper) => {
-                kept.push(mapper);
-                continue;
-            }
+            Ok(mapper) => match check_count(kept.len() + 1) {
+                Ok(()) => {
+                    kept.push(mapper);
+                    continue;
+                }
+                Err(why) => why,
+            },
             Err(why) => why,
         };
         report.push(
