@@ -773,6 +773,23 @@ async fn rotating_keys_needs_an_operator_or_the_admin_org_and_keeps_earlier_toke
         .build()
         .unwrap();
     let rotate_now = app.url("/auth/signing-keys/rotate?immediate=true");
+
+    // Only as herself: her organization's identity provider vouches for
+    // nothing beyond it.
+    let signed_in_with = async |amr: &str| {
+        sqlx::query("UPDATE hekatekey_sessions SET amr = $1 WHERE org_id = $2")
+            .bind(vec![amr])
+            .bind(org)
+            .execute(&pool)
+            .await
+            .unwrap();
+    };
+    signed_in_with("fed").await;
+    assert_eq!(call(owner.post(&rotate_now)).await.0, 403);
+    let list = app.url("/auth/signing-keys");
+    assert_eq!(call(owner.get(&list)).await.0, 403);
+    signed_in_with("pwd").await;
+
     let (status, _, keys) = call(owner.post(rotate_now)).await;
     assert_eq!(status, 200, "{keys}");
     // Every algorithm rotates: new active ES256, RS256, PS256, ML-DSA-65 and

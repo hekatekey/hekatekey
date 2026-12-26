@@ -12,6 +12,7 @@ pub(crate) mod account;
 pub mod admin;
 mod client;
 pub mod flow;
+mod freshness;
 pub(crate) mod token;
 
 use std::time::Duration as StdDuration;
@@ -21,7 +22,8 @@ use hekatekey_identity::broker::microsoft::Tenant;
 use hekatekey_identity::broker::{
     broker_secret_label, discovery_url_for_issuer, microsoft, parse_discovery_document,
     same_issuer, validate_alias, validate_provider_fields, ClientAuthMethod, IdentityProvider,
-    NewIdentityProvider, ProviderConfigValidation, ProviderInput, ProviderPreset, MAX_ALIAS_LEN,
+    NewIdentityProvider, ProviderConfigValidation, ProviderInput, ProviderPreset, SignInAge,
+    MAX_ALIAS_LEN,
 };
 use hekatekey_identity::saml::models::SamlIdentityProvider;
 use serde_json::Value;
@@ -51,6 +53,8 @@ pub(crate) struct Offered {
     pub hidden: bool,
     /// Where a sign-in goes when nothing else is said.
     pub is_default: bool,
+    /// Whether it can be asked for a new or recent sign-in.
+    pub dates_sign_ins: bool,
 }
 
 /// The enabled identity providers of organization `org_id`, of both
@@ -73,6 +77,7 @@ pub(crate) async fn offered(
             preset: p.provider_preset.as_str(),
             hidden: p.settings.hide_on_login,
             is_default: p.settings.default_provider,
+            dates_sign_ins: p.provider_preset.sign_in_age() != SignInAge::Unknown,
         })
         .collect();
     let saml = state
@@ -87,6 +92,7 @@ pub(crate) async fn offered(
         preset: "saml",
         hidden: false,
         is_default: false,
+        dates_sign_ins: true,
     }));
     offered.sort_by_key(|p| p.display_name.to_lowercase());
     Ok(offered)

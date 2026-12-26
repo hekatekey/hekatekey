@@ -3,17 +3,19 @@ use super::*;
 // ── signing keys ─────────────────────────────────────────────────────────
 
 /// Who may manage the deployment's signing keys: a platform operator, or an
-/// owner of the organization designated for it.
+/// owner of the organization designated for it. Never in a federated session:
+/// an organization's identity provider vouches for nobody beyond it.
 pub(crate) async fn require_key_admin(
     auth: &HekatekeyState,
     config: &TokenConfig,
     user: &CurrentUser,
 ) -> Result<(), ApiError> {
     let operator = crate::auth::federated::is_operator(auth, user.user_id, user.session_id).await?;
-    let allowed = operator
-        || (user.role == Role::SuperAdmin
-            && !crate::auth::federated::is_federated_session(auth, user.session_id).await?)
+    let by_role = user.role == Role::SuperAdmin
         || (user.role == Role::Owner && config.settings.key_admin_org == Some(user.org_id));
+    let allowed = operator
+        || (by_role
+            && !crate::auth::federated::is_federated_session(auth, user.session_id).await?);
     if allowed {
         Ok(())
     } else {

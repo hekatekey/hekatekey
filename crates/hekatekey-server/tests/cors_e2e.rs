@@ -9,7 +9,7 @@ use hekatekey_server::testing;
 use reqwest::header::HeaderMap;
 use serde_json::{json, Value};
 use testing::oidc::*;
-use testing::{isolated_pool, spawn, App};
+use testing::{database, spawn, App};
 
 const REDIRECT: &str = "https://app.example.test/callback";
 const APP: &str = "https://app.example.test";
@@ -42,10 +42,10 @@ fn allowed(headers: &HeaderMap) -> Option<String> {
 // req: oidc-discovery-4-c, oidc-discovery-3-aq, rfc9700-2.6-g
 #[tokio::test(flavor = "multi_thread")]
 async fn metadata_and_keys_answer_any_origin() {
-    let Some((pool, db)) = isolated_pool("cors_public").await else {
+    let Some(db) = database("cors_public").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     for path in [
         "/.well-known/openid-configuration",
         "/.well-known/oauth-authorization-server",
@@ -69,10 +69,10 @@ async fn metadata_and_keys_answer_any_origin() {
 // req: fapi2-sp-5.2.3-c, oauth-2.1-3.1-j, rfc9700-2.6-h, oidc-discovery-3-ar
 #[tokio::test(flavor = "multi_thread")]
 async fn client_endpoints_answer_the_clients_own_origins() {
-    let Some((pool, db)) = isolated_pool("cors_client").await else {
+    let Some(db) = database("cors_client").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     make_operator(&app, &user).await;
     let (client_id, secret) = register(&app, &user, web_client(REDIRECT)).await;

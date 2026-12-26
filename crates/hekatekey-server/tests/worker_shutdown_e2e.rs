@@ -2,16 +2,16 @@
 
 use std::time::Duration;
 
-use hekatekey_server::testing::{isolated_pool, spawn};
+use hekatekey_server::testing::{database, spawn};
 use serde_json::json;
 use tokio::sync::watch;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn all_background_workers_exit_cleanly_on_shutdown() {
-    let Some((pool, db)) = isolated_pool("worker_shutdown").await else {
+    let Some(db) = database("worker_shutdown").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let (tx, rx) = watch::channel(false);
     let signal = || {
         let mut rx = rx.clone();

@@ -482,7 +482,8 @@ fn sign_in_switches(body: &Map<String, Value>) -> KcResult<SignInSwitches> {
 }
 
 /// The `notBefore` of `body`, when it has one: whole seconds since the
-/// epoch, `0` for none (Keycloak's `int`).
+/// epoch, `0` for none (Keycloak's `int`). Like Keycloak, one in the future
+/// is taken as it is, and refuses what is issued until then.
 fn not_before(body: &serde_json::Map<String, Value>) -> KcResult<Option<Option<DateTime<Utc>>>> {
     let Some(value) = body.get("notBefore").filter(|v| !v.is_null()) else {
         return Ok(None);

@@ -117,6 +117,8 @@ struct MockIdpInner {
     next_user: Mutex<MockUserSpec>,
     codes: Mutex<HashMap<String, IssuedCode>>,
     last_token_form: Mutex<Option<HashMap<String, String>>>,
+    /// The `auth_time` of ID tokens.
+    auth_time: Mutex<Value>,
     /// Sign ID tokens with a key the JWKS does not have.
     unpublished_key: Mutex<bool>,
     /// What the token endpoint answers instead of tokens.
@@ -179,6 +181,7 @@ impl MockUpstreamIdp {
             }),
             codes: Mutex::new(HashMap::new()),
             last_token_form: Mutex::new(None),
+            auth_time: Mutex::new(Value::Null),
             unpublished_key: Mutex::new(false),
             token_answer: Mutex::new(None),
             userinfo: Mutex::new((StatusCode::NOT_FOUND, Value::Null)),
@@ -389,6 +392,10 @@ fn issue_tokens(idp: &MockIdpInner, body: &str) -> (StatusCode, Json<Value>) {
     }
     if let Some(n) = nonce {
         claims["nonce"] = Value::String(n);
+    }
+    let auth_time = idp.auth_time.lock().unwrap().clone();
+    if !auth_time.is_null() {
+        claims["auth_time"] = auth_time;
     }
     let unpublished = JwsSigningKey::generate_ec(JwsAlgorithm::Es256).unwrap();
     let key = if *idp.unpublished_key.lock().unwrap() {
@@ -1854,6 +1861,155 @@ async fn a_providers_word_has_limits() {
         .await
         .unwrap();
     assert_eq!(left, 0);
+
+    server.db.cleanup().await;
+}
+
+/// What the application asks about the age of the sign-in is asked of the
+/// provider, and the provider's `auth_time` is this server's.
+#[tokio::test]
+async fn a_sign_in_is_as_old_as_the_provider_says() {
+    let upstream = MockUpstreamIdp::start("age-secret-1").await;
+    let Some(server) = BrokerServer::start("broker_age", &upstream).await else {
+        return;
+    };
+    let (owner, org_id) = corp(&server, &upstream, json!({})).await;
+    let slug = server.url("/organizations/current/slug");
+    let named = owner.put(slug).json(&json!({ "slug": "acme" }));
+    assert_eq!(named.send().await.unwrap().status(), StatusCode::OK);
+    let client = owner
+        .post(server.url(&format!("/admin/organizations/{org_id}/clients")))
+        .json(&json!({
+            "client_name": "Demo App",
+            "redirect_uris": ["https://app.example/cb"],
+            "grant_types": ["authorization_code"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let client: Value = client.json().await.unwrap();
+    let request = format!(
+        "/realms/acme/protocol/openid-connect/auth?client_id={}&response_type=code\
+         &redirect_uri=https%3A%2F%2Fapp.example%2Fcb&scope=openid&code_challenge={}\
+         &code_challenge_method=S256&kc_idp_hint=corp",
+        client["clientId"].as_str().unwrap(),
+        s256_challenge("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"),
+    );
+    let location = |response: &reqwest::Response| {
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        response.headers()["location"].to_str().unwrap().to_string()
+    };
+    upstream.set_next_user(someone("age-1", "new@corp.test", "New"));
+
+    /// What the provider says in `auth_time`.
+    #[derive(Clone, Debug)]
+    enum Says {
+        Ago(i64),
+        Other(Value),
+    }
+    use Says::{Ago, Other};
+    let fresh = [("prompt", "login"), ("max_age", "0")];
+    let hour = [("max_age", "3600")];
+    let nothing = || Other(Value::Null);
+
+    // `waited`: how long ago the user was sent to the provider, in seconds.
+    let sign_in = async |wanted: &str, asked: &[(&str, &str)], waited: i64, says: Says| {
+        let case = format!("{wanted}, {waited}, {says:?}");
+        let browser = server.client();
+        let auth = browser.get(server.url(&format!("{request}{wanted}")));
+        let login = location(&auth.send().await.unwrap());
+        let authorize = location(&browser.get(login).send().await.unwrap());
+        let params: Vec<(String, String)> = url::Url::parse(&authorize)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .filter(|(name, _)| ["prompt", "max_age"].contains(&name.as_str()))
+            .collect();
+        let asked: Vec<(String, String)> = asked
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        assert_eq!(params, asked, "{case}");
+        sqlx::query(
+            "UPDATE hekatekey_broker_auth_states
+             SET expires_at = expires_at - make_interval(secs => $1)",
+        )
+        .bind(waited as f64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+
+        let auth_time = match says {
+            Ago(seconds) => json!(Utc::now().timestamp() - seconds),
+            Other(value) => value,
+        };
+        *upstream.inner.auth_time.lock().unwrap() = auth_time.clone();
+        let callback = upstream.simulate_authorize_redirect(&authorize);
+        let status = status_of(&browser, callback).await;
+        let me = status_of(&browser, server.url("/auth/me")).await;
+        if status == StatusCode::BAD_REQUEST {
+            assert_eq!(me, StatusCode::UNAUTHORIZED, "{case}");
+            return false;
+        }
+        assert_eq!(status, StatusCode::SEE_OTHER, "{case}");
+        assert_eq!(me, StatusCode::OK, "{case}");
+        let kept: chrono::DateTime<Utc> = sqlx::query_scalar(
+            "SELECT auth_time FROM hekatekey_sessions ORDER BY created_at DESC LIMIT 1",
+        )
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+        // Of the provider, or this server's own when it does not say.
+        match auth_time.as_f64() {
+            Some(said) => assert_eq!(kept.timestamp(), said as i64, "{case}"),
+            None => assert!((Utc::now() - kept).num_seconds() < 60, "{case}"),
+        }
+        true
+    };
+
+    for (wanted, asked, waited, says, accepted) in [
+        ("", &[][..], 0, Ago(86_400), true),
+        ("", &[], 0, nothing(), true),
+        ("&max_age=3600", &hour, 0, Ago(3_720), false),
+        ("&max_age=3600", &hour, 0, Ago(3_480), true),
+        ("&max_age=3600", &hour, 0, nothing(), false),
+        // `max_age` counts from now, however long the sign-in took.
+        ("&max_age=3600", &hour, 300, Ago(3_720), false),
+        ("&prompt=login", &fresh, 0, Ago(120), false),
+        ("&prompt=login", &fresh, 0, Ago(0), true),
+        ("&prompt=login", &fresh, 0, nothing(), false),
+        ("&max_age=0", &fresh, 0, Ago(120), false),
+        ("&max_age=0", &fresh, 0, nothing(), false),
+        // A new sign-in is one since the user was sent there.
+        ("&prompt=login", &fresh, 300, Ago(240), true),
+        ("&max_age=0", &fresh, 300, Ago(240), true),
+        ("&prompt=login", &fresh, 300, Ago(420), false),
+        // A number may have a fraction; anything else is no time.
+        (
+            "&prompt=login",
+            &fresh,
+            0,
+            Other(json!(1_000_000_000.5)),
+            false,
+        ),
+        ("", &[], 0, Other(json!(1_000_000_000.5)), true),
+        ("", &[], 0, Other(json!("1000000000")), false),
+        ("", &[], 0, Ago(-600), false),
+        ("&prompt=login", &fresh, 0, Other(json!(i64::MAX)), false),
+        (
+            "&prompt=login",
+            &fresh,
+            0,
+            Other(json!(8_210_266_876_799_i64)),
+            false,
+        ),
+    ] {
+        let case = format!("{wanted}, {waited}, {says:?}");
+        let answer = sign_in(wanted, asked, waited, says).await;
+        assert_eq!(answer, accepted, "{case}");
+    }
 
     server.db.cleanup().await;
 }
