@@ -363,7 +363,7 @@ pub(super) async fn needs_fresh_login(
             return Ok(true);
         }
     }
-    let subject = session.user_id.to_string();
+    let subject = crate::clients::subject_seen_by(state, client, session.user_id).await?;
     if request
         .id_token_hint_sub
         .as_deref()
@@ -453,7 +453,7 @@ pub(crate) async fn advance(
             None => return Ok(Step::Login),
         }
     };
-    let subject = identity.user_id.to_string();
+    let subject = crate::clients::subject_seen_by(state, &flow.client, identity.user_id).await?;
     if let Some(hint) = &request.id_token_hint_sub {
         if *hint != subject {
             return Err(error(

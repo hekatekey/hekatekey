@@ -308,7 +308,7 @@ fn a_provider_has_what_its_route_reads_and_the_rest_is_told() {
     let secret = format!("{up}: clientSecret (masked: set it again)");
     let pkce = format!("{up}: config.pkceEnabled");
     let mode = format!("{up}: config.syncMode");
-    assert_eq!(told, [&secret, &pkce, &mode]);
+    assert_eq!(told, [secret, pkce, mode]);
 
     // What SAML has no place for, and what nobody knows the effect of.
     let saml = json!({ "alias": "corp", "providerId": "saml", "storeToken": true,

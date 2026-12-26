@@ -382,3 +382,26 @@ async fn a_failed_initialization_leaves_nothing_behind() {
         .is_none());
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn a_database_a_newer_version_migrated_is_left_alone() {
+    use hekatekey_postgres::schema::{applied_migrations, migrate};
+    let Some((pool, db)) = isolated_pool("newer_schema").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    for sql in [
+        "INSERT INTO hekatekey_schema_migrations (version, description, checksum_sha256) \
+         VALUES ('9999_later', 'a later one', 'x')",
+        "UPDATE hekatekey_schema_migrations SET checksum_sha256 = 'newer' \
+         WHERE version = '0012_saml'",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    let before = applied_migrations(&pool).await.unwrap();
+    let refused = migrate(&pool).await.unwrap_err().to_string();
+    assert!(refused.contains("9999_later"), "{refused}");
+    assert_eq!(applied_migrations(&pool).await.unwrap(), before);
+    pool.close().await;
+    db.cleanup().await;
+}

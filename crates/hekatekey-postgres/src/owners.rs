@@ -84,12 +84,15 @@ pub(crate) async fn check_change(
     validate_owner_loss(now, next(now), &others).map_err(Into::into)
 }
 
-/// The organization's owners who can act.
-pub(crate) async fn usable_owners(
+/// The organization's active owners: those who can act, and those who are
+/// suspended or disabled.
+pub(crate) async fn active_owners(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
-) -> Result<Vec<Uuid>, Error> {
+) -> Result<(Vec<Uuid>, Vec<Uuid>), Error> {
     let owners = standings(tx, org_id, None).await?;
-    let usable = owners.iter().filter(|(_, owner)| owner.is_usable_owner());
-    Ok(usable.map(|(id, _)| *id).collect())
+    let active = owners.iter().filter(|(_, owner)| owner.is_active_owner());
+    let (usable, others): (Vec<_>, Vec<_>) = active.partition(|(_, owner)| owner.is_usable_owner());
+    let ids = |owners: Vec<&(Uuid, MemberStanding)>| owners.iter().map(|(id, _)| *id).collect();
+    Ok((ids(usable), ids(others)))
 }
