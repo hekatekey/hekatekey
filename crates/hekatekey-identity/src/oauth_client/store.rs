@@ -27,6 +27,8 @@ pub struct OAuthClient {
     /// Validated metadata, with defaults filled in.
     pub metadata: ClientMetadata,
     pub source: ClientSource,
+    /// A disabled client keeps its registration and can do nothing with it.
+    pub enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     /// Whether a secret was issued.
@@ -275,6 +277,8 @@ pub trait OAuthClientStore: Send + Sync {
         client_id: &str,
         metadata: &ClientMetadata,
     ) -> Result<OAuthClient, Error>;
+
+    async fn set_enabled(&self, client_id: &str, enabled: bool) -> Result<(), Error>;
 
     /// Replace the secret (hash, sealed copy for `client_secret_jwt`, and
     /// expiry). `None` removes the secret altogether.

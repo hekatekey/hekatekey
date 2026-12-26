@@ -45,7 +45,14 @@ fn parse_source(raw: &str) -> ClientSource {
     }
 }
 
-const CLIENT_COLUMNS: &str = "c.client_id, c.org_id, c.source, c.metadata, c.created_at, \
+/// Clients can be disabled.
+pub const MIGRATIONS: &str = r#"
+ALTER TABLE hekatekey_oauth_clients
+    ADD COLUMN IF NOT EXISTS enabled BOOLEAN NOT NULL DEFAULT true;
+"#;
+
+const CLIENT_COLUMNS: &str =
+    "c.client_id, c.org_id, c.source, c.metadata, c.enabled, c.created_at, \
      c.updated_at, c.last_used_at, s.client_id IS NOT NULL AS has_secret, \
      s.expires_at AS secret_expires_at";
 
@@ -60,6 +67,7 @@ fn client_from_row(row: &sqlx::postgres::PgRow) -> Result<OAuthClient, Error> {
         org_id: Some(row.try_get("org_id").map_err(db_err)?),
         metadata,
         source: parse_source(&source),
+        enabled: row.try_get("enabled").map_err(db_err)?,
         created_at: row.try_get("created_at").map_err(db_err)?,
         updated_at: row.try_get("updated_at").map_err(db_err)?,
         has_secret: row.try_get("has_secret").map_err(db_err)?,
@@ -250,6 +258,21 @@ impl OAuthClientStore for PgOAuthClientStore {
         self.get(client_id)
             .await?
             .ok_or_else(|| Error::not_found("OAuth client", client_id))
+    }
+
+    async fn set_enabled(&self, client_id: &str, enabled: bool) -> Result<(), Error> {
+        let updated = sqlx::query(
+            "UPDATE hekatekey_oauth_clients SET enabled = $2, updated_at = now() WHERE client_id = $1",
+        )
+        .bind(client_id)
+        .bind(enabled)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if updated.rows_affected() == 0 {
+            return Err(Error::not_found("OAuth client", client_id));
+        }
+        Ok(())
     }
 
     async fn set_secret(

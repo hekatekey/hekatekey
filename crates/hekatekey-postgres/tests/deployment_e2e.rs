@@ -116,7 +116,11 @@ async fn migrations_are_idempotent() {
     let initial = hekatekey_postgres::schema::applied_migrations(&pool)
         .await
         .unwrap();
-    assert_eq!(initial.len(), 13, "all 13 versioned migrations recorded");
+    assert_eq!(
+        initial.len(),
+        hekatekey_postgres::schema::ALL_MIGRATIONS.len(),
+        "every versioned migration recorded"
+    );
     let expected_versions: Vec<&str> = hekatekey_postgres::schema::ALL_MIGRATIONS
         .iter()
         .map(|m| m.version)

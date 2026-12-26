@@ -124,7 +124,7 @@ import rows of the
   users (`service-account-*`): Hekatekey clients use `client_credentials`
   directly.
 - Bearer-only clients (register the API as a resource server), SAML clients,
-  disabled clients, `client-secret-jwt` and `client-x509` clients (register them
+  `client-secret-jwt` and `client-x509` clients (register them
   in Hekatekey: `client_secret_jwt` needs a secret sealed under the root key, and
   Keycloak's X.509 subject is a regular expression), clients left with no OAuth
   2.1 grant or no exact redirect URI, and clients the registration policy

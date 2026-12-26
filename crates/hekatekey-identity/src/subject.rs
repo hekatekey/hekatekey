@@ -103,6 +103,7 @@ mod tests {
             org_id: None,
             metadata,
             source: ClientSource::Admin,
+            enabled: true,
             created_at: Utc::now(),
             updated_at: Utc::now(),
             has_secret: false,
