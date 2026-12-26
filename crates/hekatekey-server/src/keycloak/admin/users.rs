@@ -92,6 +92,12 @@ fn email(record: &ScimUserRecord) -> String {
         .unwrap_or_else(|| record.email.clone())
 }
 
+/// Whether the email the member has in this realm is verified. The account
+/// keeps the mark for its own address only.
+pub(in crate::keycloak) fn email_verified(record: &ScimUserRecord, account: Option<bool>) -> bool {
+    account.unwrap_or(false) && email(record).eq_ignore_ascii_case(&record.email)
+}
+
 /// A UserRepresentation.
 pub(super) fn representation(record: &ScimUserRecord, extras: &Extras) -> Value {
     let document = record.provisioned.as_ref().map(|p| &p.document);
@@ -101,7 +107,7 @@ pub(super) fn representation(record: &ScimUserRecord, extras: &Extras) -> Value 
         "id": record.user_id,
         "username": username(record),
         "email": email(record),
-        "emailVerified": extras.verified.get(&record.user_id).copied().unwrap_or(false),
+        "emailVerified": email_verified(record, extras.verified.get(&record.user_id).copied()),
         "enabled": record.is_active() && record.disabled_at.is_none(),
         "createdTimestamp": millis(record.member_since),
         "totp": false,

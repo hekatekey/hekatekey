@@ -388,7 +388,7 @@ async fn account(
         "id": record.user_id,
         "username": username(&record),
         "email": fields["email"],
-        "emailVerified": verified.unwrap_or(false),
+        "emailVerified": super::admin::users::email_verified(&record, verified),
         "attributes": attributes.filter(Value::is_object).unwrap_or_else(|| json!({})),
     });
     for name in ["firstName", "lastName"] {

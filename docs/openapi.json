@@ -5364,7 +5364,7 @@
         "tags": [
           "organizations"
         ],
-        "summary": "Accept an invitation and sign in to its organization: as the signed-in\nuser (whose email must match), with the existing account's password, or\nby creating the account with a new password.",
+        "summary": "Accept an invitation and sign in to its organization: as the signed-in\nuser (whose email must match), with the existing account's password, or\nby creating the account with a new password. An existing account with MFA\njoins and is answered 202 with a challenge, as `POST /auth/login` does.",
         "operationId": "accept_invitation",
         "parameters": [
           {
@@ -5398,6 +5398,16 @@
               }
             }
           },
+          "202": {
+            "description": "Joined; a second factor is required to sign in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MfaChallengeResponse"
+                }
+              }
+            }
+          },
           "400": {
             "description": "Invalid, expired or already used invitation",
             "content": {
@@ -5419,7 +5429,7 @@
             }
           },
           "403": {
-            "description": "Signed in as a different email",
+            "description": "Signed in as a different email, or the existing account is disabled",
             "content": {
               "application/json": {
                 "schema": {

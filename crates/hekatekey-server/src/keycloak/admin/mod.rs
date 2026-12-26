@@ -45,7 +45,7 @@ mod scopes;
 mod sessions;
 pub mod settings;
 mod token;
-mod users;
+pub(super) mod users;
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;

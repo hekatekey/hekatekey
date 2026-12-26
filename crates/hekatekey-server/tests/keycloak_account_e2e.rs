@@ -138,6 +138,53 @@ async fn get_json(url: &str, token: &str) -> (u16, Value) {
     (status, response.json().await.unwrap_or(Value::Null))
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_email_has_to_be_verified_again() {
+    let Some((pool, test_db)) = isolated_pool("kc_account_email").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let (owner, ..) = realm(&app, "owner@example.com", "acme").await;
+    let user = member(&app, &owner, "bob@example.com").await;
+    let token: Value = owner
+        .api
+        .post(app.url("/auth/token"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let http = reqwest::Client::new();
+    let url = app.url(&format!("/admin/realms/acme/users/{user}"));
+    for (change, verified) in [
+        (json!({ "emailVerified": true }), true),
+        (json!({ "email": "bob@example.com" }), true),
+        (json!({ "email": "robert@example.com" }), false),
+    ] {
+        let updated = http
+            .put(&url)
+            .bearer_auth(token["access_token"].as_str().unwrap())
+            .json(&change)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(updated.status().as_u16(), 204, "{change}");
+        let stored: (String, bool) =
+            sqlx::query_as("SELECT email, email_verified FROM hekatekey_users WHERE user_id = $1")
+                .bind(uuid::Uuid::parse_str(&user).unwrap())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored.1, verified, "{change}");
+        if let Some(email) = change["email"].as_str() {
+            assert_eq!(stored.0, email);
+        }
+    }
+    test_db.cleanup().await;
+}
+
 // req: keycloak-account-api
 #[tokio::test(flavor = "multi_thread")]
 async fn the_account_api_reads_and_updates_the_signed_in_user() {
@@ -192,6 +239,27 @@ async fn the_account_api_reads_and_updates_the_signed_in_user() {
     let (_, me) = get_json(&account(&app, "acme", ""), &token).await;
     assert_eq!(me["firstName"], "Ada");
     assert_eq!(me["lastName"], "Lovelace");
+    // The mark is of the account's address, not of another one shown here.
+    sqlx::query("UPDATE hekatekey_users SET email_verified = true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (email, verified) in [
+        ("ada@example.com", true),
+        ("countess@example.com", false),
+        ("ada@example.com", true),
+    ] {
+        let update = http
+            .post(account(&app, "acme", "/"))
+            .bearer_auth(&token)
+            .json(&json!({ "email": email, "firstName": "Ada", "lastName": "Lovelace" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(update.status().as_u16(), 204);
+        let (_, me) = get_json(&account(&app, "acme", ""), &token).await;
+        assert_eq!(me["emailVerified"], verified, "{email}");
+    }
     // A validation failure: 400 with Keycloak's ErrorRepresentation.
     let invalid = http
         .post(account(&app, "acme", "/"))

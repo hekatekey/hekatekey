@@ -1664,9 +1664,17 @@ pub async fn preview_invitation(
     }))
 }
 
+/// Opening an invitation's link proved that the address receives mail.
+async fn email_proved(auth: &HekatekeyState, user_id: Uuid) {
+    if let Err(e) = auth.provider.oidc.set_email_verified(user_id, true).await {
+        tracing::warn!(error = %e, "could not mark the email verified");
+    }
+}
+
 /// Accept an invitation and sign in to its organization: as the signed-in
 /// user (whose email must match), with the existing account's password, or
-/// by creating the account with a new password.
+/// by creating the account with a new password. An existing account with MFA
+/// joins and is answered 202 with a challenge, as `POST /auth/login` does.
 #[utoipa::path(
     post,
     path = "/invitations/{token}/accept",
@@ -1676,9 +1684,10 @@ pub async fn preview_invitation(
     request_body = AcceptInvitationRequest,
     responses(
         (status = 200, description = "Joined and signed in", body = MeResponse),
+        (status = 202, description = "Joined; a second factor is required to sign in", body = super::mfa_routes::MfaChallengeResponse),
         (status = 400, description = "Invalid, expired or already used invitation", body = ErrorResponse),
         (status = 401, description = "Wrong password for the existing account", body = ErrorResponse),
-        (status = 403, description = "Signed in as a different email", body = ErrorResponse),
+        (status = 403, description = "Signed in as a different email, or the existing account is disabled", body = ErrorResponse),
     )
 )]
 pub async fn accept_invitation(
@@ -1744,11 +1753,23 @@ pub async fn accept_invitation(
                     "wrong password".to_string(),
                 ));
             }
-            login_hardening::clear_failures(auth, account.user_id).await;
+            super::admin_routes::refuse_disabled_account(auth, account.user_id).await?;
             auth.provisioner
                 .join_organization_from_invitation(account.user_id, &invitation)
                 .await
                 .map_err(|e| platform("accepting the invitation", e))?;
+            if let Some(challenge) = super::mfa_routes::begin_mfa_challenge(
+                auth,
+                account.user_id,
+                invitation.org_id,
+                &client,
+            )
+            .await?
+            {
+                email_proved(auth, account.user_id).await;
+                return Ok(challenge);
+            }
+            login_hardening::clear_failures(auth, account.user_id).await;
             account.user_id
         }
         (None, None) => {
@@ -1789,10 +1810,7 @@ pub async fn accept_invitation(
             .await;
         }
     }
-    // Opening the invitation link proved the address receives mail.
-    if let Err(e) = auth.provider.oidc.set_email_verified(user_id, true).await {
-        tracing::warn!(error = %e, "could not mark the email verified");
-    }
+    email_proved(auth, user_id).await;
     let session = start_session(auth, user_id, invitation.org_id, &client, &authentication).await?;
     crate::ssf::events::session_established(
         auth,
