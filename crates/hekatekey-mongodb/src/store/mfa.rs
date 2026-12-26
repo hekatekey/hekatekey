@@ -1,0 +1,249 @@
+//! Second factors: one document per account, with the unused backup codes. It
+//! is not the account's own, so no profile query can return a seed.
+
+use async_trait::async_trait;
+use chrono::Utc;
+use hekatekey_core::Error;
+use hekatekey_identity::mfa::{
+    check_totp_code, generate_backup_code_plaintext, generate_totp_enrollment, hash_backup_code,
+    verify_backup_code_hash, MfaStore, TotpEnrollment,
+};
+use hekatekey_identity::totp_seed::TotpSeedKeeper;
+use mongodb::bson::{doc, Bson, Document};
+use uuid::Uuid;
+
+use super::org::{no_org, no_user};
+use super::{MFA, ORGANIZATIONS, USERS};
+use crate::db::{db_error, micros, Db};
+use crate::transaction;
+use crate::value::{now, uuid, Fields};
+
+#[derive(Debug)]
+pub struct MongoMfaStore {
+    db: Db,
+    seeds: TotpSeedKeeper,
+}
+
+fn no_mfa(user_id: Uuid) -> Error {
+    Error::not_found("Mfa", user_id.to_string())
+}
+
+fn invalid(message: &str) -> Error {
+    Error::Validation {
+        field: "mfa".to_string(),
+        message: message.to_string(),
+    }
+}
+
+fn is_confirmed(enrollment: &Document) -> Result<bool, Error> {
+    Ok(enrollment.opt_at("confirmed_at")?.is_some())
+}
+
+fn counter(counter: u64) -> Result<i64, Error> {
+    i64::try_from(counter).map_err(|_| Error::Internal("a TOTP counter out of range".into()))
+}
+
+/// The hashes of the unused backup codes. At most 255.
+fn codes(enrollment: &Document) -> Result<Vec<String>, Error> {
+    let codes = enrollment.opt("backup_codes", |codes| {
+        let codes = codes.as_array()?.iter();
+        codes
+            .map(|code| code.as_str().map(str::to_string))
+            .collect()
+    })?;
+    Ok(codes.unwrap_or_default())
+}
+
+impl MongoMfaStore {
+    pub fn new(db: Db) -> Self {
+        Self {
+            db,
+            seeds: TotpSeedKeeper::default(),
+        }
+    }
+
+    /// The account's enrollment. It goes after the organization it was made
+    /// in, so both have to be there.
+    async fn current(&self, user_id: Uuid) -> Result<Option<Document>, Error> {
+        let found: Option<Document> = self.db.authorizing_read(MFA, uuid(user_id)).await?;
+        let Some(found) = found else { return Ok(None) };
+        let org = uuid(found.uuid("org_id")?);
+        let org: Option<Document> = self.db.authorizing_read(ORGANIZATIONS, org).await?;
+        Ok(org.map(|_| found))
+    }
+
+    /// The enrollment, if there is one and it is `confirmed` (or not).
+    async fn enrollment(&self, user_id: Uuid, confirmed: bool) -> Result<Option<Document>, Error> {
+        match self.current(user_id).await? {
+            Some(found) if is_confirmed(&found)? == confirmed => Ok(Some(found)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Returns whether there was an enrollment with `filter`.
+    async fn update(&self, filter: Document, update: Document) -> Result<bool, Error> {
+        let updated = self
+            .db
+            .collection::<Document>(MFA)
+            .update_one(filter, update)
+            .await;
+        Ok(updated.map_err(db_error)?.matched_count == 1)
+    }
+}
+
+#[async_trait]
+impl MfaStore for MongoMfaStore {
+    fn install_seed_key(&self, key: &[u8; 32]) {
+        self.seeds.install_key(key);
+    }
+
+    /// Nothing to do: this store has only ever written sealed seeds.
+    async fn seal_stored_seeds(&self) -> Result<u64, Error> {
+        Ok(0)
+    }
+
+    #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
+    async fn enroll_totp(&self, org_id: Uuid, user_id: Uuid) -> Result<TotpEnrollment, Error> {
+        let enrollment = generate_totp_enrollment(&user_id.to_string())?;
+        let pending = doc! {
+            "_id": uuid(user_id),
+            "org_id": uuid(org_id),
+            "secret_base32": self.seeds.seal(user_id, &enrollment.secret_base32)?,
+            "confirmed_at": null,
+            "last_accepted_counter": null,
+            "backup_codes": [],
+        };
+        transaction!(&self.db, |tx| {
+            // One made while either is being deleted goes with the second pass
+            // of that deletion.
+            let org = tx.find(ORGANIZATIONS, doc! { "_id": uuid(org_id) });
+            if org.await?.is_none() {
+                return Err(no_org(org_id).into());
+            }
+            if !tx.touch(USERS, uuid(user_id)).await? {
+                return Err(no_user(user_id).into());
+            }
+            if let Some(found) = tx.find(MFA, doc! { "_id": uuid(user_id) }).await? {
+                let enrolled_in = doc! { "_id": uuid(found.uuid("org_id")?) };
+                // Or it is left over from a deleted organization.
+                if is_confirmed(&found)? && tx.find(ORGANIZATIONS, enrolled_in).await?.is_some() {
+                    return Err(invalid(
+                        "TOTP is already enabled for this user — disable it before re-enrolling",
+                    )
+                    .into());
+                }
+                tx.delete(MFA, doc! { "_id": uuid(user_id) }).await?;
+            }
+            tx.insert_missing(MFA, pending.clone()).await
+        })?;
+        Ok(enrollment)
+    }
+
+    #[tracing::instrument(skip(self, code), fields(%user_id))]
+    async fn confirm_totp_enrollment(&self, user_id: Uuid, code: &str) -> Result<(), Error> {
+        let pending = self.enrollment(user_id, false).await?;
+        let secret = pending
+            .ok_or_else(|| no_mfa(user_id))?
+            .text("secret_base32")?;
+        let seed = self.seeds.open(user_id, &secret)?;
+        let accepted = check_totp_code(&seed, code, Utc::now())?
+            .ok_or_else(|| Error::Forbidden("invalid TOTP code".to_string()))?;
+        // The same secret: enrolling again meanwhile replaced it.
+        let unchanged = doc! {
+            "_id": uuid(user_id), "confirmed_at": null, "secret_base32": secret,
+        };
+        let confirmed = doc! {
+            "$set": {
+                "confirmed_at": micros(now()),
+                "last_accepted_counter": counter(accepted)?,
+            },
+        };
+        if self.update(unchanged, confirmed).await? {
+            Ok(())
+        } else {
+            Err(no_mfa(user_id))
+        }
+    }
+
+    #[tracing::instrument(skip(self, code), fields(%user_id))]
+    async fn verify_totp_code(&self, user_id: Uuid, code: &str) -> Result<bool, Error> {
+        let Some(active) = self.enrollment(user_id, true).await? else {
+            return Ok(false);
+        };
+        let secret = active.text("secret_base32")?;
+        let seed = self.seeds.open(user_id, &secret)?;
+        let Some(accepted) = check_totp_code(&seed, code, Utc::now())? else {
+            return Ok(false);
+        };
+        let accepted = counter(accepted)?;
+        // Confirming set the first counter, so there always is one.
+        let newer = doc! {
+            "_id": uuid(user_id),
+            "confirmed_at": { "$ne": null },
+            "secret_base32": secret,
+            "last_accepted_counter": { "$lt": accepted },
+        };
+        let accept = doc! { "$set": { "last_accepted_counter": accepted } };
+        self.update(newer, accept).await
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id))]
+    async fn disable_totp(&self, user_id: Uuid) -> Result<(), Error> {
+        let enrollments = self.db.collection::<Document>(MFA);
+        let deleted = enrollments.delete_one(doc! { "_id": uuid(user_id) }).await;
+        deleted.map(|_| ()).map_err(db_error)
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id))]
+    async fn is_totp_enabled(&self, user_id: Uuid) -> Result<bool, Error> {
+        Ok(self.enrollment(user_id, true).await?.is_some())
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id, count))]
+    async fn generate_backup_codes(&self, user_id: Uuid, count: u8) -> Result<Vec<String>, Error> {
+        let inactive = || invalid("backup codes require an active TOTP enrollment");
+        let active = self.enrollment(user_id, true).await?;
+        let secret = active.ok_or_else(inactive)?.text("secret_base32")?;
+        let codes: Vec<String> = (0..count)
+            .map(|_| generate_backup_code_plaintext())
+            .collect();
+        let hashes = codes
+            .iter()
+            .map(|code| hash_backup_code(code).map(Bson::from))
+            .collect::<Result<Vec<_>, _>>()?;
+        // The enrollment they were asked for, not a later one.
+        let same = doc! {
+            "_id": uuid(user_id), "confirmed_at": { "$ne": null }, "secret_base32": secret,
+        };
+        let replaced = doc! { "$set": { "backup_codes": hashes } };
+        if self.update(same, replaced).await? {
+            Ok(codes)
+        } else {
+            Err(inactive())
+        }
+    }
+
+    #[tracing::instrument(skip(self, code), fields(%user_id))]
+    async fn consume_backup_code(&self, user_id: Uuid, code: &str) -> Result<bool, Error> {
+        let Some(found) = self.current(user_id).await? else {
+            return Ok(false);
+        };
+        let matching = codes(&found)?
+            .into_iter()
+            .find(|hash| verify_backup_code_hash(code, hash));
+        let Some(hash) = matching else {
+            return Ok(false);
+        };
+        // Each hash has its own salt: only one use of this code finds it.
+        let unused = doc! { "_id": uuid(user_id), "backup_codes": &hash };
+        self.update(unused, doc! { "$pull": { "backup_codes": &hash } })
+            .await
+    }
+
+    #[tracing::instrument(skip(self), fields(%user_id))]
+    async fn count_unused_backup_codes(&self, user_id: Uuid) -> Result<u32, Error> {
+        let unused = self.current(user_id).await?;
+        let unused = unused.as_ref().map(codes).transpose()?.unwrap_or_default();
+        Ok(u32::try_from(unused.len()).unwrap_or(u32::MAX))
+    }
+}
