@@ -218,7 +218,8 @@ impl Default for TokenSettingsDocument {
 pub struct DpopSettings {
     /// JWS algorithms accepted on DPoP proofs, advertised as
     /// `dpop_signing_alg_values_supported`. Asymmetric only: RSA
-    /// (`RS*`, `PS*`), `ES256`, `ES384`, `EdDSA`, `ML-DSA-65`, `ML-DSA-87`.
+    /// (`RS*`, `PS*`), `ES256`, `ES384`, `ES512`, `EdDSA`, `ML-DSA-65`,
+    /// `ML-DSA-87`.
     pub signing_alg_values: Vec<String>,
     /// Require a server-provided nonce in every proof at the token endpoint
     /// (`use_dpop_nonce`, RFC 9449 §8).
