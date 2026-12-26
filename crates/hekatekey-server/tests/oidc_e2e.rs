@@ -2306,6 +2306,56 @@ async fn pairwise_subjects_differ_per_sector_and_agree_between_id_token_and_user
     db.cleanup().await;
 }
 
+// req: oidc-core-8.1-a
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_names_the_user_by_the_subject_it_was_given() {
+    let Some((pool, db)) = isolated_pool("oidc_pairwise_hint").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let user = signup(&app, "ada@example.com", "Acme").await;
+    let mut metadata = web_client(REDIRECT);
+    metadata["subject_type"] = json!("pairwise");
+    metadata.as_object_mut().unwrap().remove("client_uri");
+    let (client_id, secret) = register(&app, &user, metadata).await;
+    let browser = Browser::new(&app);
+    let request = Authorize::new(&client_id, REDIRECT);
+    let landing = browser.open(&request.url(&app.base)).await.page();
+    let consent = browser.login(&landing, &user.email, PASSWORD).await.page();
+    let code = browser.approve(&consent).await.param("code").unwrap();
+    let (_, _, tokens) = exchange(
+        &app,
+        &client_id,
+        secret.as_deref(),
+        &code,
+        REDIRECT,
+        request.verifier.as_deref(),
+        &[],
+    )
+    .await;
+    let id_token = tokens["id_token"].as_str().unwrap();
+    let sub = verify_with_jwks(&app, id_token).await["sub"].clone();
+
+    let silent = || Authorize::new(&client_id, REDIRECT).set("prompt", "none");
+    let hinted = silent().set("id_token_hint", id_token);
+    let landing = browser.open(&hinted.url(&app.base)).await;
+    assert!(landing.param("code").is_some(), "the hint names the user");
+
+    let asking = |sub: &Value| {
+        let claims = json!({ "id_token": { "sub": { "value": sub } } });
+        silent().set("claims", &claims.to_string()).url(&app.base)
+    };
+    let landing = browser.open(&asking(&sub)).await;
+    assert!(landing.param("code").is_some(), "so does the requested sub");
+    let landing = browser.open(&asking(&json!(user.user_id))).await;
+    assert_eq!(
+        landing.param("error").as_deref(),
+        Some("login_required"),
+        "a pairwise client's user has no other subject"
+    );
+    db.cleanup().await;
+}
+
 // req: cimd-4.2-a
 #[tokio::test(flavor = "multi_thread")]
 async fn a_metadata_document_client_authorizes_with_its_documented_redirect_uri() {

@@ -146,7 +146,7 @@ pub struct AuthorizationRequest {
     pub code_challenge_method: Option<String>,
     pub prompt: Prompt,
     pub max_age: Option<i64>,
-    /// `sub` of a verified `id_token_hint`.
+    /// `sub` of a verified `id_token_hint`: the user as this client sees them.
     pub id_token_hint_sub: Option<String>,
     pub login_hint: Option<String>,
     pub ui_locales: Vec<String>,

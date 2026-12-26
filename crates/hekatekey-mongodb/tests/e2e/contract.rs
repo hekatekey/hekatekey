@@ -7,6 +7,8 @@ use crate::support::{migrated, TestDb};
 use hekatekey_identity::mfa::MfaStore;
 use hekatekey_mongodb::store::*;
 use hekatekey_storage_contract::configuration::ConfigurationStores;
+use hekatekey_storage_contract::installation::InstallationStores;
+use hekatekey_storage_contract::pages::PagesStores;
 use hekatekey_storage_contract::Stores;
 
 struct Guard(TestDb);
@@ -135,3 +137,25 @@ hekatekey_storage_contract::contract_tests! { open_configuration;
     configuration::a_custom_domain_is_of_one_organization,
     configuration::of_writes_at_once_one_has_the_custom_domain,
 }
+
+async fn open_installation() -> Option<(InstallationStores, Guard)> {
+    let test = migrated().await?;
+    let db = || test.db.clone();
+    let stores = InstallationStores {
+        installer: Arc::new(MongoInstaller::new(db())),
+        seal: Arc::new(MongoSealStore::new(db())),
+        settings: Arc::new(MongoSettingsStore::new(db())),
+        orgs: Arc::new(MongoOrganizationStore::new(db())),
+        credentials: Arc::new(MongoCredentialStore::new(db())),
+    };
+    Some((stores, Guard(test)))
+}
+
+async fn open_pages() -> Option<(PagesStores, Guard)> {
+    let test = migrated().await?;
+    let ui = Arc::new(MongoUiStore::new(test.db.clone()));
+    Some((PagesStores { ui }, Guard(test)))
+}
+
+hekatekey_storage_contract::installation_contract!(open_installation);
+hekatekey_storage_contract::pages_contract!(open_pages);

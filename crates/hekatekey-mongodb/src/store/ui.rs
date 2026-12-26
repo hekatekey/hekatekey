@@ -144,6 +144,8 @@ impl MongoUiStore {
             return Ok(Vec::new());
         };
         let active = opt_number(&current, "active")?;
+        // One written since would be listed, and not as the active one.
+        let last = number(&current, "last")?;
         let found = self.db.list(UI_VERSIONS, doc! { "customization": &id });
         let versions: Result<Vec<_>, _> = found
             .await?
@@ -151,6 +153,7 @@ impl MongoUiStore {
             .map(|document| version_from(document, active))
             .collect();
         let mut versions = versions?;
+        versions.retain(|version| version.version <= last);
         versions.sort_by_key(|version| std::cmp::Reverse(version.version));
         Ok(versions)
     }
@@ -338,10 +341,13 @@ impl UiStore for MongoUiStore {
 
     #[tracing::instrument(skip(self))]
     async fn customization_fingerprint(&self, scope: &str) -> Result<String, Error> {
-        let active = self.active(scope).await?.into_iter();
-        let active: Vec<_> = active
-            .map(|(page, version)| format!("{}:{version}", page.unwrap_or_default()))
-            .collect();
-        Ok(active.join(","))
+        let (mut templates, mut stylesheet) = (Vec::new(), String::new());
+        for (page, version) in self.active(scope).await? {
+            match page {
+                Some(page) => templates.push(format!("{page}:{version}")),
+                None => stylesheet = version.to_string(),
+            }
+        }
+        Ok(format!("{}|{stylesheet}", templates.join(",")))
     }
 }

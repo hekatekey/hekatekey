@@ -14,8 +14,8 @@ use uuid::Uuid;
 use super::org::{create_member, create_org};
 use super::provision::create_account;
 use super::{
-    authorization, oauth_client, settings, INSTALLATION, OAUTH_CLIENT_POLICIES, ORGANIZATIONS,
-    PLATFORM_ADMINS, SEAL, USERS,
+    authorization, oauth_client, settings, INSTALLATION, MEMBERSHIPS, OAUTH_CLIENT_POLICIES,
+    ORGANIZATIONS, PLATFORM_ADMINS, SEAL, USERS,
 };
 use crate::db::{micros, Db};
 use crate::tx::{Tx, TxError};
@@ -174,6 +174,11 @@ async fn provision(
             let unknown = format!("{email} is neither the operator nor a seeded account");
             return Err(Error::bad_request(unknown).into());
         };
+        let same = doc! { "org_id": uuid(*org_id), "user_id": uuid(*user_id) };
+        if tx.find(MEMBERSHIPS, same).await?.is_some() {
+            let twice = format!("{email} is already a member of this organization");
+            return Err(Error::bad_request(twice).into());
+        }
         create_member(tx, *org_id, *user_id, *role, MemberStatus::Active).await?;
     }
     for resource in &seed.resources {

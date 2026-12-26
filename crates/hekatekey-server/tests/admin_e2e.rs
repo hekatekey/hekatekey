@@ -429,6 +429,34 @@ async fn owners_and_admins_administer_members_within_their_organization_only() {
 
 // ── platform operators ───────────────────────────────────────────────────
 
+/// While the member of a session cannot be read, nobody ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ends_only_when_its_members_role_is_known() {
+    let Some((pool, db)) = isolated_pool("session_role").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let x = seeded_org(&app, "x").await;
+    let sessions = app.url(&format!("/admin/organizations/{}/sessions", x.id));
+    let owners = x.admin.get(&sessions).query(&[("userId", &x.owner_id)]);
+    let (status, list) = call(owners).await;
+    assert_eq!(status, 200, "{list}");
+    let owners = format!("{sessions}/{}", list[0]["sessionRef"].as_str().unwrap());
+    let rename = async |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE hekatekey_scim_users RENAME COLUMN {from} TO {to}");
+        sqlx::query(&sql).execute(&pool).await.unwrap();
+    };
+
+    rename("user_name", "unreadable").await;
+    assert_eq!(status_of(x.admin.delete(&owners)).await, 500);
+    rename("unreadable", "user_name").await;
+    assert_eq!(status_of(x.owner.get(app.url("/auth/me"))).await, 200);
+
+    assert_eq!(status_of(x.admin.delete(&owners)).await, 403);
+    db.cleanup().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn platform_operators_disable_accounts_and_suspend_organizations() {
     let Some((pool, test_db)) = isolated_pool("operators").await else {

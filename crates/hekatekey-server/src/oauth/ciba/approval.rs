@@ -32,6 +32,14 @@ pub(super) async fn sign_in_for(
             .unwrap_or_default(),
         Err(_) => None,
     };
+    let client = match crate::clients::lookup_client(state, &request.client_id, None).await {
+        Ok(client) => client,
+        Err(e) => return crate::internal_error("client lookup", e).into_response(),
+    };
+    let subject = match crate::clients::subject_seen_by(state, &client, request.user_id).await {
+        Ok(subject) => subject,
+        Err(e) => return e.into_response(),
+    };
     let (secret, cookie) = interaction::browser_binding(headers, settings.auth.secure_cookies);
     let authorization = AuthorizationRequest {
         client_id: request.client_id.clone(),
@@ -46,7 +54,7 @@ pub(super) async fn sign_in_for(
         code_challenge_method: None,
         prompt: Prompt::default(),
         max_age: None,
-        id_token_hint_sub: Some(request.user_id.to_string()),
+        id_token_hint_sub: Some(subject),
         login_hint,
         ui_locales: Vec::new(),
         claims_locales: Vec::new(),
