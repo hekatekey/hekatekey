@@ -308,7 +308,7 @@ signing up with a new organization has the deployment's only.
 | `regexPattern(p)` | The whole password matches. No look-around or back-references. |
 | `passwordHistory(n)` | Not the current password nor the ones before it, `n` in all, up to 24. |
 | `passwordAge(days)` | Not a password set in the last days, up to 24 of them. |
-| `forceExpiredPasswordChange(days)` | An older password is changed at the next authorization request, by someone who used it less than `maxAuthAge` ago; otherwise they sign in again first. A session started through an identity provider or with a passkey is not affected. |
+| `forceExpiredPasswordChange(days)` | An older password is changed before it starts a session, on the hosted page, by someone who used it less than `maxAuthAge` ago; otherwise they sign in again first. Where there is no page (`POST /auth/login`, the password grant, the approval inbox) the answer is a refusal. Open sessions and their refresh tokens go on, until an application asks for authorization again. A sign-in through an identity provider or with a passkey is not affected. |
 | `maxAuthAge(seconds)` | How recent the sign-in must be to change the password on the hosted page. `300` if not said. |
 | `passwordBlacklist(file)` | The built-in list of common passwords. The file is not read. |
 | `hashAlgorithm`, `hashIterations`, `recoveryCodesWarningThreshold` | Accepted, without effect. |

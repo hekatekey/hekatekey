@@ -7,7 +7,8 @@
 //! `crate::ui::required_action`. What the account cannot do ([`barriers`]) is
 //! kept and not asked until it can, which the audit log says. A session or a
 //! refresh token from before an action was demanded goes on, as in Keycloak:
-//! the next authorization asks.
+//! the next authorization asks. A password older than the organization
+//! accepts is asked for in the same way, of whoever signs in with it.
 
 use axum::http::StatusCode;
 use hekatekey_core::Error;
@@ -17,6 +18,7 @@ use hekatekey_identity::required_actions::{RealmActions, RequiredAction};
 use uuid::Uuid;
 
 use super::login_hardening::{record, ClientContext};
+use super::new_password;
 use super::HekatekeyState;
 use crate::keycloak::account;
 use crate::ldap::password::{edit_mode, keeper, link_of, Keeper};
@@ -132,17 +134,40 @@ pub(crate) async fn has_credentials(state: &HekatekeyState, user_id: Uuid) -> Re
     Ok(!passkeys.await?.is_empty())
 }
 
-/// What an organization demands of a member.
+/// What an organization demands of a member who signs in.
 pub(crate) struct Demands {
     /// To do before signing in, in order.
     pub asked: Vec<RequiredAction>,
     /// Not asked while the account cannot do it.
     pub not_asked: Vec<(RequiredAction, Barrier)>,
+    /// `UPDATE_PASSWORD` is asked, or would be if nobody demanded it, because
+    /// the password they signed in with is too old for the organization.
+    pub password_expired: bool,
 }
 
-/// What `org_id` demands of `user_id`. An action the organization has
-/// disabled waits until it is enabled.
+/// What `org_id` demands of `user_id`, who signed in with `amr`. An action the
+/// organization has disabled waits until it is enabled; an expired password
+/// does not.
 pub(crate) async fn demands(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+    amr: &[String],
+) -> Result<Demands, ApiError> {
+    let mut demands = demanded(state, org_id, user_id).await?;
+    // Whoever came in by a passkey or an identity provider did not use it.
+    let used_password = amr.iter().any(|method| method == "pwd");
+    demands.password_expired =
+        used_password && new_password::expired(state, org_id, user_id).await?;
+    let change = RequiredAction::UpdatePassword;
+    if demands.password_expired && !demands.asked.contains(&change) {
+        demands.asked.insert(0, change);
+    }
+    Ok(demands)
+}
+
+/// The part of [`demands`] that is kept with the member.
+async fn demanded(
     state: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
@@ -151,6 +176,7 @@ pub(crate) async fn demands(
     let mut demands = Demands {
         asked: Vec::new(),
         not_asked: Vec::new(),
+        password_expired: false,
     };
     let mut raw = match &state.storage.required_actions {
         Some(store) => store
@@ -211,13 +237,15 @@ async fn lacks_email(
     Ok(account::email(&member).is_none())
 }
 
-/// What `user_id` must do before signing in to `org_id`, in order.
+/// What `user_id`, who signed in with `amr`, must do before a session in
+/// `org_id`, in order.
 pub(crate) async fn outstanding(
     state: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
+    amr: &[String],
 ) -> Result<Vec<RequiredAction>, ApiError> {
-    Ok(demands(state, org_id, user_id).await?.asked)
+    Ok(demands(state, org_id, user_id, amr).await?.asked)
 }
 
 /// Whether one of `asked`, by organization, changes how `user_id` signs in
@@ -243,8 +271,9 @@ pub(crate) async fn require_none(
     state: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
+    amr: &[String],
 ) -> Result<Vec<(RequiredAction, Barrier)>, ApiError> {
-    let demands = demands(state, org_id, user_id).await?;
+    let demands = demands(state, org_id, user_id, amr).await?;
     if demands.asked.is_empty() {
         return Ok(demands.not_asked);
     }

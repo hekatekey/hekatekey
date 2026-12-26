@@ -28,7 +28,7 @@ use crate::auth::federated::vouched_by_directory;
 use crate::auth::login_hardening::{self, ClientContext, OverLimit};
 use crate::auth::routes::SignedIn;
 use crate::auth::token_routes::{OAuthError, TokenRequest};
-use crate::auth::{mfa_routes, new_password, required_actions, routes, sign_in_name};
+use crate::auth::{mfa_routes, required_actions, routes, sign_in_name};
 use crate::clients::authenticator::AuthenticatedClient;
 use crate::ldap::sign_in::{self, Checked, Verified};
 use crate::{ApiError, HekatekeyState};
@@ -160,26 +160,23 @@ pub(crate) async fn password_grant(
     if open.is_empty() {
         return Err(refused("organization_suspended", wrong_credentials()).await);
     }
-    if must_change
-        || new_password::expired(state, org_id, user.user_id)
-            .await
-            .map_err(failed)?
-    {
-        let error = OAuthError::invalid_grant(required_actions::NOT_SET_UP);
-        return Err(refused("password_expired", error).await);
-    }
     // The password may have been replaced while it was being checked.
     let held = evidence.check(state, user.user_id, Some(org_id)).await;
     let Some(held) = held.map_err(failed)? else {
         return Err(refused("signed_out", wrong_credentials()).await);
     };
-    let asked = required_actions::outstanding(state, org_id, user.user_id).await;
-    if !asked.map_err(failed)?.is_empty() {
+    let mut authentication = SignedIn::by_password(method, held);
+    let demands = required_actions::demands(state, org_id, user.user_id, &authentication.amr).await;
+    let demands = demands.map_err(failed)?;
+    if must_change || demands.password_expired {
+        let error = OAuthError::invalid_grant(required_actions::NOT_SET_UP);
+        return Err(refused("password_expired", error).await);
+    }
+    if !demands.asked.is_empty() {
         let error = OAuthError::invalid_grant(required_actions::NOT_SET_UP);
         return Err(refused("required_actions", error).await);
     }
 
-    let mut authentication = SignedIn::by_password(method, held);
     if federated_org.is_some() {
         authentication.amr = vouched_by_directory(authentication.amr);
     }

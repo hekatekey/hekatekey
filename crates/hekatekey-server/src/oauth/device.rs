@@ -922,7 +922,7 @@ pub(crate) async fn device_code_grant(
         .map_err(|e| OAuthError::server("consuming a device authorization", e))?
         .ok_or_else(|| OAuthError::invalid_grant("the device_code was already used"))?;
     // The organization may have demanded something since the approval.
-    let asked = required_actions::outstanding(state, grant.org_id, grant.user_id)
+    let asked = required_actions::outstanding(state, grant.org_id, grant.user_id, &grant.amr)
         .await
         .map_err(|_| OAuthError::server("reading required actions", "lookup failed"))?;
     if !asked.is_empty() {
