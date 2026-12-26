@@ -25,6 +25,7 @@ use hekatekey_identity::oauth_client::{RegistrationPolicy, GRANT_PASSWORD};
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::scim::store::{AccountEmail, UserWrite};
+use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use hekatekey_postgres::keycloak_import::import;
 use hekatekey_postgres::keycloak_store::{hekatekey_client_id, role_claims};
 use hekatekey_postgres::{PgCredentialStore, PgOrganizationStore};
@@ -521,6 +522,45 @@ async fn a_re_import_never_takes_the_last_owner() {
         .await
         .unwrap();
     assert_eq!(count(&pool, owners).await, 1);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn imported_totp_seeds_are_sealed_with_the_key_of_the_run() {
+    let Some((pool, db)) = isolated_pool("seeds").await else {
+        return;
+    };
+    let plan = plan(options());
+    let policy = administrator_policy();
+    let stored = || async {
+        sqlx::query_as::<_, (Uuid, String)>("SELECT user_id, secret_base32 FROM hekatekey_mfa")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let without = ImportRun::default();
+    import(&pool, &plan, &policy, &without).await.unwrap();
+    let (user, seed) = stored().await;
+    assert!(!TotpSeedKeeper::is_sealed(&seed));
+
+    // One an import left as it came is sealed by the next too.
+    let seeds = Arc::new(TotpSeedKeeper::default());
+    seeds.install_key(&[7; 32]);
+    let with = ImportRun {
+        totp_seeds: Some(seeds.clone()),
+        ..ImportRun::default()
+    };
+    import(&pool, &plan, &policy, &with).await.unwrap();
+    let (_, sealed) = stored().await;
+    assert!(TotpSeedKeeper::is_sealed(&sealed));
+    assert_eq!(seeds.open(user, &sealed).unwrap().as_str(), seed);
+
+    sqlx::query("DELETE FROM hekatekey_mfa")
+        .execute(&pool)
+        .await
+        .unwrap();
+    import(&pool, &plan, &policy, &with).await.unwrap();
+    assert!(TotpSeedKeeper::is_sealed(&stored().await.1));
     db.cleanup().await;
 }
 

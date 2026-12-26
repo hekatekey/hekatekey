@@ -5,15 +5,17 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use hekatekey_core::Error;
 use hekatekey_identity::keycloak_admin_roles::{
     realm_management_client_id, AdminRole, REALM_MANAGEMENT,
 };
 use hekatekey_identity::keycloak_storage::{
-    KeycloakRole, KeycloakStore, RealmMailServer, RoleHolder, ServiceAccount,
+    ClientScopeRow, KeycloakRole, KeycloakStore, RealmMailServer, RoleHolder, ServiceAccount,
 };
 use hekatekey_identity::oauth_client::{
     client_subject_uuid, generate_client_id, ClientMetadata, ClientSource, NewOAuthClient,
 };
+use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::signing_key::SealedPrivateKey;
 use serde_json::json;
 use uuid::Uuid;
@@ -203,6 +205,159 @@ pub async fn a_service_account_holds_roles_and_groups(stores: &Stores) {
     store.delete_service_account(acme, id).await.unwrap();
     assert!(store.create_service_account(acme, &wanted).await.unwrap());
     assert!(store.effective_roles(acme, id).await.unwrap().is_empty());
+}
+
+/// A role is mapped to, and a scope linked with, what is of the same realm;
+/// anything else is not found and changes nothing.
+pub async fn what_a_realm_links_is_all_its_own(stores: &Stores) {
+    struct Realm {
+        org: Uuid,
+        role: Uuid,
+        scope: Uuid,
+        client: String,
+        /// A member, a service account and a group.
+        holders: [RoleHolder; 3],
+    }
+    let store = keycloak(stores);
+    let mut realms = Vec::new();
+    for name in ["acme", "other"] {
+        let org = org(stores, name).await;
+        let role = KeycloakRole {
+            role_id: Uuid::now_v7(),
+            client_id: None,
+            name: "writer".into(),
+            description: None,
+            attributes: json!({}),
+        };
+        assert!(store.create_role(org, &role).await.unwrap());
+        let scope = ClientScopeRow {
+            scope_id: Uuid::now_v7(),
+            name: "reports".into(),
+            representation: json!({}),
+        };
+        assert!(store.create_client_scope(org, &scope).await.unwrap());
+        let client = client(stores, org).await;
+        let robot = account(&client, "service-account-robot");
+        assert!(store.create_service_account(org, &robot).await.unwrap());
+        let user = Uuid::now_v7();
+        let email = format!("ada@{name}.example.com");
+        stores
+            .orgs
+            .upsert_user(user, Some(&email), None)
+            .await
+            .unwrap();
+        let joined = stores
+            .orgs
+            .add_member(org, user, Role::Member, MemberStatus::Active);
+        joined.await.unwrap();
+        let group = stores.groups.create_group(org, "jobs", None).await;
+        realms.push(Realm {
+            org,
+            role: role.role_id,
+            scope: scope.scope_id,
+            client,
+            holders: [
+                RoleHolder::User(user),
+                RoleHolder::ServiceAccount(robot.user_id),
+                RoleHolder::Group(group.unwrap().group_id),
+            ],
+        });
+    }
+    let [acme, other] = &realms[..] else {
+        unreachable!()
+    };
+    let not_found = |result: Result<(), Error>| assert!(result.unwrap_err().is_not_found());
+
+    for (own, foreign) in acme.holders.into_iter().zip(other.holders) {
+        for (org, holder, role) in [
+            (acme.org, own, other.role),
+            (acme.org, foreign, acme.role),
+            (acme.org, foreign, other.role),
+            (other.org, own, acme.role),
+        ] {
+            not_found(store.set_role_mapping(org, holder, role, true).await);
+        }
+        for _ in 0..2 {
+            let mapped = store.set_role_mapping(acme.org, own, acme.role, true);
+            mapped.await.unwrap();
+        }
+        // Taking away what is not there changes nothing.
+        for (org, holder, role) in [
+            (other.org, own, acme.role),
+            (other.org, foreign, other.role),
+        ] {
+            let unmapped = store.set_role_mapping(org, holder, role, false);
+            unmapped.await.unwrap();
+        }
+        let held = store.held_roles(acme.org, own).await.unwrap();
+        assert_eq!(held.len(), 1, "{own:?}");
+        assert!(store
+            .held_roles(other.org, foreign)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+    assert_eq!(
+        store.role_members(acme.org, acme.role).await.unwrap().len(),
+        2
+    );
+    assert!(store
+        .role_members(other.org, acme.role)
+        .await
+        .unwrap()
+        .is_empty());
+    for holder in acme.holders {
+        let unmapped = store.set_role_mapping(acme.org, holder, acme.role, false);
+        unmapped.await.unwrap();
+        assert!(store.held_roles(acme.org, holder).await.unwrap().is_empty());
+    }
+
+    not_found(store.add_composite(acme.role, other.role).await);
+    assert!(store
+        .composite_children(acme.role)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let (
+        [_, RoleHolder::ServiceAccount(robot), RoleHolder::Group(own)],
+        [.., RoleHolder::Group(foreign)],
+    ) = (acme.holders, other.holders)
+    else {
+        unreachable!()
+    };
+    not_found(store.set_service_account_group(robot, foreign, true).await);
+    store
+        .set_service_account_group(robot, own, true)
+        .await
+        .unwrap();
+    assert_eq!(store.service_account_groups(robot).await.unwrap(), [own]);
+
+    not_found(
+        store
+            .set_realm_default_scope(acme.org, other.scope, false)
+            .await,
+    );
+    let set = store.set_realm_default_scope(acme.org, acme.scope, false);
+    set.await.unwrap();
+    let defaults = store.realm_default_scopes(acme.org).await.unwrap();
+    assert_eq!(defaults, [(acme.scope, false)]);
+    // Asked about in another realm, a client gets none of its scopes.
+    let links = store.client_scope_links(acme.org, &other.client).await;
+    assert!(links.unwrap().is_empty());
+    let links = store.client_scope_links(acme.org, &acme.client).await;
+    assert_eq!(links.unwrap(), [(acme.scope, false)]);
+    let links = store.client_scope_links(other.org, &acme.client).await;
+    assert!(links.unwrap().is_empty());
+    not_found(
+        store
+            .set_client_scope_link(&acme.client, other.scope, true)
+            .await,
+    );
+    let set = store.set_client_scope_link(&acme.client, acme.scope, true);
+    set.await.unwrap();
+    let links = store.client_scope_links(acme.org, &acme.client).await;
+    assert_eq!(links.unwrap(), [(acme.scope, true)]);
 }
 
 /// Each realm has its own `realm-management` client and roles, made once.

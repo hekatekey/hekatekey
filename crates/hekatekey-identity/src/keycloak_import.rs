@@ -61,6 +61,7 @@ use crate::session_lifetimes::{
 };
 use crate::signing_key::KeyEncryptionKey;
 use crate::slug::{is_valid_slug, SLUG_RULE};
+use crate::totp_seed::TotpSeedKeeper;
 
 // ── applying a plan ──────────────────────────────────────────────────────
 
@@ -132,6 +133,10 @@ pub struct ImportRun {
     /// What the realm's SAML signing key is sealed with. Without it the key
     /// is reported and left out.
     pub kek: Option<Arc<KeyEncryptionKey>>,
+    /// What seals the TOTP seeds. Without it they are stored as they came,
+    /// until a server is unsealed ([`crate::mfa::MfaStore::seal_stored_seeds`])
+    /// or the user's next code is accepted.
+    pub totp_seeds: Option<Arc<TotpSeedKeeper>>,
 }
 
 /// A random secret for clients whose export masked theirs.

@@ -211,18 +211,31 @@ pub(crate) async fn set_group<'e>(
     group_id: Uuid,
     member: bool,
 ) -> Result<(), Error> {
-    sqlx::query(if member {
-        "INSERT INTO hekatekey_keycloak_service_account_groups (user_id, group_id) \
-         VALUES ($1, $2) ON CONFLICT DO NOTHING"
+    // Joining takes a group of the account's own organization.
+    let found: bool = sqlx::query_scalar(if member {
+        "WITH pair AS ( \
+             SELECT a.user_id, g.group_id FROM hekatekey_keycloak_service_accounts a \
+             JOIN hekatekey_groups g ON g.org_id = a.org_id \
+             WHERE a.user_id = $1 AND g.group_id = $2 \
+         ), added AS ( \
+             INSERT INTO hekatekey_keycloak_service_account_groups (user_id, group_id) \
+             SELECT user_id, group_id FROM pair ON CONFLICT DO NOTHING \
+         ) SELECT EXISTS (SELECT 1 FROM pair)"
     } else {
-        "DELETE FROM hekatekey_keycloak_service_account_groups WHERE user_id = $1 AND group_id = $2"
+        "WITH removed AS ( \
+             DELETE FROM hekatekey_keycloak_service_account_groups \
+             WHERE user_id = $1 AND group_id = $2 \
+         ) SELECT TRUE"
     })
     .bind(user_id)
     .bind(group_id)
-    .execute(executor)
+    .fetch_one(executor)
     .await
     .map_err(db_err)?;
-    Ok(())
+    match found {
+        true => Ok(()),
+        false => Err(Error::not_found("Group", group_id.to_string())),
+    }
 }
 
 /// Give the realm its `realm-management` client, the roles and their

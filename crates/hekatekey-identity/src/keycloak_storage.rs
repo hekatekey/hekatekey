@@ -245,7 +245,8 @@ pub trait KeycloakStore: Send + Sync {
         client_id: &str,
     ) -> Result<Vec<(Uuid, bool)>, Error>;
 
-    /// Give the client the scope as a default or optional one.
+    /// Give the client the scope, one of its organization's, as a default or
+    /// optional one. Any other is not found.
     async fn set_client_scope_link(
         &self,
         client_id: &str,
@@ -296,7 +297,8 @@ pub trait KeycloakStore: Send + Sync {
     /// Every `(parent, child)` of the realm's composites.
     async fn composite_edges(&self, org_id: Uuid) -> Result<Vec<(Uuid, Uuid)>, Error>;
 
-    /// Put `child` in `parent`. The caller has ruled out cycles.
+    /// Put `child` in `parent`, both of one organization (not found
+    /// otherwise). The caller has ruled out cycles.
     async fn add_composite(&self, parent: Uuid, child: Uuid) -> Result<(), Error>;
 
     /// Take `child` out of `parent`.
@@ -310,7 +312,8 @@ pub trait KeycloakStore: Send + Sync {
     ) -> Result<Vec<KeycloakRole>, Error>;
 
     /// Map (`mapped`) a role to `holder`, or remove the mapping. Repeating
-    /// either changes nothing.
+    /// either changes nothing. Role and holder are of the organization: one
+    /// that is not is not found, and has no mapping to remove.
     async fn set_role_mapping(
         &self,
         org_id: Uuid,

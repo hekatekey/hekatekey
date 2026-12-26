@@ -40,6 +40,7 @@ use hekatekey_identity::saml::keys::{seal_label, NewSamlSigningKey};
 use hekatekey_identity::saml::NewSamlServiceProvider;
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::signing_key::seal_private_key;
+use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::types::Json;
@@ -110,6 +111,8 @@ pub async fn import(
     .map_err(db_err)?;
     let org_id = match existing {
         Some(org_id) => {
+            // Before its row, as whoever deletes it.
+            member_names::lock_org(&mut tx, org_id).await?;
             sqlx::query(
                 "UPDATE hekatekey_organizations SET name = $2, updated_at = now() WHERE org_id = $1",
             )
@@ -162,7 +165,6 @@ pub async fn import(
     if let Some(key) = &plan.saml_key {
         write_saml_key(&mut tx, org_id, key, run, &mut summary).await?;
     }
-    member_names::lock_org(&mut tx, org_id).await?;
     let had = owners::usable_owners(&mut tx, org_id).await?;
     // Every realm's own admin roles, for the mappings that name them.
     let admin_roles =
@@ -204,6 +206,9 @@ pub async fn import(
             &mut summary,
         )
         .await?;
+    }
+    if let Some(seeds) = &run.totp_seeds {
+        seal_seeds(&mut tx, org_id, seeds).await?;
     }
     for client in &plan.clients {
         if let Some(client_id) = clients.get(client.keycloak_client_id.as_str()) {
@@ -675,6 +680,32 @@ async fn write_saml_key(
         subject,
         "the realm keeps the key and certificate it signs SAML with".to_string(),
     );
+    Ok(())
+}
+
+/// Seal the TOTP seeds of the organization that are stored as they came.
+async fn seal_seeds(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    seeds: &TotpSeedKeeper,
+) -> Result<(), Error> {
+    let stored: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT user_id, secret_base32 FROM hekatekey_mfa WHERE org_id = $1 FOR UPDATE",
+    )
+    .bind(org_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    for (user_id, seed) in stored {
+        if !TotpSeedKeeper::is_sealed(&seed) {
+            sqlx::query("UPDATE hekatekey_mfa SET secret_base32 = $2 WHERE user_id = $1")
+                .bind(user_id)
+                .bind(seeds.seal(user_id, &seed)?)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+        }
+    }
     Ok(())
 }
 
