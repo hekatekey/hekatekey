@@ -1,8 +1,7 @@
 //! What the storage contract cannot see: races, interrupted deletions and the
 //! read concern of the reads that authorize.
 
-mod support;
-
+use crate::support::{migrated, TestDb};
 use chrono::{Duration, Utc};
 use futures_util::future::join_all;
 use hekatekey_core::Error;
@@ -27,7 +26,6 @@ use hekatekey_mongodb::bson::{doc, Document};
 use hekatekey_mongodb::store::*;
 use hekatekey_mongodb::{work, Db};
 use serde_json::json;
-use support::{migrated, TestDb};
 use uuid::Uuid;
 
 struct World {
@@ -421,6 +419,22 @@ async fn an_organization_goes_with_its_clients() {
     w.test.drop().await;
 }
 
+/// The secret is read apart from its client, which may lose it in between.
+#[tokio::test]
+async fn a_client_that_has_no_secret_returns_none() {
+    let Some(w) = world().await else { return };
+    w.client(w.org().await, "app").await;
+    let found = w.clients.get_with_secret_hash("app").await.unwrap();
+    assert_eq!(found.unwrap().1.as_deref(), Some("hash"));
+    let clients = w.test.db.collection::<Document>("oauth_clients");
+    let lost = doc! { "$set": { "has_secret": false } };
+    clients.update_one(doc! {}, lost).await.unwrap();
+    let found = w.clients.get_with_secret_hash("app").await.unwrap();
+    assert_eq!(found.unwrap().1, None);
+    assert_eq!(w.clients.secret_hash("app").await.unwrap(), None);
+    w.test.drop().await;
+}
+
 #[tokio::test]
 async fn an_agent_never_outlives_its_client_or_sponsor() {
     let Some(w) = world().await else { return };
@@ -433,6 +447,11 @@ async fn an_agent_never_outlives_its_client_or_sponsor() {
         assert!(deleted.unwrap(), "{agent:?}");
         assert_eq!(count(&w.test.db, "agents").await, 0);
     }
+
+    // Nor is it an agent of an organization that is not its client's.
+    w.client(org, "elsewhere").await;
+    let refused = w.agent(other, ada, "elsewhere").await;
+    assert!(refused.unwrap_err().is_not_found());
 
     // An account without an email goes with its only membership.
     let bob = w.user(None).await;

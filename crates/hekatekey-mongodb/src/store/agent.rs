@@ -103,7 +103,9 @@ impl AgentStore for MongoAgentStore {
             }
             // Conflicts with the deletion of the client, which takes its agent
             // along.
-            if !tx.touch(OAUTH_CLIENTS, client_id).await? {
+            let own = doc! { "_id": client_id, "org_id": uuid(new.org_id) };
+            let found = tx.find(OAUTH_CLIENTS, own).await?.is_some();
+            if !found || !tx.touch(OAUTH_CLIENTS, client_id).await? {
                 return Err(no_client(client_id).into());
             }
             tx.insert_new(AGENTS, document.clone(), taken).await
