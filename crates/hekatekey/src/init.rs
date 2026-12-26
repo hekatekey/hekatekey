@@ -331,9 +331,10 @@ fn request_interactively(passphrase_flag: Option<&Path>) -> Result<InitRequest, 
 }
 
 pub async fn init(args: InitArgs) -> Result<ExitCode, String> {
-    let (_, config) = crate::config::load(args.database.config.as_deref())?;
+    let (config_path, config) = crate::config::load(args.database.config.as_deref())?;
     let url = database_url(args.database.database_url.as_deref(), &config)?;
-    let pool = connect(&url, 2).await?;
+    let outbound = config.outbound.build(config_path.as_deref())?;
+    let pool = connect(&url, 2, &outbound).await?;
     // Checked before asking anything, so a second run does not prompt.
     if hekatekey_postgres::install::is_initialized(&pool)
         .await

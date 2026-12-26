@@ -45,6 +45,8 @@ rustls = { workspace = true }
 mimalloc = { workspace = true }
 
 [dev-dependencies]
+hekatekey-server = { workspace = true, features = ["test-support"] }
+tokio-rustls = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 sqlx = { workspace = true }

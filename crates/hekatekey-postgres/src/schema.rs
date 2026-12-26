@@ -1038,7 +1038,32 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "The Keycloak realm a session signed in under, for its Logout Tokens",
         sql: crate::logout_store::REALM_MIGRATIONS,
     },
+    Migration {
+        version: "0015_outbound",
+        description: "Private hosts and certificate authorities leave the stored settings",
+        sql: OUTBOUND_MIGRATION,
+    },
 ];
+
+/// Which certificate authorities and private hosts connections may use is
+/// decided in `hekatekey.toml` (`[outbound]`), not in the settings, whose
+/// documents refuse fields they do not know.
+const OUTBOUND_MIGRATION: &str = "
+UPDATE hekatekey_settings
+SET document = document
+        #- '{ssf,push,trustedCertificates}'
+        #- '{ssf,push,allowedPrivateHosts}'
+        #- '{logout,backchannel,trustedCertificates}'
+        #- '{logout,backchannel,allowedPrivateHosts}'
+        #- '{ciba,notification,trustedCertificates}'
+        #- '{ciba,notification,allowedPrivateHosts}',
+    version = version + 1,
+    updated_at = now()
+WHERE id = 'global'
+  AND (document #> '{ssf,push}' ?| ARRAY['trustedCertificates', 'allowedPrivateHosts']
+    OR document #> '{logout,backchannel}' ?| ARRAY['trustedCertificates', 'allowedPrivateHosts']
+    OR document #> '{ciba,notification}' ?| ARRAY['trustedCertificates', 'allowedPrivateHosts'])
+";
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.
 pub fn checksum_sha256(sql: &str) -> String {
@@ -1237,7 +1262,7 @@ mod tests {
     /// e.g. ES256 and RS256) must succeed instead of failing on the legacy
     /// single-active-key unique index.
     #[tokio::test]
-    async fn migrate_is_idempotent_with_multiple_active_algorithms() {
+    async fn migrate_is_idempotent_over_existing_data() {
         let Ok(base_url) = std::env::var("HEKATEKEY_TEST_DATABASE_URL") else {
             return;
         };
@@ -1289,6 +1314,34 @@ mod tests {
         run_statements(&mut conn)
             .await
             .expect("re-running 0001_core with ES256 + RS256 active keys must succeed");
+
+        // Settings stored before 0015_outbound lose the fields that moved to
+        // the configuration file, and nothing else.
+        sqlx::query("INSERT INTO hekatekey_settings (id, document) VALUES ('global', $1::jsonb)")
+            .bind(
+                r#"{"ssf": {"enabled": true, "push": {"maxAttempts": 3,
+                   "trustedCertificates": ["x"], "allowedPrivateHosts": ["localhost"]}},
+                "ciba": {"notification": {"allowedPrivateHosts": []}}, "signup": "open"}"#,
+            )
+            .execute(&mut *conn)
+            .await
+            .expect("insert old settings");
+        sqlx::query("DELETE FROM hekatekey_schema_migrations WHERE version = '0015_outbound'")
+            .execute(&mut *conn)
+            .await
+            .expect("forget 0015_outbound");
+        run_statements(&mut conn).await.expect("0015_outbound");
+        let migrated: bool = sqlx::query_scalar(
+            "SELECT document = $1::jsonb FROM hekatekey_settings WHERE id = 'global'",
+        )
+        .bind(
+            r#"{"ssf": {"enabled": true, "push": {"maxAttempts": 3}},
+                "ciba": {"notification": {}}, "signup": "open"}"#,
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .expect("read settings");
+        assert!(migrated);
 
         let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE"))
             .execute(&pool)

@@ -5,7 +5,7 @@
 #     https://hekatekey-ssf.test (docker-compose's hekatekey-ssf-tls fronts
 #     127.0.0.1:$HEKATEKEY_SSF_PORT, default 8081);
 #   - push receivers reached through docker-compose's ssf-push-relay, whose
-#     CA is added to ssf.push.trustedCertificates (the suite's own nginx
+#     CA the configuration file trusts (the suite's own nginx
 #     certificate names no host, so no verifying client accepts it);
 #   - hekatekey serving in the background (pid in .cache/ssf/hekatekey.pid);
 #   - a receiver API key (ssf.manage, ssf.read), a member account for
@@ -50,13 +50,7 @@ seed = {
         # The CAEP trigger signs a member in for every verified stream: more
         # sign-ins from one address than the default limit allows.
         "rateLimit": {"maxRequests": 10000, "windowSeconds": 300},
-        "ssf": {
-            "enabled": True,
-            "push": {
-                "trustedCertificates": [(work / "relay-root.pem").read_text()],
-                "allowedPrivateHosts": ["localhost"],
-            },
-        },
+        "ssf": {"enabled": True},
     },
 }
 (work / "seed.json").write_text(json.dumps(seed, indent=2))
@@ -65,8 +59,15 @@ EOF
 dropdb --if-exists "$db"
 createdb "$db"
 url="${POSTGRES_URL:-postgres://localhost}/$db"
-"$bin" init --database-url "$url" --seed "$work/seed.json"
-"$bin" serve --database-url "$url" --bind "127.0.0.1:$port" \
+cat >"$work/hekatekey.toml" <<EOF
+database_url = "$url"
+
+[outbound]
+trusted_ca_paths = ["relay-root.pem"]
+allowed_private_hosts = ["localhost"]
+EOF
+"$bin" init --config "$work/hekatekey.toml" --seed "$work/seed.json"
+"$bin" serve --config "$work/hekatekey.toml" --bind "127.0.0.1:$port" \
   --unseal-passphrase-file "$work/passphrase.txt" >"$work/hekatekey.log" 2>&1 &
 echo $! >"$work/hekatekey.pid"
 for _ in $(seq 1 50); do

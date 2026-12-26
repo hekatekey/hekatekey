@@ -7,12 +7,17 @@
 //! IPv6, with IPv4-mapped, IPv4-compatible, NAT64 and 6to4 IPv6 forms
 //! judged by the IPv4 address they embed.
 //!
+//! [`PrivateHosts`] is the operator's list of exceptions.
+//!
 //! This is only the address rule. Applying it where it counts — to the
 //! address actually connected to, after DNS resolution, so a name that
 //! resolves differently the second time (DNS rebinding) cannot slip
-//! through — is the fetcher's job (see the server's `clients::fetch`).
+//! through — is the job of the server's `outbound` module.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use crate::proxy::Cidr;
 
 fn v4_in(ip: Ipv4Addr, net: [u8; 4], prefix: u32) -> bool {
     let mask = if prefix == 0 {
@@ -35,24 +40,25 @@ fn v6_in(ip: Ipv6Addr, net: [u16; 8], prefix: u32) -> bool {
 /// Whether `ip` is in an IPv4 special-purpose block (RFC 6890 and its
 /// successors in the IANA registry) — nothing on the public Internet.
 pub fn is_special_use_v4(ip: Ipv4Addr) -> bool {
-    const BLOCKS: [([u8; 4], u32); 17] = [
-        ([0, 0, 0, 0], 8),       // "this network"
-        ([10, 0, 0, 0], 8),      // private
-        ([100, 64, 0, 0], 10),   // carrier-grade NAT
-        ([127, 0, 0, 0], 8),     // loopback
-        ([169, 254, 0, 0], 16),  // link-local, cloud metadata
-        ([172, 16, 0, 0], 12),   // private
-        ([192, 0, 0, 0], 24),    // IETF protocol assignments
-        ([192, 0, 2, 0], 24),    // TEST-NET-1
-        ([192, 31, 196, 0], 24), // AS112
-        ([192, 52, 193, 0], 24), // AMT
-        ([192, 88, 99, 0], 24),  // 6to4 relay anycast
-        ([192, 168, 0, 0], 16),  // private
-        ([192, 175, 48, 0], 24), // direct delegation AS112
-        ([198, 18, 0, 0], 15),   // benchmarking
-        ([198, 51, 100, 0], 24), // TEST-NET-2
-        ([203, 0, 113, 0], 24),  // TEST-NET-3
-        ([224, 0, 0, 0], 3),     // multicast, reserved, broadcast
+    const BLOCKS: [([u8; 4], u32); 18] = [
+        ([0, 0, 0, 0], 8),        // "this network"
+        ([10, 0, 0, 0], 8),       // private
+        ([100, 64, 0, 0], 10),    // carrier-grade NAT
+        ([127, 0, 0, 0], 8),      // loopback
+        ([169, 254, 0, 0], 16),   // link-local, cloud metadata
+        ([168, 63, 129, 16], 32), // Azure's host endpoint: public range, not public
+        ([172, 16, 0, 0], 12),    // private
+        ([192, 0, 0, 0], 24),     // IETF protocol assignments
+        ([192, 0, 2, 0], 24),     // TEST-NET-1
+        ([192, 31, 196, 0], 24),  // AS112
+        ([192, 52, 193, 0], 24),  // AMT
+        ([192, 88, 99, 0], 24),   // 6to4 relay anycast
+        ([192, 168, 0, 0], 16),   // private
+        ([192, 175, 48, 0], 24),  // direct delegation AS112
+        ([198, 18, 0, 0], 15),    // benchmarking
+        ([198, 51, 100, 0], 24),  // TEST-NET-2
+        ([203, 0, 113, 0], 24),   // TEST-NET-3
+        ([224, 0, 0, 0], 3),      // multicast, reserved, broadcast
     ];
     BLOCKS.iter().any(|(net, prefix)| v4_in(ip, *net, *prefix))
 }
@@ -91,9 +97,236 @@ pub fn is_special_use(ip: IpAddr) -> bool {
     }
 }
 
+/// The IPv4 address an IPv6 one stands for: IPv4-mapped,
+/// IPv4-compatible, NAT64 (well-known and local-use prefixes) and 6to4.
+fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let bits = u128::from(ip);
+    let low = Ipv4Addr::from(bits as u32);
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    if v6_in(ip, [0x2002, 0, 0, 0, 0, 0, 0, 0], 16) {
+        return Some(Ipv4Addr::from((bits >> 80) as u32));
+    }
+    (v6_in(ip, [0; 8], 96)
+        || v6_in(ip, [0x64, 0xff9b, 0, 0, 0, 0, 0, 0], 96)
+        || v6_in(ip, [0x64, 0xff9b, 1, 0, 0, 0, 0, 0], 48))
+    .then_some(low)
+}
+
+/// Whether only an entry naming this very address opens it: link-local
+/// addresses and the instance metadata and credential endpoints of the
+/// clouds (some live in private ranges an operator may well allow), the
+/// unspecified address (another spelling of loopback), multicast and
+/// reserved space.
+fn needs_exact_entry(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            const BLOCKS: [([u8; 4], u32); 6] = [
+                ([0, 0, 0, 0], 8),          // "this host"
+                ([100, 100, 100, 200], 32), // Alibaba Cloud metadata
+                ([168, 63, 129, 16], 32),   // Azure
+                ([169, 254, 0, 0], 16),     // link-local, metadata
+                ([192, 0, 0, 192], 32),     // Oracle Cloud metadata
+                ([224, 0, 0, 0], 3),        // multicast, reserved, broadcast
+            ];
+            BLOCKS.iter().any(|(net, prefix)| v4_in(v4, *net, *prefix))
+        }
+        IpAddr::V6(v6) => {
+            const BLOCKS: [([u16; 8], u32); 5] = [
+                ([0, 0, 0, 0, 0, 0, 0, 0], 128),
+                ([0xfd00, 0xec2, 0, 0, 0, 0, 0, 0], 32), // AWS metadata, credentials
+                ([0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254], 128), // Google Cloud metadata
+                ([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10),     // link-local
+                ([0xff00, 0, 0, 0, 0, 0, 0, 0], 8),      // multicast
+            ];
+            // `::1` embeds 0.0.0.1, but is loopback and nothing else.
+            BLOCKS.iter().any(|(net, prefix)| v6_in(v6, *net, *prefix))
+                || (!v6.is_loopback()
+                    && embedded_v4(v6).is_some_and(|v4| needs_exact_entry(IpAddr::V4(v4))))
+        }
+    }
+}
+
+/// The private destinations the operator lets outbound connections reach.
+/// Empty by default: none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrivateHosts {
+    names: HashSet<String>,
+    addresses: HashSet<IpAddr>,
+    networks: Vec<Cidr>,
+}
+
+/// A host name as allowances compare it: lower case, no root dot.
+fn normalized(host: &str) -> String {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.to_ascii_lowercase()
+}
+
+fn is_host_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        // `10.0.1` and `0x7f.1` are addresses to some resolvers, not names.
+        && !name
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| last.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+impl PrivateHosts {
+    /// Entries are host names (exact: no wildcard), addresses, or networks
+    /// in CIDR form.
+    pub fn parse<S: AsRef<str>>(entries: &[S]) -> Result<Self, String> {
+        let mut hosts = PrivateHosts::default();
+        for entry in entries {
+            let entry = entry.as_ref().trim();
+            if let Ok(ip) = entry.parse::<IpAddr>() {
+                hosts.addresses.insert(ip.to_canonical());
+            } else if let Some(network) = entry.contains('/').then(|| Cidr::parse(entry)).flatten()
+            {
+                hosts.networks.push(network);
+            } else if is_host_name(&normalized(entry)) {
+                hosts.names.insert(normalized(entry));
+            } else {
+                return Err(format!(
+                    "`{entry}` is not a host name, an IP address or a network (CIDR)"
+                ));
+            }
+        }
+        Ok(hosts)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty() && self.addresses.is_empty() && self.networks.is_empty()
+    }
+
+    /// Whether `host` is allowed by its name.
+    pub fn names(&self, host: &str) -> bool {
+        self.names.contains(&normalized(host))
+    }
+
+    /// Whether a connection to `host`, at the address `ip`, may be made:
+    /// `ip` is public, or an entry allows it. Neither a host name nor a
+    /// network opens link-local and metadata addresses, whoever controls
+    /// that name's DNS: only an entry with the address itself does.
+    pub fn permits(&self, host: &str, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        if !is_special_use(ip) || self.addresses.contains(&ip) {
+            return true;
+        }
+        !needs_exact_entry(ip)
+            && (self.names(host) || self.networks.iter().any(|network| network.contains(ip)))
+    }
+}
+
+/// Whether `host` can only be a name of a private network — a single
+/// label, or under a top-level domain reserved for local use (RFC 6761,
+/// RFC 6762, RFC 8375, ICANN's `.internal`) — so no public address is
+/// behind it even when it does not resolve here.
+pub fn is_private_name(host: &str) -> bool {
+    let host = normalized(host);
+    !host.contains('.')
+        || [".localhost", ".local", ".internal", ".home.arpa"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn allowed(entries: &[&str], host: &str, ip: &str) -> bool {
+        PrivateHosts::parse(entries)
+            .unwrap()
+            .permits(host, ip.parse().unwrap())
+    }
+
+    #[test]
+    fn private_addresses_need_an_entry() {
+        assert!(!allowed(&[], "idp.corp", "10.1.2.3"));
+        assert!(!allowed(&[], "localhost", "127.0.0.1"));
+        assert!(allowed(&[], "idp.example", "93.184.216.34"));
+        // By name: that name only, whatever the case or a root dot.
+        assert!(allowed(&["IdP.corp"], "idp.CORP.", "10.1.2.3"));
+        assert!(allowed(&["localhost"], "localhost", "::1"));
+        assert!(!allowed(&["idp.corp"], "sub.idp.corp", "10.1.2.3"));
+        assert!(!allowed(&["idp.corp"], "idp.corp.evil.example", "10.1.2.3"));
+        // By network or address: any name there.
+        assert!(allowed(&["10.1.0.0/16"], "x.example", "10.1.2.3"));
+        assert!(allowed(&["10.1.0.0/16"], "x.example", "::ffff:10.1.2.3"));
+        assert!(!allowed(&["10.1.0.0/16"], "x.example", "10.2.0.1"));
+        assert!(allowed(&["fd12::/16"], "x.example", "fd12::7"));
+        assert!(allowed(&["10.1.2.3"], "x.example", "10.1.2.3"));
+        assert!(!allowed(&["10.1.2.3"], "x.example", "10.1.2.4"));
+    }
+
+    #[test]
+    fn metadata_and_link_local_addresses_need_their_own_entry() {
+        let broad = ["0.0.0.0/0", "::/0", "fc00::/7", "metadata.corp"];
+        for ip in [
+            "169.254.169.254",
+            "169.254.170.2",
+            "::ffff:169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+            "2002:a9fe:a9fe::",
+            "::a9fe:a9fe",
+            "fd00:ec2::254",
+            "fd20:ce::254",
+            "100.100.100.200",
+            "168.63.129.16",
+            "192.0.0.192",
+            "fe80::1",
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+        ] {
+            assert!(!allowed(&broad, "metadata.corp", ip), "{ip}");
+            assert!(allowed(&[ip], "metadata.corp", ip), "{ip}");
+        }
+        assert!(allowed(&broad, "x", "10.0.0.1"));
+        assert!(allowed(&broad, "x", "::1"));
+        assert!(allowed(&broad, "x", "100.64.0.1"));
+        // A network of one address is a network, not the address.
+        assert!(!allowed(&["169.254.169.254/32"], "x", "169.254.169.254"));
+    }
+
+    #[test]
+    fn entries_that_are_no_host_are_refused() {
+        for bad in [
+            "",
+            "*.corp",
+            "https://idp.corp",
+            "idp.corp:443",
+            "10.0.0.0/33",
+            "10.0.1",
+            "Bad Host",
+            "a..b",
+        ] {
+            assert!(PrivateHosts::parse(&[bad]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn names_that_can_only_be_private() {
+        for private in [
+            "localhost",
+            "idp",
+            "metadata.google.internal",
+            "printer.local.",
+            "x.LOCALHOST",
+            "nas.home.arpa",
+        ] {
+            assert!(is_private_name(private), "{private}");
+        }
+        assert!(!is_private_name("idp.example.com"));
+        assert!(!is_private_name("internal.example.com"));
+    }
 
     // req: cimd-8.6-a
     #[test]
@@ -107,6 +340,7 @@ mod tests {
             "192.168.1.1",
             "169.254.169.254",
             "100.64.0.1",
+            "168.63.129.16",
             "0.0.0.0",
             "192.0.2.10",
             "198.18.0.1",

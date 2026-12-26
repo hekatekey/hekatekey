@@ -53,9 +53,10 @@ cssparser = { workspace = true }
 serde_urlencoded = { workspace = true }
 subtle = { workspace = true }
 hmac = { workspace = true }
-# Fetching client-supplied URLs (client ID metadata documents, jwks_uri,
-# request_uri, sector_identifier_uri) through the SSRF-safe fetcher.
+# Every outbound HTTP connection (`outbound`), and the host patterns of its
+# proxy mappings.
 reqwest = { workspace = true }
+regex = { workspace = true }
 # Mutual TLS (RFC 8705): client certificates, and TLS terminated by this
 # process (`hekatekey serve --tls-cert`) with client certificates requested.
 rustls = { workspace = true }

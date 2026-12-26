@@ -14,6 +14,11 @@
 //! password_file = "smtp-password.txt"
 //! tls = "starttls"                    # starttls | tls | none
 //!
+//! [outbound]                          # optional: connections to other servers
+//! trusted_ca_paths = ["corporate-ca.pem", "ca.d"]
+//! allowed_private_hosts = ["idp.corp.example", "10.20.0.0/16"]
+//! proxy_mappings = [".*\\.corp\\.example;NO_PROXY", ".*;http://proxy.corp.example:3128"]
+//!
 //! [telemetry]                         # optional OpenTelemetry & Prometheus
 //! otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
 //! service_name = "hekatekey"
@@ -22,8 +27,14 @@
 //! ```
 
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
+use hekatekey_identity::ssrf::PrivateHosts;
+use hekatekey_server::outbound::{
+    load_trusted_cas, to_pem, Outbound, OutboundConfig, ProxyMappings,
+};
 use serde::Deserialize;
+use sqlx::postgres::PgConnectOptions;
 
 /// The default local configuration file.
 pub const CONFIG_FILE: &str = "hekatekey.toml";
@@ -44,6 +55,8 @@ pub struct ConfigFile {
     pub smtp: Option<SmtpSection>,
     #[serde(default)]
     pub telemetry: Option<TelemetrySection>,
+    #[serde(default)]
+    pub outbound: OutboundSection,
 }
 
 impl std::fmt::Debug for ConfigFile {
@@ -53,7 +66,58 @@ impl std::fmt::Debug for ConfigFile {
             .field("database_url", &self.database_url.as_ref().map(|_| ".."))
             .field("smtp", &self.smtp)
             .field("telemetry", &self.telemetry)
+            .field("outbound", &self.outbound)
             .finish()
+    }
+}
+
+/// `[outbound]`: connections to other servers (see
+/// `hekatekey_server::outbound`). Here and not in the database because the
+/// connection to the database needs it too, and because no administrator of
+/// a running server may widen it.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct OutboundSection {
+    /// PEM files, or directories of them, with certificate authorities
+    /// trusted besides the public roots (relative to `hekatekey.toml`).
+    pub trusted_ca_paths: Vec<PathBuf>,
+    /// Host names, addresses and networks (CIDR) that URLs chosen by other
+    /// parties may reach although they are not public. Empty: none.
+    pub allowed_private_hosts: Vec<String>,
+    /// `<host pattern>;<proxy URL>` or `<host pattern>;NO_PROXY`; the first
+    /// match wins. Empty: every connection is direct.
+    pub proxy_mappings: Vec<String>,
+}
+
+impl std::fmt::Debug for OutboundSection {
+    // A proxy URL may carry a password.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboundSection")
+            .field("trusted_ca_paths", &self.trusted_ca_paths)
+            .field("allowed_private_hosts", &self.allowed_private_hosts)
+            .field("proxy_mappings", &self.proxy_mappings.len())
+            .finish()
+    }
+}
+
+impl OutboundSection {
+    /// The outbound connections of this process. `base` is the
+    /// configuration file.
+    pub fn build(&self, base: Option<&Path>) -> Result<Outbound, String> {
+        let paths: Vec<PathBuf> = self
+            .trusted_ca_paths
+            .iter()
+            .map(|path| relative_to_config(base, path))
+            .collect();
+        Outbound::new(OutboundConfig {
+            trusted_cas: load_trusted_cas(&paths)
+                .map_err(|e| format!("`outbound.trusted_ca_paths`: {e}"))?,
+            private_hosts: PrivateHosts::parse(&self.allowed_private_hosts)
+                .map_err(|e| format!("`outbound.allowed_private_hosts`: {e}"))?,
+            proxies: ProxyMappings::parse(&self.proxy_mappings)
+                .map_err(|e| format!("`outbound.proxy_mappings`: {e}"))?,
+        })
+        .map_err(|e| format!("`[outbound]`: {e}"))
     }
 }
 
@@ -145,8 +209,8 @@ pub struct SmtpSection {
 pub fn parse_config_file(raw: &str) -> Result<ConfigFile, String> {
     let config: ConfigFile = toml::from_str(raw).map_err(|e| {
         format!(
-            "{e}(the configuration file may only contain `database_url`, `[smtp]` and \
-             `[telemetry]`; every other setting lives in the database)"
+            "{e}(the configuration file may only contain `database_url`, `[smtp]`, \
+             `[outbound]` and `[telemetry]`; every other setting lives in the database)"
         )
     })?;
     if let Some(telemetry) = &config.telemetry {
@@ -202,10 +266,45 @@ pub fn read_secret_file(path: &Path, what: &str) -> Result<String, String> {
     Ok(raw.trim_end_matches(['\n', '\r']).to_string())
 }
 
-pub async fn connect(url: &str, max_connections: u32) -> Result<sqlx::PgPool, String> {
+/// The driver's options for `url`, trusting the certificate authorities of
+/// `outbound` besides the public roots and the URL's own `sslrootcert`.
+/// Whether the certificate is checked at all stays the URL's `sslmode`.
+fn connect_options(url: &str, outbound: &Outbound) -> Result<PgConnectOptions, String> {
+    // The error would repeat the URL, and with it the password.
+    let options = PgConnectOptions::from_str(url)
+        .map_err(|_| "the database URL is not a valid postgres:// URL".to_string())?;
+    if outbound.trusted_cas().is_empty() {
+        return Ok(options);
+    }
+    let mut pem = to_pem(outbound.trusted_cas());
+    // The driver holds one source of authorities: merge the URL's into it.
+    let own = url::Url::parse(url).ok().and_then(|url| {
+        url.query_pairs()
+            .filter(|(key, _)| matches!(&**key, "sslrootcert" | "ssl-root-cert" | "ssl-ca"))
+            .last()
+            .map(|(_, value)| value.into_owned())
+    });
+    if let Some(own) = own {
+        if own.trim_start().starts_with("-----BEGIN") {
+            pem.push_str(&own);
+        } else {
+            pem.push_str(
+                &std::fs::read_to_string(&own)
+                    .map_err(|e| format!("reading the database URL's sslrootcert {own}: {e}"))?,
+            );
+        }
+    }
+    Ok(options.ssl_root_cert_from_pem(pem.into_bytes()))
+}
+
+pub async fn connect(
+    url: &str,
+    max_connections: u32,
+    outbound: &Outbound,
+) -> Result<sqlx::PgPool, String> {
     sqlx::postgres::PgPoolOptions::new()
         .max_connections(max_connections)
-        .connect(url)
+        .connect_with(connect_options(url, outbound)?)
         .await
         .map_err(|e| format!("connecting to the database: {e}"))
 }
@@ -233,6 +332,34 @@ tls = "none"
 
         let bad = parse_config_file("issuer = \"https://id.example.com\"\n");
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn the_outbound_section_is_validated_and_closed_by_default() {
+        let build = |raw: &str| parse_config_file(raw).unwrap().outbound.build(None);
+        assert!(build("").unwrap().trusted_cas().is_empty());
+        assert!(build(
+            "[outbound]\nallowed_private_hosts = [\"idp.corp\", \"10.0.0.0/8\"]\n\
+             proxy_mappings = ['.*\\.corp;NO_PROXY', '.*;http://proxy.corp:3128']\n"
+        )
+        .is_ok());
+        for (bad, field) in [
+            ("trusted_ca_paths = [\"/nowhere.pem\"]", "trusted_ca_paths"),
+            (
+                "allowed_private_hosts = [\"*.corp\"]",
+                "allowed_private_hosts",
+            ),
+            ("proxy_mappings = [\"http://proxy:3128\"]", "proxy_mappings"),
+        ] {
+            let error = build(&format!("[outbound]\n{bad}\n")).unwrap_err();
+            assert!(error.contains(field), "{error}");
+        }
+        assert!(parse_config_file("[outbound]\nproxy = \"x\"\n").is_err());
+        let config = parse_config_file(
+            "[outbound]\nproxy_mappings = [\".*;http://u:hunter2@proxy:3128\"]\n",
+        )
+        .unwrap();
+        assert!(!format!("{config:?}").contains("hunter2"));
     }
 
     #[test]

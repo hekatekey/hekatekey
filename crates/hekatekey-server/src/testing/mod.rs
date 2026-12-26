@@ -238,6 +238,17 @@ pub async fn spawn_with_fetcher(
     serve(state, listener, base)
 }
 
+/// Like [`spawn`], opening connections to other servers as `outbound` says
+/// (see [`tls::outbound`]).
+pub async fn spawn_with_outbound(
+    pool: &sqlx::PgPool,
+    patch: Value,
+    outbound: Arc<crate::outbound::Outbound>,
+) -> App {
+    let customize = |state: HekatekeyState| state.with_outbound(outbound);
+    spawn_with_routes(pool, patch, customize, Default::default()).await
+}
+
 /// A server over `pool` with the default test settings plus `patch`, its
 /// state adjusted by `customize` (before it is unsealed with a random root
 /// key, so a [`crate::RootKeyConsumer`] registered there is unsealed too),

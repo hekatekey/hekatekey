@@ -135,9 +135,10 @@ pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, Strin
     };
     let plan = plan_import(&export, &options, &mut generate_secret);
 
-    let (_, config) = crate::config::load(args.database.config.as_deref())?;
+    let (config_path, config) = crate::config::load(args.database.config.as_deref())?;
     let url = database_url(args.database.database_url.as_deref(), &config)?;
-    let pool = connect(&url, 2).await?;
+    let outbound = config.outbound.build(config_path.as_deref())?;
+    let pool = connect(&url, 2, &outbound).await?;
     match setup::ensure_initialized(&pool).await {
         Ok(()) => {}
         Err(NotReady::NotInitialized) => return Err(NotReady::NotInitialized.to_string()),

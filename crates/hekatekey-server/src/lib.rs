@@ -34,6 +34,7 @@ pub mod keycloak;
 pub mod logout;
 pub mod mtls;
 pub mod oauth;
+pub mod outbound;
 pub mod saml;
 pub mod scim;
 pub mod settings;

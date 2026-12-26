@@ -2,7 +2,7 @@
 //!
 //! Nothing here reads environment variables. The only inputs outside the
 //! database are the configuration file (`hekatekey.toml`: `database_url` and
-//! optional `[smtp]` and `[telemetry]`), the listen address, TLS certificate flags, the unseal
+//! optional `[smtp]`, `[outbound]` and `[telemetry]`), the listen address, TLS certificate flags, the unseal
 //! passphrase file, the seed file for `init`, and logging flags. Every
 //! identity setting lives in the database.
 
