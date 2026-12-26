@@ -310,6 +310,44 @@ async fn a_custom_domain_selects_its_organization() {
     db.cleanup().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_theme_leaves_the_settings_written_at_the_same_time() {
+    use hekatekey_identity::storage::SettingsScope;
+    let Some((pool, db)) = isolated_pool("ui_theme_race").await else {
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let owner = signup(&app, "ada@example.com", "Acme").await;
+    let scope = SettingsScope::Organization(owner.org.parse().unwrap());
+    let store = hekatekey_postgres::storage(pool.clone()).settings;
+    for round in 0..20 {
+        let domain = format!("login{round}.acme.test");
+        let other_writer = async {
+            loop {
+                let row = store.get(scope).await.unwrap();
+                let version = row.as_ref().map(|row| row.version);
+                let mut document = row.map_or_else(|| json!({}), |row| row.document);
+                document["customDomain"] = json!(domain);
+                let written = store.replace(scope, &document, version, None).await;
+                if written.unwrap().is_some() {
+                    break;
+                }
+            }
+        };
+        let theme = owner
+            .api
+            .put(app.url(&format!("/admin/ui/{}/theme", owner.org)))
+            .json(&json!({ "displayName": format!("Acme {round}") }))
+            .send();
+        let (answer, ()) = tokio::join!(theme, other_writer);
+        assert_eq!(answer.unwrap().status().as_u16(), 200);
+        let kept = store.get(scope).await.unwrap().unwrap().document;
+        assert_eq!(kept["theme"]["displayName"], format!("Acme {round}"));
+        assert_eq!(kept["customDomain"], domain, "round {round}");
+    }
+    db.cleanup().await;
+}
+
 /// Organizations that shared a domain before the storage refused it: it is
 /// nobody's until one is left, and their other settings can still change.
 #[tokio::test(flavor = "multi_thread")]
