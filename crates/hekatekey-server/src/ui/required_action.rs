@@ -65,6 +65,9 @@ use crate::ApiError;
 /// Keycloak's `Constants.KC_ACTION_MAX_AGE`, in seconds.
 pub const KC_ACTION_MAX_AGE: i64 = 300;
 
+/// Tries an account has in an hour at the first code of a new authenticator.
+const TOTP_TRIES: u32 = 10;
+
 /// The page's path.
 const PATH: &str = "/login/action";
 
@@ -638,21 +641,9 @@ pub async fn action_submit(
                     Ok(Err(_)) | Err(_) => Ok(Done::Again("action.error.profile")),
                 }
             }
-            RequiredAction::ConfigureTotp => match &SecondFactorCode::classify(&field("totp")) {
-                SecondFactorCode::Totp(code) => match state
-                    .hardening
-                    .mfa
-                    .confirm_totp_enrollment(user_id, code)
-                    .await
-                {
-                    Ok(()) => Ok(Done::Success),
-                    Err(e) if matches!(e.status_code(), 403 | 404) => {
-                        Ok(Done::Again("action.error.totp"))
-                    }
-                    Err(e) => Err(crate::internal_error("confirming MFA enrollment", e)),
-                },
-                SecondFactorCode::Backup(_) => Ok(Done::Again("action.error.totp")),
-            },
+            RequiredAction::ConfigureTotp => {
+                configure_totp(&state, &client_ctx, user_id, org_id, &field("totp")).await
+            }
             RequiredAction::WebAuthnRegister => {
                 register_webauthn(
                     &state,
@@ -723,6 +714,40 @@ enum Done {
     Ended,
     /// The account is gone: the "account deleted" page.
     Deleted,
+}
+
+/// Turn on the authenticator app whose secret the page showed.
+async fn configure_totp(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    user_id: Uuid,
+    org_id: Uuid,
+    typed: &str,
+) -> Result<Done, ApiError> {
+    let SecondFactorCode::Totp(code) = &SecondFactorCode::classify(typed) else {
+        return Ok(Done::Again("action.error.totp"));
+    };
+    // Of the account: another sign-in does not give it more tries.
+    let account = user_id.to_string();
+    let limit = email_code::an_hour(TOTP_TRIES);
+    let counted = login_hardening::count_request(state, "totp_enroll", &account, client_ctx, limit);
+    if counted.await.is_err() {
+        return Ok(Done::Again("login.error.rate_limited"));
+    }
+    match state
+        .hardening
+        .mfa
+        .confirm_totp_enrollment(user_id, code)
+        .await
+    {
+        Ok(()) => {}
+        Err(e) if matches!(e.status_code(), 403 | 404) => {
+            return Ok(Done::Again("action.error.totp"))
+        }
+        Err(e) => return Err(crate::internal_error("confirming MFA enrollment", e)),
+    }
+    crate::auth::mfa_routes::enrolled(state, client_ctx, user_id, org_id, 0).await;
+    Ok(Done::Success)
 }
 
 /// `UpdatePassword.processAction`: the two fields must match, the password

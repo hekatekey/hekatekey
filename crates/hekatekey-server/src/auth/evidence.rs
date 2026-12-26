@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use hekatekey_identity::admin::AccessState;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::password_reset::PasswordReset;
-use hekatekey_identity::session::{PasswordSeen, Proof};
+use hekatekey_identity::session::{OwnEvent, PasswordSeen, Proof, SignInsEnded};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -35,6 +35,9 @@ pub struct Evidence {
     /// The identity provider that vouched for the user, and where.
     #[serde(default)]
     provider: Option<Provider>,
+    /// When its own user ended the others, from it.
+    #[serde(default)]
+    own_event_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,9 +69,10 @@ async fn access(
 impl Evidence {
     pub(crate) async fn of(state: &HekatekeyState, user_id: Uuid) -> Result<Self, ApiError> {
         Ok(Self {
-            began_at: begin(state).await?,
+            began_at: access(state, user_id, None).await?.read_at,
             password_set_at: password_set_at(state, user_id).await?,
             provider: None,
+            own_event_at: None,
         })
     }
 
@@ -87,6 +91,7 @@ impl Evidence {
             began_at,
             password_set_at,
             provider: None,
+            own_event_at: None,
         })
     }
 
@@ -96,6 +101,7 @@ impl Evidence {
             began_at: reset.created_at,
             password_set_at: reset.password_set_at,
             provider: None,
+            own_event_at: None,
         }
     }
 
@@ -115,6 +121,7 @@ impl Evidence {
         Proof {
             began_at: self.began_at,
             password: Some(self.password()),
+            own_event: self.own_event_at.map(|at| OwnEvent { at, org_id: None }),
         }
     }
 
@@ -130,9 +137,13 @@ impl Evidence {
         }
     }
 
-    /// Counting from `began_at`, when its own user ended the others.
-    pub(crate) fn since_own(self, began_at: DateTime<Utc>) -> Self {
-        Self { began_at, ..self }
+    /// After its own user ended the sign-ins of the account from it; `None`
+    /// if something had ended it by then.
+    pub(crate) fn after_own(self, ended: SignInsEnded) -> Option<Self> {
+        self.proof().outlives(ended.before).then_some(Self {
+            own_event_at: Some(ended.at),
+            ..self
+        })
     }
 
     /// Whether the sign-in may go on, in `org_id` once it is known.
@@ -197,7 +208,8 @@ pub(crate) async fn holds(
     proof: &Proof,
 ) -> Result<bool, ApiError> {
     let access = access(state, user_id, org_id).await?;
-    Ok(proof.holds(&access, password_set_at(state, user_id).await?))
+    let password_set_at = password_set_at(state, user_id).await?;
+    Ok(proof.holds(&access, org_id.unwrap_or_default(), password_set_at))
 }
 
 /// Whether `org_id` accepts no sign-in at all until later: its `notBefore`

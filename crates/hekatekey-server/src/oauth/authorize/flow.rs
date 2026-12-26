@@ -635,13 +635,21 @@ pub(crate) async fn advance(
             return Ok(Step::Login);
         }
     }
+    // Asked again where the sign-in ends, after the pages of its actions. A
+    // provider's was refused for any lock when it began
+    // (`IdentityBrokerService.validateUser`); a lock that passes, by wrong
+    // passwords since, does not hold it up, a permanent one does: it disables
+    // the user in Keycloak (`AuthenticationProcessor.validateUser`).
+    let locks = match crate::auth::federated::is_federated(&identity.amr) && !used_password {
+        true => login_hardening::Locks::Permanent,
+        false => login_hardening::Locks::Any,
+    };
     if identity.fresh
-        && identity.federated_org.is_none()
         && flow
             .interaction
             .as_ref()
             .is_some_and(|i| i.state.session_id.is_none())
-        && login_hardening::is_locked_at(state, identity.user_id, org_id, client_ctx).await?
+        && login_hardening::is_held_at(state, identity.user_id, org_id, locks, client_ctx).await?
     {
         return Err(error(
             flow,

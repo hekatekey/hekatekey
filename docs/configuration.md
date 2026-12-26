@@ -559,7 +559,11 @@ and an answer with an older `AuthnInstant` is refused. `auth_time` is that
 `AuthnInstant`; an assertion without one is refused. The session here lasts from
 now on, however old the sign-in at the provider is. The provider's `NameID` is
 taken as an email only when its format is `emailAddress`. An account that is
-locked here does not come in through the provider.
+locked here does not come in through the provider, whether the provider speaks
+SAML or OpenID Connect. Where a sign-in through a provider stops at a page
+first, such as a required action, only a permanent lock ends it there: a
+temporary one comes from guesses at a password that this sign-in does not use.
+A sign-in with a password is ended by either.
 
 An alias is one provider's, OpenID Connect or SAML. Where an earlier version
 allowed the same alias for both, the upgrade warns in the log, and the sign-in

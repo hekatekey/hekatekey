@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use crate::member_names;
 use crate::scim_store::{insert_membership, insert_scim_user};
+use crate::session_store::NEXT_EVENT;
 
 /// The schema (idempotent; run by [`crate::schema::migrate`]).
 pub const MIGRATIONS: &str = r#"
@@ -998,11 +999,11 @@ async fn suspend_membership(
     link: &Link,
     suspended: bool,
 ) -> Result<(), Error> {
-    sqlx::query(
+    sqlx::query(&format!(
         "UPDATE hekatekey_memberships SET suspended_at = CASE WHEN $3 THEN now() END, \
-         sign_ins_since = CASE WHEN $3 THEN clock_timestamp() ELSE sign_ins_since END \
-         WHERE org_id = $1 AND user_id = $2",
-    )
+         sign_ins_since = CASE WHEN $3 THEN {NEXT_EVENT} ELSE sign_ins_since END \
+         WHERE org_id = $1 AND user_id = $2"
+    ))
     .bind(link.org_id)
     .bind(link.user_id)
     .bind(suspended)

@@ -1,10 +1,10 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
+use hekatekey_identity::admin::first_after;
 use hekatekey_identity::password_reset::{PasswordReset, PasswordResetStore};
 use uuid::Uuid;
 
-use super::admin::after;
 use super::credential::{credential_key, set_at};
 use super::org::normalized;
 use super::{lost_race, now, user_key, user_pk, MAX_RACES};
@@ -104,7 +104,7 @@ impl PasswordResetStore for DynamoPasswordResetStore {
             let password = self.table.get(credential_key(user_id)).await?;
             let password_set_at = password.as_ref().map(set_at).transpose()?;
             let since = account.opt_time("sign_ins_since")?;
-            let created_at = after(now(), since);
+            let created_at = first_after(now(), since);
             let expires_at = created_at + ttl;
             // Counted for a day whatever its lifetime: the request cap.
             let garbage_at = expires_at.max(created_at) + Duration::days(1);

@@ -124,10 +124,11 @@ pub struct Session {
     /// The user asked to be remembered at sign-in: the session follows the
     /// remember-me lifetimes.
     pub remember_me: bool,
-    /// Since when it counts as a [`Proof`]: from its start, or since its own
-    /// user changed how they sign in from it
-    /// ([`SessionStore::end_sign_ins`]).
+    /// [`Proof::began_at`] of the sign-in it comes from.
     pub proved_at: DateTime<Utc>,
+    /// [`Proof::own_event`], in this organization: its user ended their
+    /// other sign-ins from it ([`SessionStore::end_sign_ins`]).
+    pub own_event_at: Option<DateTime<Utc>>,
 }
 
 /// When the password a sign-in saw was set
@@ -145,8 +146,29 @@ pub struct Proof {
     /// [`Session::proved_at`].
     pub began_at: DateTime<Utc>,
     /// The account's password as the sign-in found it; `None`, for an open
-    /// session: any that was set before `began_at`.
+    /// session: any that was set before `began_at`, or before its own event.
     pub password: Option<PasswordSeen>,
+    #[serde(default)]
+    pub own_event: Option<OwnEvent>,
+}
+
+/// An event that ended an account's sign-ins, but for the one from which its
+/// own user caused it. That one had been ended by nothing until then, as far
+/// as was looked: for the account, and in `org_id`. Elsewhere it still counts
+/// from when it began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnEvent {
+    pub at: DateTime<Utc>,
+    pub org_id: Option<Uuid>,
+}
+
+/// What [`SessionStore::end_sign_ins`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignInsEnded {
+    /// When, by the storage's clock.
+    pub at: DateTime<Utc>,
+    /// The event of the same scope before this one, if there was any.
+    pub before: Option<DateTime<Utc>>,
 }
 
 impl Proof {
@@ -155,18 +177,57 @@ impl Proof {
         Proof {
             began_at: session.proved_at,
             password: None,
+            own_event: session.own_event_at.map(|at| OwnEvent {
+                at,
+                org_id: Some(session.org_id),
+            }),
         }
     }
 
-    /// Whether it still holds: no event ended the sign-ins in progress since,
-    /// and the password is the one it saw.
-    pub fn holds(&self, access: &AccessState, password_set_at: Option<DateTime<Utc>>) -> bool {
+    /// Whether it still holds in `org_id`, whose `access` it is: no event
+    /// ended the sign-ins in progress since, and the password is the one it
+    /// saw.
+    pub fn holds(
+        &self,
+        access: &AccessState,
+        org_id: Uuid,
+        password_set_at: Option<DateTime<Utc>>,
+    ) -> bool {
         let same_password = match self.password {
             Some(PasswordSeen(seen)) => seen == password_set_at,
-            None => password_set_at.is_none_or(|set_at| set_at < self.began_at),
+            None => password_set_at.is_none_or(|set_at| set_at < self.latest()),
         };
-        same_password && !access.has_ended(self.began_at)
+        let own = self.own_event.filter(|own| own.org_id == Some(org_id));
+        same_password
+            && self.outlives(access.account_sign_ins_since)
+            && outlives(self.began_at, own, access.sign_ins_since)
+            && !access.is_stale(self.began_at)
     }
+
+    /// Whether an account's event at `event` did not end it. At the same
+    /// instant it did.
+    pub fn outlives(&self, event: Option<DateTime<Utc>>) -> bool {
+        outlives(self.began_at, self.own_event, event)
+    }
+
+    fn latest(&self) -> DateTime<Utc> {
+        self.own_event
+            .map_or(self.began_at, |own| own.at.max(self.began_at))
+    }
+
+    /// [`Session::proved_at`] of a session on it, which held when the
+    /// password was from `password_set_at`: by another server's clock, or if
+    /// it was set while the sign-in began, that may be later.
+    pub fn proved_at(&self, password_set_at: Option<DateTime<Utc>>) -> DateTime<Utc> {
+        match password_set_at {
+            Some(set_at) if set_at >= self.latest() => set_at + Duration::microseconds(1),
+            _ => self.began_at,
+        }
+    }
+}
+
+fn outlives(began_at: DateTime<Utc>, own: Option<OwnEvent>, event: Option<DateTime<Utc>>) -> bool {
+    event.is_none_or(|event| event < began_at || own.is_some_and(|own| event <= own.at))
 }
 
 /// A session to create.
@@ -375,19 +436,19 @@ pub trait SessionStore: Send + Sync {
     async fn revoke_all_sessions_for_user(&self, user_id: Uuid) -> Result<u64, Error>;
 
     /// End the user's sign-ins in progress in `org_id`, or everywhere
-    /// ([`crate::admin::AccessState::has_ended`]). Their sessions stay, but
+    /// ([`crate::admin::AccessState::sign_ins_since`]). Their sessions stay, but
     /// no longer prove enough for another one, except `keep`, in the same
     /// step: the one from which its user asks for it. It is not kept if it
     /// was over, or proved no more, already.
     ///
-    /// Returns the first instant after the event, by the storage's clock: from
-    /// it counts the sign-in in progress of whoever asked, if it goes on.
+    /// The sign-in in progress of whoever asked goes on with the answer as
+    /// its [`Proof::own_event`], if it outlived the event before this one.
     async fn end_sign_ins(
         &self,
         user_id: Uuid,
         org_id: Option<Uuid>,
         keep: Option<Uuid>,
-    ) -> Result<DateTime<Utc>, Error>;
+    ) -> Result<SignInsEnded, Error>;
 
     /// Every session belonging to `user_id` that is open
     /// ([`SessionLife::is_open`]), newest first, evaluated against the
@@ -415,6 +476,7 @@ mod tests {
             idle_expires_at: None,
             remember_me: false,
             proved_at: Utc::now(),
+            own_event_at: None,
         }
     }
 
@@ -422,16 +484,19 @@ mod tests {
     fn a_proof_holds_until_an_event_or_another_password() {
         let at = DateTime::UNIX_EPOCH + Duration::days(20_000);
         let second = Duration::seconds(1);
-        let access = |since| AccessState {
-            sign_ins_since: since,
+        let org = Uuid::now_v7();
+        let access = |account, here| AccessState {
+            account_sign_ins_since: account,
+            sign_ins_since: here,
             ..AccessState::default()
         };
         let signing_in = |seen| Proof {
             began_at: at,
             password: Some(PasswordSeen(seen)),
+            own_event: None,
         };
-        let quiet = access(None);
-        assert!(signing_in(Some(at)).holds(&quiet, Some(at)));
+        let quiet = access(None, None);
+        assert!(signing_in(Some(at)).holds(&quiet, org, Some(at)));
         // Another password, older or newer, one more or one less.
         for (seen, now) in [
             (Some(at), Some(at - second)),
@@ -439,19 +504,36 @@ mod tests {
             (Some(at), None),
             (None, Some(at - second)),
         ] {
-            assert!(!signing_in(seen).holds(&quiet, now), "{seen:?} {now:?}");
+            let holds = signing_in(seen).holds(&quiet, org, now);
+            assert!(!holds, "{seen:?} {now:?}");
         }
         // Of a session only the time is known; at the same instant the
         // event wins.
-        let session = Proof {
-            began_at: at,
-            password: None,
-        };
-        assert!(session.holds(&quiet, None));
-        assert!(session.holds(&quiet, Some(at - second)));
-        assert!(!session.holds(&quiet, Some(at)));
-        assert!(session.holds(&access(Some(at - second)), None));
-        assert!(!session.holds(&access(Some(at)), None));
+        let mut session = sample_session(None, at + second);
+        (session.org_id, session.proved_at) = (org, at);
+        let proof = Proof::by_session(&session);
+        assert!(proof.holds(&quiet, org, None));
+        assert!(proof.holds(&quiet, org, Some(at - second)));
+        assert!(!proof.holds(&quiet, org, Some(at)));
+        let (before, after) = (Some(at - second), Some(at + second));
+        assert!(proof.holds(&access(before, before), org, None));
+        assert!(!proof.holds(&access(Some(at), None), org, None));
+        assert!(!proof.holds(&access(None, Some(at)), org, None));
+        assert_eq!(proof.proved_at(before), at);
+        assert!(proof.proved_at(Some(at)) > at);
+
+        // Its own event does not end it, and hides none of another
+        // organization, nor a later one.
+        session.own_event_at = after;
+        let own = Proof::by_session(&session);
+        assert!(own.holds(&access(after, None), org, Some(at)));
+        assert!(own.holds(&access(None, after), org, None));
+        assert!(own.holds(&access(after, None), Uuid::now_v7(), None));
+        assert!(!own.holds(&access(after, Some(at)), Uuid::now_v7(), None));
+        let later = Some(at + second * 2);
+        assert!(!own.holds(&access(later, None), org, None));
+        assert!(!own.holds(&access(after, later), org, None));
+        assert!(!own.holds(&access(after, None), org, later));
     }
 
     fn is_session_active(session: &Session, now: DateTime<Utc>) -> bool {

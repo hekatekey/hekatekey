@@ -165,6 +165,9 @@ pub(super) async fn update(
     let realm = admin.realm(&state, &realm).await?;
     let action = named(&alias)?;
     let body = object(body)?;
+    if body.get("defaultAction") == Some(&Value::Bool(true)) {
+        check_offered(&state, &[action]).await?;
+    }
     write(&state, &admin, &realm, action, |actions| {
         let own = actions.get(action);
         let wanted = changed(own, &body)?;

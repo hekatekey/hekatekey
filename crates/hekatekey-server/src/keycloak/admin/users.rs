@@ -706,13 +706,19 @@ pub(super) async fn update(
         // from the account (its email as the userName).
         operations.insert(0, replace("userName", Value::String(current.user_name())));
     }
+    if let Some(attributes) = body.get("attributes").filter(|v| !v.is_null()) {
+        user::attributes(attributes)?;
+    }
     // Demanded before the password changes, lifted after everything else.
     let added = required_actions::demand(&state, &admin, org_id, user_id, &wanted, &[]).await?;
     if let Err(e) = patch(&ctx, user_id, operations, account_email).await {
         required_actions::demand(&state, &admin, org_id, user_id, &[], &added).await?;
         return Err(e);
     }
-    apply_extras(&state, &realm, user_id, &body).await?;
+    // The rest is applied by now, perhaps a new password: what is demanded
+    // stays, and nothing is lifted.
+    let done = apply_extras(&state, &realm, user_id, &body).await;
+    done.map_err(|e| e.after("the user was changed, but not the attributes or emailVerified"))?;
     required_actions::demand(&state, &admin, org_id, user_id, &[], &lifted).await?;
     required_actions::report_waiting(&state, &admin, org_id, user_id, &added).await?;
     Ok(StatusCode::NO_CONTENT)

@@ -167,11 +167,11 @@ impl RequiredActionStore for PgRequiredActionStore {
     ) -> Result<bool, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         // One writer at a time, also of a first row.
-        sqlx::query("SELECT 1 FROM hekatekey_organizations WHERE org_id = $1 FOR UPDATE")
-            .bind(org_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+        let found = "SELECT 1 FROM hekatekey_organizations WHERE org_id = $1 FOR UPDATE";
+        let found = sqlx::query(found).bind(org_id).fetch_optional(&mut *tx);
+        if found.await.map_err(db_err)?.is_none() {
+            return Err(Error::not_found("Organization", org_id.to_string()));
+        }
         let now = read_realm_actions(&mut tx, org_id).await?;
         if now.len() != seen.len() || now.iter().any(|own| !seen.contains(own)) {
             return Ok(false);

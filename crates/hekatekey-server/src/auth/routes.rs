@@ -1891,6 +1891,10 @@ async fn joined(
     .await;
 }
 
+/// The invitation stays open: a client signs its user in and accepts it again.
+const INVITED_SIGN_IN_AGAIN: &str = "invitation_sign_in_again: your sign-in is too old to accept \
+     this invitation, which is still valid: sign in again and it can be accepted";
+
 /// Opening an invitation's link proved that its address receives mail.
 async fn email_proved(
     auth: &HekatekeyState,
@@ -1931,7 +1935,7 @@ async fn email_proved(
         (status = 202, description = "Joined; a second factor is required to sign in", body = super::mfa_routes::MfaChallengeResponse),
         (status = 400, description = "Invalid, expired or already used invitation", body = ErrorResponse),
         (status = 401, description = "Wrong password for the existing account", body = ErrorResponse),
-        (status = 403, description = "Signed in as a different email, or the existing account is disabled; with `joined_action_required`, joined, and the organization asks for something before the first sign-in to it", body = ErrorResponse),
+        (status = 403, description = "Signed in as a different email, or the existing account is disabled; with `joined_action_required`, joined, and the organization asks for something before the first sign-in to it; with `invitation_sign_in_again` the sign-in has ended: the invitation is still valid, and is accepted after another one", body = ErrorResponse),
     )
 )]
 pub async fn accept_invitation(
@@ -1958,9 +1962,16 @@ pub async fn accept_invitation(
     let (user_id, signed_in_by) = match (signed_in, existing) {
         (Some(current), _) => {
             let by_session = SignedIn::by_session(auth, current.session_id).await?;
-            by_session
-                .require_usable(auth, current.user_id, Some(invitation.org_id), lifetimes)
-                .await?;
+            let usable = by_session.require_usable(
+                auth,
+                current.user_id,
+                Some(invitation.org_id),
+                lifetimes,
+            );
+            usable.await.map_err(|e| match e.status() {
+                StatusCode::FORBIDDEN => forbidden(INVITED_SIGN_IN_AGAIN),
+                _ => e,
+            })?;
             let profile = auth
                 .orgs
                 .get_user(current.user_id)

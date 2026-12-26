@@ -14,7 +14,7 @@ use hekatekey_identity::audit::{AuditEventType, AuditQuery, NewAuditEvent};
 use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::session::SessionLimits;
-use hekatekey_storage_contract::Stores;
+use hekatekey_storage_contract::{administration, Stores};
 use support::{drop_table, stores, test_table};
 use uuid::Uuid;
 
@@ -591,5 +591,28 @@ async fn many_people_sign_in_to_one_organization_at_once() {
     }
     let active = stores.admin.list_active_sessions_for_org(acme, None).await;
     assert_eq!(active.unwrap().len(), 40);
+    drop_table(table).await;
+}
+
+#[tokio::test]
+async fn events_are_in_order_whatever_the_clock_says() {
+    let Some(table) = test_table().await else {
+        return;
+    };
+    let stores = stores(&table);
+    let ahead = async |user: Uuid, org: Uuid, at: DateTime<Utc>| {
+        let (org_pk, user_pk) = (format!("ORG#{org}"), format!("USER#{user}"));
+        for key in [
+            Key::meta(user_pk),
+            Key::meta(org_pk.clone()),
+            Key::new(org_pk.clone(), format!("MEMBER#{user}")),
+            Key::new(org_pk, format!("ACTIVITY#{user}")),
+        ] {
+            let set = Expr::new("SET sign_ins_since = :at").value(":at", at);
+            let set = table.update(key, set, Some(Expr::exists())).await.unwrap();
+            assert!(set.is_some());
+        }
+    };
+    administration::events_are_in_order_whatever_the_clock_says(&stores, ahead).await;
     drop_table(table).await;
 }

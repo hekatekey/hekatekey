@@ -83,6 +83,7 @@ impl PasswordReset {
         Proof {
             began_at: self.created_at,
             password: Some(PasswordSeen(self.password_set_at)),
+            own_event: None,
         }
     }
 }

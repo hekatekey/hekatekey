@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::session_ref;
-use hekatekey_identity::session::{NewSession, Session, SessionStore};
+use hekatekey_identity::session::{NewSession, Session, SessionStore, SignInsEnded};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -70,8 +70,9 @@ CREATE TABLE IF NOT EXISTS hekatekey_former_members (
     removed_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (org_id, user_id)
 );
--- `Session::proved_at`, when it is not when the session was created.
+-- What a session proves. One from before that proves it from its start.
 ALTER TABLE hekatekey_sessions ADD COLUMN IF NOT EXISTS proved_at TIMESTAMPTZ;
+ALTER TABLE hekatekey_sessions ADD COLUMN IF NOT EXISTS own_event_at TIMESTAMPTZ;
 -- What a first factor proved. Those waiting from before start again.
 DELETE FROM hekatekey_mfa_challenges;
 ALTER TABLE hekatekey_mfa_challenges ADD COLUMN IF NOT EXISTS began_at TIMESTAMPTZ NOT NULL;
@@ -83,40 +84,55 @@ ALTER TABLE hekatekey_password_resets ADD COLUMN IF NOT EXISTS email TEXT NOT NU
 ALTER TABLE hekatekey_password_resets ADD COLUMN IF NOT EXISTS password_set_at TIMESTAMPTZ;
 ";
 
+/// The next `sign_ins_since` of the row being updated: now, but never before
+/// the last one, whatever the clock says.
+pub(crate) const NEXT_EVENT: &str =
+    "GREATEST(clock_timestamp(), sign_ins_since + interval '1 microsecond')";
+
+/// `AccessState::account_sign_ins_since` of `$2`.
+pub(crate) const ACCOUNT_SIGN_INS_SINCE: &str =
+    "(SELECT sign_ins_since FROM hekatekey_users WHERE user_id = $2)";
+
 /// `AccessState::sign_ins_since` of `$2` in `$1`.
 pub(crate) const SIGN_INS_SINCE: &str = "GREATEST( \
-     (SELECT sign_ins_since FROM hekatekey_users WHERE user_id = $2), \
      (SELECT sign_ins_since FROM hekatekey_memberships WHERE org_id = $1 AND user_id = $2), \
      (SELECT removed_at FROM hekatekey_former_members WHERE org_id = $1 AND user_id = $2), \
      (SELECT sign_ins_since FROM hekatekey_organizations WHERE org_id = $1))";
 
 /// End the sign-ins in progress of an account, but for the session `keep`.
-/// Returns the first instant after that.
 pub(crate) async fn end_sign_ins(
     conn: &mut PgConnection,
     user_id: Uuid,
     keep: Option<Uuid>,
-) -> Result<DateTime<Utc>, sqlx::Error> {
+) -> Result<SignInsEnded, sqlx::Error> {
     // Before anything else of this event: a session that is being created
     // has read these rows, or waits for them.
-    let known: Option<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM hekatekey_users WHERE user_id = $1 FOR NO KEY UPDATE",
+    let known: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
+        "SELECT sign_ins_since FROM hekatekey_users WHERE user_id = $1 FOR NO KEY UPDATE",
     )
     .bind(user_id)
     .fetch_optional(&mut *conn)
     .await?;
-    if known.is_none() {
-        return Ok(Utc::now());
-    }
+    let Some(before) = known else {
+        return Ok(nothing_ended());
+    };
     let keep = still_proves(conn, user_id, keep).await?;
-    let ended_at = sqlx::query_scalar(
-        "UPDATE hekatekey_users SET sign_ins_since = clock_timestamp() WHERE user_id = $1 \
-         RETURNING sign_ins_since",
-    )
+    let at = sqlx::query_scalar(&format!(
+        "UPDATE hekatekey_users SET sign_ins_since = {NEXT_EVENT} WHERE user_id = $1 \
+         RETURNING sign_ins_since"
+    ))
     .bind(user_id)
     .fetch_one(&mut *conn)
     .await?;
-    proves_after(conn, keep, ended_at).await
+    goes_on(conn, keep, at).await?;
+    Ok(SignInsEnded { at, before })
+}
+
+fn nothing_ended() -> SignInsEnded {
+    SignInsEnded {
+        at: Utc::now(),
+        before: None,
+    }
 }
 
 /// `keep`, if it is an open session of `user_id` that no event ended as a
@@ -141,8 +157,10 @@ async fn still_proves(
         return Ok(None);
     };
     sqlx::query_scalar(&format!(
-        "SELECT session_id FROM hekatekey_sessions WHERE session_id = $3 \
-         AND COALESCE(COALESCE(proved_at, created_at) > {SIGN_INS_SINCE}, true)"
+        "SELECT session_id FROM hekatekey_sessions, \
+             LATERAL (SELECT GREATEST({ACCOUNT_SIGN_INS_SINCE}, {SIGN_INS_SINCE}) AS last) AS e \
+         WHERE session_id = $3 \
+         AND (last IS NULL OR COALESCE(proved_at, created_at) > last OR own_event_at >= last)"
     ))
     .bind(org_id)
     .bind(user_id)
@@ -151,21 +169,21 @@ async fn still_proves(
     .await
 }
 
-async fn proves_after(
+/// `session_id` outlives its own event.
+async fn goes_on(
     conn: &mut PgConnection,
     session_id: Option<Uuid>,
-    ended_at: DateTime<Utc>,
-) -> Result<DateTime<Utc>, sqlx::Error> {
-    let next = ended_at + Duration::microseconds(1);
+    at: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
     let Some(session_id) = session_id else {
-        return Ok(next);
+        return Ok(());
     };
-    sqlx::query("UPDATE hekatekey_sessions SET proved_at = $2 WHERE session_id = $1")
+    sqlx::query("UPDATE hekatekey_sessions SET own_event_at = $2 WHERE session_id = $1")
         .bind(session_id)
-        .bind(next)
+        .bind(at)
         .execute(conn)
         .await
-        .map(|_| next)
+        .map(|_| ())
 }
 
 /// [`end_sign_ins`] in one organization.
@@ -174,44 +192,60 @@ pub(crate) async fn end_member_sign_ins(
     org_id: Uuid,
     user_id: Uuid,
     keep: Option<Uuid>,
-) -> Result<DateTime<Utc>, sqlx::Error> {
-    sqlx::query(
-        "SELECT 1 FROM hekatekey_memberships WHERE org_id = $1 AND user_id = $2 \
+) -> Result<SignInsEnded, sqlx::Error> {
+    let known: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
+        "SELECT sign_ins_since FROM hekatekey_memberships WHERE org_id = $1 AND user_id = $2 \
          FOR NO KEY UPDATE",
-    )
-    .bind(org_id)
-    .bind(user_id)
-    .execute(&mut *conn)
-    .await?;
-    let keep = still_proves(conn, user_id, keep).await?;
-    let ended_at: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "UPDATE hekatekey_memberships SET sign_ins_since = clock_timestamp() \
-         WHERE org_id = $1 AND user_id = $2 RETURNING sign_ins_since",
     )
     .bind(org_id)
     .bind(user_id)
     .fetch_optional(&mut *conn)
     .await?;
-    match ended_at {
-        Some(ended_at) => proves_after(conn, keep, ended_at).await,
-        None => Ok(Utc::now()),
-    }
+    let Some(before) = known else {
+        return Ok(nothing_ended());
+    };
+    let keep = still_proves(conn, user_id, keep).await?;
+    let at = sqlx::query_scalar(&format!(
+        "UPDATE hekatekey_memberships SET sign_ins_since = {NEXT_EVENT} \
+         WHERE org_id = $1 AND user_id = $2 RETURNING sign_ins_since"
+    ))
+    .bind(org_id)
+    .bind(user_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    goes_on(conn, keep, at).await?;
+    Ok(SignInsEnded { at, before })
 }
 
-/// Remember that somebody was removed from an organization, part of removing
-/// them: what they proved before does not count when they are added again.
+/// Remember that somebody is removed from an organization, part of removing
+/// them and before the membership goes: what they proved until then does not
+/// count when they are added again.
 pub(crate) async fn end_former_member_sign_ins(
     conn: &mut PgConnection,
     org_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO hekatekey_former_members (org_id, user_id, removed_at) \
-         VALUES ($1, $2, clock_timestamp()) \
-         ON CONFLICT (org_id, user_id) DO UPDATE SET removed_at = EXCLUDED.removed_at",
+    let member: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
+        "SELECT sign_ins_since FROM hekatekey_memberships WHERE org_id = $1 AND user_id = $2 \
+         FOR UPDATE",
     )
     .bind(org_id)
     .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(last) = member else {
+        return Ok(());
+    };
+    sqlx::query(
+        "INSERT INTO hekatekey_former_members (org_id, user_id, removed_at) \
+         VALUES ($1, $2, GREATEST(clock_timestamp(), $3 + interval '1 microsecond')) \
+         ON CONFLICT (org_id, user_id) DO UPDATE SET removed_at = \
+             GREATEST(EXCLUDED.removed_at, \
+                      hekatekey_former_members.removed_at + interval '1 microsecond')",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .bind(last)
     .execute(conn)
     .await
     .map(|_| ())
@@ -245,7 +279,7 @@ impl SessionStore for PgSessionStore {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(db_err)?;
-        if access.is_blocked() || !new.proof.holds(&access, password_set_at) {
+        if access.is_blocked() || !new.proof.holds(&access, new.org_id, password_set_at) {
             return Ok(None);
         }
 
@@ -253,8 +287,8 @@ impl SessionStore for PgSessionStore {
         let row = sqlx::query(&format!(
             "INSERT INTO hekatekey_sessions \
                 (session_id, user_id, org_id, expires_at, ip_address, user_agent, \
-                 idle_expires_at, remember_me) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {SESSION_COLUMNS}"
+                 idle_expires_at, remember_me, proved_at, own_event_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING {SESSION_COLUMNS}"
         ))
         .bind(new.session_id)
         .bind(new.user_id)
@@ -264,6 +298,8 @@ impl SessionStore for PgSessionStore {
         .bind(new.user_agent)
         .bind(new.limits.idle.map(|idle| now + idle))
         .bind(new.limits.remember_me)
+        .bind(new.proof.proved_at(password_set_at))
+        .bind(new.proof.own_event.map(|own| own.at))
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
@@ -352,15 +388,15 @@ impl SessionStore for PgSessionStore {
         user_id: Uuid,
         org_id: Option<Uuid>,
         keep: Option<Uuid>,
-    ) -> Result<DateTime<Utc>, Error> {
+    ) -> Result<SignInsEnded, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let ended = match org_id {
             Some(org_id) => end_member_sign_ins(&mut tx, org_id, user_id, keep).await,
             None => end_sign_ins(&mut tx, user_id, keep).await,
         };
-        let next = ended.map_err(db_err)?;
+        let ended = ended.map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
-        Ok(next)
+        Ok(ended)
     }
 
     #[tracing::instrument(skip(self), fields(%user_id))]
