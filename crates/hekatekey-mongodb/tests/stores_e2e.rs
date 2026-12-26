@@ -1,0 +1,348 @@
+//! What the storage contract cannot see: races, interrupted deletions and the
+//! read concern of the reads that authorize.
+
+mod support;
+
+use chrono::{Duration, Utc};
+use futures_util::future::join_all;
+use hekatekey_identity::group::GroupStore;
+use hekatekey_identity::lockout::{FailedFactor, LockoutKey, LockoutPolicy, LockoutStore};
+use hekatekey_identity::org_store::OrganizationStore;
+use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_mongodb::bson::{doc, Document};
+use hekatekey_mongodb::store::*;
+use hekatekey_mongodb::{work, Db};
+use support::{migrated, TestDb};
+use uuid::Uuid;
+
+struct World {
+    test: TestDb,
+    orgs: MongoOrganizationStore,
+    groups: MongoGroupStore,
+    lockouts: MongoLockoutStore,
+}
+
+async fn world() -> Option<World> {
+    let test = migrated().await?;
+    let db = || test.db.clone();
+    Some(World {
+        orgs: MongoOrganizationStore::new(db()),
+        groups: MongoGroupStore::new(db()),
+        lockouts: MongoLockoutStore::new(db()),
+        test,
+    })
+}
+
+impl World {
+    async fn org(&self) -> Uuid {
+        let org = self.orgs.create_organization("Acme").await.expect("org");
+        org.org_id
+    }
+
+    async fn user(&self, email: Option<&str>) -> Uuid {
+        let id = Uuid::now_v7();
+        self.orgs.upsert_user(id, email, None).await.expect("user");
+        id
+    }
+
+    async fn join(&self, org_id: Uuid, user_id: Uuid) {
+        self.orgs
+            .add_member(org_id, user_id, Role::Member, MemberStatus::Active)
+            .await
+            .expect("member");
+    }
+}
+
+async fn count(db: &Db, collection: &str) -> u64 {
+    let documents = db.collection::<Document>(collection);
+    documents.count_documents(doc! {}).await.expect("count")
+}
+
+#[tokio::test]
+async fn group_memberships_end_with_the_membership() {
+    let Some(w) = world().await else { return };
+    let (org, ada) = (w.org().await, w.user(Some("ada@acme.test")).await);
+    w.join(org, ada).await;
+    let admins = w.groups.create_group(org, "Admins", None).await.unwrap();
+    let group = admins.group_id;
+    w.groups.add_group_member(org, group, ada).await.unwrap();
+
+    w.orgs.remove_member(org, ada).await.unwrap();
+    w.join(org, ada).await;
+    let groups = w.groups.list_groups_for_user(org, ada).await.unwrap();
+    assert!(groups.is_empty());
+    let members = w.groups.list_group_members(org, group).await.unwrap();
+    assert!(members.is_empty());
+    w.test.drop().await;
+}
+
+#[tokio::test]
+async fn one_of_several_accounts_gets_an_email() {
+    let Some(w) = world().await else { return };
+    let claims = (0..6).map(|_| {
+        w.orgs
+            .upsert_user(Uuid::now_v7(), Some("Ada@acme.test"), None)
+    });
+    let made: Vec<_> = join_all(claims).await.into_iter().flatten().collect();
+    assert_eq!(made.len(), 1);
+    let found = w.orgs.get_user_by_email("ada@ACME.test").await.unwrap();
+    assert_eq!(found.user_id, made[0].user_id);
+    assert_eq!(count(&w.test.db, "users").await, 1);
+
+    // The address follows the account, and is free after.
+    let id = found.user_id;
+    let other = Some("other@acme.test");
+    w.orgs.upsert_user(id, other, None).await.unwrap();
+    assert!(w.orgs.get_user_by_email("ada@acme.test").await.is_err());
+    w.user(Some("ada@acme.test")).await;
+    w.test.drop().await;
+}
+
+/// Each has one organization when it looks, and would have two after.
+#[tokio::test]
+async fn an_account_without_an_email_cannot_join_two_organizations_at_once() {
+    let Some(w) = world().await else { return };
+    let (first, second) = (w.org().await, w.org().await);
+    for _ in 0..5 {
+        let user = w.user(None).await;
+        let join = |org| {
+            w.orgs
+                .add_member(org, user, Role::Member, MemberStatus::Active)
+        };
+        let (a, b) = tokio::join!(join(first), join(second));
+        assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
+    }
+    w.test.drop().await;
+}
+
+/// Nor lose its email while it joins the second one.
+#[tokio::test]
+async fn an_email_is_not_removed_while_its_account_joins() {
+    let Some(w) = world().await else { return };
+    let (first, second) = (w.org().await, w.org().await);
+    for n in 0..5 {
+        let user = w.user(Some(&format!("u{n}@acme.test"))).await;
+        w.join(first, user).await;
+        let (joined, removed) = tokio::join!(
+            w.orgs
+                .add_member(second, user, Role::Member, MemberStatus::Active),
+            w.orgs.upsert_user(user, None, None),
+        );
+        assert!(joined.is_ok() != removed.is_ok(), "{joined:?} {removed:?}");
+    }
+    w.test.drop().await;
+}
+
+#[tokio::test]
+async fn deleting_a_group_deletes_those_below_it_also_one_being_added() {
+    let Some(w) = world().await else { return };
+    let (org, ada) = (w.org().await, w.user(Some("ada@acme.test")).await);
+    w.join(org, ada).await;
+    let create = |name: &'static str, parent| w.groups.create_group(org, name, parent);
+    let kept = create("Kept", None).await.unwrap().group_id;
+    for _ in 0..3 {
+        let top = create("Top", None).await.unwrap().group_id;
+        let below = create("Below", Some(top)).await.unwrap().group_id;
+        w.groups.add_group_member(org, below, ada).await.unwrap();
+        let (added, deleted) =
+            tokio::join!(create("Late", Some(below)), w.groups.delete_group(org, top));
+        deleted.unwrap();
+        // Added before, and deleted too, or refused.
+        assert!(added.is_ok() || added.is_err_and(|e| e.is_not_found()));
+        let left = w.groups.list_groups_for_org(org).await.unwrap();
+        assert_eq!(left.iter().map(|g| g.group_id).collect::<Vec<_>>(), [kept]);
+    }
+    assert_eq!(count(&w.test.db, "group_members").await, 0);
+    w.test.drop().await;
+}
+
+/// The first pass fails: what is left grants nothing, and the second pass
+/// deletes it.
+#[tokio::test]
+async fn an_interrupted_deletion_is_finished_later() {
+    let Some(w) = world().await else { return };
+    let org = w.org().await;
+    let (named, ada) = (w.user(None).await, w.user(Some("ada@acme.test")).await);
+    for user in [named, ada] {
+        w.join(org, user).await;
+    }
+    let group = w.groups.create_group(org, "Staff", None).await.unwrap();
+    let group = group.group_id;
+    w.groups.add_group_member(org, group, ada).await.unwrap();
+    let key = LockoutKey::organization(ada, org);
+    let (policy, now) = (LockoutPolicy::default(), Utc::now());
+    let failed = FailedFactor::Password;
+    w.lockouts
+        .record_failed_attempt(key, &policy, failed, now)
+        .await
+        .unwrap();
+
+    // Not retried by the driver: 8000 is no network error.
+    let fault = w
+        .test
+        .fail(1, doc! { "failCommands": ["find"], "errorCode": 8000 })
+        .await;
+    w.orgs.delete_organization(org).await.unwrap();
+    fault.clear().await;
+
+    let db = &w.test.db;
+    assert_eq!(count(db, "memberships").await, 2, "it was interrupted");
+    assert!(w.orgs.get_organization(org).await.is_err());
+    assert!(w.orgs.get_membership(org, ada).await.is_err());
+    assert!(w.orgs.list_members(org).await.unwrap().is_empty());
+    assert!(w.groups.get_group(org, group).await.is_err());
+    let left = w.groups.list_groups_for_org(org).await;
+    assert!(left.unwrap().is_empty());
+    let left = w.groups.list_groups_for_user(org, ada).await;
+    assert!(left.unwrap().is_empty());
+    let left = w.groups.list_group_members(org, group).await;
+    assert!(left.unwrap().is_empty());
+    assert!(w
+        .orgs
+        .list_organizations_for_user(ada)
+        .await
+        .unwrap()
+        .is_empty());
+    let again = w.orgs.create_organization_with_id(org, "Again").await;
+    assert!(again.is_err(), "its members would be the old ones");
+
+    assert_eq!(work::finish_due(db, Utc::now()).await.unwrap(), 0);
+    let later = Utc::now() + Duration::minutes(11);
+    assert_eq!(work::finish_due(db, later).await.unwrap(), 1);
+    for collection in ["memberships", "groups", "group_members", "login_lockouts"] {
+        assert_eq!(count(db, collection).await, 0, "{collection}");
+    }
+    assert!(w.orgs.get_user(named).await.is_err());
+    w.orgs.get_user(ada).await.unwrap();
+    // The account that went with it left work of its own.
+    let last = later + Duration::minutes(11);
+    assert_eq!(work::finish_due(db, last).await.unwrap(), 1);
+    w.orgs
+        .create_organization_with_id(org, "Again")
+        .await
+        .unwrap();
+    w.test.drop().await;
+}
+
+#[tokio::test]
+async fn reads_that_authorize_are_linearizable() {
+    let Some(w) = world().await else { return };
+    let (org, ada) = (w.org().await, w.user(Some("ada@acme.test")).await);
+    w.join(org, ada).await;
+    w.test.sent.lock().unwrap().clear();
+
+    w.orgs.get_organization(org).await.unwrap();
+    w.orgs.get_membership(org, ada).await.unwrap();
+    w.orgs.get_user(ada).await.unwrap();
+    w.orgs.get_user_by_email("ada@acme.test").await.unwrap();
+    let key = LockoutKey::deployment(ada);
+    w.lockouts.get_lockout_state(key).await.unwrap();
+    assert!(w.groups.get_group(org, ada).await.is_err());
+
+    let sent = w.test.sent.lock().unwrap().clone();
+    let mut reads = Vec::new();
+    for event in sent.iter().filter(|event| event.command_name == "find") {
+        let level = event.command.get_document("readConcern").unwrap();
+        let level = level.get_str("level").unwrap();
+        reads.push((event.command.get_str("find").unwrap(), level));
+    }
+    reads.sort_unstable();
+    drop_last_unique(&mut reads);
+    assert_eq!(reads.len(), 8, "{reads:?}");
+    assert!(
+        reads.iter().all(|(_, level)| *level == "linearizable"),
+        "{reads:?}"
+    );
+    w.test.drop().await;
+}
+
+/// They read many documents, so they end with the revision of the organization.
+#[tokio::test]
+async fn lists_that_authorize_confirm_that_nothing_changed() {
+    let Some(w) = world().await else { return };
+    let (org, ada) = (w.org().await, w.user(Some("ada@acme.test")).await);
+    w.join(org, ada).await;
+    let group = w.groups.create_group(org, "Staff", None).await.unwrap();
+    let group = group.group_id;
+    w.groups.add_group_member(org, group, ada).await.unwrap();
+
+    let confirmed = |list: &str| {
+        let mut sent = w.test.sent.lock().unwrap();
+        let last = sent.iter().rfind(|e| e.command_name == "find").unwrap();
+        let level = last.command.get_document("readConcern").unwrap();
+        assert_eq!(
+            last.command.get_str("find").unwrap(),
+            "organizations",
+            "{list}"
+        );
+        assert_eq!(level.get_str("level").unwrap(), "linearizable", "{list}");
+        sent.clear();
+    };
+    assert_eq!(w.orgs.list_members(org).await.unwrap().len(), 1);
+    confirmed("list_members");
+    assert_eq!(w.orgs.count_active_owners(org).await.unwrap(), 0);
+    confirmed("count_active_owners");
+    let found = w.groups.list_groups_for_org(org).await.unwrap();
+    assert_eq!(found.len(), 1);
+    confirmed("list_groups_for_org");
+    let found = w.groups.list_groups_for_user(org, ada).await.unwrap();
+    assert_eq!(found.len(), 1);
+    confirmed("list_groups_for_user");
+    let found = w.groups.list_group_members(org, group).await.unwrap();
+    assert_eq!(found, [ada]);
+    confirmed("list_group_members");
+    w.test.drop().await;
+}
+
+/// An instance looks for what to delete, and is slow to read it. By then the
+/// deletion is over and the id is that of a new organization.
+#[tokio::test]
+async fn a_late_deletion_spares_a_new_organization_with_the_same_id() {
+    let Some(w) = world().await else { return };
+    let ada = w.user(Some("ada@acme.test")).await;
+    let org = w.org().await;
+    w.orgs.delete_organization(org).await.unwrap();
+    let due = Utc::now() + Duration::minutes(11);
+    let app = format!("late-{org}");
+    let (late, sent) = w.test.instance_named(&app).await;
+    let fault = w
+        .test
+        .fail(
+            2,
+            doc! {
+                "failCommands": ["find"], "blockConnection": true,
+                "blockTimeMS": 1500, "appName": &app,
+            },
+        )
+        .await;
+
+    let slow = work::finish_due(&late, due);
+    let meanwhile = async {
+        let finds = || {
+            let sent = sent.lock().unwrap();
+            sent.iter().filter(|e| e.command_name == "find").count()
+        };
+        while finds() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(work::finish_due(&w.test.db, due).await.unwrap(), 1);
+        let again = w.orgs.create_organization_with_id(org, "Again").await;
+        again.unwrap();
+        w.join(org, ada).await;
+        w.groups.create_group(org, "Staff", None).await.unwrap();
+    };
+    let (finished, ()) = tokio::join!(slow, meanwhile);
+    fault.clear().await;
+
+    assert_eq!(finished.unwrap(), 0);
+    assert_eq!(w.orgs.list_members(org).await.unwrap().len(), 1);
+    assert_eq!(w.groups.list_groups_for_org(org).await.unwrap().len(), 1);
+    w.test.drop().await;
+}
+
+/// The search for the owner of an email, which decides nothing.
+fn drop_last_unique(reads: &mut Vec<(&str, &str)>) {
+    let before = reads.len();
+    reads.retain(|read| *read != ("unique", "majority"));
+    assert_eq!(before - reads.len(), 1, "{reads:?}");
+}
