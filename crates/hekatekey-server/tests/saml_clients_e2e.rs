@@ -14,7 +14,7 @@ use hekatekey_identity::saml::{
 use hekatekey_server::testing::oauth::{add_member, user_id};
 use hekatekey_server::testing::oidc::{Browser, PASSWORD};
 use hekatekey_server::testing::saml::{posted, signer, SamlRealm, Sp, CLIENTS, ENDPOINT};
-use hekatekey_server::testing::scim::send;
+use hekatekey_server::testing::scim::{provision, send};
 use serde_json::{json, Value};
 
 macro_rules! realm {
@@ -401,6 +401,33 @@ async fn name_ids_have_the_format_asked_for() {
     let (_, xml) = sp.authn(&realm.app, Utc::now(), kerberos);
     let page = browser.get(&sp.redirect(&realm.app, &xml, None)).await;
     assert_eq!(page.status, 400, "{}", page.body);
+    realm.finish().await;
+}
+
+#[tokio::test]
+async fn a_member_without_an_email_is_known_by_user_name() {
+    let realm = realm!("saml_no_email");
+    let sp = Sp::new("sp");
+    realm.client(sp.client(json!({}))).await;
+    provision(&realm.app, &realm.owner, "grace", None).await;
+    let browser = Browser::new(&realm.app);
+    let (id, xml) = sp.authn(&realm.app, Utc::now(), NAMEID_FORMAT_UNSPECIFIED);
+    let login = browser.open(&sp.redirect(&realm.app, &xml, None)).await;
+    let page = browser.login(&login.page(), "grace", PASSWORD).await.page();
+    assert_eq!(
+        realm.assertion(&page, &sp, Some(&id)).await.name_id,
+        "grace"
+    );
+
+    // There is no email to give, and nothing else is passed off as one.
+    let (_, xml) = sp.authn(&realm.app, Utc::now(), NAMEID_FORMAT_EMAIL);
+    let page = browser
+        .open(&sp.redirect(&realm.app, &xml, None))
+        .await
+        .page();
+    let answer = posted(&page, "SAMLResponse");
+    assert!(answer.contains("status:InvalidNameIDPolicy"), "{answer}");
+    assert!(!answer.contains("Assertion"), "{answer}");
     realm.finish().await;
 }
 

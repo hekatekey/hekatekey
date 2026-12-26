@@ -107,7 +107,7 @@ the metadata's `end_session_endpoint` (`/oauth/logout`) with:
 | `client_id` | Your client id — required to be sent back when you send no `id_token_hint`; must be the hint's audience when both are sent. |
 | `post_logout_redirect_uri` | One of your registered `post_logout_redirect_uris`, exactly. |
 | `state` | Returned unchanged on the redirect back. |
-| `logout_hint` | The account's email, as a hint. |
+| `logout_hint` | The account's email or, for a client of one organization, user name, as a hint. |
 | `ui_locales` | The page language. |
 
 The user is asked to confirm (an operator may let a valid `id_token_hint`
@@ -235,7 +235,9 @@ policy: a third party must never see the user's password.
    hosted login page.
 2. The application reads the interaction with `GET /interaction/{id}`
    (the current step, what it needs, and a CSRF token) and posts each step
-   as JSON: `POST /interaction/{id}/login` `{email, password, csrf}`,
+   as JSON: `POST /interaction/{id}/login` `{email, password, csrf}` (`email`
+   carries the user name too, when the state's `signInWith` is `username` or
+   `username_or_email`),
    `/mfa` `{code, csrf}`, `/organization` `{organizationId, csrf}`,
    `/consent` `{decision: "approve" | "deny", csrf}`. Each answer is the
    new state; a refused step says why.

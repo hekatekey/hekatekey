@@ -15,6 +15,7 @@ use hekatekey_identity::signing_key::{
 };
 use hekatekey_server::testing::oauth::{add_member, call};
 use hekatekey_server::testing::oidc::{signup, Browser, Page, User};
+use hekatekey_server::testing::scim::provision;
 use hekatekey_server::testing::{isolated_pool, spawn, App};
 use serde_json::{json, Value};
 
@@ -428,6 +429,18 @@ async fn a_sign_in_provisions_links_and_syncs_groups() {
         let me = browser.get("/auth/me").await.json();
         assert_eq!(me["user"]["displayName"], name);
     }
+
+    // An email that is another member's user name makes no second person.
+    provision(
+        &corp.app,
+        &corp.owner,
+        "taken@acme.test",
+        Some("other@acme.test"),
+    )
+    .await;
+    let (browser, page) = corp.sign_in(&Says::email("taken@acme.test")).await;
+    assert_eq!(page.status, 409, "{}", page.body);
+    assert_eq!(browser.get("/auth/me").await.status, 401);
 
     // A member who existed before is linked, with provisioning off too.
     add_member(&corp.app, &corp.owner.api, "bob@acme.test", "member").await;

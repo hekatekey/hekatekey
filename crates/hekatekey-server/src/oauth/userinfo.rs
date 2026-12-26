@@ -347,10 +347,10 @@ async fn respond(
         .and_then(|context| context.claims.as_ref())
         .and_then(|value| ClaimsRequest::from_value(value).ok())
         .unwrap_or_default();
-    let profile = match state.provider.oidc.user_profile(user_id).await {
+    let profile = match super::profile::member_profile(state, claims.org_id, user_id).await {
         Ok(Some(profile)) => profile,
         Ok(None) => return invalid_token(),
-        Err(e) => return crate::internal_error("loading the profile", e).into_response(),
+        Err(e) => return e.into_response(),
     };
     body.insert("sub".into(), json!(subjects.subject_for(&client, user_id)));
     let userinfo = (!requested.userinfo.is_empty()).then_some(&requested.userinfo);

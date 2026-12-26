@@ -1812,6 +1812,7 @@ async fn scim_provisioning_changes_become_security_events() {
             CAEP_CREDENTIAL_CHANGE,
             CAEP_SESSION_REVOKED,
             RISC_IDENTIFIER_CHANGED,
+            CAEP_SESSION_REVOKED,
             RISC_ACCOUNT_PURGED,
         ],
         "{events:?}"
@@ -1829,7 +1830,7 @@ async fn scim_provisioning_changes_become_security_events() {
     assert_eq!(changed.1["new-value"], "barbara@example.com");
     // The account was deleted with its last membership: the purge still
     // names it.
-    assert_eq!(events[7].2["sub_id"]["iss"], ISSUER);
+    assert_eq!(events[8].2["sub_id"]["iss"], ISSUER);
     db.cleanup().await;
 }
 
@@ -1980,6 +1981,72 @@ async fn agents_are_announced_when_their_sponsor_stops_and_returns() {
         about_agents(drain(app, &rx, &stream).await),
         expected(&[CAEP_SESSION_REVOKED, RISC_ACCOUNT_PURGED])
     );
+    db.cleanup().await;
+}
+
+/// An account without an email goes with its only membership, however that
+/// ends; receivers hear of the account, its sessions and its agents.
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_member_whose_account_goes_too_is_announced() {
+    use testing::oauth::{create_agent, DpopKey};
+    let Some((scim, db)) = testing::scim::setup_with("ssf_removed", settings(json!({}))).await
+    else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = &scim.app;
+    let (rx, _) = receiver(app, &scim.owner).await;
+    let stream = create_stream(app, &rx, json!({"events_requested": EMITTED_EVENT_TYPES})).await
+        ["stream_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for way in ["remove", "admin", "leave"] {
+        let email = format!("{way}@example.com");
+        let user = json!({
+            "userName": way, "password": PASSWORD, "emails": [{ "value": email }]
+        });
+        let user = scim.create_user(user).await;
+        let id = user["id"].as_str().unwrap().to_string();
+        let member = login(app, &email).await;
+        let sponsored = json!({ "sponsorUserId": id });
+        let agent = create_agent(app, &scim.owner, &DpopKey::generate(), sponsored).await;
+        // Signed in, and then left without the email.
+        let removed = json!([{ "op": "remove", "path": "emails" }]);
+        let removed = scim.patch(&format!("/Users/{id}"), removed).await;
+        assert_eq!(removed.status, 200, "{}", removed.text);
+        drain(app, &rx, &stream).await;
+
+        let request = match way {
+            "remove" => scim
+                .owner
+                .delete(app.url(&format!("/organizations/current/members/{id}"))),
+            "admin" => scim
+                .owner
+                .delete(app.url(&format!("/admin/organizations/{}/users/{id}", scim.org))),
+            _ => member.post(app.url("/organizations/current/leave")),
+        };
+        let (status, _, body) = call(request).await;
+        assert_eq!(status, 204, "{way}: {body}");
+        let found = app.state.storage().orgs.get_user(id.parse().unwrap()).await;
+        assert!(found.is_err(), "{way}: the account is gone");
+        let events = drain(app, &rx, &stream).await;
+        let said: Vec<(&str, &str)> = events
+            .iter()
+            .map(|(kind, _, claims)| (kind.as_str(), claims["sub_id"]["sub"].as_str().unwrap()))
+            .collect();
+        let agent = agent["agentId"].as_str().unwrap();
+        assert_eq!(
+            said,
+            [
+                (CAEP_SESSION_REVOKED, id.as_str()),
+                (RISC_ACCOUNT_PURGED, id.as_str()),
+                (CAEP_SESSION_REVOKED, agent),
+                (RISC_ACCOUNT_PURGED, agent),
+            ],
+            "{way}"
+        );
+    }
     db.cleanup().await;
 }
 

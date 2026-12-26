@@ -18,8 +18,6 @@
 //! - **Attributes.** Keycloak's free-form `attributes` of users and groups.
 //! - **Client extras.** The parts of a Keycloak client representation
 //!   client metadata has no field for.
-//! - **Imported users.** What a re-run of an import needs to find an
-//!   account again (username, Keycloak id, the password hash it wrote).
 //!
 //! Every row is scoped to one organization and goes with it, with its
 //! client, with the group or with the membership it hangs on.
@@ -266,22 +264,6 @@ pub async fn keycloak_client_id<'e>(
     )
     .bind(org_id)
     .bind(client_id)
-    .fetch_optional(executor)
-    .await
-    .map_err(db_err)
-}
-
-/// The Keycloak username an import gave `user_id` in organization `org_id`.
-pub async fn username<'e>(
-    executor: impl PgExecutor<'e>,
-    org_id: Uuid,
-    user_id: Uuid,
-) -> Result<Option<String>, Error> {
-    sqlx::query_scalar(
-        "SELECT username FROM hekatekey_keycloak_users WHERE org_id = $1 AND user_id = $2",
-    )
-    .bind(org_id)
-    .bind(user_id)
     .fetch_optional(executor)
     .await
     .map_err(db_err)

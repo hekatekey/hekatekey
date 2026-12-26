@@ -825,8 +825,11 @@ pub(crate) async fn operator_password_grant(
         auth.metrics.record_auth_failure("rate_limited");
         return Ok(refused);
     }
-    let email = username.trim().to_ascii_lowercase();
-    let Some(user) = login_hardening::check_password(auth, &email, password, client)
+    // Operators are the deployment's, not an organization's: only an email.
+    let known = crate::auth::sign_in_name::resolve(auth, None, username)
+        .await
+        .map_err(TokenRouteError::Api)?;
+    let Some(user) = login_hardening::check_password(auth, known, password, client)
         .await
         .map_err(TokenRouteError::Api)?
     else {

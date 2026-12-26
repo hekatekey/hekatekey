@@ -270,6 +270,7 @@ event, shared by every SET (on every stream) about it.
 
 - `iss_sub` (default): `{"format": "iss_sub", "iss": "<issuer>", "sub": "<user id>"}`.
 - `email`: `{"format": "email", "email": "<address at the time of the event>"}`.
+  An account without an email is named as `iss_sub`.
 - `complex`: `{"format": "complex", "user": <iss_sub>, "session": {"format": "opaque", "id": "<session ref>"}, "tenant": {"format": "opaque", "id": "<organization id>"}}`
   — `session` when the event is about one session (it is the session's
   public reference, the same one the session admin API shows — never the

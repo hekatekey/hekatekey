@@ -303,10 +303,11 @@ pub async fn register_passkey_start(
         .await
         .map_err(|e| internal_error("creating a WebAuthn registration challenge", e))?;
 
+    let label = super::sign_in_name::label(&state, user.org_id, &account).await?;
     let options = build_registration_options(
         &rp,
         user.user_id,
-        &account.email,
+        &label,
         account.display_name.as_deref(),
         &stored.challenge,
         &existing,

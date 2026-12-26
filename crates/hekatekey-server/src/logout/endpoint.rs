@@ -68,6 +68,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::sign_in_name;
 use crate::auth::token_routes::{token_config, TokenConfig};
 use crate::auth::{clear_session_cookie, cookie_value, HekatekeyState};
 use crate::oauth::interaction::{self, random_token, sha256_hex, BrowserSession, BROWSER_COOKIE};
@@ -371,11 +372,10 @@ async fn hint_names_session(
     }
     match &request.logout_hint {
         None => true,
-        Some(hint) => state
-            .orgs
-            .get_user(session.user_id)
+        // Who the hint signs in as, in the session's organization.
+        Some(hint) => sign_in_name::member_id(state, session.org_id, hint)
             .await
-            .is_ok_and(|user| user.email.eq_ignore_ascii_case(hint)),
+            .is_ok_and(|member| member == Some(session.user_id)),
     }
 }
 
@@ -447,12 +447,12 @@ async fn present(
         return crate::internal_error("storing a logout request", e).into_response();
     }
     let org = Some(session.org_id);
-    let email = state
-        .orgs
-        .get_user(session.user_id)
-        .await
-        .map(|user| user.email)
-        .unwrap_or_default();
+    let user = match state.orgs.get_user(session.user_id).await {
+        Ok(user) => crate::oauth::pages::user_context(state, session.org_id, &user)
+            .await
+            .ok(),
+        Err(_) => None,
+    };
     let base = render::base_path(state).await;
     let problem = problem_text(state, org, locale, request.problem.as_deref()).await;
     let response = render::render_page(
@@ -464,7 +464,7 @@ async fn present(
             "interaction": id.to_string(),
             "csrf": request.csrf,
             "client": client.as_ref().map(|c| crate::oauth::pages::client_context(c, locale)),
-            "user": { "email": email },
+            "user": user,
             "problem": problem,
             "urls": { "action": format!("{base}/oauth/logout/confirm") },
         }),

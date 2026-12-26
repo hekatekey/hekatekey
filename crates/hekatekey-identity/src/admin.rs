@@ -297,6 +297,9 @@ impl AccessState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberRecord {
     pub user: User,
+    /// The member's user name in this organization: the one it was given,
+    /// else the account email. `None` for a member with neither.
+    pub user_name: Option<String>,
     pub membership: Membership,
     /// Set while the membership is suspended.
     pub suspended_at: Option<DateTime<Utc>>,
@@ -650,10 +653,11 @@ mod tests {
         let record = |role, status, suspended_at, disabled_at| MemberRecord {
             user: User {
                 user_id: Uuid::nil(),
-                email: "a@example.com".into(),
+                email: Some("a@example.com".into()),
                 display_name: None,
                 created_at: now,
             },
+            user_name: None,
             membership: Membership {
                 org_id: Uuid::nil(),
                 user_id: Uuid::nil(),

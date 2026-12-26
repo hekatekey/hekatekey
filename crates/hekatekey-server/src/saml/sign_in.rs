@@ -36,6 +36,7 @@ use uuid::Uuid;
 use super::audit_saml;
 use super::sp_routes::random_nonce;
 use crate::auth::login_hardening::ClientContext;
+use crate::auth::sign_in_name;
 use crate::oauth::authorize::{
     self, AuthorizationRequest, Flow, Prompt, Rejection, RequestedOrganization, ResponseMode,
 };
@@ -294,22 +295,6 @@ async fn check_first_answer(
     }
 }
 
-/// The name Keycloak knows the user by: the one an import brought, else the
-/// email.
-async fn username(
-    state: &HekatekeyState,
-    org_id: Uuid,
-    user_id: Uuid,
-) -> Result<Option<String>, ApiError> {
-    match &state.storage.keycloak {
-        Some(keycloak) => keycloak
-            .username(org_id, user_id)
-            .await
-            .map_err(|e| internal_error("loading the user's name", e)),
-        None => Ok(None),
-    }
-}
-
 /// The user's `NameID` in the format of the answer; `None` when there is no
 /// value of that format.
 async fn name_id(
@@ -318,9 +303,8 @@ async fn name_id(
     format: &str,
     user: &User,
 ) -> Result<Option<String>, ApiError> {
-    let email = Some(user.email.clone()).filter(|email| !email.is_empty());
     match format {
-        NAMEID_FORMAT_EMAIL => Ok(email),
+        NAMEID_FORMAT_EMAIL => Ok(user.email.clone()),
         NAMEID_FORMAT_TRANSIENT => Ok(Some(name_id::generated())),
         NAMEID_FORMAT_PERSISTENT => state
             .saml
@@ -334,7 +318,9 @@ async fn name_id(
             .await
             .map(Some)
             .map_err(|e| internal_error("loading the user's persistent NameID", e)),
-        _ => Ok(username(state, sp.org_id, user.user_id).await?.or(email)),
+        _ => Ok(sign_in_name::user_name(state, sp.org_id, user.user_id)
+            .await?
+            .or_else(|| user.email.clone())),
     }
 }
 
@@ -441,7 +427,7 @@ async fn assertion(
                 .into_iter()
                 .map(|group| group.name)
                 .collect::<Vec<String>>();
-            params.email = Some(&user.email);
+            params.email = user.email.as_deref();
             params.given_name = profile.given_name.as_deref();
             params.surname = profile.family_name.as_deref();
             params.display_name = profile.name.as_deref().or(user.display_name.as_deref());

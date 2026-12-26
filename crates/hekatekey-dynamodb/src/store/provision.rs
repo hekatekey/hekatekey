@@ -7,8 +7,8 @@ use hekatekey_identity::storage::{NewAccount, Provisioner};
 use uuid::Uuid;
 
 use super::credential::credential_item;
-use super::org::{accounts_key, create_member, create_org, create_user, NewUser};
-use super::{invitation, org_key, user_key};
+use super::org::{accounts_key, check_join, create_member, create_org, create_user, NewUser};
+use super::{invitation, org_key};
 use crate::table::Table;
 use crate::tx::{Expr, Tx};
 
@@ -23,7 +23,14 @@ async fn create_account(
     account: &NewAccount<'_>,
 ) -> Result<NewUser, Error> {
     let user_id = Uuid::now_v7();
-    let new = create_user(table, tx, user_id, account.email, account.display_name).await?;
+    let new = create_user(
+        table,
+        tx,
+        user_id,
+        Some(account.email),
+        account.display_name,
+    )
+    .await?;
     tx.put(table, credential_item(user_id, account.password_hash), None);
     Ok(new)
 }
@@ -68,7 +75,7 @@ impl Provisioner for DynamoProvisioner {
         )?;
         match table.commit(tx).await {
             Ok(()) => Ok((new.user, organization, membership)),
-            Err(e) if e.failed_at(new.claim) => Err(email_taken()),
+            Err(e) if new.email_taken(&e) => Err(email_taken()),
             Err(e) => Err(e.unexpected("the organization id is taken")),
         }
     }
@@ -99,7 +106,7 @@ impl Provisioner for DynamoProvisioner {
         match table.commit(tx).await {
             Ok(()) => Ok((new.user, membership)),
             Err(e) if e.failed_at(accepted) || e.failed_at(org) => Err(no_longer_valid()),
-            Err(e) if e.failed_at(new.claim) => Err(email_taken()),
+            Err(e) if new.email_taken(&e) => Err(email_taken()),
             Err(e) => Err(e.unexpected("redeem invitation")),
         }
     }
@@ -113,7 +120,7 @@ impl Provisioner for DynamoProvisioner {
         let mut tx = Tx::new();
         let accepted = accept(table, &mut tx, invitation);
         let org = tx.check(table, org_key(invitation.org_id), Expr::live());
-        tx.check(table, user_key(user_id), Expr::exists());
+        check_join(table, &mut tx, invitation.org_id, user_id).await?;
         let (membership, member) = create_member(
             table,
             &mut tx,

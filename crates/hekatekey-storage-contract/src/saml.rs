@@ -187,7 +187,7 @@ async fn org(stores: &Stores, name: &str) -> Uuid {
 async fn member(stores: &Stores, org_id: Uuid, email: &str) -> Uuid {
     let user = stores
         .orgs
-        .upsert_user(Uuid::now_v7(), email, None)
+        .upsert_user(Uuid::now_v7(), Some(email), None)
         .await
         .unwrap();
     stores

@@ -11,6 +11,8 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
+use crate::member_names;
+
 pub const MIGRATIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS hekatekey_organizations (
     org_id      UUID        PRIMARY KEY,
@@ -1055,7 +1057,12 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: crate::keycloak_service_account_store::MIGRATIONS,
     },
     Migration {
-        version: "0018_saml_clients",
+        version: member_names::VERSION,
+        description: "Accounts without an email, and one table for members' user names",
+        sql: member_names::MIGRATIONS,
+    },
+    Migration {
+        version: "0019_saml_clients",
         description: "Keycloak's SAML clients: settings, roles, sessions and a realm's own key",
         sql: crate::saml_store::CLIENT_MIGRATIONS,
     },
@@ -1157,6 +1164,11 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
                 continue;
             }
             sqlx::query(statement).execute(&mut *conn).await?;
+        }
+        if migration.version == member_names::VERSION {
+            for note in member_names::move_imported_names(&mut *conn).await? {
+                tracing::warn!("{note}");
+            }
         }
 
         sqlx::query(

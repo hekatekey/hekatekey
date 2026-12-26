@@ -30,6 +30,7 @@ use zeroize::Zeroizing;
 use super::{resolve_org_id, BROKER_FETCH_LIMITS};
 use crate::auth::federated::{self, FederatedFlow, AMR_FEDERATED};
 use crate::auth::login_hardening::{self, ClientContext};
+use crate::auth::sign_in_name;
 use crate::oauth::authorize;
 use crate::oauth::interaction::{self, Authenticated};
 use crate::{internal_error, ApiError, ErrorResponse, HekatekeyState};
@@ -544,10 +545,24 @@ pub async fn broker_callback(
             // The account's email stays unverified: only this organization's
             // identity provider vouches for it, and every client would see it.
 
+            if sign_in_name::taken_by_a_member(&state, org_id, &email).await? {
+                record_failure(
+                    &state,
+                    &client_ctx,
+                    org_id,
+                    &provider,
+                    "email_is_a_user_name",
+                )
+                .await;
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "this email is another member's user name in this organization",
+                ));
+            }
             let new_user_id = Uuid::now_v7();
             state
                 .orgs
-                .upsert_user(new_user_id, &email, display_name.as_deref())
+                .upsert_user(new_user_id, Some(&email), display_name.as_deref())
                 .await
                 .map_err(|e| internal_error("JIT-provisioning user", e))?;
             state

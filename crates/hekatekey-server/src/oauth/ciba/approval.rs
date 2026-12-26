@@ -26,12 +26,12 @@ pub(super) async fn sign_in_for(
         Ok(settings) => settings,
         Err(e) => return e.into_response(),
     };
-    let email = state
-        .orgs
-        .get_user(request.user_id)
-        .await
-        .ok()
-        .map(|user| user.email);
+    let login_hint = match state.orgs.get_user(request.user_id).await {
+        Ok(user) => crate::auth::sign_in_name::of_user(state, Some(request.org_id), &user)
+            .await
+            .unwrap_or_default(),
+        Err(_) => None,
+    };
     let (secret, cookie) = interaction::browser_binding(headers, settings.auth.secure_cookies);
     let authorization = AuthorizationRequest {
         client_id: request.client_id.clone(),
@@ -47,7 +47,7 @@ pub(super) async fn sign_in_for(
         prompt: Prompt::default(),
         max_age: None,
         id_token_hint_sub: Some(request.user_id.to_string()),
-        login_hint: email,
+        login_hint,
         ui_locales: Vec::new(),
         claims_locales: Vec::new(),
         acr_values: request.parameters.acr_values.clone(),
@@ -204,7 +204,12 @@ pub(super) async fn render_approval(
         Some(agent_id) => state.agents.get_agent(request.org_id, agent_id).await.ok(),
         None => None,
     };
-    let user = state.orgs.get_user(request.user_id).await.ok();
+    let user = match state.orgs.get_user(request.user_id).await {
+        Ok(user) => super::super::pages::user_context(state, request.org_id, &user)
+            .await
+            .ok(),
+        Err(_) => None,
+    };
     let organization = state.orgs.get_organization(request.org_id).await.ok();
     let global = render::theme_for(state, None).await;
     let own = render::theme_for(state, Some(request.org_id)).await;
@@ -234,7 +239,7 @@ pub(super) async fn render_approval(
             "binding_message": request.parameters.binding_message,
             "scopes": authorize::scope_descriptions(&request.parameters.scopes, &strings),
             "authorization_details": details,
-            "user": { "email": user.as_ref().map(|u| u.email.clone()) },
+            "user": user,
             "organization": { "name": organization.map(|o| o.name) },
             "expires_at": request.expires_at.format("%Y-%m-%d %H:%M UTC").to_string(),
             "form": { "error": null },

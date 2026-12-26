@@ -202,6 +202,7 @@ pub(crate) async fn insert_active_membership(
             "SuperAdmin cannot be persisted as an organization member",
         ));
     }
+    crate::member_names::check_join(tx, org_id, user_id).await?;
     let row = sqlx::query(
         "INSERT INTO hekatekey_memberships (org_id, user_id, role, status, joined_at) \
          VALUES ($1, $2, $3, 'active', now()) \

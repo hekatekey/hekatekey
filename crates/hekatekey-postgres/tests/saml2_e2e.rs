@@ -388,7 +388,7 @@ async fn saml2_sp_initiated_login_acs_session_and_replay_rejection() {
     let user = orgs
         .upsert_user(
             Uuid::now_v7(),
-            validated.email.as_deref().unwrap(),
+            Some(validated.email.as_deref().unwrap()),
             validated.display_name.as_deref(),
         )
         .await
