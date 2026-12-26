@@ -10,7 +10,7 @@ use hekatekey_identity::saml::keys::{
     activation_step, retirement_step, KeyStep, NewSamlSigningKey, RealmSamlKey, SamlSigningKey,
 };
 use hekatekey_identity::saml::models::{
-    NewSamlIdentityProvider, NewSamlServiceProvider, SamlAuthRequestRecord, SamlClientSettings,
+    MetadataUpdate, NewSamlIdentityProvider, NewSamlServiceProvider, SamlAuthRequestRecord,
     SamlIdentityProvider, SamlServiceProvider, UpdateSamlIdentityProvider,
     UpdateSamlServiceProvider,
 };
@@ -20,9 +20,11 @@ use hekatekey_identity::saml::store::{
     SamlRequestStore, SamlServiceProviderStore, SamlSessionStore, SamlSigningKeyStore,
 };
 use hekatekey_identity::signing_key::{SealedPrivateKey, SigningKeyState};
-use sqlx::{PgExecutor, PgPool, Postgres, Row, Transaction};
+use serde::Serialize;
+use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use crate::broker_store::check_alias;
 use crate::keycloak_store::lock_client_names;
 
 /// SAML 2.0 schema migrations. Run idempotently by `schema::migrate`.
@@ -123,6 +125,88 @@ ALTER TABLE hekatekey_saml_identity_providers ALTER COLUMN x509_certs_pem SET NO
 
 ALTER TABLE hekatekey_saml_identity_providers DROP COLUMN x509_cert_pem;
 "#;
+
+/// What an administrator decides about a SAML identity provider, where its
+/// metadata comes from, and the application's request a sign-in is for.
+pub const PROVIDER_MIGRATIONS: &str = r#"
+ALTER TABLE hekatekey_saml_identity_providers
+    ADD COLUMN IF NOT EXISTS settings JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+ALTER TABLE hekatekey_saml_identity_providers
+    ADD COLUMN IF NOT EXISTS metadata_valid_until TIMESTAMPTZ;
+
+ALTER TABLE hekatekey_saml_identity_providers
+    ADD COLUMN IF NOT EXISTS metadata_refresh_at TIMESTAMPTZ;
+
+ALTER TABLE hekatekey_saml_identity_providers
+    ADD COLUMN IF NOT EXISTS metadata_signed BOOLEAN NOT NULL DEFAULT false;
+
+ALTER TABLE hekatekey_saml_auth_requests
+    ADD COLUMN IF NOT EXISTS interaction_id UUID;
+
+ALTER TABLE hekatekey_saml_auth_requests
+    ADD COLUMN IF NOT EXISTS authenticated_since TIMESTAMPTZ;
+
+-- Accounts linked to a SAML provider's subjects, gone with the provider.
+CREATE TABLE IF NOT EXISTS hekatekey_saml_federated_identities (
+    id                UUID        PRIMARY KEY,
+    account_id        UUID        NOT NULL REFERENCES hekatekey_users (user_id) ON DELETE CASCADE,
+    org_id            UUID        NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
+    provider_id       UUID        NOT NULL REFERENCES hekatekey_saml_identity_providers (id) ON DELETE CASCADE,
+    external_subject  TEXT        NOT NULL,
+    external_email    TEXT,
+    linked_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (provider_id, external_subject)
+);
+
+CREATE INDEX IF NOT EXISTS hekatekey_saml_federated_identities_account_idx
+    ON hekatekey_saml_federated_identities (org_id, account_id);
+"#;
+
+pub(crate) const PROVIDER_VERSION: &str = "0025_saml_providers";
+
+/// Organizations with links under a name that is both a SAML provider's
+/// entity id and a trusted JWT grant issuer: whose links they are, nothing
+/// tells.
+pub async fn ambiguous_links(conn: &mut PgConnection) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.org_id, p.entity_id FROM hekatekey_saml_identity_providers p \
+           JOIN hekatekey_settings s ON s.org_id = p.org_id \
+          WHERE s.document -> 'jwtBearerIssuers' \
+                @> jsonb_build_array(jsonb_build_object('issuer', p.entity_id)) \
+            AND EXISTS (SELECT 1 FROM hekatekey_federated_identities f \
+                         WHERE f.org_id = p.org_id AND f.issuer = p.entity_id) \
+          ORDER BY p.org_id, p.entity_id",
+    )
+    .fetch_all(conn)
+    .await
+}
+
+/// The rest of [`PROVIDER_VERSION`], the first time only: the links of SAML
+/// providers were among those of the JWT grant issuers, under the entity id,
+/// and leave them. A platform operator's is dropped.
+pub(crate) async fn separate_links(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO hekatekey_saml_federated_identities \
+             (id, account_id, org_id, provider_id, external_subject, linked_at) \
+         SELECT gen_random_uuid(), f.user_id, f.org_id, p.id, f.subject, f.created_at \
+           FROM hekatekey_federated_identities f \
+           JOIN hekatekey_saml_identity_providers p \
+             ON p.org_id = f.org_id AND p.entity_id = f.issuer \
+          WHERE NOT EXISTS \
+                (SELECT 1 FROM hekatekey_platform_admins a WHERE a.user_id = f.user_id)",
+    )
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM hekatekey_federated_identities f \
+          USING hekatekey_saml_identity_providers p \
+          WHERE p.org_id = f.org_id AND p.entity_id = f.issuer",
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
 
 /// What Keycloak's SAML clients need beyond a URL and a certificate.
 pub const CLIENT_MIGRATIONS: &str = r#"
@@ -237,6 +321,10 @@ fn idp_from_row(row: &sqlx::postgres::PgRow) -> Result<SamlIdentityProvider, Err
         want_assertions_signed: row.try_get("want_assertions_signed").map_err(db_err)?,
         enabled: row.try_get("enabled").map_err(db_err)?,
         jit_provisioning: row.try_get("jit_provisioning").map_err(db_err)?,
+        settings: serde_json::from_value(row.try_get("settings").map_err(db_err)?)
+            .map_err(|e| Error::Database(format!("SAML provider settings: {e}")))?,
+        metadata_valid_until: row.try_get("metadata_valid_until").map_err(db_err)?,
+        metadata_signed: row.try_get("metadata_signed").map_err(db_err)?,
         created_at: row.try_get("created_at").map_err(db_err)?,
         updated_at: row.try_get("updated_at").map_err(db_err)?,
     })
@@ -261,9 +349,8 @@ fn sp_from_row(row: &sqlx::postgres::PgRow) -> Result<SamlServiceProvider, Error
     })
 }
 
-fn settings_json(settings: &SamlClientSettings) -> Result<serde_json::Value, Error> {
-    serde_json::to_value(settings)
-        .map_err(|e| Error::Internal(format!("SAML client settings: {e}")))
+fn settings_json(settings: &impl Serialize) -> Result<serde_json::Value, Error> {
+    serde_json::to_value(settings).map_err(|e| Error::Internal(format!("SAML settings: {e}")))
 }
 
 fn participant_from_row(row: &sqlx::postgres::PgRow) -> Result<SamlParticipant, Error> {
@@ -289,6 +376,8 @@ fn req_from_row(row: &sqlx::postgres::PgRow) -> Result<SamlAuthRequestRecord, Er
         org_id: row.try_get("org_id").map_err(db_err)?,
         provider_id: row.try_get("provider_id").map_err(db_err)?,
         relay_state: row.try_get("relay_state").map_err(db_err)?,
+        interaction_id: row.try_get("interaction_id").map_err(db_err)?,
+        authenticated_since: row.try_get("authenticated_since").map_err(db_err)?,
         created_at: row.try_get("created_at").map_err(db_err)?,
         expires_at: row.try_get("expires_at").map_err(db_err)?,
         consumed_at: row.try_get("consumed_at").map_err(db_err)?,
@@ -303,12 +392,15 @@ impl SamlProviderStore for PgSamlStore {
     ) -> Result<SamlIdentityProvider, Error> {
         let id = Uuid::now_v7();
         let now = Utc::now();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        check_alias(&mut tx, input.org_id, &input.alias).await?;
         let row = sqlx::query(
             "INSERT INTO hekatekey_saml_identity_providers \
                 (id, org_id, alias, display_name, entity_id, sso_url, x509_certs_pem, \
                  name_id_format, want_assertions_signed, enabled, jit_provisioning, \
-                 created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12) \
+                 created_at, updated_at, settings, metadata_valid_until, metadata_refresh_at, \
+                 metadata_signed) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13, $14, $15, $16) \
              RETURNING *",
         )
         .bind(id)
@@ -323,9 +415,14 @@ impl SamlProviderStore for PgSamlStore {
         .bind(input.enabled)
         .bind(input.jit_provisioning)
         .bind(now)
-        .fetch_one(&self.pool)
+        .bind(settings_json(&input.settings)?)
+        .bind(input.metadata_valid_until)
+        .bind(input.metadata_refresh_at)
+        .bind(input.metadata_signed)
+        .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         idp_from_row(&row)
     }
 
@@ -351,7 +448,7 @@ impl SamlProviderStore for PgSamlStore {
         alias: &str,
     ) -> Result<Option<SamlIdentityProvider>, Error> {
         let row = sqlx::query(
-            "SELECT * FROM hekatekey_saml_identity_providers WHERE org_id = $1 AND alias = $2",
+            "SELECT * FROM hekatekey_saml_identity_providers WHERE org_id = $1 AND alias = lower($2)",
         )
         .bind(org_id)
         .bind(alias)
@@ -374,21 +471,22 @@ impl SamlProviderStore for PgSamlStore {
 
     async fn update_provider(
         &self,
-        org_id: Uuid,
-        provider_id: Uuid,
+        provider: &SamlIdentityProvider,
         input: &UpdateSamlIdentityProvider,
     ) -> Result<Option<SamlIdentityProvider>, Error> {
-        let now = Utc::now();
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let row = sqlx::query(
             "UPDATE hekatekey_saml_identity_providers \
                 SET display_name = $3, entity_id = $4, sso_url = $5, x509_certs_pem = $6, \
                     name_id_format = $7, want_assertions_signed = $8, enabled = $9, \
-                    jit_provisioning = $10, updated_at = $11 \
-              WHERE org_id = $1 AND id = $2 \
+                    jit_provisioning = $10, settings = $11, metadata_valid_until = $12, \
+                    metadata_refresh_at = $13, metadata_signed = $14, \
+                    updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond') \
+              WHERE id = $1 AND updated_at = $2 \
              RETURNING *",
         )
-        .bind(org_id)
-        .bind(provider_id)
+        .bind(provider.id)
+        .bind(provider.updated_at)
         .bind(&input.display_name)
         .bind(&input.entity_id)
         .bind(&input.sso_url)
@@ -397,10 +495,21 @@ impl SamlProviderStore for PgSamlStore {
         .bind(input.want_assertions_signed)
         .bind(input.enabled)
         .bind(input.jit_provisioning)
-        .bind(now)
-        .fetch_optional(&self.pool)
+        .bind(settings_json(&input.settings)?)
+        .bind(input.metadata_valid_until)
+        .bind(input.metadata_refresh_at)
+        .bind(input.metadata_signed)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
+        if row.is_some() && input.entity_id != provider.entity_id {
+            sqlx::query("DELETE FROM hekatekey_saml_federated_identities WHERE provider_id = $1")
+                .bind(provider.id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)?;
         row.as_ref().map(idp_from_row).transpose()
     }
 
@@ -414,6 +523,51 @@ impl SamlProviderStore for PgSamlStore {
         .await
         .map_err(db_err)?;
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn claim_metadata_refresh(
+        &self,
+        provider_id: Uuid,
+        now: DateTime<Utc>,
+        next: DateTime<Utc>,
+    ) -> Result<bool, Error> {
+        let result = sqlx::query(
+            "UPDATE hekatekey_saml_identity_providers SET metadata_refresh_at = $3 \
+              WHERE id = $1 AND metadata_refresh_at <= $2",
+        )
+        .bind(provider_id)
+        .bind(now)
+        .bind(next)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn update_metadata(
+        &self,
+        provider: &SamlIdentityProvider,
+        update: &MetadataUpdate,
+    ) -> Result<Option<SamlIdentityProvider>, Error> {
+        let row = sqlx::query(
+            "UPDATE hekatekey_saml_identity_providers \
+                SET sso_url = $3, x509_certs_pem = $4, metadata_valid_until = $5, \
+                    metadata_refresh_at = $6, metadata_signed = $7, \
+                    updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond') \
+              WHERE id = $1 AND updated_at = $2 \
+             RETURNING *",
+        )
+        .bind(provider.id)
+        .bind(provider.updated_at)
+        .bind(&update.sso_url)
+        .bind(&update.x509_certs_pem)
+        .bind(update.valid_until)
+        .bind(update.refresh_at)
+        .bind(update.signed)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        row.as_ref().map(idp_from_row).transpose()
     }
 }
 
@@ -621,8 +775,9 @@ impl SamlRequestStore for PgSamlStore {
     async fn store_auth_request(&self, record: &SamlAuthRequestRecord) -> Result<(), Error> {
         sqlx::query(
             "INSERT INTO hekatekey_saml_auth_requests \
-                (request_id, kind, org_id, provider_id, relay_state, created_at, expires_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                (request_id, kind, org_id, provider_id, relay_state, created_at, expires_at, \
+                 interaction_id, authenticated_since) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(&record.request_id)
         .bind(KIND_AUTHN_REQUEST)
@@ -631,6 +786,8 @@ impl SamlRequestStore for PgSamlStore {
         .bind(&record.relay_state)
         .bind(record.created_at)
         .bind(record.expires_at)
+        .bind(record.interaction_id)
+        .bind(record.authenticated_since)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -653,7 +810,7 @@ impl SamlRequestStore for PgSamlStore {
                 AND provider_id = $3 \
                 AND consumed_at IS NULL \
                 AND expires_at > $4 \
-             RETURNING request_id, org_id, provider_id, relay_state, created_at, expires_at, consumed_at",
+             RETURNING *",
         )
         .bind(request_id)
         .bind(org_id)

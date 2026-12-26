@@ -416,17 +416,9 @@ async fn page_context(
 ) -> Value {
     let base = render::base_path(state).await;
     let id = interaction.id;
-    let languages: Vec<Value> = Locale::ALL
-        .into_iter()
-        .map(|option| {
-            json!({
-                "tag": option.tag(),
-                "label": match option { Locale::En => "English", Locale::PtBr => "Português (Brasil)" },
-                "href": format!("{base}{path}?interaction={id}&lang={}", option.tag()),
-                "current": option == locale,
-            })
-        })
-        .collect();
+    let languages = render::language_links(locale, |option| {
+        format!("{base}{path}?interaction={id}&lang={}", option.tag())
+    });
     json!({
         "interaction": id.to_string(),
         "csrf": interaction.state.csrf,
@@ -591,33 +583,21 @@ pub async fn login_page(
     let org = theme_org(&state, &interaction, client.as_ref()).await;
     let base = render::base_path(&state).await;
     let identity_providers: Vec<Value> = match org {
-        Some(org_id) => state
-            .storage
-            .identity_providers
-            .list_enabled(org_id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| {
-                let href = if crate::keycloak::current().is_some() {
-                    format!(
-                        "{base}/broker/{}/login?interaction={}",
-                        p.alias, interaction.id
-                    )
-                } else {
-                    format!(
-                        "{base}/auth/broker/{org_id}/{}/login?interaction={}",
-                        p.alias, interaction.id
-                    )
-                };
-                json!({
-                    "alias": p.alias,
-                    "display_name": p.display_name,
-                    "preset": p.provider_preset.as_str(),
-                    "href": href,
+        Some(org_id) => match crate::broker::offered(&state, org_id).await {
+            Ok(offered) => offered
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "alias": p.alias,
+                        "display_name": p.display_name,
+                        "preset": p.preset,
+                        "href": crate::broker::sign_in_url(&base, org_id, &p.alias, interaction.id),
+                    })
                 })
-            })
-            .collect(),
+                .collect(),
+            // The form still signs in.
+            Err(_) => Vec::new(),
+        },
         None => Vec::new(),
     };
     render_step_page(

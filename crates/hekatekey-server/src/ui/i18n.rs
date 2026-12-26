@@ -53,11 +53,16 @@ impl Locale {
     }
 }
 
-/// The page locale: `ui_locales` first (space-separated, in preference
-/// order), then `Accept-Language` by quality, then English.
-pub fn negotiate(ui_locales: &[String], accept_language: Option<&str>) -> Locale {
-    if let Some(locale) = ui_locales.iter().find_map(|tag| Locale::from_tag(tag)) {
-        return locale;
+/// The page locale, one of `offered`: `ui_locales` first (space-separated, in
+/// preference order), then `Accept-Language` by quality.
+pub fn negotiate(
+    offered: &[Locale],
+    ui_locales: &[String],
+    accept_language: Option<&str>,
+) -> Option<Locale> {
+    let one_of = |tag: &str| Locale::from_tag(tag).filter(|locale| offered.contains(locale));
+    if let Some(locale) = ui_locales.iter().find_map(|tag| one_of(tag)) {
+        return Some(locale);
     }
     let mut ranked: Vec<(f32, usize, Locale)> = accept_language
         .unwrap_or_default()
@@ -65,7 +70,7 @@ pub fn negotiate(ui_locales: &[String], accept_language: Option<&str>) -> Locale
         .enumerate()
         .filter_map(|(index, entry)| {
             let mut parts = entry.split(';');
-            let locale = Locale::from_tag(parts.next()?)?;
+            let locale = one_of(parts.next()?)?;
             let quality = parts
                 .find_map(|param| param.trim().strip_prefix("q="))
                 .and_then(|q| q.trim().parse::<f32>().ok())
@@ -74,10 +79,7 @@ pub fn negotiate(ui_locales: &[String], accept_language: Option<&str>) -> Locale
         })
         .collect();
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    ranked
-        .first()
-        .map(|(_, _, locale)| *locale)
-        .unwrap_or(Locale::En)
+    ranked.first().map(|(_, _, locale)| *locale)
 }
 
 /// Every string key and its built-in English and Portuguese text.
@@ -227,9 +229,9 @@ pub const KEYS: &[(&str, &str, &str)] = &[
     ("form_post.title", "Continue", "Continuar"),
     ("form_post.continue", "Continue", "Continuar"),
     (
-        "form_post.noscript",
-        "JavaScript is off: select Continue to go back to the application.",
-        "O JavaScript está desativado: selecione Continuar para voltar ao aplicativo.",
+        "form_post.help",
+        "If the application does not open by itself, select Continue.",
+        "Se o aplicativo não abrir sozinho, selecione Continuar.",
     ),
     ("device.title", "Connect a device", "Conectar um dispositivo"),
     ("device.heading", "Connect a device", "Conectar um dispositivo"),
@@ -526,6 +528,32 @@ pub fn strings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Among all, English for none.
+    fn negotiate(ui_locales: &[String], accept_language: Option<&str>) -> Locale {
+        super::negotiate(&Locale::ALL, ui_locales, accept_language).unwrap_or(Locale::En)
+    }
+
+    #[test]
+    fn only_an_offered_language_is_negotiated() {
+        let offered = |ui_locales: &[String], accept| {
+            super::negotiate(&[Locale::PtBr], ui_locales, Some(accept))
+        };
+        assert_eq!(offered(&["en".into()], "en, pt;q=0.1"), Some(Locale::PtBr));
+        assert_eq!(offered(&["en".into()], "en"), None);
+        assert_eq!(super::negotiate(&[], &["en".into()], Some("en")), None);
+    }
+
+    #[test]
+    fn the_pages_are_in_the_languages_said_to_be_written() {
+        for tag in ["en", "en-GB", "pt", "pt_BR", "de", "es", ""] {
+            let written = hekatekey_identity::languages::is_written(tag);
+            assert_eq!(Locale::from_tag(tag).is_some(), written, "{tag}");
+        }
+        let all = hekatekey_identity::languages::Languages::default();
+        let all: Vec<_> = all.offered().map(Locale::parse_exact).collect();
+        assert_eq!(all, Locale::ALL.map(Some));
+    }
 
     // req: oidc-core-15.1-e
     #[test]

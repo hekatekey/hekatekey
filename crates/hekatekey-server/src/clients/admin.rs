@@ -34,7 +34,10 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::administrator_policy;
-use super::registration::{audit, issue_secret, prepare_metadata, reconcile_secret, Reply};
+use super::registration::{
+    audit, check_resource_server, issue_secret, prepare_metadata, reconcile_secret, update_failed,
+    Reply,
+};
 use crate::auth::login_hardening::{record_action, ClientContext};
 use crate::auth::CurrentUser;
 use crate::state::HekatekeyState;
@@ -377,6 +380,9 @@ pub async fn update_client(
     let metadata = prepare_metadata(&state, &settings, &administrator_policy(&settings), &body)
         .await
         .map_err(AdminError::Response)?;
+    check_resource_server(&state, &client.client_id, &metadata)
+        .await
+        .map_err(AdminError::Response)?;
     let secret = reconcile_secret(&state, &client, &metadata, settings.clients.secret_ttl)
         .await
         .map_err(AdminError::Response)?;
@@ -385,7 +391,7 @@ pub async fn update_client(
         .store
         .update_metadata(&client.client_id, &metadata)
         .await
-        .map_err(|e| internal_error("updating a client", e))?;
+        .map_err(|e| AdminError::Response(update_failed(e)))?;
     audit(
         &state,
         AuditEventType::ClientUpdated,

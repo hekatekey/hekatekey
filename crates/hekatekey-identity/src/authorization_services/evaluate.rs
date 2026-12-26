@@ -5,15 +5,19 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Timelike, Utc};
-use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::org_store::validate_timezone;
 
-use super::{Enforcement, Logic, Owner, Policy, PolicyKind, Resource, Settings, Strategy, Target};
+use super::pattern::compiled;
+use super::{
+    Enforcement, Logic, Owner, Policy, PolicyKind, Resource, Settings, Strategy, Target, MAX_DEPTH,
+    MAX_WORK,
+};
 
 /// The attribute a time policy reads instead of the clock.
 pub const DATE_TIME: &str = "kc.time.date_time";
@@ -63,37 +67,88 @@ pub struct Caller {
     pub now: NaiveDateTime,
 }
 
+/// How long a value a regex policy matches can be, in bytes: the time to match
+/// grows with it.
+const MAX_VALUE: usize = 2_000;
+
+/// More would have to be read than [`MAX_WORK`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooMuch;
+
+impl std::fmt::Display for TooMuch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Too much to evaluate at once: ask for fewer resources")
+    }
+}
+
+/// The resource server's own resources and their scopes, by type.
+struct Types<'a>(HashMap<&'a str, (Arc<[Uuid]>, BTreeSet<Uuid>)>);
+
+impl<'a> Types<'a> {
+    fn new(resources: &'a [Resource]) -> Self {
+        let mut types: HashMap<&str, (Vec<Uuid>, BTreeSet<Uuid>)> = HashMap::new();
+        for resource in resources.iter().filter(|r| r.owner == Owner::Server) {
+            if let Some(kind) = &resource.kind {
+                let (ids, scopes) = types.entry(kind).or_default();
+                ids.push(resource.id);
+                scopes.extend(&resource.scopes);
+            }
+        }
+        let types = types.into_iter();
+        Self(
+            types
+                .map(|(kind, (ids, scopes))| (kind, (ids.into(), scopes)))
+                .collect(),
+        )
+    }
+}
+
 /// What is asked for: a resource, scopes, or scopes of a resource.
 #[derive(Clone, Debug, Default)]
 pub struct Request {
     pub resource: Option<Resource>,
     /// The resource server's own resources of the same type, when somebody
     /// else owns the resource: what is granted about them holds for it too.
-    pub same_type: Vec<Uuid>,
+    pub same_type: Arc<[Uuid]>,
     pub scopes: BTreeSet<Uuid>,
 }
 
 impl Request {
-    /// Ask for `wanted` scopes of `resource`, or for all of them when none
-    /// is named (`Permissions.resolveScopes`). `typed` are the resource
-    /// server's own resources of the same type.
-    pub fn for_resource(resource: Resource, wanted: &BTreeSet<Uuid>, typed: &[Resource]) -> Self {
-        let typed: Vec<&Resource> = typed
-            .iter()
-            .filter(|other| {
-                resource.owner != Owner::Server
-                    && other.owner == Owner::Server
-                    && resource.kind.is_some()
-                    && other.kind == resource.kind
+    /// Ask for some scopes of each resource, or for all of them when none is
+    /// named (`Permissions.resolveScopes`). `known` has the resource server's
+    /// own resources of the same types.
+    pub fn for_resources(
+        wanted: Vec<(Resource, BTreeSet<Uuid>)>,
+        known: &[Resource],
+    ) -> Result<Vec<Self>, TooMuch> {
+        let types = Types::new(known);
+        let mut left = MAX_WORK;
+        (wanted.into_iter())
+            .map(|(resource, wanted)| {
+                let request = Self::for_resource(resource, &wanted, &types);
+                left = (left.checked_sub(1 + request.scopes.len())).ok_or(TooMuch)?;
+                Ok(request)
             })
-            .collect();
-        let mut scopes: BTreeSet<Uuid> = resource.scopes.iter().copied().collect();
-        scopes.extend(typed.iter().flat_map(|other| other.scopes.iter().copied()));
-        if !wanted.is_empty() {
-            scopes.retain(|scope| wanted.contains(scope));
-        }
+            .collect()
+    }
+
+    fn for_resource(resource: Resource, wanted: &BTreeSet<Uuid>, types: &Types) -> Self {
+        let kind = (resource.kind.as_deref()).filter(|_| resource.owner != Owner::Server);
+        let typed = kind.and_then(|kind| types.0.get(kind));
+        let of_type = typed.map(|(_, scopes)| scopes);
+        let own: BTreeSet<Uuid> = resource.scopes.iter().copied().collect();
+        let scopes = if wanted.is_empty() {
+            own.into_iter()
+                .chain(of_type.into_iter().flatten().copied())
+                .collect()
+        } else {
+            let has = |scope: &&Uuid| {
+                own.contains(scope) || of_type.is_some_and(|scopes| scopes.contains(scope))
+            };
+            wanted.iter().filter(has).copied().collect()
+        };
         Self {
-            same_type: typed.iter().map(|other| other.id).collect(),
+            same_type: typed.map(|(ids, _)| ids.clone()).unwrap_or_default(),
             resource: Some(resource),
             scopes,
         }
@@ -124,35 +179,138 @@ pub struct Decision {
     pub permissions: Vec<PermissionAnswer>,
 }
 
+/// Permissions, by their place in the settings, and what they count for.
+#[derive(Debug, Default)]
+struct Found {
+    places: Vec<usize>,
+    work: usize,
+}
+
 /// Evaluates requests of one caller against one resource server.
 pub struct Evaluator<'a> {
     settings: &'a Settings,
-    policies: HashMap<Uuid, &'a Policy>,
-    groups: &'a [GroupNode],
     caller: &'a Caller,
-    /// `None` while a policy is being evaluated: meeting it again is a
-    /// cycle. A policy's answer depends on the caller only.
-    answers: RefCell<HashMap<Uuid, Option<Effect>>>,
+    policies: HashMap<Uuid, &'a Policy>,
+    /// Those that can be evaluated: in no circle, and not too deep. What is
+    /// followed from one of them ends.
+    sound: HashSet<Uuid>,
+    /// More than is evaluated: nothing is permitted.
+    too_large: bool,
+    /// The permissions about a resource, about a type, and about a scope of
+    /// anything.
+    about: HashMap<Uuid, Found>,
+    /// What owners share: of the one resource, not of its type.
+    shared: HashMap<Uuid, Found>,
+    about_type: HashMap<&'a str, Found>,
+    about_scope: HashMap<Uuid, Found>,
+    groups: HashMap<Uuid, &'a GroupNode>,
+    /// The groups a path is of: several, when a name has a `/` in it.
+    paths: HashMap<&'a str, Vec<Uuid>>,
+    /// The groups at the top, by name.
+    top: HashMap<&'a str, Vec<Uuid>>,
+    /// A policy's answer depends on the caller only.
+    answers: RefCell<HashMap<Uuid, Effect>>,
 }
 
 impl<'a> Evaluator<'a> {
     pub fn new(settings: &'a Settings, groups: &'a [GroupNode], caller: &'a Caller) -> Self {
+        let too_large = settings.excess().is_some();
+        let mut about: HashMap<Uuid, Found> = HashMap::new();
+        let mut shared: HashMap<Uuid, Found> = HashMap::new();
+        let mut about_type: HashMap<&str, Found> = HashMap::new();
+        let mut about_scope: HashMap<Uuid, Found> = HashMap::new();
+        let mut sound = HashSet::new();
+        if !too_large {
+            let permissions = settings.policies.iter().enumerate();
+            for (at, policy) in permissions.filter(|(_, p)| p.kind.is_permission()) {
+                let add = |found: &mut Found| {
+                    found.places.push(at);
+                    found.work += 1 + policy.scopes.len() + policy.policies.len();
+                };
+                let owned = policy.kind == PolicyKind::Uma;
+                let about = if owned { &mut shared } else { &mut about };
+                for resource in &policy.resources {
+                    let found = about.entry(*resource).or_default();
+                    add(found);
+                    if owned {
+                        found.work += policy.references.len();
+                    }
+                }
+                if let Some(kind) = &policy.resource_type {
+                    add(about_type.entry(kind).or_default());
+                } else if policy.kind == PolicyKind::Scope && policy.resources.is_empty() {
+                    for scope in &policy.scopes {
+                        add(about_scope.entry(*scope).or_default());
+                    }
+                }
+            }
+            let depths = settings.depths().into_iter();
+            sound.extend((depths.filter(|(_, depth)| *depth <= MAX_DEPTH)).map(|(id, _)| id));
+        }
+        let mut paths: HashMap<&str, Vec<Uuid>> = HashMap::new();
+        let mut top: HashMap<&str, Vec<Uuid>> = HashMap::new();
+        for group in groups {
+            paths.entry(&group.path).or_default().push(group.id);
+            if group.parent.is_none() {
+                top.entry(&group.name).or_default().push(group.id);
+            }
+        }
         Self {
             settings,
-            policies: settings.policies.iter().map(|p| (p.id, p)).collect(),
-            groups,
             caller,
+            policies: settings.policies.iter().map(|p| (p.id, p)).collect(),
+            sound,
+            too_large,
+            about,
+            shared,
+            about_type,
+            about_scope,
+            groups: groups.iter().map(|group| (group.id, group)).collect(),
+            paths,
+            top,
             answers: RefCell::default(),
         }
     }
 
-    pub fn decide(&self, request: &Request) -> Decision {
+    /// A decision for each request. Nothing is decided when all together
+    /// are more than one evaluation reads.
+    pub fn decide(&self, requests: &[Request]) -> Result<Vec<Decision>, TooMuch> {
+        let mut left = MAX_WORK;
+        let mut count = |work: usize| -> Result<(), TooMuch> {
+            left = left.checked_sub(work).ok_or(TooMuch)?;
+            Ok(())
+        };
+        let work = |found: Option<&Found>| 1 + found.map_or(0, |found| found.work);
+        for request in requests {
+            if let Some(resource) = &request.resource {
+                count(work(self.about.get(&resource.id)))?;
+                count(work(self.shared.get(&resource.id)))?;
+                let kind = resource.kind.as_deref();
+                count(work(kind.and_then(|kind| self.about_type.get(kind))))?;
+            }
+            for other in request.same_type.iter() {
+                count(work(self.about.get(other)))?;
+            }
+            for scope in &request.scopes {
+                count(work(self.about_scope.get(scope)))?;
+            }
+        }
+        Ok(requests
+            .iter()
+            .map(|request| self.decision(request))
+            .collect())
+    }
+
+    fn decision(&self, request: &Request) -> Decision {
         let server = &self.settings.server;
         let lacks_scopes = request.scopes.is_empty()
             && (request.resource.as_ref()).is_some_and(|resource| !resource.scopes.is_empty());
         let nothing = request.resource.is_none() && request.scopes.is_empty();
         if server.enforcement == Enforcement::Disabled {
             return whole(request, !lacks_scopes && !nothing);
+        }
+        if self.too_large {
+            return whole(request, false);
         }
         let applicable = self.applicable(request);
         if applicable.is_empty() {
@@ -166,11 +324,14 @@ impl<'a> Evaluator<'a> {
                     && !nothing,
             );
         }
+        let directly =
+            (request.resource.as_ref()).and_then(|resource| self.about.get(&resource.id));
+        let directly = directly.map_or(0, |found| found.places.len());
         let answers: Vec<(&Policy, PermissionAnswer)> = applicable
             .into_iter()
             .map(|permission| (permission, self.answer(permission, request)))
             .collect();
-        let granted = self.collect(request, &answers);
+        let granted = self.collect(request, &answers, directly);
         Decision {
             // Asking only for scopes a resource does not have is no grant of
             // the resource.
@@ -183,33 +344,29 @@ impl<'a> Evaluator<'a> {
     /// The permissions about a request, each once, the most direct first.
     fn applicable(&self, request: &Request) -> Vec<&'a Policy> {
         let mut found: Vec<&Policy> = Vec::new();
-        let mut add = |matches: &dyn Fn(&Policy) -> bool| {
-            for policy in &self.settings.policies {
-                if policy.kind.is_permission()
-                    && matches(policy)
-                    && !found.iter().any(|other| other.id == policy.id)
-                {
-                    found.push(policy);
+        let mut seen = HashSet::new();
+        let mut add = |found_by: Vec<&Found>| {
+            let places = found_by.into_iter().flat_map(|found| &found.places);
+            let places: BTreeSet<usize> = places.copied().collect();
+            for at in places {
+                if seen.insert(at) {
+                    found.push(&self.settings.policies[at]);
                 }
             }
         };
         if let Some(resource) = &request.resource {
-            add(&|policy| policy.resources.contains(&resource.id));
-            if resource.kind.is_some() {
-                add(&|policy| policy.resource_type == resource.kind);
-            }
-            // What an owner shares is the one resource, not its type.
-            add(&|policy| {
-                policy.kind != PolicyKind::Uma
-                    && (policy.resources.iter()).any(|other| request.same_type.contains(other))
-            });
+            add(self.about.get(&resource.id).into_iter().collect());
+            add(self.shared.get(&resource.id).into_iter().collect());
+            let kind = resource.kind.as_deref();
+            add(kind
+                .and_then(|k| self.about_type.get(k))
+                .into_iter()
+                .collect());
+            let same_type = request.same_type.iter();
+            add(same_type.filter_map(|id| self.about.get(id)).collect());
         }
-        add(&|policy| {
-            policy.kind == PolicyKind::Scope
-                && policy.resources.is_empty()
-                && policy.resource_type.is_none()
-                && (policy.scopes.iter()).any(|scope| request.scopes.contains(scope))
-        });
+        let scopes = request.scopes.iter();
+        add(scopes.filter_map(|id| self.about_scope.get(id)).collect());
         found
     }
 
@@ -268,11 +425,13 @@ impl<'a> Evaluator<'a> {
     }
 
     /// The scopes granted; `None` when nothing is
-    /// (`DecisionPermissionCollector.onComplete`).
+    /// (`DecisionPermissionCollector.onComplete`). The first `directly` of the
+    /// answers are of permissions that name the resource.
     fn collect(
         &self,
         request: &Request,
         answers: &[(&Policy, PermissionAnswer)],
+        directly: usize,
     ) -> Option<BTreeSet<Uuid>> {
         let resource = request.resource.as_ref();
         let mut granted: BTreeSet<Uuid> = BTreeSet::new();
@@ -281,9 +440,8 @@ impl<'a> Evaluator<'a> {
         let mut resource_granted = false;
         // What owners give holds whatever other permissions deny.
         let mut given: Option<BTreeSet<Uuid>> = None;
-        for (permission, answer) in answers {
-            let about_it =
-                resource.is_some_and(|resource| permission.resources.contains(&resource.id));
+        for (at, (permission, answer)) in answers.iter().enumerate() {
+            let about_it = at < directly;
             let about_scopes = permission.kind == PolicyKind::Scope;
             if permission.kind == PolicyKind::Uma {
                 if answer.effect != Effect::Permit {
@@ -346,18 +504,18 @@ impl<'a> Evaluator<'a> {
     /// The answer of a policy that is not a permission.
     fn policy(&self, id: Uuid) -> Effect {
         if let Some(known) = self.answers.borrow().get(&id) {
-            return known.unwrap_or(Effect::Failed);
+            return *known;
         }
-        let Some(policy) = self.policies.get(&id) else {
+        let policy = self.policies.get(&id).filter(|_| self.sound.contains(&id));
+        let Some(policy) = policy else {
             return Effect::Failed;
         };
-        self.answers.borrow_mut().insert(id, None);
         let effect = match (self.condition(policy), policy.logic) {
             (Effect::Permit, Logic::Negative) => Effect::Deny,
             (Effect::Deny, Logic::Negative) => Effect::Permit,
             (effect, _) => effect,
         };
-        self.answers.borrow_mut().insert(id, Some(effect));
+        self.answers.borrow_mut().insert(id, effect);
         effect
     }
 
@@ -378,6 +536,9 @@ impl<'a> Evaluator<'a> {
                     _ => false,
                 });
             }
+            // Who asks is not known: not one of them, and not another.
+            PolicyKind::Client if self.caller.client.is_none() => None,
+            PolicyKind::User if self.caller.subject.is_none() => None,
             PolicyKind::Client => {
                 return any(policy, |target| match target {
                     Target::Client(id) => self.caller.client.as_ref() == Some(id),
@@ -408,56 +569,84 @@ impl<'a> Evaluator<'a> {
     }
 
     /// The groups in `groupsClaim`, when the token has any, or the groups
-    /// held now.
+    /// held now (`GroupPolicyProvider`).
     fn group(&self, policy: &Policy) -> Effect {
-        let claimed: Vec<&str> = policy
-            .settings
-            .get("groupsClaim")
-            .and_then(|claim| self.caller.claims.get(claim))
-            .map(|value| match value {
-                Value::Array(values) => values.iter().filter_map(Value::as_str).collect(),
-                value => value.as_str().into_iter().collect(),
+        let named: HashMap<Uuid, bool> = (policy.references.iter())
+            .filter_map(|reference| match &reference.target {
+                Some(Target::Group(group)) => Some((*group, reference.flag)),
+                _ => None,
             })
-            .unwrap_or_default();
-        let held: HashSet<Uuid> = if claimed.is_empty() {
-            self.caller.groups.clone()
-        } else {
-            claimed
-                .into_iter()
-                .filter_map(|value| self.group_named(value))
-                .collect()
+            .collect();
+        let claim = (policy.settings.get("groupsClaim"))
+            .and_then(|claim| self.caller.claims.get(claim))
+            .filter(|value| !value.is_null());
+        let claimed: &[Value] = match claim {
+            None => &[],
+            Some(Value::Array(values)) => values,
+            Some(value) => std::slice::from_ref(value),
         };
-        let holds = policy.references.iter().any(|reference| {
-            let Some(Target::Group(group)) = &reference.target else {
-                return false;
+        if claimed.is_empty() {
+            let mut held = self.caller.groups.iter();
+            return found(policy, held.any(|group| self.is_in(*group, &named, false)));
+        }
+        let mut unknown = false;
+        for value in claimed {
+            match value
+                .as_str()
+                .and_then(|text| self.claims_one(text, &named))
+            {
+                Some(true) => return Effect::Permit,
+                Some(false) => {}
+                None => unknown = true,
+            }
+        }
+        // A policy for everyone else does not open to a group nobody knows.
+        if unknown {
+            Effect::Failed
+        } else {
+            found(policy, false)
+        }
+    }
+
+    /// Whether the group a claim says is one of `named`: the one at the top
+    /// with this name, or the one with this path. `None`: no group is known
+    /// to be it, or several are and they differ.
+    fn claims_one(&self, text: &str, named: &HashMap<Uuid, bool>) -> Option<bool> {
+        let known = [self.top.get(text), self.paths.get(text)];
+        let known: Vec<Uuid> = known.into_iter().flatten().flatten().copied().collect();
+        if !known.is_empty() {
+            let one = known.iter().filter(|id| self.is_in(**id, named, false));
+            return match one.count() {
+                0 => Some(false),
+                some if some == known.len() => Some(true),
+                _ => None,
             };
-            held.contains(group)
-                || (reference.flag && held.iter().any(|held| self.is_below(*held, *group)))
-        });
-        found(policy, holds)
+        }
+        // A group that is not known, under one that is.
+        let mut path = text;
+        while let Some(end) = path.rfind('/') {
+            path = &path[..end];
+            if let Some(known) = self.paths.get(path) {
+                let all = known.iter().all(|id| self.is_in(*id, named, true));
+                return all.then_some(true);
+            }
+        }
+        None
     }
 
-    /// The group a claim names, by path or, for a top-level one, by name.
-    /// `None` also when a `/` in a name makes two groups have the path.
-    fn group_named(&self, value: &str) -> Option<Uuid> {
-        let mut found = self.groups.iter().filter(|group| {
-            group.path == value
-                || (!value.contains('/') && group.parent.is_none() && group.name == value)
-        });
-        let group = found.next()?;
-        found.next().is_none().then_some(group.id)
-    }
-
-    fn is_below(&self, group: Uuid, ancestor: Uuid) -> bool {
+    /// Whether `group`, or something `below` it, is one of `named` or under
+    /// one that extends to its children.
+    fn is_in(&self, group: Uuid, named: &HashMap<Uuid, bool>, below: bool) -> bool {
         let mut at = Some(group);
-        for _ in 0..=self.groups.len() {
-            let Some(node) = at.and_then(|id| self.groups.iter().find(|node| node.id == id)) else {
+        for up in 0..=self.groups.len() {
+            let Some(id) = at else {
                 return false;
             };
-            if node.parent == Some(ancestor) {
+            let direct = up == 0 && !below;
+            if (named.get(&id)).is_some_and(|children| direct || *children) {
                 return true;
             }
-            at = node.parent;
+            at = self.groups.get(&id).and_then(|node| node.parent);
         }
         false
     }
@@ -604,58 +793,118 @@ fn within(policy: &Policy, caller: &Caller) -> Option<bool> {
     Some(true)
 }
 
-/// `pattern`, which must match a whole value.
-pub(crate) fn whole_match(pattern: &str) -> Result<Regex, regex::Error> {
-    RegexBuilder::new(&format!(r"\A(?:{pattern})\z"))
-        .size_limit(1 << 20)
-        .build()
+/// The names a claim's path is made of; a `.` in a name is written `\.`
+/// (`JsonUtils.splitClaimPath`). `None`: it is not one.
+pub(crate) fn claim_path(claim: &str) -> Option<Vec<String>> {
+    let mut names = vec![String::new()];
+    let mut chars = claim.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '.' if names.last()?.is_empty() => return None,
+            '.' => names.push(String::new()),
+            '\\' => names.last_mut()?.push(chars.next()?),
+            c => names.last_mut()?.push(c),
+        }
+    }
+    let broken = names.last()?.is_empty() || names[1..].iter().any(|name| index_of(name).is_none());
+    (!broken).then_some(names)
 }
 
-/// `None`: the settings cannot be read. A caller without the claim does not
-/// match.
+/// The name and place in `name[2]`, or a name alone.
+fn index_of(name: &str) -> Option<(&str, Option<usize>)> {
+    match name.strip_suffix(']') {
+        None => Some((name, None)),
+        Some(name) => {
+            let (name, index) = name.split_once('[')?;
+            Some((name.trim(), Some(index.trim().parse().ok()?)))
+        }
+    }
+}
+
+/// `value` as text, unless it is made of others.
+fn text_of(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Object(_) | Value::Array(_) => None,
+        value => Some(value.to_string()),
+    }
+}
+
+/// What is at `names` in `value` (`JsonUtils.getJsonValue`): the first list
+/// or plain value met, a list as Java writes one. The outer `None`: it is an
+/// object, which has no text of its own.
+fn value_at(value: &Value, names: &[String]) -> Option<Option<String>> {
+    let mut at = value;
+    for name in names {
+        let (name, index) = index_of(name)?;
+        let next = at.get(name).map(|next| match (index, next) {
+            (Some(index), Value::Array(values)) => values.get(index),
+            _ => Some(next),
+        });
+        let Some(next) = next.flatten() else {
+            return Some(None);
+        };
+        at = next;
+        match at {
+            Value::Object(_) => {}
+            Value::Null => return Some(None),
+            Value::Array(values) => {
+                let texts: Option<Vec<String>> = values.iter().map(text_of).collect();
+                let texts = texts?;
+                return Some((!texts.is_empty()).then(|| format!("[{}]", texts.join(", "))));
+            }
+            value => {
+                let text = text_of(value)?.trim().to_string();
+                return Some(Some(text).filter(|text| !text.is_empty()));
+            }
+        }
+    }
+    None
+}
+
+/// `None`: the settings or the claim cannot be read. A caller without the
+/// claim does not match.
 fn matches_pattern(policy: &Policy, caller: &Caller) -> Option<bool> {
-    let claim = policy.settings.get("targetClaim")?;
-    let pattern = whole_match(policy.settings.get("pattern")?).ok()?;
+    let names = claim_path(policy.settings.get("targetClaim")?)?;
+    let pattern = compiled(policy.settings.get("pattern")?).ok()?;
     let of_request = policy
         .settings
         .get("targetContextAttributes")
         .map(String::as_str)
         == Some("true");
-    let (first, path) = match claim.split_once('.') {
-        Some((first, path)) => (first, Some(path)),
-        None => (claim.as_str(), None),
-    };
-    let value = if of_request {
-        (caller.attributes.get(first))
-            .and_then(|values| values.first())
-            .and_then(|value| match path {
-                None => Some(Value::from(value.as_str())),
-                Some(_) => serde_json::from_str(value).ok(),
-            })
+    let (first, rest) = names.split_first()?;
+    let given = if of_request {
+        let values = caller.attributes.get(first);
+        values
+            .and_then(|v| v.first())
+            .map(|v| Value::from(v.as_str()))
     } else {
-        caller.claims.get(first).cloned()
+        // The first of several, as Keycloak reads one.
+        match caller.claims.get(first) {
+            Some(Value::Array(values)) => values.first().cloned(),
+            // An empty one is none, only here (`KeycloakIdentity`).
+            value => value.cloned().filter(|value| *value != ""),
+        }
     };
-    let value = value.and_then(|value| match path {
-        None => Some(value),
-        Some(path) => path
-            .split('.')
-            .try_fold(&value, |at, name| at.get(name))
-            .cloned(),
-    });
-    let value = match value {
-        Some(Value::Array(values)) if path.is_none() => values.into_iter().next(),
-        value => value,
+    let given = given.filter(|value| !value.is_null());
+    let value = match (given, rest.is_empty()) {
+        (None, _) => None,
+        (Some(value), true) => Some(text_of(&value)?),
+        (Some(value @ Value::Object(_)), false) => value_at(&value, rest)?,
+        (Some(value), false) => {
+            let inside: Value = serde_json::from_str(&text_of(&value)?).ok()?;
+            value_at(&inside, rest)?
+        }
     };
-    Some(match value {
-        None | Some(Value::Null) => false,
-        Some(Value::String(text)) => pattern.is_match(&text),
-        Some(other) => pattern.is_match(&other.to_string()),
-    })
+    match value {
+        Some(value) if value.len() > MAX_VALUE => None,
+        value => Some(value.is_some_and(|value| pattern.is_match(&value))),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Reference, ResourceServer, Scope};
+    use super::super::{Reference, ResourceServer, Scope, MAX_POLICIES};
     use super::*;
     use serde_json::json;
 
@@ -685,6 +934,7 @@ mod tests {
                 .iter()
                 .map(|(target, flag)| Reference {
                     target: target.clone(),
+                    id: String::new(),
                     flag: *flag,
                 })
                 .collect(),
@@ -739,6 +989,7 @@ mod tests {
 
     fn settings(policies: Vec<Policy>) -> Settings {
         Settings {
+            revision: 0,
             server: ResourceServer::new("api"),
             scopes: [21, 22]
                 .map(|id| Scope {
@@ -767,14 +1018,19 @@ mod tests {
         Evaluator::new(&settings, &[], caller).policy(id)
     }
 
+    fn decide(settings: &Settings, request: &Request) -> Decision {
+        let caller = alice();
+        let evaluator = Evaluator::new(settings, &[], &caller);
+        evaluator
+            .decide(std::slice::from_ref(request))
+            .unwrap()
+            .remove(0)
+    }
+
     fn ask(settings: &Settings, resource: Resource, wanted: &[u128]) -> Decision {
         let wanted = wanted.iter().map(|id| Uuid::from_u128(*id)).collect();
-        let caller = alice();
-        Evaluator::new(settings, &[], &caller).decide(&Request::for_resource(
-            resource,
-            &wanted,
-            &[],
-        ))
+        let requests = Request::for_resources(vec![(resource, wanted)], &[]).unwrap();
+        decide(settings, &requests[0])
     }
 
     fn scopes(ids: &[u128]) -> BTreeSet<Uuid> {
@@ -800,7 +1056,7 @@ mod tests {
         assert!(!ask(&settings, resource(10, &[]), &[]).permitted);
         settings.server.enforcement = Enforcement::Disabled;
         assert!(ask(&settings, resource(10, &[]), &[]).permitted);
-        let nothing = Evaluator::new(&settings, &[], &alice()).decide(&Request::default());
+        let nothing = decide(&settings, &Request::default());
         assert!(!nothing.permitted);
     }
 
@@ -918,20 +1174,21 @@ mod tests {
                 ..typed.clone()
             }
         };
-        let request = Request::for_resource(
-            of_bob.clone(),
-            &BTreeSet::new(),
-            std::slice::from_ref(&typed),
-        );
+        let all_of = |resource: Resource| {
+            let known = std::slice::from_ref(&typed);
+            let requests = Request::for_resources(vec![(resource, BTreeSet::new())], known);
+            requests.unwrap().remove(0)
+        };
+        let request = all_of(of_bob.clone());
         assert_eq!(request.scopes, scopes(&[21]));
-        assert_eq!(request.same_type, [typed.id]);
+        assert_eq!(request.same_type[..], [typed.id]);
 
         let mut by_type = permission(200, PolicyKind::Resource, &[], &[], &[100]);
         by_type.resource_type = Some("album".into());
         let by_resource = permission(200, PolicyKind::Resource, &[10], &[], &[100]);
         for about in [by_type, by_resource] {
             let settings = settings(vec![user(100, ALICE), about]);
-            let decision = Evaluator::new(&settings, &[], &alice()).decide(&request);
+            let decision = decide(&settings, &request);
             assert_eq!((decision.permitted, decision.scopes), (true, scopes(&[21])));
         }
         // Another type, or the resource server's own, borrows nothing.
@@ -939,7 +1196,7 @@ mod tests {
             kind: Some("song".into()),
             ..of_bob
         };
-        let request = Request::for_resource(other, &BTreeSet::new(), &[typed]);
+        let request = all_of(other);
         assert!(request.scopes.is_empty() && request.same_type.is_empty());
     }
 
@@ -1045,8 +1302,43 @@ mod tests {
         caller.claims.insert("groups".into(), json!(["eng"]));
         assert_eq!(check(about(51, false, true), &caller), Effect::Permit);
         assert_eq!(check(about(52, false, true), &caller), Effect::Deny);
-        caller.claims.insert("groups".into(), json!(["/eng/core"]));
-        assert_eq!(check(about(53, false, true), &caller), Effect::Deny);
+        for (claimed, group, children, expected) in [
+            // Two groups have the path: known only when both are meant.
+            (json!(["/eng/core"]), 53, false, Effect::Failed),
+            (json!(["/eng/core"]), 51, true, Effect::Failed),
+            (json!(["/eng/core", "/eng"]), 51, false, Effect::Permit),
+            // A name at the top is that group, a `/` in it or not.
+            (json!(["eng/core"]), 53, false, Effect::Permit),
+            (json!(["eng/core"]), 51, true, Effect::Deny),
+            // Not known, or not a group at all.
+            (json!(["/sales"]), 51, true, Effect::Failed),
+            (json!(["sales", "eng"]), 51, false, Effect::Permit),
+            (json!(["core"]), 52, false, Effect::Failed),
+            (json!([7]), 51, false, Effect::Failed),
+            (json!({ "eng": true }), 51, false, Effect::Failed),
+            // Under a known one.
+            (json!(["/eng/new"]), 51, true, Effect::Permit),
+            (json!(["/eng/new/x"]), 51, true, Effect::Permit),
+            (json!(["/eng/new"]), 51, false, Effect::Failed),
+            (json!(["/eng/core/new"]), 51, true, Effect::Failed),
+            (json!("/eng"), 51, false, Effect::Permit),
+            (json!("/eng"), 52, false, Effect::Deny),
+        ] {
+            caller.claims.insert("groups".into(), claimed.clone());
+            let mut policy = about(group, children, true);
+            assert_eq!(
+                check(policy.clone(), &caller),
+                expected,
+                "{claimed} {group}"
+            );
+            policy.logic = Logic::Negative;
+            let inverted = match expected {
+                Effect::Permit => Effect::Deny,
+                Effect::Deny => Effect::Permit,
+                Effect::Failed => Effect::Failed,
+            };
+            assert_eq!(check(policy, &caller), inverted, "{claimed} {group}");
+        }
     }
 
     #[test]
@@ -1087,13 +1379,20 @@ mod tests {
     fn a_regex_policy_matches_the_whole_value_of_a_claim() {
         let mut caller = alice();
         caller.claims = json!({ "email": "a@x.org", "address": { "country": "BR" }, "age": 41,
-                                "list": ["first", "second"], "none": null })
+                                "list": ["first", "second"], "none": null,
+                                "a.b": "dotted", "text": "{\"k\":{\"n\":[1,\"x\"]}}", "blank": "",
+                                "deep": { "a.b": " v ", "list": ["p", { "q": 1 }], "on": true } })
         .as_object()
         .cloned()
         .unwrap();
         caller
             .attributes
             .insert("ip".into(), vec!["10.0.0.1".into()]);
+        caller
+            .attributes
+            .insert("blank".into(), vec![String::new()]);
+        let long = "a".repeat(MAX_VALUE + 1);
+        caller.attributes.insert("long".into(), vec![long]);
         for (claim, pattern, request, expected) in [
             ("email", r".+@x\.org", false, Effect::Permit),
             ("email", r"a|b", false, Effect::Deny),
@@ -1106,6 +1405,25 @@ mod tests {
             ("ip", r"10\..*", false, Effect::Deny),
             ("ip", r"10\..*", true, Effect::Permit),
             ("email", "(", false, Effect::Failed),
+            (r"a\.b", "dotted", false, Effect::Permit),
+            (r"deep.a\.b", "v", false, Effect::Permit),
+            ("deep.on", "true", false, Effect::Permit),
+            ("deep.on.more", "true", false, Effect::Permit),
+            // Empty: nothing in a claim, a value in the context.
+            ("blank", ".*", false, Effect::Deny),
+            ("blank", ".*", true, Effect::Permit),
+            ("blank", ".+", true, Effect::Deny),
+            ("long", ".*", true, Effect::Failed),
+            // JSON in a text, a list as Java writes it, one of a list.
+            ("text.k.n", r"\[1, x\]", false, Effect::Permit),
+            ("text.k.n[1]", "x", false, Effect::Permit),
+            ("text.k.n[2]", ".*", false, Effect::Deny),
+            // Cannot be read: neither a match nor the lack of one.
+            ("email.x", ".*", false, Effect::Failed),
+            ("address", ".*", false, Effect::Failed),
+            ("deep.list", ".*", false, Effect::Failed),
+            ("address.", ".*", false, Effect::Failed),
+            ("deep.a[x]", ".*", false, Effect::Failed),
         ] {
             let policy = with(
                 100,
@@ -1144,5 +1462,81 @@ mod tests {
             aggregate(101, &[100], Logic::Negative),
         ];
         assert_eq!(decide(cycle, 100), Effect::Failed);
+
+        // As many levels as are evaluated, and one more.
+        let chain = |levels: u128| {
+            let mut policies = vec![user(1, ALICE)];
+            policies.extend((2..=levels).map(|id| aggregate(id, &[id - 1], Logic::Positive)));
+            decide(policies, levels)
+        };
+        assert_eq!(chain(MAX_DEPTH as u128), Effect::Permit);
+        assert_eq!(chain(MAX_DEPTH as u128 + 1), Effect::Failed);
+        assert_eq!(chain(100_000), Effect::Failed);
+    }
+
+    #[test]
+    fn an_evaluation_reads_only_so_much() {
+        // Each request counts for one, its two lookups, and the permission
+        // of the type with its policies.
+        let policies = MAX_POLICIES - 1;
+        let mut by_type = permission(1, PolicyKind::Resource, &[], &[], &[]);
+        by_type.resource_type = Some("album".into());
+        by_type.policies = (2..=policies as u128 + 1).map(Uuid::from_u128).collect();
+        let users = (2..=policies as u128 + 1).map(|id| user(id, ALICE));
+        let settings = settings(users.chain([by_type]).collect());
+        assert_eq!(settings.policies.len(), MAX_POLICIES);
+        let caller = alice();
+        let evaluator = Evaluator::new(&settings, &[], &caller);
+        let albums = |count: usize| {
+            let album = |id: usize| Resource {
+                kind: Some("album".into()),
+                ..resource(1_000_000 + id as u128, &[])
+            };
+            let wanted = (0..count).map(|id| (album(id), BTreeSet::new())).collect();
+            Request::for_resources(wanted, &[]).unwrap()
+        };
+        let most = MAX_WORK / (3 + policies);
+        let started = std::time::Instant::now();
+        let decided = evaluator.decide(&albums(most)).unwrap();
+        assert!(decided.len() == most && decided.iter().all(|one| one.permitted));
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+        assert_eq!(evaluator.decide(&albums(most + 1)).unwrap_err(), TooMuch);
+
+        // So do scopes, before there is anything to decide.
+        let scopes: Vec<u128> = (1..=1_000).collect();
+        let wide = |count: usize| {
+            let wanted = vec![(resource(7, &scopes), BTreeSet::new()); count];
+            Request::for_resources(wanted, &[])
+        };
+        assert!(wide(MAX_WORK / 1_001).is_ok());
+        assert_eq!(wide(MAX_WORK / 1_001 + 1).unwrap_err(), TooMuch);
+
+        // And the resources of the same type, for each one of a user.
+        let known: Vec<Resource> = (0..1_000)
+            .map(|id| Resource {
+                kind: Some("album".into()),
+                ..resource(id, &[])
+            })
+            .collect();
+        let of_bob = Resource {
+            owner: Owner::User(BOB),
+            ..known[0].clone()
+        };
+        let requests = Request::for_resources(vec![(of_bob, BTreeSet::new()); 200], &known);
+        assert_eq!(evaluator.decide(&requests.unwrap()).unwrap_err(), TooMuch);
+    }
+
+    #[test]
+    fn more_policies_than_are_evaluated_grant_nothing() {
+        let mut settings = settings(vec![
+            user(1, ALICE),
+            permission(2, PolicyKind::Resource, &[10], &[], &[1]),
+        ]);
+        assert!(ask(&settings, resource(10, &[]), &[]).permitted);
+        let more = (3..=MAX_POLICIES as u128 + 1).map(|id| user(id, ALICE));
+        settings.policies.extend(more);
+        assert!(!ask(&settings, resource(10, &[]), &[]).permitted);
+        settings.server.enforcement = Enforcement::Permissive;
+        assert!(!ask(&settings, resource(11, &[]), &[]).permitted);
     }
 }

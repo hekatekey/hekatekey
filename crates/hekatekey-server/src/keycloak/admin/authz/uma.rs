@@ -57,10 +57,9 @@ impl Server {
         state: &HekatekeyState,
         realm: &crate::keycloak::Realm,
         client: OAuthClient,
+        moment: &Moment,
     ) -> KcResult<Option<Self>> {
-        let settings = (store(state)?.settings(&client.client_id).await)
-            .map_err(db("reading a resource server"))?;
-        let Some(settings) = settings else {
+        let Some(settings) = settings_at(state, &client, moment).await? else {
             return Ok(None);
         };
         let names = |found: fn(&Target) -> bool| {
@@ -91,6 +90,7 @@ impl Server {
             client,
             settings,
             directory,
+            moment: moment.clone(),
         }))
     }
 

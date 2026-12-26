@@ -79,6 +79,15 @@ pub(super) struct Message {
     /// The raw query, which a redirect's signature covers; `None` for a form.
     query: Option<String>,
     pub relay_state: Option<String>,
+    idp_hint: Option<String>,
+}
+
+/// `kc_idp_hint` in the URL a sign-in starts at: the identity provider to go
+/// to instead of the sign-in page.
+fn idp_hint(uri: &axum::http::Uri) -> Option<String> {
+    form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+        .find(|(name, _)| name == "kc_idp_hint")
+        .and_then(|(_, value)| crate::broker::parse_hint(&value))
 }
 
 impl Message {
@@ -137,6 +146,7 @@ impl Message {
             encoded,
             query,
             relay_state,
+            idp_hint: idp_hint(&parts.uri),
         };
         Ok((message, parts.headers, ctx))
     }
@@ -404,7 +414,16 @@ pub(crate) async fn serve_realm_idp_initiated(
             force_authn: false,
             is_passive: false,
         };
-        sign_in::begin(state, &parts.headers, &ctx, sign_in, Arrival::Redirect).await
+        let hint = idp_hint(&parts.uri);
+        sign_in::begin(
+            state,
+            &parts.headers,
+            &ctx,
+            sign_in,
+            Arrival::Redirect,
+            hint,
+        )
+        .await
     };
     answer.await.unwrap_or_else(IntoResponse::into_response)
 }
@@ -506,7 +525,8 @@ async fn single_sign_on(
         force_authn: request.force_authn,
         is_passive: request.is_passive,
     };
-    sign_in::begin(state, headers, ctx, sign_in, arrival).await
+    let hint = message.idp_hint.clone();
+    sign_in::begin(state, headers, ctx, sign_in, arrival, hint).await
 }
 
 /// Take a `LogoutRequest`, or the answer to one of this server's.

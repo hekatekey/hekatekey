@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
-use crate::{keycloak_service_account_store, member_names};
+use crate::{keycloak_service_account_store, member_names, saml_store};
 
 pub const MIGRATIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS hekatekey_organizations (
@@ -967,7 +967,7 @@ pub struct AppliedMigration {
     pub applied_at: DateTime<Utc>,
 }
 
-const AUTHORIZATION_SERVICES: &str = "0023_authorization_services";
+const AUTHORIZATION_SERVICES: &str = "0026_authorization_services";
 
 /// Ordered registry of every schema migration bundle owned by this crate.
 pub const ALL_MIGRATIONS: &[Migration] = &[
@@ -1030,7 +1030,7 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
     Migration {
         version: "0012_saml",
         description: "SAML 2.0 Web SSO Service Provider and Identity Provider tables",
-        sql: crate::saml_store::MIGRATIONS,
+        sql: saml_store::MIGRATIONS,
     },
     Migration {
         version: "0013_client_enabled",
@@ -1051,7 +1051,7 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
     Migration {
         version: "0016_saml_signing_keys",
         description: "SAML signing keys and several certificates per SAML identity provider",
-        sql: crate::saml_store::SIGNING_KEY_MIGRATIONS,
+        sql: saml_store::SIGNING_KEY_MIGRATIONS,
     },
     Migration {
         version: "0017_keycloak_service_accounts",
@@ -1066,7 +1066,7 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
     Migration {
         version: "0019_saml_clients",
         description: "Keycloak's SAML clients: settings, roles, sessions and a realm's own key",
-        sql: crate::saml_store::CLIENT_MIGRATIONS,
+        sql: saml_store::CLIENT_MIGRATIONS,
     },
     Migration {
         version: "0020_session_lifetimes",
@@ -1084,12 +1084,28 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: crate::directory_store::MIGRATIONS,
     },
     Migration {
+        version: crate::keycloak_admin_store::MAIL_VERSION,
+        description: "The sealed password of a realm's mail server",
+        sql: crate::keycloak_admin_store::MAIL_MIGRATIONS,
+    },
+    Migration {
+        version: crate::settings_store::DOMAIN_VERSION,
+        description: "One organization for each custom domain",
+        sql: crate::settings_store::DOMAIN_MIGRATIONS,
+    },
+    Migration {
+        version: saml_store::PROVIDER_VERSION,
+        description:
+            "SAML identity providers: settings, metadata URL, and the sign-in they are for",
+        sql: saml_store::PROVIDER_MIGRATIONS,
+    },
+    Migration {
         version: AUTHORIZATION_SERVICES,
         description: "Keycloak Authorization Services: resources, scopes, policies and permissions",
         sql: crate::authorization_services_store::MIGRATIONS,
     },
     Migration {
-        version: "0024_uma_tickets",
+        version: "0027_uma_tickets",
         description: "What is asked of the owners of resources (UMA 2.0 permission tickets)",
         sql: crate::authorization_services_store::TICKET_MIGRATIONS,
     },
@@ -1192,8 +1208,40 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
             }
             sqlx::query(statement).execute(&mut *conn).await?;
         }
+        if migration.version == saml_store::PROVIDER_VERSION {
+            if !recorded.contains_key(migration.version) {
+                for (org, issuer) in saml_store::ambiguous_links(&mut *conn).await? {
+                    tracing::warn!(
+                        %org,
+                        issuer,
+                        "a SAML identity provider and a trusted JWT grant issuer have the same \
+                         name: their linked accounts stay with the SAML provider, and the issuer \
+                         links its subjects again"
+                    );
+                }
+                saml_store::separate_links(&mut *conn).await?;
+            }
+            for (org, alias) in crate::broker_store::duplicated_aliases(&mut *conn).await? {
+                tracing::warn!(
+                    %org,
+                    alias,
+                    "an OpenID Connect and a SAML identity provider have the same alias: \
+                     neither can be used on the sign-in page until one is disabled or deleted"
+                );
+            }
+        }
         if migration.version == member_names::VERSION {
             for note in member_names::move_imported_names(&mut *conn).await? {
+                tracing::warn!("{note}");
+            }
+        }
+        if migration.version == crate::keycloak_admin_store::MAIL_VERSION {
+            for note in crate::keycloak_admin_store::settle_realm_documents(&mut *conn).await? {
+                tracing::warn!("{note}");
+            }
+        }
+        if migration.version == crate::settings_store::DOMAIN_VERSION {
+            for note in crate::settings_store::mark_shared_domains(&mut *conn).await? {
                 tracing::warn!("{note}");
             }
         }
@@ -1374,6 +1422,210 @@ mod tests {
                 assert!(same, "{after}");
             }
         }
+        sqlx::query(&format!("DROP SCHEMA {schema_name} CASCADE"))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    /// What realms had kept without effect: the mail server and the
+    /// headers are forgotten, the languages become a setting, and an operator is told of each.
+    #[tokio::test]
+    async fn what_a_realm_had_kept_is_settled_once() {
+        use crate::keycloak_admin_store::{realm_mail_server, settle_realm_documents};
+        use serde_json::{json, Value};
+
+        let Ok(base_url) = std::env::var("HEKATEKEY_TEST_DATABASE_URL") else {
+            return;
+        };
+        let schema_name = format!("ws_realms_{}", Uuid::new_v4().simple());
+        let path = format!("SET search_path TO {schema_name}");
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .after_connect(move |conn, _| {
+                let path = path.clone();
+                Box::pin(async move { sqlx::query(&path).execute(conn).await.map(|_| ()) })
+            })
+            .connect(&base_url)
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query(&format!("CREATE SCHEMA {schema_name}"))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        run_statements(&mut conn).await.unwrap();
+
+        const FORGOTTEN: &str = "smtpServer";
+        const APPLIED: &str = "takes effect";
+        const HEADERS: &str = "\"xRobotsTag\":\"none\"";
+        const INVALID: &str = "not valid";
+        let smtp = json!({ "host": "m", "from": "a@b.test" });
+        let mut login = smtp.clone();
+        login["auth"] = json!("true");
+        login["user"] = json!("u");
+        let mut in_clear = login.clone();
+        in_clear["password"] = json!("in-the-clear");
+        let mut masked = login.clone();
+        masked["password"] = json!("**********");
+        // The document, the settings before and after, what is told.
+        type Case = (Value, Option<Value>, Option<Value>, &'static [&'static str]);
+        let cases: Vec<Case> = vec![
+            (json!({ "smtpServer": smtp }), None, None, &[FORGOTTEN]),
+            (json!({ "smtpServer": login }), None, None, &[FORGOTTEN]),
+            (json!({ "smtpServer": in_clear }), None, None, &[FORGOTTEN]),
+            (json!({ "smtpServer": masked }), None, None, &[FORGOTTEN]),
+            (
+                json!({ "smtpServer": { "host": "m" } }),
+                None,
+                None,
+                &[FORGOTTEN],
+            ),
+            (json!({ "smtpServer": {} }), None, None, &[]),
+            (
+                json!({ "smtpServer": { "host": "", "ssl": "false" } }),
+                None,
+                None,
+                &[],
+            ),
+            (
+                json!({
+                    "browserSecurityHeaders": { "xRobotsTag": "none", "xFrameOptions": "DENY" },
+                    "internationalizationEnabled": true, "supportedLocales": ["pt-BR"],
+                    "defaultLocale": "pt-BR"
+                }),
+                Some(json!({ "issuer": "https://a.test", "languages": null })),
+                Some(json!({
+                    "issuer": "https://a.test",
+                    "languages": { "enabled": true, "supported": ["pt-BR"], "default": "pt-BR" }
+                })),
+                &[HEADERS, APPLIED],
+            ),
+            (
+                json!({ "internationalizationEnabled": false, "supportedLocales": ["en"] }),
+                None,
+                Some(json!({
+                    "languages": { "enabled": false, "supported": ["en"] }
+                })),
+                &[APPLIED],
+            ),
+            // Settings of its own stay.
+            (
+                json!({ "supportedLocales": ["en"] }),
+                Some(json!({ "languages": { "enabled": false } })),
+                Some(json!({ "languages": { "enabled": false } })),
+                &["settings have languages"],
+            ),
+            (
+                json!({ "browserSecurityHeaders": { "xRobotsTag": "none" } }),
+                Some(json!({ "securityHeaders": { "referrerPolicy": "" } })),
+                Some(json!({ "securityHeaders": { "referrerPolicy": "" } })),
+                &[HEADERS],
+            ),
+            // What a write would refuse.
+            (
+                json!({ "browserSecurityHeaders": { "xFrameOptions": "ALLOWALL" } }),
+                None,
+                None,
+                &["ALLOWALL"],
+            ),
+            (
+                json!({ "browserSecurityHeaders": "none" }),
+                None,
+                None,
+                &["browserSecurityHeaders"],
+            ),
+            (json!({ "defaultLocale": "a b" }), None, None, &[INVALID]),
+            // What every realm read and written back had, and the deployment's.
+            (
+                json!({ "internationalizationEnabled": false, "supportedLocales": [] }),
+                None,
+                None,
+                &[],
+            ),
+            (
+                json!({ "browserSecurityHeaders": { "referrerPolicy": "no-referrer" } }),
+                None,
+                None,
+                &[],
+            ),
+            (json!({}), None, None, &[]),
+        ];
+        let mut organizations = Vec::new();
+        for (realm, settings, ..) in &cases {
+            let org = Uuid::now_v7();
+            organizations.push(org);
+            sqlx::query("INSERT INTO hekatekey_organizations (org_id, name) VALUES ($1, 'Acme')")
+                .bind(org)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            let mut realm = realm.clone();
+            realm["displayNameHtml"] = json!("<b>Acme</b>");
+            sqlx::query(
+                "INSERT INTO hekatekey_keycloak_realms (org_id, representation) VALUES ($1, $2)",
+            )
+            .bind(org)
+            .bind(realm)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+            if let Some(settings) = settings {
+                sqlx::query(
+                    "INSERT INTO hekatekey_settings (id, org_id, document) \
+                     VALUES ('org:' || $1::text, $1, $2)",
+                )
+                .bind(org)
+                .bind(settings)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            }
+        }
+        let notes = settle_realm_documents(&mut conn).await.unwrap();
+        for (org, (realm, _, _, told)) in organizations.iter().zip(&cases) {
+            let of_it: Vec<&String> = notes
+                .iter()
+                .filter(|note| note.contains(&org.to_string()))
+                .collect();
+            assert_eq!(of_it.len(), told.len(), "{realm}: {of_it:?}");
+            for (note, told) in of_it.iter().zip(*told) {
+                assert!(note.contains(told), "{realm}: {note}");
+            }
+        }
+        assert!(!notes.concat().contains("in-the-clear"));
+        // Again, alone and with the migration, changes nothing.
+        assert!(settle_realm_documents(&mut conn).await.unwrap().is_empty());
+        sqlx::query(
+            "UPDATE hekatekey_schema_migrations SET checksum_sha256 = 'stale' \
+             WHERE version LIKE '%_realm_mail'",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        run_statements(&mut conn).await.unwrap();
+        for (org, (realm, before, after, _)) in organizations.iter().zip(&cases) {
+            let kept: Value = sqlx::query_scalar(
+                "SELECT representation FROM hekatekey_keycloak_realms WHERE org_id = $1",
+            )
+            .bind(org)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+            assert_eq!(kept, json!({ "displayNameHtml": "<b>Acme</b>" }), "{realm}");
+            let settings: Option<(Value, i64)> = sqlx::query_as(
+                "SELECT document, version FROM hekatekey_settings WHERE org_id = $1",
+            )
+            .bind(org)
+            .fetch_optional(&mut *conn)
+            .await
+            .unwrap();
+            let changed = before.is_some() && before != after;
+            let expected = after.clone().map(|after| (after, 1 + i64::from(changed)));
+            assert_eq!(settings, expected, "{realm}");
+            assert!(realm_mail_server(&pool, *org).await.unwrap().is_none());
+        }
+        drop(conn);
         sqlx::query(&format!("DROP SCHEMA {schema_name} CASCADE"))
             .execute(&pool)
             .await

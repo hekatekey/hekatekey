@@ -161,7 +161,7 @@ pub async fn forgot_password(
                 Err(e) => Err(e),
             };
             match sent {
-                Ok(true) => {
+                Ok(ResetMail::Sent) => {
                     record(
                         &auth,
                         client
@@ -170,7 +170,7 @@ pub async fn forgot_password(
                     )
                     .await
                 }
-                Ok(false) => {}
+                Ok(_) => {}
                 Err(_) => {
                     tracing::warn!(user_id = %user.user_id, "password reset request failed")
                 }
@@ -208,14 +208,22 @@ async fn link_ttl(
     }
 }
 
-/// Everything `forgot` does after answering: whether a link was sent. Each
-/// early `Ok(false)` is a case the requester must not be able to
-/// tell apart from a sent link.
+/// What became of a request for a reset link. Whoever asked for their own
+/// must not be able to tell these apart.
+pub(crate) enum ResetMail {
+    Sent,
+    /// The account had as many as it may within the hour.
+    TooMany,
+    /// The account or the deployment has no use for one.
+    Pointless,
+}
+
+/// Everything `forgot` does after answering.
 pub(crate) async fn issue_password_reset(
     auth: &HekatekeyState,
     user: &User,
     lasting: Duration,
-) -> Result<bool, ApiError> {
+) -> Result<ResetMail, ApiError> {
     let email = match &user.email {
         Some(email) => Some(email.clone()),
         None => super::sign_in_name::directory_email(&auth.storage, None, user.user_id)
@@ -224,12 +232,12 @@ pub(crate) async fn issue_password_reset(
     };
     let Some(email) = email.as_deref() else {
         tracing::info!(user_id = %user.user_id, "no password reset: the account has no email");
-        return Ok(false);
+        return Ok(ResetMail::Pointless);
     };
     let settings = auth.global_settings().await?;
     let Some(base_url) = settings.auth.public_url.as_deref() else {
         tracing::warn!("the publicUrl setting is empty: password reset links cannot be sent");
-        return Ok(false);
+        return Ok(ResetMail::Pointless);
     };
     let from_directory = link_of(auth, user.user_id)
         .await
@@ -237,13 +245,13 @@ pub(crate) async fn issue_password_reset(
         .is_some();
     if from_directory {
         if matches!(keeper(auth, user.user_id).await?, Keeper::ReadOnly) {
-            return Ok(false);
+            return Ok(ResetMail::Pointless);
         }
     } else {
         match auth.credentials.get_password_hash(user.user_id).await {
             Ok(_) => {}
             // No first-party password: never let a reset create one.
-            Err(e) if e.status_code() == 404 => return Ok(false),
+            Err(e) if e.status_code() == 404 => return Ok(ResetMail::Pointless),
             Err(e) => return Err(internal_error("password reset: credential lookup", e)),
         }
     }
@@ -255,8 +263,13 @@ pub(crate) async fn issue_password_reset(
         .map_err(|e| internal_error("password reset: counting requests", e))?;
     if !may_request_password_reset(recent, DEFAULT_MAX_PASSWORD_RESETS_PER_WINDOW) {
         tracing::info!(user_id = %user.user_id, "password reset request over the cap, dropped");
-        return Ok(false);
+        return Ok(ResetMail::TooMany);
     }
+    // Before the token, which counts and replaces the one before: a mail
+    // server that cannot be used costs neither.
+    let mailer = crate::keycloak::mail::mailer_of_account(auth, user.user_id, &settings)
+        .await
+        .map_err(|e| internal_error("password reset: choosing the mail server", e))?;
 
     let token = generate_password_reset_token();
     auth.password_resets
@@ -266,12 +279,12 @@ pub(crate) async fn issue_password_reset(
 
     let link = public_link(base_url, &password_reset_path(&token));
     let message = password_reset_email(email, &link, lasting.num_minutes());
-    auth.mailer(&settings)
+    mailer
         .send(&message)
         .await
         .map_err(|e| internal_error("password reset: sending the email", e))?;
     tracing::info!(user_id = %user.user_id, "password reset requested");
-    Ok(true)
+    Ok(ResetMail::Sent)
 }
 
 /// Set a new password with the token from a reset link. Signs the account

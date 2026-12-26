@@ -59,6 +59,7 @@ pub fn storage(pool: PgPool) -> Storage {
         identity_providers: Arc::new(PgIdentityProviderStore::new(pool.clone())),
         broker_states: Arc::new(PgBrokerStateStore::new(pool.clone())),
         broker_identities: Arc::new(PgBrokerFederatedIdentityStore::new(pool.clone())),
+        saml_identities: Arc::new(PgBrokerFederatedIdentityStore::saml(pool.clone())),
         subject_salt: Arc::new(PgSubjectSaltStore::new(pool.clone())),
         scim: Arc::new(PgScimStore::new(pool.clone())),
         ssf: Arc::new(PgSsfStore::new(pool.clone())),
@@ -190,7 +191,7 @@ impl OidcStore for PgOidcStore {
         PgOidcStore::set_email_verified(self, user_id, verified).await
     }
 
-    async fn organization_by_slug(&self, slug: &str) -> Result<Option<Uuid>, Error> {
+    async fn organization_by_slug(&self, slug: &str) -> Result<Option<(Uuid, String)>, Error> {
         PgOidcStore::organization_by_slug(self, slug).await
     }
 

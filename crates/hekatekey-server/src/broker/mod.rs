@@ -8,6 +8,7 @@
 //!   `GET /auth/broker/{org}/{alias}/callback`, and Keycloak realm aliases
 //!   `/realms/{realm}/broker/{alias}/login` and `/endpoint`).
 
+pub(crate) mod account;
 pub mod admin;
 pub mod flow;
 
@@ -17,7 +18,9 @@ use axum::http::StatusCode;
 use hekatekey_identity::broker::{
     broker_secret_label, discovery_url_for_issuer, parse_discovery_document, validate_alias,
     validate_provider_fields, IdentityProvider, ProviderConfigValidation, ProviderPreset,
+    MAX_ALIAS_LEN,
 };
+use hekatekey_identity::saml::models::SamlIdentityProvider;
 use hekatekey_identity::signing_key::SealedPrivateKey;
 use uuid::Uuid;
 
@@ -71,6 +74,95 @@ pub(crate) struct PreparedProvider {
     pub enabled: bool,
     pub jit_provisioning: bool,
     pub link_by_verified_email: bool,
+}
+
+/// The alias `kc_idp_hint` names.
+pub(crate) fn parse_hint(raw: &str) -> Option<String> {
+    Some(raw.trim().to_ascii_lowercase())
+        .filter(|alias| !alias.is_empty() && alias.len() <= MAX_ALIAS_LEN)
+}
+
+/// A provider the sign-in page offers.
+pub(crate) struct Offered {
+    pub alias: String,
+    pub display_name: String,
+    pub preset: &'static str,
+}
+
+/// The enabled identity providers of organization `org_id`, of both
+/// protocols, by name.
+pub(crate) async fn offered(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> Result<Vec<Offered>, ApiError> {
+    let failed = |e| internal_error("listing identity providers", e);
+    let mut offered: Vec<Offered> = state
+        .storage
+        .identity_providers
+        .list_enabled(org_id)
+        .await
+        .map_err(failed)?
+        .into_iter()
+        .map(|p| Offered {
+            alias: p.alias,
+            display_name: p.display_name,
+            preset: p.provider_preset.as_str(),
+        })
+        .collect();
+    let saml = state
+        .saml
+        .store
+        .list_providers(org_id)
+        .await
+        .map_err(failed)?;
+    offered.extend(saml.into_iter().filter(|p| p.enabled).map(|p| Offered {
+        alias: p.alias,
+        display_name: p.display_name,
+        preset: "saml",
+    }));
+    offered.sort_by_key(|p| p.display_name.to_lowercase());
+    Ok(offered)
+}
+
+/// Where a browser starts to sign in with provider `alias` of `org_id`, for
+/// `interaction`. `base` is the issuer, or its path.
+pub(crate) fn sign_in_url(base: &str, org_id: Uuid, alias: &str, interaction: Uuid) -> String {
+    let base = base.trim_end_matches('/');
+    if crate::keycloak::current().is_some() {
+        format!("{base}/broker/{alias}/login?interaction={interaction}")
+    } else {
+        format!("{base}/auth/broker/{org_id}/{alias}/login?interaction={interaction}")
+    }
+}
+
+/// Whether organization `org_id` has a provider `alias`, of either protocol.
+pub(crate) async fn alias_taken(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    alias: &str,
+) -> Result<bool, ApiError> {
+    let failed = |e| internal_error("checking an identity provider alias", e);
+    let oidc = state.storage.identity_providers.get_by_alias(org_id, alias);
+    if oidc.await.map_err(failed)?.is_some() {
+        return Ok(true);
+    }
+    let saml = state.saml.store.get_provider_by_alias(org_id, alias);
+    Ok(saml.await.map_err(failed)?.is_some())
+}
+
+/// The enabled SAML provider `alias` of organization `org_id`.
+pub(crate) async fn saml_provider(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    alias: &str,
+) -> Result<Option<SamlIdentityProvider>, ApiError> {
+    state
+        .saml
+        .store
+        .get_provider_by_alias(org_id, alias)
+        .await
+        .map(|provider| provider.filter(|p| p.enabled))
+        .map_err(|e| internal_error("loading a SAML provider", e))
 }
 
 fn non_empty(v: Option<String>) -> Option<String> {
@@ -239,5 +331,6 @@ pub(crate) async fn resolve_org_id(
         .oidc
         .organization_by_slug(raw)
         .await
+        .map(|found| found.map(|(org_id, _)| org_id))
         .map_err(|e| internal_error("organization lookup", e))
 }

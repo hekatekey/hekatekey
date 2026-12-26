@@ -34,6 +34,7 @@ from = "Hekatekey <auth@example.com>"
 tls = "starttls"                       # "starttls" | "tls" | "none"
 username = "smtp-user"
 password_file = "smtp-password"        # relative to this file
+timeout_seconds = 30                   # default; for a whole send, not only for connecting
 
 [telemetry]                            # optional
 otlp_endpoint = "https://otel.example.com/v1/traces"  # OTLP/HTTP; without it, no trace is exported
@@ -79,7 +80,8 @@ What applies to which connection:
 | URLs chosen by other parties (those listed first above, but for LDAP) | yes | yes | refused unless in `allowed_private_hosts`; `https` only, no redirects |
 | LDAP directories | yes | no | refused unless in `allowed_private_hosts`; `ldaps` or StartTLS only, unless `allow_plaintext_ldap`; no referrals |
 | Breached-password check, telemetry collector | yes | yes | allowed: the operator chose the URL |
-| SMTP relay | yes | no | allowed |
+| SMTP relay of `[smtp]` | yes | no | allowed |
+| Mail server of an organization | yes | no | refused unless in `allowed_private_hosts` |
 | PostgreSQL | yes, added to the URL's own `sslrootcert`; the URL's `sslmode` decides whether the certificate is checked (`verify-ca`, `verify-full`) | no | allowed |
 
 ### Upgrading: the fields that moved here
@@ -314,6 +316,103 @@ Rules no password can meet together with the deployment's policy or with
 another organization that has members in common are stored, and reported in the
 `Hekatekey-Without-Effect` header and the log.
 
+### Pages of an organization
+
+`securityHeaders` in the organization settings replaces headers of the
+organization's hosted pages. It is Keycloak's `browserSecurityHeaders`, which
+the Admin API reads and writes; there, a header left out stays as it is. In
+the settings, a header left out is the deployment's. An empty one is not sent.
+
+| Field | Header | Deployment's |
+|---|---|---|
+| `xFrameOptions` | `X-Frame-Options`: `DENY` or `SAMEORIGIN` | `DENY` |
+| `contentSecurityPolicy` | `Content-Security-Policy` | `frame-ancestors 'none'` |
+| `contentSecurityPolicyReportOnly` | `Content-Security-Policy-Report-Only` | not sent |
+| `xContentTypeOptions` | `X-Content-Type-Options` | `nosniff` |
+| `xRobotsTag` | `X-Robots-Tag` | not sent |
+| `strictTransportSecurity` | `Strict-Transport-Security` | not sent |
+| `referrerPolicy` | `Referrer-Policy` | `no-referrer` |
+
+`contentSecurityPolicy` decides with `frame-ancestors` who may put a page in a
+frame. Its other directives are sent as a second policy next to the page's own
+(`default-src 'self'; script-src 'none'; …`), so they can forbid more, never
+allow more. They do not stop a page's own script or frames: the pages that
+answer an application with a form or sign out of applications in frames get
+these added to the policy. To let another origin frame the sign-in page, name
+it in `frame-ancestors` and empty `xFrameOptions`. `xFrameOptions` alone lets
+nobody in, because browsers follow `frame-ancestors`; the
+`Hekatekey-Without-Effect` header then names it.
+
+`xContentTypeOptions`, `xRobotsTag`, `strictTransportSecurity` and
+`referrerPolicy` are also on every other answer under the organization's
+`/realms/{slug}`. The console and the SAML pages that post by themselves keep
+their own headers.
+
+`languages` in the organization settings (Keycloak's
+`internationalizationEnabled`, `supportedLocales`, `defaultLocale`) says which
+languages the pages under `/realms/{slug}` come in:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | `false`: English only. |
+| `supported` | `["en", "pt-BR"]` | Language tags. The pages are written in English and Portuguese; other tags are kept without effect. |
+| `default` | none | For a browser that asks for none of them; without it, English. |
+
+Outside the realm's URLs a page follows the browser. Emails are in English.
+
+### Mail of an organization
+
+An organization can send as itself, through its own mail server: its realm's
+`smtpServer`, written by a platform operator at `PUT /admin/realms/{slug}`.
+Invitations, password reset links and approval requests then go through it;
+without one, through the deployment's (`[smtp]` or `mailer`).
+
+| Member | Meaning |
+|---|---|
+| `host`, `port` | The server. Without `port`: 465 with `ssl`, else 25. |
+| `ssl`, `starttls` | TLS from the first byte, or required before anything is sent. Neither: in clear. |
+| `auth`, `user`, `password` | Sign in with a user name and a password. Without `auth: true` the other two are not kept. |
+| `from`, `fromDisplayName` | The sender (`from` is required). |
+| `replyTo`, `replyToDisplayName` | Where answers go. |
+| `envelopeFrom` | The return path, when it is not `from`; `<>` for none. |
+| `timeout` | Milliseconds, 1 to 60000 (default 30000), for the whole send: finding the server, connecting, and its answer to the message. |
+
+- The password is sealed (see [Sealing](#sealing)) and reads as `**********`.
+  Written back, that keeps it, unless `host`, `port`, `user`, `ssl` or
+  `starttls` changes: then the password has to be written again.
+- Other members (`authType: token`, `connectionTimeout`, …) are refused or
+  named in the `Hekatekey-Without-Effect` header.
+- The server is reached like any URL other parties choose: a private address
+  has to be in `allowed_private_hosts`. A server that cannot be used is an
+  error in the log; the mail is not sent through the deployment's instead.
+- A password reset link opens the account in every organization it belongs to.
+  For an account of several organizations, or of a platform operator, it goes
+  through the deployment's server, never through one of theirs.
+- An account gets up to three password reset emails an hour. One the mail server
+  did not take counts too, unless the server could not even be looked for: a
+  forbidden address, a name that does not resolve.
+- A new password is written to the audit log as the change
+  `smtpServer.password`, without its value.
+
+### Upgrading: the mail server, headers and languages of a realm
+
+Before migration `0023_realm_mail` a realm kept its `smtpServer`,
+`browserSecurityHeaders`, `internationalizationEnabled`, `supportedLocales`
+and `defaultLocale` without acting on them. The migration settles what is
+there, with a warning in the log for each realm:
+
+- **`smtpServer` is forgotten**, because until then every administrator of the
+  realm could write it. A platform operator writes it again. If it had a
+  password, change that password at the mail server too: it was stored in clear,
+  and backups of the database still have it.
+- **`browserSecurityHeaders` is forgotten** for the same reason. The warning
+  has the values, for a platform operator to write again those that are wanted.
+- **Languages take effect**: they become `languages` in the organization's
+  settings, unless it has these already. The warning has the values. What a
+  write would refuse is left out, and named with the reason.
+- `internationalizationEnabled: false` alone is not carried over: a realm that
+  was read and written back had it without anyone asking for it.
+
 ### Passkeys (WebAuthn)
 
 | Field | Type | Default | Scope | Meaning |
@@ -426,8 +525,49 @@ In the other direction, a SAML identity provider of an organization
 (`/organizations/current/saml/providers`) has a list of certificates,
 `x509CertsPem`, at most ten, and a response signed by any of them is accepted.
 Importing `metadataXml` keeps every certificate marked for signing or not marked
-at all. The metadata is not read again by itself: import it again when the
-identity provider publishes a new certificate.
+at all, and is read once.
+
+With `metadataUrl` in its place, the server reads the metadata itself, over
+HTTPS and under the rules of [outbound connections](#private-addresses), and
+again when the document's `cacheDuration` says so (between five minutes and a
+day; an hour without it), and in any case five minutes before its
+`validUntil`. Being served by that address does not make a new
+certificate or a new sign-on URL trusted: either is taken only from a document
+signed by a certificate the provider already uses, or by
+`metadataCertificatePem` when there is one. Any other change is left out and
+recorded as `saml_metadata_refused`. Once a document was signed that way, an
+unsigned one is not taken at all, not even its `validUntil`. After checking it, an administrator takes
+it with `POST /organizations/current/saml/providers/{id}/metadata`. Once the
+document's `validUntil` has passed and no newer one could be read, nobody signs
+in through the provider.
+
+Register this server at the provider with the document at
+`/saml/{organization}/metadata?alias={alias}`. The organization can be named by
+its id or its slug in any of these URLs, but the entity id and the assertion
+consumer URL in the metadata and in requests always have the id,
+`/saml/{id}/metadata` and `/saml/{id}/{alias}/acs`, so that they stay the same
+when the slug changes. A provider that knew the organization by its slug must be
+given the new names.
+
+When the application asks for a new sign-in (`prompt=login`, `max_age`, a
+service provider's `ForceAuthn`), the request to the provider has `ForceAuthn`,
+and an answer with an older `AuthnInstant` is refused. `auth_time` is that
+`AuthnInstant`; an assertion without one is refused. The session here lasts from
+now on, however old the sign-in at the provider is. The provider's `NameID` is
+taken as an email only when its format is `emailAddress`. An account that is
+locked here does not come in through the provider.
+
+An alias is one provider's, OpenID Connect or SAML. Where an earlier version
+allowed the same alias for both, the upgrade warns in the log, and the sign-in
+page answers `409` for it until one is disabled or deleted.
+
+What the provider may do beyond that is off until turned on:
+
+| Field | Meaning |
+|---|---|
+| `linkByEmail` | Sign in to the member who has the email the provider asserts. SAML does not say whether an email was verified. A platform operator's account is never linked by email. |
+| `allowIdpInitiated` | Accept a response to no request of this server, as from an application portal. Without it, a response is accepted only in the browser that started the sign-in. |
+| `groupMappings` | Pairs of `value`, a group the provider names, and `groupId`, a group here. Each sign-in puts the user in the mapped groups that are asserted and takes them out of the others. No other group is touched or made, and a group with a role that administers the realm cannot be mapped. |
 
 ### DPoP (sender-constrained tokens)
 
@@ -536,7 +676,7 @@ the client did not register (when it registered
 | `oauth.requirePushedAuthorizationRequests` | boolean | `false` | global | Refuse every authorization request that does not come through `POST /oauth/par` (published as `require_pushed_authorization_requests`). A client can require it for itself with the `require_pushed_authorization_requests` metadata. |
 | `oauth.allowLoopbackHttpRedirects` | boolean | `false` | global | **Development only.** Web clients may receive authorization responses at the `http` redirect URIs on a loopback host (`localhost`, `127.0.0.1`, `[::1]`) that registration accepts — an application running on the developer's machine. Off, plain `http` is used only for a native app's loopback redirect (RFC 9700 §2.6, RFC 8252 §7.3). Never enable it on a server other machines reach. |
 | `theme` | object | `{}` | global, **organization** | The hosted pages' look: name, logos, colors, font, layout, footer links, text overrides. An organization's theme is laid over the global one field by field. See [ui-customization.md](ui-customization.md). |
-| `customDomain` | host name or `null` | `null` | **organization** only | Requests whose `Host` is this name are this organization's: its theme, and its organization preselected at sign-in (as if the request named `organization`). TLS and routing for the name are the reverse proxy's job, and the proxy must pass the original `Host`. The issuer does not change. |
+| `customDomain` | host name or `null` | `null` | **organization** only | Requests whose `Host` is this name are this organization's: its theme, and its organization preselected at sign-in (as if the request named `organization`). TLS and routing for the name are the reverse proxy's job, and the proxy must pass the original `Host`. The issuer does not change. A name is one organization's; see [below](#a-custom-domain-several-organizations-have) for a database that had it twice. |
 
 What only the provider decides about a client — never the client itself,
 so dynamic registration cannot set it — is the **client policy**, managed
@@ -555,6 +695,23 @@ by platform operators at `GET|PUT /admin/oauth-clients/{client_id}/policy`:
 Resources (RFC 8707 resource indicators, which become the access token's
 `aud`) are registered globally by operators (`/admin/resources`) or per
 organization by its owners and admins (`/organizations/current/resources`).
+
+### A custom domain several organizations have
+
+A write that gives an organization the `customDomain` of another is answered
+with 400, also when both are written at the same time. Names are compared as
+the `Host` header is: without the port and the final dot, in any case.
+
+Before migration `0024_custom_domains` two writes at the same time could leave
+one name in two organizations. The migration does not choose between them and
+changes no settings: it logs a warning with the name and the organizations.
+Until an operator removes it from all but one,
+
+- a request on that name is no organization's, as on a name nobody has;
+- these organizations' other settings can be changed as before, and nobody
+  else can take the name.
+
+The one that is left then has it, without a restart.
 
 ### Logout
 
@@ -633,7 +790,7 @@ Organization document fields for clients:
 | `registrationPolicy` | string | Overrides `clients.registration.policy` for registrations into this organization. |
 | `metadataDocumentAllowedDomains`, `metadataDocumentDeniedDomains` | lists | Replace the global lists when this organization is involved. |
 | `authorizationDetailsTypes` | list | RFC 9396 types this organization accepts besides the global ones (same shape as `authorizationDetails.types`). |
-| `jwtBearerIssuers` | list | Issuers whose JWT authorization grants (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, RFC 7523) this organization's clients may exchange for a member's access token. Each entry: `issuer` (the exact `iss`), exactly one of `jwks` (a JWK Set) and `jwksUri` (https), `algorithms` (default: every asymmetric one), `linkByEmail` (default `true`: an unknown `sub` is linked to the active member with the assertion's `email` when `email_verified` is `true`), `allowedClients` (default: any client of the organization registered for the grant), `idJag` (default `true`: accept Identity Assertion JWT Authorization Grants, `typ: oauth-id-jag+jwt`, which must name the presenting client). |
+| `jwtBearerIssuers` | list | Issuers whose JWT authorization grants (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, RFC 7523) this organization's clients may exchange for a member's access token. Each entry: `issuer` (the exact `iss`), exactly one of `jwks` (a JWK Set) and `jwksUri` (https), `algorithms` (default: every asymmetric one), `linkByEmail` (default `true`: an unknown `sub` is linked to the active member with the assertion's `email` when `email_verified` is `true`; a platform operator is never linked nor signed in, and a locked account gets no token), `allowedClients` (default: any client of the organization registered for the grant), `idJag` (default `true`: accept Identity Assertion JWT Authorization Grants, `typ: oauth-id-jag+jwt`, which must name the presenting client). |
 
 Clients also register, for the grants above: `grant_types` with
 `urn:ietf:params:oauth:grant-type:device_code` (a device client needs no

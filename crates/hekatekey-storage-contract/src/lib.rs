@@ -255,6 +255,7 @@ macro_rules! directory_contract {
             directories::links_are_kept_per_organization,
             directories::a_member_goes_by_the_email_of_the_document,
             directories::a_suspension_has_its_reasons,
+            directories::the_later_answer_about_a_member_stands,
             directories::a_mappers_group_is_created_once,
             directories::one_instance_synchronizes_a_directory,
         }
@@ -270,6 +271,7 @@ macro_rules! keycloak_contract {
             keycloak::a_service_account_goes_with_its_client_and_the_grant,
             keycloak::a_service_account_holds_roles_and_groups,
             keycloak::a_realm_gets_its_admin_roles_once,
+            keycloak::a_realm_keeps_its_mail_server_and_password_together,
         }
     };
 }
@@ -288,6 +290,11 @@ macro_rules! saml_contract {
             saml::a_client_name_is_one_clients,
             saml::a_persistent_name_id_is_given_once,
             saml::a_realm_may_have_its_own_saml_key,
+            saml::an_identity_provider_keeps_its_settings,
+            saml::provider_metadata_is_refreshed_once_and_not_over_a_change,
+            saml::a_link_goes_with_its_provider,
+            saml::an_alias_is_one_providers,
+            saml::a_saml_request_is_answered_once_for_its_interaction,
         }
     };
 }
@@ -300,6 +307,8 @@ macro_rules! configuration_contract {
         $crate::contract_tests! { $open;
             configuration::a_client_policy_keeps_the_clients_lifetimes,
             configuration::settings_are_replaced_only_at_the_version_that_was_read,
+            configuration::a_custom_domain_is_of_one_organization,
+            configuration::of_writes_at_once_one_has_the_custom_domain,
         }
     };
 }
@@ -318,6 +327,9 @@ macro_rules! authorization_services_contract {
             authorization_services::a_permission_goes_with_the_last_resource_it_was_about,
             authorization_services::a_ticket_is_made_once_and_granted_or_removed,
             authorization_services::a_ticket_stays_in_its_resource_server_and_goes_with_what_it_names,
+            authorization_services::a_change_is_made_to_what_was_read,
+            authorization_services::settings_and_resources_are_read_at_one_moment,
+            authorization_services::a_resource_server_and_a_public_client_exclude_each_other,
         }
     };
 }

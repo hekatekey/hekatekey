@@ -50,6 +50,7 @@ mod permissions;
 mod profile;
 mod realms;
 mod roles;
+pub(crate) use roles::group_administers;
 mod saml_clients;
 mod scopes;
 pub(crate) mod service_accounts;
@@ -646,6 +647,10 @@ impl KcError {
     pub fn status(&self) -> StatusCode {
         self.status
     }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
 }
 
 impl IntoResponse for KcError {
@@ -779,12 +784,10 @@ pub(crate) fn realm_name(org_id: Uuid, slug: Option<String>) -> String {
 /// The organization a realm name names, if any.
 pub(crate) async fn find_realm(state: &HekatekeyState, name: &str) -> KcResult<Option<Realm>> {
     let oidc = &state.storage.oidc;
-    if let Some(org_id) = oidc.organization_by_slug(name).await? {
-        let slug = oidc.organization_slug(org_id).await?;
-        return Ok(Some(Realm {
-            org_id,
-            name: realm_name(org_id, slug),
-        }));
+    if let Some((org_id, slug)) = oidc.organization_by_slug(name).await? {
+        let realm = Realm { org_id, name: slug };
+        // Realm names are told apart by case, as in Keycloak.
+        return Ok(Some(realm).filter(|realm| realm.name == name));
     }
     let Ok(org_id) = Uuid::parse_str(name) else {
         return Ok(None);

@@ -15,6 +15,7 @@ use hekatekey_server::testing::ldap::{
     Fault, Security, TestLdap, BIND_DN, BIND_PASSWORD, GROUPS, PEOPLE,
 };
 use hekatekey_server::testing::scim::{bearer, mint, send, Resp};
+use hekatekey_server::testing::smtp::SmtpRelay;
 use hekatekey_server::testing::{isolated_pool, oidc::*, serve, spawn_with_routes, App, TestDb};
 use hekatekey_server::HekatekeyState;
 use reqwest::Method;
@@ -802,6 +803,23 @@ async fn a_directorys_sign_in_holds_in_its_organization_and_operates_nothing() {
         let refused = send(bearer(&token).get(world.app.url(path))).await;
         assert_eq!(refused.status, 403, "{path}: {}", refused.text);
     }
+
+    // Nor as the organization's owner what only an owner does.
+    let org = uuid::Uuid::parse_str(&world.owner.org).unwrap();
+    let owner = hekatekey_identity::role::Role::Owner;
+    let orgs = &world.app.state.storage().orgs;
+    orgs.change_member_role(org, ana_id, owner).await.unwrap();
+    let transfer = browser
+        .http
+        .post(world.app.url("/organizations/current/transfer-ownership"))
+        .json(&json!({ "userId": world.owner.user_id }));
+    let refused = send(transfer).await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    assert!(
+        refused.text.contains("identity provider"),
+        "{}",
+        refused.text
+    );
 
     // The sign-in that belongs to no organization does not take it.
     let login = |name: &str, password: &str| {
@@ -1973,6 +1991,48 @@ async fn what_cannot_be_read_of_a_member_is_not_their_leaving() {
     world.done().await;
 }
 
+/// A check and a refresh go on at the same time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_does_not_keep_a_refresh_from_what_it_read() {
+    let world = world!("ldap_check_and_refresh");
+    world.ldap.add_person("ana", SECRET);
+    let ana = dn("ana");
+    world.ldap.add_group("sales", &[&ana]);
+    let directory = world.connect(&[]).await;
+    let config = [("groups.dn", GROUPS), ("mode", "READ_ONLY")];
+    world.mapper(&directory, "group-ldap-mapper", &config).await;
+    assert_eq!(world.try_in("ana", SECRET).await, Signed::In);
+
+    world.ldap.set(&format!("cn=sales,{GROUPS}"), "member", &[]);
+    world.ldap.add_group("support", &[&ana]);
+    world.an_hour_later().await;
+    // As if a check had looked at them after the refresh read their entry.
+    let checked = async |suspended: bool| {
+        let sql = "UPDATE hekatekey_directory_users \
+                   SET checked_at = now() + interval '1 hour', suspended = $1";
+        let sql = sqlx::query(sql).bind(suspended);
+        sql.execute(&world.pool).await.unwrap();
+    };
+    checked(false).await;
+    assert_eq!(world.worker().await, 2);
+    assert_eq!(world.groups_of("ana").await, ["/support"]);
+
+    // Whether they may come in is what the later one found.
+    world.an_hour_later().await;
+    checked(true).await;
+    world.ldap.set(&ana, "sn", &["Souza"]);
+    assert_eq!(world.worker().await, 2);
+    let user = world.user("ana").await.unwrap();
+    assert_eq!(user["lastName"], "Souza");
+    let link = "SELECT suspended AND checked_at > now() + interval '30 minutes' \
+                FROM hekatekey_directory_users";
+    let link = sqlx::query_scalar::<_, bool>(link);
+    assert!(link.fetch_one(&world.pool).await.unwrap());
+    // Nor by signing in, until the directory is asked again.
+    world.is_refused("ana", SECRET).await;
+    world.done().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn groups_follow_the_directory_without_a_sign_in() {
     let world = world!("ldap_group_check");
@@ -2479,6 +2539,56 @@ async fn an_email_a_directory_states_is_the_organizations_only() {
     world.full_sync(&directory).await;
     let account = orgs.get_user_by_email(email).await.unwrap();
     assert_eq!(account.user_id.to_string(), owner.user_id);
+    world.done().await;
+}
+
+/// A new password for someone whose only email is the directory's: through
+/// their realm's mail server, unless they operate the platform.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directorys_user_is_mailed_by_their_realms_server() {
+    let deployment = Arc::new(Mail::default());
+    let (ldap, relay) = (
+        TestLdap::start(Security::Tls).await,
+        SmtpRelay::start().await,
+    );
+    let config = OutboundConfig {
+        trusted_cas: vec![ldap.ca_der.clone().into(), relay.ca_der.clone().into()],
+        private_hosts: PrivateHosts::parse(&["localhost"]).unwrap(),
+        ..OutboundConfig::default()
+    };
+    let (outbound, mailer) = (Arc::new(Outbound::new(config).unwrap()), deployment.clone());
+    let customize = |state: HekatekeyState| state.with_outbound(outbound).with_mailer(mailer);
+    let settings = json!({ "publicUrl": "https://id.example.test" });
+    let Some(world) = world_from("ldap_mail_server", ldap, settings, customize).await else {
+        return;
+    };
+    world.ldap.add_person("ana", SECRET);
+    world.connect(&[("editMode", "WRITABLE")]).await;
+    world.tokens("ana", SECRET).await;
+    let smtp = json!({ "smtpServer": {
+        "host": "localhost", "port": relay.port, "ssl": true, "from": "login@acme.test",
+    } });
+    let set = world.admin(Method::PUT, "", smtp).await;
+    assert_eq!(set.status, 204, "{}", set.text);
+
+    let id = world.id_of("ana").await;
+    let path = format!("/users/{id}/execute-actions-email");
+    let sent = async || {
+        let sent = world
+            .admin(Method::PUT, &path, json!(["UPDATE_PASSWORD"]))
+            .await;
+        assert_eq!(sent.status, 204, "{}", sent.text);
+        let own = relay.messages();
+        let to_ana = own.iter().filter(|m| m.contains("ana@directory.example"));
+        let theirs = deployment.0.lock().unwrap();
+        let by_deployment = theirs.iter().filter(|m| m.to == "ana@directory.example");
+        (to_ana.count(), by_deployment.count())
+    };
+    assert_eq!(sent().await, (1, 0));
+    let admins = &world.app.state.storage().admin;
+    let ana = uuid::Uuid::parse_str(&id).unwrap();
+    admins.grant_platform_admin(ana).await.unwrap();
+    assert_eq!(sent().await, (1, 1));
     world.done().await;
 }
 

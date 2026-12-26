@@ -23,6 +23,7 @@ use hekatekey_identity::authorization::{validate_resource_indicator, ResourceSer
 use hekatekey_identity::oauth_client::{validate_redirect_uri, ApplicationType, OAuthClient};
 use hekatekey_identity::role::Role;
 use hekatekey_identity::session_lifetimes::ClientLifetimes;
+use hekatekey_identity::slug::{is_valid_slug, SLUG_RULE};
 use hekatekey_identity::storage::StoredClientPolicy;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -609,20 +610,10 @@ pub async fn org_delete_resource(
 #[derive(Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SlugDocument {
-    /// 2 to 63 characters of `a-z`, `0-9` and `-`, not starting or ending
-    /// with `-`. `null` removes the slug.
+    /// 1 to 255 characters of `A-Z`, `a-z`, `0-9`, `-`, `_` and `.`, starting
+    /// with a letter, a digit or `_`; not a UUID, nor `master`. Unique
+    /// whatever the case. `null` removes the slug.
     pub slug: Option<String>,
-}
-
-/// Whether `slug` is an acceptable organization slug.
-pub fn is_valid_slug(slug: &str) -> bool {
-    (2..=63).contains(&slug.len())
-        && slug
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !slug.starts_with('-')
-        && !slug.ends_with('-')
-        && Uuid::parse_str(slug).is_err()
 }
 
 /// Set or clear the current organization's slug.
@@ -641,11 +632,12 @@ pub async fn put_organization_slug(
             "only owners set the organization's slug",
         ));
     }
-    let slug = document.slug.map(|slug| slug.trim().to_ascii_lowercase());
+    crate::auth::federated::require_direct_sign_in(&state, &user).await?;
+    let slug = document.slug.map(|slug| slug.trim().to_string());
     if slug.as_deref().is_some_and(|slug| !is_valid_slug(slug)) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "slug: 2 to 63 characters of a-z, 0-9 and -, not at either end",
+            format!("slug: {SLUG_RULE}"),
         ));
     }
     state
@@ -670,22 +662,6 @@ pub async fn put_organization_slug(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn slugs_are_short_lowercase_names_never_ids() {
-        assert!(is_valid_slug("acme"));
-        assert!(is_valid_slug("acme-2"));
-        for bad in [
-            "a",
-            "-acme",
-            "acme-",
-            "Acme",
-            "acme_co",
-            "0190f1e2-7a2b-7c3d-8e4f-5a6b7c8d9e0f",
-        ] {
-            assert!(!is_valid_slug(bad), "{bad}");
-        }
-    }
 
     #[test]
     fn policies_default_to_the_strict_choice_and_are_validated() {

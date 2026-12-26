@@ -7,9 +7,12 @@
 //! `uma_protection` role for resources and tickets, and reaches only what
 //! is their own.
 
+use std::collections::HashMap;
+
 use axum::body::to_bytes;
 use axum::extract::{FromRequestParts, Request};
 use axum::http::{header, HeaderValue, Method};
+use hekatekey_identity::authorization_services::evaluate::Request as Decidable;
 use hekatekey_identity::authorization_services::representation::shared_policy_json;
 use hekatekey_identity::authorization_services::uma::{
     owner_id, ticket_json, NewTicket, Ticket, PROTECTION_ROLE,
@@ -67,7 +70,6 @@ async fn serve(
     let client = ClientContext::from_request_parts(&mut parts, state)
         .await
         .map_err(|e| KcError::raw(e.into_response()))?;
-    let mut protection = Protection::open(state, realm, claims, client).await?;
     let query = parts.uri.query().unwrap_or_default().to_string();
     let bytes = to_bytes(body, MAX_BODY)
         .await
@@ -77,43 +79,69 @@ async fn serve(
     };
     let segments: Vec<&str> = tail.trim_matches('/').split('/').collect();
     let method = &parts.method;
-    match (method, segments.as_slice()) {
-        (_, ["resource_set", ..]) => {
-            protection.needs_role()?;
-            if !(protection.server.settings.server).allow_remote_resource_management {
-                return Err(error(
-                    StatusCode::BAD_REQUEST,
-                    "not_supported",
-                    "Remote management is disabled.",
-                ));
+    // The token and its proof are looked at once; the rest starts again when
+    // the resource server changed meanwhile. A change is made to it as it is
+    // now, so only what reads goes on from what was read before.
+    let seen = Moment::default();
+    consistently(|| async {
+        let moment = if method == Method::GET {
+            seen.clone()
+        } else {
+            Moment::default()
+        };
+        let (claims, client) = (claims.clone(), client.clone());
+        let protection = Protection::open(state, realm, claims, client, &moment).await?;
+        protection.answer(method, &segments, &query, &json).await
+    })
+    .await
+}
+
+impl Protection<'_> {
+    async fn answer(
+        mut self,
+        method: &Method,
+        segments: &[&str],
+        query: &str,
+        json: &(dyn Fn() -> KcResult<Value> + Send + Sync),
+    ) -> KcResult<Response> {
+        match (method, segments) {
+            (_, ["resource_set", ..]) => {
+                self.needs_role()?;
+                if !(self.server.settings.server).allow_remote_resource_management {
+                    return Err(error(
+                        StatusCode::BAD_REQUEST,
+                        "not_supported",
+                        "Remote management is disabled.",
+                    ));
+                }
+                match (method, &segments[1..]) {
+                    (&Method::POST, []) => self.create_resource(json()?).await,
+                    (&Method::GET, []) => self.resources(query).await,
+                    (&Method::GET, [id]) => self.resource(id).await,
+                    (&Method::PUT, [id]) => self.update_resource(id, json()?).await,
+                    (&Method::DELETE, [id]) => self.delete_resource(id).await,
+                    _ => Err(KcError::not_found("HTTP 404 Not Found")),
+                }
             }
-            match (method, &segments[1..]) {
-                (&Method::POST, []) => protection.create_resource(json()?).await,
-                (&Method::GET, []) => protection.resources(&query).await,
-                (&Method::GET, [id]) => protection.resource(id).await,
-                (&Method::PUT, [id]) => protection.update_resource(id, json()?).await,
-                (&Method::DELETE, [id]) => protection.delete_resource(id).await,
-                _ => Err(KcError::not_found("HTTP 404 Not Found")),
+            (&Method::POST, ["permission"]) => self.permission(json()?).await,
+            (_, ["permission", "ticket", rest @ ..]) => {
+                self.needs_role()?;
+                match (method, rest) {
+                    (&Method::POST, []) => self.create_ticket(json()?).await,
+                    (&Method::PUT, []) => self.update_ticket(json()?).await,
+                    (&Method::GET, []) => self.tickets(query, false).await,
+                    (&Method::GET, ["count"]) => self.tickets(query, true).await,
+                    (&Method::DELETE, [id]) => self.delete_ticket(id).await,
+                    _ => Err(KcError::not_found("HTTP 404 Not Found")),
+                }
             }
+            (&Method::GET, ["uma-policy"]) => self.policies(query).await,
+            (&Method::POST, ["uma-policy", id]) => self.create_policy(id, json()?).await,
+            (&Method::GET, ["uma-policy", id]) => self.policy(id).await,
+            (&Method::PUT, ["uma-policy", id]) => self.update_policy(id, json()?).await,
+            (&Method::DELETE, ["uma-policy", id]) => self.delete_policy(id).await,
+            _ => Err(KcError::not_found("HTTP 404 Not Found")),
         }
-        (&Method::POST, ["permission"]) => protection.permission(json()?).await,
-        (_, ["permission", "ticket", rest @ ..]) => {
-            protection.needs_role()?;
-            match (method, rest) {
-                (&Method::POST, []) => protection.create_ticket(json()?).await,
-                (&Method::PUT, []) => protection.update_ticket(json()?).await,
-                (&Method::GET, []) => protection.tickets(&query, false).await,
-                (&Method::GET, ["count"]) => protection.tickets(&query, true).await,
-                (&Method::DELETE, [id]) => protection.delete_ticket(id).await,
-                _ => Err(KcError::not_found("HTTP 404 Not Found")),
-            }
-        }
-        (&Method::GET, ["uma-policy"]) => protection.policies(&query).await,
-        (&Method::POST, ["uma-policy", id]) => protection.create_policy(id, json()?).await,
-        (&Method::GET, ["uma-policy", id]) => protection.policy(id).await,
-        (&Method::PUT, ["uma-policy", id]) => protection.update_policy(id, json()?).await,
-        (&Method::DELETE, ["uma-policy", id]) => protection.delete_policy(id).await,
-        _ => Err(KcError::not_found("HTTP 404 Not Found")),
     }
 }
 
@@ -198,6 +226,7 @@ impl<'a> Protection<'a> {
         realm: &crate::keycloak::Realm,
         claims: AccessTokenClaims,
         client: ClientContext,
+        moment: &Moment,
     ) -> KcResult<Self> {
         let no_server = || {
             error(
@@ -215,7 +244,9 @@ impl<'a> Protection<'a> {
             .filter(|client| client.enabled && client.org_id == Some(realm.org_id))
             .ok_or_else(no_server)?;
         let identity = Identity::of(&claims, &found.client_id).ok_or_else(no_server)?;
-        let server = open(state, realm, found).await?.ok_or_else(no_server)?;
+        let server = open(state, realm, found, moment)
+            .await?
+            .ok_or_else(no_server)?;
         Ok(Self {
             state,
             server,
@@ -454,8 +485,19 @@ impl<'a> Protection<'a> {
                 "Invalid permission request.",
             ));
         }
+        // Indexed: a request can name many.
+        let scope_ids: HashMap<&str, Uuid> = (self.server.settings.scopes.iter())
+            .map(|scope| (scope.name.as_str(), scope.id))
+            .collect();
+        let known_scope = |name: &str| {
+            let id = scope_ids.get(name).copied();
+            id.ok_or_else(|| invalid_scope(name))
+        };
         let mut permissions = Vec::new();
         let mut claims = Map::new();
+        if asked.len() > evaluation::MAX_NAMED {
+            return Err(invalid("Too many permissions are asked for at once"));
+        }
         for asked in &asked {
             let asked = object(asked.clone())?;
             let text = |name: &str| asked.get(name).and_then(Value::as_str);
@@ -487,7 +529,7 @@ impl<'a> Protection<'a> {
                     ));
                 }
                 for scope in &scopes {
-                    self.known_scope(scope)?;
+                    known_scope(scope)?;
                 }
                 permissions.push(json!({ "scopes": scopes }));
                 continue;
@@ -503,13 +545,11 @@ impl<'a> Protection<'a> {
             let known = self.server.with_types(self.state, found.clone()).await?;
             for resource in found {
                 let had =
-                    hekatekey_identity::authorization_services::evaluate::Request::for_resource(
-                        resource.clone(),
-                        &BTreeSet::new(),
-                        &known,
-                    );
+                    (Decidable::for_resources(vec![(resource.clone(), BTreeSet::new())], &known))
+                        .map_err(|e| invalid(e.to_string()))?
+                        .remove(0);
                 for scope in &scopes {
-                    let id = self.known_scope(scope)?;
+                    let id = known_scope(scope)?;
                     if !had.scopes.contains(&id) {
                         return Err(invalid_scope(scope));
                     }
@@ -560,13 +600,6 @@ impl<'a> Protection<'a> {
             found.extend(named.into_iter().filter(|resource| resource.name == text));
         }
         Ok(found)
-    }
-
-    fn known_scope(&self, name: &str) -> KcResult<Uuid> {
-        (self.server.settings.scopes.iter())
-            .find(|scope| scope.name == name)
-            .map(|scope| scope.id)
-            .ok_or_else(|| invalid_scope(name))
     }
 
     // ── what was asked of an owner, and answered ─────────────────────────

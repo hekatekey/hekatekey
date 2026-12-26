@@ -47,6 +47,10 @@ impl OAuthError {
         self.error
     }
 
+    pub(crate) fn description(&self) -> &str {
+        &self.description
+    }
+
     pub(crate) fn with_dpop_nonce(mut self, nonce: Option<String>) -> Self {
         if nonce.is_some() {
             self.dpop_nonce = nonce;

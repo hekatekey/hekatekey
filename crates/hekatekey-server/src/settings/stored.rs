@@ -6,6 +6,7 @@
 //! ignored, and the operator told once. A field this version does know must
 //! still hold a valid value.
 
+use hekatekey_identity::custom_domain::CUSTOM_DOMAIN;
 use std::collections::HashSet;
 use std::sync::Mutex;
 
@@ -111,6 +112,12 @@ impl IgnoredField {
                 field = %self.path,
                 replaced_by = key,
                 "a stored setting is ignored: it is now a key of the configuration file"
+            ),
+            None if self.path == CUSTOM_DOMAIN => tracing::warn!(
+                %scope,
+                field = %self.path,
+                "a stored setting is ignored: other organizations have the same domain, and it \
+                 has to be removed from all but one"
             ),
             None => tracing::warn!(
                 %scope,

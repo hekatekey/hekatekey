@@ -2,18 +2,22 @@
 //!
 //! [`Draft`] turns representations into [`Change`]s. What a representation
 //! says and this server would not do is refused, never dropped: a permission
-//! short of one of its policies would grant what the original denies.
+//! short of one of its policies would grant what the original denies. A
+//! deleted thing a policy names is written by its id, and naming it by that
+//! id in the same policy keeps the place: it goes on denying until somebody
+//! leaves it out.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::evaluate::{parse_date, whole_match, GroupNode, TIME_PARTS};
+use super::evaluate::{claim_path, parse_date, GroupNode, TIME_PARTS};
+use super::pattern::whole_match;
 use super::uri::invalid_template;
 use super::{
     Change, Enforcement, Logic, Owner, Policy, PolicyKind, Reference, Resource, ResourceServer,
-    Scope, Settings, Strategy, Target,
+    Scope, Settings, Strategy, Target, MAX_DEPTH,
 };
 
 /// A role by the names it is written with.
@@ -98,14 +102,6 @@ impl Directory {
             .iter()
             .find(|(user, _)| *user == id)
             .map(|(_, name)| name.as_str())
-    }
-
-    fn client_scope(&self, text: &str) -> Option<Uuid> {
-        let id = Uuid::parse_str(text).ok();
-        self.client_scopes
-            .iter()
-            .find(|(scope, name)| Some(*scope) == id || name == text)
-            .map(|(scope, _)| *scope)
     }
 
     /// The roles a token names in `realm_access` and `resource_access`.
@@ -211,11 +207,12 @@ fn list<'v>(body: &'v Body, name: &str) -> Result<Option<&'v Vec<Value>>, Refusa
 
 fn strings(values: &[Value], name: &str) -> Result<Vec<String>, Refusal> {
     let mut out: Vec<String> = Vec::new();
+    let mut seen = HashSet::new();
     for value in values {
         let Some(text) = value.as_str() else {
             return invalid(format!("{name} must be a list of strings"));
         };
-        if !text.is_empty() && !out.iter().any(|other| other == text) {
+        if !text.is_empty() && seen.insert(text) {
             out.push(text.to_string());
         }
     }
@@ -374,22 +371,159 @@ pub enum Form {
     Typed(PolicyKind),
 }
 
+/// [`Directory`], for many questions.
+#[derive(Debug)]
+struct Lookup<'a> {
+    roles: HashMap<Uuid, &'a NamedRole>,
+    /// By the client it is of and name.
+    named_roles: HashMap<(Option<&'a str>, &'a str), &'a NamedRole>,
+    clients: HashMap<Uuid, &'a NamedClient>,
+    named_clients: HashMap<&'a str, &'a NamedClient>,
+    groups: HashMap<Uuid, &'a GroupNode>,
+    paths: HashMap<&'a str, Vec<&'a GroupNode>>,
+    client_scopes: HashMap<Uuid, Uuid>,
+    named_client_scopes: HashMap<&'a str, Uuid>,
+    users: HashSet<Uuid>,
+    named_users: HashMap<String, Uuid>,
+}
+
+impl<'a> Lookup<'a> {
+    fn new(directory: &'a Directory) -> Self {
+        let mut paths: HashMap<&str, Vec<&GroupNode>> = HashMap::new();
+        for group in &directory.groups {
+            paths.entry(&group.path).or_default().push(group);
+        }
+        let roles = directory.roles.iter();
+        let clients = directory.clients.iter();
+        let scopes = directory.client_scopes.iter();
+        let users = directory.users.iter();
+        Self {
+            roles: roles.clone().map(|role| (role.id, role)).collect(),
+            named_roles: roles
+                .map(|role| ((role.client.as_deref(), role.name.as_str()), role))
+                .collect(),
+            clients: clients.clone().map(|c| (c.id, c)).collect(),
+            named_clients: clients.map(|c| (c.name.as_str(), c)).collect(),
+            groups: directory.groups.iter().map(|g| (g.id, g)).collect(),
+            paths,
+            client_scopes: scopes.clone().map(|(id, _)| (*id, *id)).collect(),
+            named_client_scopes: scopes.map(|(id, name)| (name.as_str(), *id)).collect(),
+            users: users.clone().map(|(id, _)| *id).collect(),
+            named_users: users.map(|(id, name)| (name.to_lowercase(), *id)).collect(),
+        }
+    }
+
+    fn role(&self, text: &str) -> Option<&'a NamedRole> {
+        let by_id = Uuid::parse_str(text).ok();
+        let of_client = text
+            .split_once('/')
+            .map(|(client, name)| (Some(client), name));
+        (by_id.and_then(|id| self.roles.get(&id)))
+            .or_else(|| self.named_roles.get(&of_client?))
+            .or_else(|| self.named_roles.get(&(None, text)))
+            .copied()
+    }
+
+    fn client(&self, text: &str) -> Option<&'a NamedClient> {
+        let by_name = self.named_clients.get(text);
+        by_name
+            .or_else(|| self.clients.get(&Uuid::parse_str(text).ok()?))
+            .copied()
+    }
+
+    fn client_scope(&self, text: &str) -> Option<Uuid> {
+        let by_id = Uuid::parse_str(text).ok();
+        (by_id.and_then(|id| self.client_scopes.get(&id)))
+            .or_else(|| self.named_client_scopes.get(text))
+            .copied()
+    }
+
+    fn user(&self, text: &str) -> Option<Uuid> {
+        let by_id = Uuid::parse_str(text).ok();
+        (by_id.filter(|id| self.users.contains(id)))
+            .or_else(|| self.named_users.get(&text.to_lowercase()).copied())
+    }
+}
+
+/// Where the items of a list are, by id and by whose they are and name.
+#[derive(Debug, Default)]
+struct Places {
+    ids: HashMap<Uuid, usize>,
+    names: HashMap<(Owner, String), usize>,
+}
+
+impl Places {
+    fn new<'i>(items: impl Iterator<Item = (Uuid, Owner, &'i str)>) -> Self {
+        let mut places = Self::default();
+        for (at, (id, owner, name)) in items.enumerate() {
+            places.ids.insert(id, at);
+            places.names.insert((owner, name.to_string()), at);
+        }
+        places
+    }
+
+    /// Where to write an item, over itself or after `length` others.
+    /// `true`: it is new.
+    fn put(
+        &mut self,
+        id: Uuid,
+        name: (Owner, &str),
+        before: Option<&str>,
+        length: usize,
+    ) -> (usize, bool) {
+        let known = self.ids.get(&id).copied();
+        let at = known.unwrap_or(length);
+        if let Some(before) = before {
+            self.names.remove(&(name.0, before.to_string()));
+        }
+        self.ids.insert(id, at);
+        self.names.insert((name.0, name.1.to_string()), at);
+        (at, known.is_none())
+    }
+
+    fn named(&self, owner: Owner, name: &str) -> Option<usize> {
+        self.names.get(&(owner, name.to_string())).copied()
+    }
+
+    /// By id, or by the name of one of the resource server's own.
+    fn find(&self, text: &str) -> Option<usize> {
+        let by_id = Uuid::parse_str(text).ok();
+        (by_id.and_then(|id| self.ids.get(&id).copied()))
+            .or_else(|| self.named(Owner::Server, text))
+    }
+}
+
+fn set<T>(items: &mut Vec<T>, at: usize, item: T) {
+    match items.get_mut(at) {
+        Some(place) => *place = item,
+        None => items.push(item),
+    }
+}
+
 /// Changes to a resource server being put together. What was read stays
 /// valid for what comes after it, so a whole import is one draft.
 #[derive(Debug)]
 pub struct Draft<'a> {
-    directory: &'a Directory,
+    known: Lookup<'a>,
     pub settings: Settings,
     /// The resources at hand: those mentioned, and the resource server's own
     /// of the same types.
     pub resources: Vec<Resource>,
     pub changes: Vec<Change>,
+    scopes_at: Places,
+    policies_at: Places,
+    resources_at: Places,
 }
 
 impl<'a> Draft<'a> {
     pub fn new(settings: Settings, resources: Vec<Resource>, directory: &'a Directory) -> Self {
+        let scopes = settings.scopes.iter();
+        let policies = settings.policies.iter();
         Self {
-            directory,
+            known: Lookup::new(directory),
+            scopes_at: Places::new(scopes.map(|s| (s.id, Owner::Server, s.name.as_str()))),
+            policies_at: Places::new(policies.map(|p| (p.id, Owner::Server, p.name.as_str()))),
+            resources_at: Places::new((resources.iter()).map(|r| (r.id, r.owner, r.name.as_str()))),
             settings,
             resources,
             changes: Vec::new(),
@@ -439,44 +573,14 @@ impl<'a> Draft<'a> {
         for resource in list(body, "resources")?.into_iter().flatten() {
             self.write_resource(object(resource, "resource")?, None, true)?;
         }
-        // A policy comes after the ones it applies, in whatever order they
-        // are given.
-        let mut left: Vec<&Body> = Vec::new();
+        let mut policies: Vec<&Body> = Vec::new();
         for policy in list(body, "policies")?.into_iter().flatten() {
-            left.push(object(policy, "policy")?);
+            policies.push(object(policy, "policy")?);
         }
-        let mut names = HashSet::new();
-        for policy in &left {
-            let name = name_of(policy, "policy")?;
-            if !names.insert(name.clone()) {
-                return invalid(format!("Policy with name [{name}] is defined twice"));
-            }
+        for policy in in_order(&policies)? {
+            self.write_policy(policy, Form::Generic, None)?;
         }
-        while !left.is_empty() {
-            let waiting: Vec<String> = left
-                .iter()
-                .map(|policy| name_of(policy, "policy"))
-                .collect::<Result<_, _>>()?;
-            let (now, later): (Vec<&Body>, Vec<&Body>) = left.iter().partition(|policy| {
-                applied(policy).is_ok_and(|names| {
-                    names
-                        .unwrap_or_default()
-                        .iter()
-                        .all(|n| !waiting.contains(n))
-                })
-            });
-            if now.is_empty() {
-                for policy in &later {
-                    applied(policy)?;
-                }
-                return invalid(format!("Circular reference found [{}].", waiting[0]));
-            }
-            for policy in now {
-                self.policy(policy, Form::Generic, None)?;
-            }
-            left = later;
-        }
-        Ok(())
+        self.check_limits()
     }
 
     /// Write a scope: over `target`, over the one with its id or name, or as
@@ -501,12 +605,13 @@ impl<'a> Draft<'a> {
         }
         let name = name_of(body, "scope")?;
         let given = id(body, "id")?;
-        let same_name = self.settings.scopes.iter().find(|s| s.name == name);
+        let same_name = self.scopes_at.named(Owner::Server, &name);
+        let same_name = same_name.map(|at| self.settings.scopes[at].id);
         let existing = target.or_else(|| {
-            let same_id = self.settings.scopes.iter().find(|s| Some(s.id) == given);
-            same_id.or(same_name).map(|scope| scope.id)
+            let same_id = given.filter(|id| self.scopes_at.ids.contains_key(id));
+            same_id.or(same_name)
         });
-        if same_name.is_some_and(|scope| Some(scope.id) != existing) {
+        if same_name.is_some() && same_name != existing {
             return Err(taken("Scope", &name));
         }
         let scope = Scope {
@@ -515,10 +620,21 @@ impl<'a> Draft<'a> {
             display_name: text(body, "displayName")?,
             icon_uri: text(body, "iconUri")?,
         };
-        self.settings.scopes.retain(|other| other.id != scope.id);
-        self.settings.scopes.push(scope.clone());
         let id = scope.id;
-        self.changes.push(Change::PutScope(scope));
+        let scopes = &mut self.settings.scopes;
+        let before = self
+            .scopes_at
+            .ids
+            .get(&id)
+            .map(|at| scopes[*at].name.clone());
+        let name = (Owner::Server, scope.name.as_str());
+        let (at, new) = (self.scopes_at).put(id, name, before.as_deref(), scopes.len());
+        set(scopes, at, scope.clone());
+        self.changes.push(if new {
+            Change::AddScope(scope)
+        } else {
+            Change::SetScope(scope)
+        });
         Ok(id)
     }
 
@@ -527,8 +643,8 @@ impl<'a> Draft<'a> {
         let name = name_of(body, "resource")?;
         let owner = self.owner(body, false)?.unwrap_or(Owner::Server);
         let given = self.resource_id(body)?;
-        if (self.resources.iter())
-            .any(|r| Some(r.id) == given || (r.name == name && r.owner == owner))
+        if given.is_some_and(|id| self.resources_at.ids.contains_key(&id))
+            || self.resources_at.named(owner, &name).is_some()
         {
             return Err(taken("Resource", &name));
         }
@@ -554,14 +670,13 @@ impl<'a> Draft<'a> {
         let owner = self.owner(body, by_username)?;
         let given = self.resource_id(body)?;
         let wanted = owner.unwrap_or(Owner::Server);
-        let existing = self
-            .resources
-            .iter()
-            .find(|r| match target {
-                Some(target) => r.id == target,
-                None => Some(r.id) == given || (r.name == name && r.owner == wanted),
-            })
-            .cloned();
+        let places = &self.resources_at;
+        let existing = match target {
+            Some(target) => places.ids.get(&target).copied(),
+            None => (given.and_then(|id| places.ids.get(&id).copied()))
+                .or_else(|| places.named(wanted, &name)),
+        };
+        let existing = existing.map(|at| self.resources[at].clone());
         if let Some(existing) = &existing {
             if owner.is_some_and(|owner| owner != existing.owner) {
                 return invalid("The owner of a resource cannot be changed");
@@ -572,7 +687,8 @@ impl<'a> Draft<'a> {
             .or(target)
             .or(given)
             .unwrap_or_else(Uuid::new_v4);
-        if (self.resources.iter()).any(|r| r.id != id && r.name == name && r.owner == owner) {
+        let same_name = self.resources_at.named(owner, &name);
+        if same_name.is_some_and(|at| self.resources[at].id != id) {
             return Err(taken("Resource", &name));
         }
 
@@ -595,7 +711,9 @@ impl<'a> Draft<'a> {
             }
         }
         let attributes = match body.get("attributes") {
-            None | Some(Value::Null) => existing.map(|r| r.attributes).unwrap_or_default(),
+            None | Some(Value::Null) => {
+                (existing.as_ref()).map_or_else(BTreeMap::new, |r| r.attributes.clone())
+            }
             Some(Value::Object(given)) => {
                 let mut attributes = BTreeMap::new();
                 for (name, values) in given {
@@ -611,10 +729,11 @@ impl<'a> Draft<'a> {
             Some(_) => return invalid("attributes must be an object"),
         };
         let mut scopes = Vec::new();
+        let mut seen = HashSet::new();
         for field in ["scopes", "resource_scopes"] {
             for scope in list(body, field)?.into_iter().flatten() {
                 let scope = self.scope_of_resource(scope)?;
-                if !scopes.contains(&scope) {
+                if seen.insert(scope) {
                     scopes.push(scope);
                 }
             }
@@ -634,9 +753,17 @@ impl<'a> Draft<'a> {
             attributes,
             scopes,
         };
-        self.resources.retain(|other| other.id != id);
-        self.resources.push(resource.clone());
-        self.changes.push(Change::PutResource(resource));
+        let before = existing.map(|r| r.name);
+        let name = (owner, resource.name.as_str());
+        let length = self.resources.len();
+        let (at, new) = (self.resources_at).put(id, name, before.as_deref(), length);
+        set(&mut self.resources, at, resource.clone());
+        // One that is not at hand under the id in a path is written over too.
+        self.changes.push(if new && target.is_none() {
+            Change::AddResource(resource)
+        } else {
+            Change::SetResource(resource)
+        });
         Ok(id)
     }
 
@@ -648,11 +775,12 @@ impl<'a> Draft<'a> {
         };
         let given = filled(&body, "id")?;
         let name = filled(&body, "name")?;
-        let known = self.settings.scopes.iter().find(|scope| {
-            given.as_ref() == Some(&scope.id.to_string()) || name.as_ref() == Some(&scope.name)
-        });
+        let places = &self.scopes_at;
+        let known = (given.and_then(|id| Uuid::parse_str(&id).ok()))
+            .and_then(|id| places.ids.get(&id).copied())
+            .or_else(|| places.named(Owner::Server, &name?));
         match known {
-            Some(scope) => Ok(scope.id),
+            Some(at) => Ok(self.settings.scopes[at].id),
             None => self.scope(&body, None),
         }
     }
@@ -675,10 +803,10 @@ impl<'a> Draft<'a> {
             return invalid("You must specify the resource owner.");
         };
         let own = &self.settings.server.client_id;
-        if (self.directory.client(&text)).is_some_and(|client| client.client_id == *own) {
+        if (self.known.client(&text)).is_some_and(|client| client.client_id == *own) {
             return Ok(Some(Owner::Server));
         }
-        match self.directory.user(&text) {
+        match self.known.user(&text) {
             Some(user) => Ok(Some(Owner::User(user))),
             None => invalid(
                 "Owner must be a valid username or user identifier. If the resource server, the \
@@ -687,21 +815,7 @@ impl<'a> Draft<'a> {
         }
     }
 
-    /// Remove a resource. A permission left without any resource goes too:
-    /// it would speak of every resource instead of none.
     pub fn delete_resource(&mut self, id: Uuid) {
-        for policy in &mut self.settings.policies {
-            let before = policy.resources.len();
-            policy.resources.retain(|resource| *resource != id);
-            if policy.resources.len() == before {
-                continue;
-            }
-            self.changes.push(if policy.resources.is_empty() {
-                Change::DeletePolicy(policy.id)
-            } else {
-                Change::PutPolicy(policy.clone())
-            });
-        }
         self.changes.push(Change::DeleteResource(id));
     }
 
@@ -718,7 +832,6 @@ impl<'a> Draft<'a> {
     /// Remove a policy. What applied it goes on without it, and without any
     /// other denies.
     pub fn delete_policy(&mut self, id: Uuid) {
-        self.settings.policies.retain(|policy| policy.id != id);
         self.changes.push(Change::DeletePolicy(id));
     }
 
@@ -726,6 +839,17 @@ impl<'a> Draft<'a> {
     /// id or name in an import (a [`Form::Generic`] without `target`), or as
     /// a new one.
     pub fn policy(
+        &mut self,
+        body: &Body,
+        form: Form,
+        target: Option<Uuid>,
+    ) -> Result<Uuid, Refusal> {
+        let id = self.write_policy(body, form, target)?;
+        self.check_limits()?;
+        Ok(id)
+    }
+
+    fn write_policy(
         &mut self,
         body: &Body,
         form: Form,
@@ -786,13 +910,15 @@ impl<'a> Draft<'a> {
         }
         let name = name_of(body, "policy")?;
         let given = id(body, "id")?;
-        let same_name = self.settings.policies.iter().find(|p| p.name == name);
+        let places = &self.policies_at;
+        let same_name = places.named(Owner::Server, &name);
         let existing = match target {
-            Some(target) => self.settings.policy(target),
-            None => given.and_then(|id| self.settings.policy(id)).or(same_name),
-        }
-        .cloned();
-        if same_name.is_some_and(|p| Some(p.id) != existing.as_ref().map(|e| e.id)) {
+            Some(target) => places.ids.get(&target).copied(),
+            None => (given.and_then(|id| places.ids.get(&id).copied())).or(same_name),
+        };
+        let taken = same_name.is_some() && same_name != existing;
+        let existing = existing.map(|at| self.settings.policies[at].clone());
+        if taken {
             return Err(policy_taken(&name));
         }
         if existing
@@ -832,21 +958,41 @@ impl<'a> Draft<'a> {
                 .unwrap_or_default(),
         };
         self.links(body, config, &mut policy)?;
-        self.details(body, config, form, &mut policy)?;
+        let gone: HashSet<&str> = (existing.iter())
+            .flat_map(|policy| &policy.references)
+            .filter(|reference| reference.target.is_none())
+            .map(|reference| reference.id.as_str())
+            .collect();
+        self.details(body, config, form, &gone, &mut policy)?;
         self.check(&policy)?;
 
-        self.settings.policies.retain(|other| other.id != policy.id);
-        self.settings.policies.push(policy.clone());
+        let before = existing.map(|policy| policy.name);
+        Ok(self.keep(policy, before.as_deref(), target.is_none()))
+    }
+
+    /// Write `policy`, called `before` until now. `may_be_new`: only then is
+    /// one nobody knows made, rather than written over.
+    fn keep(&mut self, policy: Policy, before: Option<&str>, may_be_new: bool) -> Uuid {
         let id = policy.id;
-        self.changes.push(Change::PutPolicy(policy));
-        Ok(id)
+        let name = (Owner::Server, policy.name.as_str());
+        let policies = &mut self.settings.policies;
+        let (at, new) = (self.policies_at).put(id, name, before, policies.len());
+        set(policies, at, policy.clone());
+        self.changes.push(if new && may_be_new {
+            Change::AddPolicy(policy)
+        } else {
+            Change::SetPolicy(policy)
+        });
+        id
     }
 
     /// A new policy. Its id or name being taken is a conflict.
     pub fn create_policy(&mut self, body: &Body, form: Form) -> Result<Uuid, Refusal> {
         let name = name_of(body, "policy")?;
         let given = id(body, "id")?;
-        if (self.settings.policies.iter()).any(|p| p.name == name || Some(p.id) == given) {
+        if given.is_some_and(|id| self.policies_at.ids.contains_key(&id))
+            || (self.policies_at.named(Owner::Server, &name)).is_some()
+        {
             return Err(policy_taken(&name));
         }
         self.policy(body, form, None)
@@ -908,8 +1054,27 @@ impl<'a> Draft<'a> {
             }
         }
         let name = name_of(body, "permission")?;
-        if (self.settings.policies.iter()).any(|p| p.name == name && Some(p.id) != target) {
+        let places = &self.policies_at;
+        let same_name = places.named(Owner::Server, &name);
+        let at = target.and_then(|id| places.ids.get(&id).copied());
+        if same_name.is_some() && same_name != at {
             return Err(policy_taken(&name));
+        }
+        let existing = at.map(|at| &self.settings.policies[at]);
+        let before = existing.map(|policy| policy.name.clone());
+        // Who is gone keeps the place, as in every other policy.
+        let gone: HashSet<String> = (existing.iter())
+            .flat_map(|policy| &policy.references)
+            .filter(|reference| reference.target.is_none())
+            .map(|reference| reference.id.clone())
+            .collect();
+        let others = (self.settings.policies.iter())
+            .filter(|other| other.kind == PolicyKind::Uma && Some(other.id) != target)
+            .filter(|other| other.resources.contains(&resource.id));
+        if others.count() >= MAX_SHARED {
+            return invalid(format!(
+                "A resource can have at most {MAX_SHARED} permissions of its owner"
+            ));
         }
         let mut policy = Policy {
             id: target.unwrap_or_else(Uuid::new_v4),
@@ -929,8 +1094,8 @@ impl<'a> Draft<'a> {
             strings(list(body, field)?.map_or(&[], Vec::as_slice), field)
         };
         for text in names("scopes")? {
-            let known = (self.settings.scopes.iter())
-                .find(|scope| scope.name == text || scope.id.to_string() == text)
+            let known = (self.scopes_at.find(&text))
+                .map(|at| &self.settings.scopes[at])
                 .filter(|scope| resource.scopes.contains(&scope.id));
             match known {
                 Some(scope) if policy.scopes.contains(&scope.id) => {}
@@ -941,93 +1106,95 @@ impl<'a> Draft<'a> {
         if policy.scopes.is_empty() {
             policy.scopes = resource.scopes.clone();
         }
-        for text in names("roles")? {
-            let Some(role) = self.directory.role(&text) else {
-                return invalid(format!("Role [{text}] could not be found"));
-            };
-            add_reference(&mut policy, "Role", &text, role.target.clone(), false)?;
+        let mut seen = HashSet::new();
+        for (list, what) in [
+            ("roles", "Role"),
+            ("groups", "Group"),
+            ("clients", "Client"),
+            ("users", "User"),
+        ] {
+            for text in names(list)? {
+                let found = match list {
+                    "roles" => (self.known.role(&text))
+                        .map(|role| (role.target.clone(), role.id.to_string())),
+                    "groups" => {
+                        let by_id = Uuid::parse_str(&text).ok();
+                        let by_id = by_id.and_then(|id| self.known.groups.get(&id)).copied();
+                        let path = format!("/{}", text.trim_start_matches('/'));
+                        let by_path = self.known.paths.get(path.as_str());
+                        // Two groups with one path are neither.
+                        let by_path = by_path.filter(|found| found.len() == 1);
+                        (by_id.or_else(|| by_path?.first().copied()))
+                            .map(|group| (Target::Group(group.id), group.id.to_string()))
+                    }
+                    "clients" => (self.known.client(&text))
+                        .map(|c| (Target::Client(c.client_id.clone()), c.id.to_string())),
+                    _ => (self.known.user(&text)).map(|id| (Target::User(id), id.to_string())),
+                };
+                let (target, id) = match found {
+                    _ if gone.contains(&text) => (None, text.clone()),
+                    Some((target, id)) => (Some(target), id),
+                    None => return invalid(format!("{what} [{text}] could not be found")),
+                };
+                if !seen.insert(id.clone()) {
+                    return invalid(format!("{what} can't be specified multiple times - {text}"));
+                }
+                (policy.references).push(Reference {
+                    target,
+                    id,
+                    flag: false,
+                });
+            }
         }
-        for text in names("groups")? {
-            let path = format!("/{}", text.trim_start_matches('/'));
-            let mut found = (self.directory.groups.iter())
-                .filter(|group| group.path == path || group.id.to_string() == text);
-            let (Some(group), None) = (found.next(), found.next()) else {
-                return invalid(format!("Group [{text}] could not be found"));
-            };
-            add_reference(&mut policy, "Group", &text, Target::Group(group.id), false)?;
-        }
-        for text in names("clients")? {
-            let Some(client) = self.directory.client(&text) else {
-                return invalid(format!("Client [{text}] could not be found"));
-            };
-            let client = Target::Client(client.client_id.clone());
-            add_reference(&mut policy, "Client", &text, client, false)?;
-        }
-        for text in names("users")? {
-            let Some(user) = self.directory.user(&text) else {
-                return invalid(format!("User [{text}] could not be found"));
-            };
-            add_reference(&mut policy, "User", &text, Target::User(user), false)?;
+        if policy.references.len() > MAX_NAMED {
+            return invalid(format!(
+                "A user-managed permission can name at most {MAX_NAMED}"
+            ));
         }
         if policy.references.is_empty() {
             return invalid(
                 "A user-managed permission must name roles, groups, clients or users it is for",
             );
         }
-        self.settings.policies.retain(|other| other.id != policy.id);
-        self.settings.policies.push(policy.clone());
-        let id = policy.id;
-        self.changes.push(Change::PutPolicy(policy));
-        Ok(id)
+        Ok(self.keep(policy, before.as_deref(), target.is_none()))
     }
 
     fn links(&self, body: &Body, config: &Body, policy: &mut Policy) -> Result<(), Refusal> {
         if let Some(names) = listed(body, config, "resources", "resources")? {
-            policy.resources.clear();
-            for name in names {
-                let by_id = |r: &&Resource| r.id.to_string() == name;
-                let by_name = |r: &&Resource| r.name == name && r.owner == Owner::Server;
-                let found = (self.resources.iter().find(by_id))
-                    .or_else(|| self.resources.iter().find(by_name));
-                match found {
-                    Some(resource) if policy.resources.contains(&resource.id) => {}
-                    Some(resource) => policy.resources.push(resource.id),
-                    None => {
-                        return invalid(format!(
-                            "Resource with id or name [{name}] does not exist or is not owned by \
-                             the resource server"
-                        ))
-                    }
-                }
-            }
+            policy.resources = (names.into_iter())
+                .map(|name| match self.resources_at.find(&name) {
+                    Some(at) => Ok(self.resources[at].id),
+                    None => invalid(format!(
+                        "Resource with id or name [{name}] does not exist or is not owned by \
+                         the resource server"
+                    )),
+                })
+                .collect::<Result<_, _>>()?;
         }
         if let Some(names) = listed(body, config, "scopes", "scopes")? {
-            policy.scopes.clear();
-            for name in names {
-                match (self.settings.scopes.iter())
-                    .find(|s| s.id.to_string() == name || s.name == name)
-                {
-                    Some(scope) if policy.scopes.contains(&scope.id) => {}
-                    Some(scope) => policy.scopes.push(scope.id),
-                    None => {
-                        return invalid(format!("Scope with id or name [{name}] does not exist"))
-                    }
-                }
-            }
+            policy.scopes = (names.into_iter())
+                .map(|name| match self.scopes_at.find(&name) {
+                    Some(at) => Ok(self.settings.scopes[at].id),
+                    None => invalid(format!("Scope with id or name [{name}] does not exist")),
+                })
+                .collect::<Result<_, _>>()?;
         }
         if let Some(names) = listed(body, config, "policies", "applyPolicies")? {
-            policy.policies.clear();
-            for name in names {
-                match (self.settings.policies.iter())
-                    .find(|p| p.id.to_string() == name || p.name == name)
-                {
-                    Some(other) if policy.policies.contains(&other.id) => {}
-                    Some(other) => policy.policies.push(other.id),
-                    None => {
-                        return invalid(format!("Policy with id or name [{name}] does not exist"))
-                    }
-                }
-            }
+            policy.policies = (names.into_iter())
+                .map(|name| match self.policies_at.find(&name) {
+                    Some(at) => Ok(self.settings.policies[at].id),
+                    None => invalid(format!("Policy with id or name [{name}] does not exist")),
+                })
+                .collect::<Result<_, _>>()?;
+        }
+        // By id and by name, one is still one.
+        for ids in [
+            &mut policy.resources,
+            &mut policy.scopes,
+            &mut policy.policies,
+        ] {
+            let mut seen = HashSet::new();
+            ids.retain(|id| seen.insert(*id));
         }
         Ok(())
     }
@@ -1038,6 +1205,7 @@ impl<'a> Draft<'a> {
         body: &Body,
         config: &Body,
         form: Form,
+        gone: &HashSet<&str>,
         policy: &mut Policy,
     ) -> Result<(), Refusal> {
         let own = config_fields(policy.kind);
@@ -1048,14 +1216,28 @@ impl<'a> Draft<'a> {
             ));
         }
         let given = Given { body, config, form };
+        let mut seen = HashSet::new();
+        // `found`: what a name or id stands for and its id. One that is gone
+        // keeps its place, also when something new has the id by now.
+        let mut refer = |what: &str, text: &str, flag, found: Option<(Target, String)>| {
+            let (target, id) = match found {
+                _ if gone.contains(text) => (None, text.to_string()),
+                Some((target, id)) => (Some(target), id),
+                None => return invalid(format!("{what} [{text}] could not be found")),
+            };
+            if !seen.insert(id.clone()) {
+                return invalid(format!("{what} can't be specified multiple times - {text}"));
+            }
+            policy.references.push(Reference { target, id, flag });
+            Ok(())
+        };
         match policy.kind {
             PolicyKind::Role => {
                 for entry in given.named("roles")? {
                     let (text, required) = entry_of(&entry, "role", "id", "required")?;
-                    let Some(role) = self.directory.role(&text) else {
-                        return invalid(format!("Role [{text}] could not be found"));
-                    };
-                    add_reference(policy, "Role", &role.name, role.target.clone(), required)?;
+                    let role = self.known.role(&text);
+                    let role = role.map(|role| (role.target.clone(), role.id.to_string()));
+                    refer("Role", &text, required, role)?;
                 }
                 if given.flag("fetchRoles")? {
                     policy.settings.insert("fetchRoles".into(), "true".into());
@@ -1063,19 +1245,17 @@ impl<'a> Draft<'a> {
             }
             PolicyKind::Client => {
                 for text in strings(&given.named("clients")?, "clients")? {
-                    let Some(client) = self.directory.client(&text) else {
-                        return invalid(format!("Client [{text}] could not be found"));
-                    };
-                    let target = Target::Client(client.client_id.clone());
-                    add_reference(policy, "Client", &client.name, target, false)?;
+                    let client = self.known.client(&text);
+                    let client =
+                        client.map(|c| (Target::Client(c.client_id.clone()), c.id.to_string()));
+                    refer("Client", &text, false, client)?;
                 }
             }
             PolicyKind::User => {
                 for text in strings(&given.named("users")?, "users")? {
-                    let Some(user) = self.directory.user(&text) else {
-                        return invalid(format!("User [{text}] could not be found"));
-                    };
-                    add_reference(policy, "User", &text, Target::User(user), false)?;
+                    let user = self.known.user(&text);
+                    let user = user.map(|id| (Target::User(id), id.to_string()));
+                    refer("User", &text, false, user)?;
                 }
             }
             PolicyKind::Group => {
@@ -1088,16 +1268,24 @@ impl<'a> Draft<'a> {
                         true => path,
                         false => format!("/{path}"),
                     });
-                    let mut found = self.directory.groups.iter().filter(|group| match &id {
-                        Some(id) => group.id.to_string() == *id,
-                        None => Some(&group.path) == path.as_ref(),
-                    });
-                    let group = found.next();
-                    let (Some(group), None) = (group, found.next()) else {
-                        return invalid(format!("Group [{text}] could not be found"));
+                    let found = match (&id, &path) {
+                        (Some(id), _) => {
+                            let id = Uuid::parse_str(id).ok();
+                            id.and_then(|id| self.known.groups.get(&id)).copied()
+                        }
+                        (None, Some(path)) => match self.known.paths.get(path.as_str()) {
+                            Some(groups) if groups.len() > 1 => {
+                                return invalid(format!(
+                                    "Several groups have the path [{path}]: name one by its id"
+                                ))
+                            }
+                            groups => groups.and_then(|groups| groups.first()).copied(),
+                        },
+                        (None, None) => None,
                     };
+                    let found = found.map(|group| (Target::Group(group.id), group.id.to_string()));
                     let children = flag(entry, "extendChildren")?.unwrap_or(false);
-                    add_reference(policy, "Group", &text, Target::Group(group.id), children)?;
+                    refer("Group", &text, children, found)?;
                 }
                 if let Some(claim) = given.text("groupsClaim")? {
                     policy.settings.insert("groupsClaim".into(), claim);
@@ -1106,11 +1294,9 @@ impl<'a> Draft<'a> {
             PolicyKind::ClientScope => {
                 for entry in given.named("clientScopes")? {
                     let (text, required) = entry_of(&entry, "client scope", "id", "required")?;
-                    let Some(scope) = self.directory.client_scope(&text) else {
-                        return invalid(format!("Client scope [{text}] could not be found"));
-                    };
-                    let target = Target::ClientScope(scope);
-                    add_reference(policy, "Client scope", &text, target, required)?;
+                    let scope = self.known.client_scope(&text);
+                    let scope = scope.map(|id| (Target::ClientScope(id), id.to_string()));
+                    refer("Client scope", &text, required, scope)?;
                 }
             }
             PolicyKind::Time => {
@@ -1128,11 +1314,13 @@ impl<'a> Draft<'a> {
                         None => return invalid(format!("A regex policy must have a {name}")),
                     };
                 }
-                if whole_match(&policy.settings["pattern"]).is_err() {
-                    return invalid(
-                        "The pattern is not a regular expression this server can evaluate: \
-                         look-around and back-references are not supported",
-                    );
+                if claim_path(&policy.settings["targetClaim"]).is_none() {
+                    return invalid("targetClaim is not the name of a claim or a path in one");
+                }
+                if let Err(why) = whole_match(&policy.settings["pattern"]) {
+                    return invalid(format!(
+                        "The pattern is not a regular expression this server can evaluate: {why}"
+                    ));
                 }
                 if given.flag("targetContextAttributes")? {
                     (policy.settings).insert("targetContextAttributes".into(), "true".into());
@@ -1189,53 +1377,107 @@ impl<'a> Draft<'a> {
             }
         }
         for id in &policy.policies {
-            let Some(applied) = self.settings.policy(*id) else {
-                continue;
-            };
-            if applied.kind.is_permission() {
+            let applied = self.policies_at.ids.get(id);
+            let applied = applied.map(|at| &self.settings.policies[*at]);
+            if let Some(applied) = applied.filter(|applied| applied.kind.is_permission()) {
                 return invalid(format!("[{}] is a permission, not a policy", applied.name));
-            }
-            if self.reaches(applied, policy.id, &mut HashSet::new()) {
-                return invalid(format!("Circular reference found [{}].", policy.name));
             }
         }
         if policy.resource_type.is_some() || policy.resources.is_empty() {
             return Ok(());
         }
-        let resources: Vec<&Resource> = (self.resources.iter())
-            .filter(|resource| policy.resources.contains(&resource.id))
+        let resources: Vec<&Resource> = (policy.resources.iter())
+            .filter_map(|id| self.resources_at.ids.get(id))
+            .map(|at| &self.resources[*at])
             .collect();
-        for scope in &policy.scopes {
-            let has = |resource: &Resource| resource.scopes.contains(scope);
-            let covered = resources.iter().any(|resource| {
-                has(resource)
-                    || (resource.kind.is_some()
-                        && resource.owner != Owner::Server
-                        && self.resources.iter().any(|other| {
-                            other.owner == Owner::Server
-                                && other.kind == resource.kind
-                                && has(other)
-                        }))
-            });
-            if !covered {
-                let name = self.settings.scope(*scope).map_or("", |s| s.name.as_str());
-                return invalid(format!(
-                    "Scope [{name}] is not associated with any of the resources set to the \
-                     permission"
-                ));
-            }
+        // A resource of a user has the scopes of its type too.
+        let types: HashSet<&str> = (resources.iter())
+            .filter(|resource| resource.owner != Owner::Server)
+            .filter_map(|resource| resource.kind.as_deref())
+            .collect();
+        let typed = (self.resources.iter()).filter(|other| {
+            !types.is_empty()
+                && other.owner == Owner::Server
+                && (other.kind.as_deref()).is_some_and(|kind| types.contains(kind))
+        });
+        let scopes: HashSet<Uuid> = (resources.iter().copied().chain(typed))
+            .flat_map(|resource| resource.scopes.iter().copied())
+            .collect();
+        if let Some(scope) = policy.scopes.iter().find(|scope| !scopes.contains(scope)) {
+            let name = self.settings.scope(*scope).map_or("", |s| s.name.as_str());
+            return invalid(format!(
+                "Scope [{name}] is not associated with any of the resources set to the permission"
+            ));
         }
         Ok(())
     }
 
-    fn reaches(&self, from: &Policy, target: Uuid, seen: &mut HashSet<Uuid>) -> bool {
-        from.id == target
-            || (seen.insert(from.id)
-                && from.policies.iter().any(|id| {
-                    (self.settings.policy(*id)).is_some_and(|p| self.reaches(p, target, seen))
-                }))
+    /// What holds for all the policies together.
+    fn check_limits(&self) -> Result<(), Refusal> {
+        if let Some(excess) = self.settings.excess() {
+            return invalid(excess);
+        }
+        let depths = self.settings.depths();
+        for policy in &self.settings.policies {
+            match depths.get(&policy.id) {
+                None => return invalid(format!("Circular reference found [{}].", policy.name)),
+                // A permission is not a level of policies.
+                Some(depth) if depth - usize::from(policy.kind.is_permission()) > MAX_DEPTH => {
+                    return invalid(format!(
+                        "[{}] applies more than {MAX_DEPTH} levels of policies",
+                        policy.name
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
     }
 }
+
+/// Policies to import, each after the ones it applies.
+fn in_order<'v>(policies: &[&'v Body]) -> Result<Vec<&'v Body>, Refusal> {
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for (place, policy) in policies.iter().enumerate() {
+        let name = name_of(policy, "policy")?;
+        if at.insert(name.clone(), place).is_some() {
+            return invalid(format!("Policy with name [{name}] is defined twice"));
+        }
+    }
+    let mut waits = vec![0_usize; policies.len()];
+    let mut above: Vec<Vec<usize>> = vec![Vec::new(); policies.len()];
+    for (place, policy) in policies.iter().enumerate() {
+        for name in applied(policy)?.unwrap_or_default() {
+            if let Some(other) = at.get(&name) {
+                above[*other].push(place);
+                waits[place] += 1;
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..policies.len()).filter(|at| waits[*at] == 0).collect();
+    let mut next = 0;
+    while let Some(place) = order.get(next).copied() {
+        next += 1;
+        for other in std::mem::take(&mut above[place]) {
+            waits[other] -= 1;
+            if waits[other] == 0 {
+                order.push(other);
+            }
+        }
+    }
+    match waits.iter().position(|left| *left > 0) {
+        Some(place) => invalid(format!(
+            "Circular reference found [{}].",
+            name_of(policies[place], "policy")?
+        )),
+        None => Ok(order.into_iter().map(|place| policies[place]).collect()),
+    }
+}
+
+/// How many permissions the owner of a resource can give about it, and how
+/// many roles, groups, clients and users one of them can name.
+const MAX_SHARED: usize = 100;
+const MAX_NAMED: usize = 100;
 
 const ONLY_ITS_OWNER: &str =
     "A uma policy is written by the owner of its resource, through the Protection API";
@@ -1334,21 +1576,6 @@ fn entry_of(value: &Value, what: &str, key: &str, option: &str) -> Result<(Strin
         Some(text) => Ok((text, flag(entry, option)?.unwrap_or(false))),
         None => invalid(format!("A {what} must have an {key}")),
     }
-}
-
-fn add_reference(
-    policy: &mut Policy,
-    what: &str,
-    name: &str,
-    target: Target,
-    flag: bool,
-) -> Result<(), Refusal> {
-    let target = Some(target);
-    if policy.references.iter().any(|other| other.target == target) {
-        return invalid(format!("{what} can't be specified multiple times - {name}"));
-    }
-    policy.references.push(Reference { target, flag });
-    Ok(())
 }
 
 /// The time settings: the name in the form given, and the stored one.
@@ -1525,53 +1752,60 @@ fn policy_base(policy: &Policy) -> Value {
     value
 }
 
-/// How the things a policy names are written.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum By {
-    Id,
-    Name,
+/// What the things policies name are called, where a name says which one.
+fn names_of(directory: &Directory) -> HashMap<Target, String> {
+    let mut paths: HashMap<&str, usize> = HashMap::new();
+    for group in &directory.groups {
+        *paths.entry(&group.path).or_default() += 1;
+    }
+    let roles = directory.roles.iter().map(|role| {
+        let name = match &role.client {
+            Some(client) => format!("{client}/{}", role.name),
+            None => role.name.clone(),
+        };
+        (role.target.clone(), name)
+    });
+    let clients = (directory.clients.iter()).map(|client| {
+        (
+            Target::Client(client.client_id.clone()),
+            client.name.clone(),
+        )
+    });
+    let groups = (directory.groups.iter())
+        .filter(|group| paths[group.path.as_str()] == 1)
+        .map(|group| (Target::Group(group.id), group.path.clone()));
+    let scopes = directory.client_scopes.iter();
+    let scopes = scopes.map(|(id, name)| (Target::ClientScope(*id), name.clone()));
+    let users = directory.users.iter();
+    let users = users.map(|(id, name)| (Target::User(*id), name.clone()));
+    (roles
+        .chain(clients)
+        .chain(groups)
+        .chain(scopes)
+        .chain(users))
+    .collect()
 }
 
-/// The settings of a policy by its typed fields.
-fn details_json(policy: &Policy, directory: &Directory, by: By) -> Map<String, Value> {
-    let targets = policy
-        .references
-        .iter()
-        .filter_map(|reference| Some((reference.target.as_ref()?, reference.flag)));
-    let text = |id: &dyn std::fmt::Display, name: &str| match by {
-        By::Id => id.to_string(),
-        By::Name => name.to_string(),
-    };
-    let mut values = Vec::new();
-    for (target, flag) in targets {
-        values.extend(match target {
-            Target::MembershipRole(_) | Target::Role(_) => (directory.roles.iter())
-                .find(|r| r.target == *target)
-                .map(|role| {
-                    let name = match &role.client {
-                        Some(client) => format!("{client}/{}", role.name),
-                        None => role.name.clone(),
-                    };
-                    json!({ "id": text(&role.id, &name), "required": flag })
-                }),
-            Target::Client(id) => (directory.clients.iter())
-                .find(|client| client.client_id == *id)
-                .map(|client| json!(text(&client.id, &client.name))),
-            Target::User(id) => match by {
-                By::Id => Some(json!(id)),
-                By::Name => directory.username(*id).map(|name| json!(name)),
-            },
-            Target::Group(id) => (directory.groups.iter())
-                .find(|g| g.id == *id)
-                .map(|group| match by {
-                    By::Id => json!({ "id": id, "extendChildren": flag }),
-                    By::Name => json!({ "path": group.path, "extendChildren": flag }),
-                }),
-            Target::ClientScope(id) => (directory.client_scopes.iter())
-                .find(|(scope, _)| scope == id)
-                .map(|(id, name)| json!({ "id": text(id, name), "required": flag })),
-        });
-    }
+/// The settings of a policy by its typed fields. What it names is written by
+/// its name in `names`, or by its id.
+fn details_json(policy: &Policy, names: &HashMap<Target, String>) -> Map<String, Value> {
+    let values = (policy.references.iter())
+        .map(|reference| {
+            let (id, flag) = (&reference.id, reference.flag);
+            let name = reference.target.as_ref().and_then(|t| names.get(t));
+            let text = name.unwrap_or(id);
+            match (policy.kind, name) {
+                (PolicyKind::Role | PolicyKind::ClientScope, _) => {
+                    json!({ "id": text, "required": flag })
+                }
+                (PolicyKind::Group, Some(path)) => {
+                    json!({ "path": path, "extendChildren": flag })
+                }
+                (PolicyKind::Group, None) => json!({ "id": id, "extendChildren": flag }),
+                _ => json!(text),
+            }
+        })
+        .collect();
     let list = match policy.kind {
         PolicyKind::Role => Some("roles"),
         PolicyKind::Client => Some("clients"),
@@ -1597,8 +1831,8 @@ fn details_json(policy: &Policy, directory: &Directory, by: By) -> Map<String, V
 }
 
 /// `config`: the same settings, every one as a string.
-fn config_json(policy: &Policy, directory: &Directory, by: By) -> Map<String, Value> {
-    let mut config: Map<String, Value> = details_json(policy, directory, by)
+fn config_json(policy: &Policy, names: &HashMap<Target, String>) -> Map<String, Value> {
+    let mut config: Map<String, Value> = details_json(policy, names)
         .into_iter()
         .map(|(name, value)| match value {
             Value::String(text) => (name, json!(text)),
@@ -1612,12 +1846,13 @@ fn config_json(policy: &Policy, directory: &Directory, by: By) -> Map<String, Va
 }
 
 /// A policy as `form` writes it.
-pub fn policy_json(policy: &Policy, directory: &Directory, form: Form) -> Value {
+pub fn policy_json(policy: &Policy, form: Form) -> Value {
+    let by_id = HashMap::new();
     let mut value = policy_base(policy);
     match form {
-        Form::Generic => value["config"] = config_json(policy, directory, By::Id).into(),
+        Form::Generic => value["config"] = config_json(policy, &by_id).into(),
         Form::Typed(_) => {
-            for (name, content) in details_json(policy, directory, By::Id) {
+            for (name, content) in details_json(policy, &by_id) {
                 let name = match name.as_str() {
                     "nbf" => "notBefore",
                     "noa" => "notOnOrAfter",
@@ -1638,29 +1873,20 @@ pub fn shared_policy_json(policy: &Policy, settings: &Settings, directory: &Dire
         .filter_map(|id| settings.scope(*id))
         .map(|scope| scope.name.clone())
         .collect();
+    let called = names_of(directory);
     let mut named: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for target in policy.references.iter().filter_map(|r| r.target.as_ref()) {
-        let (list, name) = match target {
-            Target::Role(_) | Target::MembershipRole(_) => (
-                "roles",
-                (directory.roles.iter())
-                    .find(|role| role.target == *target)
-                    .map(|role| match &role.client {
-                        Some(client) => format!("{client}/{}", role.name),
-                        None => role.name.clone(),
-                    }),
-            ),
-            Target::Group(id) => (
-                "groups",
-                (directory.groups.iter())
-                    .find(|group| group.id == *id)
-                    .map(|group| group.path.clone()),
-            ),
-            Target::Client(id) => ("clients", directory.name_of(id).map(str::to_string)),
-            Target::User(id) => ("users", directory.username(*id).map(str::to_string)),
-            Target::ClientScope(_) => continue,
+    for reference in &policy.references {
+        let list = match &reference.target {
+            Some(Target::Role(_) | Target::MembershipRole(_)) => "roles",
+            Some(Target::Group(_)) => "groups",
+            Some(Target::Client(_)) => "clients",
+            // One that is gone is only an id.
+            Some(Target::User(_)) | None => "users",
+            Some(Target::ClientScope(_)) => continue,
         };
-        named.entry(list).or_default().extend(name);
+        let name = (reference.target.as_ref()).and_then(|target| called.get(target));
+        let name = name.unwrap_or(&reference.id).clone();
+        named.entry(list).or_default().push(name);
     }
     for (list, names) in named {
         value[list] = json!(names);
@@ -1675,6 +1901,14 @@ pub fn export(settings: &Settings, resources: &[Resource], directory: &Directory
         let names: Vec<String> = ids.iter().filter_map(|id| name(*id)).collect();
         json!(json!(names).to_string())
     };
+    let called = names_of(directory);
+    let scopes: HashMap<Uuid, &str> = (settings.scopes.iter())
+        .map(|scope| (scope.id, scope.name.as_str()))
+        .collect();
+    let policies: HashMap<Uuid, &str> = (settings.policies.iter())
+        .map(|policy| (policy.id, policy.name.as_str()))
+        .collect();
+    let by_id: HashMap<Uuid, &Resource> = resources.iter().map(|r| (r.id, r)).collect();
     let mut value = server_json(&settings.server);
     value["scopes"] = (settings.scopes.iter())
         .map(|scope| without_id(scope_json(scope), "id"))
@@ -1689,24 +1923,23 @@ pub fn export(settings: &Settings, resources: &[Resource], directory: &Directory
                 Owner::User(id) => value["owner"] = json!({ "name": directory.username(id) }),
             }
             value["scopes"] = (resource.scopes.iter())
-                .filter_map(|id| settings.scope(*id))
-                .map(|scope| json!({ "name": scope.name }))
+                .filter_map(|id| scopes.get(id))
+                .map(|name| json!({ "name": name }))
                 .collect();
             value
         })
         .collect();
-    let (permissions, policies): (Vec<&Policy>, Vec<&Policy>) =
-        // What owners share is theirs, and is not part of an export.
-        (settings.policies.iter())
-            .filter(|policy| policy.kind != PolicyKind::Uma)
-            .partition(|policy| policy.kind.is_permission());
-    value["policies"] = (policies.into_iter().chain(permissions))
+    // What owners share is theirs, and is not part of an export.
+    let (permissions, conditions): (Vec<&Policy>, Vec<&Policy>) = (settings.policies.iter())
+        .filter(|policy| policy.kind != PolicyKind::Uma)
+        .partition(|policy| policy.kind.is_permission());
+    value["policies"] = (conditions.into_iter().chain(permissions))
         .map(|policy| {
             let mut value = without_id(policy_base(policy), "id");
-            let mut config = config_json(policy, directory, By::Name);
+            let mut config = config_json(policy, &called);
             if !policy.resources.is_empty() {
                 let by_name = |id| {
-                    let resource = resources.iter().find(|r| r.id == id)?;
+                    let resource = by_id.get(&id)?;
                     // Only the resource server's own are found by name.
                     Some(match resource.owner {
                         Owner::Server => resource.name.clone(),
@@ -1716,11 +1949,11 @@ pub fn export(settings: &Settings, resources: &[Resource], directory: &Directory
                 config.insert("resources".into(), names(&policy.resources, &by_name));
             }
             if !policy.scopes.is_empty() {
-                let by_name = |id| settings.scope(id).map(|scope| scope.name.clone());
+                let by_name = |id| scopes.get(&id).map(|name| name.to_string());
                 config.insert("scopes".into(), names(&policy.scopes, &by_name));
             }
             if !policy.policies.is_empty() {
-                let by_name = |id| settings.policy(id).map(|policy| policy.name.clone());
+                let by_name = |id| policies.get(&id).map(|name| name.to_string());
                 config.insert("applyPolicies".into(), names(&policy.policies, &by_name));
             }
             value["config"] = config.into();
@@ -1787,6 +2020,7 @@ mod tests {
 
     fn empty() -> Settings {
         Settings {
+            revision: 0,
             server: ResourceServer::new("hk_api"),
             scopes: Vec::new(),
             policies: Vec::new(),
@@ -1884,7 +2118,7 @@ mod tests {
         draft.import(&full()).unwrap();
         for policy in draft.settings.policies.clone() {
             for form in [Form::Typed(policy.kind), Form::Generic] {
-                let written = body(policy_json(&policy, &directory, form));
+                let written = body(policy_json(&policy, form));
                 draft.policy(&written, form, Some(policy.id)).unwrap();
                 assert_eq!(
                     draft.settings.policy(policy.id),
@@ -1898,7 +2132,7 @@ mod tests {
             .policies
             .iter()
             .find(|p| p.kind == PolicyKind::Time);
-        let time = policy_json(time.unwrap(), &directory, Form::Typed(PolicyKind::Time));
+        let time = policy_json(time.unwrap(), Form::Typed(PolicyKind::Time));
         assert_eq!(time["notBefore"], "2026-01-01 00:00:00");
     }
 
@@ -2091,17 +2325,11 @@ mod tests {
     }
 
     #[test]
-    fn a_permission_never_gets_wider_by_a_deletion() {
+    fn a_permission_about_a_deleted_scope_goes_with_it() {
         let directory = directory();
         let mut draft = Draft::new(empty(), Vec::new(), &directory);
         draft.import(&full()).unwrap();
         draft.changes.clear();
-        let album = draft
-            .resources
-            .iter()
-            .find(|r| r.name == "album")
-            .unwrap()
-            .id;
         let view = draft
             .settings
             .scopes
@@ -2116,17 +2344,137 @@ mod tests {
             .find(|p| p.name == "view album")
             .unwrap()
             .id;
-        draft.delete_resource(album);
-        assert_eq!(
-            draft.changes,
-            [Change::DeletePolicy(about), Change::DeleteResource(album)]
-        );
-        draft.changes.clear();
         draft.delete_scope(view);
         assert_eq!(
             draft.changes,
             [Change::DeletePolicy(about), Change::DeleteScope(view)]
         );
+    }
+
+    #[test]
+    fn the_levels_and_number_of_policies_are_bounded() {
+        use super::super::{MAX_LINKS, MAX_PATTERNS, MAX_POLICIES};
+        let directory = directory();
+        // The last one first: in the worst order for whoever sorts them.
+        let chain = |levels: usize| -> Vec<Value> {
+            let of = |level: usize| match level {
+                1 => json!({ "name": "1", "type": "user", "config": { "users": "[\"alice\"]" } }),
+                _ => json!({ "name": level.to_string(), "type": "aggregate",
+                             "policies": [(level - 1).to_string()] }),
+            };
+            (1..=levels).rev().map(of).collect()
+        };
+        let import = |policies: Vec<Value>| {
+            let mut draft = Draft::new(empty(), Vec::new(), &directory);
+            let done = draft.import(&json!({ "policies": policies }));
+            done.map(|()| draft.settings)
+                .map_err(|refusal| refusal.message)
+        };
+        let deepest = import(chain(MAX_DEPTH)).unwrap();
+        let error = import(chain(MAX_DEPTH + 1)).unwrap_err();
+        assert!(error.contains("32 levels"), "{error}");
+        // One more on top, on its own; a permission is not a level.
+        let mut draft = Draft::new(deepest, Vec::new(), &directory);
+        let top = MAX_DEPTH.to_string();
+        let more = body(json!({ "name": "more", "policies": [top] }));
+        (draft.create_policy(&more, Form::Typed(PolicyKind::Resource))).unwrap();
+        let more = body(json!({ "name": "again", "policies": [top] }));
+        let refusal = draft.create_policy(&more, Form::Typed(PolicyKind::Aggregate));
+        assert!(refusal.unwrap_err().message.contains("32 levels"));
+
+        let users = |count: usize| -> Vec<Value> {
+            let of = |i: usize| {
+                json!({ "name": format!("u{i}"), "type": "user",
+                                       "config": { "users": "[\"alice\"]" } })
+            };
+            (0..count).map(of).collect()
+        };
+        let started = std::time::Instant::now();
+        let full = import(users(MAX_POLICIES)).unwrap();
+        assert!(import(users(MAX_POLICIES + 1))
+            .unwrap_err()
+            .contains("at most"));
+        assert!(import(chain(20_000)).unwrap_err().contains("at most"));
+        // Linear: a fraction of a second, against minutes when each policy
+        // looked at every other.
+        let taken = started.elapsed();
+        assert!(taken.as_secs() < 10, "{taken:?}");
+        // As many links as there can be, and one more.
+        let linked = |links: usize| -> Vec<Value> {
+            let all: Vec<String> = (0..1_000).map(|i| format!("u{i}")).collect();
+            let each = |i: usize| {
+                let some = &all[..(links - 1_000 - 1_000 * i).min(1_000)];
+                json!({ "name": format!("a{i}"), "type": "aggregate", "policies": some })
+            };
+            users(1_000).into_iter().chain((0..99).map(each)).collect()
+        };
+        let mut most = linked(MAX_LINKS);
+        import(most.clone()).unwrap();
+        most.push(json!({ "name": "more", "type": "user", "config": { "users": "[\"alice\"]" } }));
+        assert!(import(most).unwrap_err().contains("100000 links"));
+
+        let patterns = |count: usize| -> Vec<Value> {
+            let of = |i: usize| {
+                json!({ "name": format!("r{i}"), "type": "regex",
+                        "config": { "targetClaim": "x", "pattern": format!("a{i}") } })
+            };
+            (0..count).map(of).collect()
+        };
+        import(patterns(MAX_PATTERNS)).unwrap();
+        let error = import(patterns(MAX_PATTERNS + 1)).unwrap_err();
+        assert!(error.contains("200 regex"), "{error}");
+
+        let mut draft = Draft::new(full, Vec::new(), &directory);
+        let more = body(json!({ "name": "more", "users": ["alice"] }));
+        let refusal = draft.create_policy(&more, Form::Typed(PolicyKind::User));
+        assert!(refusal.unwrap_err().message.contains("at most"));
+    }
+
+    #[test]
+    fn something_gone_keeps_its_place_until_it_is_left_out() {
+        let directory = directory();
+        let mut draft = Draft::new(empty(), Vec::new(), &directory);
+        draft.import(&full()).unwrap();
+        let mut settings = draft.settings;
+        for policy in &mut settings.policies {
+            for reference in &mut policy.references {
+                reference.target = None;
+            }
+        }
+        // Everything has something new under the old id by now.
+        let named: Vec<Policy> = (settings.policies.iter())
+            .filter(|policy| !policy.references.is_empty())
+            .cloned()
+            .collect();
+        assert_eq!(named.len(), 5);
+        for policy in &named {
+            for form in [Form::Typed(policy.kind), Form::Generic] {
+                let mut draft = Draft::new(settings.clone(), Vec::new(), &directory);
+                let read = body(policy_json(policy, form));
+                draft.policy(&read, form, Some(policy.id)).unwrap();
+                assert_eq!(draft.settings.policy(policy.id), Some(policy), "{read:?}");
+            }
+        }
+        let exported = export(&settings, &draft.resources, &directory);
+        let mut again = Draft::new(settings.clone(), draft.resources.clone(), &directory);
+        again.import(&exported).unwrap();
+        for policy in &named {
+            assert_eq!(again.settings.policy(policy.id), Some(policy));
+        }
+
+        // Named again it is the new one, and somewhere else there is none.
+        let users = named.iter().find(|p| p.kind == PolicyKind::User).unwrap();
+        let mut draft = Draft::new(settings, Vec::new(), &directory);
+        let by_name = body(json!({ "name": "users", "users": ["alice"] }));
+        let form = Form::Typed(PolicyKind::User);
+        draft.policy(&by_name, form, Some(users.id)).unwrap();
+        let written = draft.settings.policy(users.id).unwrap();
+        assert_eq!(written.references[0].target, Some(Target::User(uuid(40))));
+        let nobody = Directory::default();
+        let mut elsewhere = Draft::new(empty(), Vec::new(), &nobody);
+        let read = body(policy_json(users, form));
+        let refusal = elsewhere.create_policy(&read, form).unwrap_err();
+        assert!(refusal.message.contains("could not be found"));
     }
 
     #[test]

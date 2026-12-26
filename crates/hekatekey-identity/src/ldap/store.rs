@@ -282,8 +282,9 @@ pub trait DirectoryStore: Send + Sync {
     ) -> Result<u64, Error>;
 
     /// Save a link's DN, groups, roles and times, which only go forward.
-    /// Its suspension is only changed by the methods below.
-    async fn update_link(&self, link: &Link) -> Result<(), Error>;
+    /// Its suspension is only changed by the methods below. The link as it is
+    /// then, if there is one.
+    async fn update_link(&self, link: &Link) -> Result<Option<Link>, Error>;
 
     /// Only the time of these entries' links, if it goes forward.
     async fn mark_seen(
@@ -298,16 +299,23 @@ pub trait DirectoryStore: Send + Sync {
     /// Suspend a member because the directory has them disabled, or no more
     /// (`gone`), all or nothing. An administrator's suspension that is there
     /// already stays a reason of its own. Whether they were let in until now;
-    /// then a sign-out is due.
-    async fn suspend_linked(&self, link: &Link, gone: bool) -> Result<bool, Error>;
+    /// then a sign-out is due. As of `read_at`, when the directory said so:
+    /// `None` and nothing done if they were looked at later, or are no member.
+    async fn suspend_linked(
+        &self,
+        link: &Link,
+        gone: bool,
+        read_at: DateTime<Utc>,
+    ) -> Result<Option<bool>, Error>;
 
     /// The member's sessions ended.
     async fn signed_out(&self, link: &Link) -> Result<(), Error>;
 
     /// The directory has the member, enabled: lift its suspension. Whether
     /// they are let in from now on, which they are not while an
-    /// administrator has them suspended.
-    async fn restore_linked(&self, link: &Link) -> Result<bool, Error>;
+    /// administrator has them suspended. Nothing is done if they were looked
+    /// at after `read_at`, when the directory said so.
+    async fn restore_linked(&self, link: &Link, read_at: DateTime<Utc>) -> Result<bool, Error>;
 
     /// The first group `name` directly under `parent`, or a new one, which
     /// is then the mapper's; and whether it is new. Of concurrent calls, one

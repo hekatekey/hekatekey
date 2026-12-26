@@ -2,6 +2,8 @@
 //! - Admin CRUD for upstream IdPs (`/organizations/current/saml/providers`)
 //!   and downstream SP clients (`/organizations/current/saml/clients`) ([`admin`])
 //! - Phase 1 — Service Provider (SP) endpoints: metadata, login, ACS ([`sp_routes`])
+//!   with the groups a provider decides about ([`group_sync`]) and its
+//!   metadata by URL ([`provider_metadata`])
 //! - Phase 2 — Identity Provider (IdP) endpoints: metadata, SSO, SLO ([`idp_routes`])
 //!   with the sign-in between a request and its response ([`sign_in`])
 //!   and Keycloak's realm endpoint (`/realms/{realm}/protocol/saml`)
@@ -9,8 +11,10 @@
 //! - The signing key and its rollover (`/auth/saml-signing-keys`) ([`signing_keys`])
 
 pub mod admin;
+mod group_sync;
 pub mod idp_routes;
 pub mod logout;
+mod provider_metadata;
 pub(crate) mod sign_in;
 pub mod signing_keys;
 pub mod sp_routes;
@@ -232,7 +236,7 @@ pub(crate) async fn resolve_org(
         .await
         .map_err(|e| internal_error("looking up organization slug", e))?
     {
-        Some(org_id) => Ok((org_id, trimmed.to_string())),
+        Some(found) => Ok(found),
         None => Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "organization not found",

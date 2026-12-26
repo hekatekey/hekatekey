@@ -1427,6 +1427,9 @@ pub async fn change_member_role(
     if (target.role == Role::Owner || new_role == Role::Owner) && user.role != Role::Owner {
         return Err(forbidden("only an owner can grant or change ownership"));
     }
+    if target.role == Role::Owner || new_role == Role::Owner {
+        super::federated::require_direct_sign_in(auth, &user).await?;
+    }
     let owners = active_owner_count(auth, user.org_id).await?;
     rules::validate_role_change(target.role, target.status, new_role, owners)
         .map_err(|violation| bad_request(violation.to_string()))?;
@@ -1483,6 +1486,9 @@ pub async fn remove_member(
     let target = membership_of(auth, user.org_id, user_id).await?;
     if target.role == Role::Owner && user.role != Role::Owner {
         return Err(forbidden("only an owner can remove an owner"));
+    }
+    if target.role == Role::Owner {
+        super::federated::require_direct_sign_in(auth, &user).await?;
     }
     let owners = active_owner_count(auth, user.org_id).await?;
     rules::validate_member_removal(target.role, target.status, owners)
@@ -1643,6 +1649,7 @@ pub async fn transfer_ownership(
             _ => bad_request(violation.to_string()),
         }
     })?;
+    super::federated::require_direct_sign_in(auth, &user).await?;
     auth.orgs
         .change_member_role(user.org_id, body.user_id, Role::Owner)
         .await

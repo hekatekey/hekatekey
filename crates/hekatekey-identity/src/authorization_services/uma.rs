@@ -73,6 +73,7 @@ pub fn shared(tickets: &[Ticket]) -> Vec<Policy> {
                 resource_type: None,
                 references: vec![Reference {
                     target: Some(Target::User(ticket.requester)),
+                    id: ticket.requester.to_string(),
                     flag: false,
                 }],
                 settings: BTreeMap::new(),

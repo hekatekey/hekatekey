@@ -401,30 +401,16 @@ async fn render_device(state: &HekatekeyState, page: DevicePage<'_>) -> Response
             "form": { "error": error },
             "urls": {
                 "action": format!("{base}/device"),
-                "languages": language_links(&match page.typed {
-                    Some(code) => super::append_query(&format!("{base}/device"), &[("user_code", code)]),
-                    None => format!("{base}/device"),
-                }, page.locale),
+                "languages": render::language_links(page.locale, |option| {
+                    let mut query = vec![("lang", option.tag())];
+                    query.extend(page.typed.map(|code| ("user_code", code)));
+                    super::append_query(&format!("{base}/device"), &query)
+                }),
             },
         }),
         page.status,
     )
     .await
-}
-
-/// Links to `href` in each language (`lang=`), for the page footer.
-pub(crate) fn language_links(href: &str, current: Locale) -> Vec<Value> {
-    Locale::ALL
-        .into_iter()
-        .map(|option| {
-            json!({
-                "tag": option.tag(),
-                "label": match option { Locale::En => "English", Locale::PtBr => "Português (Brasil)" },
-                "href": super::append_query(href, &[("lang", option.tag())]),
-                "current": option == current,
-            })
-        })
-        .collect()
 }
 
 /// The verification page (RFC 8628 §3.3): enter the code the device shows.

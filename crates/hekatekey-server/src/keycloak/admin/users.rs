@@ -25,6 +25,7 @@ use super::service_accounts::{self, account, account_to_change, Account};
 use super::{created, db, millis, object, page, search_term, Admin, KcError, KcResult, Realm};
 use crate::auth::admin_routes::sign_out_in_org;
 use crate::auth::login_hardening::ClientContext;
+use crate::auth::password_reset_routes::{issue_password_reset, ResetMail};
 use crate::scim::service;
 use crate::HekatekeyState;
 
@@ -484,7 +485,7 @@ async fn groups_named(
             .find(|(p, _)| p == path || p.trim_start_matches('/') == path)
             .map(|(_, g)| g.group_id)
             .ok_or_else(|| KcError::bad_request(format!("Group {path} not found")))?;
-        admin.check_grants(realm, &group_grants(state, realm, group).await?)?;
+        admin.check_grants(realm, &group_grants(state, realm.org_id, group).await?)?;
         groups.push(group);
     }
     Ok(groups)
@@ -790,16 +791,25 @@ pub(super) async fn execute_actions_email(
             ))
         }
     };
-    if crate::auth::password_reset_routes::issue_password_reset(&state, &account, lasting).await? {
-        admin
-            .audit(
-                &state,
-                realm.org_id,
-                AuditEventType::PasswordResetRequested,
-                Some(account.user_id),
-                json!({}),
-            )
-            .await;
+    match issue_password_reset(&state, &account, lasting).await? {
+        ResetMail::Sent => {
+            admin
+                .audit(
+                    &state,
+                    realm.org_id,
+                    AuditEventType::PasswordResetRequested,
+                    Some(account.user_id),
+                    json!({}),
+                )
+                .await;
+        }
+        ResetMail::TooMany => {
+            return Err(KcError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "The account was sent as many password reset emails as it may within an hour",
+            ));
+        }
+        ResetMail::Pointless => {}
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -991,7 +1001,7 @@ async fn change_membership(
     let current = account_to_change(state, admin, realm, id).await?;
     let group = group_in_realm(state, realm, group_id).await?;
     // A member of a group holds its roles.
-    admin.check_grants(realm, &group_grants(state, realm, group).await?)?;
+    admin.check_grants(realm, &group_grants(state, realm.org_id, group).await?)?;
     let groups = &state.storage.groups;
     let user_id = match current.holder() {
         RoleHolder::User(id) | RoleHolder::ServiceAccount(id) => Some(id),

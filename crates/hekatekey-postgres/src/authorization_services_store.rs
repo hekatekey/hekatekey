@@ -14,22 +14,29 @@ use hekatekey_identity::authorization_services::uma::{NewTicket, Ticket, TicketQ
 use hekatekey_identity::authorization_services::{
     Applied, AuthorizationServicesStore, Change, Enforcement, Logic, Owner, Policy, PolicyKind,
     Reference, Resource, ResourceQuery, ResourceServer, Scope, Settings, Strategy, Target,
+    NEEDS_CONFIDENTIAL,
 };
+use hekatekey_identity::oauth_client::ClientMetadata;
 use hekatekey_identity::role::normalize_role;
-use sqlx::postgres::PgRow;
+use sqlx::postgres::{PgQueryResult, PgRow};
 use sqlx::types::Json;
-use sqlx::{Acquire, PgConnection, PgPool, Postgres, QueryBuilder, Row};
+use sqlx::{Acquire, PgConnection, PgPool, Postgres, QueryBuilder, Row, Transaction};
 use uuid::Uuid;
 
 /// The schema (idempotent; run by [`crate::schema::migrate`]).
 pub const MIGRATIONS: &str = r#"
+-- What tells one state of a resource server from every other, also from
+-- those before it was one again.
+CREATE SEQUENCE IF NOT EXISTS hekatekey_authz_revisions;
+
 -- A client that is a resource server.
 CREATE TABLE IF NOT EXISTS hekatekey_authz_servers (
     client_id          TEXT    PRIMARY KEY REFERENCES hekatekey_oauth_clients (client_id) ON DELETE CASCADE,
     org_id             UUID    NOT NULL REFERENCES hekatekey_organizations (org_id) ON DELETE CASCADE,
     remote_management  BOOLEAN NOT NULL,
     enforcement        TEXT    NOT NULL,
-    strategy           TEXT    NOT NULL
+    strategy           TEXT    NOT NULL,
+    revision           BIGINT  NOT NULL DEFAULT nextval('hekatekey_authz_revisions')
 );
 
 CREATE TABLE IF NOT EXISTS hekatekey_authz_scopes (
@@ -129,11 +136,13 @@ CREATE INDEX IF NOT EXISTS hekatekey_authz_policy_policies_applied_idx
     ON hekatekey_authz_policy_policies (applied_id);
 
 -- What a policy names: one column of a row, or none once it is gone.
+-- `named` is its id in representations, `org_id` that of a member only.
 CREATE TABLE IF NOT EXISTS hekatekey_authz_policy_references (
     policy_id        UUID    NOT NULL REFERENCES hekatekey_authz_policies (policy_id) ON DELETE CASCADE,
     position         INTEGER NOT NULL,
     flag             BOOLEAN NOT NULL,
-    org_id           UUID    NOT NULL,
+    named            TEXT    NOT NULL,
+    org_id           UUID,
     membership_role  TEXT,
     role_id          UUID    REFERENCES hekatekey_keycloak_roles (role_id) ON DELETE SET NULL,
     group_id         UUID    REFERENCES hekatekey_groups (group_id) ON DELETE SET NULL,
@@ -142,7 +151,7 @@ CREATE TABLE IF NOT EXISTS hekatekey_authz_policy_references (
     account_id       UUID    REFERENCES hekatekey_keycloak_service_accounts (user_id) ON DELETE SET NULL,
     user_id          UUID,
     PRIMARY KEY (policy_id, position),
-    FOREIGN KEY (org_id, user_id) REFERENCES hekatekey_memberships (org_id, user_id) ON DELETE CASCADE
+    FOREIGN KEY (org_id, user_id) REFERENCES hekatekey_memberships (org_id, user_id) ON DELETE SET NULL
 );
 
 CREATE INDEX IF NOT EXISTS hekatekey_authz_policy_references_role_idx
@@ -201,9 +210,10 @@ CREATE INDEX IF NOT EXISTS hekatekey_authz_permission_tickets_account_idx
     ON hekatekey_authz_permission_tickets (requester_account);
 "#;
 
-/// Holds for a policy `p` that named resources, all of them gone.
-const ORPHANED: &str =
-    "EXISTS (SELECT 1 FROM hekatekey_authz_policy_resources l WHERE l.policy_id = p.policy_id) \
+/// Holds for a policy `p` that named resources, all of them gone, and no
+/// type it still is about.
+const ORPHANED: &str = "p.resource_type IS NULL \
+     AND EXISTS (SELECT 1 FROM hekatekey_authz_policy_resources l WHERE l.policy_id = p.policy_id) \
      AND NOT EXISTS (SELECT 1 FROM hekatekey_authz_policy_resources l \
                      WHERE l.policy_id = p.policy_id AND l.resource_id IS NOT NULL)";
 
@@ -216,6 +226,16 @@ pub struct PgAuthorizationServicesStore {
 impl PgAuthorizationServicesStore {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// A transaction whose reads are all of the same moment.
+    async fn snapshot(&self) -> Result<Transaction<'static, Postgres>, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        Ok(tx)
     }
 }
 
@@ -246,26 +266,51 @@ impl AuthorizationServicesStore for PgAuthorizationServicesStore {
     async fn settings(&self, client_id: &str) -> Result<Option<Settings>, Error> {
         // One snapshot: a permission read without a policy it just got
         // would be another permission.
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-        settings(&mut tx, client_id).await
+        settings(&mut *self.snapshot().await?, client_id).await
+    }
+
+    async fn read(
+        &self,
+        client_id: &str,
+        queries: &[ResourceQuery],
+    ) -> Result<Option<(Settings, Vec<Vec<Resource>>)>, Error> {
+        let mut tx = self.snapshot().await?;
+        let Some(settings) = settings(&mut tx, client_id).await? else {
+            return Ok(None);
+        };
+        let mut found = Vec::with_capacity(queries.len());
+        for query in queries {
+            found.push(resources(&mut tx, client_id, query).await?);
+        }
+        Ok(Some((settings, found)))
     }
 
     async fn resources(
         &self,
         client_id: &str,
         query: &ResourceQuery,
-    ) -> Result<Vec<Resource>, Error> {
-        let mut conn = self.pool.acquire().await.map_err(db_err)?;
-        resources(&mut conn, client_id, query).await
+    ) -> Result<(i64, Vec<Resource>), Error> {
+        let mut tx = self.snapshot().await?;
+        let revision: Option<i64> =
+            sqlx::query_scalar("SELECT revision FROM hekatekey_authz_servers WHERE client_id = $1")
+                .bind(client_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        match revision {
+            None => Ok((0, Vec::new())),
+            Some(revision) => Ok((revision, resources(&mut tx, client_id, query).await?)),
+        }
     }
 
-    async fn apply(&self, client_id: &str, changes: &[Change]) -> Result<Applied, Error> {
+    async fn apply(
+        &self,
+        client_id: &str,
+        revision: i64,
+        changes: &[Change],
+    ) -> Result<Applied, Error> {
         let mut conn = self.pool.acquire().await.map_err(db_err)?;
-        apply(&mut conn, client_id, changes).await
+        apply(&mut conn, client_id, revision, changes).await
     }
 
     async fn tickets(&self, client_id: &str, query: &TicketQuery) -> Result<Vec<Ticket>, Error> {
@@ -400,6 +445,20 @@ pub(crate) async fn enable(
     org_id: Uuid,
     server: &ResourceServer,
 ) -> Result<bool, Error> {
+    let mut tx = conn.begin().await.map_err(db_err)?;
+    // Whoever changes the metadata waits here, or is waited for.
+    let metadata: Option<Json<ClientMetadata>> = sqlx::query_scalar(
+        "SELECT metadata FROM hekatekey_oauth_clients WHERE client_id = $1 AND org_id = $2 \
+         FOR NO KEY UPDATE",
+    )
+    .bind(&server.client_id)
+    .bind(org_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if metadata.is_some_and(|metadata| !metadata.can_be_resource_server()) {
+        return Err(Error::bad_request(NEEDS_CONFIDENTIAL));
+    }
     let result = sqlx::query(
         "INSERT INTO hekatekey_authz_servers (client_id, org_id, remote_management, enforcement, strategy) \
          SELECT client_id, org_id, $3, $4, $5 FROM hekatekey_oauth_clients \
@@ -410,10 +469,30 @@ pub(crate) async fn enable(
     .bind(server.allow_remote_resource_management)
     .bind(server.enforcement.as_str())
     .bind(server.strategy.as_str())
-    .execute(conn)
+    .execute(&mut *tx)
     .await
     .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
     Ok(result.rows_affected() > 0)
+}
+
+/// Whether `metadata` allows what the client is. The caller holds the lock
+/// on the client's row that [`enable`] takes.
+pub(crate) async fn allows(
+    conn: &mut PgConnection,
+    client_id: &str,
+    metadata: &ClientMetadata,
+) -> Result<bool, Error> {
+    if metadata.can_be_resource_server() {
+        return Ok(true);
+    }
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM hekatekey_authz_servers WHERE client_id = $1)",
+    )
+    .bind(client_id)
+    .fetch_one(conn)
+    .await
+    .map_err(db_err)
 }
 
 fn strategy(row: &PgRow) -> Result<Strategy, Error> {
@@ -426,7 +505,7 @@ pub(crate) async fn settings(
     client_id: &str,
 ) -> Result<Option<Settings>, Error> {
     let Some(row) = sqlx::query(
-        "SELECT remote_management, enforcement, strategy FROM hekatekey_authz_servers WHERE client_id = $1",
+        "SELECT revision, remote_management, enforcement, strategy FROM hekatekey_authz_servers WHERE client_id = $1",
     )
     .bind(client_id)
     .fetch_optional(&mut *conn)
@@ -435,6 +514,7 @@ pub(crate) async fn settings(
     else {
         return Ok(None);
     };
+    let revision = row.try_get("revision").map_err(db_err)?;
     let enforcement: String = row.try_get("enforcement").map_err(db_err)?;
     let server = ResourceServer {
         client_id: client_id.to_string(),
@@ -516,6 +596,7 @@ pub(crate) async fn settings(
         let policy: Uuid = row.try_get("policy_id").map_err(db_err)?;
         references.entry(policy).or_default().push(Reference {
             target: target(&row)?,
+            id: row.try_get("named").map_err(db_err)?,
             flag: row.try_get("flag").map_err(db_err)?,
         });
     }
@@ -526,6 +607,7 @@ pub(crate) async fn settings(
         policy.references = references.remove(&policy.id).unwrap_or_default();
     }
     Ok(Some(Settings {
+        revision,
         server,
         scopes,
         policies,
@@ -684,27 +766,25 @@ pub(crate) async fn resources(
 pub(crate) async fn apply(
     conn: &mut PgConnection,
     client_id: &str,
+    revision: i64,
     changes: &[Change],
 ) -> Result<Applied, Error> {
     let mut tx = conn.begin().await.map_err(db_err)?;
     // One writer at a time, so that what a change refers to stays.
-    let server: Option<(Uuid,)> = sqlx::query_as(
-        "SELECT org_id FROM hekatekey_authz_servers WHERE client_id = $1 FOR UPDATE",
+    let server: Option<(Uuid, i64)> = sqlx::query_as(
+        "SELECT org_id, revision FROM hekatekey_authz_servers WHERE client_id = $1 FOR UPDATE",
     )
     .bind(client_id)
     .fetch_optional(&mut *tx)
     .await
     .map_err(db_err)?;
-    let Some((org_id,)) = server else {
+    let Some((org_id, current)) = server else {
         return Ok(Applied::Missing);
     };
-    sqlx::query(&format!(
-        "DELETE FROM hekatekey_authz_policies p WHERE p.client_id = $1 AND {ORPHANED}"
-    ))
-    .bind(client_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?;
+    if current != revision {
+        return Ok(Applied::Stale);
+    }
+    forget_orphans(&mut tx, client_id).await?;
     for change in changes {
         match write(&mut tx, org_id, client_id, change).await {
             Ok(Applied::Done) => {}
@@ -718,8 +798,34 @@ pub(crate) async fn apply(
             Err(e) => return Err(db_err(e)),
         }
     }
+    forget_orphans(&mut tx, client_id).await?;
+    sqlx::query("UPDATE hekatekey_authz_servers SET revision = nextval('hekatekey_authz_revisions') WHERE client_id = $1")
+        .bind(client_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
     Ok(Applied::Done)
+}
+
+async fn forget_orphans(conn: &mut PgConnection, client_id: &str) -> Result<(), Error> {
+    sqlx::query(&format!(
+        "DELETE FROM hekatekey_authz_policies p WHERE p.client_id = $1 AND {ORPHANED}"
+    ))
+    .bind(client_id)
+    .execute(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+/// `Missing` when there was nothing to write over.
+fn written(result: &PgQueryResult) -> Applied {
+    if result.rows_affected() == 0 {
+        Applied::Missing
+    } else {
+        Applied::Done
+    }
 }
 
 async fn write(
@@ -741,14 +847,17 @@ async fn write(
             .execute(conn)
             .await?;
         }
-        Change::PutScope(scope) => {
-            let result = sqlx::query(
-                "INSERT INTO hekatekey_authz_scopes AS s \
-                     (scope_id, client_id, name, display_name, icon_uri) VALUES ($1, $2, $3, $4, $5) \
-                 ON CONFLICT (scope_id) DO UPDATE SET name = EXCLUDED.name, \
-                     display_name = EXCLUDED.display_name, icon_uri = EXCLUDED.icon_uri \
-                 WHERE s.client_id = EXCLUDED.client_id",
-            )
+        Change::AddScope(scope) | Change::SetScope(scope) => {
+            let new = matches!(change, Change::AddScope(_));
+            let result = sqlx::query(if new {
+                "INSERT INTO hekatekey_authz_scopes \
+                     (scope_id, client_id, name, display_name, icon_uri) \
+                 VALUES ($1, $2, $3, $4, $5)"
+            } else {
+                "UPDATE hekatekey_authz_scopes \
+                 SET name = $3, display_name = $4, icon_uri = $5 \
+                 WHERE scope_id = $1 AND client_id = $2"
+            })
             .bind(scope.id)
             .bind(client_id)
             .bind(&scope.name)
@@ -756,14 +865,20 @@ async fn write(
             .bind(&scope.icon_uri)
             .execute(conn)
             .await?;
-            if result.rows_affected() == 0 {
-                return Ok(Applied::Conflict);
-            }
+            return Ok(written(&result));
         }
-        Change::PutResource(resource) => {
-            return put_resource(conn, org_id, client_id, resource).await
+        Change::AddResource(resource) => {
+            return write_resource(conn, org_id, client_id, resource, true).await
         }
-        Change::PutPolicy(policy) => return put_policy(conn, org_id, client_id, policy).await,
+        Change::SetResource(resource) => {
+            return write_resource(conn, org_id, client_id, resource, false).await
+        }
+        Change::AddPolicy(policy) => {
+            return write_policy(conn, org_id, client_id, policy, true).await
+        }
+        Change::SetPolicy(policy) => {
+            return write_policy(conn, org_id, client_id, policy, false).await
+        }
         Change::DeleteScope(id) => {
             delete(conn, "hekatekey_authz_scopes", "scope_id", client_id, *id).await?;
         }
@@ -827,12 +942,18 @@ async fn link(
     (from, key): (&str, &str),
     client_id: &str,
     owner: Uuid,
+    new: bool,
     ids: &[Uuid],
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query(&format!("DELETE FROM {table} WHERE {own} = $1"))
-        .bind(owner)
-        .execute(&mut *conn)
-        .await?;
+    if !new {
+        sqlx::query(&format!("DELETE FROM {table} WHERE {own} = $1"))
+            .bind(owner)
+            .execute(&mut *conn)
+            .await?;
+    }
+    if ids.is_empty() {
+        return Ok(true);
+    }
     let result = sqlx::query(&format!(
         "INSERT INTO {table} ({own}, {other}) \
          SELECT $1, {key} FROM {from} WHERE client_id = $2 AND {key} = ANY($3)"
@@ -845,29 +966,29 @@ async fn link(
     Ok(result.rows_affected() == ids.len() as u64)
 }
 
-async fn put_resource(
+async fn write_resource(
     conn: &mut PgConnection,
     org_id: Uuid,
     client_id: &str,
     resource: &Resource,
+    new: bool,
 ) -> Result<Applied, sqlx::Error> {
     let (user, account) = match resource.owner {
         Owner::Server => (None, None),
         Owner::User(id) if is_account(conn, org_id, id).await? => (None, Some(id)),
         Owner::User(id) => (Some(id), None),
     };
-    let result = sqlx::query(
-        "INSERT INTO hekatekey_authz_resources AS r \
+    let result = sqlx::query(if new {
+        "INSERT INTO hekatekey_authz_resources \
              (resource_id, client_id, org_id, name, display_name, kind, uris, icon_uri, \
               owner_user, owner_account, owner_managed_access, attributes) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
-         ON CONFLICT (resource_id) DO UPDATE SET name = EXCLUDED.name, \
-             display_name = EXCLUDED.display_name, kind = EXCLUDED.kind, uris = EXCLUDED.uris, \
-             icon_uri = EXCLUDED.icon_uri, owner_user = EXCLUDED.owner_user, \
-             owner_account = EXCLUDED.owner_account, \
-             owner_managed_access = EXCLUDED.owner_managed_access, attributes = EXCLUDED.attributes \
-         WHERE r.client_id = EXCLUDED.client_id",
-    )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"
+    } else {
+        "UPDATE hekatekey_authz_resources SET name = $4, display_name = $5, kind = $6, \
+             uris = $7, icon_uri = $8, owner_user = $9, owner_account = $10, \
+             owner_managed_access = $11, attributes = $12 \
+         WHERE resource_id = $1 AND client_id = $2 AND org_id = $3"
+    })
     .bind(resource.id)
     .bind(client_id)
     .bind(org_id)
@@ -882,8 +1003,8 @@ async fn put_resource(
     .bind(Json(&resource.attributes))
     .execute(&mut *conn)
     .await?;
-    if result.rows_affected() == 0 {
-        return Ok(Applied::Conflict);
+    if written(&result) == Applied::Missing {
+        return Ok(Applied::Missing);
     }
     let linked = link(
         conn,
@@ -891,6 +1012,7 @@ async fn put_resource(
         ("hekatekey_authz_scopes", "scope_id"),
         client_id,
         resource.id,
+        new,
         &resource.scopes,
     )
     .await?;
@@ -901,22 +1023,22 @@ async fn put_resource(
     })
 }
 
-async fn put_policy(
+async fn write_policy(
     conn: &mut PgConnection,
     org_id: Uuid,
     client_id: &str,
     policy: &Policy,
+    new: bool,
 ) -> Result<Applied, sqlx::Error> {
-    let result = sqlx::query(
-        "INSERT INTO hekatekey_authz_policies AS p \
+    let result = sqlx::query(if new {
+        "INSERT INTO hekatekey_authz_policies \
              (policy_id, client_id, name, description, kind, logic, strategy, resource_type, settings) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
-         ON CONFLICT (policy_id) DO UPDATE SET name = EXCLUDED.name, \
-             description = EXCLUDED.description, kind = EXCLUDED.kind, logic = EXCLUDED.logic, \
-             strategy = EXCLUDED.strategy, resource_type = EXCLUDED.resource_type, \
-             settings = EXCLUDED.settings \
-         WHERE p.client_id = EXCLUDED.client_id",
-    )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
+    } else {
+        "UPDATE hekatekey_authz_policies SET name = $3, description = $4, kind = $5, logic = $6, \
+             strategy = $7, resource_type = $8, settings = $9 \
+         WHERE policy_id = $1 AND client_id = $2"
+    })
     .bind(policy.id)
     .bind(client_id)
     .bind(&policy.name)
@@ -928,8 +1050,8 @@ async fn put_policy(
     .bind(Json(&policy.settings))
     .execute(&mut *conn)
     .await?;
-    if result.rows_affected() == 0 {
-        return Ok(Applied::Conflict);
+    if written(&result) == Applied::Missing {
+        return Ok(Applied::Missing);
     }
     for (table, from, ids) in [
         (
@@ -952,14 +1074,16 @@ async fn put_policy(
             &policy.policies,
         ),
     ] {
-        if !link(conn, table, from, client_id, policy.id, ids).await? {
+        if !link(conn, table, from, client_id, policy.id, new, ids).await? {
             return Ok(Applied::Missing);
         }
     }
-    sqlx::query("DELETE FROM hekatekey_authz_policy_references WHERE policy_id = $1")
-        .bind(policy.id)
-        .execute(&mut *conn)
-        .await?;
+    if !new {
+        sqlx::query("DELETE FROM hekatekey_authz_policy_references WHERE policy_id = $1")
+            .bind(policy.id)
+            .execute(&mut *conn)
+            .await?;
+    }
     for (position, reference) in policy.references.iter().enumerate() {
         if !put_reference(conn, org_id, policy.id, position as i32, reference).await? {
             return Ok(Applied::Missing);
@@ -1016,14 +1140,18 @@ async fn put_reference(
         }
     };
     let result = sqlx::query(&format!(
-        "INSERT INTO hekatekey_authz_policy_references (policy_id, position, flag, org_id, {column}) \
-         SELECT $1, $2, $3, $4, found.value FROM ({found}) AS found (value) WHERE $5::text IS NOT NULL"
+        "INSERT INTO hekatekey_authz_policy_references \
+             (policy_id, position, flag, named, org_id, {column}) \
+         SELECT $1, $2, $3, $6, CASE WHEN $7 THEN $4::uuid END, found.value \
+         FROM ({found}) AS found (value) WHERE $5::text IS NOT NULL"
     ))
     .bind(policy_id)
     .bind(position)
     .bind(reference.flag)
     .bind(org_id)
     .bind(value)
+    .bind(&reference.id)
+    .bind(column == "user_id")
     .execute(conn)
     .await?;
     Ok(result.rows_affected() == 1)

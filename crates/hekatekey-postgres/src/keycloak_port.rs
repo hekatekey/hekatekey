@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::keycloak_storage::{
     BuiltinScope, ClientScopeRow, CredentialDates, KeycloakRealm, KeycloakRole, KeycloakStore,
-    RoleClaims, RoleHolder, ServiceAccount,
+    RealmMailServer, RoleClaims, RoleHolder, ServiceAccount,
 };
 use hekatekey_identity::saml::name_id::persistent_attribute;
 use serde_json::Value;
@@ -140,6 +140,18 @@ impl KeycloakStore for PgKeycloakStore {
 
     async fn set_realm_document(&self, org_id: Uuid, document: &Value) -> Result<(), Error> {
         keycloak_admin_store::set_realm_document(&self.pool, org_id, document).await
+    }
+
+    async fn realm_mail_server(&self, org_id: Uuid) -> Result<Option<RealmMailServer>, Error> {
+        keycloak_admin_store::realm_mail_server(&self.pool, org_id).await
+    }
+
+    async fn set_realm_mail_server(
+        &self,
+        org_id: Uuid,
+        server: Option<&RealmMailServer>,
+    ) -> Result<(), Error> {
+        keycloak_admin_store::set_realm_mail_server(&self.pool, org_id, server).await
     }
 
     async fn seed_client_scopes(
