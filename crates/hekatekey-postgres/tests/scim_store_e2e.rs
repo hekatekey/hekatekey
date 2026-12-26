@@ -6,6 +6,7 @@
 
 use std::str::FromStr;
 
+use hekatekey_identity::keycloak_storage::KeycloakStore;
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::scim::precis::user_name_key;
@@ -13,7 +14,7 @@ use hekatekey_identity::scim::store::{
     AccountEmail, GroupWrite, ScimStore, ScimStoreError, ScimTokenStore, UserWrite,
 };
 use hekatekey_identity::scim::token::{hash_scim_token, NewScimToken};
-use hekatekey_postgres::{PgOrganizationStore, PgScimStore};
+use hekatekey_postgres::{PgKeycloakStore, PgOrganizationStore, PgScimStore};
 use serde_json::{json, Map, Value};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
@@ -183,6 +184,15 @@ async fn writes_check_the_revision_and_stay_in_their_organization() {
         matches!(foreign, Err(ScimStoreError::InvalidValue(_))),
         "{foreign:?}"
     );
+
+    // A name changed by the Keycloak Admin API is a new revision, of a group
+    // of that organization only.
+    let keycloak = PgKeycloakStore::new(pool.clone());
+    for (org, revision) in [(other.org_id, 1), (acme.org_id, 2)] {
+        keycloak.rename_group(org, group, "Leads").await.unwrap();
+        let read = store.get_group(acme.org_id, "default", group).await;
+        assert_eq!(read.unwrap().unwrap().revision, revision);
+    }
 
     // Removing the membership another way takes the SCIM rows with it.
     orgs.remove_member(acme.org_id, created.user_id)

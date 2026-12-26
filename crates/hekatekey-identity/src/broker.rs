@@ -31,7 +31,7 @@ mod token;
 pub use client_auth::{
     apple_client_secret, assertion_claims, secret_assertion, ClientAuthMethod, ClientCredentials,
 };
-pub use preset::{Endpoints, ProviderPreset};
+pub use preset::{Endpoints, ProviderPreset, SignInAge};
 pub use profile::{identity_from_profile, profile_request, ProfileRequest};
 pub use settings::{claim, ClaimFilter, ClaimNames, ProviderSettings};
 pub use token::{parse_token_response, refresh_due, refreshed_token, token_to_keep};

@@ -9,12 +9,12 @@ use std::sync::Arc;
 
 use hekatekey_identity::keycloak_import::{
     generate_secret, plan_import, Finding, ImportOptions, ImportPlan, ImportRun, ImportSummary,
-    Severity,
+    Severity, TotpSeeds,
 };
 use hekatekey_identity::role::Role;
-use hekatekey_identity::seal::{KeyProvider, PassphraseKeyProvider};
-use hekatekey_identity::signing_key::KeyEncryptionKey;
+use hekatekey_identity::seal::{KeyProvider, PassphraseKeyProvider, RootKey};
 use hekatekey_identity::storage::Storage;
+use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use hekatekey_server::setup::{self, NotReady};
 
 use crate::backend;
@@ -135,10 +135,7 @@ fn print_summary(summary: &ImportSummary) {
     }
 }
 
-async fn key_encryption_key(
-    storage: &Storage,
-    passphrase_file: &Path,
-) -> Result<KeyEncryptionKey, String> {
+async fn root_key(storage: &Storage, passphrase_file: &Path) -> Result<RootKey, String> {
     let passphrase = read_secret_file(passphrase_file, "unseal passphrase")?;
     let provider = PassphraseKeyProvider::new(&passphrase).map_err(|e| e.to_string())?;
     let sealed = storage
@@ -147,11 +144,10 @@ async fn key_encryption_key(
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| NotReady::NotInitialized.to_string())?;
-    let root = provider
+    provider
         .unseal(&sealed)
         .await
-        .map_err(|e| format!("unsealing: {e}"))?;
-    Ok(root.key_encryption_key())
+        .map_err(|e| format!("unsealing: {e}"))
 }
 
 /// The realms of the files.
@@ -241,15 +237,23 @@ pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, Strin
         .map_err(|e| format!("reading the settings: {e}"))?
         .global();
     let policy = hekatekey_server::clients::administrator_policy(&settings);
-    let kek = match &args.unseal_passphrase_file {
-        Some(path) => Some(Arc::new(key_encryption_key(&storage, path).await?)),
+    let root = match &args.unseal_passphrase_file {
+        Some(path) => Some(root_key(&storage, path).await?),
         None => None,
+    };
+    let totp_seeds = match &root {
+        Some(root) => {
+            let seeds = TotpSeedKeeper::default();
+            seeds.install_key(&root.totp_seed_key());
+            TotpSeeds::Sealed(Arc::new(seeds))
+        }
+        None => TotpSeeds::AsTheyCame,
     };
     let run = ImportRun {
         dry_run: args.dry_run,
         apply_global_settings: args.apply_global_settings,
-        kek,
-        ..ImportRun::default()
+        kek: root.map(|root| Arc::new(root.key_encryption_key())),
+        ..ImportRun::new(totp_seeds)
     };
     // Each is told as soon as it is written: a new secret is shown once.
     for plan in &plans {

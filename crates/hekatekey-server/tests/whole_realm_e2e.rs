@@ -6,10 +6,14 @@
 //!
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
+use hekatekey_identity::keycloak_import::totp_secret_from_keycloak;
 use hekatekey_identity::mfa::generate_current_totp_code;
+use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use hekatekey_server::testing::realm::{world, World};
 use hekatekey_server::testing::saml::signer;
 use hekatekey_server::testing::scim::{bearer, send, Resp};
+use hekatekey_server::testing::serve;
+use hekatekey_server::HekatekeyState;
 use reqwest::Method;
 use serde_json::{json, Value};
 
@@ -618,14 +622,46 @@ async fn users_sign_in_with_what_they_had() {
     let dave = json!({ "email": "dave@acme.example.test", "password": "Dave-Totp-Passw0rd!" });
     let asked = sign_in(&world, "/auth/login", dave).await;
     assert_eq!(asked.status, 202, "{}", asked.text);
-    let secret: String = sqlx::query_scalar("SELECT secret_base32 FROM hekatekey_mfa")
+    let stored: String = sqlx::query_scalar("SELECT secret_base32 FROM hekatekey_mfa")
         .fetch_one(&world.pool)
         .await
         .unwrap();
-    let code = generate_current_totp_code(&secret, chrono::Utc::now()).unwrap();
+    // What is stored is sealed, and only the seed of the export is the seed.
+    let mut held = user("dave")["credentials"].as_array().unwrap().clone();
+    held.retain(|credential| credential["type"] == "otp");
+    let seed = serde_json::from_value(held.remove(0)).unwrap();
+    let seed = totp_secret_from_keycloak(&seed).unwrap();
+    assert!(TotpSeedKeeper::is_sealed(&stored));
+    assert!(!stored.contains(seed.as_str()));
+    let code = generate_current_totp_code(&seed, chrono::Utc::now()).unwrap();
     let code = json!({ "challengeToken": asked.body["challengeToken"], "code": code });
     let done = sign_in(&world, "/auth/mfa/verify", code).await;
     assert_eq!(done.status, 200, "{}", done.text);
+    world.done().await;
+}
+
+/// A server that has not its keys yet creates no realm.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sealed_server_creates_no_realm() {
+    let Some(world) = world("wr_sealed").await else {
+        return;
+    };
+    let token = send(world.owner.api.post(world.app.url("/auth/token"))).await;
+    let api = bearer(token.body["access_token"].as_str().unwrap());
+    let state = HekatekeyState::with_storage(hekatekey_postgres::storage(world.pool.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let sealed = serve(state, listener, base);
+    assert!(sealed.state.is_sealed());
+    let written = "SELECT (SELECT count(*) FROM hekatekey_organizations) \
+                   + (SELECT count(*) FROM hekatekey_users)";
+    let before = world.number(written).await;
+    let user = json!({ "username": "alice", "enabled": true, "email": "alice@example.test" });
+    let realm = json!({ "realm": "bakery", "users": [user] });
+    let refused = send(api.post(sealed.url("/admin/realms")).json(&realm)).await;
+    assert_eq!(refused.status, 503, "{}", refused.text);
+    assert!(refused.text.contains("sealed"), "{}", refused.text);
+    assert_eq!(world.number(written).await, before);
     world.done().await;
 }
 

@@ -131,7 +131,7 @@ async fn write(
             actor: actor(&admin),
             replaced: partial.replaced,
         }),
-        ..ImportRun::default()
+        ..ImportRun::new(contents::totp_seeds(&state)?)
     };
     let summary = contents::write(&state, &settings, &plan, run).await?;
 

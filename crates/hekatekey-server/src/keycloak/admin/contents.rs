@@ -15,7 +15,7 @@ use hekatekey_identity::keycloak_contents::{
 };
 use hekatekey_identity::keycloak_import::{
     hekatekey_client_id, ImportPlan, ImportRun, ImportSummary, IssuedSecret, PlannedClient,
-    PlannedUser, Severity,
+    PlannedUser, Severity, TotpSeeds,
 };
 use hekatekey_identity::keycloak_representation::client::ClientParts;
 use hekatekey_identity::oauth_client::generate_client_secret;
@@ -58,6 +58,17 @@ fn refused(refused: Refused) -> KcError {
     let unsupported = unsupported.map(|item| format!("not supported: {item}"));
     let problems = refused.invalid.into_iter().chain(refused.conflicts);
     listed(status, problems.chain(unsupported).collect())
+}
+
+/// What the TOTP seeds of the users are sealed with: nothing is imported by
+/// a server that cannot seal them.
+pub(super) fn totp_seeds(state: &HekatekeyState) -> KcResult<TotpSeeds> {
+    if state.is_sealed() {
+        let message =
+            "this server is sealed; unseal it before creating a realm or importing into one";
+        return Err(KcError::new(StatusCode::SERVICE_UNAVAILABLE, message));
+    }
+    Ok(TotpSeeds::Sealed(state.totp_seeds.clone()))
 }
 
 /// How long the clients, passwords and providers of a realm may take to be
@@ -109,6 +120,7 @@ pub(super) async fn plan(
     settings: &EffectiveSettings,
     body: &Map<String, Value>,
 ) -> KcResult<(ImportPlan, LeftOut)> {
+    totp_seeds(state)?;
     let whole = body.clone();
     in_time(async {
         let contents = read(name, settings, move |rules| {
@@ -134,6 +146,7 @@ pub(super) async fn partial_plan(
     body: &Map<String, Value>,
     known: &Known,
 ) -> KcResult<(ImportPlan, Partial)> {
+    totp_seeds(state)?;
     let (whole, known, operator) = (body.clone(), known.clone(), admin.operator);
     in_time(async {
         let partial = read(name, settings, move |rules| {

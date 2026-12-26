@@ -19,7 +19,7 @@ pub(super) fn lists(attributes: &Value) -> BTreeMap<String, Vec<String>> {
 struct Credentials {
     password: Option<Zeroizing<String>>,
     password_hash: Option<String>,
-    totp_secret_base32: Option<String>,
+    totp_secret_base32: Option<Zeroizing<String>>,
 }
 
 const KNOWN: [&str; 19] = [

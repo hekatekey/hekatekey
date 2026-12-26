@@ -3,9 +3,14 @@
 //!
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
+use hekatekey_identity::keycloak_import::totp_secret_from_keycloak;
+use hekatekey_identity::mfa::generate_current_totp_code;
+use hekatekey_identity::totp_seed::TotpSeedKeeper;
 use hekatekey_server::testing::oidc::{signup, Browser};
 use hekatekey_server::testing::realm::{world, World, REDIRECT};
 use hekatekey_server::testing::scim::{bearer, send, Resp};
+use hekatekey_server::testing::serve;
+use hekatekey_server::HekatekeyState;
 use reqwest::Method;
 use serde_json::{json, Map, Value};
 
@@ -286,6 +291,59 @@ async fn a_replaced_client_starts_anew() {
     assert_eq!(refreshed.status, 400, "{}", refreshed.text);
     let web = admin.find("/acme/clients", "clientId", "web").await;
     assert_eq!(web["attributes"]["acme.owner"], Value::Null);
+    world.done().await;
+}
+
+/// The seed of a TOTP device is stored sealed, its codes sign in, and a server
+/// that has not its keys yet imports nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_time_codes_go_on_working_and_their_seeds_are_sealed() {
+    let Some(world) = world("pi_seeds").await else {
+        return;
+    };
+    let admin = Admin::of(&world, &world.owner.api).await;
+    let export = include_str!("../../hekatekey-postgres/tests/fixtures/keycloak/acme-realm.json");
+    let export: Value = serde_json::from_str(export).unwrap();
+    let mut users = export["users"].as_array().unwrap().iter();
+    let dave = users.find(|user| user["username"] == "dave").unwrap();
+    let held = &dave["credentials"];
+    let body = with(
+        "FAIL",
+        json!({ "users": [{ "username": "dave", "enabled": true, "email": dave["email"],
+            "credentials": held }] }),
+    );
+
+    let state = HekatekeyState::with_storage(hekatekey_postgres::storage(world.pool.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let sealed = serve(state, listener, base);
+    let before = rows(&world).await;
+    let path = sealed.url("/admin/realms/acme/partialImport");
+    let refused = send(admin.api.post(path).json(&body)).await;
+    assert_eq!(refused.status, 503, "{}", refused.text);
+    assert_eq!(rows(&world).await, before);
+
+    admin.imported(&body).await;
+    let stored: String = sqlx::query_scalar("SELECT secret_base32 FROM hekatekey_mfa")
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+    let mut held = held.as_array().unwrap().clone();
+    held.retain(|credential| credential["type"] == "otp");
+    let seed = serde_json::from_value(held.remove(0)).unwrap();
+    let seed = totp_secret_from_keycloak(&seed).unwrap();
+    assert!(TotpSeedKeeper::is_sealed(&stored));
+    assert!(!stored.contains(seed.as_str()));
+
+    let browser = reqwest::Client::new();
+    let post = |path: &str, body: Value| send(browser.post(world.app.url(path)).json(&body));
+    let who = json!({ "email": dave["email"], "password": "Dave-Totp-Passw0rd!" });
+    let asked = post("/auth/login", who).await;
+    assert_eq!(asked.status, 202, "{}", asked.text);
+    let code = generate_current_totp_code(&seed, chrono::Utc::now()).unwrap();
+    let code = json!({ "challengeToken": asked.body["challengeToken"], "code": code });
+    let done = post("/auth/mfa/verify", code).await;
+    assert_eq!(done.status, 200, "{}", done.text);
     world.done().await;
 }
 

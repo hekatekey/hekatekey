@@ -247,6 +247,13 @@ async fn import_a_keycloak_realm_then_sign_in_with_the_original_passwords() {
     assert_eq!(again["summary"]["users_updated"], 6);
     assert_eq!(again["summary"]["clients_created"], 0);
 
+    let unsealed = "SELECT count(*) FROM hekatekey_mfa WHERE secret_base32 NOT LIKE 'v1.%'";
+    assert_eq!(
+        count(&pool, unsealed).await,
+        0,
+        "sealed with the passphrase"
+    );
+
     // Serve and sign in.
     let mut server = Command::new(BIN)
         .args([
@@ -367,10 +374,7 @@ async fn import_a_keycloak_realm_then_sign_in_with_the_original_passwords() {
     .unwrap();
     // Keycloak's secret string, which is what the user's app was given.
     let app_secret = hekatekey_identity_base32(b"JBSWY3DPEHPK3PXPJBSW");
-    assert!(
-        !stored.contains(&app_secret),
-        "sealed when the server was unsealed"
-    );
+    assert!(!stored.contains(&app_secret), "sealed by the import");
     let code =
         hekatekey_identity::mfa::generate_current_totp_code(&app_secret, chrono_now()).unwrap();
     let verified = http

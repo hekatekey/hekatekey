@@ -23,7 +23,7 @@ pub(super) async fn import(
     let hashes = secret_hashes(plan).await?;
     let mut tx = pool.begin().await.map_err(db_err)?;
     lock_import(&mut tx, &plan.slug).await?;
-    member_names::lock_org(&mut tx, org_id).await?;
+    lock_realm(&mut tx, org_id).await?;
     let mut summary = ImportSummary {
         org_id,
         dry_run: run.dry_run,
@@ -122,7 +122,9 @@ async fn write(
     let mut users: Vec<&PlannedUser> = plan.users.iter().collect();
     users.sort_by_cached_key(|user| write_order(user));
     for user in users {
-        if let Some(id) = write_user(tx, org_id, user, &groups, &roles, &clients, summary).await? {
+        let seeds = &run.totp_seeds;
+        let made = write_user(tx, org_id, user, &groups, &roles, &clients, seeds, summary);
+        if let Some(id) = made.await? {
             written(summary, ResourceType::User, &user.username, id);
         }
     }

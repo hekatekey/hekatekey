@@ -38,7 +38,7 @@ with a space or an accent). The case is kept, and is part of the URL.
 | `--drop-wildcard-redirects` | Drops redirect URIs containing `*` (reported) instead of refusing the import. |
 | `--map-role <keycloak>=<owner\|admin\|member\|viewer>` | Repeatable. Without it every user is a `member`. |
 | `--apply-global-settings` | Also writes the realm settings that are deployment-wide in Hekatekey (signup, secure cookies). They then apply to **every** organization. For one realm only. |
-| `--unseal-passphrase-file <path>` | Keeps the key and certificate the realm signs SAML with, sealed like the server's own keys. Without it they are reported and left out, and every service provider needs a new certificate. |
+| `--unseal-passphrase-file <path>` | Keeps the key and certificate the realm signs SAML with, sealed like the server's own keys. Without it they are reported and left out, and every service provider needs a new certificate. Seals the TOTP secrets too: without it they are stored as they came until the server is next unsealed or the user's next code is accepted. |
 | `--slug <slug>` | The organization slug when the realm name is not a valid one. For one realm only. |
 | `--format json` | Machine-readable report, one line for each realm. |
 | `--database-url`, `--config` | As for `hekatekey serve`. |
@@ -89,7 +89,7 @@ errors, nothing was written), `1` any other failure.
 | User realm and client role mappings | `hekatekey_keycloak_user_roles`: in `realm_access` / `resource_access` of tokens issued under the realm, and in the Admin REST API. |
 | Realm membership | An active membership, role `member` unless `--map-role` says otherwise. |
 | `password` credential: `pbkdf2` (SHA-1), `pbkdf2-sha256`, `pbkdf2-sha512`, `argon2` | The same hash as a PHC string (`$pbkdf2-sha256$i=27500$…`, `$argon2id$v=19$m=7168,t=5,p=1$…`), verified in constant time and **rehashed to Hekatekey's Argon2id at the first successful sign-in**. |
-| `otp` credential (TOTP, SHA-1, 6 digits, 30 s) | Confirmed TOTP enrollment with the same secret: the user's authenticator app keeps working. |
+| `otp` credential (TOTP, SHA-1, 6 digits, 30 s) | Confirmed TOTP enrollment with the same secret: the user's authenticator app keeps working. Sealed as `--unseal-passphrase-file` says. |
 | Client `name`, `description`, `rootUrl`, `baseUrl`, `adminUrl`, other attributes | Kept as they are, shown by the Admin REST API. |
 | Realm roles, client roles, composites | `hekatekey_keycloak_roles`, with their attributes, and `hekatekey_keycloak_role_composites`, the same model the Admin REST API manages; a holder of a composite holds what it contains. A realm role named `owner`, `admin`, `member` or `viewer` is skipped (map it with `--map-role`); The roles of Keycloak's built-in clients are left out, except `realm-management`'s. |
 | Groups and sub-groups | Hekatekey groups with the same hierarchy; membership by path. Group attributes in `hekatekey_keycloak_group_attributes`, role mappings in `hekatekey_keycloak_group_roles` (members of sub-groups hold them too). |
@@ -125,6 +125,8 @@ platform operator and a realm that does not exist yet. It differs from
   realm (`adminGrants`). `resetPasswordAllowed: false` is one of what is left
   out: users can ask for a new password.
 - The realm gets its own signing keys: keys in the export are not taken.
+- Seeds of TOTP devices are stored sealed. A server that is sealed creates no
+  realm and answers `503`.
 - The limits are 8 MB, 2,000 items, 20,000 names that items give one another
   (role mappings, composites, groups of users, client scopes of clients) and
   credentials, 200 clients, identity providers and passwords in clear
