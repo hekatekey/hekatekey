@@ -82,7 +82,7 @@ fn kind(path: &str) -> Option<Kind> {
 /// from: `https://host[:port]`, or `http` on a loopback host.
 fn canonical_origin(raw: &str) -> Option<String> {
     let lowered = raw.trim().to_ascii_lowercase();
-    crate::oauth::resources::is_origin(&lowered).then_some(lowered)
+    hekatekey_identity::web_origin::is_origin(&lowered).then_some(lowered)
 }
 
 /// The origin of a redirect URI (`http(s)` only).

@@ -23,14 +23,15 @@ use hekatekey_identity::authorization_services::{
     uri, Applied, AuthorizationServicesStore, Owner, Policy, PolicyKind, Resource, ResourceQuery,
     ResourceServer, Settings, Target, MAX_RESOURCES,
 };
+use hekatekey_identity::keycloak_representation::{client::client_uuid, role::MEMBERSHIP};
 use hekatekey_identity::oauth_client::{ClientMetadata, OAuthClient};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::clients::{client_by_uuid, client_uuid, org_clients, ClientIds};
+use super::clients::{client_by_uuid, org_clients, ClientIds};
 use super::groups::group_paths;
-use super::roles::{all_stored, built_in_id, BUILT_IN};
+use super::roles::{all_stored, built_in_id};
 use super::users::{all_records, record};
 use super::{db, object, page, scopes, service_accounts, Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
@@ -152,7 +153,7 @@ where
 async fn directory(state: &HekatekeyState, realm: &Realm) -> KcResult<Directory> {
     let ids = ClientIds::load(state, realm).await?;
     let stored = all_stored(state, realm.org_id).await?;
-    let roles = (BUILT_IN.into_iter())
+    let roles = (MEMBERSHIP.into_iter())
         .map(|role| NamedRole {
             target: Target::MembershipRole(role),
             id: built_in_id(realm.org_id, role),
@@ -482,46 +483,6 @@ fn none() -> Response {
 }
 
 // ── a client becomes a resource server ───────────────────────────────────
-
-/// What a client representation asks about authorization.
-pub(super) struct Wanted {
-    pub enabled: Option<bool>,
-    /// Settings to import, on creation.
-    pub settings: Option<Value>,
-}
-
-/// Read what `body` asks, `current` saying whether the client is a resource
-/// server. One is confidential and has a service account, which is what its
-/// Protection API tokens are for: switched on with it, as in Keycloak.
-pub(super) fn wanted(body: &mut Map<String, Value>, current: bool) -> KcResult<Wanted> {
-    let flag = |name: &str| body.get(name).and_then(Value::as_bool);
-    let enabled = match body.get("authorizationServicesEnabled") {
-        Some(value) if !value.is_null() && !value.is_boolean() => {
-            return Err(KcError::bad_request(
-                "authorizationServicesEnabled must be a boolean",
-            ))
-        }
-        _ => flag("authorizationServicesEnabled"),
-    };
-    let settings = (body.get("authorizationSettings"))
-        .filter(|settings| settings.as_object().is_some_and(|s| !s.is_empty()))
-        .cloned();
-    if enabled.unwrap_or(current) {
-        if flag("publicClient") == Some(true) || flag("bearerOnly") == Some(true) {
-            return Err(KcError::bad_request(
-                "Only confidential clients are allowed to set authorization settings",
-            ));
-        }
-        if flag("serviceAccountsEnabled") == Some(false) {
-            return Err(KcError::bad_request(
-                "a client with authorization services needs its service account: \
-                 serviceAccountsEnabled cannot be false",
-            ));
-        }
-        body.insert("serviceAccountsEnabled".into(), json!(true));
-    }
-    Ok(Wanted { enabled, settings })
-}
 
 pub(super) async fn is_enabled(state: &HekatekeyState, client_id: &str) -> KcResult<bool> {
     let Some(store) = state.storage.authorization_services.as_deref() else {

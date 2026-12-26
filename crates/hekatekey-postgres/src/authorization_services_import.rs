@@ -9,7 +9,7 @@ use hekatekey_identity::authorization_services::representation::{
 use hekatekey_identity::authorization_services::{
     Applied, ResourceQuery, ResourceServer, Target, NEEDS_CONFIDENTIAL,
 };
-use hekatekey_identity::keycloak_storage::client_uuid;
+use hekatekey_identity::keycloak_representation::client::client_uuid;
 use serde_json::Value;
 use sqlx::{Acquire, PgConnection, Postgres, Transaction};
 use uuid::Uuid;
