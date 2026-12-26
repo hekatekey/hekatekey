@@ -24,7 +24,8 @@
 //!   is handed out, so the session and revocation govern the access token);
 //!   with offline access it outlives the session;
 //! - for an OpenID Connect request, an ID token signed with the client's
-//!   registered algorithm (RS256 by default).
+//!   registered algorithm (by default the deployment's
+//!   `tokens.responseSigningAlgorithm`).
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};

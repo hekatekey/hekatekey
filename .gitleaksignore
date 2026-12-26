@@ -9,6 +9,5 @@ crates/hekatekey-identity/src/token.rs:generic-api-key:774
 crates/hekatekey-identity/src/seal.rs:generic-api-key:607
 crates/hekatekey-server/tests/token_exchange_e2e.rs:generic-api-key:104
 crates/hekatekey-server/tests/fapi_e2e.rs:generic-api-key:505
-crates/hekatekey-server/tests/keycloak_admin_e2e.rs:generic-api-key:622
 crates/hekatekey-server/tests/oauth_endpoints_e2e.rs:generic-api-key:99
 interop/keycloak-admin/admin-client.mjs:generic-api-key:74

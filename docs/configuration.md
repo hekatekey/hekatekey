@@ -18,8 +18,8 @@ database are:
 ## The configuration file
 
 `hekatekey.toml` (in the working directory, or `--config <path>`) holds only
-what cannot live in the database: how to reach PostgreSQL and the optional
-SMTP relay. Any other key is refused, and so is an unknown key inside a
+what cannot live in the database: how to reach PostgreSQL, the optional
+SMTP relay and the optional telemetry export. Any other key is refused, and so is an unknown key inside a
 section.
 
 ```toml
@@ -32,6 +32,12 @@ from = "Hekatekey <auth@example.com>"
 tls = "starttls"                       # "starttls" | "tls" | "none"
 username = "smtp-user"
 password_file = "smtp-password"        # relative to this file
+
+[telemetry]                            # optional
+otlp_endpoint = "https://otel.example.com/v1/traces"  # OTLP/HTTP; without it, no trace is exported
+service_name = "hekatekey"             # default
+sample_ratio = 1.0                     # default; 0.0 to 1.0
+metrics_enabled = true                 # default; serves GET /metrics
 ```
 
 The binary also clears libpq's `PG*` variables (`PGHOST`, `PGPASSWORD`, …) at start, so the driver cannot fill in what the URL leaves out: put host, user, password, database and `sslmode` in the URL.
@@ -100,6 +106,35 @@ Lockout and rate limiting are deliberately global: an account can belong to
 several organizations, and the weakest organization's policy must not
 decide for all of them.
 
+### Password policy
+
+Applied when a password is set: sign-up, change, reset, SCIM and the Admin
+APIs. Imported hashes are kept as they are.
+
+| Field | Type | Default | Scope | Meaning |
+|---|---|---|---|---|
+| `passwordPolicy.minLength` | integer 8–128 | `8` | global | Minimum length, in characters. |
+| `passwordPolicy.minLengthWithoutMfa` | integer 8–128 or `null` | `null` | global | A stricter minimum for accounts without a second factor (NIST SP 800-63B-4 asks for 15). `null`: `minLength` for everyone. |
+| `passwordPolicy.maxLength` | integer 64–1024 | `128` | global | Maximum length, in characters. |
+| `passwordPolicy.blockCommonPasswords` | boolean | `true` | global | Refuse passwords of the built-in list of common breached ones. |
+| `passwordPolicy.hibpCheckEnabled` | boolean | `false` | global | Also ask the Have I Been Pwned range API, which sees only the first five characters of the password's SHA-1. |
+
+### Passkeys (WebAuthn)
+
+| Field | Type | Default | Scope | Meaning |
+|---|---|---|---|---|
+| `webauthn.rpId` | domain or `null` | `null` (→ host of `issuer` or `publicUrl`) | global | The Relying Party ID passkeys are bound to. Changing it makes the existing ones unusable. |
+| `webauthn.rpName` | string, 1–120 chars | `"Hekatekey"` | global | The name authenticators show. |
+| `webauthn.allowedOrigins` | list of origins | `[]` | global | Origins accepted besides those of `issuer` and `publicUrl`. |
+| `webauthn.challengeTtlSeconds` | integer 30–600 | `300` | global | How long a registration or sign-in ceremony may take. |
+| `webauthn.requireUserVerification` | boolean | `false` | global | Require a biometric or PIN check by the authenticator. |
+
+### Keycloak Admin API
+
+| Field | Type | Default | Scope | Meaning |
+|---|---|---|---|---|
+| `keycloakAdmin.passwordGrant` | boolean | `false` | global | Accept the password grant at the `master` realm with `client_id=admin-cli`, for platform operators only: how Keycloak's admin tools sign in. OAuth 2.1 removes that grant. |
+
 ### Multi-factor authentication
 
 | Field | Type | Default | Scope | Meaning |
@@ -151,7 +186,7 @@ the state `next` and fail to load a key set that has one.
 
 | Field | Type | Default | Scope | Meaning |
 |---|---|---|---|---|
-| `dpop.signingAlgValues` | list | every asymmetric algorithm: `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `EdDSA` | global | Algorithms accepted on DPoP proofs (RFC 9449); advertised as `dpop_signing_alg_values_supported`. Asymmetric only — `none` and HMAC are not accepted values. (Client assertions, including agents', follow the client's registration; see the OAuth client settings.) |
+| `dpop.signingAlgValues` | list | every asymmetric algorithm: `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `EdDSA`, `ML-DSA-65`, `ML-DSA-87` | global | Algorithms accepted on DPoP proofs (RFC 9449); advertised as `dpop_signing_alg_values_supported`. Asymmetric only — `none` and HMAC are not accepted values. (Client assertions, including agents', follow the client's registration; see the OAuth client settings.) |
 | `dpop.requireNonce` | bool | `false` | global | Require a server-provided nonce in every DPoP proof at the token endpoint. A proof without one (or with a stale one) is answered `400 use_dpop_nonce` with the nonce to use in `DPoP-Nonce`; every token-endpoint response carries a fresh one while this is on. Nonces are derived from the root key, so every unsealed instance accepts every other's. |
 | `dpop.nonceRotationSeconds` | integer 10–3600 | `120` | global | How often the nonce changes; a nonce is accepted for one to two periods. |
 | `dpop.proofMaxAgeSeconds` | integer 5–300 | `60` | global | How old a proof's `iat` may be. A proof is also single-use: its `jti` is remembered (in `hekatekey_seen_jtis`) for that long. |

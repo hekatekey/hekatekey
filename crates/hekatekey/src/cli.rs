@@ -74,7 +74,8 @@ pub struct DatabaseArgs {
     /// Postgres connection URL. Overrides the configuration file.
     #[arg(long)]
     pub database_url: Option<String>,
-    /// The configuration file (`database_url` and optional `[smtp]`).
+    /// The configuration file (`database_url` and optional `[smtp]` and
+    /// `[telemetry]`).
     /// Default: ./hekatekey.toml when it exists.
     #[arg(long)]
     pub config: Option<PathBuf>,

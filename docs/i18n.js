@@ -145,7 +145,7 @@ window.HEKATEKEY_I18N = {
 
     'pqc.eyebrow': 'Standards & cryptographic moat · v0.2.1',
     'pqc.title': 'OIDF conformance tests and post-quantum crypto — zero legacy baggage.',
-    'pqc.lead': 'Unlike bolt-on agent wrappers, HekateKey is a complete, standards-verified identity server in one ~25 MB Rust binary over PostgreSQL — with WebAuthn Passkeys, OIDC Brokering, SAML 2.0, Keycloak parity, FAPI 2.0, SCIM 2.0, CIBA/RAR, OpenTelemetry OTLP, Prometheus /metrics, and NIST FIPS 203/204 out of the box.',
+    'pqc.lead': 'Unlike bolt-on agent wrappers, HekateKey is a complete, standards-verified identity server in one ~25 MB Rust binary over PostgreSQL — with WebAuthn Passkeys, OIDC Brokering, SAML 2.0, a Keycloak-compatible API (partial), FAPI 2.0, SCIM 2.0, CIBA/RAR, OpenTelemetry OTLP, Prometheus /metrics, and NIST FIPS 203/204 out of the box.',
     'pqc.barTitle': 'CI-enforced cryptographic & standards guarantees',
     'pqc.barNote': 'cargo-deny blocks ring, rsa 0.9, p256, and crypto-bigint. Zero runtime env vars; signing keys, TOTP seeds, and broker secrets stay AES-256-GCM encrypted at rest.',
     'pqc.l1t': 'Transport: Hybrid TLS 1.3 (FIPS 203)',
@@ -221,7 +221,7 @@ window.HEKATEKEY_I18N = {
 
     'gtm.ossTag': 'Open Source · Apache-2.0',
     'gtm.ossTitle': 'Self-host the full engine',
-    'gtm.ossDesc': 'Unlimited AI agents, Passkeys (FIDO2), OIDC Brokering, SAML 2.0, Keycloak parity, FAPI 2.0, SCIM 2.0, CIBA/RAR, OpenTelemetry OTLP, /metrics, and post-quantum crypto in one Rust binary over PostgreSQL.',
+    'gtm.ossDesc': 'Unlimited AI agents, Passkeys (FIDO2), OIDC Brokering, SAML 2.0, a Keycloak-compatible API (partial), FAPI 2.0, SCIM 2.0, CIBA/RAR, OpenTelemetry OTLP, /metrics, and post-quantum crypto in one Rust binary over PostgreSQL.',
     'gtm.ossCta': 'Read full documentation →',
     'gtm.entTag': 'Enterprise & Design Partners',
     'gtm.entTitle': 'Dedicated PQC Cloud & Governance SLA',
@@ -372,7 +372,7 @@ window.HEKATEKEY_I18N = {
 
     'pqc.eyebrow': 'Moat de padrões e criptografia · v0.2.1',
     'pqc.title': 'Testes de conformidade OIDF e criptografia pós-quântica — zero peso legado.',
-    'pqc.lead': 'Ao contrário de wrappers improvisados, o HekateKey é um servidor de identidade completo em um único binário Rust (~25 MB) sobre PostgreSQL — com WebAuthn Passkeys, OIDC Brokering, SAML 2.0, paridade Keycloak, FAPI 2.0, SCIM 2.0, CIBA/RAR, OpenTelemetry OTLP, Prometheus /metrics e NIST FIPS 203/204 nativos.',
+    'pqc.lead': 'Ao contrário de wrappers improvisados, o HekateKey é um servidor de identidade completo em um único binário Rust (~25 MB) sobre PostgreSQL — com WebAuthn Passkeys, OIDC Brokering, SAML 2.0, API compatível com Keycloak (parcial), FAPI 2.0, SCIM 2.0, CIBA/RAR, OpenTelemetry OTLP, Prometheus /metrics e NIST FIPS 203/204 nativos.',
     'pqc.barTitle': 'Garantias criptográficas e de padrões travadas no CI',
     'pqc.barNote': 'cargo-deny bloqueia ring, rsa 0.9, p256 e crypto-bigint. Zero env vars em runtime; chaves, sementes TOTP e segredos de broker ficam cifrados em AES-256-GCM.',
     'pqc.l1t': 'Transporte: TLS 1.3 Híbrido (FIPS 203)',
@@ -448,7 +448,7 @@ window.HEKATEKEY_I18N = {
 
     'gtm.ossTag': 'Open Source · Apache-2.0',
     'gtm.ossTitle': 'Hospede o motor completo',
-    'gtm.ossDesc': 'Agentes de IA ilimitados, Passkeys (FIDO2), OIDC Brokering, SAML 2.0, paridade Keycloak, FAPI 2.0, SCIM 2.0, CIBA/RAR, OpenTelemetry OTLP, /metrics e criptografia pós-quântica em um único binário Rust sobre PostgreSQL.',
+    'gtm.ossDesc': 'Agentes de IA ilimitados, Passkeys (FIDO2), OIDC Brokering, SAML 2.0, API compatível com Keycloak (parcial), FAPI 2.0, SCIM 2.0, CIBA/RAR, OpenTelemetry OTLP, /metrics e criptografia pós-quântica em um único binário Rust sobre PostgreSQL.',
     'gtm.ossCta': 'Ler documentação completa →',
     'gtm.entTag': 'Enterprise & Design Partners',
     'gtm.entTitle': 'Nuvem PQC Dedicada e SLA de Governança',

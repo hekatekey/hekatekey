@@ -670,7 +670,8 @@ async fn realm_info(state: &HekatekeyState, realm: &Realm, issuer: &str) -> Resp
     }
     if let Ok(jwks) = state.tokens.jwks().await {
         if let Some((n, e)) = jwks.keys.iter().find_map(|key| {
-            (key.kty == "RSA")
+            // RS256 and PS256 each have an RSA key of their own.
+            (key.alg == SigningAlgorithm::Rs256.as_str())
                 .then(|| key.n.as_deref().zip(key.e.as_deref()))
                 .flatten()
         }) {

@@ -105,7 +105,7 @@ P2 rows have no issue of their own; [#26](https://github.com/hekatekey/hekatekey
 | JARM | | `implemented` | `jarm_e2e` | — | — | — |
 | FAPI 2.0 Security Profile and Message Signing | | `implemented` | `fapi_e2e` | — | — | — |
 | FAPI-CIBA | | `implemented` | `discovery.rs:296-318` | — | — | — |
-| SCIM 2.0 RFC 7643/7644 | Users, Groups, Bulk, filter, PATCH, `/Me`, discovery | `implemented` | `scim_*_e2e` (6 suites) | — | — | — |
+| SCIM 2.0 RFC 7643/7644 | Users, Groups, Bulk, filter, PATCH, discovery | `implemented`; `/Me` answers 501 | `scim_*_e2e` (6 suites) | — | — | — |
 | SSF 1.0 / CAEP / RISC | transmitter, streams, verification, push/poll | `implemented` | `ssf_e2e` | — | — | — |
 | UMA 2.0 Grant / Federated Authorization | | `missing` | — | — | P1 (Keycloak Authorization Services users) | XL |
 | SAML 2.0 Web SSO | | `partial` (service provider and identity provider) | `saml2_e2e` | — | P1 | L |

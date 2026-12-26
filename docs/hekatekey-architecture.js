@@ -116,13 +116,13 @@
         zh: 'MCP 服务器与 API 离线验签'
       },
       desc: {
-        en: 'Rust hekatekey-resource verifies ES256 and ML-DSA-65/87, DPoP proofs, act chains, and serves RFC 9728 metadata offline. The zero-dep TypeScript SDK verifies ES256/RS256/PS256/EdDSA, DPoP, mTLS, and act chains via WebCrypto.',
-        pt: 'hekatekey-resource (Rust/Axum) valida ES256 e ML-DSA-65/87, provas DPoP, cadeias act e metadados RFC 9728 offline. O SDK TypeScript zero-dep valida ES256/RS256/PS256/EdDSA, DPoP, mTLS e act via WebCrypto.',
-        es: 'hekatekey-resource (Rust/Axum) valida ES256 y ML-DSA-65/87, DPoP, cadenas act y metadatos RFC 9728 offline. El SDK TypeScript sin deps valida ES256/RS256/PS256/EdDSA, DPoP, mTLS y act vía WebCrypto.',
-        fr: 'hekatekey-resource (Rust/Axum) vérifie ES256 et ML-DSA-65/87, DPoP, chaînes act et métadonnées RFC 9728 hors ligne. Le SDK TypeScript vérifie ES256/RS256/PS256/EdDSA, DPoP, mTLS et act via WebCrypto.',
-        de: 'hekatekey-resource (Rust/Axum) prüft ES256 und ML-DSA-65/87, DPoP, act-Ketten und RFC-9728-Metadaten offline. Das Zero-Dep-TypeScript-SDK prüft ES256/RS256/PS256/EdDSA, DPoP, mTLS und act per WebCrypto.',
-        ja: 'Rustのhekatekey-resourceはES256・ML-DSA-65/87・DPoP・act・RFC 9728をオフライン検証。依存ゼロTS SDKはWebCryptoでES256/RS256/PS256/EdDSA・DPoP・mTLS・actを検証します。',
-        zh: 'Rust hekatekey-resource 离线验证 ES256 与 ML-DSA-65/87、DPoP、act 链并提供 RFC 9728 元数据；零依赖 TS SDK 通过 WebCrypto 验证 ES256/RS256/PS256/EdDSA、DPoP、mTLS 与 act 链。'
+        en: 'Rust hekatekey-resource verifies ES256 and ML-DSA-65/87, DPoP proofs, act chains, and serves RFC 9728 metadata offline.',
+        pt: 'hekatekey-resource (Rust/Axum) valida ES256 e ML-DSA-65/87, provas DPoP, cadeias act e metadados RFC 9728 offline.',
+        es: 'hekatekey-resource (Rust/Axum) valida ES256 y ML-DSA-65/87, DPoP, cadenas act y metadatos RFC 9728 offline.',
+        fr: 'hekatekey-resource (Rust/Axum) vérifie ES256 et ML-DSA-65/87, DPoP, chaînes act et métadonnées RFC 9728 hors ligne.',
+        de: 'hekatekey-resource (Rust/Axum) prüft ES256 und ML-DSA-65/87, DPoP, act-Ketten und RFC-9728-Metadaten offline.',
+        ja: 'Rustのhekatekey-resourceはES256・ML-DSA-65/87・DPoP・act・RFC 9728をオフライン検証します。',
+        zh: 'Rust hekatekey-resource 离线验证 ES256 与 ML-DSA-65/87、DPoP、act 链并提供 RFC 9728 元数据。'
       },
       file: 'crates/hekatekey-resource/src/axum.rs',
       code: '// crates/hekatekey-resource/src/axum.rs (RFC 9728 + offline ML-DSA-65/87 + DPoP)\nlet mut cfg = ResourceServerConfig::new("https://mcp.acme.com/billing", "https://auth.acme.com");\ncfg.dpop = DpopMode::Required;\nlet rs = Arc::new(ResourceServer::new(cfg)?);\nlet app = Router::new().route("/mcp", post(mcp_handler))\n    .layer(ResourceLayer::new(Arc::clone(&rs)).require_scopes(&["invoices:read"]))\n    .merge(metadata_router(rs));\nasync fn mcp_handler(Token(auth): Token) -> String {\n    format!("sub={} actor={:?}", auth.token.sub, auth.token.current_actor())\n}'

@@ -152,7 +152,7 @@ import rows of the
   `duplicateEmailsAllowed`.
 - Keycloak-specific client scopes (`roles`, `web-origins`, `acr`, `basic`,
   `microprofile-jwt`, `organization`, `service_account`) and protocol mappers
-  (custom claims are configured in Hekatekey).
+  (there is no way to add custom claims to tokens yet).
 - Identity providers, user federation, custom authentication flows, SMTP
   settings (SMTP lives in `hekatekey.toml`), user required actions and linked
   identity-provider accounts.

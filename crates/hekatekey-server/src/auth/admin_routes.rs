@@ -579,9 +579,6 @@ pub async fn reactivate_member(
     )
     .await;
     // audit: member_reactivated (actor = user, org = org_id, target = user_id)
-    //
-    // unlock: clearing a failed-login lockout belongs next to this action
-    // (POST .../users/{user_id}/unlock) once the lockout counter exists.
     Ok(StatusCode::NO_CONTENT)
 }
 

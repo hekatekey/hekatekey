@@ -130,8 +130,8 @@ pub(super) fn wants_introspection_jwt(headers: &HeaderMap) -> bool {
 /// With `Accept: application/token-introspection+jwt` the answer is a
 /// signed JWT (RFC 9701): `iss`, `aud` (the caller's client id), `iat` and
 /// the response in `token_introspection`, typed `token-introspection+jwt`
-/// and signed with the caller's `introspection_signed_response_alg` (RS256
-/// by default).
+/// and signed with the caller's `introspection_signed_response_alg` (by
+/// default the deployment's `tokens.responseSigningAlgorithm`).
 #[utoipa::path(
     post,
     path = "/oauth/introspect",

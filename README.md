@@ -34,8 +34,10 @@
   `disable_agent` + CAEP/RISC SSF.
 - **Keycloak-compatible.** Keycloak's realm URLs (`/realms/{realm}/protocol/openid-connect/*`),
   realm-export import (`hekatekey import-keycloak`), the Admin REST API surface
-  used by common clients and `keycloak-js` all work against HekateKey. Migrating
-  is meant to be a configuration change, not a rewrite: see
+  exercised by the interop suites (`keycloak-js`, python-keycloak, Terraform)
+  work against HekateKey. Much of Keycloak is still missing: read the
+  [parity matrix](https://github.com/hekatekey/hekatekey/blob/main/docs/keycloak-parity.md)
+  first, then
   [docs/migrating-from-keycloak.md](https://github.com/hekatekey/hekatekey/blob/main/docs/migrating-from-keycloak.md).
 - **Post-quantum by default.** Tokens are signed with ML-DSA-65 (FIPS 204);
   TLS 1.3 offers `X25519MLKEM768`; the library has a hybrid ML-KEM-768
@@ -259,16 +261,18 @@ JWKS, introspection, and revocation work immediately, while token issuance and
 key rotation answer `503` until unsealed via `--unseal-passphrase-file <path>`
 or `POST /admin/unseal`.
 
-## Workspace Architecture (6 Core Crates)
+## Workspace Architecture (8 Crates)
 
 | Crate (`crates.io`) | Responsibility |
 |---|---|
 | [`hekatekey-core`](https://crates.io/crates/hekatekey-core) | Shared core error types. |
 | [`hekatekey-identity`](https://crates.io/crates/hekatekey-identity) | Pure identity domain: types, rules, OAuth/OIDC/FAPI/SCIM/SSF logic, `aws-lc-rs` (JWS incl. `ML-DSA-65/87`) + RustCrypto `ml-kem` (`ML-KEM-768`) cryptography, storage traits (zero I/O). |
 | [`hekatekey-postgres`](https://crates.io/crates/hekatekey-postgres) | PostgreSQL storage implementations, schema migrations, settings, seal, and initialization. |
+| [`hekatekey-dynamodb`](https://github.com/hekatekey/hekatekey/tree/main/crates/hekatekey-dynamodb) | DynamoDB storage of the token path (optional). |
+| [`hekatekey-storage-contract`](https://github.com/hekatekey/hekatekey/tree/main/crates/hekatekey-storage-contract) | The tests every storage implementation passes. |
 | [`hekatekey-resource`](https://crates.io/crates/hekatekey-resource) | Resource-server SDK (axum layer, JWT/introspection verification, DPoP, mTLS binding, RFC 9728 metadata). |
 | [`hekatekey-server`](https://crates.io/crates/hekatekey-server) | Embeddable HTTP server (`router`, `HekatekeyState`, Hekatekey hosted UI, Admin Console at `/console`, SMTP mailer). |
-| [`hekatekey`](https://crates.io/crates/hekatekey) | Standalone `hekatekey` CLI binary (`init`, `serve`, `openapi`). |
+| [`hekatekey`](https://crates.io/crates/hekatekey) | Standalone `hekatekey` CLI binary (`init`, `serve`, `import-keycloak`, `openapi`). |
 
 ## Development
 
