@@ -1033,6 +1033,12 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "OAuth clients that can be disabled",
         sql: crate::oauth_client_store::MIGRATIONS,
     },
+    Migration {
+        version: "0014_not_before",
+        description: "Tokens and sessions of an organization refused by age",
+        sql: "ALTER TABLE hekatekey_organizations \
+              ADD COLUMN IF NOT EXISTS tokens_not_before TIMESTAMPTZ",
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

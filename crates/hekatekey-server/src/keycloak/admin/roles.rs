@@ -13,6 +13,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_storage::{KeycloakRole, RoleHolder};
 use hekatekey_identity::oauth_client::OAuthClient;
 use hekatekey_identity::role::Role;
@@ -270,6 +271,7 @@ fn representation_fields(
 
 async fn create_role(
     state: &HekatekeyState,
+    admin: &Admin,
     realm: &Realm,
     container: &Container,
     body: Value,
@@ -299,6 +301,15 @@ async fn create_role(
     {
         return Err(taken());
     }
+    admin
+        .audit(
+            state,
+            realm.org_id,
+            AuditEventType::RoleCreated,
+            None,
+            role_metadata(&role),
+        )
+        .await;
     if let Some(Value::Array(children)) =
         body.get("composites")
             .and_then(|c| c.get("realm"))
@@ -324,6 +335,15 @@ async fn create_role(
     Ok((name, id))
 }
 
+/// What an audit event says about a role.
+fn role_metadata(role: &KeycloakRole) -> Value {
+    let mut metadata = json!({ "roleId": role.role_id, "role": role.name });
+    if let Some(client) = &role.client_id {
+        metadata["clientId"] = json!(client);
+    }
+    metadata
+}
+
 fn built_in_refused() -> KcError {
     KcError::bad_request(
         "owner, admin, member and viewer are Hekatekey's membership roles and cannot be changed",
@@ -332,6 +352,7 @@ fn built_in_refused() -> KcError {
 
 async fn update_role(
     state: &HekatekeyState,
+    admin: &Admin,
     realm: &Realm,
     role: &AnyRole,
     body: Value,
@@ -367,10 +388,24 @@ async fn update_role(
             "Role with name {name} already exists"
         )));
     }
+    admin
+        .audit(
+            state,
+            realm.org_id,
+            AuditEventType::RoleUpdated,
+            None,
+            role_metadata(&updated),
+        )
+        .await;
     Ok(())
 }
 
-async fn delete_role(state: &HekatekeyState, realm: &Realm, role: &AnyRole) -> KcResult<()> {
+async fn delete_role(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    role: &AnyRole,
+) -> KcResult<()> {
     let AnyRole::Stored(row) = role else {
         return Err(built_in_refused());
     };
@@ -378,7 +413,17 @@ async fn delete_role(state: &HekatekeyState, realm: &Realm, role: &AnyRole) -> K
         .keycloak()
         .delete_role(realm.org_id, row.role_id)
         .await
-        .map_err(db("deleting a role"))
+        .map_err(db("deleting a role"))?;
+    admin
+        .audit(
+            state,
+            realm.org_id,
+            AuditEventType::RoleDeleted,
+            None,
+            role_metadata(row),
+        )
+        .await;
+    Ok(())
 }
 
 fn composites_refused() -> KcError {
@@ -747,7 +792,32 @@ async fn change_mappings(
             set_membership_role(state, admin, realm, client, user_id, wanted).await?;
         }
     }
-    map_roles(state, realm, holder, &stored, add).await
+    map_roles(state, realm, holder, &stored, add).await?;
+    if stored.is_empty() {
+        return Ok(());
+    }
+    let mut metadata = json!({
+        "roles": stored.iter().map(|role| role.name.as_str()).collect::<Vec<_>>(),
+    });
+    if let Some(client) = container.client_id() {
+        metadata["clientId"] = json!(client);
+    }
+    let user = match holder {
+        RoleHolder::User(user) => Some(user),
+        RoleHolder::Group(group) => {
+            metadata["groupId"] = json!(group);
+            None
+        }
+    };
+    let event_type = if add {
+        AuditEventType::RoleMappingsAdded
+    } else {
+        AuditEventType::RoleMappingsRemoved
+    };
+    admin
+        .audit(state, realm.org_id, event_type, user, metadata)
+        .await;
+    Ok(())
 }
 
 // ── handlers: user mappings ──────────────────────────────────────────────
@@ -1206,7 +1276,7 @@ pub(super) async fn create_realm(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
-    let (name, _) = create_role(&state, &realm, &Container::Realm, body).await?;
+    let (name, _) = create_role(&state, &admin, &realm, &Container::Realm, body).await?;
     Ok(created(
         &state,
         &format!("/admin/realms/{}/roles/{}", realm.name, name_path(&name)),
@@ -1222,7 +1292,7 @@ pub(super) async fn create_client(
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
     let container = client_container(&state, &realm, &id).await?;
-    let (name, _) = create_role(&state, &realm, &container, body).await?;
+    let (name, _) = create_role(&state, &admin, &realm, &container, body).await?;
     Ok(created(
         &state,
         &format!(
@@ -1278,7 +1348,7 @@ pub(super) async fn update_realm(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let role = by_name(&state, &realm, &Container::Realm, &name).await?;
-    update_role(&state, &realm, &role, body).await?;
+    update_role(&state, &admin, &realm, &role, body).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1291,7 +1361,7 @@ pub(super) async fn update_client(
     let realm = admin.realm(&state, &realm).await?;
     let container = client_container(&state, &realm, &id).await?;
     let role = by_name(&state, &realm, &container, &name).await?;
-    update_role(&state, &realm, &role, body).await?;
+    update_role(&state, &admin, &realm, &role, body).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1303,7 +1373,7 @@ pub(super) async fn update_by_id(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let role = by_id(&state, &realm, &id).await?;
-    update_role(&state, &realm, &role, body).await?;
+    update_role(&state, &admin, &realm, &role, body).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1314,7 +1384,7 @@ pub(super) async fn delete_realm(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let role = by_name(&state, &realm, &Container::Realm, &name).await?;
-    delete_role(&state, &realm, &role).await?;
+    delete_role(&state, &admin, &realm, &role).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1326,7 +1396,7 @@ pub(super) async fn delete_client(
     let realm = admin.realm(&state, &realm).await?;
     let container = client_container(&state, &realm, &id).await?;
     let role = by_name(&state, &realm, &container, &name).await?;
-    delete_role(&state, &realm, &role).await?;
+    delete_role(&state, &admin, &realm, &role).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1337,7 +1407,7 @@ pub(super) async fn delete_by_id(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let role = by_id(&state, &realm, &id).await?;
-    delete_role(&state, &realm, &role).await?;
+    delete_role(&state, &admin, &realm, &role).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1358,6 +1428,7 @@ async fn list_composites(
 
 async fn change_composites(
     state: &HekatekeyState,
+    admin: &Admin,
     realm: &Realm,
     role: &AnyRole,
     body: &Value,
@@ -1372,6 +1443,17 @@ async fn change_composites(
     } else {
         remove_composites(state, row.role_id, &roles).await?;
     }
+    let mut metadata = role_metadata(row);
+    metadata["composites"] = json!(if add { "added" } else { "removed" });
+    admin
+        .audit(
+            state,
+            realm.org_id,
+            AuditEventType::RoleUpdated,
+            None,
+            metadata,
+        )
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1414,7 +1496,7 @@ pub(super) async fn add_realm_composites(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let role = by_name(&state, &realm, &Container::Realm, &name).await?;
-    change_composites(&state, &realm, &role, &body, true).await
+    change_composites(&state, &admin, &realm, &role, &body, true).await
 }
 
 pub(super) async fn remove_realm_composites(
@@ -1425,7 +1507,7 @@ pub(super) async fn remove_realm_composites(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let role = by_name(&state, &realm, &Container::Realm, &name).await?;
-    change_composites(&state, &realm, &role, &body, false).await
+    change_composites(&state, &admin, &realm, &role, &body, false).await
 }
 
 pub(super) async fn add_client_composites(
@@ -1437,7 +1519,7 @@ pub(super) async fn add_client_composites(
     let realm = admin.realm(&state, &realm).await?;
     let container = client_container(&state, &realm, &id).await?;
     let role = by_name(&state, &realm, &container, &name).await?;
-    change_composites(&state, &realm, &role, &body, true).await
+    change_composites(&state, &admin, &realm, &role, &body, true).await
 }
 
 pub(super) async fn remove_client_composites(
@@ -1449,7 +1531,7 @@ pub(super) async fn remove_client_composites(
     let realm = admin.realm(&state, &realm).await?;
     let container = client_container(&state, &realm, &id).await?;
     let role = by_name(&state, &realm, &container, &name).await?;
-    change_composites(&state, &realm, &role, &body, false).await
+    change_composites(&state, &admin, &realm, &role, &body, false).await
 }
 
 pub(super) async fn add_composites_by_id(
@@ -1460,7 +1542,7 @@ pub(super) async fn add_composites_by_id(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let role = by_id(&state, &realm, &id).await?;
-    change_composites(&state, &realm, &role, &body, true).await
+    change_composites(&state, &admin, &realm, &role, &body, true).await
 }
 
 pub(super) async fn remove_composites_by_id(
@@ -1471,7 +1553,7 @@ pub(super) async fn remove_composites_by_id(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let role = by_id(&state, &realm, &id).await?;
-    change_composites(&state, &realm, &role, &body, false).await
+    change_composites(&state, &admin, &realm, &role, &body, false).await
 }
 
 // users of a role

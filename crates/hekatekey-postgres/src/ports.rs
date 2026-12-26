@@ -14,7 +14,7 @@ use hekatekey_identity::invitation::Invitation;
 use hekatekey_identity::oauth_client::OAuthClient;
 use hekatekey_identity::oidc::UserProfile;
 use hekatekey_identity::org_store::{Membership, Organization, User};
-use hekatekey_identity::refresh::RefreshExchange;
+use hekatekey_identity::refresh::{FamilyRevocationReason, RefreshExchange};
 use hekatekey_identity::seal::SealedRootKey;
 use hekatekey_identity::storage::*;
 use serde_json::Value;
@@ -615,6 +615,15 @@ impl RefreshTokenStorage for PgRefreshTokenStore {
         except_session: Option<Uuid>,
     ) -> Result<(), Error> {
         PgRefreshTokenStore::revoke_families_for_user(self, user_id, except_session).await
+    }
+
+    async fn revoke_families_in_org(
+        &self,
+        org_id: Uuid,
+        user_id: Option<Uuid>,
+        reason: FamilyRevocationReason,
+    ) -> Result<(), Error> {
+        PgRefreshTokenStore::revoke_families_in_org(self, org_id, user_id, reason).await
     }
 
     async fn client_org(&self, client_id: Uuid) -> Result<Option<Uuid>, Error> {

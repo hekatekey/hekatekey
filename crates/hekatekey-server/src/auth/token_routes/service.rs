@@ -696,13 +696,20 @@ pub(crate) async fn resolve_access_token(
     };
     let (principal, family) = live_principal(auth, &claims).await?;
     // Disabled accounts, suspended memberships and suspended organizations
-    // stop their tokens at once, as they stop sessions and API keys. A
-    // user principal is only ever resolved through
-    // `member_in_good_standing`, which has just checked all three.
+    // stop their tokens at once, as they stop sessions and API keys, and an
+    // organization can refuse its tokens by age. A user principal is only
+    // ever resolved through `member_standing`, which has just checked all
+    // four.
     match &principal {
         Principal::User { .. } => {}
         Principal::ApiKey { .. } | Principal::Agent { .. } => {
-            if super::super::admin_routes::access_blocked(auth, None, principal.org_id()).await? {
+            let access = auth
+                .storage
+                .admin
+                .access_state(None, principal.org_id())
+                .await
+                .map_err(|e| internal_error("checking account access", e))?;
+            if access.is_blocked() || access.is_stale(issued_at(claims.iat)) {
                 return Err(ApiError::invalid_token());
             }
         }
@@ -714,23 +721,55 @@ pub(crate) async fn resolve_access_token(
     })
 }
 
-/// `user_id`'s role in `org_id` when they are an active, unsuspended member
-/// of an unsuspended organization with an enabled account; `None`
-/// otherwise.
-pub(crate) async fn member_in_good_standing(
+/// The moment an `iat` names. One no clock can name is older than any.
+pub(crate) fn issued_at(iat: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(iat, 0).unwrap_or(DateTime::<Utc>::MIN_UTC)
+}
+
+/// Whether a user may act in an organization, and with tokens from when.
+pub(crate) struct Standing {
+    /// Their role, when they are an active, unsuspended member of an
+    /// unsuspended organization with an enabled account.
+    pub(crate) role: Option<Role>,
+    access: AccessState,
+}
+
+impl Standing {
+    /// Whether the organization refuses tokens from `issued_at`.
+    pub(crate) fn is_stale(&self, issued_at: DateTime<Utc>) -> bool {
+        self.access.is_stale(issued_at)
+    }
+
+    /// The role a token from `issued_at` still speaks with.
+    pub(crate) fn role_for_token(&self, issued_at: DateTime<Utc>) -> Option<Role> {
+        self.role.filter(|_| !self.is_stale(issued_at))
+    }
+}
+
+pub(crate) async fn member_standing(
     auth: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
-) -> Result<Option<Role>, ApiError> {
+) -> Result<Standing, ApiError> {
     let (membership, access) = auth
         .storage
         .admin
         .member_standing(org_id, user_id)
         .await
         .map_err(|e| internal_error("checking account access", e))?;
-    Ok(membership
+    let role = membership
         .filter(|membership| membership.status == MemberStatus::Active && !access.is_blocked())
-        .map(|membership| membership.role))
+        .map(|membership| membership.role);
+    Ok(Standing { role, access })
+}
+
+/// [`Standing::role`], for a caller that holds no token of the user's.
+pub(crate) async fn member_in_good_standing(
+    auth: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<Role>, ApiError> {
+    Ok(member_standing(auth, org_id, user_id).await?.role)
 }
 
 /// Agent `agent_id` of `org_id`, when it is active and its sponsor is a
@@ -805,8 +844,9 @@ pub(super) async fn live_principal(
                 // Every user token belongs to a grant.
                 None => return Err(ApiError::invalid_token()),
             };
-            let role = member_in_good_standing(auth, org_id, subject)
+            let role = member_standing(auth, org_id, subject)
                 .await?
+                .role_for_token(issued_at(claims.iat))
                 .ok_or_else(ApiError::invalid_token)?;
             // The role as of now, not as of issue: a demotion applies to
             // live tokens immediately on this server, and the scopes are
