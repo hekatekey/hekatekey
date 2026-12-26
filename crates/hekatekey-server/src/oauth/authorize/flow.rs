@@ -554,6 +554,26 @@ pub(crate) async fn advance(
         });
     };
 
+    // A directory's user with an expired password has a new one first, and
+    // no session until then.
+    if flow
+        .interaction
+        .as_ref()
+        .is_some_and(|i| i.state.must_change_password)
+    {
+        if !flow.in_browser {
+            return Err(error(
+                flow,
+                "interaction_required",
+                "the user must change their password",
+            ));
+        }
+        return Ok(Step::RequiredAction {
+            action: crate::ui::required_action::RequiredAction::UpdatePassword,
+            user_id: identity.user_id,
+            org_id,
+        });
+    }
     // Another organization's session enters this one only while the sign-in
     // behind it is recent enough for a session here.
     if !identity.fresh {
@@ -579,8 +599,7 @@ pub(crate) async fn advance(
     // who has just used it (`UpdatePassword.evaluateTriggers`): a sign-in
     // that is too old happens again. Whoever signed in without a password, by
     // an identity provider or a passkey, did not use it.
-    let used_password =
-        identity.federated_org.is_none() && identity.amr.iter().any(|amr| amr == "pwd");
+    let used_password = identity.amr.iter().any(|amr| amr == "pwd");
     let expired = used_password
         && crate::auth::new_password::expired(state, org_id, identity.user_id).await?;
     if expired && !identity.fresh {
@@ -669,7 +688,9 @@ pub(crate) async fn advance(
     // (`AuthenticationManager.nextRequiredAction`): its page, until the
     // interaction recorded an outcome.
     if identity.federated_org.is_some() {
-        crate::ui::required_action::refuse_credential_change(state, flow).await?;
+        let by_directory = crate::auth::federated::is_by_directory(&identity.amr);
+        let user = by_directory.then_some(identity.user_id);
+        crate::ui::required_action::refuse_credential_change(state, flow, user).await?;
     }
     if let Some(step) =
         crate::ui::required_action::pending(flow, identity.user_id, org_id, session_id)

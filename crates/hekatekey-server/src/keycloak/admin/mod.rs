@@ -39,6 +39,7 @@
 
 mod attack;
 mod clients;
+mod components;
 mod credentials;
 mod events;
 mod groups;
@@ -389,6 +390,54 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             get(identity_providers::get)
                 .put(identity_providers::update)
                 .delete(identity_providers::delete),
+        )
+        // LDAP directories
+        .at(
+            &format!("{r}/components"),
+            get(components::list).post(components::create),
+        )
+        .at(
+            &format!("{r}/components/{{id}}"),
+            get(components::get)
+                .put(components::update)
+                .delete(components::delete),
+        )
+        .at(
+            &format!("{r}/testLDAPConnection"),
+            post(components::test_connection),
+        )
+        .at(
+            &format!("{r}/user-storage/{{id}}/name"),
+            get(components::storage_name),
+        )
+        .at(
+            &format!("{r}/user-storage/{{id}}/sync"),
+            post(components::synchronize),
+        )
+        .at(
+            &format!("{r}/user-storage/{{id}}/remove-imported-users"),
+            post(components::remove_imported),
+        )
+        .at(
+            &format!("{r}/user-storage/{{id}}/unlink-users"),
+            post(components::unlink),
+        )
+        // Not Keycloak's
+        .at(
+            &format!("{r}/user-storage/{{id}}/status"),
+            get(components::status),
+        )
+        .at(
+            &format!("{r}/user-storage/{{id}}/confirm-removals"),
+            post(components::confirm_removals),
+        )
+        .at(
+            &format!("{r}/user-storage/{{id}}/members/{{user}}/release-name"),
+            post(components::release_name),
+        )
+        .at(
+            &format!("{r}/user-storage/{{id}}/mappers/{{mapper}}/sync"),
+            post(components::synchronize_mapper),
         )
         .0
         // Many of the answers have a secret in them.

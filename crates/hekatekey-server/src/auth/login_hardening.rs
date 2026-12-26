@@ -25,10 +25,11 @@
 //! overridden per organization, and an organization may have a lockout of its
 //! own, which counts apart (see [`counts`]).
 
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
@@ -46,7 +47,7 @@ use hekatekey_identity::org_store::User;
 use hekatekey_identity::rate_limit::{check_rate_limit, RateLimitPolicy, RateLimitStore};
 use hekatekey_identity::storage::{MfaChallengeStorage, Storage};
 use hekatekey_identity::webauthn::WebAuthnStore;
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 use uuid::Uuid;
 
 use super::client_ip::{client_ip, TrustedProxies};
@@ -60,6 +61,10 @@ const PURGE_EVERY_N_HITS: u64 = 500;
 /// How many accounts have their credentials checked at the same time, at
 /// most; two that share a turn only wait for each other.
 const TURNS: usize = 4096;
+/// The same for each organization with directories.
+const DIRECTORY_TURNS: u64 = 64;
+
+type DirectoryTurns = HashMap<(Uuid, u64), Arc<Mutex<()>>>;
 
 /// The one message every failed sign-in gets, whatever the reason.
 pub(crate) const WRONG_CREDENTIALS: &str = "wrong email or password";
@@ -109,6 +114,8 @@ pub struct LoginHardening {
     hits: AtomicU64,
     /// See [`turn`].
     turns: Box<[Mutex<()>]>,
+    /// See [`turn_at_directory`].
+    directory_turns: std::sync::Mutex<DirectoryTurns>,
 }
 
 impl LoginHardening {
@@ -123,6 +130,7 @@ impl LoginHardening {
             webauthn: storage.webauthn.clone(),
             hits: AtomicU64::new(0),
             turns: (0..TURNS).map(|_| Mutex::new(())).collect(),
+            directory_turns: std::sync::Mutex::default(),
         }
     }
 }
@@ -443,6 +451,17 @@ async fn counts(
     Ok(counts)
 }
 
+/// The lockout of whoever belongs to `org_id` alone.
+pub(crate) async fn policy_at(
+    auth: &HekatekeyState,
+    org_id: Uuid,
+) -> Result<Option<LockoutPolicy>, ApiError> {
+    match &auth.org_settings(org_id).await?.brute_force {
+        Some(own) => Ok(own.policy()),
+        None => Ok(auth.global_settings().await?.hardening.lockout),
+    }
+}
+
 /// Wait for the other checks of the same account's credentials (`who`: its
 /// id, or the name nobody has) in this process, and keep the next ones
 /// waiting while the answer lives. Without it, requests at the same time
@@ -455,6 +474,24 @@ pub(crate) async fn turn(auth: &HekatekeyState, who: impl Hash) -> MutexGuard<'_
     turns[(hasher.finish() % turns.len() as u64) as usize]
         .lock()
         .await
+}
+
+/// [`turn`] for a password that `org_id`'s directories check. Apart from the
+/// others, so that a slow directory keeps only its own organization waiting.
+pub(crate) async fn turn_at_directory(
+    auth: &HekatekeyState,
+    org_id: Uuid,
+    who: impl Hash,
+) -> OwnedMutexGuard<()> {
+    let mut hasher = DefaultHasher::new();
+    who.hash(&mut hasher);
+    let key = (org_id, hasher.finish() % DIRECTORY_TURNS);
+    let turn = {
+        let turns = &auth.hardening.directory_turns;
+        let mut turns = turns.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.entry(key).or_default().clone()
+    };
+    turn.lock_owned().await
 }
 
 /// Count a failed credential check (password or second factor) against
@@ -581,6 +618,17 @@ pub(crate) async fn check_password(
     };
     let locked = is_account_locked(auth, known_id.unwrap_or(Uuid::nil()), org_id).await?;
 
+    // The password of a member of a directory is only tried where their
+    // organization is known (`crate::ldap::sign_in`).
+    let elsewhere = match &auth.storage.directories {
+        Some(store) => store
+            .organization_of(known_id.unwrap_or(Uuid::nil()))
+            .await
+            .map_err(|e| internal_error("reading where a password is kept", e))?
+            .is_some(),
+        None => false,
+    };
+    let known = known.filter(|_| !elsewhere);
     let verified =
         super::argon2_pool::authenticate_password(&auth.credentials, known, password).await;
 

@@ -349,7 +349,13 @@ pub(super) async fn get(
     Ok(Json(match account(&state, realm.org_id, &id).await? {
         Account::Member(record) => {
             let extras = extras(&state, realm.org_id, &[record.user_id]).await?;
-            representation(&record, &extras)
+            let mut user = representation(&record, &extras);
+            if let Some(store) = &state.storage.directories {
+                if let Some(link) = store.link_of(realm.org_id, record.user_id).await? {
+                    user["federationLink"] = json!(link.component_id);
+                }
+            }
+            user
         }
         Account::Service(account) => service_accounts::representation(
             &account,
@@ -766,7 +772,13 @@ pub(super) async fn execute_actions_email(
         return Ok(StatusCode::NO_CONTENT);
     }
     let account = state.orgs.get_user(current.user_id).await?;
-    if account.email.is_none() {
+    let storage = &state.storage;
+    let org = Some(realm.org_id);
+    if account.email.is_none()
+        && crate::auth::sign_in_name::directory_email(storage, org, account.user_id)
+            .await?
+            .is_none()
+    {
         // `UserResource.java`, `executeActionsEmail`.
         return Err(KcError::bad_request("User email missing"));
     }

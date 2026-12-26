@@ -24,10 +24,12 @@ use uuid::Uuid;
 
 use super::code_grant::{issue_user_grant, UserGrant};
 use super::interaction::sha256_hex;
+use crate::auth::federated::vouched_by_directory;
 use crate::auth::login_hardening::{self, ClientContext, OverLimit};
 use crate::auth::token_routes::{OAuthError, TokenRequest};
 use crate::auth::{mfa_routes, new_password, routes, sign_in_name};
 use crate::clients::authenticator::AuthenticatedClient;
+use crate::ldap::sign_in::{self, Checked, Verified};
 use crate::{ApiError, HekatekeyState};
 
 fn wrong_credentials() -> OAuthError {
@@ -90,10 +92,23 @@ pub(crate) async fn password_grant(
         .map_err(failed)?;
     let password = request.password.as_deref().unwrap_or_default();
     let at = Some(org_id);
-    let user = login_hardening::check_password(state, name, known, at, password, client_ctx)
-        .await
-        .map_err(failed)?
-        .ok_or_else(wrong_credentials)?;
+    let name = name.to_lowercase();
+    let checked = sign_in::check(state, at, &name, known, password, client_ctx).await;
+    let Verified {
+        user,
+        federated_org,
+        must_change,
+    } = match checked.map_err(failed)? {
+        Checked::Verified(verified) => *verified,
+        Checked::Wrong => return Err(wrong_credentials()),
+        Checked::Unavailable => {
+            return Err(OAuthError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+                "The organization's directory cannot be reached",
+            ))
+        }
+    };
     let refused = async |reason: &str, error: OAuthError| {
         let event = client_ctx
             .event(AuditEventType::LoginFailed)
@@ -143,15 +158,19 @@ pub(crate) async fn password_grant(
     if open.is_empty() {
         return Err(refused("organization_suspended", wrong_credentials()).await);
     }
-    if new_password::expired(state, org_id, user.user_id)
-        .await
-        .map_err(failed)?
+    if must_change
+        || new_password::expired(state, org_id, user.user_id)
+            .await
+            .map_err(failed)?
     {
         let error = OAuthError::invalid_grant("Account is not fully set up");
         return Err(refused("password_expired", error).await);
     }
 
-    let authentication = routes::password_authentication(method);
+    let mut authentication = routes::password_authentication(method);
+    if federated_org.is_some() {
+        authentication.amr = vouched_by_directory(authentication.amr);
+    }
     let session = routes::start_session(
         state,
         user.user_id,

@@ -148,7 +148,8 @@ import rows of the
 - A user whose username a member already has whom no import wrote, unless the
   email is the same too: they may be two people, so nothing of the member
   changes. Rename one of them, or give the member the email first.
-- Passwords of federated (LDAP/Kerberos) users, password hashes with an
+- Passwords of users of a federation provider that is not imported
+  (Kerberos, custom ones), password hashes with an
   unsupported algorithm or more than 1,000,000 PBKDF2 iterations (the user
   resets), HOTP and non-default TOTP devices (the user enrolls again), WebAuthn
   and other credential types.
@@ -174,7 +175,7 @@ import never takes an email away.
   `microprofile-jwt`, `organization`, `service_account`) and protocol mappers,
   those of SAML clients included
   (there is no way to add custom claims to tokens yet).
-- Identity providers, user federation, custom authentication flows, SMTP
+- Identity providers, custom authentication flows, SMTP
   settings (an export masks the password: write the realm's `smtpServer` with
   the Admin API, see [Mail](configuration.md#mail-of-an-organization)), user required actions and linked
   identity-provider accounts.
@@ -199,6 +200,33 @@ import never takes an email away.
   export does not have it.
 - A client secret is registered for `client_secret_basic`; Keycloak also
   accepted `client_secret_post`.
+
+## LDAP directories
+
+A realm's LDAP directories are imported with their mappers, and their users
+stay linked to their entries and keep their ids. A directory is imported
+**disabled and without its bind password**, whatever the export has: the
+importer runs beside a sealed server and cannot encrypt it. To let its users
+sign in:
+
+1. Allow the connection in `hekatekey.toml` if the server is on a private
+   address or its certificate is from a private authority (see
+   [ldap.md](ldap.md#the-connection)).
+2. `GET` the component, set `bindCredential` to the password and `enabled` to
+   `true`, and `PUT` it back.
+
+Settings and mappers without behaviour in Hekatekey (Kerberos,
+`syncRegistrations`, `LDAP_ONLY` memberships, certificate mappers) are
+adjusted or left out, and reported. The groups and roles a `READ_ONLY` group
+or role mapper decides about are taken as the directory's: one that was given
+by hand in Keycloak, or that administers the realm, goes away when the user is
+next read. A directory the organization already has is left as it is by a later
+import.
+
+Whoever answers for a directory can sign in as its users, so two things differ
+for them, and are reported: `--role-map` gives them no role that manages the
+organization, and `trustEmail` is off, which leaves their email in the
+organization and not on the account (see [ldap.md](ldap.md#emails)).
 
 ## Re-running
 

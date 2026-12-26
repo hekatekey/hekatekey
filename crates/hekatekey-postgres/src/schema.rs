@@ -1077,6 +1077,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: crate::credential_store::REALM_POLICY_MIGRATIONS,
     },
     Migration {
+        version: "0022_ldap",
+        description: "LDAP directories, the members imported from them and their synchronization",
+        sql: crate::directory_store::MIGRATIONS,
+    },
+    Migration {
         version: crate::keycloak_admin_store::MAIL_VERSION,
         description: "The sealed password of a realm's mail server",
         sql: crate::keycloak_admin_store::MAIL_MIGRATIONS,

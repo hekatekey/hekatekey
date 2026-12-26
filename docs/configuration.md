@@ -46,6 +46,7 @@ metrics_enabled = true                 # default; serves GET /metrics
 trusted_ca_paths = ["corporate-ca.pem", "ca.d"]           # relative to this file
 allowed_private_hosts = ["idp.corp.example", "10.20.0.0/16"]
 proxy_mappings = ['.*\.corp\.example;NO_PROXY', '.*;http://proxy.corp.example:3128']
+allow_plaintext_ldap = false           # default
 ```
 
 The binary also clears libpq's `PG*` variables (`PGHOST`, `PGPASSWORD`, …) at start, so the driver cannot fill in what the URL leaves out: put host, user, password, database and `sslmode` in the URL.
@@ -54,7 +55,7 @@ The binary also clears libpq's `PG*` variables (`PGHOST`, `PGPASSWORD`, …) at 
 
 Hekatekey connects to other servers for client metadata documents,
 `jwks_uri`, `request_uri`, `sector_identifier_uri`, trusted issuers'
-`jwksUri`, identity providers, Shared Signals push, CIBA notifications and
+`jwksUri`, identity providers, LDAP directories, Shared Signals push, CIBA notifications and
 back-channel logout, and also for email, the breached-password check, the
 telemetry collector and PostgreSQL. The `[outbound]` section says how. It is
 read when the process starts, on every instance; it is not a setting, so no
@@ -66,6 +67,7 @@ organization can widen it.
 | `trusted_ca_paths` | `[]` | PEM files, or directories searched with their subdirectories for `.pem`, `.crt` and `.cer` files, holding certificate authorities trusted **besides** the public Web PKI roots. A relative path is relative to `hekatekey.toml`. A path without a certificate stops the start. PKCS#12 and JKS files are not read. |
 | `allowed_private_hosts` | `[]` | Host names (exact, no wildcard), IP addresses and networks in CIDR notation that URLs chosen by other parties may reach although they are not public. |
 | `proxy_mappings` | `[]` | `<host pattern>;<proxy URL>` or `<host pattern>;NO_PROXY`, as Keycloak's `spi-connections-http-client-default-proxy-mappings`. The pattern is a regular expression matched against the whole host name, ignoring case; the first match wins, and a host no pattern matches is reached directly. The proxy URL is `http://` or `https://`, with `user:password@` (percent-encoded) when the proxy asks for it. |
+| `allow_plaintext_ldap` | `false` | Whether an organization's [LDAP directory](ldap.md) may be reached by `ldap://` without StartTLS. The passwords of the people who sign in, and the bind password, then cross the network in the clear. |
 
 The certificate and the host name are always checked; no key turns that
 off. The proxy variables of the environment (`HTTP_PROXY`, `HTTPS_PROXY`,
@@ -75,7 +77,8 @@ What applies to which connection:
 
 | Connection | `trusted_ca_paths` | `proxy_mappings` | Private addresses |
 |---|---|---|---|
-| URLs chosen by other parties (all those listed first above) | yes | yes | refused unless in `allowed_private_hosts`; `https` only, no redirects |
+| URLs chosen by other parties (those listed first above, but for LDAP) | yes | yes | refused unless in `allowed_private_hosts`; `https` only, no redirects |
+| LDAP directories | yes | no | refused unless in `allowed_private_hosts`; `ldaps` or StartTLS only, unless `allow_plaintext_ldap`; no referrals |
 | Breached-password check, telemetry collector | yes | yes | allowed: the operator chose the URL |
 | SMTP relay of `[smtp]` | yes | no | allowed |
 | Mail server of an organization | yes | no | refused unless in `allowed_private_hosts` |

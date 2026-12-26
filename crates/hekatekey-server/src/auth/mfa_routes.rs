@@ -45,6 +45,7 @@ use super::routes::{
     with_session,
 };
 use super::{CurrentUser, HekatekeyState};
+use crate::ldap::password::{self, Turn};
 use crate::{internal_error, ApiError, ErrorResponse};
 
 // ── wire types ───────────────────────────────────────────────────────────
@@ -176,25 +177,26 @@ async fn require_step_up(
     client: &ClientContext,
     allow_code: bool,
 ) -> Result<(), ApiError> {
-    let _turn = turn(auth, user.user_id).await;
+    let password = body.password.as_deref().filter(|p| !p.is_empty());
+    let _turn = match password {
+        Some(_) => password::turn(auth, user.user_id).await?,
+        None => Turn::Here(turn(auth, user.user_id).await),
+    };
     if is_account_locked(auth, user.user_id, Some(user.org_id)).await? {
         return Err(too_many_attempts());
     }
-    let password = body.password.as_deref().filter(|p| !p.is_empty());
     let code = body
         .code
         .as_deref()
         .filter(|c| allow_code && !c.trim().is_empty());
     let passed = match (password, code) {
-        (Some(password), _) => {
+        (Some(typed), _) => {
             let account = auth
                 .orgs
                 .get_user(user.user_id)
                 .await
                 .map_err(|e| internal_error("loading the user", e))?;
-            super::argon2_pool::authenticate_password(&auth.credentials, Some(account), password)
-                .await
-                .is_some()
+            password::verify(auth, account, typed).await?
         }
         (None, Some(code)) => {
             let passed = check_second_factor(auth, user.user_id, code)

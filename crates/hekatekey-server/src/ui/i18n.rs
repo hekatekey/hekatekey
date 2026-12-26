@@ -323,6 +323,11 @@ pub const KEYS: &[(&str, &str, &str)] = &[
         "Choose a password of at least 8 characters.",
         "Escolha uma senha com pelo menos 8 caracteres.",
     ),
+    (
+        "action.error.password_refused",
+        "Your organization's directory does not accept this password.",
+        "O diretório da sua organização não aceita esta senha.",
+    ),
     ("action.UPDATE_PROFILE.heading", "Update account information", "Atualizar informações da conta"),
     ("action.first_name", "First name", "Nome"),
     ("action.last_name", "Last name", "Sobrenome"),

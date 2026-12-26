@@ -19,6 +19,7 @@
 //! both, except `viewer`, which only reads.
 
 pub mod grants;
+pub mod ldap;
 pub mod oauth;
 pub mod oidc;
 pub mod realm;

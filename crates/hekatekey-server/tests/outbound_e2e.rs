@@ -39,6 +39,7 @@ fn configured(ca_der: &[u8], private_hosts: &[&str], proxies: &[String]) -> Arc<
         trusted_cas: vec![ca_der.to_vec().into()],
         private_hosts: PrivateHosts::parse(private_hosts).unwrap(),
         proxies: ProxyMappings::parse(proxies).unwrap(),
+        allow_plaintext_ldap: false,
     };
     Arc::new(Outbound::new(config).unwrap())
 }
