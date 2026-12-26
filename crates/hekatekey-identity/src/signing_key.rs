@@ -295,6 +295,55 @@ impl Jwk {
         Some((n, e))
     }
 
+    /// The key as an X.509 `SubjectPublicKeyInfo`, DER (RFC 5280 §4.1):
+    /// RSA (RFC 3279), P-256 (RFC 5480) or ML-DSA (RFC 9881). `None` unless
+    /// it is a valid public key of one of these.
+    pub fn spki_der(&self) -> Option<Vec<u8>> {
+        use x509_cert::der::asn1::{Any, BitString, ObjectIdentifier, SequenceOf, UintRef};
+        use x509_cert::der::Encode;
+        use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
+        const RSA_ENCRYPTION: ObjectIdentifier =
+            ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+        const EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+        const PRIME256V1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+        const ML_DSA_65: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.18");
+        const ML_DSA_87: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.19");
+        let (oid, parameters, key) = match self.kty.as_str() {
+            "RSA" => {
+                let (n, e) = self.rsa_components()?;
+                let mut key = SequenceOf::<UintRef<'_>, 2>::new();
+                key.add(UintRef::new(&n).ok()?).ok()?;
+                key.add(UintRef::new(&e).ok()?).ok()?;
+                (RSA_ENCRYPTION, Some(Any::null()), key.to_der().ok()?)
+            }
+            "EC" => {
+                let point = self.ec_p256_uncompressed_point()?;
+                let curve = Any::encode_from(&PRIME256V1).ok()?;
+                (EC_PUBLIC_KEY, Some(curve), point.to_vec())
+            }
+            "AKP" => {
+                let key = URL_SAFE_NO_PAD.decode(self.akp_pub.as_deref()?).ok()?;
+                // FIPS 204, table 2.
+                let (oid, len) = match SigningAlgorithm::parse(&self.alg)? {
+                    SigningAlgorithm::MlDsa65 => (ML_DSA_65, 1952),
+                    SigningAlgorithm::MlDsa87 => (ML_DSA_87, 2592),
+                    _ => return None,
+                };
+                if key.len() != len {
+                    return None;
+                }
+                (oid, None, key)
+            }
+            _ => return None,
+        };
+        SubjectPublicKeyInfoOwned {
+            algorithm: AlgorithmIdentifierOwned { oid, parameters },
+            subject_public_key: BitString::from_bytes(&key).ok()?,
+        }
+        .to_der()
+        .ok()
+    }
+
     /// Verify `signature` over `message` with this key under `alg`.
     /// `false` for any mismatch: another key type, a key too small, a
     /// malformed or wrong signature. An ES256 signature must be the 64-octet
@@ -1353,6 +1402,34 @@ mod tests {
             "none", "None", "HS256", "rs256", "es256", "ES384", "ps256", "PS384", "",
         ] {
             assert_eq!(SigningAlgorithm::parse(rejected), None, "{rejected}");
+        }
+    }
+
+    #[test]
+    fn a_public_key_is_a_subject_public_key_info() {
+        use aws_lc_rs::signature::{self, ParsedPublicKey, VerificationAlgorithm};
+        let algorithms: [(SigningAlgorithm, &'static dyn VerificationAlgorithm); 5] = [
+            (SigningAlgorithm::Es256, &signature::ECDSA_P256_SHA256_FIXED),
+            (
+                SigningAlgorithm::Rs256,
+                &signature::RSA_PKCS1_2048_8192_SHA256,
+            ),
+            (
+                SigningAlgorithm::Ps256,
+                &signature::RSA_PSS_2048_8192_SHA256,
+            ),
+            (SigningAlgorithm::MlDsa65, &signature::ML_DSA_65),
+            (SigningAlgorithm::MlDsa87, &signature::ML_DSA_87),
+        ];
+        for (alg, verifier) in algorithms {
+            let jwk = generate_signing_key_for(alg, &kek(1)).unwrap().public_jwk;
+            let der = jwk.spki_der().unwrap();
+            assert!(ParsedPublicKey::new(verifier, &der).is_ok(), "{alg:?}");
+            let another = Jwk {
+                kty: "oct".into(),
+                ..jwk
+            };
+            assert_eq!(another.spki_der(), None);
         }
     }
 
