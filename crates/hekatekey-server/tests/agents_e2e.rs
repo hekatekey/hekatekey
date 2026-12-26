@@ -133,6 +133,73 @@ async fn registration_validates_keys_sponsors_scopes_and_resources() {
     db.cleanup().await;
 }
 
+#[tokio::test]
+async fn a_members_agent_has_no_more_than_the_member() {
+    let Some((pool, db)) = isolated_pool("agents_member").await else {
+        return;
+    };
+    let roles = json!({ "owner": ["reports:read", "reports:write"], "member": ["reports:read"] });
+    let app = spawn(&pool, json!({ "issuer": ISSUER, "roleScopes": roles })).await;
+    let (owner, me) = signup(&app, "owner@example.com", "Acme").await;
+    let (member, member_me) = add_member(&app, &owner, "member@example.com", "member").await;
+    let key = DpopKey::generate();
+    let register = |by: &reqwest::Client, more: Value| {
+        let mut agent = json!({ "name": "x", "jwks": key.jwks() });
+        for (name, value) in more.as_object().unwrap() {
+            agent[name] = value.clone();
+        }
+        call(
+            by.post(app.url("/organizations/current/agents"))
+                .json(&agent),
+        )
+    };
+    // The role's scopes, and nobody else to act for.
+    for more in [
+        json!({ "scopes": ["reports:write"] }),
+        json!({ "scopes": ["reports:read", "reports:write"] }),
+        json!({ "mayActFor": "members" }),
+    ] {
+        let (status, _, body) = register(&member, more.clone()).await;
+        assert_eq!(status, 403, "{more}: {body}");
+    }
+    let (status, _, agent) = register(&member, json!({ "scopes": ["reports:read"] })).await;
+    assert_eq!(status, 201, "{agent}");
+    // Whoever manages the organization decides for its members.
+    let theirs = json!({ "scopes": ["reports:write"], "mayActFor": "members",
+                         "sponsorUserId": user_id(&member_me) });
+    let (status, _, body) = register(&owner, theirs).await;
+    assert_eq!(status, 201, "{body}");
+
+    // An agent reads its own tokens, not the organization's.
+    let client = client_of(&agent);
+    let introspected = async |token: &str| {
+        let form = [
+            ("token", token),
+            ("client_assertion_type", JWT_BEARER),
+            ("client_assertion", &key.assertion(&client, ISSUER)),
+        ];
+        let request = reqwest::Client::new().post(app.url("/oauth/introspect"));
+        let (status, _, body) = call(request.form(&form)).await;
+        assert_eq!(status, 200, "{body}");
+        body["active"].clone()
+    };
+    let (_, _, own) = agent_token(&app, ISSUER, &client, &key, &[]).await;
+    assert_eq!(
+        introspected(own["access_token"].as_str().unwrap()).await,
+        true
+    );
+    let (_, _, session) = session_tokens(&app, &owner, None, ISSUER).await;
+    assert_eq!(
+        claims_of(session["access_token"].as_str().unwrap())["sub"],
+        user_id(&me)
+    );
+    assert_eq!(
+        introspected(session["access_token"].as_str().unwrap()).await,
+        false
+    );
+    db.cleanup().await;
+}
+
 // req: rfc9700-2.5-b
 #[tokio::test]
 async fn an_agent_authenticates_with_a_signed_assertion_and_nothing_else() {

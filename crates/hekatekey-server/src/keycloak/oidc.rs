@@ -97,6 +97,12 @@ async fn realm_named(
     Realm::load(state, name, org_id).await
 }
 
+/// Whether `path` is the Keycloak Admin API's.
+pub(crate) fn is_admin_api(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    path == "/admin/serverinfo" || path == "/admin/realms" || path.starts_with("/admin/realms/")
+}
+
 /// The realm that says it issued `token`, when `path` is the Keycloak Admin
 /// API's: the one place outside a realm that takes a realm's token
 /// (Keycloak `AdminRoot.authenticateRealmAdminRequest`). Nothing is
@@ -106,11 +112,7 @@ pub(crate) async fn issuing_realm(
     path: &str,
     token: &str,
 ) -> Result<Option<Realm>, crate::ApiError> {
-    let path = path.trim_end_matches('/');
-    let admin = path == "/admin/serverinfo"
-        || path == "/admin/realms"
-        || path.starts_with("/admin/realms/");
-    if !admin || state.storage.keycloak.is_none() {
+    if !is_admin_api(path) || state.storage.keycloak.is_none() {
         return Ok(None);
     }
     let Some(claims) = hekatekey_identity::token::looks_like_jwt(token)
@@ -154,13 +156,24 @@ async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) ->
             Err(never) => match never {},
         };
     }
+    let account = is_account_api(&tail);
+    // Before the realm is looked up: the same answer whether it exists.
+    if account && crate::cors::is_preflight(&request) {
+        return crate::cors::account_preflight(request.headers());
+    }
+    let refused = |mut response: Response| {
+        if account {
+            crate::cors::vary_origin(response.headers_mut());
+        }
+        response
+    };
     if !hekatekey_identity::slug::is_valid_slug(name) {
-        return no_realm();
+        return refused(no_realm());
     }
     let (realm, issuer) = match realm_named(&realms.state, name).await {
         Ok(Some(found)) => found,
-        Ok(None) => return no_realm(),
-        Err(e) => return e.into_response(),
+        Ok(None) => return refused(no_realm()),
+        Err(e) => return refused(e.into_response()),
     };
     let headers = realm.security_headers.everywhere();
     let mut response = serve(&realms, realm, issuer, tail, request).await;
@@ -171,6 +184,11 @@ async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) ->
         }
     }
     response
+}
+
+/// Whether `tail`, under a realm, is its Account API's.
+fn is_account_api(tail: &str) -> bool {
+    tail == "/account" || tail.starts_with("/account/")
 }
 
 /// Answer `request`, for `tail` under `realm`.
@@ -190,9 +208,12 @@ async fn serve(
                 _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
             };
         }
-        if tail == "/account" || tail.starts_with("/account/") {
+        if is_account_api(&tail) {
             let rest = tail.trim_start_matches("/account");
-            return super::account::handle(&state, &realm, rest, request).await;
+            let sent = request.headers().clone();
+            let mut response = super::account::handle(&state, &realm, rest, request).await;
+            crate::cors::allow_account(&state, &sent, &mut response).await;
+            return response;
         }
         if tail == "/protocol/saml/descriptor" {
             return match *request.method() {

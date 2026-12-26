@@ -61,10 +61,11 @@ use hekatekey_core::Error;
 /// never be replayed as an access token.
 pub const ACCESS_TOKEN_TYP: &str = "at+jwt";
 
-/// No legitimate access token is anywhere near this long; refusing bigger
-/// input before base64-decoding it keeps a verifier from being made to
-/// allocate and hash megabytes per request.
-pub const MAX_TOKEN_BYTES: usize = 8 * 1024;
+/// The longest token this server signs and any verifier reads: refusing
+/// bigger input before base64-decoding it keeps a verifier from allocating
+/// and hashing megabytes per request. An ML-DSA-87 signature (6 KiB encoded)
+/// next to the longest `authorization_details` (22 KiB encoded) fits.
+pub const MAX_TOKEN_BYTES: usize = crate::jose::MAX_JWS_BYTES;
 
 /// Default clock-skew tolerance on `exp`/`nbf`/`iat`.
 pub const DEFAULT_LEEWAY_SECONDS: i64 = 30;
@@ -394,12 +395,20 @@ pub async fn sign_jws<T: Serialize>(
     ))
 }
 
-/// Sign `claims` with `signer` into a compact JWS.
+/// Sign `claims` with `signer` into a compact JWS, unless it would be longer
+/// than any verifier reads ([`MAX_TOKEN_BYTES`]).
 pub async fn mint_access_token(
     signer: &dyn TokenSigner,
     claims: &AccessTokenClaims,
 ) -> Result<String, Error> {
-    sign_jws(signer, Some(ACCESS_TOKEN_TYP), claims).await
+    let token = sign_jws(signer, Some(ACCESS_TOKEN_TYP), claims).await?;
+    if token.len() > MAX_TOKEN_BYTES {
+        return Err(Error::Internal(format!(
+            "an access token of {} bytes is longer than the {MAX_TOKEN_BYTES} accepted",
+            token.len()
+        )));
+    }
+    Ok(token)
 }
 
 /// Whether a JOSE `typ` value names `expected` (a media type without the
@@ -586,22 +595,25 @@ pub fn looks_like_jwt(raw: &str) -> bool {
 mod tests {
     use super::*;
     use crate::signing_key::{
-        generate_signing_key, publishable_jwks, KeyEncryptionKey, KeyEncryptionKeyRing,
-        LocalEs256Signer, SigningKey, SigningKeyState,
+        generate_signing_key_for, open_signer, publishable_jwks, KeyEncryptionKey,
+        KeyEncryptionKeyRing, SigningKey, SigningKeyState,
     };
 
     const ISS: &str = "https://id.example.test";
 
     struct Fixture {
-        signer: LocalEs256Signer,
+        signer: std::sync::Arc<dyn TokenSigner>,
         jwks: Jwks,
     }
 
     fn fixture() -> Fixture {
+        fixture_for(SigningAlgorithm::Es256)
+    }
+
+    fn fixture_for(alg: SigningAlgorithm) -> Fixture {
         let kek = KeyEncryptionKey::from_bytes(&[5u8; 32]).unwrap();
-        let new = generate_signing_key(&kek).unwrap();
+        let new = generate_signing_key_for(alg, &kek).unwrap();
         let ring = KeyEncryptionKeyRing::new(kek);
-        let signer = LocalEs256Signer::open(&ring, &new.kid, &new.sealed_private).unwrap();
         let key = SigningKey {
             kid: new.kid.clone(),
             alg: new.alg,
@@ -613,6 +625,7 @@ mod tests {
             retire_after: None,
             retired_at: None,
         };
+        let signer = open_signer(&ring, &key, &new.sealed_private).unwrap();
         Fixture {
             signer,
             jwks: publishable_jwks(&[key], Utc::now()),
@@ -646,7 +659,7 @@ mod tests {
     }
 
     fn mint(fixture: &Fixture, claims: &AccessTokenClaims) -> String {
-        block_on(mint_access_token(&fixture.signer, claims)).unwrap()
+        block_on(mint_access_token(fixture.signer.as_ref(), claims)).unwrap()
     }
 
     fn b64(value: &serde_json::Value) -> String {
@@ -743,6 +756,23 @@ mod tests {
             verify_access_token(&future, &fixture.jwks, &VerifyOptions::new(ISS, ISS)),
             Err(TokenError::NotYetValid)
         );
+    }
+
+    #[test]
+    fn every_token_minted_is_short_enough_to_verify() {
+        use crate::authorization_details::MAX_PARAMETER_BYTES;
+        let fixture = fixture_for(SigningAlgorithm::MlDsa87);
+        let with_details = |bytes: usize| {
+            let mut claims = AccessTokenClaims::new(grant(), Utc::now());
+            claims.authorization_details =
+                Some(serde_json::json!([{ "type": "x", "note": "a".repeat(bytes) }]));
+            claims
+        };
+        let token = mint(&fixture, &with_details(MAX_PARAMETER_BYTES));
+        assert!(looks_like_jwt(&token));
+        verify_access_token(&token, &fixture.jwks, &VerifyOptions::new(ISS, ISS)).unwrap();
+        let too_long = with_details(MAX_TOKEN_BYTES);
+        assert!(block_on(mint_access_token(fixture.signer.as_ref(), &too_long)).is_err());
     }
 
     #[test]

@@ -10,10 +10,11 @@
 use std::str::FromStr;
 
 use hekatekey_identity::client::{hash_client_secret, ClientStore, ScopeSet};
+use hekatekey_identity::mfa::{generate_current_totp_code, MfaStore};
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::permission::PermissionCatalog;
 use hekatekey_identity::role::{MemberStatus, Role};
-use hekatekey_postgres::{PgClientStore, PgOrganizationStore, PgPermissionCatalog};
+use hekatekey_postgres::{PgClientStore, PgMfaStore, PgOrganizationStore, PgPermissionCatalog};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use uuid::Uuid;
@@ -198,6 +199,140 @@ async fn a_group_membership_needs_the_organization_membership() {
         .unwrap_err();
     let refused = refused.as_database_error().unwrap();
     assert!(refused.is_foreign_key_violation(), "{refused}");
+    pool.close().await;
+    db.cleanup().await;
+}
+
+/// Returns once a query of this database waits for a lock.
+async fn until_one_waits(pool: &sqlx::PgPool) {
+    for _ in 0..200 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("no query waited for a lock");
+}
+
+/// An organization goes while one of its members does: both locks are taken
+/// in the same order, and no account is left that nobody can sign in to.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_organization_is_deleted_while_a_member_leaves() {
+    let Some((pool, db)) = isolated_pool("delete_org").await else {
+        return;
+    };
+    let store = PgOrganizationStore::new(pool.clone());
+    let org = store.create_organization("Acme").await.unwrap().org_id;
+    let (user, staying) = (Uuid::now_v7(), Uuid::now_v7());
+    for user in [user, staying] {
+        store.upsert_user(user, None, None).await.unwrap();
+        let joined = store.add_member(org, user, Role::Member, MemberStatus::Active);
+        joined.await.unwrap();
+    }
+
+    // What a removal does first, and then the rest of it.
+    let mut leaving = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM hekatekey_users WHERE user_id = $1 FOR UPDATE")
+        .bind(user)
+        .execute(&mut *leaving)
+        .await
+        .unwrap();
+    let deleting = tokio::spawn({
+        let store = PgOrganizationStore::new(pool.clone());
+        async move { store.delete_organization(org).await }
+    });
+    until_one_waits(&pool).await;
+    for statement in [
+        "DELETE FROM hekatekey_memberships WHERE user_id = $1",
+        "DELETE FROM hekatekey_users WHERE user_id = $1",
+    ] {
+        let done = sqlx::query(statement).bind(user).execute(&mut *leaving);
+        assert_eq!(done.await.unwrap().rows_affected(), 1);
+    }
+    leaving.commit().await.unwrap();
+    deleting.await.unwrap().unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM hekatekey_users")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    pool.close().await;
+    db.cleanup().await;
+}
+
+/// A code counts for the seed it was computed from, not for the one that
+/// took its place meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_is_only_accepted_for_the_seed_it_was_checked_against() {
+    let Some((pool, db)) = isolated_pool("mfa_race").await else {
+        return;
+    };
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let org = orgs.create_organization("Acme").await.unwrap().org_id;
+    let user = Uuid::now_v7();
+    let email = Some("ada@example.com");
+    orgs.upsert_user(user, email, None).await.unwrap();
+    let store = std::sync::Arc::new(PgMfaStore::new(pool.clone()));
+    store.install_seed_key(&[7; 32]);
+    let code = |seed: &str| generate_current_totp_code(seed, chrono::Utc::now()).unwrap();
+    // Holds the row with another seed in it, until it commits.
+    let replacing = || async {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("UPDATE hekatekey_mfa SET secret_base32 = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx
+    };
+
+    let enrollment = store.enroll_totp(org, user).await.unwrap();
+    let tx = replacing().await;
+    let confirming = tokio::spawn({
+        let (store, code) = (store.clone(), code(&enrollment.secret_base32));
+        async move { store.confirm_totp_enrollment(user, &code).await }
+    });
+    until_one_waits(&pool).await;
+    tx.commit().await.unwrap();
+    assert!(confirming.await.unwrap().unwrap_err().is_not_found());
+    assert!(!store.is_totp_enabled(user).await.unwrap());
+
+    let enrollment = store.enroll_totp(org, user).await.unwrap();
+    sqlx::query("UPDATE hekatekey_mfa SET confirmed_at = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let tx = replacing().await;
+    let verifying = tokio::spawn({
+        let (store, code) = (store.clone(), code(&enrollment.secret_base32));
+        async move { store.verify_totp_code(user, &code).await }
+    });
+    until_one_waits(&pool).await;
+    tx.commit().await.unwrap();
+    assert!(!verifying.await.unwrap().unwrap());
+
+    // The seed in place is read as it is, and sealed once a code of it is
+    // accepted.
+    let stored = || async {
+        sqlx::query_scalar::<_, String>("SELECT secret_base32 FROM hekatekey_mfa")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let seed = stored().await;
+    assert!(!store.verify_totp_code(user, "000").await.unwrap_or(false));
+    assert_eq!(stored().await, seed);
+    assert!(store.verify_totp_code(user, &code(&seed)).await.unwrap());
+    assert!(!stored().await.contains(&seed));
+    let next = chrono::Utc::now() + chrono::Duration::seconds(30);
+    let next = generate_current_totp_code(&seed, next).unwrap();
+    assert!(store.verify_totp_code(user, &next).await.unwrap());
     pool.close().await;
     db.cleanup().await;
 }

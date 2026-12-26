@@ -8,7 +8,7 @@ use hekatekey_server::testing;
 
 use serde_json::{json, Value};
 use testing::oauth::*;
-use testing::{isolated_pool, spawn, App};
+use testing::{database, spawn, App};
 
 const ISSUER: &str = "https://issuer.example.test";
 const MCP: &str = "https://mcp.example.test/mcp";
@@ -23,12 +23,12 @@ struct World {
 }
 
 async fn setup(label: &str, patch: Value) -> Option<World> {
-    let (pool, db) = isolated_pool(label).await?;
+    let db = database(label).await?;
     let mut settings = json!({ "issuer": ISSUER, "tokens": { "resources": [MCP, DOCS] } });
     for (k, v) in patch.as_object().unwrap() {
         settings[k] = v.clone();
     }
-    let app = spawn(&pool, settings).await;
+    let app = spawn(&db, settings).await;
     let (owner, _) = signup(&app, "owner@example.com", "Acme").await;
     let (client_id, key) = create_api_key(&app, &owner, json!(["reports:read"])).await;
     Some(World {
