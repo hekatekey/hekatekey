@@ -1000,7 +1000,7 @@ async fn an_agent_asks_its_sponsor_to_approve_a_payment() {
 // req: oidc-ciba-9-a
 #[tokio::test]
 async fn the_sender_only_calls_https_public_endpoints() {
-    use hekatekey_server::oauth::ciba::ClientNotificationSender;
+    use hekatekey_server::oauth::ciba::{ClientNotificationSender, NotificationSendError};
     let sender = SafeNotificationSender::new();
     let timeout = std::time::Duration::from_secs(2);
     for endpoint in [
@@ -1011,10 +1011,10 @@ async fn the_sender_only_calls_https_public_endpoints() {
         "not a url",
     ] {
         assert!(
-            sender
-                .send(endpoint, "t", &json!({}), timeout)
-                .await
-                .is_err(),
+            matches!(
+                sender.send(endpoint, "t", &json!({}), timeout).await,
+                Err(NotificationSendError::Permanent(_))
+            ),
             "{endpoint}"
         );
     }

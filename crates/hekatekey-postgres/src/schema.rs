@@ -894,6 +894,38 @@ CREATE TABLE IF NOT EXISTS hekatekey_scim_group_external_ids (
 -- refresh must then be made over mutual TLS with that certificate.
 ALTER TABLE hekatekey_refresh_families
     ADD COLUMN IF NOT EXISTS tls_x5t_s256 TEXT;
+
+-- ── Pruner indexes for lifecycle tables ─────────────────────────────────
+CREATE INDEX IF NOT EXISTS hekatekey_password_resets_expires_at_idx
+    ON hekatekey_password_resets (expires_at);
+
+CREATE INDEX IF NOT EXISTS hekatekey_invitations_expires_at_idx
+    ON hekatekey_invitations (expires_at);
+
+CREATE INDEX IF NOT EXISTS hekatekey_invitations_revoked_at_idx
+    ON hekatekey_invitations (revoked_at)
+    WHERE revoked_at IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS hekatekey_invitations_accepted_at_idx
+    ON hekatekey_invitations (accepted_at)
+    WHERE accepted_at IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS hekatekey_refresh_families_absolute_expires_at_idx
+    ON hekatekey_refresh_families (absolute_expires_at);
+
+CREATE INDEX IF NOT EXISTS hekatekey_refresh_families_revoked_at_idx
+    ON hekatekey_refresh_families (revoked_at)
+    WHERE revoked_at IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS hekatekey_refresh_families_created_at_idx
+    ON hekatekey_refresh_families (created_at);
+
+CREATE INDEX IF NOT EXISTS hekatekey_sessions_expires_at_idx
+    ON hekatekey_sessions (expires_at);
+
+CREATE INDEX IF NOT EXISTS hekatekey_sessions_revoked_at_idx
+    ON hekatekey_sessions (revoked_at)
+    WHERE revoked_at IS NOT NULL;
 "#;
 
 /// The schema version `hekatekey init` records. Bump when a migration needs

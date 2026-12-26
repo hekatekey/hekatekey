@@ -1,6 +1,7 @@
 use super::*;
 use chrono::DateTime;
 use hekatekey_identity::backchannel::BackchannelDelivery;
+use hekatekey_identity::cimd::CimdError;
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use tracing::Instrument;
 
@@ -14,6 +15,9 @@ const CIBA_MAX_DELIVERY_ATTEMPTS: u32 = 8;
 const CIBA_BASE_BACKOFF_SECS: i64 = 2;
 /// Maximum exponential backoff delay (seconds) between retries.
 const CIBA_MAX_BACKOFF_SECS: i64 = 60;
+/// Upper bound of `ciba.notification.timeoutMs` (30s in `grant_settings`),
+/// ensuring leases always cover the maximum allowed notification timeout.
+const CIBA_MAX_NOTIFICATION_TIMEOUT_SECS: i64 = 30;
 /// Extra safety margin (seconds) added to the HTTP timeout for worker leases.
 const CIBA_LEASE_MARGIN_SECS: i64 = 30;
 
@@ -221,13 +225,7 @@ enum DeliveryClassification {
     Permanent(String),
 }
 
-fn is_permanent_send_error(err: &str) -> bool {
-    err.contains("does not parse")
-        || err.contains("not https")
-        || err.contains("special-use address")
-}
-
-fn classify_send_result(result: Result<u16, String>) -> DeliveryClassification {
+fn classify_send_result(result: Result<u16, NotificationSendError>) -> DeliveryClassification {
     match result {
         Ok(status) if (200..300).contains(&status) => DeliveryClassification::Delivered,
         Ok(status) if status == 408 || status == 429 || status >= 500 => {
@@ -236,8 +234,8 @@ fn classify_send_result(result: Result<u16, String>) -> DeliveryClassification {
         Ok(status) => {
             DeliveryClassification::Permanent(format!("client refused with HTTP {status}"))
         }
-        Err(err) if is_permanent_send_error(&err) => DeliveryClassification::Permanent(err),
-        Err(err) => DeliveryClassification::Retry(err),
+        Err(NotificationSendError::Permanent(err)) => DeliveryClassification::Permanent(err),
+        Err(NotificationSendError::Transient(err)) => DeliveryClassification::Retry(err),
     }
 }
 
@@ -249,27 +247,30 @@ fn backoff_delay(attempt: u32) -> Duration {
     Duration::seconds(secs)
 }
 
-async fn delivery_lease(state: &HekatekeyState, org_id: Option<Uuid>) -> Duration {
-    let timeout = match org_id {
-        Some(org_id) => state
-            .org_settings(org_id)
-            .await
-            .map(|s| s.grants.ciba_notification_timeout)
-            .unwrap_or(StdDuration::from_secs(10)),
-        None => state
-            .global_settings()
-            .await
-            .map(|s| s.grants.ciba_notification_timeout)
-            .unwrap_or(StdDuration::from_secs(10)),
-    };
-    Duration::from_std(timeout).unwrap_or(Duration::seconds(10))
-        + Duration::seconds(CIBA_LEASE_MARGIN_SECS)
+fn can_retry(attempt: u32, now: DateTime<Utc>, expires_at: DateTime<Utc>) -> bool {
+    attempt < CIBA_MAX_DELIVERY_ATTEMPTS && now + backoff_delay(attempt) < expires_at
 }
 
-/// Wake the delivery worker and attempt one immediate leased delivery for
-/// `request` so callbacks are not delayed until the next tick. Because the
-/// immediate attempt claims the same durable lease as the background worker,
-/// concurrent passes never deliver twice.
+async fn delivery_lease(state: &HekatekeyState) -> Duration {
+    // `ciba.notification.timeoutMs` is global-only (capped at 30 s in settings);
+    // flooring at the schema ceiling guarantees the lease never expires mid-send.
+    let timeout = state
+        .global_settings()
+        .await
+        .map(|s| s.grants.ciba_notification_timeout)
+        .unwrap_or(StdDuration::from_secs(
+            CIBA_MAX_NOTIFICATION_TIMEOUT_SECS as u64,
+        ));
+    let bounded = Duration::from_std(timeout)
+        .unwrap_or(Duration::seconds(CIBA_MAX_NOTIFICATION_TIMEOUT_SECS))
+        .max(Duration::seconds(CIBA_MAX_NOTIFICATION_TIMEOUT_SECS));
+    bounded + Duration::seconds(CIBA_LEASE_MARGIN_SECS)
+}
+
+/// Attempt one immediate leased delivery for `request` carrying the caller's
+/// `client_ctx` (IP and user agent for audit events) without waking the
+/// background worker into racing for the same lease. If the immediate claim
+/// itself hits a store error, the worker is woken to pick it up.
 pub(super) fn deliver_now(
     state: &HekatekeyState,
     request: &BackchannelRequest,
@@ -278,17 +279,15 @@ pub(super) fn deliver_now(
     if !request.delivery_mode.notifies() {
         return;
     }
-    state.provider.notifiers.wake.notify_one();
     let state = state.clone();
     let approval_id = request.approval_id;
-    let org_id = request.org_id;
     let callback_span = tracing::info_span!(
         "ciba.deliver_callback",
         %approval_id,
     );
     tokio::spawn(
         async move {
-            let lease = delivery_lease(&state, Some(org_id)).await;
+            let lease = delivery_lease(&state).await;
             match state
                 .provider
                 .backchannel
@@ -312,6 +311,7 @@ pub(super) fn deliver_now(
                         error = %e,
                         "CIBA immediate delivery claim failed; worker will retry"
                     );
+                    state.provider.notifiers.wake.notify_one();
                 }
             }
         }
@@ -409,21 +409,21 @@ async fn record_retry_or_fail(
     now: DateTime<Utc>,
     reason: &str,
 ) -> Result<DeliveryOutcome, hekatekey_core::Error> {
-    let next_at = now + backoff_delay(attempt);
-    if attempt >= CIBA_MAX_DELIVERY_ATTEMPTS || next_at >= request.expires_at {
-        state
-            .provider
-            .backchannel
-            .fail_delivery(&request.auth_req_id_hash, attempt, reason)
-            .await?;
-        Ok(DeliveryOutcome::Failed)
-    } else {
+    if can_retry(attempt, now, request.expires_at) {
+        let next_at = now + backoff_delay(attempt);
         state
             .provider
             .backchannel
             .retry_delivery(&request.auth_req_id_hash, attempt, next_at, reason)
             .await?;
         Ok(DeliveryOutcome::Retried)
+    } else {
+        state
+            .provider
+            .backchannel
+            .fail_delivery(&request.auth_req_id_hash, attempt, reason)
+            .await?;
+        Ok(DeliveryOutcome::Failed)
     }
 }
 
@@ -468,6 +468,19 @@ async fn deliver_one(
         return Ok(DeliveryOutcome::Failed);
     };
     let Some(secrets) = open_callback(state, request) else {
+        if state.is_sealed() {
+            state
+                .provider
+                .backchannel
+                .retry_delivery(
+                    &request.auth_req_id_hash,
+                    item.attempts,
+                    now + Duration::seconds(5),
+                    "server is sealed",
+                )
+                .await?;
+            return Ok(DeliveryOutcome::Retried);
+        }
         state
             .provider
             .backchannel
@@ -479,24 +492,39 @@ async fn deliver_one(
             .await?;
         return Ok(DeliveryOutcome::Failed);
     };
-    let Ok(client) = crate::clients::lookup_client(state, &request.client_id, None).await else {
-        state
-            .provider
-            .backchannel
-            .fail_delivery(
-                &request.auth_req_id_hash,
+    let client = match crate::clients::lookup_client(state, &request.client_id, None).await {
+        Ok(client) => client,
+        Err(crate::clients::ClientLookupError::Unknown)
+        | Err(crate::clients::ClientLookupError::MetadataDocument(
+            CimdError::InvalidUrl(_) | CimdError::InvalidDocument(_) | CimdError::HostNotAllowed,
+        )) => {
+            state
+                .provider
+                .backchannel
+                .fail_delivery(
+                    &request.auth_req_id_hash,
+                    item.attempts + 1,
+                    "client no longer exists",
+                )
+                .await?;
+            return Ok(DeliveryOutcome::Failed);
+        }
+        Err(e) => {
+            return record_retry_or_fail(
+                state,
+                request,
                 item.attempts + 1,
-                "client no longer exists",
+                now,
+                &format!("client lookup failed: {e}"),
             )
-            .await?;
-        return Ok(DeliveryOutcome::Failed);
+            .await;
+        }
     };
     let Ok(settings) = state.org_settings(request.org_id).await else {
-        let next_attempt = item.attempts + 1;
         return record_retry_or_fail(
             state,
             request,
-            next_attempt,
+            item.attempts + 1,
             now,
             "organization settings unavailable",
         )
@@ -508,18 +536,39 @@ async fn deliver_one(
     let mut should_consume = false;
     let body = match (request.delivery_mode, request.status) {
         (DeliveryMode::Push, BackchannelStatus::Approved) => {
-            let user_ok = member_in_good_standing(state, request.org_id, request.user_id)
-                .await
-                .ok()
-                .flatten()
-                .is_some();
+            let user_ok =
+                match member_in_good_standing(state, request.org_id, request.user_id).await {
+                    Ok(standing) => standing.is_some(),
+                    Err(e) => {
+                        return record_retry_or_fail(
+                            state,
+                            request,
+                            item.attempts + 1,
+                            now,
+                            &format!("member standing check failed: {}", e.message()),
+                        )
+                        .await;
+                    }
+                };
             let agent_ok = match request.agent_id {
                 Some(agent_id) => {
-                    crate::auth::token_routes::live_agent(state, request.org_id, agent_id)
+                    match crate::auth::token_routes::live_agent(state, request.org_id, agent_id)
                         .await
-                        .ok()
-                        .flatten()
-                        .is_some_and(|a| a.may_act_for_user(request.user_id, true))
+                    {
+                        Ok(agent) => {
+                            agent.is_some_and(|a| a.may_act_for_user(request.user_id, true))
+                        }
+                        Err(e) => {
+                            return record_retry_or_fail(
+                                state,
+                                request,
+                                item.attempts + 1,
+                                now,
+                                &format!("agent standing check failed: {}", e.message()),
+                            )
+                            .await;
+                        }
+                    }
                 }
                 None => true,
             };
@@ -545,6 +594,48 @@ async fn deliver_one(
                         minted = Some(payload);
                         should_consume = true;
                         body
+                    }
+                    Err(e) if e.status.is_server_error() => {
+                        if state.is_sealed() {
+                            state
+                                .provider
+                                .backchannel
+                                .retry_delivery(
+                                    &request.auth_req_id_hash,
+                                    item.attempts,
+                                    now + Duration::seconds(5),
+                                    "server is sealed",
+                                )
+                                .await?;
+                            return Ok(DeliveryOutcome::Retried);
+                        }
+                        let next_attempt = item.attempts + 1;
+                        if can_retry(next_attempt, now, request.expires_at) {
+                            tracing::warn!(
+                                approval_id = %request.approval_id,
+                                attempt = next_attempt,
+                                error = %e.description,
+                                "transient error minting push tokens; scheduling retry"
+                            );
+                            return record_retry_or_fail(
+                                state,
+                                request,
+                                next_attempt,
+                                now,
+                                &e.description,
+                            )
+                            .await;
+                        }
+                        tracing::warn!(
+                            approval_id = %request.approval_id,
+                            error = %e.description,
+                            "pushing tokens failed after exhausting retries"
+                        );
+                        json!({
+                            "error": "transaction_failed",
+                            "error_description": "the tokens could not be issued",
+                            "auth_req_id": secrets.auth_req_id,
+                        })
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -638,7 +729,7 @@ pub async fn run_once(state: &HekatekeyState) -> Result<CibaDeliveryReport, heka
     if state.is_sealed() {
         return Ok(report);
     }
-    let lease = delivery_lease(state, None).await;
+    let lease = delivery_lease(state).await;
     let background_ctx = ClientContext {
         ip: None,
         user_agent: None,
@@ -903,19 +994,25 @@ mod delivery_tests {
             DeliveryClassification::Permanent(_)
         ));
         assert!(matches!(
-            classify_send_result(Err("timed out".into())),
+            classify_send_result(Err(NotificationSendError::Transient("timed out".into()))),
             DeliveryClassification::Retry(_)
         ));
         assert!(matches!(
-            classify_send_result(Err("could not connect".into())),
+            classify_send_result(Err(NotificationSendError::Transient(
+                "could not connect".into()
+            ))),
             DeliveryClassification::Retry(_)
         ));
         assert!(matches!(
-            classify_send_result(Err("the endpoint is not https".into())),
+            classify_send_result(Err(NotificationSendError::Permanent(
+                "the endpoint is not https".into()
+            ))),
             DeliveryClassification::Permanent(_)
         ));
         assert!(matches!(
-            classify_send_result(Err("the endpoint is a special-use address".into())),
+            classify_send_result(Err(NotificationSendError::Permanent(
+                "the endpoint is a special-use address".into()
+            ))),
             DeliveryClassification::Permanent(_)
         ));
     }

@@ -605,3 +605,129 @@ async fn pruner_cleans_sessions_refresh_families_resets_and_invitations_safely()
     pool.close().await;
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn pruner_works_on_single_connection_pool_and_does_not_rollback_prior_tables_on_error() {
+    let Some((pool, db)) = isolated_pool("prune_isolation").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+
+    let now = Utc::now();
+    let orgs = PgOrganizationStore::new(pool.clone());
+    let org = orgs.create_organization("Isolation Org").await.unwrap();
+    let user = orgs
+        .upsert_user(Uuid::now_v7(), "isolation@example.com", None)
+        .await
+        .unwrap();
+
+    // 1. A 1-connection pool must complete without deadlocking on the lock.
+    sqlx::query(
+        "INSERT INTO hekatekey_rate_limits (bucket_key, window_start, hits, expires_at) \
+         VALUES ('single-conn-expired', $1, 1, $2)",
+    )
+    .bind(now)
+    .bind(now - Duration::minutes(5))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let single_pool = hekatekey_postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(db.admin_opts.clone().database(&db.db_name))
+        .await
+        .unwrap();
+    let single_report = PgPruner::new(single_pool.clone())
+        .prune_expired(now)
+        .await
+        .expect("single-connection prune succeeds");
+    assert_eq!(single_report.total_deleted, 1);
+    assert_eq!(count(&pool, "hekatekey_rate_limits").await, 0);
+    single_pool.close().await;
+
+    // 2. An error on a later table (hekatekey_sessions) must NOT roll back
+    //    earlier tables already pruned in autocommit.
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION fail_session_delete() RETURNS trigger AS $$ \
+         BEGIN RAISE EXCEPTION 'simulated session delete error'; END; \
+         $$ LANGUAGE plpgsql",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_session_delete_trg \
+         BEFORE DELETE ON hekatekey_sessions \
+         FOR EACH ROW EXECUTE FUNCTION fail_session_delete()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO hekatekey_rate_limits (bucket_key, window_start, hits, expires_at) \
+         VALUES ('before-err', $1, 1, $2)",
+    )
+    .bind(now)
+    .bind(now - Duration::minutes(5))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_password_resets \
+         (reset_id, user_id, token_hash, created_at, expires_at, used_at) \
+         VALUES ($1, $2, 'reset-before-err', $3, $4, $4)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(user.user_id)
+    .bind(now - Duration::days(3))
+    .bind(now - Duration::days(3) + Duration::hours(1))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hekatekey_sessions \
+         (session_id, user_id, org_id, created_at, expires_at) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(user.user_id)
+    .bind(org.org_id)
+    .bind(now - Duration::days(20))
+    .bind(now - Duration::days(10))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let pruner = PgPruner::new(pool.clone());
+    let err = pruner
+        .prune_expired(now)
+        .await
+        .expect_err("trigger failure propagates");
+    assert!(err.to_string().contains("hekatekey_sessions"), "{err}");
+    assert_eq!(
+        count(&pool, "hekatekey_rate_limits").await,
+        0,
+        "prior table deletes stay committed"
+    );
+    assert_eq!(
+        count(&pool, "hekatekey_password_resets").await,
+        0,
+        "prior lifecycle table deletes stay committed"
+    );
+    assert_eq!(count(&pool, "hekatekey_sessions").await, 1);
+
+    // Dropping the trigger allows the next pass to finish cleanly (lock was released).
+    sqlx::query("DROP TRIGGER fail_session_delete_trg ON hekatekey_sessions")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let recovered = pruner
+        .prune_expired(now)
+        .await
+        .expect("subsequent pass acquires lock and succeeds");
+    assert_eq!(recovered.total_deleted, 1);
+    assert_eq!(count(&pool, "hekatekey_sessions").await, 0);
+
+    pool.close().await;
+    db.cleanup().await;
+}
