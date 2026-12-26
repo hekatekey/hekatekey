@@ -6,6 +6,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, SubsecRound, Utc};
 use hekatekey_identity::broker::{
     FederatedIdentityStore, IdentityProviderStore, NewIdentityProvider, ProviderPreset,
+    ProviderSettings,
 };
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::saml::keys::{generate_saml_signing_key, NewSamlSigningKey};
@@ -815,6 +816,7 @@ pub async fn an_alias_is_one_providers(stores: &SamlStores) {
         enabled: true,
         jit_provisioning: false,
         link_by_verified_email: false,
+        settings: ProviderSettings::default(),
     };
     saml.create_provider(&provider(acme, "corp")).await.unwrap();
     identity_providers.create(oidc(acme, "op")).await.unwrap();

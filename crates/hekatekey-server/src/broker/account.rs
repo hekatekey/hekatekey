@@ -8,10 +8,12 @@ use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{
     resolve_broker_identity, AccountResolution, AccountResolutionPolicy, BrokerError,
-    ExistingUserMatch, FederatedIdentityStore, VerifiedUpstreamIdentity,
+    ExistingUserMatch, FederatedIdentityLink, FederatedIdentityStore, VerifiedUpstreamIdentity,
 };
 use hekatekey_identity::role::{MemberStatus, Role};
-use serde_json::json;
+use hekatekey_identity::scim::precis::user_name_key;
+use hekatekey_identity::scim::store::{AccountEmail, ScimStoreError, UserWrite};
+use serde_json::{json, Map};
 use uuid::Uuid;
 
 use crate::auth::login_hardening::{self, ClientContext};
@@ -19,6 +21,10 @@ use crate::auth::sign_in_name;
 use crate::oauth::interaction::{self, Authenticated, Interaction};
 use crate::ui::required_action::RequiredAction;
 use crate::{internal_error, ApiError, HekatekeyState};
+
+/// The provisioning domain of what providers write: they use no
+/// `externalId`, and disturb nobody else's.
+const DOMAIN: &str = "broker";
 
 /// The provider that vouches for an identity.
 #[derive(Clone, Copy)]
@@ -42,6 +48,7 @@ pub(crate) enum Protocol {
 /// The account signed in to, and how it was found (for the audit log).
 pub(crate) struct Resolved {
     pub user_id: Uuid,
+    pub link_id: Uuid,
     pub how: &'static str,
     pub provisioned: bool,
 }
@@ -83,11 +90,10 @@ impl Voucher<'_> {
         &self,
         state: &HekatekeyState,
         subject: &str,
-    ) -> Result<Option<Uuid>, ApiError> {
+    ) -> Result<Option<FederatedIdentityLink>, ApiError> {
         self.links(state)
             .find_by_subject(self.provider_id, subject)
             .await
-            .map(|link| link.map(|l| l.account_id))
             .map_err(|e| internal_error("looking up a federated identity", e))
     }
 
@@ -97,11 +103,10 @@ impl Voucher<'_> {
         user_id: Uuid,
         subject: &str,
         email: Option<&str>,
-    ) -> Result<Uuid, ApiError> {
+    ) -> Result<FederatedIdentityLink, ApiError> {
         self.links(state)
             .link(user_id, self.org_id, self.provider_id, subject, email)
             .await
-            .map(|link| link.account_id)
             .map_err(|e| internal_error("linking a federated identity", e))
     }
 
@@ -159,6 +164,52 @@ async fn is_active_member(state: &HekatekeyState, org_id: Uuid, user_id: Uuid) -
         .is_ok_and(|membership| membership.status == MemberStatus::Active)
 }
 
+/// Create a member known by `username`, or, when that is missing or
+/// somebody's, by the provider and the subject.
+async fn create_named(
+    state: &HekatekeyState,
+    voucher: &Voucher<'_>,
+    username: Option<String>,
+    display_name: Option<String>,
+    subject: &str,
+) -> Result<Uuid, Refusal> {
+    let unique = format!("{}.{subject}", voucher.alias);
+    let mut document = Map::new();
+    if let Some(name) = &display_name {
+        document.insert("displayName".into(), json!(name));
+    }
+    for user_name in username.into_iter().chain([unique]) {
+        let user_name = user_name.trim().to_string();
+        let Some(user_name_key) = user_name_key(&user_name) else {
+            continue;
+        };
+        let write = UserWrite {
+            user_name,
+            user_name_key,
+            document: document.clone(),
+            domain: DOMAIN.into(),
+            external_id: None,
+            role: None,
+            active: None,
+            password_hash: None,
+            keep_passwords: 0,
+            account_email: AccountEmail::Set(None),
+            account_display_name: display_name.clone(),
+        };
+        let created = state.storage.scim.create_user(voucher.org_id, &write).await;
+        match created {
+            Ok(created) => return Ok(created.user_id),
+            Err(ScimStoreError::Uniqueness(_)) => {}
+            Err(e) => return Err(internal_error("provisioning a user", e).into()),
+        }
+    }
+    Err(refuse(
+        "user_name_taken",
+        StatusCode::CONFLICT,
+        "another member has this user name",
+    ))
+}
+
 /// Find the account of `identity`, or link or create one as the provider's
 /// policy allows, and check that it may sign in.
 pub(crate) async fn resolve(
@@ -173,7 +224,8 @@ pub(crate) async fn resolve(
         Some(email) if linked.is_none() => account_with_email(state, org_id, email).await?,
         _ => None,
     };
-    let resolution = resolve_broker_identity(linked, same_email, identity, voucher.policy)
+    let account = linked.as_ref().map(|link| link.account_id);
+    let resolution = resolve_broker_identity(account, same_email, identity, voucher.policy)
         .map_err(|e| {
             let status = match e {
                 BrokerError::MissingEmail => StatusCode::BAD_REQUEST,
@@ -181,25 +233,19 @@ pub(crate) async fn resolve(
             };
             refuse("account_resolution_refused", status, e.to_string())
         })?;
-    let resolved = match resolution {
-        AccountResolution::ExistingLinked { user_id } => Resolved {
-            user_id,
-            how: "existing_link",
-            provisioned: false,
-        },
+    use AuditEventType::{BrokerIdentityLinked, BrokerUserProvisioned};
+    let (link, how, event) = match resolution {
+        AccountResolution::ExistingLinked { user_id } => {
+            let link = linked.filter(|link| link.account_id == user_id);
+            let link = link.ok_or_else(|| internal_error("resolving an account", "no link"))?;
+            (link, "existing_link", None)
+        }
         AccountResolution::LinkExistingUser { user_id } => {
             crate::auth::admin_routes::refuse_disabled_account(state, user_id).await?;
-            let user_id = voucher
+            let link = voucher
                 .link(state, user_id, &identity.subject, identity.email.as_deref())
                 .await?;
-            voucher
-                .record(state, ctx, AuditEventType::BrokerIdentityLinked, user_id)
-                .await;
-            Resolved {
-                user_id,
-                how: "linked_by_verified_email",
-                provisioned: false,
-            }
+            (link, "linked_by_verified_email", Some(BrokerIdentityLinked))
         }
         AccountResolution::ProvisionNewUser {
             email,
@@ -225,19 +271,37 @@ pub(crate) async fn resolve(
                 .add_member(org_id, user_id, Role::Member, MemberStatus::Active)
                 .await
                 .map_err(|e| internal_error("adding a provisioned user", e))?;
-            let user_id = voucher
+            let link = voucher
                 .link(state, user_id, &identity.subject, Some(&email))
                 .await?;
-            voucher
-                .record(state, ctx, AuditEventType::BrokerUserProvisioned, user_id)
-                .await;
-            Resolved {
-                user_id,
-                how: "jit_provisioned",
-                provisioned: true,
+            (link, "jit_provisioned", Some(BrokerUserProvisioned))
+        }
+        AccountResolution::ProvisionNamedUser {
+            username,
+            display_name,
+        } => {
+            let subject = &identity.subject;
+            let user_id = create_named(state, voucher, username, display_name, subject).await?;
+            let link = voucher.link(state, user_id, subject, None).await?;
+            if link.account_id == user_id {
+                (link, "jit_provisioned", Some(BrokerUserProvisioned))
+            } else {
+                // Another sign-in of the same person was first.
+                let deleted = state.storage.scim.delete_user(org_id, user_id).await;
+                deleted.map_err(|e| internal_error("deleting a duplicate user", e))?;
+                (link, "existing_link", None)
             }
         }
     };
+    let resolved = Resolved {
+        user_id: link.account_id,
+        link_id: link.id,
+        how,
+        provisioned: event == Some(BrokerUserProvisioned),
+    };
+    if let Some(event) = event {
+        voucher.record(state, ctx, event, resolved.user_id).await;
+    }
     if !is_active_member(state, org_id, resolved.user_id).await
         || crate::auth::admin_routes::access_blocked(state, Some(resolved.user_id), org_id).await?
     {

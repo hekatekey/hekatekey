@@ -21,6 +21,21 @@
 //! - **Verified-email linking only**: an unverified upstream email is NEVER
 //!   auto-linked to an existing local account (prevents account takeover).
 
+mod client_auth;
+pub mod microsoft;
+mod preset;
+mod profile;
+mod settings;
+mod token;
+
+pub use client_auth::{
+    apple_client_secret, assertion_claims, secret_assertion, ClientAuthMethod, ClientCredentials,
+};
+pub use preset::{Endpoints, ProviderPreset};
+pub use profile::{identity_from_profile, profile_request, ProfileRequest};
+pub use settings::{claim, AssertionAlgorithm, ClaimFilter, ClaimNames, ProviderSettings};
+pub use token::{parse_token_response, refresh_due, refreshed_token, token_to_keep};
+
 use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -59,129 +74,6 @@ pub const MAX_CLIENT_ID_LEN: usize = 256;
 /// organizations fails authentication.
 pub fn broker_secret_label(org_id: Uuid, provider_id: Uuid) -> String {
     format!("broker-idp:{org_id}:{provider_id}")
-}
-
-// ── presets ──────────────────────────────────────────────────────────────
-
-/// Built-in upstream provider preset.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProviderPreset {
-    Google,
-    Github,
-    Microsoft,
-    Apple,
-    GenericOidc,
-}
-
-/// Default endpoints and scopes for a [`ProviderPreset`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PresetDefaults {
-    pub display_name: &'static str,
-    pub issuer_url: Option<&'static str>,
-    pub authorization_endpoint: Option<&'static str>,
-    pub token_endpoint: Option<&'static str>,
-    pub jwks_uri: Option<&'static str>,
-    pub userinfo_endpoint: Option<&'static str>,
-    pub default_scopes: &'static [&'static str],
-    /// Whether this preset authenticates via OIDC ID tokens (`true`) or OAuth 2.0
-    /// access token + UserInfo endpoint (`false`, e.g. GitHub OAuth Apps).
-    pub uses_oidc_id_token: bool,
-}
-
-impl ProviderPreset {
-    pub const ALL: [ProviderPreset; 5] = [
-        ProviderPreset::Google,
-        ProviderPreset::Github,
-        ProviderPreset::Microsoft,
-        ProviderPreset::Apple,
-        ProviderPreset::GenericOidc,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ProviderPreset::Google => "google",
-            ProviderPreset::Github => "github",
-            ProviderPreset::Microsoft => "microsoft",
-            ProviderPreset::Apple => "apple",
-            ProviderPreset::GenericOidc => "generic_oidc",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "google" => Some(ProviderPreset::Google),
-            "github" => Some(ProviderPreset::Github),
-            "microsoft" | "entra" | "azure" => Some(ProviderPreset::Microsoft),
-            "apple" => Some(ProviderPreset::Apple),
-            "generic_oidc" | "oidc" | "keycloak-oidc" => Some(ProviderPreset::GenericOidc),
-            _ => None,
-        }
-    }
-
-    /// Standard endpoints and scopes for this preset.
-    pub fn defaults(self) -> PresetDefaults {
-        match self {
-            ProviderPreset::Google => PresetDefaults {
-                display_name: "Google",
-                issuer_url: Some("https://accounts.google.com"),
-                authorization_endpoint: Some("https://accounts.google.com/o/oauth2/v2/auth"),
-                token_endpoint: Some("https://oauth2.googleapis.com/token"),
-                jwks_uri: Some("https://www.googleapis.com/oauth2/v3/certs"),
-                userinfo_endpoint: Some("https://openidconnect.googleapis.com/v1/userinfo"),
-                default_scopes: &["openid", "email", "profile"],
-                uses_oidc_id_token: true,
-            },
-            ProviderPreset::Github => PresetDefaults {
-                display_name: "GitHub",
-                issuer_url: Some("https://github.com"),
-                authorization_endpoint: Some("https://github.com/login/oauth/authorize"),
-                token_endpoint: Some("https://github.com/login/oauth/access_token"),
-                jwks_uri: None,
-                userinfo_endpoint: Some("https://api.github.com/user"),
-                default_scopes: &["read:user", "user:email"],
-                uses_oidc_id_token: false,
-            },
-            ProviderPreset::Microsoft => PresetDefaults {
-                display_name: "Microsoft",
-                issuer_url: Some("https://login.microsoftonline.com/common/v2.0"),
-                authorization_endpoint: Some(
-                    "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
-                ),
-                token_endpoint: Some("https://login.microsoftonline.com/common/oauth2/v2.0/token"),
-                jwks_uri: Some("https://login.microsoftonline.com/common/discovery/v2.0/keys"),
-                userinfo_endpoint: Some("https://graph.microsoft.com/oidc/userinfo"),
-                default_scopes: &["openid", "email", "profile"],
-                uses_oidc_id_token: true,
-            },
-            ProviderPreset::Apple => PresetDefaults {
-                display_name: "Apple",
-                issuer_url: Some("https://appleid.apple.com"),
-                authorization_endpoint: Some("https://appleid.apple.com/auth/authorize"),
-                token_endpoint: Some("https://appleid.apple.com/auth/token"),
-                jwks_uri: Some("https://appleid.apple.com/auth/keys"),
-                userinfo_endpoint: None,
-                default_scopes: &["openid", "email", "name"],
-                uses_oidc_id_token: true,
-            },
-            ProviderPreset::GenericOidc => PresetDefaults {
-                display_name: "OpenID Connect",
-                issuer_url: None,
-                authorization_endpoint: None,
-                token_endpoint: None,
-                jwks_uri: None,
-                userinfo_endpoint: None,
-                default_scopes: &["openid", "email", "profile"],
-                uses_oidc_id_token: true,
-            },
-        }
-    }
-}
-
-impl std::fmt::Display for ProviderPreset {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
 }
 
 // ── OIDC Discovery document ──────────────────────────────────────────────
@@ -271,8 +163,28 @@ pub struct IdentityProvider {
     pub enabled: bool,
     pub jit_provisioning: bool,
     pub link_by_verified_email: bool,
+    pub settings: ProviderSettings,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl IdentityProvider {
+    /// Whether the browser brings the answer in a cross-site `POST`: Apple
+    /// refuses to send an email or a name otherwise.
+    pub fn answers_by_post(&self) -> bool {
+        self.provider_preset == ProviderPreset::Apple
+            && self.scopes.iter().any(|s| s == "email" || s == "name")
+    }
+
+    /// Whether a subject still is the same person after `update`. If not, the
+    /// links are somebody else's: user 5 of one site is not user 5 of another.
+    pub fn keeps_subjects(&self, update: &UpdateIdentityProvider) -> bool {
+        let preset = self.provider_preset;
+        preset == update.provider_preset
+            // Microsoft's `sub` does not depend on the tenants allowed.
+            && (preset == ProviderPreset::Microsoft || self.issuer_url == update.issuer_url)
+            && self.settings.claims.subject == update.settings.claims.subject
+    }
 }
 
 /// Parameters for creating a new [`IdentityProvider`].
@@ -294,6 +206,7 @@ pub struct NewIdentityProvider {
     pub enabled: bool,
     pub jit_provisioning: bool,
     pub link_by_verified_email: bool,
+    pub settings: ProviderSettings,
 }
 
 /// Parameters for replacing an existing [`IdentityProvider`].
@@ -312,6 +225,28 @@ pub struct UpdateIdentityProvider {
     pub enabled: bool,
     pub jit_provisioning: bool,
     pub link_by_verified_email: bool,
+    pub settings: ProviderSettings,
+}
+
+impl From<NewIdentityProvider> for UpdateIdentityProvider {
+    fn from(new: NewIdentityProvider) -> Self {
+        UpdateIdentityProvider {
+            display_name: new.display_name,
+            provider_preset: new.provider_preset,
+            issuer_url: new.issuer_url,
+            authorization_endpoint: new.authorization_endpoint,
+            token_endpoint: new.token_endpoint,
+            jwks_uri: new.jwks_uri,
+            userinfo_endpoint: new.userinfo_endpoint,
+            client_id: new.client_id,
+            encrypted_client_secret: new.encrypted_client_secret,
+            scopes: new.scopes,
+            enabled: new.enabled,
+            jit_provisioning: new.jit_provisioning,
+            link_by_verified_email: new.link_by_verified_email,
+            settings: new.settings,
+        }
+    }
 }
 
 /// Single-use CSRF + PKCE + nonce authorization state stored while a browser is
@@ -383,6 +318,10 @@ pub enum BrokerError {
     InvalidClaims(String),
     #[error("upstream ID token nonce mismatch")]
     NonceMismatch,
+    #[error("the upstream provider does not say who the user is: {0}")]
+    InvalidProfile(String),
+    #[error("this account is not one the identity provider's settings allow")]
+    Restricted,
     #[error("cannot link existing account because upstream email is not verified")]
     UnverifiedEmailLinkRefused,
     #[error("account linking by verified email is disabled for this identity provider")]
@@ -409,11 +348,13 @@ impl From<BrokerError> for Error {
             | BrokerError::InvalidIdToken(_)
             | BrokerError::InvalidClaims(_)
             | BrokerError::NonceMismatch
+            | BrokerError::InvalidProfile(_)
             | BrokerError::MissingEmail => Error::bad_request(e.to_string()),
             BrokerError::UnverifiedEmailLinkRefused
             | BrokerError::AutoLinkDisabled
             | BrokerError::NotAMember
             | BrokerError::OperatorAccount
+            | BrokerError::Restricted
             | BrokerError::JitProvisioningDisabled => Error::forbidden(e.to_string()),
         }
     }
@@ -508,6 +449,7 @@ pub struct ProviderConfigValidation<'a> {
     pub userinfo_endpoint: Option<&'a str>,
     pub client_id: &'a str,
     pub scopes: &'a [String],
+    pub settings: &'a ProviderSettings,
 }
 
 /// Validate provider fields and normalize alias / display name / scopes.
@@ -534,7 +476,7 @@ pub fn validate_provider_fields(cfg: &ProviderConfigValidation<'_>) -> Result<()
         Some(uri) => {
             validate_https_url("jwks_uri", uri)?;
         }
-        None if cfg.preset.defaults().uses_oidc_id_token => {
+        None if cfg.preset.signs_id_tokens() => {
             return Err(BrokerError::InvalidConfig {
                 field: "jwks_uri",
                 reason: "is required for OIDC identity providers".into(),
@@ -542,12 +484,21 @@ pub fn validate_provider_fields(cfg: &ProviderConfigValidation<'_>) -> Result<()
         }
         None => {}
     }
-    if let Some(uri) = cfg
+    match cfg
         .userinfo_endpoint
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        validate_https_url("userinfo_endpoint", uri)?;
+        Some(uri) => {
+            validate_https_url("userinfo_endpoint", uri)?;
+        }
+        None if !cfg.preset.signs_id_tokens() => {
+            return Err(BrokerError::InvalidConfig {
+                field: "userinfo_endpoint",
+                reason: "is required for identity providers without ID tokens".into(),
+            });
+        }
+        None => {}
     }
     for scope in cfg.scopes {
         let s = scope.trim();
@@ -558,7 +509,7 @@ pub fn validate_provider_fields(cfg: &ProviderConfigValidation<'_>) -> Result<()
             });
         }
     }
-    Ok(())
+    cfg.settings.validate(cfg.preset)
 }
 
 // ── PKCE / state / nonce generation ──────────────────────────────────────
@@ -613,8 +564,8 @@ impl GeneratedBrokerAuth {
 }
 
 /// Build the upstream authorization redirect URL carrying `response_type=code`,
-/// `client_id`, `redirect_uri`, `scope`, `state`, PKCE `S256`, and `nonce`
-/// (for OIDC providers).
+/// `client_id`, `redirect_uri`, `scope`, `state`, PKCE `S256` (where the
+/// provider has it), and `nonce` (for OIDC providers).
 pub fn build_authorization_url(
     provider: &IdentityProvider,
     redirect_uri: &str,
@@ -622,8 +573,10 @@ pub fn build_authorization_url(
     login_hint: Option<&str>,
 ) -> Result<String, BrokerError> {
     let mut url = validate_https_url("authorization_endpoint", &provider.authorization_endpoint)?;
-    let scope_str = if provider.scopes.is_empty() {
-        provider.provider_preset.defaults().default_scopes.join(" ")
+    let preset = provider.provider_preset;
+    let settings = &provider.settings;
+    let scope = if provider.scopes.is_empty() {
+        preset.default_scopes().join(" ")
     } else {
         provider.scopes.join(" ")
     };
@@ -632,12 +585,27 @@ pub fn build_authorization_url(
         pairs.append_pair("response_type", "code");
         pairs.append_pair("client_id", &provider.client_id);
         pairs.append_pair("redirect_uri", redirect_uri);
-        pairs.append_pair("scope", &scope_str);
+        if !scope.is_empty() {
+            pairs.append_pair("scope", &scope);
+        }
         pairs.append_pair("state", &auth.state);
-        pairs.append_pair("code_challenge", &auth.code_challenge);
-        pairs.append_pair("code_challenge_method", PKCE_METHOD_S256);
-        if provider.jwks_uri.is_some() || provider.provider_preset.defaults().uses_oidc_id_token {
+        if preset.uses_pkce() {
+            pairs.append_pair("code_challenge", &auth.code_challenge);
+            pairs.append_pair("code_challenge_method", PKCE_METHOD_S256);
+        }
+        if preset.signs_id_tokens() {
             pairs.append_pair("nonce", &auth.nonce);
+        }
+        if provider.answers_by_post() {
+            pairs.append_pair("response_mode", "form_post");
+        }
+        // Only shows the right accounts first: the ID token decides.
+        if let Some(domains) = &settings.hosted_domain {
+            let one = if domains.contains(',') { "*" } else { domains };
+            pairs.append_pair("hd", one);
+        }
+        if settings.offline_access {
+            pairs.append_pair("access_type", "offline");
         }
         if let Some(hint) = login_hint.map(str::trim).filter(|s| !s.is_empty()) {
             pairs.append_pair("login_hint", hint);
@@ -673,6 +641,9 @@ pub struct VerifiedUpstreamIdentity {
     pub email: Option<String>,
     pub email_verified: bool,
     pub display_name: Option<String>,
+    /// The user name there, which nothing keeps from being another person's
+    /// here.
+    pub username: Option<String>,
     pub raw_claims: Map<String, Value>,
 }
 
@@ -709,25 +680,36 @@ fn extract_display_name(claims: &Map<String, Value>) -> Option<String> {
     }
 }
 
+/// What an ID token must say.
+#[derive(Clone, Copy, Debug)]
+pub struct IdTokenRules<'a> {
+    pub preset: ProviderPreset,
+    pub settings: &'a ProviderSettings,
+    pub issuer: &'a str,
+    pub client_id: &'a str,
+    pub nonce: &'a str,
+    pub now: DateTime<Utc>,
+}
+
 /// Verify an upstream OIDC ID token against `jwks` using `aws-lc-rs` via
 /// [`crate::jose`]:
 ///
 /// 1. Asymmetric signature only (`JwsAlgorithm::ASYMMETRIC` — `none` and HMAC
 ///    are refused).
-/// 2. `iss` matches `expected_issuer`.
-/// 3. `aud` contains `expected_client_id`, and if `aud` has multiple entries,
-///    `azp` (when present) equals `expected_client_id` (OIDC Core §3.1.3.7).
+/// 2. `iss` is the provider's (for Microsoft, see [`microsoft`]).
+/// 3. `aud` contains the client id, and if `aud` has multiple entries,
+///    `azp` (when present) equals it (OIDC Core §3.1.3.7).
 /// 4. `exp` (required), `nbf`, `iat` pass [`check_times`] with leeway.
-/// 5. `nonce` is present and matches `expected_nonce` in constant time.
+/// 5. `nonce` matches in constant time; it is required, except of a provider
+///    that sends none ([`ProviderPreset::requires_nonce`]).
 /// 6. `sub` is present and non-empty.
+/// 7. `hd` is one of the hosted domains, when the settings have any.
 pub fn verify_upstream_id_token(
     raw_id_token: &str,
     jwks: &JwkSet,
-    expected_issuer: &str,
-    expected_client_id: &str,
-    expected_nonce: &str,
-    now: DateTime<Utc>,
+    rules: &IdTokenRules<'_>,
 ) -> Result<VerifiedUpstreamIdentity, BrokerError> {
+    let expected_client_id = rules.client_id;
     let jws =
         CompactJws::parse(raw_id_token).map_err(|e| BrokerError::InvalidIdToken(e.to_string()))?;
     jws.verify(VerificationKeys::Public(jwks), &JwsAlgorithm::ASYMMETRIC)
@@ -738,6 +720,10 @@ pub fn verify_upstream_id_token(
 
     let iss =
         string_claim(&claims, "iss").map_err(|e| BrokerError::InvalidClaims(e.to_string()))?;
+    let expected_issuer = match rules.preset {
+        ProviderPreset::Microsoft => microsoft::expected_issuer(rules.issuer, &claims)?,
+        _ => rules.issuer.to_string(),
+    };
     if iss != expected_issuer {
         return Err(BrokerError::InvalidClaims(format!(
             "issuer mismatch: expected {expected_issuer:?}, got {iss:?}"
@@ -763,7 +749,7 @@ pub fn verify_upstream_id_token(
     check_times(
         &claims,
         &TimeRules {
-            now,
+            now: rules.now,
             leeway_seconds: ID_TOKEN_LEEWAY_SECONDS,
             require_exp: true,
             max_lifetime_seconds: None,
@@ -771,9 +757,14 @@ pub fn verify_upstream_id_token(
     )
     .map_err(|e| BrokerError::InvalidClaims(claim_error_message(e)))?;
 
-    let nonce = string_claim(&claims, "nonce").map_err(|_| BrokerError::NonceMismatch)?;
-    if !constant_time_eq(nonce.as_bytes(), expected_nonce.as_bytes()) {
-        return Err(BrokerError::NonceMismatch);
+    if claims.contains_key("nonce") || rules.preset.requires_nonce() {
+        let nonce = string_claim(&claims, "nonce").map_err(|_| BrokerError::NonceMismatch)?;
+        if !constant_time_eq(nonce.as_bytes(), rules.nonce.as_bytes()) {
+            return Err(BrokerError::NonceMismatch);
+        }
+    }
+    if let Some(domains) = &rules.settings.hosted_domain {
+        check_hosted_domain(domains, claims.get("hd").and_then(Value::as_str))?;
     }
 
     let subject = string_claim(&claims, "sub")
@@ -784,16 +775,42 @@ pub fn verify_upstream_id_token(
         .and_then(Value::as_str)
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
-    let email_verified = parse_email_verified(claims.get("email_verified"));
+    let email_verified = email_is_verified(rules.preset, &claims);
     let display_name = extract_display_name(&claims);
+    let username = claims
+        .get("preferred_username")
+        .and_then(Value::as_str)
+        .map(str::to_string);
 
     Ok(VerifiedUpstreamIdentity {
         subject,
         email,
         email_verified,
         display_name,
+        username,
         raw_claims: claims,
     })
+}
+
+/// Whether the provider says, in the ID token or UserInfo answer `claims`,
+/// that the account's email is verified.
+pub fn email_is_verified(preset: ProviderPreset, claims: &Map<String, Value>) -> bool {
+    match preset {
+        ProviderPreset::Microsoft => microsoft::email_verified(claims),
+        _ => parse_email_verified(claims.get("email_verified")),
+    }
+}
+
+/// `hd`: the Google Workspace domain of the account, absent for a personal
+/// one. `*` is any domain, not any account.
+fn check_hosted_domain(allowed: &str, hd: Option<&str>) -> Result<(), BrokerError> {
+    let hd = hd.filter(|hd| !hd.is_empty());
+    let fine = |allowed: &str| match hd {
+        Some(hd) => allowed == "*" || allowed.eq_ignore_ascii_case(hd),
+        None => false,
+    };
+    let allowed = allowed.split(',').any(|domain| fine(domain.trim()));
+    allowed.then_some(()).ok_or(BrokerError::Restricted)
 }
 
 fn jws_error_message(e: JwsError) -> String {
@@ -821,6 +838,9 @@ pub struct ExistingUserMatch {
 pub struct AccountResolutionPolicy {
     pub jit_provisioning: bool,
     pub link_by_verified_email: bool,
+    /// Whether a new user may have no email
+    /// ([`ProviderPreset::may_lack_email`]).
+    pub without_email: bool,
 }
 
 /// Outcome of the pure account-resolution decision matrix.
@@ -835,6 +855,13 @@ pub enum AccountResolution {
     /// upstream subject.
     ProvisionNewUser {
         email: String,
+        display_name: Option<String>,
+    },
+    /// As above, for a provider that has no emails: the member is known by a
+    /// user name.
+    ProvisionNamedUser {
+        /// The name there, if it can be one here.
+        username: Option<String>,
         display_name: Option<String>,
     },
 }
@@ -857,7 +884,8 @@ pub enum AccountResolution {
 /// 3. Else (no existing link and no local user with that email):
 ///    - Refuse if `!policy.jit_provisioning`
 ///      ([`BrokerError::JitProvisioningDisabled`]).
-///    - Refuse if `identity.email` is missing ([`BrokerError::MissingEmail`]).
+///    - Without an `identity.email`, provision a user known by a name if
+///      `policy.without_email`, else refuse ([`BrokerError::MissingEmail`]).
 ///    - Otherwise JIT-provision a new user in the organization.
 pub fn resolve_broker_identity(
     existing_link: Option<Uuid>,
@@ -888,15 +916,18 @@ pub fn resolve_broker_identity(
     if !policy.jit_provisioning {
         return Err(BrokerError::JitProvisioningDisabled);
     }
-    let email = identity
-        .email
-        .clone()
-        .filter(|e| !e.is_empty())
-        .ok_or(BrokerError::MissingEmail)?;
-    Ok(AccountResolution::ProvisionNewUser {
-        email,
-        display_name: identity.display_name.clone(),
-    })
+    match identity.email.clone().filter(|e| !e.is_empty()) {
+        Some(email) => Ok(AccountResolution::ProvisionNewUser {
+            email,
+            display_name: identity.display_name.clone(),
+        }),
+        None if policy.without_email => Ok(AccountResolution::ProvisionNamedUser {
+            // A name in the form of an email would be read as one.
+            username: identity.username.clone().filter(|n| !n.contains('@')),
+            display_name: identity.display_name.clone(),
+        }),
+        None => Err(BrokerError::MissingEmail),
+    }
 }
 
 // ── storage port traits ──────────────────────────────────────────────────
@@ -905,7 +936,7 @@ pub fn resolve_broker_identity(
 #[async_trait]
 pub trait IdentityProviderStore: Send + Sync {
     /// Fails with a 400 when the organization has a provider with the alias,
-    /// of any protocol.
+    /// of any protocol, or another default provider, as [`Self::update`] does.
     async fn create(&self, provider: NewIdentityProvider) -> Result<IdentityProvider, Error>;
 
     async fn get_by_id(&self, id: Uuid) -> Result<Option<IdentityProvider>, Error>;
@@ -920,6 +951,8 @@ pub trait IdentityProviderStore: Send + Sync {
 
     async fn list_enabled(&self, org_id: Uuid) -> Result<Vec<IdentityProvider>, Error>;
 
+    /// Drops the links to accounts that no longer mean the same person
+    /// ([`IdentityProvider::keeps_subjects`]).
     async fn update(
         &self,
         org_id: Uuid,
@@ -979,6 +1012,51 @@ pub trait FederatedIdentityStore: Send + Sync {
     ) -> Result<bool, Error>;
 }
 
+/// The answer of a provider's token endpoint, kept for an application to
+/// use, sealed ([`broker_token_label`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredBrokerToken {
+    pub link_id: Uuid,
+    /// Changes with every write.
+    pub revision: Uuid,
+    pub sealed: SealedPrivateKey,
+}
+
+/// Envelope-encryption AAD label binding a stored token to its link.
+pub fn broker_token_label(org_id: Uuid, link_id: Uuid) -> String {
+    format!("broker-token:{org_id}:{link_id}")
+}
+
+/// Storage for the tokens of [`ProviderSettings::store_tokens`], one per link
+/// between an account and an OpenID Connect or OAuth 2.0 provider, gone with
+/// it.
+#[async_trait]
+pub trait BrokerTokenStore: Send + Sync {
+    /// Keep `sealed` for `link_id`, in place of what was kept. `false` when
+    /// there is no such link.
+    async fn put(&self, link_id: Uuid, sealed: &SealedPrivateKey) -> Result<bool, Error>;
+
+    /// What is kept for `account_id` at `provider_id`: the newest, when the
+    /// account has more links than one there.
+    async fn get(
+        &self,
+        org_id: Uuid,
+        account_id: Uuid,
+        provider_id: Uuid,
+    ) -> Result<Option<StoredBrokerToken>, Error>;
+
+    /// As [`Self::put`], only if what is kept still is `revision`.
+    async fn replace(
+        &self,
+        link_id: Uuid,
+        revision: Uuid,
+        sealed: &SealedPrivateKey,
+    ) -> Result<bool, Error>;
+
+    /// Forget every token of `provider_id`. Returns how many there were.
+    async fn forget(&self, org_id: Uuid, provider_id: Uuid) -> Result<u64, Error>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,64 +1064,156 @@ mod tests {
     use serde_json::json;
 
     fn sample_provider(preset: ProviderPreset) -> IdentityProvider {
-        let d = preset.defaults();
+        let settings = ProviderSettings::default();
+        let known = preset.endpoints(&settings);
+        let at = |url: Option<String>, path: &str| {
+            url.unwrap_or_else(|| format!("https://idp.example.com{path}"))
+        };
         let now = Utc::now();
         IdentityProvider {
             id: Uuid::now_v7(),
             org_id: Uuid::now_v7(),
             alias: preset.as_str().to_string(),
-            display_name: d.display_name.to_string(),
+            display_name: preset.display_name().to_string(),
             provider_preset: preset,
-            issuer_url: d
-                .issuer_url
-                .unwrap_or("https://idp.example.com")
-                .to_string(),
-            authorization_endpoint: d
-                .authorization_endpoint
-                .unwrap_or("https://idp.example.com/authorize")
-                .to_string(),
-            token_endpoint: d
-                .token_endpoint
-                .unwrap_or("https://idp.example.com/token")
-                .to_string(),
-            jwks_uri: d.jwks_uri.map(str::to_string).or_else(|| {
-                (preset == ProviderPreset::GenericOidc)
-                    .then(|| "https://idp.example.com/jwks".to_string())
-            }),
-            userinfo_endpoint: d.userinfo_endpoint.map(str::to_string),
+            issuer_url: at(known.issuer, ""),
+            authorization_endpoint: at(known.authorization, "/authorize"),
+            token_endpoint: at(known.token, "/token"),
+            jwks_uri: preset.signs_id_tokens().then(|| at(known.jwks, "/jwks")),
+            userinfo_endpoint: Some(at(known.userinfo, "/userinfo")),
             client_id: "broker-client-123".to_string(),
             encrypted_client_secret: None,
-            scopes: d.default_scopes.iter().map(|s| s.to_string()).collect(),
+            scopes: preset
+                .default_scopes()
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             enabled: true,
             jit_provisioning: true,
             link_by_verified_email: true,
+            settings,
             created_at: now,
             updated_at: now,
         }
     }
 
+    fn check(
+        token: &str,
+        jwks: &JwkSet,
+        issuer: &str,
+        client_id: &str,
+        nonce: &str,
+        now: DateTime<Utc>,
+    ) -> Result<VerifiedUpstreamIdentity, BrokerError> {
+        let rules = IdTokenRules {
+            preset: ProviderPreset::GenericOidc,
+            settings: &ProviderSettings::default(),
+            issuer,
+            client_id,
+            nonce,
+            now,
+        };
+        verify_upstream_id_token(token, jwks, &rules)
+    }
+
     #[test]
-    fn presets_round_trip_and_provide_expected_defaults() {
-        for preset in ProviderPreset::ALL {
-            assert_eq!(ProviderPreset::parse(preset.as_str()), Some(preset));
-            let d = preset.defaults();
-            assert!(!d.display_name.is_empty());
-            assert!(!d.default_scopes.is_empty());
+    fn a_nonce_may_be_missing_but_never_wrong_and_a_restriction_holds() {
+        let key = JwsSigningKey::generate_ec(JwsAlgorithm::Es256).unwrap();
+        let jwks = json!({ "keys": [key.public_jwk("k").unwrap()] });
+        let jwks = parse_public_jwk_set(&jwks).unwrap();
+        let now = Utc::now();
+        let verify = |preset, settings: Value, more: Value| {
+            let mut claims = json!({
+                "iss": "https://idp.test", "sub": "s", "aud": "c",
+                "exp": now.timestamp() + 60,
+            });
+            for (name, value) in more.as_object().unwrap() {
+                claims[name] = value.clone();
+            }
+            let token = key.sign(&json!({ "kid": "k" }), &claims).unwrap();
+            let settings = serde_json::from_value(settings).unwrap();
+            let rules = IdTokenRules {
+                preset,
+                settings: &settings,
+                issuer: "https://idp.test",
+                client_id: "c",
+                nonce: "n",
+                now,
+            };
+            verify_upstream_id_token(&token, &jwks, &rules).map(|_| ())
+        };
+        use ProviderPreset as P;
+        assert_eq!(verify(P::Linkedin, json!({}), json!({})), Ok(()));
+        assert_eq!(
+            verify(P::Linkedin, json!({}), json!({"nonce": "x"})),
+            Err(BrokerError::NonceMismatch)
+        );
+        assert_eq!(
+            verify(P::GenericOidc, json!({}), json!({})),
+            Err(BrokerError::NonceMismatch)
+        );
+        let only = json!({"hostedDomain": "a.com"});
+        assert_eq!(
+            verify(
+                P::Google,
+                only.clone(),
+                json!({"nonce": "n", "email": "x@a.com"})
+            ),
+            Err(BrokerError::Restricted)
+        );
+        assert_eq!(
+            verify(P::Google, only, json!({"nonce": "n", "hd": "a.com"})),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_request_has_only_what_the_provider_knows() {
+        let now = Utc::now();
+        let auth = GeneratedBrokerAuth::generate(now, Duration::seconds(600));
+        let ask = |provider: &IdentityProvider| {
+            let url = build_authorization_url(provider, "https://id.test/cb", &auth, None).unwrap();
+            let pairs = url::Url::parse(&url).unwrap();
+            pairs
+                .query_pairs()
+                .into_owned()
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let apple = ask(&sample_provider(ProviderPreset::Apple));
+        assert_eq!(apple["response_mode"], "form_post");
+        assert_eq!(apple["nonce"], auth.nonce);
+        assert!(!apple.contains_key("code_challenge"));
+        let mut google = sample_provider(ProviderPreset::Google);
+        google.settings.hosted_domain = Some("a.com,b.com".into());
+        google.settings.offline_access = true;
+        let google = ask(&google);
+        assert_eq!(
+            (google["hd"].as_str(), google["access_type"].as_str()),
+            ("*", "offline")
+        );
+        assert!(!google.contains_key("response_mode"));
+        let overflow = ask(&sample_provider(ProviderPreset::StackOverflow));
+        assert!(!overflow.contains_key("scope") && !overflow.contains_key("nonce"));
+        assert!(ask(&sample_provider(ProviderPreset::X)).contains_key("code_challenge"));
+    }
+
+    #[test]
+    fn a_hosted_domain_is_the_accounts_not_the_emails() {
+        for (allowed, hd, fine) in [
+            ("a.com", Some("A.com"), true),
+            ("a.com, b.com", Some("b.com"), true),
+            ("a.com", Some("evil-a.com"), false),
+            ("a.com", None, false),
+            ("*", Some("any.org"), true),
+            ("*", None, false),
+            ("*", Some(""), false),
+        ] {
+            assert_eq!(
+                check_hosted_domain(allowed, hd).is_ok(),
+                fine,
+                "{allowed} {hd:?}"
+            );
         }
-        assert_eq!(
-            ProviderPreset::Google.defaults().issuer_url,
-            Some("https://accounts.google.com")
-        );
-        assert_eq!(
-            ProviderPreset::Apple.defaults().jwks_uri,
-            Some("https://appleid.apple.com/auth/keys")
-        );
-        assert!(!ProviderPreset::Github.defaults().uses_oidc_id_token);
-        assert_eq!(
-            ProviderPreset::parse("oidc"),
-            Some(ProviderPreset::GenericOidc)
-        );
-        assert_eq!(ProviderPreset::parse("unknown"), None);
     }
 
     #[test]
@@ -1101,7 +1271,7 @@ mod tests {
             "email_verified": true,
             "name": "Ada Lovelace",
         }));
-        let verified = verify_upstream_id_token(
+        let verified = check(
             &valid_token,
             &jwks,
             "https://idp.example.com",
@@ -1117,7 +1287,7 @@ mod tests {
 
         // Nonce mismatch rejected.
         assert_eq!(
-            verify_upstream_id_token(
+            check(
                 &valid_token,
                 &jwks,
                 "https://idp.example.com",
@@ -1130,7 +1300,7 @@ mod tests {
 
         // Issuer mismatch rejected.
         assert!(matches!(
-            verify_upstream_id_token(
+            check(
                 &valid_token,
                 &jwks,
                 "https://other.example.com",
@@ -1143,7 +1313,7 @@ mod tests {
 
         // Audience mismatch rejected.
         assert!(matches!(
-            verify_upstream_id_token(
+            check(
                 &valid_token,
                 &jwks,
                 "https://idp.example.com",
@@ -1164,7 +1334,7 @@ mod tests {
             "nonce": "nonce-xyz",
         }));
         assert!(matches!(
-            verify_upstream_id_token(
+            check(
                 &expired,
                 &jwks,
                 "https://idp.example.com",
@@ -1190,7 +1360,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            verify_upstream_id_token(
+            check(
                 &forged,
                 &jwks,
                 "https://idp.example.com",
@@ -1212,6 +1382,7 @@ mod tests {
             email: Some("ada@example.com".into()),
             email_verified: true,
             display_name: Some("Ada".into()),
+            username: Some("ada".into()),
             raw_claims: Map::new(),
         };
         let unverified_id = VerifiedUpstreamIdentity {
@@ -1222,10 +1393,12 @@ mod tests {
         let all_on = AccountResolutionPolicy {
             jit_provisioning: true,
             link_by_verified_email: true,
+            without_email: false,
         };
         let all_off = AccountResolutionPolicy {
             jit_provisioning: false,
             link_by_verified_email: false,
+            without_email: false,
         };
 
         // 1. Existing federated link wins regardless of JIT / email policy.
@@ -1264,6 +1437,7 @@ mod tests {
                 AccountResolutionPolicy {
                     jit_provisioning: true,
                     link_by_verified_email: false,
+                    without_email: false,
                 }
             ),
             Err(BrokerError::AutoLinkDisabled)
@@ -1332,6 +1506,24 @@ mod tests {
             resolve_broker_identity(None, None, &no_email, all_on),
             Err(BrokerError::MissingEmail)
         );
+
+        // 8. Unless the provider is known not to have one.
+        let nameless = |username: Option<&str>| {
+            let identity = VerifiedUpstreamIdentity {
+                username: username.map(str::to_string),
+                ..no_email.clone()
+            };
+            let policy = AccountResolutionPolicy {
+                without_email: true,
+                ..all_on
+            };
+            match resolve_broker_identity(None, None, &identity, policy) {
+                Ok(AccountResolution::ProvisionNamedUser { username, .. }) => username,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(nameless(Some("ada")).as_deref(), Some("ada"));
+        assert_eq!(nameless(Some("ada@example.com")), None);
     }
 
     #[test]
@@ -1404,7 +1596,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            verify_upstream_id_token(
+            check(
                 &bad_azp,
                 &jwks,
                 "https://appleid.apple.com",
@@ -1431,7 +1623,7 @@ mod tests {
                 }),
             )
             .unwrap();
-        let verified = verify_upstream_id_token(
+        let verified = check(
             &good_azp,
             &jwks,
             "https://appleid.apple.com",

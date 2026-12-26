@@ -10,8 +10,8 @@
 //! HekateKey's [`hekatekey_identity::broker::IdentityProviderStore`]. Secrets
 //! are envelope-encrypted under the sealed root key and masked as `"**********"`
 //! on read (preserving the existing encrypted secret when `"**********"` or
-//! absent is sent back on `PUT`, unless the token endpoint or the client id
-//! changes, matching Keycloak's behavior).
+//! absent is sent back on `PUT`, unless the token endpoint, the client id or the
+//! client authentication changes, matching Keycloak's behavior).
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -19,73 +19,173 @@ use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{
-    IdentityProvider, NewIdentityProvider, ProviderPreset, UpdateIdentityProvider,
+    ClaimFilter, ClientAuthMethod, IdentityProvider, NewIdentityProvider, ProviderPreset,
+    ProviderSettings,
 };
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::{created, db, object, Admin, KcError, KcResult};
 use crate::auth::login_hardening::{self, ClientContext};
-use crate::broker::{prepare_provider, PreparedProvider, ProviderInput};
+use crate::broker::{prepare_provider, ProviderInput};
 use crate::HekatekeyState;
 
 /// What Keycloak shows in place of a stored secret.
 pub(super) const MASKED_SECRET: &str = "**********";
 
-fn keycloak_provider_id(preset: ProviderPreset) -> &'static str {
-    match preset {
-        ProviderPreset::Google => "google",
-        ProviderPreset::Github => "github",
-        ProviderPreset::Microsoft => "microsoft",
-        ProviderPreset::Apple => "apple",
-        ProviderPreset::GenericOidc => "oidc",
+/// The settings that are a text in Keycloak's `config`, by its names.
+fn config_texts(settings: &mut ProviderSettings) -> [(&'static str, &mut Option<String>); 16] {
+    let claims = &mut settings.claims;
+    [
+        (
+            "clientAssertionSigningAlg",
+            &mut settings.client_assertion_alg,
+        ),
+        (
+            "clientAssertionAudience",
+            &mut settings.client_assertion_audience,
+        ),
+        ("teamId", &mut settings.team_id),
+        ("keyId", &mut settings.key_id),
+        ("tenantId", &mut settings.tenant_id),
+        ("hostedDomain", &mut settings.hosted_domain),
+        ("userIDClaim", &mut claims.subject),
+        ("userNameClaim", &mut claims.username),
+        ("fullNameClaim", &mut claims.name),
+        ("givenNameClaim", &mut claims.given_name),
+        ("familyNameClaim", &mut claims.family_name),
+        ("emailClaim", &mut claims.email),
+        ("baseUrl", &mut settings.base_url),
+        ("apiUrl", &mut settings.api_url),
+        ("key", &mut settings.request_key),
+        ("fetchedFields", &mut settings.profile_fields),
+    ]
+}
+
+/// The settings that are on or off in Keycloak's `config`.
+fn config_switches(settings: &mut ProviderSettings) -> [(&'static str, &mut bool); 2] {
+    [
+        ("offlineAccess", &mut settings.offline_access),
+        ("sandbox", &mut settings.sandbox),
+    ]
+}
+
+/// The settings outside `config`.
+fn switches(settings: &mut ProviderSettings) -> [(&'static str, &mut bool); 4] {
+    [
+        ("storeToken", &mut settings.store_tokens),
+        ("addReadTokenRoleOnCreate", &mut settings.grant_read_token),
+        ("authenticateByDefault", &mut settings.default_provider),
+        ("hideOnLogin", &mut settings.hide_on_login),
+    ]
+}
+
+/// What Keycloak would do and this server does not: refused, not ignored.
+const UNSUPPORTED: [&str; 3] = ["userIp", "jwtX509HeadersEnabled", "doNotStoreUsers"];
+
+/// The settings in `body`, over what `settings` has already.
+fn read_settings(
+    body: &Map<String, Value>,
+    config: &Map<String, Value>,
+    mut settings: ProviderSettings,
+) -> KcResult<ProviderSettings> {
+    let text = |key: &str| config.get(key).and_then(Value::as_str);
+    for key in UNSUPPORTED {
+        if cfg_bool(config, key) == Some(true) || body.get(key) == Some(&Value::Bool(true)) {
+            return Err(KcError::bad_request(format!("`{key}` is not supported")));
+        }
     }
+    for (key, value) in config_texts(&mut settings) {
+        if let Some(given) = text(key) {
+            *value = Some(given.to_string());
+        }
+    }
+    for (key, value) in config_switches(&mut settings) {
+        *value = cfg_bool(config, key).unwrap_or(*value);
+    }
+    for (key, value) in switches(&mut settings) {
+        let given = body.get(key).and_then(Value::as_bool);
+        *value = given.unwrap_or(*value);
+    }
+    if let Some(method) = text("clientAuthMethod").filter(|m| !m.is_empty()) {
+        let known = ClientAuthMethod::parse(method);
+        settings.client_auth = Some(known.ok_or_else(|| {
+            KcError::bad_request(format!("unsupported clientAuthMethod {method:?}"))
+        })?);
+    }
+    match cfg_bool(config, "filteredByClaim") {
+        Some(true) => {
+            settings.claim_filter = Some(ClaimFilter {
+                name: text("claimFilterName").unwrap_or_default().to_string(),
+                value: text("claimFilterValue").unwrap_or_default().to_string(),
+            })
+        }
+        Some(false) => settings.claim_filter = None,
+        None => {}
+    }
+    Ok(settings)
 }
 
 fn representation(p: &IdentityProvider) -> Value {
     let mut config = Map::new();
-    config.insert("issuer".into(), json!(p.issuer_url));
-    config.insert("authorizationUrl".into(), json!(p.authorization_endpoint));
-    config.insert("tokenUrl".into(), json!(p.token_endpoint));
+    let mut set = |key: &str, value: &str| {
+        config.insert(key.into(), json!(value));
+    };
+    let on_off = |on: bool| if on { "true" } else { "false" };
+    set("issuer", &p.issuer_url);
+    set("authorizationUrl", &p.authorization_endpoint);
+    set("tokenUrl", &p.token_endpoint);
     if let Some(jwks) = &p.jwks_uri {
-        config.insert("jwksUrl".into(), json!(jwks));
-        config.insert("useJwksUrl".into(), json!("true"));
+        set("jwksUrl", jwks);
+        set("useJwksUrl", "true");
     }
     if let Some(userinfo) = &p.userinfo_endpoint {
-        config.insert("userInfoUrl".into(), json!(userinfo));
+        set("userInfoUrl", userinfo);
     }
-    config.insert("clientId".into(), json!(p.client_id));
+    set("clientId", &p.client_id);
     if p.encrypted_client_secret.is_some() {
-        config.insert("clientSecret".into(), json!(MASKED_SECRET));
+        set("clientSecret", MASKED_SECRET);
     }
-    config.insert("defaultScope".into(), json!(p.scopes.join(" ")));
-    config.insert(
-        "jitProvisioning".into(),
-        json!(if p.jit_provisioning { "true" } else { "false" }),
-    );
-    config.insert(
-        "linkByVerifiedEmail".into(),
-        json!(if p.link_by_verified_email {
-            "true"
-        } else {
-            "false"
-        }),
-    );
+    set("defaultScope", &p.scopes.join(" "));
+    set("jitProvisioning", on_off(p.jit_provisioning));
+    set("linkByVerifiedEmail", on_off(p.link_by_verified_email));
 
-    json!({
+    let mut settings = p.settings.clone();
+    set(
+        "clientAuthMethod",
+        settings.client_auth(p.provider_preset).as_str(),
+    );
+    for (key, value) in config_texts(&mut settings) {
+        if let Some(value) = value {
+            set(key, value);
+        }
+    }
+    for (key, value) in config_switches(&mut settings) {
+        if *value {
+            set(key, on_off(true));
+        }
+    }
+    if let Some(filter) = &settings.claim_filter {
+        set("filteredByClaim", on_off(true));
+        set("claimFilterName", &filter.name);
+        set("claimFilterValue", &filter.value);
+    }
+
+    let mut representation = json!({
         "alias": p.alias,
         "displayName": p.display_name,
         "internalId": p.id.to_string(),
-        "providerId": keycloak_provider_id(p.provider_preset),
+        "providerId": p.provider_preset.keycloak_id(),
         "enabled": p.enabled,
         "trustEmail": p.link_by_verified_email,
-        "storeToken": false,
-        "addReadTokenRoleOnCreate": false,
-        "authenticateByDefault": false,
         "linkOnly": !p.jit_provisioning,
         "firstBrokerLoginFlowAlias": "first broker login",
         "config": Value::Object(config),
-    })
+    });
+    for (key, value) in switches(&mut settings) {
+        representation[key] = json!(*value);
+    }
+    representation
 }
 
 fn cfg_str(config: &Map<String, Value>, key: &str) -> Option<String> {
@@ -126,7 +226,7 @@ fn parse_kc_input(
     let provider_id_raw = body
         .get("providerId")
         .and_then(Value::as_str)
-        .or_else(|| existing.map(|p| keycloak_provider_id(p.provider_preset)))
+        .or_else(|| existing.map(|p| p.provider_preset.keycloak_id()))
         .unwrap_or("oidc");
     let preset = ProviderPreset::parse(provider_id_raw).ok_or_else(|| {
         KcError::bad_request(format!("unsupported providerId {provider_id_raw:?}"))
@@ -176,6 +276,8 @@ fn parse_kc_input(
         .unwrap_or(false);
 
     let discover = cfg_bool(&config, "discover").unwrap_or(false);
+    let settings = existing.map(|p| p.settings.clone()).unwrap_or_default();
+    let settings = read_settings(body, &config, settings)?;
 
     Ok(ProviderInput {
         alias,
@@ -195,6 +297,7 @@ fn parse_kc_input(
         enabled,
         jit_provisioning,
         link_by_verified_email,
+        settings,
         discover,
     })
 }
@@ -205,19 +308,20 @@ fn parse_kc_input(
 fn check_trust(
     admin: &Admin,
     before: Option<&IdentityProvider>,
-    after: &PreparedProvider,
+    after: &NewIdentityProvider,
 ) -> KcResult<()> {
     let Some(before) = before else {
         return admin.check_everything();
     };
     let links = after.link_by_verified_email && !before.link_by_verified_email;
-    let moved = before.provider_preset != after.preset
+    let moved = before.provider_preset != after.provider_preset
         || before.issuer_url != after.issuer_url
         || before.authorization_endpoint != after.authorization_endpoint
         || before.token_endpoint != after.token_endpoint
         || before.jwks_uri != after.jwks_uri
         || before.userinfo_endpoint != after.userinfo_endpoint
-        || before.client_id != after.client_id;
+        || before.client_id != after.client_id
+        || before.settings.trust() != after.settings.trust();
     if links || moved {
         admin.check_everything()?;
     }
@@ -262,28 +366,7 @@ pub(super) async fn create(
             prepared.alias
         )));
     }
-    let created_idp = state
-        .storage
-        .identity_providers
-        .create(NewIdentityProvider {
-            id,
-            org_id: realm.org_id,
-            alias: prepared.alias,
-            display_name: prepared.display_name,
-            provider_preset: prepared.preset,
-            issuer_url: prepared.issuer_url,
-            authorization_endpoint: prepared.authorization_endpoint,
-            token_endpoint: prepared.token_endpoint,
-            jwks_uri: prepared.jwks_uri,
-            userinfo_endpoint: prepared.userinfo_endpoint,
-            client_id: prepared.client_id,
-            encrypted_client_secret: prepared.encrypted_client_secret,
-            scopes: prepared.scopes,
-            enabled: prepared.enabled,
-            jit_provisioning: prepared.jit_provisioning,
-            link_by_verified_email: prepared.link_by_verified_email,
-        })
-        .await?;
+    let created_idp = state.storage.identity_providers.create(prepared).await?;
 
     let mut event = client_ctx
         .event(AuditEventType::IdentityProviderCreated)
@@ -348,29 +431,7 @@ pub(super) async fn update(
         prepare_provider(&state, realm.org_id, existing.id, input, Some(&existing)).await?;
     check_trust(&admin, Some(&existing), &prepared)?;
 
-    let updated = state
-        .storage
-        .identity_providers
-        .update(
-            realm.org_id,
-            &alias,
-            UpdateIdentityProvider {
-                display_name: prepared.display_name,
-                provider_preset: prepared.preset,
-                issuer_url: prepared.issuer_url,
-                authorization_endpoint: prepared.authorization_endpoint,
-                token_endpoint: prepared.token_endpoint,
-                jwks_uri: prepared.jwks_uri,
-                userinfo_endpoint: prepared.userinfo_endpoint,
-                client_id: prepared.client_id,
-                encrypted_client_secret: prepared.encrypted_client_secret,
-                scopes: prepared.scopes,
-                enabled: prepared.enabled,
-                jit_provisioning: prepared.jit_provisioning,
-                link_by_verified_email: prepared.link_by_verified_email,
-            },
-        )
-        .await?;
+    let updated = crate::broker::update_provider(&state, &existing, prepared).await?;
 
     let mut event = client_ctx
         .event(AuditEventType::IdentityProviderUpdated)

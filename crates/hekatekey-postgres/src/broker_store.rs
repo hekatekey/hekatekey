@@ -8,16 +8,20 @@
 //!   atomically via `UPDATE ... WHERE consumed_at IS NULL AND expires_at > $2`.
 //! - [`PgBrokerFederatedIdentityStore`] — links between local accounts and
 //!   upstream external subjects (`hekatekey_broker_federated_identities`).
+//! - [`PgBrokerTokenStore`] — the tokens kept for those links
+//!   (`hekatekey_broker_tokens`), sealed.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::broker::{
-    BrokerAuthState, BrokerStateStore, FederatedIdentityLink, FederatedIdentityStore,
-    IdentityProvider, IdentityProviderStore, NewBrokerAuthState, NewIdentityProvider,
-    ProviderPreset, UpdateIdentityProvider,
+    BrokerAuthState, BrokerStateStore, BrokerTokenStore, FederatedIdentityLink,
+    FederatedIdentityStore, IdentityProvider, IdentityProviderStore, NewBrokerAuthState,
+    NewIdentityProvider, ProviderPreset, ProviderSettings, StoredBrokerToken,
+    UpdateIdentityProvider,
 };
 use hekatekey_identity::signing_key::SealedPrivateKey;
+use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
@@ -87,8 +91,37 @@ CREATE INDEX IF NOT EXISTS hekatekey_broker_federated_identities_account_idx
     ON hekatekey_broker_federated_identities (org_id, account_id);
 "#;
 
+/// What the other providers need, and the tokens kept.
+pub const SETTINGS_MIGRATIONS: &str = r#"
+ALTER TABLE hekatekey_identity_providers
+    ADD COLUMN IF NOT EXISTS settings JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_identity_providers_default_idx
+    ON hekatekey_identity_providers (org_id)
+    WHERE settings ->> 'defaultProvider' = 'true';
+
+-- The answer of an upstream token endpoint, sealed, for the applications the
+-- user allows to read it.
+CREATE TABLE IF NOT EXISTS hekatekey_broker_tokens (
+    link_id      UUID        PRIMARY KEY
+                 REFERENCES hekatekey_broker_federated_identities (id) ON DELETE CASCADE,
+    revision     UUID        NOT NULL,
+    kek_id       TEXT        NOT NULL,
+    wrapped_dek  BYTEA       NOT NULL,
+    dek_nonce    BYTEA       NOT NULL,
+    ciphertext   BYTEA       NOT NULL,
+    nonce        BYTEA       NOT NULL,
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"#;
+
 fn db_err(e: sqlx::Error) -> Error {
     if let sqlx::Error::Database(ref db) = e {
+        if db.constraint() == Some("hekatekey_identity_providers_default_idx") {
+            return Error::bad_request(
+                "another identity provider is the default one of this organization",
+            );
+        }
         if db.code().as_deref() == Some("23505") {
             return Error::invalid(
                 "alias",
@@ -103,7 +136,7 @@ const PROVIDER_COLUMNS: &str = "id, org_id, alias, display_name, provider_preset
     issuer_url, authorization_endpoint, token_endpoint, jwks_uri, userinfo_endpoint, \
     client_id, secret_kek_id, secret_wrapped_dek, secret_dek_nonce, secret_ciphertext, \
     secret_nonce, scopes, enabled, jit_provisioning, link_by_verified_email, \
-    created_at, updated_at";
+    settings, created_at, updated_at";
 
 fn provider_from_row(row: &sqlx::postgres::PgRow) -> Result<IdentityProvider, Error> {
     let preset_raw: String = row.try_get("provider_preset").map_err(db_err)?;
@@ -152,6 +185,10 @@ fn provider_from_row(row: &sqlx::postgres::PgRow) -> Result<IdentityProvider, Er
         enabled: row.try_get("enabled").map_err(db_err)?,
         jit_provisioning: row.try_get("jit_provisioning").map_err(db_err)?,
         link_by_verified_email: row.try_get("link_by_verified_email").map_err(db_err)?,
+        settings: row
+            .try_get::<Json<ProviderSettings>, _>("settings")
+            .map_err(db_err)?
+            .0,
         created_at: row.try_get("created_at").map_err(db_err)?,
         updated_at: row.try_get("updated_at").map_err(db_err)?,
     })
@@ -245,10 +282,10 @@ impl IdentityProviderStore for PgIdentityProviderStore {
                  authorization_endpoint, token_endpoint, jwks_uri, userinfo_endpoint, \
                  client_id, secret_kek_id, secret_wrapped_dek, secret_dek_nonce, \
                  secret_ciphertext, secret_nonce, scopes, enabled, jit_provisioning, \
-                 link_by_verified_email \
+                 link_by_verified_email, settings \
              ) VALUES ( \
                  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, \
-                 $11, $12, $13, $14, $15, $16, $17, $18, $19, $20 \
+                 $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21 \
              ) RETURNING {PROVIDER_COLUMNS}"
         );
         let mut tx = self.pool.begin().await.map_err(db_err)?;
@@ -274,6 +311,7 @@ impl IdentityProviderStore for PgIdentityProviderStore {
             .bind(provider.enabled)
             .bind(provider.jit_provisioning)
             .bind(provider.link_by_verified_email)
+            .bind(Json(&provider.settings))
             .fetch_one(&mut *tx)
             .await
             .map_err(db_err)?;
@@ -363,10 +401,23 @@ impl IdentityProviderStore for PgIdentityProviderStore {
                  enabled = $17, \
                  jit_provisioning = $18, \
                  link_by_verified_email = $19, \
+                 settings = $20, \
                  updated_at = now() \
              WHERE org_id = $1 AND lower(alias) = lower($2) \
              RETURNING {PROVIDER_COLUMNS}"
         );
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let before = sqlx::query(&format!(
+            "SELECT {PROVIDER_COLUMNS} FROM hekatekey_identity_providers \
+             WHERE org_id = $1 AND lower(alias) = lower($2) FOR UPDATE"
+        ))
+        .bind(org_id)
+        .bind(alias)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| Error::not_found("identity_provider", alias))?;
+        let before = provider_from_row(&before)?;
         let row = sqlx::query(&sql)
             .bind(org_id)
             .bind(alias)
@@ -387,10 +438,18 @@ impl IdentityProviderStore for PgIdentityProviderStore {
             .bind(update.enabled)
             .bind(update.jit_provisioning)
             .bind(update.link_by_verified_email)
-            .fetch_optional(&self.pool)
+            .bind(Json(&update.settings))
+            .fetch_one(&mut *tx)
             .await
-            .map_err(db_err)?
-            .ok_or_else(|| Error::not_found("identity_provider", alias))?;
+            .map_err(db_err)?;
+        if !before.keeps_subjects(&update) {
+            sqlx::query("DELETE FROM hekatekey_broker_federated_identities WHERE provider_id = $1")
+                .bind(before.id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)?;
         provider_from_row(&row)
     }
 
@@ -627,5 +686,117 @@ impl FederatedIdentityStore for PgBrokerFederatedIdentityStore {
             .await
             .map_err(db_err)?;
         Ok(res.rows_affected() > 0)
+    }
+}
+
+// ── PgBrokerTokenStore ───────────────────────────────────────────────────
+
+#[derive(Clone)]
+pub struct PgBrokerTokenStore {
+    pool: PgPool,
+}
+
+impl PgBrokerTokenStore {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl BrokerTokenStore for PgBrokerTokenStore {
+    async fn put(&self, link_id: Uuid, sealed: &SealedPrivateKey) -> Result<bool, Error> {
+        let written = sqlx::query(
+            "INSERT INTO hekatekey_broker_tokens \
+                 (link_id, revision, kek_id, wrapped_dek, dek_nonce, ciphertext, nonce) \
+             SELECT id, gen_random_uuid(), $2, $3, $4, $5, $6 \
+               FROM hekatekey_broker_federated_identities WHERE id = $1 FOR KEY SHARE \
+             ON CONFLICT (link_id) DO UPDATE SET \
+                 revision = EXCLUDED.revision, kek_id = EXCLUDED.kek_id, \
+                 wrapped_dek = EXCLUDED.wrapped_dek, dek_nonce = EXCLUDED.dek_nonce, \
+                 ciphertext = EXCLUDED.ciphertext, nonce = EXCLUDED.nonce, updated_at = now()",
+        )
+        .bind(link_id)
+        .bind(&sealed.kek_id)
+        .bind(&sealed.wrapped_dek)
+        .bind(&sealed.dek_nonce)
+        .bind(&sealed.ciphertext)
+        .bind(&sealed.nonce)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(written.rows_affected() > 0)
+    }
+
+    async fn get(
+        &self,
+        org_id: Uuid,
+        account_id: Uuid,
+        provider_id: Uuid,
+    ) -> Result<Option<StoredBrokerToken>, Error> {
+        let row = sqlx::query(
+            "SELECT t.link_id, t.revision, t.kek_id, t.wrapped_dek, t.dek_nonce, \
+                    t.ciphertext, t.nonce \
+               FROM hekatekey_broker_tokens t \
+               JOIN hekatekey_broker_federated_identities l ON l.id = t.link_id \
+              WHERE l.org_id = $1 AND l.account_id = $2 AND l.provider_id = $3 \
+              ORDER BY t.updated_at DESC, t.link_id LIMIT 1",
+        )
+        .bind(org_id)
+        .bind(account_id)
+        .bind(provider_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let Some(row) = row else { return Ok(None) };
+        Ok(Some(StoredBrokerToken {
+            link_id: row.try_get("link_id").map_err(db_err)?,
+            revision: row.try_get("revision").map_err(db_err)?,
+            sealed: SealedPrivateKey {
+                kek_id: row.try_get("kek_id").map_err(db_err)?,
+                wrapped_dek: row.try_get("wrapped_dek").map_err(db_err)?,
+                dek_nonce: row.try_get("dek_nonce").map_err(db_err)?,
+                ciphertext: row.try_get("ciphertext").map_err(db_err)?,
+                nonce: row.try_get("nonce").map_err(db_err)?,
+            },
+        }))
+    }
+
+    async fn replace(
+        &self,
+        link_id: Uuid,
+        revision: Uuid,
+        sealed: &SealedPrivateKey,
+    ) -> Result<bool, Error> {
+        let written = sqlx::query(
+            "UPDATE hekatekey_broker_tokens SET \
+                 revision = gen_random_uuid(), kek_id = $3, wrapped_dek = $4, dek_nonce = $5, \
+                 ciphertext = $6, nonce = $7, updated_at = now() \
+             WHERE link_id = $1 AND revision = $2",
+        )
+        .bind(link_id)
+        .bind(revision)
+        .bind(&sealed.kek_id)
+        .bind(&sealed.wrapped_dek)
+        .bind(&sealed.dek_nonce)
+        .bind(&sealed.ciphertext)
+        .bind(&sealed.nonce)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(written.rows_affected() > 0)
+    }
+
+    async fn forget(&self, org_id: Uuid, provider_id: Uuid) -> Result<u64, Error> {
+        let gone = sqlx::query(
+            "DELETE FROM hekatekey_broker_tokens t \
+              USING hekatekey_broker_federated_identities l \
+              WHERE l.id = t.link_id AND l.org_id = $1 AND l.provider_id = $2",
+        )
+        .bind(org_id)
+        .bind(provider_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(gone.rows_affected())
     }
 }

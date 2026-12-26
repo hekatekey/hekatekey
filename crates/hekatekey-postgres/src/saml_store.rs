@@ -5,7 +5,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
-use hekatekey_identity::keycloak_admin_roles::REALM_MANAGEMENT;
+use hekatekey_identity::keycloak_admin_roles::{BROKER, REALM_MANAGEMENT};
 use hekatekey_identity::saml::keys::{
     activation_step, retirement_step, KeyStep, NewSamlSigningKey, RealmSamlKey, SamlSigningKey,
 };
@@ -578,8 +578,9 @@ async fn check_client_name(
     entity_id: &str,
 ) -> Result<(), Error> {
     lock_client_names(tx, org_id).await?;
-    // The built-in client may not have been needed yet.
+    // The built-in clients may not have been needed yet.
     let taken = entity_id == REALM_MANAGEMENT
+        || entity_id == BROKER
         || sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM hekatekey_keycloak_clients \
                             WHERE org_id = $1 AND keycloak_client_id = $2) \

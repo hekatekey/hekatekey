@@ -414,6 +414,7 @@ async fn accept(
             policy: AccountResolutionPolicy {
                 jit_provisioning: provider.jit_provisioning,
                 link_by_verified_email: provider.settings.link_by_email,
+                without_email: false,
             },
         },
         &identity,
@@ -553,6 +554,7 @@ fn upstream_identity(assertion: &ValidatedSamlAssertion) -> VerifiedUpstreamIden
         email,
         email_verified: true,
         display_name,
+        username: None,
         raw_claims: serde_json::Map::new(),
     }
 }

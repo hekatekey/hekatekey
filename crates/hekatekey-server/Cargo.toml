@@ -41,6 +41,8 @@ thiserror = { workspace = true }
 # The OpenID Provider: redirect/resource URIs, repeated form parameters,
 # the hosted pages' runtime templates (sandboxed, overridable per
 # organization), their contract validation, and custom-CSS validation.
+# Answers of upstream providers that come compressed unasked.
+flate2 = { workspace = true }
 url = { workspace = true }
 form_urlencoded = { workspace = true }
 minijinja = { workspace = true }

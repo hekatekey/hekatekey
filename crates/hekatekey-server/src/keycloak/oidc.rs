@@ -232,6 +232,10 @@ async fn dispatch(State(realms): State<Realms>, request: Request, next: Next) ->
                     let route = format!("/auth/broker/{}/{alias}/{mapped_action}", realm.name);
                     return handle(&state, api, &realm, &issuer, &route, request).await;
                 }
+                if !alias.is_empty() && action == "token" {
+                    let (parts, _) = request.into_parts();
+                    return super::broker_token::serve(&state, &realm, alias, &parts).await;
+                }
             }
             return error(StatusCode::NOT_FOUND, "not_found", "no such endpoint");
         }

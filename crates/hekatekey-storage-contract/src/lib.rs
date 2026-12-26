@@ -33,6 +33,7 @@ use hekatekey_identity::storage::{
 };
 
 pub mod administration;
+pub mod broker;
 pub mod clients;
 pub mod configuration;
 pub mod directories;
@@ -269,6 +270,7 @@ macro_rules! keycloak_contract {
             keycloak::a_service_account_goes_with_its_client_and_the_grant,
             keycloak::a_service_account_holds_roles_and_groups,
             keycloak::a_realm_gets_its_admin_roles_once,
+            keycloak::a_realm_gets_its_broker_client_once,
         }
     };
 }
@@ -292,6 +294,22 @@ macro_rules! saml_contract {
             saml::a_link_goes_with_its_provider,
             saml::an_alias_is_one_providers,
             saml::a_saml_request_is_answered_once_for_its_interaction,
+        }
+    };
+}
+
+/// The same for OpenID Connect and OAuth 2.0 identity providers, which a
+/// backend may not have yet: `$open` returns
+/// `Option<(BrokerStores, Guard)>`.
+#[macro_export]
+macro_rules! broker_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            broker::a_provider_keeps_its_settings,
+            broker::an_organization_has_one_default_provider,
+            broker::links_go_when_the_provider_becomes_another,
+            broker::a_token_is_kept_with_its_link,
+            broker::a_token_is_replaced_by_who_read_it,
         }
     };
 }

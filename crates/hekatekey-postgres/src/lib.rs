@@ -95,7 +95,7 @@ pub use agent_store::PgAgentStore;
 pub use audit_store::PgAuditStore;
 pub use authorization_store::PgAuthorizationStore;
 pub use broker_store::{
-    PgBrokerFederatedIdentityStore, PgBrokerStateStore, PgIdentityProviderStore,
+    PgBrokerFederatedIdentityStore, PgBrokerStateStore, PgBrokerTokenStore, PgIdentityProviderStore,
 };
 pub use client_store::PgClientStore;
 pub use credential_store::PgCredentialStore;

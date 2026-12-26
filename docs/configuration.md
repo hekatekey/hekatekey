@@ -470,6 +470,70 @@ What the provider may do beyond that is off until turned on:
 | `allowIdpInitiated` | Accept a response to no request of this server, as from an application portal. Without it, a response is accepted only in the browser that started the sign-in. |
 | `groupMappings` | Pairs of `value`, a group the provider names, and `groupId`, a group here. Each sign-in puts the user in the mapped groups that are asserted and takes them out of the others. No other group is touched or made, and a group with a role that administers the realm cannot be mapped. |
 
+### Identity providers
+
+An owner or administrator of an organization adds OpenID Connect and OAuth 2.0
+providers at `/organizations/current/identity-providers`, or through the
+Keycloak Admin API (`/admin/realms/{realm}/identity-provider/instances`).
+`providerPreset` says which, and fills in the endpoints and scopes:
+
+| `providerPreset` | Keycloak's `providerId` | An email counts as verified when |
+|---|---|---|
+| `google`, `linkedin`, `apple`, `generic_oidc` | `google`, `linkedin-openid-connect`, none, `oidc` | the ID token has `email_verified` |
+| `microsoft` | `microsoft` | the ID token has `xms_edov`, an optional claim to add to the application there |
+| `github` | `github` | the account's list of emails marks it verified |
+| `gitlab` | `gitlab` | the account has a `confirmed_at` |
+| `bitbucket` | `bitbucket` | the account's list of emails marks it confirmed |
+| `x` | `twitter` | X sends it (`confirmed_email`) |
+| `paypal` | `paypal` | the profile has `email_verified` |
+| `facebook` | `facebook` | never |
+| `openshift`, `stack_overflow` | `openshift-v4`, `stackoverflow` | they send no email |
+| `generic_oauth2` | `oauth2` | the profile has `email_verified`, unless `claims.email` names another claim |
+
+Only a verified email links to an account that exists, and only with
+`linkByVerifiedEmail`. Someone who comes without an email from Facebook, X,
+OpenShift or Stack Overflow gets an account of this organization alone, known
+by the user name there, or by `{alias}.{id}` when that is taken.
+
+X here is OAuth 2.0: the consumer key and secret that Keycloak's `twitter` used
+do not work, and the application needs an OAuth 2.0 client id and secret. Its
+address of return, as for all of them, is `/auth/broker/{org}/{alias}/callback`
+or `/realms/{realm}/broker/{alias}/endpoint`, whichever the sign-in started at.
+
+`settings` has the rest. A setting that means nothing to the provider is
+refused.
+
+| Setting | Meaning |
+|---|---|
+| `clientAuth` | How this server authenticates at the token endpoint: `client_secret_post` (the default; `client_secret_basic` for X), `client_secret_basic`, `client_secret_basic_unencoded`, `client_secret_jwt` or `private_key_jwt`. The last is signed with this server's own key, which its JWKS publishes. |
+| `clientAssertionAlg`, `clientAssertionAudience` | For the two JWT methods: the algorithm (`HS256` and `RS256` by default) and the `aud` (the token endpoint by default). |
+| `teamId`, `keyId` | Apple. With them `clientSecret` is the key's `.p8` file, and each request carries a secret signed with it that lasts a minute. Without them it is the JWT itself, which somebody has to renew. |
+| `tenantId` | Microsoft: a directory's id or domain, `common` (the default), `organizations` or `consumers`. A token's issuer must be the directory it says it is from, and that directory one the tenant allows. |
+| `hostedDomain` | Google: Workspace domains, comma-separated, or `*` for any. Everybody else is refused. |
+| `offlineAccess` | Google: ask for a refresh token. |
+| `claims` | `generic_oauth2`: the claim, or path (`profile.email`), with the `subject`, `username`, `name`, `givenName`, `familyName` and `email`. |
+| `claimFilter` | `{"name", "value"}`: only users who have the claim, with a value that the regular expression matches whole. |
+| `baseUrl`, `apiUrl` | The address of a GitHub Enterprise Server, a GitLab or an OpenShift; `apiUrl` is GitHub's. |
+| `sandbox` | PayPal. |
+| `requestKey` | Stack Overflow, which requires it. |
+| `profileFields` | Facebook: more fields to ask for. |
+| `storeTokens` | Keep the tokens the provider issues, sealed under the root key. |
+| `grantReadToken` | Give the users this provider creates the role that reads them. |
+| `defaultProvider` | A sign-in goes straight to this provider, at most one of the organization's. Whoever comes back without having signed in gets the page, and so does a request with an empty `kc_idp_hint`. |
+| `hideOnLogin` | Leave it out of the sign-in page. `kc_idp_hint` still names it. |
+
+The client secret must be entered again when the kind of provider, the token
+endpoint, the client id or the way of authenticating changes.
+
+With `storeTokens`, an application reads what the provider issued for its user at
+`GET /realms/{realm}/broker/{alias}/token`, with an access token that has the
+role `read-token` of the client `broker`. An access token about to end is
+refreshed first. Turning the setting off deletes them, and so does a new token
+endpoint or client id.
+
+When the user cancels at the provider or it fails, the browser returns to the
+sign-in page with a message. Signing out here does not sign out there.
+
 ### DPoP (sender-constrained tokens)
 
 | Field | Type | Default | Scope | Meaning |

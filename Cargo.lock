@@ -1850,6 +1850,7 @@ dependencies = [
  "chromiumoxide",
  "chrono",
  "cssparser",
+ "flate2",
  "form_urlencoded",
  "futures-util",
  "hekatekey-core",

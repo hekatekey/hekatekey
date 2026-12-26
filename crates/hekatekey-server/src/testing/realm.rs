@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 
 use super::oidc::*;
 use super::scim::{bearer, send, Resp};
-use super::{isolated_pool, spawn, App, TestDb};
+use super::tls::TestHttps;
+use super::{isolated_pool, spawn, spawn_with_outbound, App, TestDb};
 
 pub const REDIRECT: &str = "https://app.example.test/callback";
 
@@ -26,11 +27,23 @@ pub async fn world(label: &str) -> Option<World> {
 
 /// [`world`] in a deployment with `settings`.
 pub async fn world_with(label: &str, settings: Value) -> Option<World> {
+    world_reaching(label, settings, None).await
+}
+
+/// [`world_with`] in a deployment that connects to `server`, if any.
+pub async fn world_reaching(
+    label: &str,
+    settings: Value,
+    server: Option<&TestHttps>,
+) -> Option<World> {
     let Some((pool, db)) = isolated_pool(label).await else {
         eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
         return None;
     };
-    let app = spawn(&pool, settings).await;
+    let app = match server {
+        Some(server) => spawn_with_outbound(&pool, settings, server.outbound()).await,
+        None => spawn(&pool, settings).await,
+    };
     let owner = signup(&app, "owner@example.com", "Acme").await;
     let slug = owner
         .api

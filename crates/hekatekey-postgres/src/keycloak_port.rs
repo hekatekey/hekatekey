@@ -629,6 +629,13 @@ impl KeycloakStore for PgKeycloakStore {
         tx.commit().await.map_err(db_err)
     }
 
+    async fn seed_broker(&self, org_id: Uuid) -> Result<Uuid, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let role_id = keycloak_service_account_store::seed_broker(&mut tx, org_id).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(role_id)
+    }
+
     async fn service_accounts(&self, org_id: Uuid) -> Result<Vec<ServiceAccount>, Error> {
         keycloak_service_account_store::list(&self.pool, org_id).await
     }

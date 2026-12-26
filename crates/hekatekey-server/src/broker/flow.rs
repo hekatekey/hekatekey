@@ -3,7 +3,8 @@
 //! - `GET /auth/broker/{org}/{alias}/login` (and Keycloak alias
 //!   `GET /realms/{realm}/broker/{alias}/login`)
 //! - `GET /auth/broker/{org}/{alias}/callback` (and Keycloak alias
-//!   `GET /realms/{realm}/broker/{alias}/endpoint`)
+//!   `GET /realms/{realm}/broker/{alias}/endpoint`), or `POST` from a
+//!   provider that answers with a form (Apple)
 //!
 //! A SAML provider's alias at the login URL starts a SAML sign-in.
 //!
@@ -14,22 +15,23 @@
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
+use axum::Form;
 use chrono::{Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{
-    broker_secret_label, build_authorization_url, hash_broker_state, parse_email_verified,
-    validate_return_to, verify_broker_state, verify_upstream_id_token, AccountResolutionPolicy,
-    BrokerError, GeneratedBrokerAuth, IdentityProvider, NewBrokerAuthState, ProviderPreset,
-    VerifiedUpstreamIdentity, DEFAULT_BROKER_STATE_TTL_SECONDS,
+    build_authorization_url, email_is_verified, hash_broker_state, identity_from_profile,
+    profile_request, validate_return_to, verify_broker_state, verify_upstream_id_token,
+    AccountResolutionPolicy, BrokerError, GeneratedBrokerAuth, IdTokenRules, IdentityProvider,
+    NewBrokerAuthState, VerifiedUpstreamIdentity, DEFAULT_BROKER_STATE_TTL_SECONDS,
 };
+use hekatekey_identity::keycloak_storage::RoleHolder;
 use hekatekey_identity::saml::models::SamlIdentityProvider;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 use super::account::{self, Protocol, Voucher};
-use super::{resolve_org_id, BROKER_FETCH_LIMITS};
+use super::{client, resolve_org_id, token};
 use crate::auth::federated::{self, FederatedFlow, AMR_FEDERATED};
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::oauth::authorize;
@@ -50,8 +52,9 @@ pub struct BrokerLoginQuery {
     pub login_hint: Option<String>,
 }
 
+/// What the provider sent the browser back with.
 #[derive(Deserialize)]
-pub struct BrokerCallbackQuery {
+pub struct BrokerCallback {
     #[serde(default)]
     pub code: Option<String>,
     #[serde(default)]
@@ -60,6 +63,9 @@ pub struct BrokerCallbackQuery {
     pub error: Option<String>,
     #[serde(default)]
     pub error_description: Option<String>,
+    /// Apple: `{"name": {"firstName", "lastName"}}`, the first time only.
+    #[serde(default)]
+    pub user: Option<String>,
 }
 
 /// Build the callback URL for this provider under the deployment's configured
@@ -229,12 +235,20 @@ pub async fn broker_login(
     Ok(interaction::with_cookies(
         crate::oauth::see_other(&authorize_url),
         vec![federated::binding_cookie(
-            FederatedFlow::Oidc,
+            binding_of(&provider),
             &generated.state,
             Duration::seconds(DEFAULT_BROKER_STATE_TTL_SECONDS),
             secure,
         )],
     ))
+}
+
+fn binding_of(provider: &IdentityProvider) -> FederatedFlow {
+    if provider.answers_by_post() {
+        FederatedFlow::OidcPost
+    } else {
+        FederatedFlow::Oidc
+    }
 }
 
 /// Start the sign-in with a SAML provider: both protocols share this URL.
@@ -247,11 +261,7 @@ async fn sign_in_with_saml(
 ) -> Result<Response, ApiError> {
     let target = match &interaction {
         // Back under the realm the sign-in started in.
-        Some(interaction) => Some(format!(
-            "{}/oauth/authorize/resume?interaction={}",
-            crate::ui::render::base_path(state).await,
-            interaction.id
-        )),
+        Some(interaction) => Some(resume_url(state, interaction.id).await),
         None => return_to,
     };
     let start = sp_routes::Start {
@@ -297,15 +307,81 @@ pub async fn broker_callback(
     client_ctx: ClientContext,
     headers: HeaderMap,
     Path((org_segment, alias)): Path<(String, String)>,
-    Query(query): Query<BrokerCallbackQuery>,
+    Query(answer): Query<BrokerCallback>,
 ) -> Result<Response, ApiError> {
-    let org_id = resolve_org_id(&state, &org_segment)
+    complete(
+        &state,
+        &client_ctx,
+        &headers,
+        &org_segment,
+        &alias,
+        answer,
+        false,
+    )
+    .await
+}
+
+/// [`broker_callback`] for a provider whose answer is a form that its page
+/// posts (`response_mode=form_post`: Apple). The browser goes on by a
+/// redirect, which carries the cookies a cross-site `POST` does not.
+#[utoipa::path(
+    post,
+    path = "/auth/broker/{org}/{alias}/callback",
+    security(()),
+    tag = "broker",
+    params(
+        ("org" = String, Path, description = "Organization UUID or slug"),
+        ("alias" = String, Path, description = "Identity provider alias"),
+    ),
+    request_body(content = String, content_type = "application/x-www-form-urlencoded",
+                 description = "code, state, error, user"),
+    responses(
+        (status = 303, description = "Signed in and redirected to target or OAuth interaction"),
+        (status = 400, description = "Invalid/replayed state, token exchange or ID token error", body = ErrorResponse),
+        (status = 403, description = "Account linking or JIT provisioning refused", body = ErrorResponse),
+        (status = 404, description = "Unknown organization or disabled/unknown provider", body = ErrorResponse),
+        (status = 405, description = "The provider answers with a redirect", body = ErrorResponse),
+    )
+)]
+pub async fn broker_callback_form(
+    State(state): State<HekatekeyState>,
+    client_ctx: ClientContext,
+    headers: HeaderMap,
+    Path((org_segment, alias)): Path<(String, String)>,
+    Form(answer): Form<BrokerCallback>,
+) -> Result<Response, ApiError> {
+    complete(
+        &state,
+        &client_ctx,
+        &headers,
+        &org_segment,
+        &alias,
+        answer,
+        true,
+    )
+    .await
+}
+
+fn given(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+async fn complete(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    headers: &HeaderMap,
+    org_segment: &str,
+    alias: &str,
+    answer: BrokerCallback,
+    posted: bool,
+) -> Result<Response, ApiError> {
+    let org_id = resolve_org_id(state, org_segment)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such organization"))?;
     let provider = state
         .storage
         .identity_providers
-        .get_by_alias(org_id, &alias)
+        .get_by_alias(org_id, alias)
         .await
         .map_err(|e| internal_error("loading identity provider", e))?
         .filter(|p| p.enabled)
@@ -315,184 +391,119 @@ pub async fn broker_callback(
                 "no enabled identity provider with that alias",
             )
         })?;
-
-    if let Some(upstream_err) = query.error.as_deref().filter(|s| !s.is_empty()) {
-        record_failure(&state, &client_ctx, org_id, &provider, "upstream_error").await;
+    if posted && !provider.answers_by_post() {
         return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "upstream provider returned error: {upstream_err}{}",
-                query
-                    .error_description
-                    .as_deref()
-                    .map(|d| format!(" ({d})"))
-                    .unwrap_or_default()
-            ),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "this identity provider does not answer with a form",
         ));
     }
+    let failed = |reason: &'static str| record_failure(state, client_ctx, &provider, reason);
+    let refused = |error: String| ApiError::new(StatusCode::BAD_REQUEST, error);
 
-    let code = query
-        .code
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "missing authorization code"))?;
-    let raw_state = query
-        .state
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "missing state parameter"))?;
+    let upstream_error = given(answer.error.as_deref()).map(|error| {
+        let description = given(answer.error_description.as_deref());
+        let description = description.map(|d| format!(" ({d})")).unwrap_or_default();
+        let message = format!("upstream provider returned error: {error}{description}");
+        (error, message)
+    });
+    let raw_state = match (given(answer.state.as_deref()), &upstream_error) {
+        (Some(raw_state), _) => raw_state,
+        (None, Some((_, message))) => {
+            failed("upstream_error").await;
+            return Err(refused(message.clone()));
+        }
+        (None, None) => return Err(refused("missing state parameter".into())),
+    };
+    let code = given(answer.code.as_deref());
+    if code.is_none() && upstream_error.is_none() {
+        return Err(refused("missing authorization code".into()));
+    }
 
     let secure = state.global_settings().await?.auth.secure_cookies;
-    if !federated::started_here(&headers, FederatedFlow::Oidc, raw_state, secure) {
-        record_failure(&state, &client_ctx, org_id, &provider, "other_browser").await;
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "this sign-in was not started in this browser; start it again",
+    let binding = binding_of(&provider);
+    if !federated::started_here(headers, binding, raw_state, secure) {
+        failed("other_browser").await;
+        return Err(refused(
+            "this sign-in was not started in this browser; start it again".into(),
         ));
     }
 
     // 1. Atomically consume single-use state (rejects unknown, expired, and replays).
     let now = Utc::now();
-    let state_hash = hash_broker_state(raw_state);
     let Some(broker_state) = state
         .storage
         .broker_states
-        .consume(&state_hash, now)
+        .consume(&hash_broker_state(raw_state), now)
         .await
         .map_err(|e| internal_error("consuming broker state", e))?
     else {
-        record_failure(
-            &state,
-            &client_ctx,
-            org_id,
-            &provider,
-            "invalid_or_replayed_state",
-        )
-        .await;
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            BrokerError::InvalidState.to_string(),
-        ));
+        failed("invalid_or_replayed_state").await;
+        return Err(refused(BrokerError::InvalidState.to_string()));
     };
-
     if let Err(e) = verify_broker_state(&broker_state, org_id, provider.id, now) {
-        record_failure(&state, &client_ctx, org_id, &provider, "state_mismatch").await;
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, e.to_string()));
+        failed("state_mismatch").await;
+        return Err(refused(e.to_string()));
     }
 
-    // 2. Decrypt upstream client_secret (if configured).
-    let client_secret: Option<Zeroizing<String>> = match &provider.encrypted_client_secret {
-        Some(sealed) => {
-            if state.is_sealed() {
-                return Err(ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "this server is sealed; unseal it before completing broker sign-in",
-                ));
+    // The provider refused, or the user did: they may sign in otherwise.
+    if let Some((error, message)) = upstream_error {
+        failed("upstream_error").await;
+        let id = broker_state.interaction_id;
+        let Some(mut interaction) = waiting(state, id, headers, org_id, posted).await? else {
+            return Err(refused(message));
+        };
+        let flash = match error {
+            "access_denied" | "user_cancelled_authorize" | "user_cancelled_login" => {
+                "login.error.provider_cancelled"
             }
-            let label = broker_secret_label(org_id, provider.id);
-            let plain = state
-                .tokens
-                .open_secret(&label, sealed)
-                .map_err(|e| internal_error("opening upstream client secret", e))?;
-            let text = String::from_utf8(plain.to_vec())
-                .map_err(|e| internal_error("decoding upstream client secret", e))?;
-            Some(Zeroizing::new(text))
-        }
-        None => None,
-    };
+            _ => "login.error.provider",
+        };
+        let page = crate::oauth::pages::back_to(state, &mut interaction, "/login", flash).await;
+        let done = federated::clear_binding_cookie(binding, raw_state, secure);
+        return Ok(interaction::with_cookies(page, vec![done]));
+    }
 
-    // 3. Exchange authorization code at upstream token_endpoint (SSRF-checked!).
-    let mut form = vec![
-        ("grant_type".to_string(), "authorization_code".to_string()),
-        ("code".to_string(), code.to_string()),
-        (
-            "redirect_uri".to_string(),
-            broker_state.redirect_uri.clone(),
-        ),
-        ("client_id".to_string(), provider.client_id.clone()),
-        (
-            "code_verifier".to_string(),
-            broker_state.code_verifier.clone(),
-        ),
+    // 2. Exchange the authorization code at the upstream token_endpoint (SSRF-checked!).
+    let mut grant = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code.unwrap_or_default()),
+        ("redirect_uri", broker_state.redirect_uri.as_str()),
     ];
-    if let Some(secret) = &client_secret {
-        form.push(("client_secret".to_string(), secret.to_string()));
+    if provider.provider_preset.uses_pkce() {
+        grant.push(("code_verifier", broker_state.code_verifier.as_str()));
     }
-
-    let token_response = state
-        .oauth
-        .fetcher
-        .post_form(&provider.token_endpoint, &form, None, BROKER_FETCH_LIMITS)
-        .await
-        .map_err(|e| {
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                format!("upstream token exchange failed: {e}"),
-            )
-        })?;
-    if token_response.status != 200 {
-        record_failure(
-            &state,
-            &client_ctx,
-            org_id,
-            &provider,
-            "token_exchange_failed",
-        )
-        .await;
-        return Err(ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "upstream token endpoint answered HTTP {}",
-                token_response.status
-            ),
-        ));
-    }
-    let token_json: Value = serde_json::from_slice(&token_response.body).map_err(|_| {
-        ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            "upstream token endpoint did not return valid JSON",
-        )
-    })?;
-    let id_token = token_json
-        .get("id_token")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-    let access_token = token_json
-        .get("access_token")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
-
-    // 4. Verify upstream identity (OIDC ID token via JWKS, or GitHub OAuth2 UserInfo).
-    let verified = match verify_upstream_identity(
-        &state,
-        &provider,
-        id_token,
-        access_token,
-        &broker_state.nonce,
-        Utc::now(),
-    )
-    .await
-    {
-        Ok(id) => id,
-        Err(err) => {
-            record_failure(
-                &state,
-                &client_ctx,
-                org_id,
-                &provider,
-                "identity_verification_failed",
-            )
-            .await;
-            return Err(err);
+    let tokens = match client::request_token(state, &provider, &grant).await {
+        Ok(tokens) => tokens,
+        Err(error) => {
+            failed("token_exchange_failed").await;
+            return Err(error);
         }
     };
 
-    // 5. Resolve, link, or JIT-provision the local account, and check its standing.
+    // 3. Know the user, by the ID token or by asking the provider.
+    let mut verified =
+        match verify_upstream_identity(state, &provider, &tokens, &broker_state.nonce).await {
+            Ok(identity) => identity,
+            Err(error) => {
+                failed("identity_verification_failed").await;
+                return Err(error);
+            }
+        };
+    if let Some(filter) = &provider.settings.claim_filter {
+        if let Err(e) = filter.check(&verified.raw_claims) {
+            failed("restricted").await;
+            return Err(claims_error(e));
+        }
+    }
+    // Only a name to show: nobody signed the form.
+    if posted && verified.display_name.is_none() {
+        verified.display_name = answer.user.as_deref().and_then(name_in_form);
+    }
+
+    // 4. Resolve, link, or JIT-provision the local account, and check its standing.
     let resolved = match account::resolve(
-        &state,
-        &client_ctx,
+        state,
+        client_ctx,
         &Voucher {
             org_id,
             provider_id: provider.id,
@@ -502,6 +513,7 @@ pub async fn broker_callback(
             policy: AccountResolutionPolicy {
                 jit_provisioning: provider.jit_provisioning,
                 link_by_verified_email: provider.link_by_verified_email,
+                without_email: provider.provider_preset.may_lack_email(),
             },
         },
         &verified,
@@ -510,7 +522,7 @@ pub async fn broker_callback(
     {
         Ok(resolved) => resolved,
         Err(refusal) => {
-            record_failure(&state, &client_ctx, org_id, &provider, &refusal.reason).await;
+            record_failure(state, client_ctx, &provider, &refusal.reason).await;
             return Err(refusal.error);
         }
     };
@@ -518,27 +530,27 @@ pub async fn broker_callback(
 
     // The authorization request this sign-in was for must still be this
     // browser's before a session starts.
-    let interaction = match broker_state.interaction_id {
-        Some(id) => Some(
-            interaction_for(&state, id, &headers, org_id)
-                .await?
-                .ok_or_else(|| {
-                    ApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        "the sign-in request has expired: start again from the application",
-                    )
-                })?,
-        ),
-        None => None,
-    };
+    let interaction = waiting(state, broker_state.interaction_id, headers, org_id, posted).await?;
+    if broker_state.interaction_id.is_some() && interaction.is_none() {
+        return Err(refused(
+            "the sign-in request has expired: start again from the application".into(),
+        ));
+    }
+
+    if provider.settings.store_tokens {
+        token::keep(state, &provider, resolved.link_id, tokens).await?;
+        if resolved.provisioned && provider.settings.grant_read_token {
+            allow_reading_tokens(state, org_id, user_id).await?;
+        }
+    }
 
     let auth_time = Utc::now();
     let amr = vec![AMR_FEDERATED.to_string()];
     let session = crate::auth::routes::start_oidc_session(
-        &state,
+        state,
         user_id,
         org_id,
-        &client_ctx,
+        client_ctx,
         auth_time,
         &amr,
         interaction.as_ref().is_some_and(|i| i.state.remember_me),
@@ -546,7 +558,7 @@ pub async fn broker_callback(
     .await?;
 
     login_hardening::record(
-        &state,
+        state,
         client_ctx
             .event(AuditEventType::BrokerLoginSucceeded)
             .org(org_id)
@@ -559,19 +571,18 @@ pub async fn broker_callback(
             })),
     )
     .await;
-    crate::ssf::events::session_established(&state, user_id, org_id, session.session_id, None)
-        .await;
+    crate::ssf::events::session_established(state, user_id, org_id, session.session_id, None).await;
 
     let cookies = vec![
         session.cookie,
-        federated::clear_binding_cookie(FederatedFlow::Oidc, raw_state, secure),
+        federated::clear_binding_cookie(binding, raw_state, secure),
     ];
 
-    // 7. Resume the OAuth interaction that started this broker login, or
+    // 5. Resume the OAuth interaction that started this broker login, or
     //    redirect to `return_to` (or `/`), carrying the session cookie.
     if let Some(mut interaction) = interaction {
         account::authenticate(
-            &state,
+            state,
             &mut interaction,
             org_id,
             user_id,
@@ -580,7 +591,11 @@ pub async fn broker_callback(
             amr,
         )
         .await?;
-        let response = authorize::run_interaction(&state, &headers, &client_ctx, interaction).await;
+        let response = if posted {
+            crate::oauth::see_other(&resume_url(state, interaction.id).await)
+        } else {
+            authorize::run_interaction(state, headers, client_ctx, interaction).await
+        };
         return Ok(interaction::with_cookies(response, cookies));
     }
 
@@ -589,235 +604,168 @@ pub async fn broker_callback(
     Ok(interaction::with_cookies(response, cookies))
 }
 
+/// The open interaction `id` a sign-in was for. The browser's cookie does
+/// not come with a form another site posts, but the browser is the one that
+/// started the sign-in, and that request was checked against it.
+async fn waiting(
+    state: &HekatekeyState,
+    id: Option<Uuid>,
+    headers: &HeaderMap,
+    org_id: Uuid,
+    posted: bool,
+) -> Result<Option<interaction::Interaction>, ApiError> {
+    let Some(id) = id else { return Ok(None) };
+    if !posted {
+        return interaction_for(state, id, headers, org_id).await;
+    }
+    let found = interaction::load_bound(state, id, None).await?;
+    Ok(found.filter(|interaction| account::can_continue(interaction, org_id)))
+}
+
+/// Where a browser goes on with `interaction`, under the realm being served.
+async fn resume_url(state: &HekatekeyState, interaction: Uuid) -> String {
+    let base = crate::ui::render::base_path(state).await;
+    format!("{base}/oauth/authorize/resume?interaction={interaction}")
+}
+
+fn name_in_form(user: &str) -> Option<String> {
+    let user: Value = serde_json::from_str(user).ok()?;
+    let part = |key: &str| given(user.get("name")?.get(key)?.as_str());
+    let names: Vec<&str> = [part("firstName"), part("lastName")]
+        .into_iter()
+        .flatten()
+        .collect();
+    let name: String = names.join(" ").chars().take(200).collect();
+    (!name.is_empty() && !name.chars().any(char::is_control)).then_some(name)
+}
+
+/// Keycloak's `addReadTokenRoleOnCreate`.
+async fn allow_reading_tokens(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), ApiError> {
+    let failed = |e| internal_error("granting the read-token role", e);
+    let Some(keycloak) = &state.storage.keycloak else {
+        return Ok(());
+    };
+    let role = keycloak.seed_broker(org_id).await.map_err(failed)?;
+    let holder = RoleHolder::User(user_id);
+    let mapped = keycloak.set_role_mapping(org_id, holder, role, true);
+    mapped.await.map_err(failed)
+}
+
+fn claims_error(error: BrokerError) -> ApiError {
+    let status = match error {
+        BrokerError::Restricted => StatusCode::FORBIDDEN,
+        BrokerError::InvalidProfile(_) => StatusCode::BAD_GATEWAY,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    ApiError::new(status, error.to_string())
+}
+
 async fn verify_upstream_identity(
     state: &HekatekeyState,
     provider: &IdentityProvider,
-    id_token: Option<&str>,
-    access_token: Option<&str>,
+    tokens: &Map<String, Value>,
     expected_nonce: &str,
-    now: chrono::DateTime<Utc>,
 ) -> Result<VerifiedUpstreamIdentity, ApiError> {
-    if let Some(jwks_uri) = provider.jwks_uri.as_deref() {
-        let raw_id_token = id_token.ok_or_else(|| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "upstream token response is missing id_token",
-            )
+    let token = |name: &str| given(tokens.get(name).and_then(Value::as_str));
+    let missing = |name: &str| {
+        let message = format!("upstream token response is missing {name}");
+        ApiError::new(StatusCode::BAD_REQUEST, message)
+    };
+    let preset = provider.provider_preset;
+    let userinfo = provider.userinfo_endpoint.as_deref();
+    if !preset.signs_id_tokens() {
+        let access_token = token("access_token").ok_or_else(|| missing("access_token"))?;
+        let url = userinfo.ok_or_else(|| {
+            let message = "identity provider is missing userinfo_endpoint";
+            ApiError::new(StatusCode::BAD_REQUEST, message)
         })?;
-        let timeout = state.global_settings().await?.clients.jwks_fetch_timeout;
-        let jwks = state
+        let ask =
+            profile_request(preset, &provider.settings, url, access_token).map_err(claims_error)?;
+        let bearer = ask.bearer.then_some(access_token);
+        let profile = client::read_json(state, &ask.url, bearer).await?;
+        let Value::Object(profile) = profile else {
+            return Err(client::bad_gateway(
+                "upstream userinfo response is not a JSON object",
+            ));
+        };
+        // Without the list no email is verified.
+        let emails = match &ask.emails_url {
+            Some(url) => client::read_json(state, url, bearer).await.ok(),
+            None => None,
+        };
+        return identity_from_profile(preset, &provider.settings, profile, emails.as_ref())
+            .map_err(claims_error);
+    }
+
+    let jwks_uri = provider.jwks_uri.as_deref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "identity provider is missing jwks_uri",
+        )
+    })?;
+    let raw_id_token = token("id_token").ok_or_else(|| missing("id_token"))?;
+    let timeout = state.global_settings().await?.clients.jwks_fetch_timeout;
+    let keys = |fresh| {
+        let fetcher = state.oauth.fetcher.as_ref();
+        let keys = state
             .oauth
             .remote_keys
-            .get(state.oauth.fetcher.as_ref(), jwks_uri, false, timeout)
-            .await
-            .map_err(|e| {
-                ApiError::new(
-                    StatusCode::BAD_GATEWAY,
-                    format!("fetching upstream JWKS failed: {e}"),
-                )
-            })?;
-        let first = verify_upstream_id_token(
-            raw_id_token,
-            &jwks,
-            &provider.issuer_url,
-            &provider.client_id,
-            expected_nonce,
-            now,
-        );
-        let mut verified = match first {
-            Ok(id) => id,
-            Err(BrokerError::InvalidIdToken(_)) => {
-                // Retry once with a forced (throttled) JWKS refresh in case the
-                // upstream IdP rotated its signing key.
-                let fresh_jwks = state
-                    .oauth
-                    .remote_keys
-                    .get(state.oauth.fetcher.as_ref(), jwks_uri, true, timeout)
-                    .await
-                    .map_err(|e| {
-                        ApiError::new(
-                            StatusCode::BAD_GATEWAY,
-                            format!("refetching upstream JWKS failed: {e}"),
-                        )
-                    })?;
-                verify_upstream_id_token(
-                    raw_id_token,
-                    &fresh_jwks,
-                    &provider.issuer_url,
-                    &provider.client_id,
-                    expected_nonce,
-                    now,
-                )
-                .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?
-            }
-            Err(e) => return Err(ApiError::new(StatusCode::BAD_REQUEST, e.to_string())),
-        };
+            .get(fetcher, jwks_uri, fresh, timeout);
+        async move {
+            keys.await
+                .map_err(|e| client::bad_gateway(format!("fetching upstream JWKS failed: {e}")))
+        }
+    };
+    let rules = IdTokenRules {
+        preset,
+        settings: &provider.settings,
+        issuer: &provider.issuer_url,
+        client_id: &provider.client_id,
+        nonce: expected_nonce,
+        now: Utc::now(),
+    };
+    let mut verified = match verify_upstream_id_token(raw_id_token, &*keys(false).await?, &rules) {
+        // Retry once with a forced (throttled) JWKS refresh in case the
+        // upstream IdP rotated its signing key.
+        Err(BrokerError::InvalidIdToken(_)) => {
+            verify_upstream_id_token(raw_id_token, &*keys(true).await?, &rules)
+        }
+        other => other,
+    }
+    .map_err(claims_error)?;
 
-        // Enrich missing email/display_name from userinfo if configured.
-        if verified.email.is_none() || verified.display_name.is_none() {
-            if let (Some(userinfo_url), Some(token)) =
-                (provider.userinfo_endpoint.as_deref(), access_token)
-            {
-                if let Ok(info) = fetch_userinfo(state, userinfo_url, token).await {
-                    // OIDC Core §5.3.4: userinfo sub MUST match ID token sub.
-                    let sub_matches = info
-                        .get("sub")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| s == verified.subject);
-                    if sub_matches {
-                        if verified.email.is_none() {
-                            if let Some(email) = info
-                                .get("email")
-                                .and_then(Value::as_str)
-                                .map(|s| s.trim().to_ascii_lowercase())
-                                .filter(|s| !s.is_empty())
-                            {
-                                verified.email = Some(email);
-                                verified.email_verified =
-                                    parse_email_verified(info.get("email_verified"));
-                            }
-                        }
-                        if verified.display_name.is_none() {
-                            verified.display_name = info
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string);
-                        }
-                    }
+    // Enrich missing email/display_name from userinfo if configured.
+    if verified.email.is_none() || verified.display_name.is_none() {
+        if let (Some(url), Some(access_token)) = (userinfo, token("access_token")) {
+            let info = client::read_json(state, url, Some(access_token)).await.ok();
+            let info = info.as_ref().and_then(Value::as_object);
+            // OIDC Core §5.3.4: userinfo sub MUST match ID token sub.
+            let same = |info: &&Map<String, Value>| {
+                info.get("sub").and_then(Value::as_str) == Some(verified.subject.as_str())
+            };
+            if let Some(info) = info.filter(same) {
+                let text = |name: &str| given(info.get(name).and_then(Value::as_str));
+                if verified.email.is_none() {
+                    verified.email = text("email").map(str::to_ascii_lowercase);
+                    verified.email_verified =
+                        verified.email.is_some() && email_is_verified(preset, info);
+                }
+                if verified.display_name.is_none() {
+                    verified.display_name = text("name").map(str::to_string);
                 }
             }
         }
-        return Ok(verified);
     }
-
-    // OAuth 2.0 + UserInfo path (e.g. GitHub OAuth Apps without OIDC ID token).
-    if provider.provider_preset == ProviderPreset::Github {
-        let token = access_token.ok_or_else(|| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "upstream token response is missing access_token",
-            )
-        })?;
-        let userinfo_url = provider
-            .userinfo_endpoint
-            .as_deref()
-            .unwrap_or("https://api.github.com/user");
-        let user = fetch_userinfo(state, userinfo_url, token).await?;
-        let subject = user
-            .get("id")
-            .and_then(|v| {
-                v.as_i64()
-                    .map(|n| n.to_string())
-                    .or_else(|| v.as_u64().map(|n| n.to_string()))
-                    .or_else(|| v.as_str().map(str::to_string))
-            })
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::BAD_GATEWAY,
-                    "GitHub userinfo response is missing `id`",
-                )
-            })?;
-        let display_name = user
-            .get("name")
-            .and_then(Value::as_str)
-            .or_else(|| user.get("login").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let mut email = user
-            .get("email")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
-        let mut email_verified = false;
-        // Fetch `/emails` on the same base host when possible to determine verification.
-        let emails_url = format!("{}/emails", userinfo_url.trim_end_matches('/'));
-        if let Ok(resp) = state
-            .oauth
-            .fetcher
-            .get_with_bearer(&emails_url, token, BROKER_FETCH_LIMITS)
-            .await
-        {
-            if resp.status == 200 {
-                if let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&resp.body) {
-                    let chosen = items
-                        .iter()
-                        .find(|e| {
-                            e.get("primary").and_then(Value::as_bool) == Some(true)
-                                && e.get("verified").and_then(Value::as_bool) == Some(true)
-                        })
-                        .or_else(|| {
-                            items
-                                .iter()
-                                .find(|e| e.get("verified").and_then(Value::as_bool) == Some(true))
-                        });
-                    if let Some(entry) = chosen {
-                        if let Some(addr) = entry
-                            .get("email")
-                            .and_then(Value::as_str)
-                            .map(|s| s.trim().to_ascii_lowercase())
-                            .filter(|s| !s.is_empty())
-                        {
-                            email = Some(addr);
-                            email_verified = true;
-                        }
-                    }
-                }
-            }
-        }
-        return Ok(VerifiedUpstreamIdentity {
-            subject,
-            email,
-            email_verified,
-            display_name,
-            raw_claims: user,
-        });
-    }
-
-    Err(ApiError::new(
-        StatusCode::BAD_REQUEST,
-        "identity provider is missing jwks_uri",
-    ))
-}
-
-async fn fetch_userinfo(
-    state: &HekatekeyState,
-    url: &str,
-    access_token: &str,
-) -> Result<Map<String, Value>, ApiError> {
-    let resp = state
-        .oauth
-        .fetcher
-        .get_with_bearer(url, access_token, BROKER_FETCH_LIMITS)
-        .await
-        .map_err(|e| {
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                format!("fetching upstream userinfo failed: {e}"),
-            )
-        })?;
-    if resp.status != 200 {
-        return Err(ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            format!("upstream userinfo endpoint answered HTTP {}", resp.status),
-        ));
-    }
-    match serde_json::from_slice::<Value>(&resp.body) {
-        Ok(Value::Object(map)) => Ok(map),
-        _ => Err(ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            "upstream userinfo response is not a JSON object",
-        )),
-    }
+    Ok(verified)
 }
 
 async fn record_failure(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
-    org_id: Uuid,
     provider: &IdentityProvider,
     reason: &str,
 ) {
@@ -825,7 +773,7 @@ async fn record_failure(
         state,
         client_ctx
             .event(AuditEventType::BrokerLoginFailed)
-            .org(org_id)
+            .org(provider.org_id)
             .metadata(json!({
                 "providerId": provider.id,
                 "alias": provider.alias,

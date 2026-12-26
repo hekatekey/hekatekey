@@ -21,7 +21,8 @@ use crate::audit::NewAuditEvent;
 use crate::authorization::{AuthorizationCodeStore, ConsentStore, ResourceStore};
 use crate::backchannel::BackchannelStore;
 use crate::broker::{
-    BrokerStateStore, FederatedIdentityStore as BrokerFederatedIdentityStore, IdentityProviderStore,
+    BrokerStateStore, BrokerTokenStore, FederatedIdentityStore as BrokerFederatedIdentityStore,
+    IdentityProviderStore,
 };
 use crate::client::ClientStore;
 use crate::credential::CredentialStore;
@@ -958,6 +959,8 @@ pub struct Storage {
     pub broker_states: Arc<dyn BrokerStateStore>,
     /// Accounts linked to upstream brokered identity providers.
     pub broker_identities: Arc<dyn BrokerFederatedIdentityStore>,
+    /// The tokens those providers issued, for the providers that keep them.
+    pub broker_tokens: Arc<dyn BrokerTokenStore>,
     /// The same for SAML identity providers.
     pub saml_identities: Arc<dyn BrokerFederatedIdentityStore>,
     /// The pairwise subject salt.
