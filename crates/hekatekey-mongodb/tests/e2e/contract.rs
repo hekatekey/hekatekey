@@ -63,6 +63,7 @@ hekatekey_storage_contract::contract_tests! { open;
     identity::create_org_and_add_members_with_different_roles,
     identity::organization_timezone_defaults_to_utc_and_can_be_updated,
     identity::add_member_rejects_super_admin,
+    identity::change_member_role_rejects_super_admin,
     identity::the_last_owner_is_neither_removed_nor_demoted,
     identity::owners_going_at_once_leave_one,
     identity::ownership_goes_to_one_who_is_still_there,
