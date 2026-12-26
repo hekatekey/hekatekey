@@ -872,9 +872,9 @@ the last table.
 | `clients.requestObjects.byValue` / `byReference` | bool | `true` / `true` | Accept `request` / `request_uri` (advertised as `request_parameter_supported` / `request_uri_parameter_supported`). A `request_uri` is fetched only when it is registered in the client's `request_uris`. |
 | `clients.requestObjects.requireSigned` | bool | `false` | Every authorization request must be a signed request object (`require_signed_request_object`). A client can also require it for itself with the client metadata of the same name. |
 | `clients.requestObjects.requireAudience` | bool | `false` | Refuse request objects without an `aud` naming the issuer (an `aud` that names something else is always refused). |
-| `clients.requestObjects.rejectReplayedJti` | bool | `true` | Refuse a request object whose `jti` was already used by the same client. |
+| `clients.requestObjects.rejectReplayedJti` | bool | `true` | Refuse a request object whose `jti` was already used by the same client; requires `exp` on any request object carrying `jti`, bounded by `clients.assertions.maxLifetimeSeconds`. |
 | `clients.requestObjects.fetchTimeoutMs` / `maxBytes` | integers | `5000` / `65536` | Bounds on fetching a `request_uri`. |
-| `clients.assertions.maxLifetimeSeconds` | integer 60–86400 | `3600` | How far in the future a client assertion's or JWT grant's `exp` may be; bounds how long a used `jti` is remembered. |
+| `clients.assertions.maxLifetimeSeconds` | integer 60–86400 | `3600` | How far in the future a client assertion's, JWT grant's, or request object's `exp` may be; bounds how long a used `jti` is remembered. |
 | `clients.assertions.jwksFetchTimeoutMs` | integer 100–30000 | `5000` | Timeout of fetching a client's or trusted issuer's `jwks_uri`. |
 
 Organization document fields for clients:

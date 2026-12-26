@@ -2628,4 +2628,30 @@ mod tests {
         let subject = "realm.browserSecurityHeaders";
         assert!(plan.findings.iter().any(|f| f.subject == subject));
     }
+
+    #[test]
+    fn saml_client_with_non_loopback_http_acs_is_rejected_naming_the_field() {
+        let realm = export(serde_json::json!({
+            "realm": "acme",
+            "clients": [{
+                "clientId": "legacy-saml",
+                "protocol": "saml",
+                "enabled": true,
+                "attributes": {
+                    "saml_assertion_consumer_url_post": "http://sp.acme.test/acs"
+                }
+            }]
+        }));
+        let plan = plan_import(&realm, &ImportOptions::default(), &mut || "x".to_string());
+        assert!(plan.saml_clients.is_empty());
+        assert!(
+            plan.findings.iter().any(|f| {
+                f.subject == "client:legacy-saml"
+                    && f.severity == Severity::Skipped
+                    && f.message.contains("saml_assertion_consumer_url_post")
+            }),
+            "expected finding naming saml_assertion_consumer_url_post, got: {:?}",
+            plan.findings
+        );
+    }
 }
