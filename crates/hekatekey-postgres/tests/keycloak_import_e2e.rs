@@ -316,6 +316,10 @@ async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed()
         metadata["post_logout_redirect_uris"][0],
         "https://app.example.test/bye"
     );
+    assert_eq!(
+        metadata["id_token_signed_response_alg"], "RS256",
+        "follows the imported realm's defaultSignatureAlgorithm"
+    );
     let grants: Vec<String> = serde_json::from_value(metadata["grant_types"].clone()).unwrap();
     assert!(grants.contains(&"client_credentials".to_string()));
     let spa = hekatekey_client_id(&pool, org_id, "spa")
@@ -341,6 +345,7 @@ async fn keycloak_users_sign_in_with_their_original_passwords_and_are_rehashed()
             .unwrap();
     assert_eq!(settings["accessTokenTtlSeconds"], 600);
     assert_eq!(settings["sessionTtlHours"], 10);
+    assert_eq!(settings["signingAlgorithm"], "RS256");
 
     db.cleanup().await;
 }

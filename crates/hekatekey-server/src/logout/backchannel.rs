@@ -217,14 +217,17 @@ async fn signed_logout_token(
     {
         crate::fapi::fapi_signing_algorithm(registered)
     } else {
-        registered.unwrap_or(
-            state
-                .global_settings()
-                .await
-                .map_err(|e| Error::Internal(format!("settings: {e:?}")))?
-                .tokens
-                .response_signing_algorithm,
-        )
+        match registered {
+            Some(alg) => alg,
+            None => {
+                let effective = match client.org_id {
+                    Some(org_id) => state.org_settings(org_id).await,
+                    None => state.global_settings().await,
+                }
+                .map_err(|e| Error::Internal(format!("settings: {e:?}")))?;
+                effective.tokens.response_signing_algorithm
+            }
+        }
     };
     let mut claims = LogoutTokenClaims::new(
         &LogoutSubject {
