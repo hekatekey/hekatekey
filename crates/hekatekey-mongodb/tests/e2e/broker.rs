@@ -785,6 +785,12 @@ async fn broker_ignores_deleted_accounts_and_organizations_before_jobs_finish() 
         .claim_refresh(link.id, kept.revision, now, now + Duration::seconds(30))
         .await
         .unwrap());
+    assert!(w
+        .federated
+        .link(org, "https://idp", "sub-deleted-user", ada)
+        .await
+        .unwrap_err()
+        .is_not_found());
 
     // Delete `org` without running Job::Organization.
     w.test
@@ -793,6 +799,12 @@ async fn broker_ignores_deleted_accounts_and_organizations_before_jobs_finish() 
         .delete_one(doc! { "_id": bson_uuid(org) })
         .await
         .unwrap();
+    assert!(w
+        .federated
+        .link(org, "https://idp", "sub-deleted-org", bob)
+        .await
+        .unwrap_err()
+        .is_not_found());
     let update = UpdateIdentityProvider::from(oidc(org, "up"));
     assert!(w
         .providers
@@ -800,5 +812,82 @@ async fn broker_ignores_deleted_accounts_and_organizations_before_jobs_finish() 
         .await
         .unwrap_err()
         .is_not_found());
+    w.test.drop().await;
+}
+
+/// Between `list(BROKER_LINKS)` and the linearizable `authorizing_read` by
+/// `_id` in `MongoBrokerTokenStore::get`, another account claims the same
+/// external subject (same `_id`) and stores its own token. The caller for the
+/// first account must receive `None`, never the second account's token.
+#[tokio::test]
+async fn token_get_does_not_return_another_accounts_token_after_relink() {
+    let Some(w) = world().await else { return };
+    let org = w.org().await;
+    let ada = w.member(org, "ada@acme.test").await;
+    let bob = w.member(org, "bob@acme.test").await;
+    let up = w.providers.create(oidc(org, "up")).await.unwrap();
+    let ada_link = w
+        .links
+        .link(ada, org, up.version(), "shared-sub", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(w
+        .tokens
+        .put(up.version(), ada_link.id, &sealed(1))
+        .await
+        .unwrap());
+
+    let app = format!("tok-toctou-{}", up.id);
+    let (other, sent) = w.test.instance_named(&app).await;
+    let other_tokens = MongoBrokerTokenStore::new(other);
+    // Finds #1..#3 are provider, organization, and `list(BROKER_LINKS)`.
+    // Pause find #4: the linearizable `authorizing_read` on `BROKER_LINKS`.
+    let fault = w
+        .test
+        .fail_after(
+            3,
+            doc! {
+                "failCommands": ["find"], "blockConnection": true,
+                "blockTimeMS": 1500, "appName": &app,
+            },
+        )
+        .await;
+
+    let reading = other_tokens.get(org, ada, up.id);
+    let relinking = async {
+        loop {
+            let finds = sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.command_name == "find")
+                .count();
+            if finds >= 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(w.links.unlink(org, ada, up.id).await.unwrap());
+        let bob_link = w
+            .links
+            .link(bob, org, up.version(), "shared-sub", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(w
+            .tokens
+            .put(up.version(), bob_link.id, &sealed(2))
+            .await
+            .unwrap());
+        fault.clear().await;
+    };
+    let (read, ()) = tokio::join!(reading, relinking);
+    assert!(
+        read.unwrap().is_none(),
+        "tokens.get for ada must never return bob's token"
+    );
+    let bob_token = w.tokens.get(org, bob, up.id).await.unwrap().unwrap();
+    assert_eq!(bob_token.sealed, sealed(2));
     w.test.drop().await;
 }

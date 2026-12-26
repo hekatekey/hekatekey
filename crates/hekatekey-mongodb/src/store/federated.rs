@@ -10,7 +10,7 @@ use mongodb::bson::{doc, Document};
 use uuid::Uuid;
 
 use super::org::{find_user_by_email, member_id, membership_from, no_member};
-use super::{find_live, read_live, FEDERATED_IDENTITIES, MEMBERSHIPS, ORGANIZATIONS};
+use super::{find_live, read_live, FEDERATED_IDENTITIES, MEMBERSHIPS, ORGANIZATIONS, USERS};
 use crate::db::{micros, Db};
 use crate::transaction;
 use crate::unique::hashed;
@@ -64,7 +64,16 @@ impl FederatedIdentityStore for MongoFederatedIdentityStore {
                 return Ok(found.uuid("user_id")?);
             }
             // Conflicts with the end of the membership, which deletes it.
-            if !tx.touch(MEMBERSHIPS, member_id(org_id, user_id)).await? {
+            if tx
+                .find(ORGANIZATIONS, doc! { "_id": uuid(org_id) })
+                .await?
+                .is_none()
+                || tx
+                    .find(USERS, doc! { "_id": uuid(user_id) })
+                    .await?
+                    .is_none()
+                || !tx.touch(MEMBERSHIPS, member_id(org_id, user_id)).await?
+            {
                 return Err(no_member(org_id, user_id).into());
             }
             // One left by a deleted account.

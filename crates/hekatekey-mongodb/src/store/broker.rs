@@ -810,6 +810,12 @@ impl BrokerTokenStore for MongoBrokerTokenStore {
             let Some(link) = live(&self.db, link).await? else {
                 continue;
             };
+            if link.uuid("org_id")? != org_id
+                || link.uuid("user_id")? != account_id
+                || link.uuid("provider_id")? != provider_id
+            {
+                continue;
+            }
             let Some(token) = token_of(&link)? else {
                 continue;
             };
