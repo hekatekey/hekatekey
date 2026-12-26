@@ -62,12 +62,13 @@ enum Command {
     /// Write the OpenAPI document (`openapi.json`), or check the committed
     /// one is current.
     Openapi(OpenapiArgs),
-    /// Import a Keycloak realm export (`kc.sh export --realm <realm> --users
-    /// realm_file`, or the admin console's partial export) into an
-    /// organization whose slug is the realm name, in one transaction.
+    /// Import a Keycloak realm export (what `kc.sh export` writes to a file or
+    /// a directory, or the admin console's partial export) into an
+    /// organization whose slug is the realm name, in one transaction for
+    /// each realm.
     /// Passwords keep working (rehashed to Argon2id at first sign-in).
     /// Re-running updates in place. Exits 3, writing nothing, when the
-    /// report has errors.
+    /// report of a realm has errors.
     ImportKeycloak(ImportKeycloakArgs),
 }
 
@@ -130,9 +131,17 @@ pub struct ServeArgs {
 pub struct ImportKeycloakArgs {
     #[command(flatten)]
     pub database: DatabaseArgs,
-    /// The realm export (JSON).
+    /// The realm export (JSON): one realm, or an array of them.
+    #[arg(long, required_unless_present = "dir", conflicts_with = "dir")]
+    pub realm_file: Option<PathBuf>,
+    /// The directory `kc.sh export --dir` wrote: every `<realm>-realm.json`
+    /// in it, with the users of its `<realm>-users-<n>.json`.
     #[arg(long)]
-    pub realm_file: PathBuf,
+    pub dir: Option<PathBuf>,
+    /// Replace `${NAME}` and `${NAME:default}` in the files with the
+    /// environment variable of that name, before they are read as JSON.
+    #[arg(long)]
+    pub replace_placeholders: bool,
     /// Do everything in a transaction, report, and roll back.
     #[arg(long)]
     pub dry_run: bool,
@@ -145,11 +154,13 @@ pub struct ImportKeycloakArgs {
     /// it every user is a member.
     #[arg(long, value_name = "KEYCLOAK_ROLE=ROLE")]
     pub map_role: Vec<String>,
-    /// The organization slug, when the realm name is not a valid one.
+    /// The organization slug, when the realm name is not a valid one. For
+    /// one realm only.
     #[arg(long)]
     pub slug: Option<String>,
     /// Also write the realm's deployment-wide settings (registration as
-    /// signup, secure cookies). They apply to every organization.
+    /// signup, secure cookies). They apply to every organization. For one
+    /// realm only.
     #[arg(long)]
     pub apply_global_settings: bool,
     /// The unseal passphrase, to keep the key the realm signs SAML with:

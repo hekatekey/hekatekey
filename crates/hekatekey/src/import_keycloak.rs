@@ -1,7 +1,6 @@
-//! `hekatekey import-keycloak`: migrate one Keycloak realm (the file
-//! `kc.sh export --realm <realm> --users realm_file` writes, or the admin
-//! console's partial export) into an organization of an initialized
-//! database. See docs/migrating-from-keycloak.md.
+//! `hekatekey import-keycloak`: migrate Keycloak realms (what `kc.sh export`
+//! writes, or the admin console's partial export) into organizations of an
+//! initialized database. See docs/migrating-from-keycloak.md.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -9,8 +8,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use hekatekey_identity::keycloak_import::{
-    generate_secret, parse_realm_export, plan_import, Finding, ImportOptions, ImportPlan,
-    ImportRun, ImportSummary, Severity,
+    generate_secret, plan_import, Finding, ImportOptions, ImportPlan, ImportRun, ImportSummary,
+    Severity,
 };
 use hekatekey_identity::role::Role;
 use hekatekey_identity::seal::{KeyProvider, PassphraseKeyProvider};
@@ -21,6 +20,7 @@ use hekatekey_server::setup::{self, NotReady};
 use crate::backend;
 use crate::cli::{ImportKeycloakArgs, ReportFormat};
 use crate::config::{database_url, read_secret_file};
+use crate::realm_files::{Reader, Realm};
 
 /// Exit status when the report has errors (nothing was written).
 pub const EXIT_BLOCKED: u8 = 3;
@@ -154,16 +154,52 @@ async fn key_encryption_key(
     Ok(root.key_encryption_key())
 }
 
+/// The realms of the files.
+fn read_realms(args: &ImportKeycloakArgs) -> Result<Vec<Realm>, String> {
+    let environment = |name: &str| std::env::var(name).ok();
+    let mut reader = Reader::default();
+    if args.replace_placeholders {
+        reader.lookup = Some(&environment);
+    }
+    match (&args.realm_file, &args.dir) {
+        (_, Some(dir)) => reader.directory(dir),
+        (Some(file), None) => reader.file(file),
+        (None, None) => Err("--realm-file or --dir is needed".to_string()),
+    }
+}
+
+/// What to say of the variables a realm still has.
+fn kept_variables(realm: &Realm, replaced: bool) -> Option<Finding> {
+    let names: Vec<&str> = realm.variables.iter().map(String::as_str).collect();
+    let why = if replaced {
+        "not set, and kept as they are"
+    } else {
+        "kept as they are: --replace-placeholders replaces them"
+    };
+    (!names.is_empty()).then(|| Finding {
+        severity: Severity::Changed,
+        subject: "variables".to_string(),
+        message: format!("{}: {why}", names.join(", ")),
+    })
+}
+
 pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, String> {
-    let raw = std::fs::read(&args.realm_file)
-        .map_err(|e| format!("reading {}: {e}", args.realm_file.display()))?;
-    let export = parse_realm_export(&raw)?;
+    let realms = read_realms(&args)?;
+    if realms.len() > 1 && (args.slug.is_some() || args.apply_global_settings) {
+        return Err("--slug and --apply-global-settings are for one realm".to_string());
+    }
     let options = ImportOptions {
         drop_wildcard_redirects: args.drop_wildcard_redirects,
         role_map: parse_role_map(&args.map_role)?,
         slug: args.slug.clone(),
     };
-    let plan = plan_import(&export, &options, &mut generate_secret);
+    let mut plans = Vec::new();
+    for realm in &realms {
+        let mut plan = plan_import(&realm.export, &options, &mut generate_secret);
+        let kept = kept_variables(realm, args.replace_placeholders);
+        plan.findings.extend(kept);
+        plans.push(plan);
+    }
 
     let (config_path, config) = crate::config::load(args.database.config.as_deref())?;
     let url = database_url(args.database.database_url.as_deref(), &config)?;
@@ -178,16 +214,22 @@ pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, Strin
         Err(e) => return Err(e.to_string()),
     }
 
-    if plan.is_blocked() {
-        match args.format {
-            ReportFormat::Json => println!(
-                "{}",
-                serde_json::json!({ "blocked": true, "findings": plan.findings })
-            ),
-            ReportFormat::Text => {
-                print_plan(&plan);
-                println!("Refused: nothing was written.");
-                print_findings(&plan.findings);
+    // Of several realms, none is written if one cannot be.
+    let blocked: Vec<&ImportPlan> = plans.iter().filter(|plan| plan.is_blocked()).collect();
+    if !blocked.is_empty() {
+        for plan in blocked {
+            match args.format {
+                ReportFormat::Json => println!(
+                    "{}",
+                    serde_json::json!({
+                        "blocked": true, "realm": plan.realm, "findings": plan.findings,
+                    })
+                ),
+                ReportFormat::Text => {
+                    print_plan(plan);
+                    println!("Refused: nothing was written.");
+                    print_findings(&plan.findings);
+                }
             }
         }
         return Ok(ExitCode::from(EXIT_BLOCKED));
@@ -203,22 +245,24 @@ pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, Strin
         Some(path) => Some(Arc::new(key_encryption_key(&storage, path).await?)),
         None => None,
     };
-    let summary = importer
-        .import(
-            &plan,
-            &policy,
-            &ImportRun {
-                dry_run: args.dry_run,
-                apply_global_settings: args.apply_global_settings,
-                kek,
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    let run = ImportRun {
+        dry_run: args.dry_run,
+        apply_global_settings: args.apply_global_settings,
+        kek,
+    };
+    // Each is told as soon as it is written: a new secret is shown once.
+    for plan in &plans {
+        let summary = importer.import(plan, &policy, &run).await;
+        let summary = summary.map_err(|e| format!("importing the realm {}: {e}", plan.realm))?;
+        report(plan, &summary, args.format);
+    }
+    Ok(ExitCode::SUCCESS)
+}
 
+fn report(plan: &ImportPlan, summary: &ImportSummary, format: ReportFormat) {
     let mut findings = plan.findings.clone();
     findings.extend(summary.findings.iter().cloned());
-    match args.format {
+    match format {
         ReportFormat::Json => {
             let secrets: Vec<serde_json::Value> = summary
                 .generated_secrets
@@ -250,13 +294,12 @@ pub async fn import_keycloak(args: ImportKeycloakArgs) -> Result<ExitCode, Strin
             );
         }
         ReportFormat::Text => {
-            print_plan(&plan);
-            print_summary(&summary);
+            print_plan(plan);
+            print_summary(summary);
             println!("Report:");
             print_findings(&findings);
         }
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]

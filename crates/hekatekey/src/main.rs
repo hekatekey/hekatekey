@@ -14,6 +14,7 @@ mod config;
 mod import_keycloak;
 mod init;
 mod openapi;
+mod realm_files;
 mod serve;
 
 use std::process::ExitCode;
