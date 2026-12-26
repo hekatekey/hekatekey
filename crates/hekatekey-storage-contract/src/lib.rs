@@ -255,6 +255,7 @@ macro_rules! directory_contract {
             directories::links_are_kept_per_organization,
             directories::a_member_goes_by_the_email_of_the_document,
             directories::a_suspension_has_its_reasons,
+            directories::the_later_answer_about_a_member_stands,
             directories::a_mappers_group_is_created_once,
             directories::one_instance_synchronizes_a_directory,
         }
@@ -301,6 +302,8 @@ macro_rules! configuration_contract {
         $crate::contract_tests! { $open;
             configuration::a_client_policy_keeps_the_clients_lifetimes,
             configuration::settings_are_replaced_only_at_the_version_that_was_read,
+            configuration::a_custom_domain_is_of_one_organization,
+            configuration::of_writes_at_once_one_has_the_custom_domain,
         }
     };
 }

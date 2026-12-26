@@ -24,7 +24,7 @@ use hekatekey_identity::ldap::mapper::{
 };
 use hekatekey_identity::ldap::store::{DirectoryStore, ImportError, Link};
 use hekatekey_identity::refresh::FamilyRevocationReason;
-use hekatekey_identity::role::{MemberStatus, Role};
+use hekatekey_identity::role::Role;
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::{AccountEmail, ScimStoreError, ScimUserRecord, UserWrite};
 use hekatekey_identity::security_event::InitiatingEntity;
@@ -743,18 +743,22 @@ pub(super) async fn apply(
     let org_id = directory.org_id;
     let ids = [user.external_id.clone()];
     let known = store.links(org_id, &directory.id, &ids).await?.pop();
+    // A check asks only whether they may come in: once one has looked, the
+    // rest of an entry read before it is still news, but not that. The store
+    // sees to one that looks from now on.
     if let Some(link) = &known {
-        if link.checked_at > read_at {
+        if link.refreshed_at > read_at {
             return Ok((Change::None, link.clone()));
         }
+        let is_checked = link.checked_at > read_at;
         // Whatever else the entry says, or fails to.
-        if !user.enabled && (!link.suspended || stands(state, link).await?) {
-            let mut link = link.clone();
-            suspend(state, &link, false).await?;
-            link.suspended = true;
-            link.checked_at = read_at;
-            store.update_link(&link).await?;
-            return Ok((Change::Updated, link));
+        if !user.enabled && !is_checked {
+            let suspended = suspend(state, link, false, read_at).await?;
+            if suspended || !link.suspended {
+                let mut link = link.clone();
+                link.suspended = true;
+                return Ok((Change::Updated, link));
+            }
         }
     }
     let granted = granted(state, directory, realm, entry, known.is_none(), lease).await?;
@@ -784,9 +788,8 @@ pub(super) async fn apply(
     link.checked_at = read_at;
     link.refreshed_at = read_at;
     let regrouped = grant(state, &mut link, granted).await?;
-    store.update_link(&link).await?;
-    if user.enabled && link.suspended {
-        restore(state, &link).await?;
+    link = store.update_link(&link).await?.unwrap_or(link);
+    if user.enabled && link.suspended && restore(state, &link, read_at).await? {
         link.suspended = false;
         change = Change::Updated;
     } else if change == Change::None && (moved || regrouped) {
@@ -1023,15 +1026,19 @@ fn ignore_missing(result: Result<(), Error>) -> Result<(), Error> {
 
 /// End the member's access because the directory has them disabled, or no
 /// more (`gone`): their membership here, sessions and refresh tokens. A
-/// sign-out that fails is due until it succeeds. Whether they had access.
+/// sign-out that fails is due until it succeeds. Whether they had access. What
+/// it said at `read_at` counts only until it is asked again.
 pub(super) async fn suspend(
     state: &HekatekeyState,
     link: &Link,
     gone: bool,
+    read_at: DateTime<Utc>,
 ) -> Result<bool, Error> {
     let (org, user) = (link.org_id, link.user_id);
     let store = store(state)?;
-    let suspended = store.suspend_linked(link, gone).await?;
+    let Some(suspended) = store.suspend_linked(link, gone, read_at).await? else {
+        return Ok(false);
+    };
     if suspended {
         let reason = if gone { "removed" } else { "disabled" };
         let event = AuditEventType::DirectoryUserSuspended;
@@ -1063,15 +1070,21 @@ pub(crate) async fn sign_out(state: &HekatekeyState, link: &Link) -> Result<(), 
     Ok(())
 }
 
-/// Undo [`suspend`], except for whom an administrator suspended too.
-pub(super) async fn restore(state: &HekatekeyState, link: &Link) -> Result<(), Error> {
-    if store(state)?.restore_linked(link).await? {
+/// Undo [`suspend`], except for whom an administrator suspended too. Whether
+/// the directory lets them in, by what it said at `read_at`.
+pub(super) async fn restore(
+    state: &HekatekeyState,
+    link: &Link,
+    read_at: DateTime<Utc>,
+) -> Result<bool, Error> {
+    let restored = store(state)?.restore_linked(link, read_at).await?;
+    if restored {
         let event = AuditEventType::DirectoryUserRestored;
         audit(state, link, event, json!({})).await;
         let audience = Audience::Organization(link.org_id);
         events::account_enabled(state, link.user_id, audience, REASON).await;
     }
-    Ok(())
+    Ok(restored)
 }
 
 /// Tell the organization that a directory has an entry under the name of a
@@ -1107,15 +1120,6 @@ pub(super) async fn report_name_taken(
     )
     .await;
     Ok(())
-}
-
-/// Whether the member may act in the organization now.
-pub(crate) async fn stands(state: &HekatekeyState, link: &Link) -> Result<bool, Error> {
-    let admin = &state.storage.admin;
-    let found = admin.get_member_record(link.org_id, link.user_id).await?;
-    Ok(found.suspended_at.is_none()
-        && found.disabled_at.is_none()
-        && found.membership.status == MemberStatus::Active)
 }
 
 async fn audit(state: &HekatekeyState, link: &Link, event: AuditEventType, mut metadata: Value) {

@@ -222,6 +222,7 @@ mod tests {
         .unwrap();
         assert_eq!(snapshot.org_for_host("login.acme.com"), Some(org));
         assert_eq!(snapshot.org_for_host("LOGIN.acme.com:443"), Some(org));
+        assert_eq!(snapshot.org_for_host("login.acme.com.:443"), Some(org));
         assert_eq!(snapshot.org_for_host("other.example"), None);
         let theme = &snapshot.for_org(org).theme;
         assert_eq!(theme.display_name.as_deref(), Some("Acme"));
@@ -230,6 +231,22 @@ mod tests {
             snapshot.global().theme.display_name.as_deref(),
             Some("Platform")
         );
+    }
+
+    #[test]
+    fn a_domain_of_several_organizations_is_nobodys() {
+        let orgs = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+        let domains = ["login.acme.com", "Login.acme.com.", "other.example"];
+        let documents: Vec<_> = orgs
+            .iter()
+            .zip(domains)
+            .map(|(org, domain)| (*org, json!({ "customDomain": domain })))
+            .collect();
+        let snapshot = SettingsSnapshot::from_documents(None, &documents).unwrap();
+        assert_eq!(snapshot.org_for_host("login.acme.com"), None);
+        assert_eq!(snapshot.org_for_host("other.example"), Some(orgs[2]));
+        let snapshot = SettingsSnapshot::from_documents(None, &documents[1..]).unwrap();
+        assert_eq!(snapshot.org_for_host("login.acme.com"), Some(orgs[1]));
     }
 
     #[test]

@@ -967,7 +967,7 @@ pub struct AppliedMigration {
     pub applied_at: DateTime<Utc>,
 }
 
-const AUTHORIZATION_SERVICES: &str = "0024_authorization_services";
+const AUTHORIZATION_SERVICES: &str = "0025_authorization_services";
 
 /// Ordered registry of every schema migration bundle owned by this crate.
 pub const ALL_MIGRATIONS: &[Migration] = &[
@@ -1089,6 +1089,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: crate::keycloak_admin_store::MAIL_MIGRATIONS,
     },
     Migration {
+        version: crate::settings_store::DOMAIN_VERSION,
+        description: "One organization for each custom domain",
+        sql: crate::settings_store::DOMAIN_MIGRATIONS,
+    },
+    Migration {
         version: AUTHORIZATION_SERVICES,
         description: "Keycloak Authorization Services: resources, scopes, policies and permissions",
         sql: crate::authorization_services_store::MIGRATIONS,
@@ -1199,6 +1204,11 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
         }
         if migration.version == crate::keycloak_admin_store::MAIL_VERSION {
             for note in crate::keycloak_admin_store::settle_realm_documents(&mut *conn).await? {
+                tracing::warn!("{note}");
+            }
+        }
+        if migration.version == crate::settings_store::DOMAIN_VERSION {
+            for note in crate::settings_store::mark_shared_domains(&mut *conn).await? {
                 tracing::warn!("{note}");
             }
         }

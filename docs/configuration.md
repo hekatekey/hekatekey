@@ -635,7 +635,7 @@ the client did not register (when it registered
 | `oauth.requirePushedAuthorizationRequests` | boolean | `false` | global | Refuse every authorization request that does not come through `POST /oauth/par` (published as `require_pushed_authorization_requests`). A client can require it for itself with the `require_pushed_authorization_requests` metadata. |
 | `oauth.allowLoopbackHttpRedirects` | boolean | `false` | global | **Development only.** Web clients may receive authorization responses at the `http` redirect URIs on a loopback host (`localhost`, `127.0.0.1`, `[::1]`) that registration accepts — an application running on the developer's machine. Off, plain `http` is used only for a native app's loopback redirect (RFC 9700 §2.6, RFC 8252 §7.3). Never enable it on a server other machines reach. |
 | `theme` | object | `{}` | global, **organization** | The hosted pages' look: name, logos, colors, font, layout, footer links, text overrides. An organization's theme is laid over the global one field by field. See [ui-customization.md](ui-customization.md). |
-| `customDomain` | host name or `null` | `null` | **organization** only | Requests whose `Host` is this name are this organization's: its theme, and its organization preselected at sign-in (as if the request named `organization`). TLS and routing for the name are the reverse proxy's job, and the proxy must pass the original `Host`. The issuer does not change. |
+| `customDomain` | host name or `null` | `null` | **organization** only | Requests whose `Host` is this name are this organization's: its theme, and its organization preselected at sign-in (as if the request named `organization`). TLS and routing for the name are the reverse proxy's job, and the proxy must pass the original `Host`. The issuer does not change. A name is one organization's; see [below](#a-custom-domain-several-organizations-have) for a database that had it twice. |
 
 What only the provider decides about a client — never the client itself,
 so dynamic registration cannot set it — is the **client policy**, managed
@@ -654,6 +654,23 @@ by platform operators at `GET|PUT /admin/oauth-clients/{client_id}/policy`:
 Resources (RFC 8707 resource indicators, which become the access token's
 `aud`) are registered globally by operators (`/admin/resources`) or per
 organization by its owners and admins (`/organizations/current/resources`).
+
+### A custom domain several organizations have
+
+A write that gives an organization the `customDomain` of another is answered
+with 400, also when both are written at the same time. Names are compared as
+the `Host` header is: without the port and the final dot, in any case.
+
+Before migration `0024_custom_domains` two writes at the same time could leave
+one name in two organizations. The migration does not choose between them and
+changes no settings: it logs a warning with the name and the organizations.
+Until an operator removes it from all but one,
+
+- a request on that name is no organization's, as on a name nobody has;
+- these organizations' other settings can be changed as before, and nobody
+  else can take the name.
+
+The one that is left then has it, without a restart.
 
 ### Logout
 
@@ -732,7 +749,7 @@ Organization document fields for clients:
 | `registrationPolicy` | string | Overrides `clients.registration.policy` for registrations into this organization. |
 | `metadataDocumentAllowedDomains`, `metadataDocumentDeniedDomains` | lists | Replace the global lists when this organization is involved. |
 | `authorizationDetailsTypes` | list | RFC 9396 types this organization accepts besides the global ones (same shape as `authorizationDetails.types`). |
-| `jwtBearerIssuers` | list | Issuers whose JWT authorization grants (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, RFC 7523) this organization's clients may exchange for a member's access token. Each entry: `issuer` (the exact `iss`), exactly one of `jwks` (a JWK Set) and `jwksUri` (https), `algorithms` (default: every asymmetric one), `linkByEmail` (default `true`: an unknown `sub` is linked to the active member with the assertion's `email` when `email_verified` is `true`), `allowedClients` (default: any client of the organization registered for the grant), `idJag` (default `true`: accept Identity Assertion JWT Authorization Grants, `typ: oauth-id-jag+jwt`, which must name the presenting client). |
+| `jwtBearerIssuers` | list | Issuers whose JWT authorization grants (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, RFC 7523) this organization's clients may exchange for a member's access token. Each entry: `issuer` (the exact `iss`), exactly one of `jwks` (a JWK Set) and `jwksUri` (https), `algorithms` (default: every asymmetric one), `linkByEmail` (default `true`: an unknown `sub` is linked to the active member with the assertion's `email` when `email_verified` is `true`; a platform operator is never linked nor signed in), `allowedClients` (default: any client of the organization registered for the grant), `idJag` (default `true`: accept Identity Assertion JWT Authorization Grants, `typ: oauth-id-jag+jwt`, which must name the presenting client). |
 
 Clients also register, for the grants above: `grant_types` with
 `urn:ietf:params:oauth:grant-type:device_code` (a device client needs no
