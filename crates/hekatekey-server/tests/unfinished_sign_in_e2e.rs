@@ -521,8 +521,12 @@ async fn a_reset_link_is_for_the_address_it_was_mailed_to() {
         return;
     };
     let world = &ann.world;
-    let session = send(ann.api.post(world.app.url("/auth/token"))).await;
-    let own = bearer(session.body["access_token"].as_str().unwrap());
+    let browser = Browser::new(&world.app);
+    let (login, request) = world.authorize(&browser, "openid").await;
+    let consent = browser.login(&login.page(), EMAIL, PASSWORD).await.page();
+    let landing = browser.approve(&consent).await;
+    let tokens = world.redeem(&landing, &request).await;
+    let own = bearer(tokens["access_token"].as_str().unwrap());
     let org = &world.owner.org;
     let idp = mint(&world.app, &world.owner.api, org, json!({ "name": "idp" })).await;
     let scim = bearer(idp["token"].as_str().unwrap());
