@@ -620,6 +620,13 @@ pub(crate) async fn group_administers(
     org_id: Uuid,
     group_id: Uuid,
 ) -> Result<bool, crate::ApiError> {
+    if state.storage.keycloak.is_none() {
+        // Not `false`: nobody could tell.
+        return Err(crate::ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "this storage does not say which groups administer the realm",
+        ));
+    }
     let grants = group_grants(state, org_id, group_id)
         .await
         .map_err(|e| crate::ApiError::new(e.status(), e.message()))?;

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
+use chrono::{Duration, SubsecRound, Utc};
 use hekatekey_identity::broker::{
     BrokerTokenStore, ClaimFilter, ClaimNames, FederatedIdentityStore, IdentityProvider,
     IdentityProviderStore, NewIdentityProvider, ProviderPreset, ProviderSettings,
@@ -137,8 +137,9 @@ pub async fn a_provider_keeps_its_settings(
 
     let mut update = same(&created);
     update.settings = ProviderSettings::default();
-    let updated = providers.update(org, "one", update).await.unwrap();
+    let updated = providers.update(org, "one", update).await.unwrap().provider;
     assert_eq!(updated.settings, ProviderSettings::default());
+    assert!(updated.updated_at > created.updated_at);
     assert_eq!(providers.list(org).await.unwrap(), [updated]);
     let missing = providers.update(org, "two", same(&created)).await;
     assert_eq!(missing.unwrap_err().status_code(), 404);
@@ -181,28 +182,35 @@ pub async fn a_link_takes_a_new_subject_once(
     let ada = member(stores, org, "ada@acme.test").await;
     let eve = member(stores, org, "eve@acme.test").await;
     let create = |alias| providers.create(provider(org, alias, ProviderSettings::default()));
-    let one = create("one").await.unwrap().id;
-    let two = create("two").await.unwrap().id;
+    let first = create("one").await.unwrap().version();
+    let second = create("two").await.unwrap().version();
+    let (one, two) = (first.id, second.id);
     let link = |account, provider, subject| links.link(account, org, provider, subject, None);
-    let old = link(ada, one, "old").await.unwrap();
-    link(eve, two, "old").await.unwrap();
+    let old = link(ada, first, "old").await.unwrap().unwrap();
+    link(eve, second, "old").await.unwrap().unwrap();
 
     let rename = |from, to| links.rename_subject(one, from, to);
     let (left, right) = tokio::join!(rename("old", "new"), rename("old", "new"));
-    assert!(left.unwrap() ^ right.unwrap());
+    let (left, right) = (left.unwrap(), right.unwrap());
+    assert!(left.is_some() ^ right.is_some());
+    let renamed = left.or(right).unwrap();
+    assert_eq!((renamed.account_id, renamed.removed), (ada, false));
     let found = links.find_by_subject(one, "new").await.unwrap().unwrap();
     assert_eq!((found.id, found.account_id), (old.id, ada));
     assert!(links.find_by_subject(one, "old").await.unwrap().is_none());
     // Another provider's link of the same subject is another person's.
     assert!(links.find_by_subject(two, "old").await.unwrap().is_some());
 
-    // A subject that has a link keeps it.
-    link(eve, one, "older").await.unwrap();
-    assert!(!rename("older", "new").await.unwrap());
+    // A subject that has a link keeps it, and the other goes: it would sign
+    // the same person in again once this one is unlinked.
+    link(eve, first, "older").await.unwrap().unwrap();
+    let gone = rename("older", "new").await.unwrap().unwrap();
+    assert_eq!((gone.account_id, gone.removed), (eve, true));
     let kept = links.find_by_subject(one, "new").await.unwrap().unwrap();
     assert_eq!(kept.account_id, ada);
-    assert!(links.find_by_subject(one, "older").await.unwrap().is_some());
-    assert!(!rename("nobody", "x").await.unwrap());
+    assert!(links.find_by_subject(one, "older").await.unwrap().is_none());
+    assert!(rename("nobody", "x").await.unwrap().is_none());
+    assert!(rename("nobody", "new").await.unwrap().is_none());
 }
 
 /// Its subjects are other people then.
@@ -216,10 +224,10 @@ pub async fn links_go_when_the_provider_becomes_another(
 ) {
     let org = org(stores, "Acme").await;
     let ada = member(stores, org, "ada@acme.test").await;
-    let created = provider(org, "one", ProviderSettings::default());
-    let before = providers.create(created).await.unwrap();
+    let eve = member(stores, org, "eve@acme.test").await;
     type Change = fn(&mut UpdateIdentityProvider);
-    let changes: [(Change, bool); 7] = [
+    let oauth2: [(Change, bool); 8] = [
+        (|p| p.issuer_url = "https://op.test/".into(), true),
         (|p| p.token_endpoint = "https://op.test/new".into(), true),
         (|p| p.settings.store_tokens = true, true),
         (|p| p.issuer_url = "https://other.test".into(), false),
@@ -234,17 +242,103 @@ pub async fn links_go_when_the_provider_becomes_another(
         (|p| p.provider_preset = ProviderPreset::Github, false),
         (|p| p.settings.claims.subject = Some("email".into()), false),
     ];
-    for (index, (change, kept)) in changes.into_iter().enumerate() {
-        let back = same(&before);
-        providers.update(org, "one", back).await.unwrap();
-        let link = links.link(ada, org, before.id, "5", None);
-        link.await.unwrap();
-        let mut update = same(&before);
-        change(&mut update);
-        providers.update(org, "one", update).await.unwrap();
-        let found = links.find_by_subject(before.id, "5").await.unwrap();
-        assert_eq!(found.is_some(), kept, "change {index}");
+    // The issuer of the ID token says whose subjects they are.
+    let oidc: [(Change, bool); 5] = [
+        (|p| p.issuer_url = "https://op.test/".into(), true),
+        (|p| p.jwks_uri = Some("https://op.test/new".into()), true),
+        (|p| p.userinfo_endpoint = None, true),
+        (|p| p.issuer_url = "https://other.test".into(), false),
+        (|p| p.issuer_url = "https://op.test/a".into(), false),
+    ];
+    // A user has one id in every tenant of one cloud.
+    let microsoft: [(Change, bool); 3] = [
+        (|p| p.issuer_url = tenant("contoso"), true),
+        (|p| p.issuer_url = tenant("organizations"), true),
+        (
+            |p| p.issuer_url = "https://login.other.test/common/v2.0".into(),
+            false,
+        ),
+    ];
+    for (preset, issuer, changes) in [
+        (
+            ProviderPreset::GenericOauth2,
+            "https://op.test".into(),
+            &oauth2[..],
+        ),
+        (
+            ProviderPreset::GenericOidc,
+            "https://op.test".into(),
+            &oidc[..],
+        ),
+        (ProviderPreset::Microsoft, tenant("common"), &microsoft[..]),
+    ] {
+        let alias = preset.as_str();
+        let mut new = provider(org, alias, ProviderSettings::default());
+        new.provider_preset = preset;
+        new.issuer_url = issuer;
+        let before = providers.create(new).await.unwrap();
+        for (index, (change, kept)) in changes.iter().enumerate() {
+            let back = providers.update(org, alias, same(&before)).await.unwrap();
+            let version = back.provider.version();
+            for (account, subject) in [(ada, "5"), (eve, "6")] {
+                let link = links.link(account, org, version, subject, None);
+                assert!(link.await.unwrap().is_some());
+            }
+            let mut update = same(&before);
+            change(&mut update);
+            let updated = providers.update(org, alias, update).await.unwrap();
+            let dropped = if *kept { 0 } else { 2 };
+            assert_eq!(updated.links_dropped, dropped, "{alias} {index}");
+            let found = links.find_by_subject(before.id, "5").await.unwrap();
+            assert_eq!(found.is_some(), *kept, "{alias} {index}");
+        }
     }
+}
+
+fn tenant(name: &str) -> String {
+    format!("https://login.microsoftonline.com/{name}/v2.0")
+}
+
+/// A sign-in that read the provider before a change links nobody and keeps
+/// no token by what it learned.
+pub async fn a_sign_in_under_way_writes_nothing_to_a_changed_provider(
+    BrokerStores {
+        providers,
+        links,
+        tokens,
+        stores,
+    }: &BrokerStores,
+) {
+    let org = org(stores, "Acme").await;
+    let ada = member(stores, org, "ada@acme.test").await;
+    let created = provider(org, "one", keeps_tokens());
+    let read = providers.create(created).await.unwrap();
+    let link = |version, subject| links.link(ada, org, version, subject, None);
+    let before = link(read.version(), "1").await.unwrap().unwrap().id;
+    let mut update = same(&read);
+    update.token_endpoint = "https://op.test/new".into();
+    let now = providers.update(org, "one", update).await.unwrap().provider;
+    assert!(link(read.version(), "2").await.unwrap().is_none());
+    assert!(links.find_by_subject(read.id, "2").await.unwrap().is_none());
+    let kept = sealed("token");
+    assert!(!tokens.put(read.version(), before, &kept).await.unwrap());
+    assert!(tokens.get(org, ada, read.id).await.unwrap().is_none());
+    assert!(tokens.put(now.version(), before, &kept).await.unwrap());
+
+    // At once with the change: never one of the old provider after it.
+    for round in 0..5 {
+        let read = providers.get_by_id(read.id).await.unwrap().unwrap();
+        let mut update = same(&read);
+        update.userinfo_endpoint = Some(format!("https://{round}.test/user"));
+        let (updated, linked) = tokio::join!(
+            providers.update(org, "one", update),
+            link(read.version(), "3")
+        );
+        (updated.unwrap(), linked.unwrap());
+        assert!(links.find_by_subject(read.id, "3").await.unwrap().is_none());
+    }
+    assert!(providers.delete(org, "one").await.unwrap());
+    assert!(link(now.version(), "4").await.unwrap().is_none());
 }
 
 pub async fn a_token_is_kept_with_its_link(
@@ -259,18 +353,21 @@ pub async fn a_token_is_kept_with_its_link(
     let ada = member(stores, acme, "ada@acme.test").await;
     let eve = member(stores, acme, "eve@acme.test").await;
     let created = provider(acme, "one", keeps_tokens());
-    let one = providers.create(created).await.unwrap().id;
+    let first = providers.create(created).await.unwrap().version();
+    let one = first.id;
     let created = provider(acme, "two", keeps_tokens());
     let two = providers.create(created).await.unwrap().id;
-    let link = |account, subject: &'static str| links.link(account, acme, one, subject, None);
-    let (adas, eves) = (link(ada, "1").await.unwrap(), link(eve, "2").await.unwrap());
+    let link = |account, subject: &'static str| links.link(account, acme, first, subject, None);
+    let adas = link(ada, "1").await.unwrap().unwrap();
+    let eves = link(eve, "2").await.unwrap().unwrap();
 
-    assert!(!tokens.put(Uuid::now_v7(), &sealed("x")).await.unwrap());
+    let x = sealed("x");
+    assert!(!tokens.put(first, Uuid::now_v7(), &x).await.unwrap());
     assert!(tokens.get(acme, ada, one).await.unwrap().is_none());
-    assert!(tokens.put(adas.id, &sealed("old")).await.unwrap());
+    assert!(tokens.put(first, adas.id, &sealed("old")).await.unwrap());
     let old = tokens.get(acme, ada, one).await.unwrap().unwrap();
     let kept = sealed("ada");
-    assert!(tokens.put(adas.id, &kept).await.unwrap());
+    assert!(tokens.put(first, adas.id, &kept).await.unwrap());
     let stored = tokens.get(acme, ada, one).await.unwrap().unwrap();
     assert_eq!((stored.link_id, &stored.sealed), (adas.id, &kept));
     assert_ne!(stored.revision, old.revision);
@@ -279,20 +376,33 @@ pub async fn a_token_is_kept_with_its_link(
         assert!(other.is_none());
     }
 
-    assert!(tokens.put(eves.id, &sealed("eve")).await.unwrap());
+    assert!(tokens.put(first, eves.id, &sealed("eve")).await.unwrap());
     assert!(links.unlink(acme, ada, one).await.unwrap());
     assert!(tokens.get(acme, ada, one).await.unwrap().is_none());
-    assert_eq!(tokens.forget(globex, one).await.unwrap(), 0);
-    assert_eq!(tokens.forget(acme, one).await.unwrap(), 1);
-    assert!(tokens.get(acme, eve, one).await.unwrap().is_none());
 
-    // A sign-in that ends after the provider stopped keeping them.
+    // They go when they are no longer to be kept, or refreshed elsewhere or
+    // by another client.
     let provider = providers.get_by_id(one).await.unwrap().unwrap();
-    let mut update = same(&provider);
-    update.settings = ProviderSettings::default();
-    providers.update(acme, "one", update).await.unwrap();
-    assert!(!tokens.put(eves.id, &sealed("late")).await.unwrap());
-    assert!(tokens.get(acme, eve, one).await.unwrap().is_none());
+    type Change = fn(&mut UpdateIdentityProvider);
+    let changes: [(Change, bool); 4] = [
+        (|p| p.display_name = "Up".into(), true),
+        (|p| p.token_endpoint = "https://op.test/new".into(), false),
+        (|p| p.client_id = "other".into(), false),
+        (|p| p.settings.store_tokens = false, false),
+    ];
+    for (index, (change, kept)) in changes.into_iter().enumerate() {
+        let back = providers.update(acme, "one", same(&provider)).await;
+        let version = back.unwrap().provider.version();
+        assert!(tokens.put(version, eves.id, &sealed("eve")).await.unwrap());
+        let mut update = same(&provider);
+        change(&mut update);
+        let updated = providers.update(acme, "one", update).await.unwrap();
+        assert_eq!(updated.links_dropped, 0);
+        let found = tokens.get(acme, eve, one).await.unwrap();
+        assert_eq!(found.is_some(), kept, "change {index}");
+    }
+    let off = providers.get_by_id(one).await.unwrap().unwrap().version();
+    assert!(!tokens.put(off, eves.id, &sealed("late")).await.unwrap());
 }
 
 /// A refresh token may be good for one use.
@@ -307,15 +417,17 @@ pub async fn one_refreshes_a_token_at_a_time(
     let org = org(stores, "Acme").await;
     let ada = member(stores, org, "ada@acme.test").await;
     let created = provider(org, "one", keeps_tokens());
-    let one = providers.create(created).await.unwrap().id;
-    let link = links.link(ada, org, one, "1", None).await.unwrap().id;
-    tokens.put(link, &sealed("first")).await.unwrap();
+    let version = providers.create(created).await.unwrap().version();
+    let one = version.id;
+    let link = links.link(ada, org, version, "1", None).await.unwrap();
+    let link = link.unwrap().id;
+    tokens.put(version, link, &sealed("first")).await.unwrap();
     let revision = || async {
         let kept = tokens.get(org, ada, one).await.unwrap();
         kept.unwrap().revision
     };
     let first = revision().await;
-    let now = Utc::now();
+    let now = Utc::now().trunc_subsecs(6);
     let claim = |revision, seconds| {
         let now = now + Duration::seconds(seconds);
         tokens.claim_refresh(link, revision, now, now + Duration::seconds(30))
@@ -324,13 +436,20 @@ pub async fn one_refreshes_a_token_at_a_time(
     assert!(left.unwrap() ^ right.unwrap());
     assert!(!claim(first, 29).await.unwrap());
     assert!(claim(first, 30).await.unwrap(), "whoever had it is gone");
-    tokens.release_refresh(link, first).await.unwrap();
-    assert!(claim(first, 0).await.unwrap());
+    // Its failure is everybody's for a while.
+    let until = now + Duration::seconds(40);
+    tokens.fail_refresh(link, first, until).await.unwrap();
+    let kept = tokens.get(org, ada, one).await.unwrap().unwrap();
+    assert_eq!(kept.refresh_failed_until, Some(until));
+    assert!(!claim(first, 39).await.unwrap());
+    assert!(claim(first, 40).await.unwrap());
 
     assert!(tokens
         .replace(link, first, &sealed("second"))
         .await
         .unwrap());
+    let kept = tokens.get(org, ada, one).await.unwrap().unwrap();
+    assert_eq!(kept.refresh_failed_until, None);
     let second = revision().await;
     assert!(!claim(first, 60).await.unwrap(), "it was refreshed");
     assert!(claim(second, 0).await.unwrap());
@@ -349,9 +468,11 @@ pub async fn a_token_is_replaced_by_who_read_it(
     let org = org(stores, "Acme").await;
     let ada = member(stores, org, "ada@acme.test").await;
     let created = provider(org, "one", keeps_tokens());
-    let one = providers.create(created).await.unwrap().id;
-    let link = links.link(ada, org, one, "1", None).await.unwrap().id;
-    tokens.put(link, &sealed("first")).await.unwrap();
+    let version = providers.create(created).await.unwrap().version();
+    let one = version.id;
+    let link = links.link(ada, org, version, "1", None).await.unwrap();
+    let link = link.unwrap().id;
+    tokens.put(version, link, &sealed("first")).await.unwrap();
     let read = tokens.get(org, ada, one).await.unwrap().unwrap();
     let (a, b) = (sealed("a"), sealed("b"));
     let (left, right) = tokio::join!(

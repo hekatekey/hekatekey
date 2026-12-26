@@ -90,6 +90,7 @@ const TOKEN_READERS: &str = "tokenReaders";
 const SEPARATOR: &str = "##";
 
 /// What this server does whatever `config` says, and the value that says it.
+/// A provider that is sent no PKCE has none of it.
 const CONFIG_IN_FORCE: [(&str, &str); 5] = [
     ("useJwksUrl", "true"),
     ("validateSignature", "true"),
@@ -158,7 +159,11 @@ fn read_config(body: &Map<String, Value>) -> Result<Map<String, Value>, Refusal>
 /// The members of `body` that ask for something this server does not do.
 /// Those that would keep somebody out, or add a step to the sign-in, are
 /// refused.
-fn unread(body: &Map<String, Value>, config: &Map<String, Value>) -> Result<Vec<String>, Refusal> {
+fn unread(
+    preset: ProviderPreset,
+    body: &Map<String, Value>,
+    config: &Map<String, Value>,
+) -> Result<Vec<String>, Refusal> {
     if body.get("postBrokerLoginFlowAlias").is_some_and(asks) {
         return Err(Refusal::invalid(
             "`postBrokerLoginFlowAlias` is not supported",
@@ -182,6 +187,7 @@ fn unread(body: &Map<String, Value>, config: &Map<String, Value>) -> Result<Vec<
             continue;
         }
         let in_force = CONFIG_IN_FORCE.iter().find(|(known, _)| known == name);
+        let in_force = in_force.filter(|_| preset.uses_pkce() || !name.starts_with("pkce"));
         let ignored = match in_force {
             Some((_, says)) => value.as_str().is_some_and(|v| !v.is_empty() && v != *says),
             None => asks(value),
@@ -357,7 +363,6 @@ pub fn read(
     existing: Option<&IdentityProvider>,
 ) -> Result<(ProviderInput, Vec<String>), Refusal> {
     let config = read_config(body)?;
-    let unread = unread(body, &config)?;
     let alias = existing
         .map(|p| p.alias.clone())
         .or_else(|| {
@@ -374,6 +379,7 @@ pub fn read(
         .unwrap_or("oidc");
     let preset = ProviderPreset::parse(provider_id_raw)
         .ok_or_else(|| Refusal::invalid(format!("unsupported providerId {provider_id_raw:?}")))?;
+    let unread = unread(preset, body, &config)?;
 
     let display_name = body
         .get("displayName")
@@ -472,5 +478,18 @@ mod tests {
         let (input, unread) = read(&body(top, config), None).unwrap();
         assert_eq!(input.client_id, "app");
         assert_eq!(unread, ["organizationId", "config.syncMode"]);
+
+        let config = json!({"pkceEnabled": "true", "pkceMethod": "S256"});
+        for (provider, named) in [
+            ("oidc", &[][..]),
+            ("facebook", &["config.pkceEnabled", "config.pkceMethod"][..]),
+        ] {
+            let top = json!({ "providerId": provider });
+            let (_, unread) = read(&body(top, config.clone()), None).unwrap();
+            assert_eq!(unread, named, "{provider}");
+        }
+        let top = json!({"providerId": "facebook"});
+        let (_, unread) = read(&body(top, json!({"pkceEnabled": "false"})), None).unwrap();
+        assert!(unread.is_empty());
     }
 }

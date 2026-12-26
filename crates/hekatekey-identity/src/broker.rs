@@ -118,7 +118,7 @@ pub fn parse_discovery_document(
         Ok(raw.to_string())
     };
     let issuer = required("issuer")?;
-    if issuer.trim_end_matches('/') != expected_issuer.trim_end_matches('/') {
+    if !same_issuer(&issuer, expected_issuer) {
         return Err(BrokerError::InvalidDiscovery(format!(
             "discovery issuer {issuer:?} does not match expected issuer {expected_issuer:?}"
         )));
@@ -183,7 +183,7 @@ impl IdentityProvider {
         if preset != update.provider_preset {
             return false;
         }
-        let same_issuer = self.issuer_url == update.issuer_url;
+        let same_issuer = same_issuer(&self.issuer_url, &update.issuer_url);
         if preset == ProviderPreset::Microsoft {
             return microsoft::same_cloud(&self.issuer_url, &update.issuer_url);
         }
@@ -197,6 +197,37 @@ impl IdentityProvider {
             && self.settings.claims.subject == update.settings.claims.subject
     }
 
+    /// Whether the tokens kept are still wanted after `update`, and would be
+    /// refreshed at the same place by the same client.
+    pub fn keeps_tokens(&self, update: &UpdateIdentityProvider) -> bool {
+        update.settings.store_tokens
+            && self.token_endpoint == update.token_endpoint
+            && self.client_id == update.client_id
+    }
+
+    /// Whether `update` changes who answers for the users or whom they become
+    /// here, asks more of the provider, or gives its tokens to more: that is
+    /// for who administers everything.
+    pub fn widened_by(&self, update: &UpdateIdentityProvider) -> bool {
+        self.provider_preset != update.provider_preset
+            || self.issuer_url != update.issuer_url
+            || self.authorization_endpoint != update.authorization_endpoint
+            || self.token_endpoint != update.token_endpoint
+            || self.jwks_uri != update.jwks_uri
+            || self.userinfo_endpoint != update.userinfo_endpoint
+            || self.client_id != update.client_id
+            || (update.link_by_verified_email && !self.link_by_verified_email)
+            || update.scopes.iter().any(|s| !self.scopes.contains(s))
+            || self.settings.widened_by(&update.settings)
+    }
+
+    pub fn version(&self) -> ProviderVersion {
+        ProviderVersion {
+            id: self.id,
+            updated_at: self.updated_at,
+        }
+    }
+
     /// Whether the provider's word that it verified an email counts. A GitHub
     /// or GitLab of one's own may confirm none, and mark them all the same.
     pub fn confirms_emails(&self) -> bool {
@@ -207,6 +238,28 @@ impl IdentityProvider {
         let public = preset.endpoints(&ProviderSettings::default()).userinfo;
         self.settings.confirms_emails || self.userinfo_endpoint == public
     }
+}
+
+/// Whether both name one issuer: a discovery document may write it with or
+/// without the slash at the end.
+pub fn same_issuer(one: &str, other: &str) -> bool {
+    one.trim_end_matches('/') == other.trim_end_matches('/')
+}
+
+/// A provider as somebody read it. What they learned from it is written only
+/// if it did not change since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProviderVersion {
+    pub id: Uuid,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// What an update left.
+#[derive(Clone, Debug)]
+pub struct UpdatedIdentityProvider {
+    pub provider: IdentityProvider,
+    /// The links to accounts that went ([`IdentityProvider::keeps_subjects`]).
+    pub links_dropped: u64,
 }
 
 /// Input to create or update an Identity Provider, shared between the native
@@ -233,6 +286,41 @@ pub struct ProviderInput {
     /// When `true`, fetch `{issuer_url}/.well-known/openid-configuration` to
     /// populate any omitted endpoints.
     pub discover: bool,
+}
+
+impl ProviderInput {
+    /// What this asks of `before`, as far as can be known without asking the
+    /// provider.
+    pub fn asked_of(&self, before: &IdentityProvider) -> UpdateIdentityProvider {
+        let given = |value: &Option<String>| {
+            let value = value.as_deref().map(str::trim).filter(|v| !v.is_empty());
+            value.map(str::to_string)
+        };
+        let kept = |issuer: &String| self.discover && same_issuer(issuer, &before.issuer_url);
+        let words = self.scopes.iter().flatten();
+        let words = words.flat_map(|item| item.split_whitespace().map(str::to_string));
+        UpdateIdentityProvider {
+            display_name: before.display_name.clone(),
+            provider_preset: self.preset,
+            issuer_url: given(&self.issuer_url)
+                .filter(|issuer| !kept(issuer))
+                .unwrap_or_else(|| before.issuer_url.clone()),
+            authorization_endpoint: given(&self.authorization_endpoint)
+                .unwrap_or_else(|| before.authorization_endpoint.clone()),
+            token_endpoint: given(&self.token_endpoint)
+                .unwrap_or_else(|| before.token_endpoint.clone()),
+            jwks_uri: given(&self.jwks_uri).or_else(|| before.jwks_uri.clone()),
+            userinfo_endpoint: given(&self.userinfo_endpoint)
+                .or_else(|| before.userinfo_endpoint.clone()),
+            client_id: self.client_id.trim().to_string(),
+            encrypted_client_secret: before.encrypted_client_secret.clone(),
+            scopes: words.collect(),
+            enabled: self.enabled,
+            jit_provisioning: self.jit_provisioning,
+            link_by_verified_email: self.link_by_verified_email,
+            settings: self.settings.clone().normalized(),
+        }
+    }
 }
 
 /// Parameters for creating a new [`IdentityProvider`].
@@ -752,8 +840,8 @@ pub struct IdTokenRules<'a> {
 /// 1. Asymmetric signature only (`JwsAlgorithm::ASYMMETRIC` — `none` and HMAC
 ///    are refused).
 /// 2. `iss` is the provider's (for Microsoft, see [`microsoft`]).
-/// 3. `aud` contains the client id, and if `aud` has multiple entries,
-///    `azp` (when present) equals it (OIDC Core §3.1.3.7).
+/// 3. `aud` contains the client id, and `azp`, when present, equals it (OIDC
+///    Core §3.1.3.7).
 /// 4. `exp` (required), `nbf`, `iat` pass [`check_times`] with leeway.
 /// 5. `nonce` matches in constant time; it is required, except of a provider
 ///    that sends none ([`ProviderPreset::requires_nonce`]).
@@ -792,14 +880,11 @@ pub fn verify_upstream_id_token(
             "audience does not contain client_id".into(),
         ));
     }
-    if aud.len() > 1 {
-        if let Some(azp) = claims.get("azp").and_then(Value::as_str) {
-            if azp != expected_client_id {
-                return Err(BrokerError::InvalidClaims(
-                    "authorized party (azp) does not match client_id".into(),
-                ));
-            }
-        }
+    let azp = claims.get("azp");
+    if azp.is_some_and(|azp| azp.as_str() != Some(expected_client_id)) {
+        return Err(BrokerError::InvalidClaims(
+            "authorized party (azp) does not match client_id".into(),
+        ));
     }
 
     check_times(
@@ -1014,13 +1099,14 @@ pub trait IdentityProviderStore: Send + Sync {
     async fn list_enabled(&self, org_id: Uuid) -> Result<Vec<IdentityProvider>, Error>;
 
     /// Drops the links to accounts that no longer mean the same person
-    /// ([`IdentityProvider::keeps_subjects`]).
+    /// ([`IdentityProvider::keeps_subjects`]), and the tokens that are no
+    /// longer to be kept ([`IdentityProvider::keeps_tokens`]).
     async fn update(
         &self,
         org_id: Uuid,
         alias: &str,
         update: UpdateIdentityProvider,
-    ) -> Result<IdentityProvider, Error>;
+    ) -> Result<UpdatedIdentityProvider, Error>;
 
     async fn delete(&self, org_id: Uuid, alias: &str) -> Result<bool, Error>;
 }
@@ -1041,6 +1127,14 @@ pub trait BrokerStateStore: Send + Sync {
     async fn purge_expired(&self, before: DateTime<Utc>) -> Result<u64, Error>;
 }
 
+/// The link whose subject was the former one of its user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenamedLink {
+    pub account_id: Uuid,
+    /// The new subject had a link already, so this one went.
+    pub removed: bool,
+}
+
 /// Storage for links between local accounts and upstream broker subjects.
 #[async_trait]
 pub trait FederatedIdentityStore: Send + Sync {
@@ -1056,19 +1150,26 @@ pub trait FederatedIdentityStore: Send + Sync {
         account_id: Uuid,
     ) -> Result<Vec<FederatedIdentityLink>, Error>;
 
-    /// Create a link (or return the existing link on concurrent race).
+    /// Create a link (or return the existing link on concurrent race). `None`
+    /// when `provider` changed since it was read, or is gone.
     async fn link(
         &self,
         account_id: Uuid,
         org_id: Uuid,
-        provider_id: Uuid,
+        provider: ProviderVersion,
         external_subject: &str,
         external_email: Option<&str>,
-    ) -> Result<FederatedIdentityLink, Error>;
+    ) -> Result<Option<FederatedIdentityLink>, Error>;
 
-    /// Give the link with the subject `from` the subject `to`, unless a link
-    /// has it already. Returns whether there was one to change.
-    async fn rename_subject(&self, provider_id: Uuid, from: &str, to: &str) -> Result<bool, Error>;
+    /// Give the link with the subject `from` the subject `to`, or remove it
+    /// when a link has that one already. `None` when there is none with
+    /// `from`.
+    async fn rename_subject(
+        &self,
+        provider_id: Uuid,
+        from: &str,
+        to: &str,
+    ) -> Result<Option<RenamedLink>, Error>;
 
     async fn unlink(
         &self,
@@ -1085,6 +1186,8 @@ pub struct StoredBrokerToken {
     pub link_id: Uuid,
     /// Changes with every write.
     pub revision: Uuid,
+    /// The provider did not refresh it: nobody asks again before this.
+    pub refresh_failed_until: Option<DateTime<Utc>>,
     pub sealed: SealedPrivateKey,
 }
 
@@ -1098,9 +1201,15 @@ pub fn broker_token_label(org_id: Uuid, link_id: Uuid) -> String {
 /// it.
 #[async_trait]
 pub trait BrokerTokenStore: Send + Sync {
-    /// Keep `sealed` for `link_id`, in place of what was kept. `false` when
-    /// there is no such link, or its provider no longer keeps tokens.
-    async fn put(&self, link_id: Uuid, sealed: &SealedPrivateKey) -> Result<bool, Error>;
+    /// Keep `sealed`, issued by `provider`, for its link `link_id`, in place
+    /// of what was kept. `false` when there is no such link, the provider
+    /// changed since it was read, or it does not keep tokens.
+    async fn put(
+        &self,
+        provider: ProviderVersion,
+        link_id: Uuid,
+        sealed: &SealedPrivateKey,
+    ) -> Result<bool, Error>;
 
     /// What is kept for `account_id` at `provider_id`: the newest, when the
     /// account has more links than one there.
@@ -1119,9 +1228,10 @@ pub trait BrokerTokenStore: Send + Sync {
         sealed: &SealedPrivateKey,
     ) -> Result<bool, Error>;
 
-    /// Take the refresh of what is kept, if it still is `revision` and nobody
-    /// has it at `now`. It is the caller's until `until`, or until the token
-    /// is written or [`Self::release_refresh`] is called.
+    /// Take the refresh of what is kept, if it still is `revision`, nobody
+    /// has it at `now` and none failed just before. It is the caller's until
+    /// `until`, or until the token is written or [`Self::fail_refresh`] is
+    /// called.
     async fn claim_refresh(
         &self,
         link_id: Uuid,
@@ -1130,11 +1240,14 @@ pub trait BrokerTokenStore: Send + Sync {
         until: DateTime<Utc>,
     ) -> Result<bool, Error>;
 
-    /// Let another refresh `revision`: this one failed.
-    async fn release_refresh(&self, link_id: Uuid, revision: Uuid) -> Result<(), Error>;
-
-    /// Forget every token of `provider_id`. Returns how many there were.
-    async fn forget(&self, org_id: Uuid, provider_id: Uuid) -> Result<u64, Error>;
+    /// The refresh of `revision` failed: nobody takes it again before
+    /// `until`.
+    async fn fail_refresh(
+        &self,
+        link_id: Uuid,
+        revision: Uuid,
+        until: DateTime<Utc>,
+    ) -> Result<(), Error>;
 }
 
 #[cfg(test)]
@@ -1699,6 +1812,18 @@ mod tests {
             ),
             Err(BrokerError::InvalidClaims(_))
         ));
+
+        // So is one for this client alone, or that is no text.
+        for azp in [json!("client-b"), json!(["client-a"])] {
+            let claims = json!({
+                "iss": "https://appleid.apple.com", "sub": "apple-sub-1", "aud": "client-a",
+                "azp": azp, "exp": now.timestamp() + 300, "nonce": "n1",
+            });
+            let token = signing_key.sign(&json!({ "kid": "k1" }), &claims).unwrap();
+            let issuer = "https://appleid.apple.com";
+            let refused = check(&token, &jwks, issuer, "client-a", "n1", now);
+            assert!(matches!(refused, Err(BrokerError::InvalidClaims(_))));
+        }
 
         // Multi-audience with matching azp + string email_verified succeeds.
         let good_azp = signing_key

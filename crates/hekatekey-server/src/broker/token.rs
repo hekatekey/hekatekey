@@ -1,6 +1,7 @@
 //! The tokens an upstream provider issued, kept sealed for the applications
 //! a user lets use them (`storeTokens`).
 
+use axum::http::StatusCode;
 use chrono::{Duration, Utc};
 use hekatekey_identity::broker::{
     broker_token_label, refresh_due, refreshed_token, token_to_keep, IdentityProvider,
@@ -21,8 +22,19 @@ const MIN_VALIDITY: Duration = Duration::seconds(5);
 /// to answer.
 const REFRESH_LEASE: Duration = Duration::seconds(30);
 
+/// How long the failure of one refresh is that of whoever asks: a provider may
+/// take a refresh token sent again for a stolen one.
+const REFRESH_FAILURE: Duration = Duration::seconds(10);
+
 /// How often the others look whether it is done.
 const REFRESH_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+fn sealed() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "this server is sealed; unseal it to use the identity provider's tokens",
+    )
+}
 
 fn seal(
     state: &HekatekeyState,
@@ -30,6 +42,9 @@ fn seal(
     link_id: Uuid,
     token: &Map<String, Value>,
 ) -> Result<SealedPrivateKey, ApiError> {
+    if state.is_sealed() {
+        return Err(sealed());
+    }
     let text = serde_json::to_vec(token).map_err(|e| internal_error("writing a token", e))?;
     state
         .tokens
@@ -63,8 +78,9 @@ pub(super) async fn keep(
         link_id,
         &token_to_keep(answer, Utc::now()),
     )?;
-    let kept = state.storage.broker_tokens.put(link_id, &sealed).await;
-    // Unlinked meanwhile, or the provider no longer keeps tokens: none is kept.
+    let tokens = &state.storage.broker_tokens;
+    let kept = tokens.put(provider.version(), link_id, &sealed).await;
+    // Unlinked meanwhile, or the provider changed: none is kept.
     kept.map(|_| ())
         .map_err(|e| internal_error("keeping an upstream token", e))
 }
@@ -77,6 +93,9 @@ pub(crate) async fn current(
     provider: &IdentityProvider,
     account_id: Uuid,
 ) -> Result<Option<Map<String, Value>>, ApiError> {
+    if state.is_sealed() {
+        return Err(sealed());
+    }
     let store = &state.storage.broker_tokens;
     let give_up = Utc::now() + REFRESH_LEASE;
     loop {
@@ -90,6 +109,9 @@ pub(crate) async fn current(
         let Some(refresh_token) = refresh_due(&kept, now, MIN_VALIDITY) else {
             return Ok(Some(kept));
         };
+        if stored.refresh_failed_until.is_some_and(|until| now < until) {
+            return Err(not_renewed());
+        }
         let claimed = store
             .claim_refresh(stored.link_id, stored.revision, now, now + REFRESH_LEASE)
             .await
@@ -100,7 +122,17 @@ pub(crate) async fn current(
             // To its end, even if whoever asked goes away: the provider may
             // have changed the refresh token already.
             let refreshed = tokio::spawn(async move {
-                refresh(&state, &provider, &stored, &kept, &refresh_token).await
+                let refreshed = refresh(&state, &provider, &stored, &kept, &refresh_token).await;
+                if refreshed.is_err() {
+                    // Free for the next one, but not to ask at once again.
+                    let (tokens, until) =
+                        (&state.storage.broker_tokens, Utc::now() + REFRESH_FAILURE);
+                    let told = tokens.fail_refresh(stored.link_id, stored.revision, until);
+                    if let Err(e) = told.await {
+                        tracing::warn!(error = %e, "recording a failed token refresh");
+                    }
+                }
+                refreshed
             });
             let refreshed = refreshed.await;
             let refreshed =
@@ -136,8 +168,6 @@ async fn refresh(
     ];
     let answer = request_token(state, provider, &grant).await;
     let Some(answer) = answer.ok().filter(|t| t.contains_key("access_token")) else {
-        let released = store.release_refresh(stored.link_id, stored.revision).await;
-        released.map_err(|e| internal_error("releasing a token refresh", e))?;
         return Err(not_renewed());
     };
     let next = refreshed_token(kept, answer, Utc::now());

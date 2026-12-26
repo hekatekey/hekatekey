@@ -506,7 +506,7 @@ async fn complete(
         client_ctx,
         &Voucher {
             org_id,
-            provider_id: provider.id,
+            provider: provider.version(),
             alias: &provider.alias,
             issuer: &provider.issuer_url,
             protocol: Protocol::Oidc,

@@ -311,6 +311,7 @@ macro_rules! broker_contract {
             broker::an_organization_has_one_default_provider,
             broker::links_go_when_the_provider_becomes_another,
             broker::a_token_is_kept_with_its_link,
+            broker::a_sign_in_under_way_writes_nothing_to_a_changed_provider,
             broker::a_token_is_replaced_by_who_read_it,
             broker::a_link_takes_a_new_subject_once,
             broker::one_refreshes_a_token_at_a_time,

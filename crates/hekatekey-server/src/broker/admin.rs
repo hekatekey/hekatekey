@@ -500,9 +500,14 @@ pub async fn update_identity_provider(
     )
     .await?;
 
-    let updated = super::update_provider(&state, &before, prepared)
+    let updated = state
+        .storage
+        .identity_providers
+        .update(user.org_id, &before.alias, prepared.into())
         .await
         .map_err(store_error)?;
+    let links_dropped = updated.links_dropped;
+    let updated = updated.provider;
 
     login_hardening::record(
         &state,
@@ -514,6 +519,7 @@ pub async fn update_identity_provider(
                 "providerId": updated.id,
                 "alias": updated.alias,
                 "enabled": updated.enabled,
+                "linksDropped": links_dropped,
             })),
     )
     .await;

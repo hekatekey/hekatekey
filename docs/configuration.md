@@ -594,7 +594,9 @@ all, so theirs count as verified only with the setting `confirmsEmails`.
 
 A Microsoft user is known by the `tid` and `oid` of the ID token, the same for
 every application, and is refused without them. A link that an earlier version
-made by `sub` is rewritten the next time its user signs in. Work and school and
+made by `sub` is rewritten the next time its user signs in, or removed when the
+user has one by the new name, with an audit event (`broker_identity_renamed`)
+either way. Work and school and
 personal accounts follow the same rules; a personal account has not been tried
 with the real service.
 
@@ -609,7 +611,10 @@ address of return, as for all of them, is `/auth/broker/{org}/{alias}/callback`
 or `/realms/{realm}/broker/{alias}/endpoint`, whichever the sign-in started at.
 
 `settings` has the rest. A setting that means nothing to the provider is
-refused, and so is a name this server does not know. The Admin API refuses an
+refused, and so is a name this server does not know. In the Admin API only
+who administers the whole realm adds a provider, changes who answers for its
+users, asks it for more (`defaultScope`, `offlineAccess`) or gives its tokens
+to more; `manage-identity-providers` alone does the rest. That API refuses an
 unknown `config` name that sounds like a restriction (a domain, a tenant, a
 filter) and names the others in the `Hekatekey-Without-Effect` header.
 
@@ -630,21 +635,29 @@ filter) and names the others in the `Hekatekey-Without-Effect` header.
 | `profileFields` | Facebook: more fields to ask for. |
 | `storeTokens` | Keep the tokens the provider issues, sealed under the root key. |
 | `grantReadToken` | Give the users this provider creates the role that reads them. |
-| `tokenReaders` | The `clientId`s of the applications that may read them; none by default. |
+| `tokenReaders` | The `clientId`s of the applications that may read them; none by default. A name stays here when its client is deleted, and a client made with it later is a reader too: take it out. |
 | `shareRefreshToken` | Give those applications the refresh token too. |
 | `defaultProvider` | A sign-in goes straight to this provider, at most one of the organization's. Whoever comes back without having signed in gets the page, and so does a request with an empty `kc_idp_hint`. |
 | `hideOnLogin` | Leave it out of the sign-in page. `kc_idp_hint` still names it. |
 
 The client secret must be entered again when the kind of provider, the token
-endpoint, the client id or the way of authenticating changes. When the server
-that says who the users are changes, their links are removed.
+endpoint, the client id or the way of authenticating changes.
+
+When the server that says who the users are changes, their links are removed,
+and do not come back with the old configuration: each user is linked, or
+created, as at a first sign-in. The audit event of the change
+(`identity_provider_updated`) says how many went, in `linksDropped`. A slash at
+the end of the issuer makes no other server: with `discover` the issuer stays
+as the provider's document writes it, and without it as given, which must be
+the one in its tokens. A sign-in under way during a change may be told to start
+again.
 
 With `storeTokens`, an application reads what the provider issued for its user at
 `GET /realms/{realm}/broker/{alias}/token`, with an access token that has the
 role `read-token` of the client `broker`, issued to one of the `tokenReaders`.
 The refresh token is left out unless `shareRefreshToken` is on, and each read is
 in the audit log. An access token about to end is refreshed first, once however
-many ask. Turning the setting off deletes them, and so does a new token
+many ask; when that fails, the next try is ten seconds later. Turning the setting off deletes them, and so does a new token
 endpoint or client id.
 
 When the user cancels at the provider or it fails, the browser returns to the

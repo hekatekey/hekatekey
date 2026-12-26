@@ -316,6 +316,14 @@ impl ProviderSettings {
         {
             return Err(refuse("client_auth", "Apple takes only client_secret_post"));
         }
+        if let Some(audience) = &self.client_assertion_audience {
+            if audience.len() > MAX_SETTING_LEN || audience.chars().any(char::is_control) {
+                return Err(refuse(
+                    "client_assertion_audience",
+                    "is too long or has control characters",
+                ));
+            }
+        }
         if self.token_readers.len() > MAX_TOKEN_READERS
             || self.token_readers.iter().any(|r| r.len() > MAX_SETTING_LEN)
         {
@@ -377,9 +385,31 @@ impl ProviderSettings {
         Ok(())
     }
 
+    /// Whether `update` decides otherwise who signs in as whom, asks more of
+    /// the provider, or gives the tokens it issues to more.
+    pub(super) fn widened_by(&self, update: &Self) -> bool {
+        let fields = |settings: &Self| {
+            let fields = settings.profile_fields.as_deref().unwrap_or_default();
+            let fields = fields.split(',').map(|f| f.trim().to_string());
+            fields.filter(|f| !f.is_empty()).collect::<Vec<_>>()
+        };
+        let on = |before: bool, after: bool| after && !before;
+        let asked = fields(self);
+        self.trust() != update.trust()
+            || on(self.offline_access, update.offline_access)
+            || on(self.store_tokens, update.store_tokens)
+            || on(self.share_refresh_token, update.share_refresh_token)
+            || on(self.grant_read_token, update.grant_read_token)
+            || fields(update).iter().any(|f| !asked.contains(f))
+            || update
+                .token_readers
+                .iter()
+                .any(|r| !self.token_readers.contains(r))
+    }
+
     /// These settings without those that say nothing about who signs in as
     /// whom.
-    pub fn trust(&self) -> ProviderSettings {
+    fn trust(&self) -> ProviderSettings {
         ProviderSettings {
             offline_access: false,
             profile_fields: None,
@@ -492,6 +522,15 @@ mod tests {
                 ProviderPreset::GenericOidc,
                 json!({"clientAuth": "client_secret_jwt", "clientAssertionAlg": "none"}),
             ),
+            (
+                ProviderPreset::GenericOidc,
+                json!({"clientAuth": "client_secret_jwt", "clientAssertionAudience": "a\nb"}),
+            ),
+            (
+                ProviderPreset::GenericOidc,
+                json!({"clientAuth": "client_secret_jwt",
+                       "clientAssertionAudience": "a".repeat(600)}),
+            ),
         ] {
             let refused = settings(given.clone()).normalized().validate(preset);
             assert!(refused.is_err(), "{preset} {given}");
@@ -513,6 +552,28 @@ mod tests {
         ] {
             assert_eq!(settings(given).validate(preset), Ok(()));
         }
+    }
+
+    #[test]
+    fn asking_more_or_giving_more_widens_and_less_does_not() {
+        let little = settings(json!({}));
+        for (more, widens) in [
+            (json!({"offlineAccess": true}), true),
+            (json!({"storeTokens": true}), true),
+            (json!({"shareRefreshToken": true}), true),
+            (json!({"grantReadToken": true}), true),
+            (json!({"tokenReaders": ["web"]}), true),
+            (json!({"profileFields": "birthday"}), true),
+            (json!({"hideOnLogin": true}), false),
+            (json!({"defaultProvider": true}), false),
+        ] {
+            let more = settings(more);
+            assert_eq!(little.widened_by(&more), widens, "{more:?}");
+            assert!(!more.widened_by(&little), "{more:?}");
+        }
+        // Whoever is kept out is a matter of trust both ways.
+        let filtered = settings(json!({"claimFilter": {"name": "a", "value": "b"}}));
+        assert!(little.widened_by(&filtered) && filtered.widened_by(&little));
     }
 
     #[test]

@@ -18,7 +18,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::broker::{IdentityProvider, NewIdentityProvider, ProviderPreset};
+use hekatekey_identity::broker::{IdentityProvider, ProviderPreset, UpdateIdentityProvider};
 use hekatekey_identity::keycloak_representation::identity_provider::{read, representation};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -29,26 +29,15 @@ use crate::broker::prepare_provider;
 use crate::HekatekeyState;
 
 /// An identity provider signs in whoever it vouches for, administrators
-/// included. So a caller with less than the whole realm may not add one, nor
-/// change who answers for an existing one or have it link members by email.
+/// included, and its tokens are its users'. So a caller with less than the
+/// whole realm may not add one, nor widen what an existing one is trusted
+/// with ([`IdentityProvider::widened_by`]).
 fn check_trust(
     admin: &Admin,
-    before: Option<&IdentityProvider>,
-    after: &NewIdentityProvider,
+    before: &IdentityProvider,
+    after: &UpdateIdentityProvider,
 ) -> KcResult<()> {
-    let Some(before) = before else {
-        return admin.check_everything();
-    };
-    let links = after.link_by_verified_email && !before.link_by_verified_email;
-    let moved = before.provider_preset != after.provider_preset
-        || before.issuer_url != after.issuer_url
-        || before.authorization_endpoint != after.authorization_endpoint
-        || before.token_endpoint != after.token_endpoint
-        || before.jwks_uri != after.jwks_uri
-        || before.userinfo_endpoint != after.userinfo_endpoint
-        || before.client_id != after.client_id
-        || before.settings.trust() != after.settings.trust();
-    if links || moved {
+    if before.widened_by(after) {
         admin.check_everything()?;
     }
     Ok(())
@@ -93,11 +82,11 @@ pub(super) async fn create(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
+    admin.check_everything()?;
     let body = object(body)?;
     let (input, unread) = read(&body, None)?;
     let id = Uuid::now_v7();
     let prepared = prepare_provider(&state, realm.org_id, id, input, None).await?;
-    check_trust(&admin, None, &prepared)?;
     if crate::broker::alias_taken(&state, realm.org_id, &prepared.alias).await? {
         return Err(KcError::conflict(format!(
             "Identity Provider {} already exists.",
@@ -164,11 +153,18 @@ pub(super) async fn update(
         .ok_or_else(|| KcError::not_found("Identity provider not found"))?;
     let body = object(body)?;
     let (input, unread) = read(&body, Some(&existing))?;
-    let prepared =
-        prepare_provider(&state, realm.org_id, existing.id, input, Some(&existing)).await?;
-    check_trust(&admin, Some(&existing), &prepared)?;
+    // Before anything is asked of anybody, and again with the answer.
+    check_trust(&admin, &existing, &input.asked_of(&existing))?;
+    let prepared = prepare_provider(&state, realm.org_id, existing.id, input, Some(&existing));
+    let update = UpdateIdentityProvider::from(prepared.await?);
+    check_trust(&admin, &existing, &update)?;
 
-    let updated = crate::broker::update_provider(&state, &existing, prepared).await?;
+    let providers = &state.storage.identity_providers;
+    let updated = providers
+        .update(realm.org_id, &existing.alias, update)
+        .await?;
+    let links_dropped = updated.links_dropped;
+    let updated = updated.provider;
 
     let mut event = client_ctx
         .event(AuditEventType::IdentityProviderUpdated)
@@ -177,6 +173,7 @@ pub(super) async fn update(
             "providerId": updated.id,
             "alias": updated.alias,
             "enabled": updated.enabled,
+            "linksDropped": links_dropped,
         }));
     if let crate::Principal::User { user_id, .. } = admin.principal {
         event = event.actor_user(user_id);

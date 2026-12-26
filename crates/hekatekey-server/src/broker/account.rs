@@ -8,12 +8,13 @@ use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{
     resolve_broker_identity, AccountResolution, AccountResolutionPolicy, BrokerError,
-    ExistingUserMatch, FederatedIdentityLink, FederatedIdentityStore, VerifiedUpstreamIdentity,
+    ExistingUserMatch, FederatedIdentityLink, FederatedIdentityStore, ProviderVersion, RenamedLink,
+    VerifiedUpstreamIdentity,
 };
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::{AccountEmail, ScimStoreError, UserWrite};
-use serde_json::{json, Map};
+use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::auth::login_hardening::{self, ClientContext};
@@ -30,7 +31,8 @@ const DOMAIN: &str = "broker";
 #[derive(Clone, Copy)]
 pub(crate) struct Voucher<'a> {
     pub org_id: Uuid,
-    pub provider_id: Uuid,
+    /// As the sign-in read it.
+    pub provider: ProviderVersion,
     pub alias: &'a str,
     /// The OpenID Connect issuer, or the SAML entity id.
     pub issuer: &'a str,
@@ -92,44 +94,50 @@ impl Voucher<'_> {
         subject: &str,
     ) -> Result<Option<FederatedIdentityLink>, ApiError> {
         self.links(state)
-            .find_by_subject(self.provider_id, subject)
+            .find_by_subject(self.provider.id, subject)
             .await
             .map_err(|e| internal_error("looking up a federated identity", e))
     }
 
-    /// The link of `identity`, found by what it was known by before if need
-    /// be.
+    /// The link of `identity`. One by what it was known by before becomes
+    /// this one, or goes if there is this one.
     async fn link_of(
         &self,
         state: &HekatekeyState,
+        ctx: &ClientContext,
         identity: &VerifiedUpstreamIdentity,
     ) -> Result<Option<FederatedIdentityLink>, ApiError> {
         let subject = &identity.subject;
-        let linked = self.linked(state, subject).await?;
-        let Some(former) = identity
-            .former_subject
-            .as_deref()
-            .filter(|_| linked.is_none())
-        else {
-            return Ok(linked);
-        };
-        self.links(state)
-            .rename_subject(self.provider_id, former, subject)
-            .await
-            .map_err(|e| internal_error("renaming a federated identity", e))?;
-        // Another sign-in may have been the one to rename it.
+        if let Some(former) = &identity.former_subject {
+            let links = self.links(state);
+            let renamed = links.rename_subject(self.provider.id, former, subject);
+            let renamed = renamed
+                .await
+                .map_err(|e| internal_error("renaming a federated identity", e))?;
+            if let Some(RenamedLink {
+                account_id,
+                removed,
+            }) = renamed
+            {
+                let event = AuditEventType::BrokerIdentityRenamed;
+                let more = json!({ "linkRemoved": removed });
+                self.record(state, ctx, event, account_id, more).await;
+            }
+        }
         self.linked(state, subject).await
     }
 
+    /// `None` when the provider changed since the sign-in read it: the
+    /// subject may be somebody else's by now.
     async fn link(
         &self,
         state: &HekatekeyState,
         user_id: Uuid,
         subject: &str,
         email: Option<&str>,
-    ) -> Result<FederatedIdentityLink, ApiError> {
+    ) -> Result<Option<FederatedIdentityLink>, ApiError> {
         self.links(state)
-            .link(user_id, self.org_id, self.provider_id, subject, email)
+            .link(user_id, self.org_id, self.provider, subject, email)
             .await
             .map_err(|e| internal_error("linking a federated identity", e))
     }
@@ -140,21 +148,34 @@ impl Voucher<'_> {
         ctx: &ClientContext,
         event: AuditEventType,
         user_id: Uuid,
+        more: Value,
     ) {
+        let mut metadata = json!({
+            "providerId": self.provider.id,
+            "alias": self.alias,
+            "issuer": self.issuer,
+        });
+        for (name, value) in more.as_object().into_iter().flatten() {
+            metadata[name] = value.clone();
+        }
         login_hardening::record(
             state,
             ctx.event(event)
                 .org(self.org_id)
                 .actor_user(user_id)
                 .target_user(user_id)
-                .metadata(json!({
-                    "providerId": self.provider_id,
-                    "alias": self.alias,
-                    "issuer": self.issuer,
-                })),
+                .metadata(metadata),
         )
         .await;
     }
+}
+
+fn provider_changed() -> Refusal {
+    refuse(
+        "provider_changed",
+        StatusCode::CONFLICT,
+        "the identity provider changed during this sign-in; start it again",
+    )
 }
 
 /// The account that has `email`, whatever organization it is in.
@@ -252,6 +273,19 @@ async fn create_named(
     ))
 }
 
+/// Undo the account and the membership this sign-in just made.
+async fn remove_provisioned(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), hekatekey_core::Error> {
+    state.orgs.remove_member(org_id, user_id).await?;
+    match &state.storage.keycloak {
+        Some(accounts) => accounts.delete_orphaned_accounts(&[user_id]).await,
+        None => Ok(()),
+    }
+}
+
 /// Find the account of `identity`, or link or create one as the provider's
 /// policy allows, and check that it may sign in.
 pub(crate) async fn resolve(
@@ -261,7 +295,7 @@ pub(crate) async fn resolve(
     identity: &VerifiedUpstreamIdentity,
 ) -> Result<Resolved, Refusal> {
     let org_id = voucher.org_id;
-    let linked = voucher.link_of(state, identity).await?;
+    let linked = voucher.link_of(state, ctx, identity).await?;
     let same_email = match identity.email.as_deref() {
         Some(email) if linked.is_none() => account_with_email(state, org_id, email).await?,
         _ => None,
@@ -286,7 +320,8 @@ pub(crate) async fn resolve(
             crate::auth::admin_routes::refuse_disabled_account(state, user_id).await?;
             let link = voucher
                 .link(state, user_id, &identity.subject, identity.email.as_deref())
-                .await?;
+                .await?
+                .ok_or_else(provider_changed)?;
             (link, "linked_by_verified_email", Some(BrokerIdentityLinked))
         }
         AccountResolution::ProvisionNewUser {
@@ -316,6 +351,12 @@ pub(crate) async fn resolve(
             let link = voucher
                 .link(state, user_id, &identity.subject, Some(&email))
                 .await?;
+            let Some(link) = link else {
+                // The email would be taken when they come back.
+                let undone = remove_provisioned(state, org_id, user_id).await;
+                undone.map_err(|e| internal_error("removing a provisioned user", e))?;
+                return Err(provider_changed());
+            };
             (link, "jit_provisioned", Some(BrokerUserProvisioned))
         }
         AccountResolution::ProvisionNamedUser {
@@ -325,12 +366,16 @@ pub(crate) async fn resolve(
             let subject = &identity.subject;
             let user_id = create_named(state, voucher, username, display_name, subject).await?;
             let link = voucher.link(state, user_id, subject, None).await?;
+            if link.as_ref().is_none_or(|l| l.account_id != user_id) {
+                // Another sign-in of the same person was first, or the
+                // provider changed.
+                let deleted = state.storage.scim.delete_user(org_id, user_id).await;
+                deleted.map_err(|e| internal_error("deleting a duplicate user", e))?;
+            }
+            let link = link.ok_or_else(provider_changed)?;
             if link.account_id == user_id {
                 (link, "jit_provisioned", Some(BrokerUserProvisioned))
             } else {
-                // Another sign-in of the same person was first.
-                let deleted = state.storage.scim.delete_user(org_id, user_id).await;
-                deleted.map_err(|e| internal_error("deleting a duplicate user", e))?;
                 (link, "existing_link", None)
             }
         }
@@ -342,7 +387,8 @@ pub(crate) async fn resolve(
         provisioned: event == Some(BrokerUserProvisioned),
     };
     if let Some(event) = event {
-        voucher.record(state, ctx, event, resolved.user_id).await;
+        let user_id = resolved.user_id;
+        voucher.record(state, ctx, event, user_id, json!({})).await;
     }
     if !is_active_member(state, org_id, resolved.user_id).await
         || crate::auth::admin_routes::access_blocked(state, Some(resolved.user_id), org_id).await?

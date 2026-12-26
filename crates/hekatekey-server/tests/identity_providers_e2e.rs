@@ -10,11 +10,14 @@ use std::time::Duration;
 use hekatekey_identity::jose::{JwsAlgorithm, JwsSigningKey};
 use hekatekey_server::outbound::{Outbound, OutboundConfig, ProxyMappings};
 use hekatekey_server::testing::oauth::now;
-use hekatekey_server::testing::oidc::{decode_jwt, query_params, Browser, Landing, Page, PASSWORD};
+use hekatekey_server::testing::oidc::{
+    decode_jwt, query_params, signup, Browser, Landing, Page, PASSWORD,
+};
 use hekatekey_server::testing::realm::{world_on, world_reaching, World};
 use hekatekey_server::testing::scim::{bearer, send, Resp};
 use hekatekey_server::testing::tls::{Route, TestHttps, TestProxy};
-use hekatekey_server::testing::{isolated_pool, spawn_with_outbound};
+use hekatekey_server::testing::{isolated_pool, serve, spawn_with_outbound};
+use hekatekey_server::HekatekeyState;
 use reqwest::Method;
 use serde_json::{json, Map, Value};
 
@@ -753,7 +756,29 @@ async fn microsoft_signs_in_the_tenants_allowed() {
         signed_in(&page);
         assert_eq!(net.user(&browser).await["email"], MEMBER);
     }
+    assert_eq!(subjects().await, std::slice::from_ref(&known));
+    let renamed = "SELECT metadata -> 'linkRemoved' FROM hekatekey_audit_events \
+                   WHERE event_type = 'broker_identity_renamed' ORDER BY created_at";
+    let renamed = || async {
+        let all = sqlx::query_scalar::<_, Value>(renamed);
+        all.fetch_all(&net.world.pool).await.unwrap()
+    };
+    assert_eq!(renamed().await, [false]);
+    // With a link by each, the old one goes: it would come back otherwise.
+    sqlx::query(
+        "INSERT INTO hekatekey_broker_federated_identities \
+             (id, account_id, org_id, provider_id, external_subject) \
+         SELECT gen_random_uuid(), account_id, org_id, provider_id, 'o' \
+           FROM hekatekey_broker_federated_identities",
+    )
+    .execute(&net.world.pool)
+    .await
+    .unwrap();
+    let (browser, page) = net.with_claims(unverified.clone()).await;
+    signed_in(&page);
+    assert_eq!(net.user(&browser).await["email"], MEMBER);
     assert_eq!(subjects().await, [known]);
+    assert_eq!(renamed().await, [false, true]);
     let another = merge(member.clone(), json!({"oid": oid(100)}));
     let (browser, page) = net.with_claims(another).await;
     refused(&browser, &page, 403).await;
@@ -1080,15 +1105,29 @@ async fn applications_read_the_tokens_a_provider_issued() {
     assert_eq!(form["refresh_token"], "refresh-1");
     assert_eq!(form["client_secret"], SECRET);
 
+    // A sealed server knows who asks, and says why it cannot answer.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}", listener.local_addr().unwrap());
+    let storage = hekatekey_postgres::storage(net.world.pool.clone());
+    let sealed = serve(HekatekeyState::with_storage(storage), listener, at);
+    let answer = send(bearer(&token).get(sealed.url(TOKEN))).await;
+    assert_eq!(answer.status, 503, "{}", answer.text);
+
     // A refresh the provider refuses is its failure.
     let short =
         json!({"access_token": "upstream-4", "refresh_token": "refresh-2", "expires_in": 1});
     let token = net.application_token(ada.clone(), short).await;
     let refusal = Route::json(&json!({"error": "invalid_grant"})).status(400);
     net.up.set("/token", refusal);
-    let failed = net.stored(&token).await;
-    assert_eq!(failed.status, 502, "{}", failed.text);
-    assert!(!failed.text.contains("refresh-2"));
+    // One asks it, and its failure is that of the others.
+    let before = net.up.hits("/token");
+    let read = || net.stored(&token);
+    let (one, two, three) = tokio::join!(read(), read(), read());
+    for failed in [one, two, three, read().await] {
+        assert_eq!(failed.status, 502, "{}", failed.text);
+        assert!(!failed.text.contains("refresh-2"));
+    }
+    assert_eq!(net.up.hits("/token"), before + 1);
 
     // Turned off, nothing is kept.
     let settings = json!({"tokenReaders": ["web"]});
@@ -1379,5 +1418,180 @@ async fn linkedin_repeats_no_nonce_and_openshift_says_where_it_signs_in() {
     assert_eq!(created.body["tokenEndpoint"], net.up.url("/os/token"));
     let userinfo = net.up.url("/apis/user.openshift.io/v1/users/~");
     assert_eq!(created.body["userinfoEndpoint"], userinfo);
+    net.done().await;
+}
+
+/// The document writes its issuer with a slash that the administrator does
+/// not: the same body again changes nothing.
+#[tokio::test]
+async fn a_creation_repeated_keeps_the_links() {
+    let Some(net) = Net::new("idp_repeated").await else {
+        return;
+    };
+    let document = json!({
+        "issuer": net.up.url("/"), "authorization_endpoint": net.up.url("/authorize"),
+        "token_endpoint": net.up.url("/token"), "jwks_uri": net.up.url("/jwks"),
+    });
+    let well_known = "/.well-known/openid-configuration";
+    net.up.set(well_known, Route::json(&document));
+    let dropped = "SELECT metadata -> 'linksDropped' FROM hekatekey_audit_events \
+                   WHERE event_type = 'identity_provider_updated' ORDER BY created_at";
+    let dropped = || async {
+        let all = sqlx::query_scalar::<_, Value>(dropped);
+        all.fetch_all(&net.world.pool).await.unwrap()
+    };
+    let links = "SELECT count(*) FROM hekatekey_broker_federated_identities";
+    let at = format!("{INSTANCES}/up");
+    let own = format!("{PROVIDERS}/up");
+    let mut told: Vec<Value> = Vec::new();
+    for by_keycloak in [false, true] {
+        let body = |issuer: &str, discover: bool| match by_keycloak {
+            true => json!({
+                "alias": "up", "providerId": "oidc", "enabled": true,
+                "config": {"clientId": "app:1", "clientSecret": SECRET,
+                           "issuer": net.up.url(issuer), "discover": discover.to_string()},
+            }),
+            false => json!({
+                "alias": "up", "providerPreset": "generic_oidc", "issuerUrl": net.up.url(issuer),
+                "discover": discover, "clientId": "app:1", "clientSecret": SECRET,
+                "enabled": true, "jitProvisioning": true,
+            }),
+        };
+        let ask = |method: Method, body: Value| {
+            let create = method == Method::POST;
+            let (net, at, own) = (&net, &at, &own);
+            async move {
+                let answer = match (by_keycloak, create) {
+                    (true, true) => net.world.admin(method, INSTANCES, body).await,
+                    (true, false) => net.world.admin(method, at, body).await,
+                    (false, true) => net.owner(method, PROVIDERS, body).await,
+                    (false, false) => net.owner(method, own, body).await,
+                };
+                assert!((200..300).contains(&answer.status), "{}", answer.text);
+            }
+        };
+        let ada = json!({
+            "iss": net.up.url("/"), "sub": "ada", "email": format!("ada.{by_keycloak}@acme.test"),
+        });
+        ask(Method::POST, body("", true)).await;
+        let (browser, page) = net.with_claims(ada.clone()).await;
+        signed_in(&page);
+        let user = net.user(&browser).await["id"].clone();
+
+        ask(Method::PUT, body("", true)).await;
+        let (again, page) = net.with_claims(ada.clone()).await;
+        signed_in(&page);
+        assert_eq!(net.user(&again).await["id"], user);
+        // Without the document it is as written, and the same provider still.
+        ask(Method::PUT, body("", false)).await;
+        assert_eq!(net.world.number(links).await, 1);
+        let (browser, page) = net.with_claims(ada).await;
+        refused(&browser, &page, 400).await;
+
+        ask(Method::PUT, body("/other", false)).await;
+        assert_eq!(net.world.number(links).await, 0);
+        told.extend([0, 0, 1].map(Value::from));
+        assert_eq!(dropped().await, told);
+        net.delete().await;
+    }
+    net.done().await;
+}
+
+/// The provider changes while a sign-in waits for its answer.
+#[tokio::test]
+async fn a_provider_that_changes_during_a_sign_in_links_nobody() {
+    let Some(net) = Net::new("idp_during").await else {
+        return;
+    };
+    net.create("generic_oidc", json!({})).await;
+    let browser = Browser::new(&net.world.app);
+    let asked = net.start(&browser).await;
+    let ada = json!({"sub": "ada", "email": "ada@acme.test"});
+    let id_token = net.id_token(&asked, ada.clone());
+    let told = Arc::new(tokio::sync::Notify::new());
+    let mut held = Route::json(&json!({"access_token": "at", "id_token": id_token}));
+    held.hold = Some(told.clone());
+    net.up.set("/token", held);
+    let change = async {
+        while net.up.hits("/token") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let elsewhere = json!({ "issuerUrl": net.up.url("/other") });
+        net.change("generic_oidc", elsewhere).await;
+        told.notify_one();
+    };
+    let (page, ()) = tokio::join!(net.answer(&browser, &asked), change);
+    refused(&browser, &page, 409).await;
+    for sql in [
+        "SELECT count(*) FROM hekatekey_broker_federated_identities",
+        "SELECT count(*) FROM hekatekey_users WHERE email = 'ada@acme.test'",
+    ] {
+        assert_eq!(net.world.number(sql).await, 0, "{sql}");
+    }
+    // Nothing of it is in the way of the next one.
+    net.change("generic_oidc", json!({})).await;
+    let (_, page) = net.with_claims(ada).await;
+    signed_in(&page);
+    net.done().await;
+}
+
+/// The answer to a sign-in at one organization is none at another.
+#[tokio::test]
+async fn an_answer_is_for_the_organization_that_asked() {
+    let Some(net) = Net::new("idp_other_org").await else {
+        return;
+    };
+    let app = &net.world.app;
+    net.create("generic_oidc", json!({})).await;
+    let eve = signup(app, "eve@globex.test", "Globex").await;
+    let slug = eve.api.put(app.url("/organizations/current/slug"));
+    let slug = send(slug.json(&json!({ "slug": "globex" }))).await;
+    assert_eq!(slug.status, 200, "{}", slug.text);
+    let theirs = eve.api.post(app.url(PROVIDERS));
+    let theirs = send(theirs.json(&net.described("generic_oidc", json!({})))).await;
+    assert_eq!(theirs.status, 201, "{}", theirs.text);
+
+    let browser = Browser::new(app);
+    let asked = net.start(&browser).await;
+    let id_token = net.id_token(&asked, json!({"sub": "ada", "email": "ada@acme.test"}));
+    net.issues(json!({ "access_token": "at", "id_token": id_token }));
+    let elsewhere = app.url("/realms/globex/broker/up/endpoint");
+    let answer = format!("{elsewhere}?code=c0de&state={}", asked["state"]);
+    let page = browser.get(&answer).await;
+    refused(&browser, &page, 400).await;
+    assert_eq!(net.up.hits("/token"), 0);
+    net.done().await;
+}
+
+/// With the server's own rules, not those of the other tests, an address
+/// inside the network is never asked.
+#[tokio::test]
+async fn a_provider_inside_the_network_is_not_asked() {
+    let up = TestHttps::start().await;
+    let Some((pool, db)) = isolated_pool("idp_inside").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn_with_outbound(&pool, json!({}), Arc::default()).await;
+    let world = world_on(app, pool, db).await;
+    let key = JwsSigningKey::generate_ec(JwsAlgorithm::Es256).unwrap();
+    let net = Net { world, up, key };
+    for issuer in [
+        net.up.url(""),
+        format!("https://127.0.0.1:{}", net.up.port),
+        format!("https://[::1]:{}", net.up.port),
+    ] {
+        let body = json!({
+            "alias": "up", "providerPreset": "generic_oidc", "issuerUrl": issuer,
+            "discover": true, "clientId": "app:1",
+        });
+        let answer = net.owner(Method::POST, PROVIDERS, body).await;
+        assert_eq!(answer.status, 400, "{issuer}: {}", answer.text);
+    }
+    // Nor does a browser get there with a sign-in.
+    net.create("generic_oidc", json!({})).await;
+    let browser = Browser::new(&net.world.app);
+    refused(&browser, &browser.get(LOGIN).await, 400).await;
+    assert_eq!(net.up.connections(), 0);
     net.done().await;
 }

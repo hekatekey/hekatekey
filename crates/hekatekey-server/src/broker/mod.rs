@@ -17,11 +17,10 @@ pub(crate) mod token;
 use std::time::Duration as StdDuration;
 
 use axum::http::StatusCode;
-use hekatekey_core::Error;
 use hekatekey_identity::broker::microsoft::Tenant;
 use hekatekey_identity::broker::{
     broker_secret_label, discovery_url_for_issuer, microsoft, parse_discovery_document,
-    validate_alias, validate_provider_fields, ClientAuthMethod, IdentityProvider,
+    same_issuer, validate_alias, validate_provider_fields, ClientAuthMethod, IdentityProvider,
     NewIdentityProvider, ProviderConfigValidation, ProviderInput, ProviderPreset, MAX_ALIAS_LEN,
 };
 use hekatekey_identity::saml::models::SamlIdentityProvider;
@@ -187,6 +186,16 @@ pub(crate) async fn prepare_provider(
         moved_from.map(|e| e.issuer_url.as_str()),
         known.issuer.is_some(),
     );
+    // Asked for again as it was at first: the document's way to write it
+    // stays, as it is the one in the tokens.
+    if let Some(stored) = existing.filter(|_| input.discover && moved_from.is_none()) {
+        if issuer_url
+            .as_deref()
+            .is_some_and(|given| same_issuer(given, &stored.issuer_url))
+        {
+            issuer_url = Some(stored.issuer_url.clone());
+        }
+    }
     let mut authorization_endpoint = given(
         input.authorization_endpoint,
         moved_from.map(|e| e.authorization_endpoint.as_str()),
@@ -373,27 +382,6 @@ pub(crate) async fn prepare_provider(
         link_by_verified_email: input.link_by_verified_email,
         settings,
     })
-}
-
-/// Store the changes to `before`. The tokens kept are forgotten when they no
-/// longer should be, or would be refreshed elsewhere.
-pub(crate) async fn update_provider(
-    state: &HekatekeyState,
-    before: &IdentityProvider,
-    prepared: NewIdentityProvider,
-) -> Result<IdentityProvider, Error> {
-    let store = &state.storage.identity_providers;
-    let updated = store
-        .update(before.org_id, &before.alias, prepared.into())
-        .await?;
-    let kept = updated.settings.store_tokens
-        && updated.token_endpoint == before.token_endpoint
-        && updated.client_id == before.client_id;
-    if before.settings.store_tokens && !kept {
-        let tokens = &state.storage.broker_tokens;
-        tokens.forget(before.org_id, before.id).await?;
-    }
-    Ok(updated)
 }
 
 /// Resolve an organization identifier from a URL path segment: either a UUID
