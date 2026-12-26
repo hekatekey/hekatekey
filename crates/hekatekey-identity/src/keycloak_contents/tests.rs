@@ -18,7 +18,9 @@ fn refused(body: Value) -> Refused {
 
 #[test]
 fn what_every_realm_has_is_left_out() {
-    let contents = read_body(Value::Object(stock_realm())).ok().unwrap();
+    let mut realm = stock_realm();
+    realm.insert("id".into(), json!("its-own"));
+    let contents = read_body(Value::Object(realm)).ok().unwrap();
     assert!(contents.clients.is_empty() && contents.saml_clients.is_empty());
     assert!(contents.roles.is_empty() && contents.users.is_empty());
     assert!(contents.scopes.iter().any(|scope| scope.name == "profile"));
