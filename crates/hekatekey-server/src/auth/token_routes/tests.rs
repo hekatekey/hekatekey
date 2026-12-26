@@ -60,6 +60,15 @@ fn a_retire_grace_below_the_safe_floor_is_raised_to_it() {
 }
 
 #[test]
+fn a_new_key_waits_for_every_cached_key_set_to_expire() {
+    // One instance's cache, then a client's, then the clock leeway.
+    assert_eq!(
+        config().activation_delay(),
+        Duration::seconds(60 + 300 + 30)
+    );
+}
+
+#[test]
 fn a_demoted_key_outlives_every_id_token_it_signed() {
     // Regression: a retired key used to leave the JWKS after the access-token
     // TTL plus grace (~11 minutes) though it had signed 1-hour ID tokens.

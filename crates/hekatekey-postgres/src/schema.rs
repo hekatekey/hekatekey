@@ -307,13 +307,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_password_resets_one_pending_idx
 -- Deployment-wide signing keys (one issuer, one key set — no org_id, see
 -- hekatekey-identity's SigningKeyStore doc comment). The private half is
 -- ENCRYPTED (per-key AES-256-GCM data key wrapped under the deployment's
--- signing-keys master key, both bound to kid as AAD) and the four sealed
--- columns are NULLed the moment a key leaves 'active': a retiring key only
--- verifies, which needs nothing but public_jwk.
+-- signing-keys master key, both bound to kid as AAD) and the sealed columns
+-- are NULLed the moment a key leaves 'active': a retiring key only verifies,
+-- which needs nothing but public_jwk. A 'next' key is published but signs
+-- nothing before activate_after.
 CREATE TABLE IF NOT EXISTS hekatekey_signing_keys (
     kid                 TEXT        PRIMARY KEY,
     alg                 TEXT        NOT NULL,
-    state               TEXT        NOT NULL CHECK (state IN ('active', 'retiring', 'retired')),
+    state               TEXT        NOT NULL,
     public_jwk          JSONB       NOT NULL,
     kek_id              TEXT,
     wrapped_dek         BYTEA,
@@ -321,6 +322,7 @@ CREATE TABLE IF NOT EXISTS hekatekey_signing_keys (
     private_ciphertext  BYTEA,
     private_nonce       BYTEA,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    activate_after      TIMESTAMPTZ,
     activated_at        TIMESTAMPTZ,
     retire_after        TIMESTAMPTZ,
     retired_at          TIMESTAMPTZ
@@ -631,6 +633,16 @@ DROP INDEX IF EXISTS hekatekey_signing_keys_one_active_idx;
 CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_signing_keys_one_active_per_alg_idx
     ON hekatekey_signing_keys (alg)
     WHERE state = 'active';
+
+ALTER TABLE hekatekey_signing_keys ADD COLUMN IF NOT EXISTS activate_after TIMESTAMPTZ;
+ALTER TABLE hekatekey_signing_keys DROP CONSTRAINT IF EXISTS hekatekey_signing_keys_state_check;
+ALTER TABLE hekatekey_signing_keys ADD CONSTRAINT hekatekey_signing_keys_state_check
+    CHECK (state IN ('next', 'active', 'retiring', 'retired'));
+
+-- And at most one key per algorithm waiting to become it.
+CREATE UNIQUE INDEX IF NOT EXISTS hekatekey_signing_keys_one_next_per_alg_idx
+    ON hekatekey_signing_keys (alg)
+    WHERE state = 'next';
 
 -- The provider's own policy for a client, set only by platform operators
 -- (never through dynamic registration): first party (no consent screen),

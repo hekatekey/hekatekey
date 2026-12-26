@@ -120,6 +120,8 @@ pub async fn serve(
     let _ssf_worker = state.spawn_ssf_worker();
     // Sends back-channel logouts for sessions that ended, however they ended.
     let _logout_worker = state.spawn_logout_worker();
+    // Switches to the next signing keys once they have been published long enough.
+    let _signing_key_worker = state.spawn_signing_key_worker();
     // Periodically prunes expired ephemeral rows; exits cleanly on shutdown.
     let prune_worker = spawn_prune_worker(state.clone(), shutdown.clone());
 

@@ -1,17 +1,18 @@
 //! Token signing keys.
 //!
 //! `KEY#<kid>` is a key's public half and state. The private half, sealed, is
-//! only in `ACTIVE#<alg>`, together with a copy of the key: so an algorithm
-//! cannot have two active keys, the active one is one read, and replacing it
-//! destroys the previous private half. Every change moves the revision of one
+//! only in `ACTIVE#<alg>` or, for a key published before it signs, in
+//! `NEXT#<alg>`, together with a copy of the key: so an algorithm cannot have
+//! two active keys, the active one is one read, and replacing it destroys the
+//! previous private half. Every change moves the revision of one
 //! item, which serializes rotations of all instances.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::signing_key::{
-    expired_retiring, plan_rotation, NewSigningKey, SealedPrivateKey, SigningAlgorithm, SigningKey,
-    SigningKeyState, SigningKeyStore,
+    expired_retiring, plan_activation, plan_rotation, NewSigningKey, RotationPlan,
+    SealedPrivateKey, SigningAlgorithm, SigningKey, SigningKeyState, SigningKeyStore,
 };
 
 use super::{from_json, lost_race, now, to_json, MAX_RACES};
@@ -36,6 +37,22 @@ fn active_key(alg: SigningAlgorithm) -> Key {
     Key::new(PARTITION, format!("ACTIVE#{}", alg.as_str()))
 }
 
+fn next_key(alg: SigningAlgorithm) -> Key {
+    Key::new(PARTITION, format!("NEXT#{}", alg.as_str()))
+}
+
+/// Everything about a key but its private half.
+fn described(item: Item, key: &SigningKey) -> Result<Item, Error> {
+    Ok(item
+        .with("kid", key.kid.as_str())
+        .with("alg", key.alg.as_str())
+        .with("key_state", key.state.as_str())
+        .with("public_jwk", &to_json(&key.public_jwk)?)
+        .with("created_at", key.created_at)
+        .with_opt("activate_after", key.activate_after)
+        .with_opt("activated_at", key.activated_at))
+}
+
 fn key_from(item: &Item) -> Result<SigningKey, Error> {
     let (alg, state) = (item.str("alg")?, item.str("key_state")?);
     Ok(SigningKey {
@@ -46,6 +63,7 @@ fn key_from(item: &Item) -> Result<SigningKey, Error> {
             .ok_or_else(|| Error::Internal(format!("signing key with unknown state {state:?}")))?,
         public_jwk: from_json(item, "public_jwk")?,
         created_at: item.time("created_at")?,
+        activate_after: item.opt_time("activate_after")?,
         activated_at: item.opt_time("activated_at")?,
         retire_after: item.opt_time("retire_after")?,
         retired_at: item.opt_time("retired_at")?,
@@ -109,27 +127,57 @@ impl DynamoSigningKeyStore {
         tx
     }
 
-    fn insert_active(
+    /// Insert `new`: active now, or as the next key when `activate_after` is
+    /// given.
+    fn insert_key(
         &self,
         tx: &mut Tx,
         new: &NewSigningKey,
         now: DateTime<Utc>,
+        activate_after: Option<DateTime<Utc>>,
     ) -> Result<SigningKey, Error> {
-        let fill = |item: Item| -> Result<Item, Error> {
-            Ok(item
-                .with("kid", new.kid.as_str())
-                .with("alg", new.alg.as_str())
-                .with("key_state", SigningKeyState::Active.as_str())
-                .with("public_jwk", &to_json(&new.public_jwk)?)
-                .with("created_at", now)
-                .with("activated_at", now))
+        let waits = activate_after.is_some();
+        let key = SigningKey {
+            kid: new.kid.clone(),
+            alg: new.alg,
+            state: match waits {
+                true => SigningKeyState::Next,
+                false => SigningKeyState::Active,
+            },
+            public_jwk: new.public_jwk.clone(),
+            created_at: now,
+            activate_after,
+            activated_at: (!waits).then_some(now),
+            retire_after: None,
+            retired_at: None,
         };
-        let public = fill(Item::new(signing_key(&new.kid), "signing_key"))?;
+        let public = described(Item::new(signing_key(&key.kid), "signing_key"), &key)?;
+        // As it is stored: times lose precision on the way.
         let key = key_from(&public)?;
         tx.put(&self.table, public, Some(Expr::absent()));
-        let active = fill(Item::new(active_key(new.alg), "active_signing_key"))?;
-        tx.put(&self.table, with_sealed(active, &new.sealed_private), None);
+        let holder = match waits {
+            true => Item::new(next_key(key.alg), "next_signing_key"),
+            false => Item::new(active_key(key.alg), "active_signing_key"),
+        };
+        let holder = with_sealed(described(holder, &key)?, &new.sealed_private);
+        tx.put(&self.table, holder, None);
         Ok(key)
+    }
+
+    /// Demote and retire what `plan` says. What does not fit is retired
+    /// later: retiring keys past their time are not published anyway. Call it
+    /// last.
+    fn apply(&self, tx: &mut Tx, plan: &RotationPlan, now: DateTime<Utc>) {
+        for kid in &plan.demote_to_retiring {
+            let demoted = Expr::new("SET key_state = :state, retire_after = :after")
+                .value(":state", SigningKeyState::Retiring.as_str())
+                .value(":after", plan.retire_after);
+            tx.update(&self.table, signing_key(kid), demoted, Some(Expr::exists()));
+        }
+        let room = MAX_ACTIONS.saturating_sub(tx.len());
+        for kid in plan.mark_retired.iter().take(room) {
+            self.retire(tx, kid, now);
+        }
     }
 
     fn retire(&self, tx: &mut Tx, kid: &str, now: DateTime<Utc>) {
@@ -158,6 +206,74 @@ impl SigningKeyStore for DynamoSigningKeyStore {
         }
     }
 
+    async fn publish_next(
+        &self,
+        new_key: NewSigningKey,
+        now: DateTime<Utc>,
+        activate_after: DateTime<Utc>,
+    ) -> Result<SigningKey, Error> {
+        for attempt in 0..MAX_RACES {
+            let (mut keys, revision) = self.snapshot().await?;
+            keys.retain(|key| key.alg == new_key.alg);
+            let in_state = |state| keys.iter().find(|key| key.state == state);
+            if let Some(pending) = in_state(SigningKeyState::Next) {
+                return Ok(pending.clone());
+            }
+            let wait = in_state(SigningKeyState::Active).map(|_| activate_after);
+            let mut tx = self.change(revision);
+            let key = self.insert_key(&mut tx, &new_key, now, wait)?;
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(key),
+                Err(e) if e.failed_at(0) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("the key id is taken")),
+            }
+        }
+        Err(lost_race("signing keys"))
+    }
+
+    async fn activate_next(
+        &self,
+        alg: SigningAlgorithm,
+        now: DateTime<Utc>,
+        retire_delay: Duration,
+    ) -> Result<Option<SigningKey>, Error> {
+        for attempt in 0..MAX_RACES {
+            let (mut keys, revision) = self.snapshot().await?;
+            keys.retain(|key| key.alg == alg);
+            let Some((next, plan)) = plan_activation(&keys, now, retire_delay) else {
+                return Ok(None);
+            };
+            // Read after the revision: if another instance activated the key
+            // since, the change below fails as well.
+            let Some(held) = self.table.get(next_key(alg)).await? else {
+                backoff(attempt).await;
+                continue;
+            };
+            let key = SigningKey {
+                state: SigningKeyState::Active,
+                activated_at: Some(now),
+                ..next
+            };
+            let mut tx = self.change(revision);
+            let active = Item::new(active_key(alg), "active_signing_key");
+            let active = with_sealed(described(active, &key)?, &sealed_from(&held)?);
+            tx.put(&self.table, active, None);
+            tx.delete(&self.table, next_key(alg), None);
+            let activated = Expr::new("SET key_state = :state, activated_at = :now")
+                .value(":state", key.state.as_str())
+                .value(":now", now);
+            let public = signing_key(&key.kid);
+            tx.update(&self.table, public, activated, Some(Expr::exists()));
+            self.apply(&mut tx, &plan, now);
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(Some(key)),
+                Err(e) if e.failed_at(0) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("activate a signing key")),
+            }
+        }
+        Err(lost_race("signing keys"))
+    }
+
     async fn rotate(
         &self,
         new_key: NewSigningKey,
@@ -170,19 +286,9 @@ impl SigningKeyStore for DynamoSigningKeyStore {
             keys.retain(|key| key.alg == new_key.alg);
             let plan = plan_rotation(&keys, now, retire_delay);
             let mut tx = self.change(revision);
-            for kid in &plan.demote_to_retiring {
-                let demoted = Expr::new("SET key_state = :state, retire_after = :after")
-                    .value(":state", SigningKeyState::Retiring.as_str())
-                    .value(":after", plan.retire_after);
-                tx.update(&self.table, signing_key(kid), demoted, Some(Expr::exists()));
-            }
-            let key = self.insert_active(&mut tx, &new_key, now)?;
-            // What does not fit is retired later: retiring keys past their
-            // time are not published anyway.
-            let room = MAX_ACTIONS.saturating_sub(tx.len());
-            for kid in plan.mark_retired.iter().take(room) {
-                self.retire(&mut tx, kid, now);
-            }
+            let key = self.insert_key(&mut tx, &new_key, now, None)?;
+            tx.delete(&self.table, next_key(new_key.alg), None);
+            self.apply(&mut tx, &plan, now);
             match self.table.commit(tx).await {
                 Ok(()) => return Ok(key),
                 Err(e) if e.failed_at(0) => backoff(attempt).await,
@@ -200,7 +306,7 @@ impl SigningKeyStore for DynamoSigningKeyStore {
                 return key_from(&item);
             }
             let mut tx = self.change(revision);
-            let key = self.insert_active(&mut tx, &candidate, now())?;
+            let key = self.insert_key(&mut tx, &candidate, now(), None)?;
             match self.table.commit(tx).await {
                 Ok(()) => return Ok(key),
                 Err(e) if e.failed_at(0) => backoff(attempt).await,
