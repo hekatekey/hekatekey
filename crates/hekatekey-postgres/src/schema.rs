@@ -1077,7 +1077,7 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: crate::credential_store::REALM_POLICY_MIGRATIONS,
     },
     Migration {
-        version: "0022_realm_mail",
+        version: "0023_realm_mail",
         description: "The sealed password of a realm's mail server",
         sql: crate::keycloak_admin_store::MAIL_MIGRATIONS,
     },
