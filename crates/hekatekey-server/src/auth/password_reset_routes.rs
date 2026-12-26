@@ -152,12 +152,8 @@ pub async fn forgot_password(
         if let Ok(Some(user)) =
             super::sign_in_name::resolve(&auth, body.organization_id, &name).await
         {
-            let settings = match body.organization_id {
-                Some(org_id) => auth.org_settings(org_id).await,
-                None => auth.global_settings().await,
-            };
-            let sent = match settings {
-                Ok(settings) => issue_password_reset(&auth, &user, settings.user_link_ttl).await,
+            let sent = match link_ttl(&auth, body.organization_id, user.user_id).await {
+                Ok(ttl) => issue_password_reset(&auth, &user, ttl).await,
                 Err(e) => Err(e),
             };
             match sent {
@@ -184,6 +180,28 @@ pub async fn forgot_password(
         }),
     )
         .into_response())
+}
+
+/// How long a reset link `user_id` asks for is good: `org_id`'s own, or the
+/// shortest among the account's organizations when none is named.
+async fn link_ttl(
+    auth: &HekatekeyState,
+    org_id: Option<Uuid>,
+    user_id: Uuid,
+) -> Result<Duration, ApiError> {
+    if let Some(org_id) = org_id {
+        return Ok(auth.org_settings(org_id).await?.user_link_ttl);
+    }
+    let mut shortest: Option<Duration> = None;
+    for organization in super::routes::active_organizations(auth, user_id).await? {
+        let settings = auth.org_settings(organization.organization_id).await?;
+        let ttl = settings.user_link_ttl;
+        shortest = Some(shortest.map_or(ttl, |shortest| shortest.min(ttl)));
+    }
+    match shortest {
+        Some(ttl) => Ok(ttl),
+        None => Ok(auth.global_settings().await?.user_link_ttl),
+    }
 }
 
 /// Everything `forgot` does after answering: whether a link was sent. Each

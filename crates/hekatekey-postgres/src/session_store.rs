@@ -15,15 +15,31 @@ use hekatekey_identity::session::{Session, SessionLimits, SessionStore};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-/// The idle limit and remember-me of a session, and the lifetimes a client
-/// has of its own (`null`: its organization's).
+/// The idle limit and remember-me of a session, when a refresh token was
+/// renewed, and the lifetimes a client has of its own (`null`: its
+/// organization's). An organization's `sessionTtlHours` becomes its
+/// `sessions.maxSeconds`.
 pub(crate) const LIFETIME_MIGRATIONS: &str = r#"
 ALTER TABLE hekatekey_sessions
     ADD COLUMN IF NOT EXISTS idle_expires_at TIMESTAMPTZ;
 ALTER TABLE hekatekey_sessions
     ADD COLUMN IF NOT EXISTS remember_me BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE hekatekey_refresh_tokens
+    ADD COLUMN IF NOT EXISTS renewed_at TIMESTAMPTZ;
 ALTER TABLE hekatekey_oauth_client_policies
-    ADD COLUMN IF NOT EXISTS lifetimes JSONB
+    ADD COLUMN IF NOT EXISTS lifetimes JSONB;
+UPDATE hekatekey_settings SET
+    document = (CASE
+        WHEN jsonb_typeof(document -> 'sessionTtlHours') = 'number'
+             AND jsonb_typeof(document #> '{sessions,maxSeconds}') IS DISTINCT FROM 'number'
+        THEN document || jsonb_build_object('sessions',
+            (CASE WHEN jsonb_typeof(document -> 'sessions') = 'object'
+                  THEN document -> 'sessions' ELSE '{}'::jsonb END)
+            || jsonb_build_object('maxSeconds', (document ->> 'sessionTtlHours')::numeric * 3600))
+        ELSE document END) - 'sessionTtlHours',
+    version = version + 1,
+    updated_at = now()
+WHERE org_id IS NOT NULL AND document ? 'sessionTtlHours'
 "#;
 
 pub struct PgSessionStore {

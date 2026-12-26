@@ -12,7 +12,7 @@ use chrono::{DateTime, Duration, Utc};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use hekatekey_core::Error;
 use hekatekey_identity::admin::session_ref;
-use hekatekey_identity::session::{is_session_active, Session, SessionLimits, SessionStore};
+use hekatekey_identity::session::{Session, SessionLimits, SessionStore};
 use uuid::Uuid;
 
 use super::{activity_key, get_array, live, now, org_key, org_pk, user_key, user_pk};
@@ -123,7 +123,7 @@ fn unexpired(pointers: &[Item], now: DateTime<Utc>) -> Result<Vec<Uuid>, Error> 
     Ok(ids)
 }
 
-/// The active sessions behind `pk`'s pointers under `prefix`, newest first.
+/// The open sessions behind `pk`'s pointers under `prefix`, newest first.
 pub(crate) async fn list_active(
     table: &Table,
     pk: &str,
@@ -132,7 +132,7 @@ pub(crate) async fn list_active(
     let pointers = table.query(pk, prefix).await?;
     let now = now();
     let mut sessions = load(table, &unexpired(&pointers, now)?).await?;
-    sessions.retain(|session| is_session_active(session, now));
+    sessions.retain(|session| session.life().is_open(now));
     sessions.sort_by_key(|s| std::cmp::Reverse((s.created_at, s.session_id)));
     Ok(sessions)
 }

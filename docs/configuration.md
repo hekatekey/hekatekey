@@ -181,7 +181,7 @@ normalized: trimmed, without a trailing slash.
 | `secureCookies` | bool | `false` | global | Add `Secure` to the session cookie. Turn on whenever the server is reached over HTTPS. |
 | `sessionTtlHours` | integer 1–8760 | `168` | global | Lifetime of a sign-in session. An organization has `sessions.maxSeconds` instead. |
 | `sessionIdleTimeoutSeconds` | integer 60–31536000 or `null` | `null` | global | A session unused this long ends. `null`: only its lifetime ends it. An organization has `sessions.idleSeconds`. |
-| `userLinkTtlSeconds` | integer 60–86400 | `3600` | **organization** only | How long the link of a password reset asked for on the organization's own pages is good. |
+| `userLinkTtlSeconds` | integer 60–86400 | `3600` | **organization** only | How long the link of a password reset asked for on the organization's own pages is good. On the deployment's pages, the shortest among the account's organizations. |
 | `adminLinkTtlSeconds` | integer 60–86400 | `3600` | **organization** only | The same for one an administrator sent (`execute-actions-email`, whose `lifespan` wins). |
 | `loginWithEmailAllowed` | bool | `true` | **organization** only | Whether members may sign in to this organization with their email besides their user name. `false`: the user name only (a member who was never given one keeps signing in with the email, which is then the user name). Only where the organization is known: its realm endpoints and its own clients. Also changed by the realm's Admin API. |
 | `registrationEmailAsUsername` | bool | `false` | **organization** only | The realm Admin and Account APIs take the email as the user name: a `username` sent is not used, and a user without an email is refused. The name changes only together with the email of the account itself, so not for an account the organization did not create or shares with another one. |
@@ -208,12 +208,25 @@ The deployment's refresh tokens have `tokens.refreshIdleTimeoutSeconds` and
 lifetimes of its own: `lifetimes` in its policy (`accessTokenSeconds`,
 `sessionIdleSeconds`, `sessionMaxSeconds`, `offlineSessionIdleSeconds`,
 `offlineSessionMaxSeconds`), or Keycloak's `access.token.lifespan` and
-`client.session.*` attributes. No online refresh token outlives its session.
+`client.session.*` attributes, where `-1` or `0` sets none and an
+`access.token.lifespan` of `-1` is the longest the deployment gives. Its session
+limits cannot be set above its realm's; its access tokens may last longer than
+its realm's, never longer than the deployment's. No access token nor online
+refresh token outlives its session.
 
 Using a session is stored at most every 5 minutes or tenth of its idle limit,
-whichever is shorter, so one can end that much before the limit. A changed idle
-limit holds from the session's next use, a changed lifetime from the next
-sign-in.
+whichever is shorter, so one can end that much before the limit. A shorter limit
+holds at once for sessions and refresh tokens that are already running, and a
+session that was to be remembered ends when its organization stops allowing it.
+A longer one is for the next sign-in.
+
+A session that enters another organization counts that organization's lifetime
+from when the person signed in: once it is over, they sign in again.
+
+Over the Admin API a value equal to the deployment's is not stored as the
+organization's own (a representation read and written back would otherwise fix
+all of them), so it follows the deployment when that changes. Set it here to fix
+it.
 
 A sign-in that names no organization (`POST /auth/login`, passkeys, a client
 of every organization outside a realm) takes the email only: user names belong

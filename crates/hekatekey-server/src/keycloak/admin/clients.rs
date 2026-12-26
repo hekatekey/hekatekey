@@ -38,6 +38,7 @@ use hekatekey_identity::keycloak_realm::{self, client_lifetimes};
 use hekatekey_identity::oauth_client::{
     generate_client_secret, ClientSource, NewOAuthClient, OAuthClient, TokenEndpointAuthMethod,
 };
+use hekatekey_identity::session_lifetimes::{ClientLifetimes, SessionLifetimes};
 use hekatekey_identity::storage::StoredClientPolicy;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -49,6 +50,7 @@ use super::{
     KcError, KcResult, Realm,
 };
 use crate::auth::login_hardening::ClientContext;
+use crate::auth::token_routes::TokenSettings;
 use crate::clients::registration::{audit, current_secret, issue_given_secret, prepare_metadata};
 use crate::{HekatekeyState, Principal};
 
@@ -152,11 +154,16 @@ async fn full(
     client: &OAuthClient,
     keycloak_id: &str,
 ) -> KcResult<Value> {
+    // A lifetime set when the deployment allowed longer is capped by it.
+    let mut policy = policy(state, &client.client_id).await?;
+    let settings = state.org_settings(realm.org_id).await?;
+    let longest = settings.tokens.longest_access_token_ttl;
+    policy.lifetimes = policy.lifetimes.in_force(longest);
     let mut value = representation(
         client,
         keycloak_id,
         &extras(state, &client.client_id).await?,
-        &policy(state, &client.client_id).await?,
+        &policy,
     );
     if client.auth_method().uses_secret()
         && !state.is_sealed()
@@ -393,7 +400,7 @@ fn check_policy(
     current: &StoredClientPolicy,
     wanted: &StoredClientPolicy,
     fapi: bool,
-    longest: chrono::Duration,
+    tokens: &TokenSettings,
 ) -> KcResult<()> {
     if wanted == current {
         return Ok(());
@@ -404,9 +411,49 @@ fn check_policy(
     if !admin.operator && (current.all_organizations || skips_consent) {
         return Err(KcError::forbidden());
     }
-    let problems = ClientPolicy::from(wanted.clone()).problems(longest);
+    check_session_limits(&current.lifetimes, &wanted.lifetimes, &tokens.sessions)?;
+    let problems = ClientPolicy::from(wanted.clone()).problems(&current.lifetimes, tokens);
     if !problems.is_empty() {
         return Err(KcError::bad_request(problems.join("; ")));
+    }
+    Ok(())
+}
+
+/// A client's sessions are within the realm's, in the words of Keycloak's
+/// `DefaultClientValidationProvider`.
+fn check_session_limits(
+    current: &ClientLifetimes,
+    wanted: &ClientLifetimes,
+    sessions: &SessionLifetimes,
+) -> KcResult<()> {
+    let remembers = sessions.remembers(true);
+    let longest = sessions.session(remembers);
+    let over = |current: Option<i64>, wanted: Option<i64>, most: chrono::Duration| {
+        wanted != current && wanted.is_some_and(|seconds| seconds > most.num_seconds())
+    };
+    if over(
+        current.session_idle_seconds,
+        wanted.session_idle_seconds,
+        longest.idle.unwrap_or(longest.max),
+    ) {
+        return Err(KcError::bad_request(if remembers {
+            "Client session idle timeout cannot exceed realm SSO session idle timeout and \
+             RememberMe idle timeout."
+        } else {
+            "Client session idle timeout cannot exceed realm SSO session idle timeout."
+        }));
+    }
+    if over(
+        current.session_max_seconds,
+        wanted.session_max_seconds,
+        longest.max,
+    ) {
+        return Err(KcError::bad_request(if remembers {
+            "Client session max lifespan cannot exceed realm SSO session max lifespan and \
+             RememberMe Max span."
+        } else {
+            "Client session max lifespan cannot exceed realm SSO session max lifespan."
+        }));
     }
     Ok(())
 }
@@ -563,7 +610,11 @@ fn apply(body: &Map<String, Value>, base: Parts) -> KcResult<Parts> {
         .and_then(Value::as_object)
         .is_some_and(|a| a.contains_key(PKCE_METHOD));
     // A client that becomes confidential keeps PKCE unless told otherwise.
-    policy.lifetimes = client_lifetimes(&attributes).map_err(KcError::bad_request)?;
+    let (lifetimes, problems) = client_lifetimes(&attributes);
+    if !problems.is_empty() {
+        return Err(KcError::bad_request(problems.join("; ")));
+    }
+    policy.lifetimes = lifetimes;
     policy.require_pkce = public
         || attributes.get(PKCE_METHOD) == Some(&json!("S256"))
         || (was_public && policy.require_pkce && !pkce_given);
@@ -714,7 +765,7 @@ pub(super) async fn create(
             &before,
             &parts.policy,
             settings.fapi_profile.is_fapi(),
-            settings.tokens.longest_access_token_ttl,
+            &settings.tokens,
         )?;
         parts
     };
@@ -857,7 +908,7 @@ pub(super) async fn update(
         &current_policy,
         &policy,
         settings.fapi_profile.is_fapi(),
-        settings.tokens.longest_access_token_ttl,
+        &settings.tokens,
     )?;
     let mut wanted = wanted;
     if settings.fapi_profile.is_fapi() {

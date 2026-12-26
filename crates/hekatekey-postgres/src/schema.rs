@@ -1265,6 +1265,89 @@ mod tests {
         }
     }
 
+    /// An organization keeps the session lifetime it had set in hours, and
+    /// one already set in seconds wins.
+    #[tokio::test]
+    async fn an_organizations_session_hours_become_its_longest_session() {
+        let Ok(base_url) = std::env::var("HEKATEKEY_TEST_DATABASE_URL") else {
+            return;
+        };
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&base_url)
+            .await
+            .unwrap();
+        let schema_name = format!("ws_ttl_{}", Uuid::new_v4().simple());
+        let mut conn = pool.acquire().await.unwrap();
+        for sql in [
+            format!("CREATE SCHEMA {schema_name}"),
+            format!("SET search_path TO {schema_name}"),
+        ] {
+            sqlx::query(&sql).execute(&mut *conn).await.unwrap();
+        }
+        run_statements(&mut conn).await.unwrap();
+        let documents = [
+            (
+                r#"{"sessionTtlHours": 8, "issuer": "https://a.test"}"#,
+                r#"{"sessions": {"maxSeconds": 28800}, "issuer": "https://a.test"}"#,
+            ),
+            (
+                r#"{"sessionTtlHours": 1, "sessions": {"idleSeconds": 60}}"#,
+                r#"{"sessions": {"idleSeconds": 60, "maxSeconds": 3600}}"#,
+            ),
+            (
+                r#"{"sessionTtlHours": 2, "sessions": {"maxSeconds": 60}}"#,
+                r#"{"sessions": {"maxSeconds": 60}}"#,
+            ),
+            (r#"{"sessionTtlHours": null}"#, "{}"),
+        ];
+        let mut organizations = Vec::new();
+        for (before, _) in documents {
+            let org = Uuid::new_v4();
+            organizations.push(org);
+            sqlx::query("INSERT INTO hekatekey_organizations (org_id, name) VALUES ($1, 'Acme')")
+                .bind(org)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO hekatekey_settings (id, org_id, document) \
+                 VALUES ('org:' || $1::text, $1, $2::jsonb)",
+            )
+            .bind(org)
+            .bind(before)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        }
+        for _ in 0..2 {
+            sqlx::query(
+                "UPDATE hekatekey_schema_migrations SET checksum_sha256 = 'stale' \
+                 WHERE version LIKE '%_session_lifetimes'",
+            )
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+            run_statements(&mut conn).await.unwrap();
+            for (org, (_, after)) in organizations.iter().zip(documents) {
+                let same: bool = sqlx::query_scalar(
+                    "SELECT document = $2::jsonb AND version <= 2 \
+                     FROM hekatekey_settings WHERE org_id = $1",
+                )
+                .bind(org)
+                .bind(after)
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+                assert!(same, "{after}");
+            }
+        }
+        sqlx::query(&format!("DROP SCHEMA {schema_name} CASCADE"))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
     /// Regression test for issue #19: re-running `migrate` on an existing
     /// database that already holds two active signing keys (one per algorithm,
     /// e.g. ES256 and RS256) must succeed instead of failing on the legacy

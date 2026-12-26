@@ -823,6 +823,7 @@ pub(super) async fn sessions(
         .admin
         .list_active_sessions_for_org(realm.org_id, Some(current.user_id))
         .await?;
+    let sessions = crate::auth::active_sessions(&state, sessions).await?;
     let name = current.user_name();
     Ok(Json(Value::Array(
         sessions

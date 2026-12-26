@@ -5,7 +5,7 @@ use hekatekey_identity::credential::{hash_password, Authenticator, PasswordAuthe
 use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules;
-use hekatekey_identity::session::{is_session_active, SessionLimits};
+use hekatekey_identity::session::{is_session_active, SessionLimits, SessionRule};
 use uuid::Uuid;
 
 use crate::Stores;
@@ -613,6 +613,7 @@ pub async fn authenticate_with_correct_wrong_and_unknown_credentials(stores: &St
 pub async fn session_created_then_revoked_is_no_longer_active(stores: &Stores) {
     let org_store = stores.orgs.clone();
     let session_store = stores.sessions.clone();
+    let hour = SessionRule::every(SessionLimits::lasting(Duration::hours(1)));
 
     let org = org_store.create_organization("Acme Inc").await.unwrap();
     let user = org_store
@@ -635,7 +636,7 @@ pub async fn session_created_then_revoked_is_no_longer_active(stores: &Stores) {
         )
         .await
         .unwrap();
-    assert!(is_session_active(&session, Utc::now()));
+    assert!(is_session_active(&session, &hour, Utc::now()));
 
     let active_sessions = session_store
         .list_active_sessions_for_user(user.user_id)
@@ -657,7 +658,7 @@ pub async fn session_created_then_revoked_is_no_longer_active(stores: &Stores) {
     let fetched = session_store.get_session(session.session_id).await.unwrap();
     assert!(fetched.revoked_at.is_some());
     assert!(
-        !is_session_active(&fetched, Utc::now()),
+        !is_session_active(&fetched, &hour, Utc::now()),
         "a revoked session must never be reported active"
     );
 
@@ -712,6 +713,8 @@ pub async fn an_idle_session_ends_and_never_comes_back(stores: &Stores) {
         own.len()
     };
 
+    let long = SessionRule::every(SessionLimits::lasting(Duration::hours(10)));
+
     let live = start(Some(Duration::minutes(30))).await.unwrap();
     assert!(live.remember_me);
     let first = live.idle_expires_at.unwrap();
@@ -731,7 +734,7 @@ pub async fn an_idle_session_ends_and_never_comes_back(stores: &Stores) {
     assert_eq!(listed().await, 1);
 
     let ended = start(Some(Duration::seconds(-1))).await.unwrap();
-    assert!(!is_session_active(&ended, Utc::now()));
+    assert!(!is_session_active(&ended, &long, Utc::now()));
     assert_eq!(listed().await, 1);
     for idle in [Some(Duration::hours(1)), None] {
         sessions
@@ -740,6 +743,7 @@ pub async fn an_idle_session_ends_and_never_comes_back(stores: &Stores) {
             .unwrap();
         assert!(!is_session_active(
             &read(ended.session_id).await,
+            &long,
             Utc::now()
         ));
     }

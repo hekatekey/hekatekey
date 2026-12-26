@@ -14,7 +14,9 @@ use testing::grants::{
     payment, post_form, settings, spawn_custom, CapturingMailer, CIBA_GRANT, PAYMENT,
 };
 use testing::oauth::{call, create_agent, now, DpopKey, JWT_BEARER};
-use testing::oidc::{decode_jwt, register, signup, Browser, User, PASSWORD};
+use testing::oidc::{
+    decode_jwt, make_operator, register, set_organization, signup, Browser, User, PASSWORD,
+};
 use testing::scim::provision;
 use testing::tls::{Route, TestHttps};
 use testing::{isolated_pool, App};
@@ -230,6 +232,56 @@ async fn poll_mode_the_user_approves_on_the_page_and_the_client_polls() {
         (status, body["error"].as_str()),
         (401, Some("invalid_client"))
     );
+    world.db.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_approval_follows_its_organization_and_the_session_it_is_given_in() {
+    let Some(world) = world("ciba_settings", json!({}), None).await else {
+        return;
+    };
+    make_operator(&world.app, &world.user).await;
+    let sessions = json!({ "rememberMe": true, "maxSeconds": 3600, "rememberMeMaxSeconds": 86400 });
+    let settings = json!({ "interactionTtlSeconds": 120, "sessions": sessions });
+    set_organization(&world.app, &world.user, settings).await;
+    let client = ciba_client(&world, "poll", json!({})).await;
+    let form = [("scope", "openid"), ("login_hint", "ada@example.com")];
+    let (status, started) = bc_authorize(&world, &client, &form).await;
+    assert_eq!(status, 200, "{started}");
+
+    let link = world.mailer.approve_link("ada@example.com").await;
+    let browser = Browser::new(&world.app);
+    let login = browser.open(&link).await.page();
+    let number = |sql: &'static str| {
+        let pool = world.pool.clone();
+        async move {
+            let number: i64 = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();
+            number
+        }
+    };
+    let allowed = number(
+        "SELECT round(extract(epoch FROM expires_at - created_at))::bigint \
+         FROM hekatekey_interactions",
+    )
+    .await;
+    assert!((60..=120).contains(&allowed), "{allowed}");
+
+    let fields = [
+        ("email", "ada@example.com"),
+        ("password", PASSWORD),
+        ("rememberMe", "on"),
+    ];
+    let approval = browser.submit(&login, &fields, None).await.page();
+    let done = browser
+        .submit(&approval, &[], Some(("decision", "approve")))
+        .await
+        .page();
+    let outcome = done.attr("#result", "data-outcome");
+    assert_eq!(outcome.as_deref(), Some("approved"));
+    // The one signed in with, and the one behind the tokens.
+    let remembered = "SELECT count(*) FROM hekatekey_sessions WHERE remember_me \
+                      AND expires_at > now() + interval '20 hours'";
+    assert_eq!(number(remembered).await, 2);
     world.db.cleanup().await;
 }
 

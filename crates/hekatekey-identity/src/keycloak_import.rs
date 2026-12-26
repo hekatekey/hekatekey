@@ -46,7 +46,9 @@ use crate::oauth_client::{
 };
 use crate::org_store::usable_email;
 use crate::role::Role;
-use crate::session_lifetimes::{ClientLifetimes, LifetimeOverrides};
+use crate::session_lifetimes::{
+    ClientLifetimes, LifetimeOverrides, MAX_LIFETIME_SECONDS, WHILE_SIGNED_IN,
+};
 
 // ── applying a plan ──────────────────────────────────────────────────────
 
@@ -752,8 +754,16 @@ fn plan_settings(
     let mut org = OrganizationSettingsPatch::default();
     let mut global = GlobalSettingsPatch::default();
 
-    if let Some(seconds) = export.access_token_lifespan.filter(|s| *s > 0) {
-        let clamped = seconds.clamp(60, 3600);
+    // -1 is "as long as the session".
+    if let Some(seconds) = export
+        .access_token_lifespan
+        .filter(|s| *s > 0 || *s == WHILE_SIGNED_IN)
+    {
+        let clamped = if seconds == WHILE_SIGNED_IN {
+            3600
+        } else {
+            seconds.clamp(60, 3600)
+        };
         org.access_token_ttl_seconds = Some(clamped);
         if clamped != seconds {
             report.push(
@@ -1141,37 +1151,49 @@ fn origin_of(uri: &str) -> Option<String> {
 
 /// The client's own lifetimes; an access token's is brought into Hekatekey's
 /// 60 to 3600 seconds, and one the deployment does not reach is capped there.
+/// One that cannot be kept is reported, and the others are.
 fn plan_client_lifetimes(
     client: &ClientExport,
     subject: &str,
     report: &mut Report,
 ) -> ClientLifetimes {
     let attributes: Map<String, Value> = client.attributes.clone().into_iter().collect();
-    let planned = keycloak_realm::client_lifetimes(&attributes).and_then(|mut own| {
-        let asked = own.access_token_seconds;
-        own.access_token_seconds = asked.map(|seconds| seconds.clamp(60, 3600));
-        if own.access_token_seconds != asked {
-            report.push(
-                Severity::Changed,
-                subject,
-                "access.token.lifespan is brought into Hekatekey's 60 to 3600 s",
-            );
-        }
-        let problems = own.problems(chrono::Duration::seconds(3600));
-        if problems.is_empty() {
-            Ok(own)
-        } else {
-            Err(problems.join("; "))
-        }
+    let (mut own, problems) = keycloak_realm::client_lifetimes(&attributes);
+    for problem in problems {
+        let message = format!("not imported: {problem}");
+        report.push(Severity::Changed, subject, message);
+    }
+    let asked = own.access_token_seconds;
+    own.access_token_seconds = asked.map(|seconds| match seconds {
+        WHILE_SIGNED_IN => seconds,
+        seconds => seconds.clamp(60, 3600),
     });
-    planned.unwrap_or_else(|problem| {
+    if own.access_token_seconds != asked {
         report.push(
             Severity::Changed,
             subject,
-            format!("its session lifetimes are not imported: {problem}"),
+            "access.token.lifespan is brought into Hekatekey's 60 to 3600 s",
         );
-        ClientLifetimes::default()
-    })
+    }
+    let sessions = [
+        &mut own.session_idle_seconds,
+        &mut own.session_max_seconds,
+        &mut own.offline_session_idle_seconds,
+        &mut own.offline_session_max_seconds,
+    ];
+    let mut shortened = false;
+    for seconds in sessions.into_iter().flatten() {
+        shortened |= *seconds > MAX_LIFETIME_SECONDS;
+        *seconds = MAX_LIFETIME_SECONDS.min(*seconds);
+    }
+    if shortened {
+        report.push(
+            Severity::Changed,
+            subject,
+            format!("its session lifetimes are at most {MAX_LIFETIME_SECONDS} s"),
+        );
+    }
+    own
 }
 
 fn plan_client(

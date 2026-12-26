@@ -548,6 +548,27 @@ pub(crate) async fn advance(
         });
     };
 
+    // Another organization's session enters this one only while the sign-in
+    // behind it is recent enough for a session here.
+    if !identity.fresh {
+        let elsewhere = flow.browser.as_ref().filter(|b| b.org_id != org_id);
+        if let Some(session) = elsewhere {
+            let lifetimes = &state.org_settings(org_id).await?.tokens.sessions;
+            let remember_me = lifetimes.remembers(session.remember_me);
+            let limits = lifetimes.session_since(remember_me, session.auth_time, Utc::now());
+            if limits.is_none() {
+                if prompt_none {
+                    return Err(error(
+                        flow,
+                        "login_required",
+                        "the user signed in too long ago for this organization",
+                    ));
+                }
+                return Ok(Step::Login);
+            }
+        }
+    }
+
     // 3. The session this authorization belongs to (`None` on the headless
     // API, which cannot set the cookie: the browser establishes it when it
     // resumes, after consent).
@@ -669,6 +690,7 @@ pub(crate) async fn advance(
                 auth_time: identity.auth_time,
                 amr: identity.amr.clone(),
                 acr: achieved,
+                remember_me: flow.browser.as_ref().is_some_and(|b| b.remember_me),
             },
             org_id,
         )

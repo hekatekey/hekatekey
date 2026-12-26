@@ -168,7 +168,7 @@ pub(super) async fn decide(
         client_ctx,
         session.auth_time,
         &session.amr,
-        false,
+        session.remember_me,
     )
     .await?;
     let grant = ApprovedGrant {

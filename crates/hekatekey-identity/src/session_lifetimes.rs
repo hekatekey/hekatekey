@@ -6,11 +6,11 @@
 //! own lifetime wins over the organization's for client sessions, which wins
 //! over the session's; and nothing of an online session outlives it.
 
-use chrono::Duration;
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::refresh::RefreshPolicy;
-use crate::session::SessionLimits;
+use crate::refresh::{RefreshPolicy, RefreshRule};
+use crate::session::{SessionLimits, SessionRule};
 
 /// The absolute lifetime of offline access without a maximum.
 pub const NO_OFFLINE_MAXIMUM: Duration = Duration::days(3650);
@@ -35,6 +35,10 @@ pub struct ClientLifetimes {
 /// The longest session or refresh lifetime that can be set: ten years.
 pub const MAX_LIFETIME_SECONDS: i64 = 315_360_000;
 
+/// An access token lifetime that asks for as long as the session: it is the
+/// longest the deployment gives, within the session.
+pub const WHILE_SIGNED_IN: i64 = -1;
+
 impl ClientLifetimes {
     /// The lifetimes of the client's sessions, by their setting's name.
     pub fn sessions(&self) -> [(&'static str, Option<i64>); 4] {
@@ -49,21 +53,43 @@ impl ClientLifetimes {
         ]
     }
 
-    /// Every problem, with an access token lasting at most `longest`.
-    pub fn problems(&self, longest: Duration) -> Vec<String> {
+    /// Every problem with what changed since `before`, with an access token
+    /// lasting at most `longest`, in an organization with `sessions`: what
+    /// was in order when it was set does not stop another change.
+    pub fn problems(
+        &self,
+        before: &ClientLifetimes,
+        longest: Duration,
+        sessions: &SessionLifetimes,
+    ) -> Vec<String> {
         let longest = longest.num_seconds();
         let mut problems = Vec::new();
         if let Some(seconds) = self.access_token_seconds {
-            if !(60..=longest).contains(&seconds) {
+            let changed = before.access_token_seconds != Some(seconds);
+            if changed && seconds != WHILE_SIGNED_IN && !(60..=longest).contains(&seconds) {
                 problems.push(format!(
                     "accessTokenSeconds: from 60 to {longest}, the deployment's own access \
-                     token lifetime"
+                     token lifetime, or -1 for that one"
                 ));
             }
         }
-        for (name, value) in self.sessions() {
-            if value.is_some_and(|v| !(1..=MAX_LIFETIME_SECONDS).contains(&v)) {
-                problems.push(format!("{name}: from 1 to {MAX_LIFETIME_SECONDS}"));
+        // The longest a session of the organization can be.
+        let session = sessions.session(sessions.remembers(true));
+        for ((name, value), (_, before)) in self.sessions().into_iter().zip(before.sessions()) {
+            let Some(seconds) = value.filter(|_| value != before) else {
+                continue;
+            };
+            let most = match name {
+                "sessionIdleSeconds" => session.idle.unwrap_or(session.max).num_seconds(),
+                "sessionMaxSeconds" => session.max.num_seconds(),
+                _ => MAX_LIFETIME_SECONDS,
+            };
+            if !(1..=most).contains(&seconds) {
+                problems.push(if most == MAX_LIFETIME_SECONDS {
+                    format!("{name}: from 1 to {most}")
+                } else {
+                    format!("{name}: from 1 to {most}, the organization's own")
+                });
             }
         }
         problems
@@ -72,9 +98,20 @@ impl ClientLifetimes {
     /// The access token lifetime of this client under an organization's.
     /// One stored when the deployment allowed longer is capped at `longest`.
     pub fn access_token(&self, organization: Duration, longest: Duration) -> Duration {
-        self.access_token_seconds
-            .map_or(organization, Duration::seconds)
-            .min(longest)
+        match self.access_token_seconds {
+            None => organization.min(longest),
+            Some(WHILE_SIGNED_IN) => longest,
+            Some(seconds) => longest.min(Duration::seconds(seconds)),
+        }
+    }
+
+    /// These with the access token lifetime in force.
+    pub fn in_force(&self, longest: Duration) -> ClientLifetimes {
+        let longest = longest.num_seconds();
+        ClientLifetimes {
+            access_token_seconds: self.access_token_seconds.map(|own| own.min(longest)),
+            ..self.clone()
+        }
     }
 }
 
@@ -94,6 +131,9 @@ pub struct SessionLifetimes {
     /// A refresh token in a session; `None`: as long as the session.
     pub client_idle: Option<Duration>,
     pub client_max: Option<Duration>,
+    /// The same in a remembered session.
+    pub remembered_client_idle: Option<Duration>,
+    pub remembered_client_max: Option<Duration>,
     /// Offline access; `offline_max` `None`: no maximum.
     pub offline_idle: Duration,
     pub offline_max: Option<Duration>,
@@ -113,6 +153,8 @@ impl SessionLifetimes {
             remember_me_idle: None,
             client_idle: Some(refresh.idle_timeout),
             client_max: Some(refresh.absolute_lifetime),
+            remembered_client_idle: Some(refresh.idle_timeout),
+            remembered_client_max: Some(refresh.absolute_lifetime),
             offline_idle: refresh.idle_timeout,
             offline_max: Some(refresh.absolute_lifetime),
             client_offline_idle: None,
@@ -135,6 +177,43 @@ impl SessionLifetimes {
             max: longer(self.max, self.remember_me_max),
             idle: self.idle.map(|idle| longer(idle, self.remember_me_idle)),
             remember_me,
+        }
+    }
+
+    /// The limits of a new session for someone who signed in at `signed_in`,
+    /// perhaps in another organization's session: its end counts from then.
+    /// `None`: that is too long ago for this organization.
+    pub fn session_since(
+        &self,
+        remember_me: bool,
+        signed_in: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Option<SessionLimits> {
+        let limits = self.session(remember_me);
+        let since = Duration::seconds((now - signed_in).num_seconds().max(0));
+        let max = limits.max - since;
+        (max > Duration::zero()).then_some(SessionLimits { max, ..limits })
+    }
+
+    /// What running sessions are judged by.
+    pub fn rule(&self) -> SessionRule {
+        SessionRule {
+            regular: self.session(false),
+            remembered: self.remembers(true).then(|| self.session(true)),
+        }
+    }
+
+    /// What the refresh tokens of `client` are judged by; the arguments are
+    /// [`Self::refresh`]'s.
+    pub fn refresh_rule(
+        &self,
+        offline: bool,
+        remember_me: bool,
+        client: &ClientLifetimes,
+    ) -> RefreshRule {
+        RefreshRule {
+            policy: self.refresh(offline, remember_me, client),
+            session: self.rule(),
         }
     }
 
@@ -171,13 +250,18 @@ impl SessionLifetimes {
             };
         }
         let session = self.session(remember_me);
+        let (client_idle, client_max) = if remember_me {
+            (self.remembered_client_idle, self.remembered_client_max)
+        } else {
+            (self.client_idle, self.client_max)
+        };
         RefreshPolicy {
             idle_timeout: seconds(client.session_idle_seconds)
-                .or(self.client_idle)
+                .or(client_idle)
                 .or(session.idle)
                 .unwrap_or(session.max),
             absolute_lifetime: seconds(client.session_max_seconds)
-                .or(self.client_max)
+                .or(client_max)
                 .unwrap_or(session.max),
         }
     }
@@ -253,27 +337,32 @@ impl LifetimeOverrides {
         let seconds = |own: Option<i64>| own.map(Duration::seconds);
         // An organization with a session lifetime of its own no longer has
         // the deployment's for the refresh tokens in it.
-        let client = |own: Option<i64>, session: Option<i64>, inherited| match own {
+        let client = |own: Option<i64>, session: &[Option<i64>], inherited| match own {
             Some(0) => None,
             Some(own) => Some(Duration::seconds(own)),
-            None if session.is_some() => None,
+            None if session.iter().any(Option::is_some) => None,
             None => inherited,
         };
+        let (idle, max) = (self.idle_seconds, self.max_seconds);
+        let (remembered_idle, remembered_max) =
+            (self.remember_me_idle_seconds, self.remember_me_max_seconds);
         SessionLifetimes {
             max: seconds(self.max_seconds).unwrap_or(deployment.max),
             idle: seconds(self.idle_seconds).or(deployment.idle),
             remember_me: self.remember_me.or(deployment.remember_me),
             remember_me_max: seconds(self.remember_me_max_seconds),
             remember_me_idle: seconds(self.remember_me_idle_seconds),
-            client_idle: client(
+            client_idle: client(self.client_idle_seconds, &[idle], deployment.client_idle),
+            client_max: client(self.client_max_seconds, &[max], deployment.client_max),
+            remembered_client_idle: client(
                 self.client_idle_seconds,
-                self.idle_seconds,
-                deployment.client_idle,
+                &[idle, remembered_idle],
+                deployment.remembered_client_idle,
             ),
-            client_max: client(
+            remembered_client_max: client(
                 self.client_max_seconds,
-                self.max_seconds,
-                deployment.client_max,
+                &[max, remembered_max],
+                deployment.remembered_client_max,
             ),
             offline_idle: seconds(self.offline_idle_seconds).unwrap_or(deployment.offline_idle),
             offline_max: match self.offline_max_enabled {
@@ -387,6 +476,67 @@ mod tests {
     }
 
     #[test]
+    fn a_session_counts_from_the_sign_in_it_continues() {
+        let own = lifetimes();
+        let now = Utc::now();
+        let since = |ago| own.session_since(false, now - ago, now);
+        assert_eq!(since(Duration::zero()), Some(own.session(false)));
+        let hour = MINUTE * 60;
+        assert_eq!(since(hour).unwrap().max, own.max - hour);
+        assert_eq!(since(hour).unwrap().idle, own.idle);
+        assert_eq!(since(own.max), None);
+        // A clock ahead of ours adds nothing.
+        assert_eq!(since(-hour).unwrap().max, own.max);
+    }
+
+    #[test]
+    fn a_remembered_sessions_refresh_tokens_last_with_it() {
+        let deployment = lifetimes();
+        let all = ClientLifetimes::default();
+        let own = LifetimeOverrides {
+            remember_me: Some(true),
+            remember_me_idle_seconds: Some(90_000),
+            remember_me_max_seconds: Some(900_000),
+            ..LifetimeOverrides::default()
+        };
+        let policy = own.apply(&deployment).refresh(false, true, &all);
+        assert_eq!(policy.idle_timeout, Duration::seconds(90_000));
+        assert_eq!(policy.absolute_lifetime, Duration::seconds(900_000));
+        let regular = own.apply(&deployment).refresh(false, false, &all);
+        assert_eq!(regular, deployment.refresh(false, false, &all));
+        // One set for clients is for both.
+        let own = LifetimeOverrides {
+            client_max_seconds: Some(120),
+            ..own
+        };
+        let policy = own.apply(&deployment).refresh(false, true, &all);
+        assert_eq!(policy.absolute_lifetime, MINUTE * 2);
+    }
+
+    #[test]
+    fn a_clients_lifetime_is_judged_when_it_changes() {
+        let sessions = lifetimes();
+        let own = ClientLifetimes {
+            access_token_seconds: Some(3600),
+            session_idle_seconds: Some(1801),
+            session_max_seconds: Some(36_001),
+            offline_session_max_seconds: Some(1_000_000),
+            ..ClientLifetimes::default()
+        };
+        let longest = MINUTE * 10;
+        let none = ClientLifetimes::default();
+        assert_eq!(own.problems(&none, longest, &sessions).len(), 3);
+        assert!(own.problems(&own, longest, &sessions).is_empty());
+        assert_eq!(own.in_force(longest).access_token_seconds, Some(600));
+        // Where people are remembered, as long as a remembered session.
+        let mut longer = sessions;
+        longer.remember_me = Some(true);
+        longer.remember_me_idle = Some(MINUTE * 60);
+        longer.remember_me_max = Some(MINUTE * 6000);
+        assert_eq!(own.problems(&none, longest, &longer).len(), 1);
+    }
+
+    #[test]
     fn a_clients_access_token_never_outlives_the_deployments() {
         let own = |seconds| ClientLifetimes {
             access_token_seconds: Some(seconds),
@@ -397,8 +547,12 @@ mod tests {
         assert_eq!(own(3600).access_token(MINUTE, longest), longest);
         let none = ClientLifetimes::default();
         assert_eq!(none.access_token(MINUTE, longest), MINUTE);
-        assert!(own(600).problems(longest).is_empty());
-        assert_eq!(own(601).problems(longest).len(), 1);
-        assert_eq!(own(-1).problems(longest).len(), 1);
+        let problems = |own: ClientLifetimes| own.problems(&none, longest, &lifetimes()).len();
+        assert_eq!(problems(own(600)), 0);
+        assert_eq!(problems(own(601)), 1);
+        assert_eq!(problems(own(-2)), 1);
+        // As long as the session: the longest there is.
+        assert_eq!(problems(own(WHILE_SIGNED_IN)), 0);
+        assert_eq!(own(WHILE_SIGNED_IN).access_token(MINUTE, longest), longest);
     }
 }

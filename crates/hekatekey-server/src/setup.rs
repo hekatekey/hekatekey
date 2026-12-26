@@ -27,6 +27,7 @@ use hekatekey_identity::oauth_client::{
 };
 use hekatekey_identity::role::Role;
 use hekatekey_identity::seal::{KeyProvider, PassphraseKdfParams, PassphraseKeyProvider, RootKey};
+use hekatekey_identity::session_lifetimes::ClientLifetimes;
 use hekatekey_identity::storage::{NewAccount, Storage, StoredClientPolicy};
 use uuid::Uuid;
 
@@ -511,7 +512,7 @@ async fn plan(
             client.policy.clone()
         })
         .map_err(|e| seed_error(&what, format!("policy: {e}")))?;
-        let problems = policy.problems(settings.tokens.access_token_ttl);
+        let problems = policy.problems(&ClientLifetimes::default(), &settings.tokens);
         if !problems.is_empty() {
             return Err(seed_error(&what, problems.join("; ")));
         }

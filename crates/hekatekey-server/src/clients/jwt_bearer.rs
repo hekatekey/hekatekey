@@ -87,8 +87,8 @@ use super::authenticator::{
 };
 use super::settings::{IssuerKeys, TrustedAssertionIssuer};
 use crate::auth::token_routes::{
-    org_config, role_scopes, token_response, token_type_of, ClaimExtras, OAuthError, TokenRequest,
-    TokenResponse,
+    org_config, role_scopes, token_response, token_type_of, ClaimExtras, OAuthError, TokenConfig,
+    TokenRequest, TokenResponse,
 };
 use crate::state::HekatekeyState;
 use hekatekey_resource::dpop::VerifiedProof;
@@ -610,8 +610,13 @@ async fn jwt_bearer(
         }
     };
 
-    // A session and family behind the token, as long as the token.
-    let ttl = config.access_token_ttl_for(&client.lifetimes);
+    // A session and family behind the token, as long as the token, which a
+    // session of the organization must be able to last. Nobody uses this one.
+    let limits = config.settings.sessions.session(false);
+    let ttl = config
+        .access_token_ttl_for(&client.lifetimes)
+        .min(limits.idle.unwrap_or(limits.max))
+        .min(limits.max);
     let session = state
         .sessions
         .create_session(
@@ -672,7 +677,7 @@ async fn jwt_bearer(
                 client_id: client.client.client_id.clone(),
                 role: Some(membership.role),
                 family_id: Some(family.family_id),
-                ttl,
+                ttl: TokenConfig::within(ttl, absolute),
                 more_audiences: Vec::new(),
                 auth_time: None,
                 acr: None,

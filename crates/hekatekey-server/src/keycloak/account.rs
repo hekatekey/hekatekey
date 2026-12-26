@@ -622,15 +622,13 @@ async fn realm_sessions(
     realm: &Realm,
     user: &AccountUser,
 ) -> Result<Vec<Session>, ApiError> {
-    let now = Utc::now();
-    Ok(state
+    let mut sessions = state
         .sessions
         .list_active_sessions_for_user(user.user_id)
         .await
-        .map_err(|e| crate::internal_error("listing sessions", e))?
-        .into_iter()
-        .filter(|s| s.org_id == realm.org_id && s.expires_at > now)
-        .collect())
+        .map_err(|e| crate::internal_error("listing sessions", e))?;
+    sessions.retain(|session| session.org_id == realm.org_id);
+    crate::auth::active_sessions(state, sessions).await
 }
 
 /// The browser and system a `User-Agent` names, as the account console

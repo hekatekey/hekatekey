@@ -22,7 +22,6 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::authorization::constant_time_eq;
 use hekatekey_identity::role::MemberStatus;
-use hekatekey_identity::session::is_session_active;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -275,7 +274,10 @@ pub(crate) async fn session_by_id(
         return Ok(None);
     };
     let now = Utc::now();
-    if !is_session_active(&session, now) {
+    let settings = state.org_settings(session.org_id).await?;
+    let rule = settings.tokens.sessions.rule();
+    let life = session.life();
+    if !life.is_active(&rule, now) {
         return Ok(None);
     }
     let active_member = state
@@ -286,7 +288,7 @@ pub(crate) async fn session_by_id(
     if !active_member || crate::auth::admin_routes::session_blocked(state, &session).await? {
         return Ok(None);
     }
-    crate::auth::session_used(state, &session, now).await?;
+    crate::auth::session_used(state, session_id, &life, &rule, now).await;
     let authentication = state
         .provider
         .oidc
@@ -302,7 +304,7 @@ pub(crate) async fn session_by_id(
         org_id: session.org_id,
         auth_time,
         amr,
-        expires_at: session.expires_at,
+        expires_at: life.ends_at(&rule),
         remember_me: session.remember_me,
     }))
 }
