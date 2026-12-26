@@ -206,6 +206,11 @@ pub async fn introspect(
     Ok(response)
 }
 
+/// Scope introspection to the caller's organization and authority (RFC 7662 §4):
+/// resource servers see only tokens addressed to their resource, OAuth clients
+/// see only tokens issued to themselves or explicitly addressed to them in `aud`,
+/// and an organization API key without a sub-resource sees default-audience
+/// tokens and first-party session refresh tokens.
 pub(super) async fn introspect_token(
     auth: &HekatekeyState,
     config: &TokenConfig,
@@ -215,7 +220,20 @@ pub(super) async fn introspect_token(
     let service = &auth.tokens;
     let inactive = IntrospectionResponse::default;
     let now = Utc::now();
+    let caller_resource = match caller.api_key {
+        Some(client_id) => auth
+            .dpop
+            .bindings()
+            .client_token_settings(client_id)
+            .await
+            .map_err(|e| OAuthError::server("introspecting a token", e))?
+            .and_then(|settings| settings.resource_uri),
+        None => None,
+    };
     if looks_like_refresh_token(token) {
+        if caller_resource.is_some() {
+            return Ok(inactive());
+        }
         let Some((status, record)) = service
             .refresh
             .inspect(&hash_refresh_token(token))
@@ -229,6 +247,25 @@ pub(super) async fn introspect_token(
             || !is_refresh_token_active(family, &record, status.session_active, now)
         {
             return Ok(inactive());
+        }
+        let authorized_caller = family.client_id == caller.client_id
+            || (caller.api_key.is_some() && family.client_id == FIRST_PARTY_CLIENT_ID);
+        if !authorized_caller {
+            return Ok(inactive());
+        }
+        let standing = member_in_good_standing(auth, family.org_id, family.user_id)
+            .await
+            .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
+        if standing.is_none() {
+            return Ok(inactive());
+        }
+        if let Some(agent_id) = family.context.as_ref().and_then(|ctx| ctx.agent_id) {
+            let agent = live_agent(auth, family.org_id, agent_id)
+                .await
+                .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
+            if agent.is_none() {
+                return Ok(inactive());
+            }
         }
         let bindings = auth.dpop.bindings();
         let bound = bindings
@@ -273,20 +310,17 @@ pub(super) async fn introspect_token(
         return Ok(inactive());
     }
     let general = claims.aud.contains(&config.audience());
-    if !general {
-        let caller_resource = match caller.api_key {
-            Some(client_id) => auth
-                .dpop
-                .bindings()
-                .client_token_settings(client_id)
-                .await
-                .map_err(|e| OAuthError::server("introspecting a token", e))?
-                .and_then(|settings| settings.resource_uri),
-            None => None,
-        };
-        if !caller_resource.is_some_and(|resource| claims.aud.contains(&resource)) {
-            return Ok(inactive());
-        }
+    let authorized_caller = if let Some(resource) = &caller_resource {
+        claims.aud.contains(resource)
+    } else if !general {
+        claims.aud.contains(&caller.client_id)
+    } else if caller.api_key.is_some() {
+        true
+    } else {
+        claims.client_id == caller.client_id || claims.aud.contains(&caller.client_id)
+    };
+    if !authorized_caller {
+        return Ok(inactive());
     }
     Ok(IntrospectionResponse {
         active: true,

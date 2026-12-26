@@ -463,3 +463,103 @@ async fn client_tokens_are_told_apart_from_user_tokens() {
     assert!(uuid::Uuid::parse_str(&world.client_id).is_ok());
     world.db.cleanup().await;
 }
+
+#[tokio::test]
+async fn introspection_scopes_oauth_clients_and_checks_refresh_standing() {
+    let Some(world) = setup("rfc7662_client_scope", json!({})).await else {
+        return;
+    };
+    let app = &world.app;
+    let (_, _, me) = call(world.owner.get(app.url("/auth/me"))).await;
+    let org = org_id(&me);
+
+    let register_cc = |name: &str| {
+        let url = app.url(&format!("/admin/organizations/{org}/clients"));
+        let owner = world.owner.clone();
+        let name = name.to_string();
+        async move {
+            let (status, _, created) = call(owner.post(url).json(&json!({
+                "client_name": name,
+                "grant_types": ["client_credentials"],
+                "response_types": [],
+                "scope": "reports:read"
+            })))
+            .await;
+            assert_eq!(status, 201, "{created}");
+            (
+                created["clientId"].as_str().unwrap().to_string(),
+                created["clientSecret"].as_str().unwrap().to_string(),
+            )
+        }
+    };
+    let (client_a, secret_a) = register_cc("Client A").await;
+    let (client_b, secret_b) = register_cc("Client B").await;
+
+    let (status, _, tok_a) = token_request(
+        app,
+        &[("grant_type", "client_credentials")],
+        Some((&client_a, &secret_a)),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{tok_a}");
+    let access_a = tok_a["access_token"].as_str().unwrap();
+
+    // Client A sees its own token; Client B in the same organization does not.
+    assert_eq!(
+        introspect(app, &client_a, &secret_a, access_a).await["active"],
+        true
+    );
+    assert_eq!(
+        introspect(app, &client_b, &secret_b, access_a).await,
+        json!({ "active": false })
+    );
+
+    // Neither an OAuth client nor a resource-bound API key can introspect
+    // another client's or first-party session's refresh token.
+    let (member_browser, member_me) =
+        add_member(app, &world.owner, "member@example.com", "member").await;
+    let member_uid = user_id(&member_me);
+    let (status, _, pair) = session_tokens(app, &member_browser, None, ISSUER).await;
+    assert_eq!(status, 200, "{pair}");
+    let refresh = pair["refresh_token"].as_str().unwrap();
+
+    let (mcp_id, mcp_key) = create_api_key(app, &world.owner, json!([])).await;
+    let (status, _, _) = call(
+        world
+            .owner
+            .put(app.url(&format!(
+                "/organizations/current/api-keys/{mcp_id}/token-settings"
+            )))
+            .json(&json!({ "resource": MCP })),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    assert_eq!(
+        introspect(app, &client_a, &secret_a, refresh).await,
+        json!({ "active": false })
+    );
+    assert_eq!(
+        introspect(app, &mcp_id, &secret_of(&mcp_key), refresh).await,
+        json!({ "active": false })
+    );
+    assert_eq!(
+        introspect(app, &world.client_id, &world.secret, refresh).await["active"],
+        true
+    );
+
+    // Disabling the member immediately makes their refresh token inactive to introspection.
+    app.state
+        .storage()
+        .admin
+        .set_user_disabled(member_uid.parse().unwrap(), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        introspect(app, &world.client_id, &world.secret, refresh).await,
+        json!({ "active": false })
+    );
+
+    world.db.cleanup().await;
+}
