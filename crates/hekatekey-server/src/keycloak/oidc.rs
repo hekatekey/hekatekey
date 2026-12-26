@@ -410,6 +410,8 @@ async fn handle(
         {
             back_channel_logout = true;
             route = "/oauth/revoke".to_string();
+            // A client's own call too, as above.
+            parts.headers.remove(header::COOKIE);
             fields = fields
                 .into_iter()
                 .filter_map(|(name, value)| match name.as_str() {

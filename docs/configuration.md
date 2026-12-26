@@ -687,7 +687,7 @@ between the clocks is accepted.
 
 | Field | Type | Default | Scope | Meaning |
 |---|---|---|---|---|
-| `dpop.signingAlgValues` | list | every asymmetric algorithm: `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `EdDSA`, `ML-DSA-65`, `ML-DSA-87` | global | Algorithms accepted on DPoP proofs (RFC 9449); advertised as `dpop_signing_alg_values_supported`. Asymmetric only — `none` and HMAC are not accepted values. (Client assertions, including agents', follow the client's registration; see the OAuth client settings.) |
+| `dpop.signingAlgValues` | list | every asymmetric algorithm: `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512`, `EdDSA`, `ML-DSA-65`, `ML-DSA-87` | global | Algorithms accepted on DPoP proofs (RFC 9449); advertised as `dpop_signing_alg_values_supported`. Asymmetric only — `none` and HMAC are not accepted values. (Client assertions, including agents', follow the client's registration; see the OAuth client settings.) |
 | `dpop.requireNonce` | bool | `false` | global | Require a server-provided nonce in every DPoP proof at the token endpoint. A proof without one (or with a stale one) is answered `400 use_dpop_nonce` with the nonce to use in `DPoP-Nonce`; every token-endpoint response carries a fresh one while this is on. Nonces are derived from the root key, so every unsealed instance accepts every other's. |
 | `dpop.nonceRotationSeconds` | integer 10–3600 | `120` | global | How often the nonce changes; a nonce is accepted for one to two periods. |
 | `dpop.proofMaxAgeSeconds` | integer 5–300 | `60` | global | How old a proof's `iat` may be. A proof is also single-use: its `jti` is remembered (in `hekatekey_seen_jtis`) for that long. |

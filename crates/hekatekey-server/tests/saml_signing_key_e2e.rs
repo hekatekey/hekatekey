@@ -13,7 +13,7 @@ use hekatekey_identity::seal::RootKey;
 use hekatekey_identity::signing_key::seal_private_key;
 use hekatekey_server::testing::oauth::call;
 use hekatekey_server::testing::oidc::{make_operator, signup, Browser, User};
-use hekatekey_server::testing::{isolated_pool, spawn_with, App};
+use hekatekey_server::testing::{database, spawn_with, App, TestDb};
 use serde_json::{json, Value};
 
 const ISSUER: &str = "https://id.hekatekey.test";
@@ -41,12 +41,12 @@ fn copy(root: &RootKey) -> RootKey {
 }
 
 /// One more server of the deployment `root` unseals.
-async fn instance(pool: &sqlx::PgPool, root: Option<&RootKey>, settings: Value) -> App {
+async fn instance(db: &TestDb, root: Option<&RootKey>, settings: Value) -> App {
     let mut patch = json!({ "issuer": ISSUER });
     for (name, value) in settings.as_object().unwrap() {
         patch[name] = value.clone();
     }
-    spawn_with(pool, patch, None, root.map(copy)).await
+    spawn_with(db, patch, None, root.map(copy)).await
 }
 
 struct Acme {
@@ -56,8 +56,8 @@ struct Acme {
 }
 
 impl Acme {
-    async fn new(pool: &sqlx::PgPool, root: &RootKey) -> Self {
-        let app = instance(pool, Some(root), json!({})).await;
+    async fn new(db: &TestDb, root: &RootKey) -> Self {
+        let app = instance(db, Some(root), json!({})).await;
         let operator = signup(&app, "owner@acme.test", "Acme").await;
         make_operator(&app, &operator).await;
         let slug = operator
@@ -198,11 +198,11 @@ fn kid(key: &Value) -> &str {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_token_key_rotation_leaves_the_saml_certificate_alone() {
-    let Some((pool, db)) = isolated_pool("saml_key_apart").await else {
+    let Some(db) = database("saml_key_apart").await else {
         return;
     };
     let root = RootKey::generate();
-    let acme = Acme::new(&pool, &root).await;
+    let acme = Acme::new(&db, &root).await;
     let documents = |app| async move {
         let mut documents = Vec::new();
         for (path, _, _) in ENDPOINTS {
@@ -236,23 +236,22 @@ async fn a_token_key_rotation_leaves_the_saml_certificate_alone() {
     assert!(!jwks.to_string().contains(kid(&saml[0])));
 
     // Byte for byte the same after a restart.
-    let restarted = instance(&pool, Some(&root), json!({})).await;
+    let restarted = instance(&db, Some(&root), json!({})).await;
     assert_eq!(documents(&restarted).await, before);
 
-    pool.close().await;
     db.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_operator_rolls_the_key_over_step_by_step() {
-    let Some((pool, db)) = isolated_pool("saml_key_rollover").await else {
+    let Some(db) = database("saml_key_rollover").await else {
         return;
     };
     let root = RootKey::generate();
-    let acme = Acme::new(&pool, &root).await;
+    let acme = Acme::new(&db, &root).await;
     // Another instance signs with what this one decides.
     let other = Acme {
-        app: instance(&pool, Some(&root), json!({})).await,
+        app: instance(&db, Some(&root), json!({})).await,
         operator: User {
             api: acme.operator.api.clone(),
             email: acme.operator.email.clone(),
@@ -314,25 +313,18 @@ async fn an_operator_rolls_the_key_over_step_by_step() {
         ]
     );
     // Only the key that signs keeps a private half.
-    let private: Vec<String> = sqlx::query_scalar(
-        "SELECT kid FROM hekatekey_saml_signing_keys \
-         WHERE coalesce(private_ciphertext, wrapped_dek) IS NOT NULL",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
+    let private = db.saml_keys_with_private_half().await;
     assert_eq!(private, [kid(&next)]);
 
-    pool.close().await;
     db.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn steps_out_of_order_are_refused() {
-    let Some((pool, db)) = isolated_pool("saml_key_refusals").await else {
+    let Some(db) = database("saml_key_refusals").await else {
         return;
     };
-    let acme = Acme::new(&pool, &RootKey::generate()).await;
+    let acme = Acme::new(&db, &RootKey::generate()).await;
     assert!(acme.keys().await.is_empty());
     let first = published(&acme.app).await;
     let key = acme.keys().await.remove(0);
@@ -369,17 +361,16 @@ async fn steps_out_of_order_are_refused() {
             "saml_signing_key_activated",
         ]
     );
-    pool.close().await;
     db.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_signing_key_administrators_manage_it() {
-    let Some((pool, db)) = isolated_pool("saml_key_admins").await else {
+    let Some(db) = database("saml_key_admins").await else {
         return;
     };
     let root = RootKey::generate();
-    let acme = Acme::new(&pool, &root).await;
+    let acme = Acme::new(&db, &root).await;
     let current = published(&acme.app).await;
     let owner = signup(&acme.app, "owner@elsewhere.test", "Elsewhere").await;
     let next = acme.take("prepare").await;
@@ -403,22 +394,21 @@ async fn only_signing_key_administrators_manage_it() {
 
     // Owners of the organization the token keys are delegated to.
     let delegated = json!({ "tokens": { "keyAdminOrg": owner.org } });
-    let app = instance(&pool, Some(&root), delegated).await;
+    let app = instance(&db, Some(&root), delegated).await;
     let request = owner.api.post(app.url(&format!("{KEYS}/{}", steps[1])));
     assert_eq!(call(request).await.0, 200);
 
-    pool.close().await;
     db.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn instances_starting_together_make_one_key() {
-    let Some((pool, db)) = isolated_pool("saml_key_first_use").await else {
+    let Some(db) = database("saml_key_first_use").await else {
         return;
     };
     let root = RootKey::generate();
-    let acme = Acme::new(&pool, &root).await;
-    let other = instance(&pool, Some(&root), json!({})).await;
+    let acme = Acme::new(&db, &root).await;
+    let other = instance(&db, Some(&root), json!({})).await;
     let path = ENDPOINTS[0].0;
     let documents: [String; 6] = tokio::join!(
         metadata(&acme.app, path),
@@ -442,21 +432,20 @@ async fn instances_starting_together_make_one_key() {
     assert_eq!(acme.keys().await.len(), 2);
     assert_eq!(acme.audited().await.len(), 1);
 
-    pool.close().await;
     db.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sealed_server_neither_signs_nor_prepares() {
-    let Some((pool, db)) = isolated_pool("saml_key_sealed").await else {
+    let Some(db) = database("saml_key_sealed").await else {
         return;
     };
     let root = RootKey::generate();
-    let acme = Acme::new(&pool, &root).await;
+    let acme = Acme::new(&db, &root).await;
     let current = published(&acme.app).await;
 
     let sealed = Acme {
-        app: instance(&pool, None, json!({})).await,
+        app: instance(&db, None, json!({})).await,
         ..acme
     };
     assert_eq!(sealed.step("prepare").await.0, 503);
@@ -468,17 +457,16 @@ async fn a_sealed_server_neither_signs_nor_prepares() {
     assert_eq!(published(&sealed.app).await, current);
     assert!(sealed.accepted_by(&current).await);
 
-    pool.close().await;
     db.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_organization_signs_with_the_key_it_brought_until_it_gives_it_up() {
-    let Some((pool, db)) = isolated_pool("saml_key_own").await else {
+    let Some(db) = database("saml_key_own").await else {
         return;
     };
     let root = RootKey::generate();
-    let acme = Acme::new(&pool, &root).await;
+    let acme = Acme::new(&db, &root).await;
     let shared = published(&acme.app).await;
     let own = acme.app.url("/organizations/current/saml/signing-key");
     assert_eq!(call(acme.operator.api.get(&own)).await.0, 404);
@@ -525,6 +513,5 @@ async fn an_organization_signs_with_the_key_it_brought_until_it_gives_it_up() {
         key.kid.as_str().into()
     )));
 
-    pool.close().await;
     db.cleanup().await;
 }

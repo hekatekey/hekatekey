@@ -5,6 +5,8 @@
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set (only this test
 //! reads it; the binary is given the URL with `--database-url`).
 
+mod support;
+
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::str::FromStr;
@@ -14,6 +16,8 @@ use hekatekey_server::testing::tls::{acceptor, TestProxy};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use uuid::Uuid;
+
+use support::Server;
 
 const BIN: &str = env!("CARGO_BIN_EXE_hekatekey");
 
@@ -148,20 +152,20 @@ issuer = "http://127.0.0.1:{port}"
     assert!(text.contains("already initialized"), "{text}");
 
     // Serve, unsealed from the passphrase file.
-    let mut server = Command::new(BIN)
-        .args([
-            "serve",
-            "--bind",
-            &format!("127.0.0.1:{port}"),
-            "--unseal-passphrase-file",
-            "passphrase",
-        ])
-        .current_dir(&dir)
-        .env_clear()
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("start serve");
+    let server = Server::start(
+        Command::new(BIN)
+            .args([
+                "serve",
+                "--bind",
+                &format!("127.0.0.1:{port}"),
+                "--unseal-passphrase-file",
+                "passphrase",
+            ])
+            .current_dir(&dir)
+            .env_clear()
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
     let base = format!("http://127.0.0.1:{port}");
     let client = client().cookie_store(true).build().unwrap();
     let mut ready = false;
@@ -207,8 +211,7 @@ issuer = "http://127.0.0.1:{port}"
         .unwrap();
     assert_eq!(token.status(), 200, "unsealed at start");
 
-    let _ = server.kill();
-    let _ = server.wait();
+    drop(server);
     let _ = std::fs::remove_dir_all(&dir);
     db.drop().await;
 }
@@ -310,16 +313,18 @@ hibpCheckEnabled = true
 
     let elsewhere = format!("http://127.0.0.1:{}", environment.port);
     let bind = format!("127.0.0.1:{port}");
-    let mut server = Command::new(BIN)
-        .args(["serve", "--bind", &bind])
-        .args(["--unseal-passphrase-file", "passphrase"])
-        .current_dir(&dir)
-        .env_clear()
-        .envs(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "https_proxy"].map(|k| (k, &elsewhere)))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("start serve");
+    let server = Server::start(
+        Command::new(BIN)
+            .args(["serve", "--bind", &bind])
+            .args(["--unseal-passphrase-file", "passphrase"])
+            .current_dir(&dir)
+            .env_clear()
+            .envs(
+                ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "https_proxy"].map(|k| (k, &elsewhere)),
+            )
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
     let client = client().no_proxy().build().unwrap();
     let mut ready = false;
     for _ in 0..100 {
@@ -352,8 +357,7 @@ hibpCheckEnabled = true
     );
     assert!(environment.heads().is_empty(), "the environment is ignored");
 
-    let _ = server.kill();
-    let _ = server.wait();
+    drop(server);
     let _ = std::fs::remove_dir_all(&dir);
     db.drop().await;
 }

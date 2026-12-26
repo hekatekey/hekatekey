@@ -445,6 +445,52 @@ async fn the_account_api_answers_the_origins_of_the_tokens_client() {
     assert_eq!(logout, (204, None));
     let logout = from("logout", APP, refresh).await;
     assert_eq!(logout, (204, Some(APP.to_string())));
+
+    // keycloak-js sends the browser's cookies along: the session they name
+    // has no say in what a client asks with its own credentials.
+    let request = Authorize::new(&client_id, REDIRECT).set("scope", "openid");
+    let url = request
+        .url(&app.url("/realms/acme"))
+        .replace("/oauth/authorize?", "/protocol/openid-connect/auth?");
+    let code = browser.open(&url).await.param("code").expect("a code");
+    let token = |fields: Vec<(&'static str, String)>| {
+        let request = reqwest::Client::new()
+            .post(app.url(&format!("{realm}/token")))
+            .basic_auth(&client_id, Some(&secret))
+            .form(&fields);
+        async move {
+            let response = request.send().await.unwrap();
+            let status = response.status().as_u16();
+            (status, response.json::<Value>().await.unwrap())
+        }
+    };
+    let (status, tokens) = token(vec![
+        ("grant_type", "authorization_code".into()),
+        ("code", code),
+        ("redirect_uri", REDIRECT.into()),
+        ("code_verifier", request.verifier.clone().unwrap()),
+    ])
+    .await;
+    assert_eq!(status, 200, "{tokens}");
+    let refresh = tokens["refresh_token"].as_str().unwrap().to_string();
+    let response = browser
+        .http
+        .post(app.url(&format!("{realm}/logout")))
+        .header("origin", APP)
+        .header("sec-fetch-site", "cross-site")
+        .basic_auth(&client_id, Some(&secret))
+        .form(&[("refresh_token", &refresh)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 204);
+    assert_eq!(allowed(response.headers()).as_deref(), Some(APP));
+    let (status, refused) = token(vec![
+        ("grant_type", "refresh_token".into()),
+        ("refresh_token", refresh),
+    ])
+    .await;
+    assert_eq!((status, &refused["error"]), (400, &json!("invalid_grant")));
     db.cleanup().await;
 }
 
