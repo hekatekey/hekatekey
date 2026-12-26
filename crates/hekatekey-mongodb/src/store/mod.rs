@@ -7,6 +7,7 @@ mod client;
 mod credential;
 mod grant;
 mod group;
+mod install;
 mod invitation;
 mod lockout;
 mod mfa;
@@ -18,7 +19,9 @@ mod password_reset;
 mod provision;
 mod rate_limit;
 mod registration;
+pub(crate) mod settings;
 pub(crate) mod signing_key;
+mod ui;
 
 use chrono::{DateTime, Duration, Utc};
 use futures_util::future::try_join;
@@ -37,6 +40,7 @@ pub use client::MongoClientStore;
 pub use credential::MongoCredentialStore;
 pub use grant::{MongoBackchannelStore, MongoDeviceAuthorizationStore};
 pub use group::MongoGroupStore;
+pub use install::{MongoInstaller, MongoSealStore};
 pub use invitation::MongoInvitationStore;
 pub use lockout::MongoLockoutStore;
 pub use mfa::MongoMfaStore;
@@ -48,7 +52,9 @@ pub use password_reset::MongoPasswordResetStore;
 pub use provision::MongoProvisioner;
 pub use rate_limit::MongoRateLimitStore;
 pub use registration::MongoInitialAccessTokenStore;
+pub use settings::MongoSettingsStore;
 pub use signing_key::MongoSigningKeyStore;
+pub use ui::MongoUiStore;
 
 /// Read what decides who may do what in an organization, with a block like that
 /// of [`transaction!`](crate::transaction). All of it is from one moment, and
@@ -124,6 +130,14 @@ pub(crate) const RESOURCES: &str = "resources";
 pub(crate) const PUSHED_REQUESTS: &str = "pushed_requests";
 pub(crate) const DEVICE_AUTHORIZATIONS: &str = "device_authorizations";
 pub(crate) const BACKCHANNEL_REQUESTS: &str = "backchannel_requests";
+pub(crate) const SETTINGS: &str = "settings";
+pub(crate) const SEAL: &str = "seal";
+pub(crate) const INSTALLATION: &str = "installation";
+pub(crate) const PLATFORM_ADMINS: &str = "platform_admins";
+pub(crate) const OAUTH_CLIENT_POLICIES: &str = "oauth_client_policies";
+pub(crate) const UI_ASSETS: &str = "ui_assets";
+pub(crate) const UI_CUSTOMIZATIONS: &str = "ui_customizations";
+pub(crate) const UI_VERSIONS: &str = "ui_versions";
 
 /// How long a code or a request is kept after it expired: one presented late is
 /// then still answered as expired, denied or used, and not as unknown.

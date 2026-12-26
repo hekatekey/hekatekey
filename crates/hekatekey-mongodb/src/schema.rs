@@ -16,10 +16,11 @@ use crate::db::{db_error, Db};
 use crate::lease::{Lease, LEASES};
 use crate::store::{
     AGENTS, AUDIT_EVENTS, AUTHORIZATION_CODES, BACKCHANNEL_REQUESTS, CLIENTS, CONSENTS,
-    CREDENTIALS, DEVICE_AUTHORIZATIONS, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS, INVITATIONS,
-    LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_SECRETS, ORGANIZATIONS,
-    PASSWORD_RESETS, PUSHED_REQUESTS, RATE_LIMITS, RESOURCES, SIGNING_KEYS, SIGNING_KEY_SECRETS,
-    USERS,
+    CREDENTIALS, DEVICE_AUTHORIZATIONS, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS, INSTALLATION,
+    INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES,
+    OAUTH_CLIENT_SECRETS, ORGANIZATIONS, PASSWORD_RESETS, PLATFORM_ADMINS, PUSHED_REQUESTS,
+    RATE_LIMITS, RESOURCES, SEAL, SETTINGS, SIGNING_KEYS, SIGNING_KEY_SECRETS, UI_ASSETS,
+    UI_CUSTOMIZATIONS, UI_VERSIONS, USERS,
 };
 use crate::tx::LOCKS;
 use crate::unique::UNIQUE;
@@ -167,6 +168,24 @@ const STEPS: &[Step] = &[
                 &[("delivery_status", 1), ("delivery_next_attempt_at", 1)],
             ),
             index(BACKCHANNEL_REQUESTS, &[(TTL, 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            SETTINGS,
+            SEAL,
+            INSTALLATION,
+            PLATFORM_ADMINS,
+            OAUTH_CLIENT_POLICIES,
+            UI_ASSETS,
+            UI_CUSTOMIZATIONS,
+            UI_VERSIONS,
+        ],
+        indexes: &[
+            index(UI_ASSETS, &[("scope", 1)]),
+            index(UI_CUSTOMIZATIONS, &[("scope", 1)]),
+            index(UI_VERSIONS, &[("customization", 1)]),
+            index(UI_VERSIONS, &[("scope", 1)]),
         ],
     },
 ];

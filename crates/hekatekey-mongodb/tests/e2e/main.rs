@@ -4,5 +4,6 @@
 mod contract;
 mod foundation;
 mod grants;
+mod setup;
 mod stores;
 mod support;
