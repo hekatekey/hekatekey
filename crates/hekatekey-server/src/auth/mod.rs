@@ -247,6 +247,14 @@ pub async fn authenticate(
     state: &HekatekeyState,
     parts: &Parts,
 ) -> Result<Option<Principal>, ApiError> {
+    Ok(resolve(state, parts).await?.map(|found| found.principal))
+}
+
+/// [`authenticate`], with what else the credential says.
+pub(crate) async fn resolve(
+    state: &HekatekeyState,
+    parts: &Parts,
+) -> Result<Option<Resolved>, ApiError> {
     let certificate =
         crate::mtls::presented_certificate(state, &parts.extensions, &parts.headers).await?;
     resolve_principal(
@@ -257,7 +265,6 @@ pub async fn authenticate(
         &certificate,
     )
     .await
-    .map(|found| found.map(|resolved| resolved.principal))
 }
 
 /// `axum::middleware::from_fn_with_state` function running [`authenticate`]
@@ -355,14 +362,24 @@ impl<S: Send + Sync> FromRequestParts<S> for VerifiedToken {
 }
 
 /// What [`resolve_principal`] found.
-struct Resolved {
-    principal: Principal,
+pub(crate) struct Resolved {
+    pub(crate) principal: Principal,
     delegated: Option<DelegatedToken>,
     /// The verified claims, when the credential was an access token.
     claims: Option<AccessTokenClaims>,
 }
 
 impl Resolved {
+    /// Whether an agent acts through the credential, for itself or in the
+    /// name of a person.
+    pub(crate) fn is_agents(&self) -> bool {
+        matches!(self.principal, Principal::Agent { .. })
+            || self
+                .claims
+                .as_ref()
+                .is_some_and(|claims| claims.act.is_some() || claims.agent_id.is_some())
+    }
+
     fn from_token(principal: Principal, claims: AccessTokenClaims) -> Self {
         let delegated = token_routes::delegated_client(&principal, &claims);
         Resolved {

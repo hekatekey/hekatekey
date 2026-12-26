@@ -463,6 +463,103 @@ async fn delegation_nests_actors_user_to_agent_to_sub_agent() {
     world.db.cleanup().await;
 }
 
+/// A handed-off token is for the agent it names, where the token it came
+/// from was good.
+#[tokio::test]
+async fn a_hand_off_is_for_its_agent_within_the_audience_it_came_from() {
+    let Some(world) = setup("tx_handoff", json!({})).await else {
+        return;
+    };
+    let app = &world.app;
+    let agents = two_agents(&world, "sponsor").await;
+    let user = user_access_token(&world).await;
+    let hand_to = |token: String, agent: String| async move {
+        let form = [
+            ("subject_token", token.as_str()),
+            ("subject_token_type", ACCESS_TOKEN_TYPE),
+            ("requested_actor", agent.as_str()),
+        ];
+        exchange(app, &form, None, None).await
+    };
+    let (status, handoff) = hand_to(user.clone(), agents.a_id.clone()).await;
+    assert_eq!(status, 200, "{handoff}");
+    let handoff = handoff["access_token"].as_str().unwrap().to_string();
+
+    // Nobody narrows it or hands it on: it has no holder but that agent.
+    let form = [
+        ("subject_token", handoff.as_str()),
+        ("subject_token_type", ACCESS_TOKEN_TYPE),
+    ];
+    let (status, body) = exchange(app, &form, None, None).await;
+    assert_eq!((status, &body["error"]), (400, &json!("invalid_request")));
+    let (status, body) = hand_to(handoff, agents.b_id.clone()).await;
+    assert_eq!((status, &body["error"]), (400, &json!("invalid_request")));
+
+    // One made from a token for a resource stays with that resource.
+    let form = [
+        ("subject_token", user.as_str()),
+        ("subject_token_type", ACCESS_TOKEN_TYPE),
+        ("resource", MCP),
+    ];
+    let (status, narrowed) = exchange(app, &form, None, None).await;
+    assert_eq!(status, 200, "{narrowed}");
+    let narrowed = narrowed["access_token"].as_str().unwrap().to_string();
+    let (status, handoff) = hand_to(narrowed, agents.a_id.clone()).await;
+    assert_eq!(status, 200, "{handoff}");
+    let handoff = handoff["access_token"].as_str().unwrap().to_string();
+    assert_eq!(claims_of(&handoff)["aud"], token_url());
+    for (resource, status) in [(DOCS, 400), (MCP, 200)] {
+        let form = [
+            ("subject_token", handoff.as_str()),
+            ("subject_token_type", ACCESS_TOKEN_TYPE),
+            ("resource", resource),
+        ];
+        let agent = Some((agents.a_client.as_str(), &agents.a_key));
+        let answer = exchange(app, &form, agent, Some(&agents.a_key)).await;
+        assert_eq!(answer.0, status, "{resource}: {}", answer.1);
+    }
+    world.db.cleanup().await;
+}
+
+/// Agents provision nobody, nor in the name of an administrator.
+#[tokio::test]
+async fn an_agent_does_not_provision_users_for_its_sponsor() {
+    let settings = json!({
+        "scopeCatalog": ["reports:read", "scim"],
+        "roleScopes": { "owner": ["reports:read", "scim"] }
+    });
+    let Some(world) = setup("tx_scim", settings).await else {
+        return;
+    };
+    let app = &world.app;
+    let key = DpopKey::generate();
+    let agent = json!({
+        "scopes": ["reports:read", "scim"],
+        "mayActFor": "sponsor",
+        "dpopBoundAccessTokens": false,
+    });
+    let agent = create_agent(app, &world.owner, &key, agent).await;
+    let user = user_access_token(&world).await;
+    let form = [
+        ("subject_token", user.as_str()),
+        ("subject_token_type", ACCESS_TOKEN_TYPE),
+    ];
+    let client = agent["clientId"].as_str().unwrap();
+    let (status, delegated) = exchange(app, &form, Some((client, &key)), None).await;
+    assert_eq!(status, 200, "{delegated}");
+    let delegated = delegated["access_token"].as_str().unwrap();
+    let claims = claims_of(delegated);
+    assert_eq!(claims["act"]["sub"], agent["agentId"]);
+    let org = claims["org_id"].as_str().unwrap();
+    let url = app.url(&format!("/scim/v2/{org}/Users"));
+    for (token, expected) in [(delegated, 403), (user.as_str(), 200)] {
+        let request = reqwest::Client::new().get(&url).bearer_auth(token);
+        let (status, _, body) = call(request).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    world.db.cleanup().await;
+}
+
 #[tokio::test]
 async fn the_depth_limit_policy_and_may_act_all_apply() {
     let Some(world) = setup(
