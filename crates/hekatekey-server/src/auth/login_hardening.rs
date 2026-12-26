@@ -543,10 +543,27 @@ pub(crate) async fn is_account_locked(
     user_id: Uuid,
     org_id: Option<Uuid>,
 ) -> Result<bool, ApiError> {
+    has_lock(auth, user_id, org_id, Locks::Any).await
+}
+
+/// Which locks refuse a sign-in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Locks {
+    Any,
+    /// Those only an administrator ends, not the ones that pass.
+    Permanent,
+}
+
+async fn has_lock(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Option<Uuid>,
+    locks: Locks,
+) -> Result<bool, ApiError> {
     for (key, _) in counts(auth, user_id, org_id).await? {
         let state = auth.hardening.lockouts.get_lockout_state(key).await;
         let state = state.map_err(|e| internal_error("reading the account lockout", e))?;
-        if is_locked(&state, Utc::now()) {
+        if state.permanent || (locks == Locks::Any && is_locked(&state, Utc::now())) {
             return Ok(true);
         }
     }
@@ -677,7 +694,18 @@ pub(crate) async fn is_locked_at(
     org_id: Uuid,
     client: &ClientContext,
 ) -> Result<bool, ApiError> {
-    let locked = is_account_locked(auth, user_id, Some(org_id)).await?;
+    is_held_at(auth, user_id, org_id, Locks::Any, client).await
+}
+
+/// [`is_locked_at`], by `locks` alone.
+pub(crate) async fn is_held_at(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Uuid,
+    locks: Locks,
+    client: &ClientContext,
+) -> Result<bool, ApiError> {
+    let locked = has_lock(auth, user_id, Some(org_id), locks).await?;
     if locked {
         record(
             auth,

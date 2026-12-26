@@ -5708,7 +5708,7 @@
             }
           },
           "403": {
-            "description": "Signed in as a different email, or the existing account is disabled; with `joined_action_required`, joined, and the organization asks for something before the first sign-in to it",
+            "description": "Signed in as a different email, or the existing account is disabled; with `joined_action_required`, joined, and the organization asks for something before the first sign-in to it; with `invitation_sign_in_again` the sign-in has ended: the invitation is still valid, and is accepted after another one",
             "content": {
               "application/json": {
                 "schema": {

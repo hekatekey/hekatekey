@@ -510,6 +510,12 @@ impl KcError {
         }
     }
 
+    /// This error, saying what was `done` before it.
+    pub fn after(mut self, done: &str) -> Self {
+        self.message = format!("{done}: {}", self.message);
+        self
+    }
+
     /// Send `response` as the error.
     pub fn raw(response: Response) -> Self {
         KcError {

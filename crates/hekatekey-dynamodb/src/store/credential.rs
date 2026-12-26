@@ -124,13 +124,19 @@ impl CredentialStore for DynamoCredentialStore {
     }
 
     async fn delete_password_hash(&self, user_id: Uuid) -> Result<(), Error> {
-        let mut tx = Tx::new();
-        let set = tx.delete(&self.table, credential_key(user_id), Some(Expr::exists()));
-        end_sign_ins(&self.table, &mut tx, user_id, user_key(user_id), None).await?;
-        match self.table.commit(tx).await {
-            Err(e) if e.failed_at(set) => Ok(()),
-            done => done.map_err(|e| e.unexpected("remove a password")),
+        for attempt in 0..MAX_RACES {
+            let mut tx = Tx::new();
+            let set = tx.delete(&self.table, credential_key(user_id), Some(Expr::exists()));
+            end_sign_ins(&self.table, &mut tx, user_id, user_key(user_id), None).await?;
+            match self.table.commit(tx).await {
+                Ok(()) => return Ok(()),
+                Err(e) if e.failed_at(set) => return Ok(()),
+                // Another event was first.
+                Err(TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("remove a password")),
+            }
         }
+        Err(lost_race("password"))
     }
 
     async fn password_set_at(&self, user_id: Uuid) -> Result<Option<DateTime<Utc>>, Error> {

@@ -8,6 +8,7 @@ use hekatekey_identity::org_store::{
 use hekatekey_identity::role::{normalize_role, MemberStatus, Role};
 use uuid::Uuid;
 
+use super::session::{next_event, same_mark};
 use super::{
     activity_key, get_array, live, lost_race, member_key, now, org_key, query_org, user_key,
     user_org_key, user_pk, MAX_RACES,
@@ -425,21 +426,32 @@ impl OrganizationStore for DynamoOrganizationStore {
     }
 
     async fn remove_member(&self, org_id: Uuid, user_id: Uuid) -> Result<(), Error> {
-        let mut tx = Tx::new();
-        let key = member_key(org_id, user_id);
-        let member = tx.delete(&self.table, key, Some(Expr::exists()));
-        tx.delete(&self.table, user_org_key(user_id, org_id), None);
-        // What they proved before does not count when they are added again.
-        let ended = Expr::new("SET sign_ins_since = :now").value(":now", now());
-        tx.update(&self.table, activity_key(org_id, user_id), ended, None);
-        self.table.commit(tx).await.map_err(|e| {
-            if e.failed_at(member) {
-                no_member(org_id, user_id)
-            } else {
-                e.unexpected("remove member")
+        for attempt in 0..MAX_RACES {
+            let mut tx = Tx::new();
+            let keys = [member_key(org_id, user_id), activity_key(org_id, user_id)];
+            let [found, activity] = get_array(&self.table, keys).await?;
+            let Some(found) = found else {
+                return Err(no_member(org_id, user_id));
+            };
+            let unchanged = same_mark(Some(&found))?.and(&Expr::exists().text);
+            tx.delete(&self.table, member_key(org_id, user_id), Some(unchanged));
+            tx.delete(&self.table, user_org_key(user_id, org_id), None);
+            // What they proved before does not count when they are added again.
+            let key = activity_key(org_id, user_id);
+            let at = next_event(activity.as_ref())?
+                .0
+                .max(next_event(Some(&found))?.0);
+            let ended = Expr::new("SET sign_ins_since = :now").value(":now", at);
+            let same = same_mark(activity.as_ref())?;
+            tx.update(&self.table, key, ended, Some(same));
+            match self.table.commit(tx).await {
+                Ok(()) => return delete_unreachable(&self.table, user_id).await,
+                // Another event was first.
+                Err(TxError::Condition(_)) => backoff(attempt).await,
+                Err(e) => return Err(e.unexpected("remove member")),
             }
-        })?;
-        delete_unreachable(&self.table, user_id).await
+        }
+        Err(lost_race("membership"))
     }
 
     async fn change_member_role(

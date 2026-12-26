@@ -357,6 +357,9 @@ impl OrganizationStore for PgOrganizationStore {
     async fn remove_member(&self, org_id: Uuid, user_id: Uuid) -> Result<(), Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         member_names::lock_account(&mut tx, user_id).await?;
+        crate::session_store::end_former_member_sign_ins(&mut tx, org_id, user_id)
+            .await
+            .map_err(db_err)?;
         let result =
             sqlx::query("DELETE FROM hekatekey_memberships WHERE org_id = $1 AND user_id = $2")
                 .bind(org_id)
@@ -370,9 +373,6 @@ impl OrganizationStore for PgOrganizationStore {
                 format!("{org_id}/{user_id}"),
             ));
         }
-        crate::session_store::end_former_member_sign_ins(&mut tx, org_id, user_id)
-            .await
-            .map_err(db_err)?;
         member_names::delete_unreachable(&mut tx, &[user_id]).await?;
         tx.commit().await.map_err(db_err)
     }

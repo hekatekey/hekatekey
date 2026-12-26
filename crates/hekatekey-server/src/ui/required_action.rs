@@ -724,7 +724,7 @@ async fn configure_totp(
     org_id: Uuid,
     typed: &str,
 ) -> Result<Done, ApiError> {
-    let SecondFactorCode::Totp(code) = SecondFactorCode::classify(typed) else {
+    let SecondFactorCode::Totp(code) = &SecondFactorCode::classify(typed) else {
         return Ok(Done::Again("action.error.totp"));
     };
     // Of the account: another sign-in does not give it more tries.
@@ -737,7 +737,7 @@ async fn configure_totp(
     match state
         .hardening
         .mfa
-        .confirm_totp_enrollment(user_id, &code)
+        .confirm_totp_enrollment(user_id, code)
         .await
     {
         Ok(()) => {}

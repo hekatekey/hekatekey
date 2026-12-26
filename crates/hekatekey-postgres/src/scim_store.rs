@@ -30,6 +30,7 @@ use crate::credential_store::replace_password;
 use crate::member_names;
 use crate::password_reset_store::end_links_to_other_addresses;
 use crate::required_action_store::{demand, demand_defaults};
+use crate::session_store::NEXT_EVENT;
 
 pub struct PgScimStore {
     pool: PgPool,
@@ -801,13 +802,13 @@ impl ScimStore for PgScimStore {
             .execute(&mut *tx)
             .await
             .map_err(store_err)?;
+        crate::session_store::end_former_member_sign_ins(&mut tx, org_id, user_id)
+            .await
+            .map_err(store_err)?;
         sqlx::query("DELETE FROM hekatekey_memberships WHERE org_id = $1 AND user_id = $2")
             .bind(org_id)
             .bind(user_id)
             .execute(&mut *tx)
-            .await
-            .map_err(store_err)?;
-        crate::session_store::end_former_member_sign_ins(&mut tx, org_id, user_id)
             .await
             .map_err(store_err)?;
         let account_deleted = owns_account.unwrap_or(false)
@@ -1027,11 +1028,11 @@ async fn apply_membership_changes(
     }
     match write.active {
         Some(false) => {
-            outcome.deactivated = sqlx::query(
+            outcome.deactivated = sqlx::query(&format!(
                 "UPDATE hekatekey_memberships \
-                 SET suspended_at = now(), sign_ins_since = clock_timestamp() \
-                 WHERE org_id = $1 AND user_id = $2 AND suspended_at IS NULL",
-            )
+                 SET suspended_at = now(), sign_ins_since = {NEXT_EVENT} \
+                 WHERE org_id = $1 AND user_id = $2 AND suspended_at IS NULL"
+            ))
             .bind(org_id)
             .bind(user_id)
             .execute(&mut **tx)
