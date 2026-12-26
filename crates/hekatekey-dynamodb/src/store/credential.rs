@@ -1,13 +1,14 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
+use hekatekey_identity::admin::first_after;
 use hekatekey_identity::credential::{CredentialStore, PreviousPassword};
 use hekatekey_identity::session::PasswordSeen;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::session::end_sign_ins;
-use super::{lost_race, user_key, user_pk, MAX_RACES};
+use super::{lost_race, now, user_key, user_pk, MAX_RACES};
 use crate::item::{Item, REVISION};
 use crate::key::Key;
 use crate::tx::{backoff, Expr, Tx, TxError};
@@ -21,17 +22,21 @@ pub(super) fn credential_key(user_id: Uuid) -> Key {
     Key::new(user_pk(user_id), "CREDENTIAL")
 }
 
-pub(crate) fn credential_item(user_id: Uuid, password_hash: &str) -> Item {
+/// A password set now, but later than the one it replaces, from `before`,
+/// whatever this server's clock says.
+pub(crate) fn credential_item(
+    user_id: Uuid,
+    password_hash: &str,
+    before: Option<DateTime<Utc>>,
+) -> Item {
     Item::new(credential_key(user_id), "credential")
         .with("password_hash", password_hash)
-        .with("set_at", Utc::now())
+        .with("set_at", first_after(now(), before))
 }
 
-/// When a password was set; the epoch for an item from before that was kept.
+/// When a password was set.
 pub(super) fn set_at(credential: &Item) -> Result<DateTime<Utc>, Error> {
-    Ok(credential
-        .opt_time("set_at")?
-        .unwrap_or(DateTime::UNIX_EPOCH))
+    credential.time("set_at")
 }
 
 fn previous_key(user_id: Uuid) -> Key {
@@ -70,7 +75,7 @@ impl CredentialStore for DynamoCredentialStore {
                     .value(":current", item.str("password_hash")?),
                 None => Expr::absent(),
             };
-            let item = credential_item(user_id, password_hash);
+            let item = credential_item(user_id, password_hash, found.0);
             tx.put(&self.table, item, Some(unchanged));
 
             let mut passwords = previous(stored.as_ref())?;
@@ -127,7 +132,7 @@ impl CredentialStore for DynamoCredentialStore {
         for attempt in 0..MAX_RACES {
             let mut tx = Tx::new();
             let set = tx.delete(&self.table, credential_key(user_id), Some(Expr::exists()));
-            end_sign_ins(&self.table, &mut tx, user_id, user_key(user_id), None).await?;
+            end_sign_ins(&self.table, &mut tx, user_key(user_id)).await?;
             match self.table.commit(tx).await {
                 Ok(()) => return Ok(()),
                 Err(e) if e.failed_at(set) => return Ok(()),

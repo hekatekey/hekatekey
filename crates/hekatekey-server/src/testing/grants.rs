@@ -99,7 +99,7 @@ impl CapturingMailer {
 /// A server like `super::spawn`'s, with every email delivered to `mailer`
 /// and the state adjusted by `customize` (notifiers, senders).
 pub async fn spawn_custom(
-    pool: &sqlx::PgPool,
+    db: &impl super::Stored,
     patch: Value,
     mailer: Arc<dyn Mailer>,
     customize: impl FnOnce(crate::HekatekeyState) -> crate::HekatekeyState,
@@ -111,11 +111,8 @@ pub async fn spawn_custom(
     for (key, value) in patch.as_object().unwrap() {
         settings[key] = value.clone();
     }
-    super::store_settings(pool, &settings).await;
-    let state = customize(
-        crate::HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()))
-            .with_mailer(mailer),
-    );
+    super::store_settings(db, &settings).await;
+    let state = customize(crate::HekatekeyState::with_storage(db.storage()).with_mailer(mailer));
     state.install_root_key(&hekatekey_identity::seal::RootKey::generate());
     super::serve(state, listener, base)
 }

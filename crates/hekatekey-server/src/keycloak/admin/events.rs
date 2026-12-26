@@ -159,6 +159,7 @@ fn user_event_type(event: &AuditEvent) -> Option<(&'static str, Option<&'static 
             Some("identity_provider_login_failure"),
         ),
         T::BrokerIdentityLinked => ("IDENTITY_PROVIDER_LINK_ACCOUNT", None),
+        T::BrokerTokenRead => ("IDENTITY_PROVIDER_RETRIEVE_TOKEN", None),
         T::BrokerUserProvisioned => ("REGISTER", None),
         T::LockedOut => ("LOGIN_ERROR", Some("user_temporarily_disabled")),
         T::Logout => ("LOGOUT", None),

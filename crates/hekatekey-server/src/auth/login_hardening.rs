@@ -285,8 +285,11 @@ pub(crate) struct OverLimit {
 
 impl IntoResponse for OverLimit {
     fn into_response(self) -> Response {
-        let error = self.message.to_string();
-        let mut response = (self.status, Json(ErrorResponse { error })).into_response();
+        let body = ErrorResponse {
+            error: self.message.to_string(),
+            code: None,
+        };
+        let mut response = (self.status, Json(body)).into_response();
         response.headers_mut().extend(self.headers);
         response
     }

@@ -119,6 +119,16 @@ pub const KEYS: &[(&str, &str, &str)] = &[
         "This account cannot sign in to this application.",
         "Esta conta não pode entrar neste aplicativo.",
     ),
+    (
+        "login.error.provider_cancelled",
+        "The sign-in was cancelled. Try again or choose another way to sign in.",
+        "O login foi cancelado. Tente novamente ou escolha outra forma de entrar.",
+    ),
+    (
+        "login.error.provider",
+        "The identity provider could not sign you in. Try again or choose another way to sign in.",
+        "O provedor de identidade não conseguiu fazer o login. Tente novamente ou escolha outra forma de entrar.",
+    ),
     ("mfa.title", "Two-step verification", "Verificação em duas etapas"),
     ("mfa.heading", "Enter your code", "Digite seu código"),
     (

@@ -372,7 +372,7 @@ async fn each_realm_of_a_shared_account_has_its_own_actions() {
     let invited = send(invited).await;
     assert_eq!(invited.status, 201, "{}", invited.text);
     enable(&world, "TERMS_AND_CONDITIONS", true).await;
-    // Done with the invitation itself, which reached the address.
+    // Whoever invites has the link too: accepting verifies no address.
     enable(&world, "VERIFY_EMAIL", true).await;
     let token = invited.body["token"].as_str().unwrap();
     let accept = world.app.url(&format!("/invitations/{token}/accept"));
@@ -380,13 +380,13 @@ async fn each_realm_of_a_shared_account_has_its_own_actions() {
     let joined = send(bob.api.post(accept).json(&json!({}))).await;
     assert_eq!(joined.status, 403, "{}", joined.text);
     assert!(
-        joined.text.contains("joined_action_required: you joined"),
+        joined.body["code"] == "joined_action_required",
         "{}",
         joined.text
     );
     assert_eq!(
         demanded(&world, &bob.user_id).await,
-        json!(["TERMS_AND_CONDITIONS"])
+        json!(["TERMS_AND_CONDITIONS", "VERIFY_EMAIL"])
     );
     let me = send(bob.api.get(world.app.url("/auth/me"))).await;
     assert_eq!(me.body["organization"]["name"], "Globex");

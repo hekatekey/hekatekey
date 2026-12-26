@@ -73,10 +73,14 @@ organization's `authorizationDetailsTypes`. A schema using a keyword the
 validator does not enforce is refused when stored; an entry with a field
 the schema does not declare is refused when requested.
 
+`payments:initiate`, the scope of the example, must be in `scopeCatalog`, and in
+`roleScopes` for the roles that may approve payments: a token never has a scope
+that the role of the person approving does not hold.
+
 ## 2. Register the agent
 
 An owner, admin or member registers an agent they sponsor, with its public
-key and its ceiling (see [configuration.md](configuration.md#token-exchange-and-agents)):
+key and its ceiling, which for a member is their own role's scopes (see [configuration.md](configuration.md#token-exchange-and-agents)):
 
 ```http
 POST /organizations/current/agents
@@ -165,8 +169,10 @@ client, `exp`, `iat`, `nbf`, `jti`).
   Only Ada's own session can decide — a token issued to an application
   (the agent's delegated token included) is refused, so an agent can
   never approve its own request. When the request asks for a stronger
-  sign-in (`acr_values=urn:hekatekey:acr:2fa`) than the session has,
-  `stepUpRequired` is true and approval happens on the page.
+  sign-in (`acr_values=urn:hekatekey:acr:2fa`) than the session has, or the
+  session [needs a new one](configuration.md#when-a-sign-in-is-asked-for-once-more),
+  `stepUpRequired` is true and approval happens on the page: deciding here
+  answers 403 with `"code": "sign_in_again"`.
 
 ## 5. The approval page
 

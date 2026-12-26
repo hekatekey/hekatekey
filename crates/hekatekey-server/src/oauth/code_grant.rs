@@ -18,7 +18,10 @@
 //! - an access token (RFC 9068) whose `aud` is the requested resource(s)
 //!   (RFC 8707) or, without one, the deployment's audience; an OpenID
 //!   Connect grant also gets the deployment's audience so the token works
-//!   at UserInfo;
+//!   at UserInfo. Its API scopes are those of the grant the member's role
+//!   holds now (`roleScopes`), at issue and at every refresh: the grant
+//!   itself keeps what was approved, and `scope` in the response says what
+//!   the token carries;
 //! - a refresh token when the client holds the `refresh_token` grant,
 //!   rotated on every use (every family has one, even when no refresh token
 //!   is handed out, so the session and revocation govern the access token);
@@ -56,8 +59,8 @@ use uuid::Uuid;
 
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::token_routes::{
-    member_standing, org_config, token_response, token_type_of, ClaimExtras, OAuthError,
-    TokenConfig, TokenRequest, TokenResponse,
+    member_standing, org_config, token_response, token_type_of, within_role, ClaimExtras,
+    OAuthError, TokenConfig, TokenRequest, TokenResponse,
 };
 use crate::auth::HekatekeyState;
 use crate::clients::authenticator::AuthenticatedClient;
@@ -507,7 +510,7 @@ pub(crate) async fn issue_user_grant(
             access_token: issued.access_token.clone(),
             expires_in: issued.claims.exp - issued.claims.iat,
             refresh_token: returns_refresh_token.then_some(refresh_token),
-            scope: grant.scopes.join(" "),
+            scope: issued.claims.scope.clone(),
             id_token: issued.id_token.clone(),
             issued_token_type: None,
         },
@@ -597,6 +600,9 @@ async fn issue(
         id_extra,
     } = input;
     let client = &authenticated.client;
+    let scopes = within_role(auth, family.org_id, Some(role), scopes)
+        .await
+        .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
     let (audience, mut more) = match resources.split_first() {
         Some((first, rest)) => (first.clone(), rest.to_vec()),
         None => (config.audience(), Vec::new()),
@@ -612,7 +618,7 @@ async fn issue(
         kind: TokenSubjectKind::User,
         subject: family.user_id,
         org_id: family.org_id,
-        scopes: ScopeSet::from_stored(scopes),
+        scopes: ScopeSet::from_stored(&scopes),
         client_id: client.client_id.clone(),
         role: Some(role),
         family_id: Some(family.family_id),
@@ -1132,7 +1138,7 @@ pub(crate) async fn oauth_client_refresh(
             access_token: issued.access_token,
             expires_in: issued.claims.exp - issued.claims.iat,
             refresh_token: Some(next),
-            scope: scopes.join(" "),
+            scope: issued.claims.scope,
             id_token: issued.id_token,
             issued_token_type: None,
         },

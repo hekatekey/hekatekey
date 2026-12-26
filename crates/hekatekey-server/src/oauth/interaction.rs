@@ -101,6 +101,9 @@ pub struct InteractionState {
     /// The user approved the consent screen in this interaction.
     #[serde(default)]
     pub consented: bool,
+    /// The scopes the consent screen showed: approving approves these.
+    #[serde(default)]
+    pub offered_scopes: Option<Vec<String>>,
     /// The user declined the consent screen: the client gets
     /// `access_denied`.
     #[serde(default)]
@@ -154,6 +157,7 @@ impl InteractionState {
             organization_id: None,
             session_id: None,
             consented: false,
+            offered_scopes: None,
             denied: false,
             login_name: None,
             remember_me: false,

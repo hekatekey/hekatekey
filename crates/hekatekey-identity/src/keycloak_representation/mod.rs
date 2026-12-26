@@ -4,6 +4,7 @@
 
 pub mod client;
 pub mod group;
+pub mod identity_provider;
 pub mod role;
 pub mod scope;
 pub mod user;

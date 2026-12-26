@@ -16,10 +16,12 @@ use crate::db::{db_error, Db};
 use crate::lease::{Lease, LEASES};
 use crate::store::{
     AGENTS, AUDIT_EVENTS, AUTHORIZATION_CODES, BACKCHANNEL_REQUESTS, CLIENTS, CONSENTS,
-    CREDENTIALS, DEVICE_AUTHORIZATIONS, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS, INVITATIONS,
-    LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_SECRETS, ORGANIZATIONS,
-    PASSWORD_RESETS, PUSHED_REQUESTS, RATE_LIMITS, RESOURCES, SIGNING_KEYS, SIGNING_KEY_SECRETS,
-    USERS,
+    CREDENTIALS, DEVICE_AUTHORIZATIONS, GROUPS, GROUP_MEMBERS, INITIAL_ACCESS_TOKENS, INSTALLATION,
+    INVITATIONS, LOCKOUTS, MEMBERSHIPS, MFA, MFA_CHALLENGES, OAUTH_CLIENTS, OAUTH_CLIENT_POLICIES,
+    OAUTH_CLIENT_SECRETS, ORGANIZATIONS, PASSWORD_RESETS, PLATFORM_ADMINS, PUSHED_REQUESTS,
+    RATE_LIMITS, RESOURCES, SAML_ASSERTIONS, SAML_IDENTITY_PROVIDERS, SAML_REALM_KEYS,
+    SAML_REQUESTS, SAML_SERVICE_PROVIDERS, SAML_SIGNING_KEYS, SEAL, SETTINGS, SIGNING_KEYS,
+    SIGNING_KEY_SECRETS, UI_ASSETS, UI_CUSTOMIZATIONS, UI_VERSIONS, USERS, USER_ATTRIBUTES,
 };
 use crate::tx::LOCKS;
 use crate::unique::UNIQUE;
@@ -167,6 +169,43 @@ const STEPS: &[Step] = &[
                 &[("delivery_status", 1), ("delivery_next_attempt_at", 1)],
             ),
             index(BACKCHANNEL_REQUESTS, &[(TTL, 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            SETTINGS,
+            SEAL,
+            INSTALLATION,
+            PLATFORM_ADMINS,
+            OAUTH_CLIENT_POLICIES,
+            UI_ASSETS,
+            UI_CUSTOMIZATIONS,
+            UI_VERSIONS,
+        ],
+        indexes: &[
+            index(UI_ASSETS, &[("scope", 1)]),
+            index(UI_CUSTOMIZATIONS, &[("scope", 1)]),
+            index(UI_VERSIONS, &[("customization", 1)]),
+            index(UI_VERSIONS, &[("scope", 1)]),
+        ],
+    },
+    Step {
+        collections: &[
+            SAML_IDENTITY_PROVIDERS,
+            SAML_SERVICE_PROVIDERS,
+            SAML_REQUESTS,
+            SAML_ASSERTIONS,
+            SAML_SIGNING_KEYS,
+            SAML_REALM_KEYS,
+            USER_ATTRIBUTES,
+        ],
+        indexes: &[
+            index(SAML_IDENTITY_PROVIDERS, &[("org_id", 1)]),
+            index(SAML_SERVICE_PROVIDERS, &[("org_id", 1)]),
+            index(SAML_REQUESTS, &[(TTL, 1)]),
+            index(SAML_ASSERTIONS, &[(TTL, 1)]),
+            index(USER_ATTRIBUTES, &[("org_id", 1)]),
+            index(USER_ATTRIBUTES, &[("user_id", 1)]),
         ],
     },
 ];

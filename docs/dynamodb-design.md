@@ -19,6 +19,9 @@ PostgreSQL stays the default and the reference implementation.
 **Non-goals**
 
 - Migrating an existing PostgreSQL deployment to DynamoDB.
+- Tables created by an earlier version. No release has had this backend, so
+  what an earlier build wrote (sessions, challenges, reset links) is not read:
+  create the table again.
 - Global tables. Transactions and conditional writes are only atomic within
   one Region, so single-use codes and refresh rotation would not hold with
   writes in two Regions.

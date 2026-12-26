@@ -1143,7 +1143,7 @@ pub async fn totp_backup_code_is_single_use(stores: &Stores) {
         .unwrap();
 
     // Backup codes require an ALREADY-active TOTP enrollment.
-    let too_early = mfa_store.generate_backup_codes(user.user_id, 5, None).await;
+    let too_early = mfa_store.generate_backup_codes(user.user_id, 5).await;
     assert!(
         too_early.is_err(),
         "backup codes require TOTP to already be enabled"
@@ -1160,7 +1160,7 @@ pub async fn totp_backup_code_is_single_use(stores: &Stores) {
         .unwrap();
 
     let codes = mfa_store
-        .generate_backup_codes(user.user_id, 5, None)
+        .generate_backup_codes(user.user_id, 5)
         .await
         .unwrap();
     assert_eq!(codes.len(), 5);
@@ -1201,7 +1201,7 @@ pub async fn totp_backup_code_is_single_use(stores: &Stores) {
     // longer work.
     let third_code = codes[2].clone();
     let new_codes = mfa_store
-        .generate_backup_codes(user.user_id, 3, None)
+        .generate_backup_codes(user.user_id, 3)
         .await
         .unwrap();
     assert_eq!(new_codes.len(), 3);
@@ -1240,11 +1240,11 @@ pub async fn totp_disable_deactivates_mfa_and_backup_codes(stores: &Stores) {
     assert!(mfa_store.is_totp_enabled(user.user_id).await.unwrap());
 
     let backup_codes = mfa_store
-        .generate_backup_codes(user.user_id, 3, None)
+        .generate_backup_codes(user.user_id, 3)
         .await
         .unwrap();
 
-    mfa_store.disable_totp(user.user_id, None).await.unwrap();
+    mfa_store.disable_totp(user.user_id).await.unwrap();
 
     assert!(!mfa_store.is_totp_enabled(user.user_id).await.unwrap());
 
@@ -1265,7 +1265,7 @@ pub async fn totp_disable_deactivates_mfa_and_backup_codes(stores: &Stores) {
 
     // disable_totp is idempotent — calling it again on an already-disabled
     // user is a harmless no-op, not an error.
-    mfa_store.disable_totp(user.user_id, None).await.unwrap();
+    mfa_store.disable_totp(user.user_id).await.unwrap();
 }
 
 /// A second factor belongs to the organization its user enrolled in, even if
@@ -1296,7 +1296,7 @@ pub async fn deleting_an_organization_deletes_the_second_factors_enrolled_in_it(
         let code = generate_current_totp_code(&secret, Utc::now()).unwrap();
         let confirm = stores.mfa.confirm_totp_enrollment(id, &code);
         confirm.await.unwrap();
-        let codes = stores.mfa.generate_backup_codes(id, 2, None).await.unwrap();
+        let codes = stores.mfa.generate_backup_codes(id, 2).await.unwrap();
         users.push((id, codes[0].clone()));
     }
 

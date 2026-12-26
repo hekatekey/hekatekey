@@ -1,14 +1,19 @@
 use super::*;
+use hekatekey_identity::oauth_client::ClientSource;
+use hekatekey_identity::oidc::OPENID_SCOPES;
 
 // ── introspection + revocation ───────────────────────────────────────────
 
 /// Who is calling introspection: the organization, the API key's client
-/// when it is one, and the OAuth client's source when it is an OAuth client.
+/// when it is one, and whether it reads the organization's tokens.
 #[derive(Clone, Debug)]
 pub(super) struct Caller {
     org_id: Uuid,
     api_key: Option<Uuid>,
-    oauth_source: Option<hekatekey_identity::oauth_client::ClientSource>,
+    /// Whether it may introspect every default-audience access token of the
+    /// organization: API keys and the OAuth clients an administrator
+    /// registered, but not agents, which any member may register.
+    organization_wide: bool,
     /// The caller's client id: the `aud` of a JWT response (RFC 9701 §5).
     client_id: String,
     /// The OAuth client's `introspection_signed_response_alg` (RFC 9701
@@ -53,6 +58,10 @@ pub(super) async fn caller(
             .client
             .org_id
             .ok_or_else(|| OAuthError::invalid_client(false))?;
+        let organization_wide = client.client.source == ClientSource::Admin
+            && crate::auth::agent_routes::agent_for_client(auth, &client.client)
+                .await?
+                .is_none();
         let registered = client
             .client
             .metadata
@@ -62,7 +71,7 @@ pub(super) async fn caller(
         return Ok(Some(Caller {
             org_id,
             api_key: None,
-            oauth_source: Some(client.client.source.clone()),
+            organization_wide,
             client_id: client.client.client_id.clone(),
             // FAPI 2.0 §5.4.1: PS256 or ES256 for a FAPI client.
             signing_alg: if client.profile.is_fapi() {
@@ -81,7 +90,7 @@ pub(super) async fn caller(
         return Ok(Some(Caller {
             org_id: client.org_id,
             api_key: Some(client.client_id),
-            oauth_source: None,
+            organization_wide: true,
             client_id: client.client_id.to_string(),
             signing_alg: None,
         }));
@@ -92,7 +101,7 @@ pub(super) async fn caller(
         }) => Some(Caller {
             org_id: *org_id,
             api_key: Some(*client_id),
-            oauth_source: None,
+            organization_wide: true,
             client_id: client_id.to_string(),
             signing_alg: None,
         }),
@@ -230,9 +239,9 @@ async fn published(client_id: &str) -> Result<String, OAuthError> {
 /// Scope introspection to the caller's organization and authority (RFC 7662 §4):
 /// resource-bound API keys see only tokens addressed to their resource,
 /// admin-provisioned confidential OAuth clients and default organization API
-/// keys see default-audience access tokens of their organization, dynamically
-/// registered and metadata-document OAuth clients see only access tokens issued
-/// to themselves or explicitly addressed to them in `aud`, and refresh tokens
+/// keys see default-audience access tokens of their organization, agents,
+/// dynamically registered and metadata-document OAuth clients see only access
+/// tokens issued to themselves or explicitly addressed to them in `aud`, and refresh tokens
 /// are visible only to the owning client (or a default organization API key for
 /// first-party sessions).
 pub(super) async fn introspect_token(
@@ -286,9 +295,9 @@ pub(super) async fn introspect_token(
         let standing = member_standing(auth, family.org_id, family.user_id)
             .await
             .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
-        if standing.role_for_token(record.created_at).is_none() {
+        let Some(role) = standing.role_for_token(record.created_at) else {
             return Ok(inactive());
-        }
+        };
         if let Some(agent_id) = family.context.as_ref().and_then(|ctx| ctx.agent_id) {
             let agent = live_agent(auth, family.org_id, agent_id)
                 .await
@@ -306,9 +315,13 @@ pub(super) async fn introspect_token(
             .family_x5t(family.family_id)
             .await
             .map_err(|e| OAuthError::server("introspecting a token", e))?;
+        let scopes = within_role(auth, family.org_id, Some(role), &family.scopes.to_stored())
+            .await
+            .map_err(|e| OAuthError::server("introspecting a token", e.message()))?;
         return Ok(IntrospectionResponse {
             active: true,
-            scope: Some(scope_string(&family.scopes)),
+            // What a refresh would issue now.
+            scope: Some(scopes.join(" ")),
             client_id: Some(published(&family.client_id).await?),
             exp: Some(judged.token_ends_at(family, &record).timestamp()),
             iat: Some(record.created_at.timestamp()),
@@ -326,8 +339,9 @@ pub(super) async fn introspect_token(
     }
     // Everything the middleware checks, so introspection and this server
     // agree on whether a token is live — for tokens of every audience.
-    let Ok(ResolvedToken { claims, .. }) =
-        resolve_access_token(auth, token, AudienceRule::Any).await
+    let Ok(ResolvedToken {
+        principal, claims, ..
+    }) = resolve_access_token(auth, token, AudienceRule::Any).await
     else {
         return Ok(inactive());
     };
@@ -341,9 +355,7 @@ pub(super) async fn introspect_token(
         claims.aud.contains(resource)
     } else if !general {
         names_caller
-    } else if caller.api_key.is_some()
-        || caller.oauth_source == Some(hekatekey_identity::oauth_client::ClientSource::Admin)
-    {
+    } else if caller.organization_wide {
         true
     } else {
         claims.client_id == caller.client_id || names_caller
@@ -351,9 +363,16 @@ pub(super) async fn introspect_token(
     if !authorized_caller {
         return Ok(inactive());
     }
+    // What the token may do now, as at this server's own API: the principal
+    // holds of its API scopes what the role, client or agent still has.
+    let scopes: Vec<&str> = claims
+        .scope
+        .split_whitespace()
+        .filter(|scope| OPENID_SCOPES.contains(scope) || principal.allows(scope))
+        .collect();
     Ok(IntrospectionResponse {
         active: true,
-        scope: Some(claims.scope.clone()),
+        scope: Some(scopes.join(" ")),
         client_id: Some(published(&claims.client_id).await?),
         token_type: Some(token_type_of(&claims)),
         exp: Some(claims.exp),

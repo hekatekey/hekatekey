@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 
 use super::oidc::*;
 use super::scim::{bearer, send, Resp};
-use super::{isolated_pool, spawn_with, App, TestDb};
+use super::tls::TestHttps;
+use super::{isolated_pool, spawn_with, spawn_with_outbound, App, TestDb};
 
 pub const REDIRECT: &str = "https://app.example.test/callback";
 
@@ -39,12 +40,31 @@ pub async fn world_mailing(
     settings: Value,
     mailer: Option<Arc<dyn Mailer>>,
 ) -> Option<World> {
-    let Some((pool, db)) = isolated_pool(label).await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
-        return None;
-    };
+    let (pool, db) = database(label).await?;
     let app = spawn_with(&pool, settings, mailer, Some(RootKey::generate())).await;
     Some(world_on(app, pool, db).await)
+}
+
+/// [`world_with`] in a deployment that connects to `server`, if any.
+pub async fn world_reaching(
+    label: &str,
+    settings: Value,
+    server: Option<&TestHttps>,
+) -> Option<World> {
+    let Some(server) = server else {
+        return world_with(label, settings).await;
+    };
+    let (pool, db) = database(label).await?;
+    let app = spawn_with_outbound(&pool, settings, server.outbound()).await;
+    Some(world_on(app, pool, db).await)
+}
+
+async fn database(label: &str) -> Option<(sqlx::PgPool, TestDb)> {
+    let database = isolated_pool(label).await;
+    if database.is_none() {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    }
+    database
 }
 
 /// The same on a server of the test's own.

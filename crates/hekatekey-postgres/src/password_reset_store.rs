@@ -104,18 +104,23 @@ impl PasswordResetStore for PgPasswordResetStore {
         .map_err(db_err)?;
 
         let reset_id = Uuid::now_v7();
-        let expires_at: DateTime<Utc> = Utc::now() + ttl;
+        // Later than what ended the account's sign-ins until now, whatever the
+        // clock says: the link stands for one.
         let row = sqlx::query(&format!(
             "INSERT INTO hekatekey_password_resets \
                 (reset_id, user_id, token_hash, expires_at, email, created_at, password_set_at) \
-             VALUES ($1, $2, $3, $4, $5, clock_timestamp(), \
-                (SELECT updated_at FROM hekatekey_credentials WHERE user_id = $2)) \
+             SELECT $1, u.user_id, $3, now.at + $4, $5, now.at, c.updated_at \
+             FROM hekatekey_users u LEFT JOIN hekatekey_credentials c USING (user_id), \
+                  LATERAL (SELECT GREATEST(clock_timestamp(), \
+                      u.sign_ins_since + interval '1 microsecond', \
+                      c.updated_at + interval '1 microsecond') AS at) AS now \
+             WHERE u.user_id = $2 \
              RETURNING {COLUMNS}"
         ))
         .bind(reset_id)
         .bind(user_id)
         .bind(token_hash)
-        .bind(expires_at)
+        .bind(ttl)
         .bind(email)
         .fetch_one(&mut *tx)
         .await

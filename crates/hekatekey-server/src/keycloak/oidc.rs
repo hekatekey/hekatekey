@@ -252,6 +252,10 @@ async fn serve(
                     let route = format!("/auth/broker/{}/{alias}/{mapped_action}", realm.name);
                     return handle(&state, api, &realm, &issuer, &route, request).await;
                 }
+                if !alias.is_empty() && action == "token" {
+                    let (parts, _) = request.into_parts();
+                    return super::broker_token::serve(&state, &realm, alias, &parts).await;
+                }
             }
             return error(StatusCode::NOT_FOUND, "not_found", "no such endpoint");
         }
@@ -785,14 +789,11 @@ async fn realm_info(state: &HekatekeyState, realm: &Realm, issuer: &str) -> Resp
     }
     if let Ok((jwks, active_count)) = state.tokens.jwks_with_active_count().await {
         let active = &jwks.keys[..active_count.min(jwks.keys.len())];
-        if let Some((n, e)) = active.iter().find_map(|key| {
-            (key.alg == SigningAlgorithm::Rs256.as_str() && key.kty == "RSA")
-                .then(|| key.n.as_deref().zip(key.e.as_deref()))
-                .flatten()
-        }) {
-            if let Some(der) = rsa_spki(n, e) {
-                public_key = json!(STANDARD.encode(der));
-            }
+        let rsa = active
+            .iter()
+            .find(|key| key.alg == SigningAlgorithm::Rs256.as_str());
+        if let Some(der) = rsa.and_then(|key| key.spki_der()) {
+            public_key = json!(STANDARD.encode(der));
         }
     }
     let mut response = Json(json!({
@@ -809,82 +810,9 @@ async fn realm_info(state: &HekatekeyState, realm: &Realm, issuer: &str) -> Resp
     response
 }
 
-// ── DER of an RSA public key (SubjectPublicKeyInfo) ──────────────────────
-
-fn der_length(len: usize, out: &mut Vec<u8>) {
-    if len < 0x80 {
-        out.push(len as u8);
-    } else {
-        let bytes: Vec<u8> = len
-            .to_be_bytes()
-            .into_iter()
-            .skip_while(|b| *b == 0)
-            .collect();
-        out.push(0x80 | bytes.len() as u8);
-        out.extend(bytes);
-    }
-}
-
-fn der(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = vec![tag];
-    der_length(content.len(), &mut out);
-    out.extend_from_slice(content);
-    out
-}
-
-fn der_unsigned(bytes: &[u8]) -> Vec<u8> {
-    let trimmed: Vec<u8> = bytes.iter().copied().skip_while(|b| *b == 0).collect();
-    let mut content = Vec::with_capacity(trimmed.len() + 1);
-    if trimmed.first().is_none_or(|b| b & 0x80 != 0) {
-        content.push(0);
-    }
-    content.extend(trimmed);
-    der(0x02, &content)
-}
-
-/// The SubjectPublicKeyInfo DER of the RSA key with base64url `n` and `e`
-/// — what Keycloak's `public_key` holds (base64, no PEM armor).
-fn rsa_spki(n: &str, e: &str) -> Option<Vec<u8>> {
-    let n = URL_SAFE_NO_PAD.decode(n).ok()?;
-    let e = URL_SAFE_NO_PAD.decode(e).ok()?;
-    let rsa_public_key = der(0x30, &[der_unsigned(&n), der_unsigned(&e)].concat());
-    // rsaEncryption (1.2.840.113549.1.1.1), NULL parameters.
-    let algorithm = der(
-        0x30,
-        &[
-            der(
-                0x06,
-                &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01],
-            ),
-            vec![0x05, 0x00],
-        ]
-        .concat(),
-    );
-    let mut bit_string = vec![0];
-    bit_string.extend(rsa_public_key);
-    Some(der(0x30, &[algorithm, der(0x03, &bit_string)].concat()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_rsa_key_encodes_as_subject_public_key_info() {
-        // n = 0xC5 (high bit set: a leading zero is added), e = 65537.
-        let der = rsa_spki("xQ", "AQAB").unwrap();
-        assert_eq!(
-            der,
-            [
-                0x30, 0x1d, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
-                0x01, 0x05, 0x00, 0x03, 0x0c, 0x00, 0x30, 0x09, 0x02, 0x02, 0x00, 0xc5, 0x02, 0x03,
-                0x01, 0x00, 0x01
-            ]
-        );
-        let mut long = Vec::new();
-        der_length(300, &mut long);
-        assert_eq!(long, [0x82, 0x01, 0x2c]);
-    }
 
     #[tokio::test]
     async fn introspection_adds_the_tokens_claims_only_when_active() {

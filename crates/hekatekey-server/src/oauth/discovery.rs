@@ -491,6 +491,7 @@ pub async fn fallback(State(state): State<HekatekeyState>, uri: Uri) -> Response
         StatusCode::NOT_FOUND,
         Json(ErrorResponse {
             error: "not found".to_string(),
+            code: None,
         }),
     )
         .into_response();

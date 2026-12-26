@@ -54,7 +54,7 @@ use crate::auth::new_password::{self, Holder};
 use crate::auth::required_actions;
 use crate::auth::HekatekeyState;
 use crate::keycloak::account;
-use crate::ldap::password::{self, Keeper, Own};
+use crate::ldap::password::{self, Keeper};
 use crate::oauth::authorize::{self, AuthorizationRequest, Flow, InteractionQuery, Step};
 use crate::oauth::interaction::{self, Interaction};
 use crate::oauth::pages;
@@ -111,8 +111,10 @@ pub(crate) fn pending(
     session_id: Option<Uuid>,
 ) -> Option<Step> {
     let action = requested(&flow.request)?;
-    let interaction = flow.interaction.as_ref()?;
-    if interaction.state.kc_action_status.is_some()
+    // Without an interaction, a live session signed its user in: the page
+    // starts one.
+    let interaction = flow.interaction.as_ref();
+    if interaction.is_some_and(|i| i.state.kc_action_status.is_some())
         || !flow.in_browser
         || session_id.is_none()
         || flow.request.prompt.none
@@ -642,7 +644,15 @@ pub async fn action_submit(
                 }
             }
             RequiredAction::ConfigureTotp => {
-                configure_totp(&state, &client_ctx, user_id, org_id, &field("totp")).await
+                configure_totp(
+                    &state,
+                    &client_ctx,
+                    &mut interaction,
+                    user_id,
+                    org_id,
+                    &field("totp"),
+                )
+                .await
             }
             RequiredAction::WebAuthnRegister => {
                 register_webauthn(
@@ -720,6 +730,7 @@ enum Done {
 async fn configure_totp(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
+    interaction: &mut Interaction,
     user_id: Uuid,
     org_id: Uuid,
     typed: &str,
@@ -747,6 +758,45 @@ async fn configure_totp(
         Err(e) => return Err(crate::internal_error("confirming MFA enrollment", e)),
     }
     crate::auth::mfa_routes::enrolled(state, client_ctx, user_id, org_id, 0).await;
+    second_factor_added(state, interaction, user_id).await
+}
+
+/// What this interaction proves: without a sign-in of its own it uses the
+/// browser's session.
+async fn evidence_of(
+    state: &HekatekeyState,
+    interaction: &Interaction,
+    user_id: Uuid,
+) -> Result<Evidence, crate::ApiError> {
+    let done = interaction.state.authenticated.as_ref();
+    match done.and_then(|done| done.evidence) {
+        Some(evidence) => Ok(evidence),
+        None => Evidence::of(state, user_id).await,
+    }
+}
+
+/// Go on with `renewed`, if the sign-in does.
+async fn renew(
+    state: &HekatekeyState,
+    interaction: &mut Interaction,
+    renewed: Option<Evidence>,
+) -> Result<(), crate::ApiError> {
+    if let (Some(done), Some(renewed)) = (interaction.state.authenticated.as_mut(), renewed) {
+        done.evidence = Some(renewed);
+        interaction::save(state, interaction).await?;
+    }
+    Ok(())
+}
+
+/// The other sign-ins in progress did not prove the factor there is now.
+async fn second_factor_added(
+    state: &HekatekeyState,
+    interaction: &mut Interaction,
+    user_id: Uuid,
+) -> Result<Done, crate::ApiError> {
+    let evidence = evidence_of(state, interaction, user_id).await?;
+    let renewed = evidence.end_others(state, user_id).await?;
+    renew(state, interaction, renewed).await?;
     Ok(Done::Success)
 }
 
@@ -781,17 +831,8 @@ async fn update_password(
         }
         Err(e) => return Err(e),
     }
-    // Without a sign-in of its own the interaction uses the browser's session.
-    let done = interaction.state.authenticated.as_ref();
-    let evidence = match done.and_then(|done| done.evidence) {
-        Some(evidence) => evidence,
-        None => Evidence::of(state, user_id).await?,
-    };
-    let own = Own {
-        evidence,
-        session: keep,
-    };
-    let renewed = match password::set(state, user_id, new.to_string(), own).await {
+    let evidence = evidence_of(state, interaction, user_id).await?;
+    let renewed = match password::set(state, user_id, new.to_string(), evidence).await {
         Ok(renewed) => renewed,
         Err(e)
             if e.error.status() == StatusCode::FORBIDDEN
@@ -806,10 +847,7 @@ async fn update_password(
         Err(e) => return Err(e.into()),
     };
     // Changed, whether or not the sign-in goes on.
-    if let (Some(done), Some(renewed)) = (interaction.state.authenticated.as_mut(), renewed) {
-        done.evidence = Some(renewed);
-        interaction::save(state, interaction).await?;
-    }
+    renew(state, interaction, renewed).await?;
     login_hardening::record(
         state,
         client_ctx

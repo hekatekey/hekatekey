@@ -3,6 +3,7 @@ use chrono::DateTime;
 use hekatekey_identity::backchannel::BackchannelDelivery;
 use hekatekey_identity::cimd::CimdError;
 use hekatekey_identity::refresh::FamilyRevocationReason;
+use hekatekey_identity::role::Role;
 use tracing::Instrument;
 
 use crate::auth::required_actions::{outstanding, NOT_SET_UP};
@@ -38,12 +39,15 @@ pub struct CibaDeliveryReport {
 
 /// Whether `session` satisfies what `request` asks of the approver's
 /// authentication: the right user, and a second factor when its
-/// `acr_values` ask for one and the user has one. Nobody decides before doing
-/// what the organization demands: signing in again asks for it.
+/// `acr_values` ask for one and the user has one; and whether it can start the
+/// session of the approval, which `signed_in` stands for. Nobody
+/// decides before doing what the organization demands: signing in again asks
+/// for it.
 pub(super) async fn session_fits(
     state: &HekatekeyState,
     request: &BackchannelRequest,
     session: &BrowserSession,
+    signed_in: &SignedIn,
 ) -> Result<bool, ApiError> {
     if session.user_id != request.user_id {
         return Ok(false);
@@ -67,7 +71,28 @@ pub(super) async fn session_fits(
             return Ok(false);
         }
     }
-    Ok(true)
+    signed_in
+        .is_usable(state, request.user_id, request.org_id)
+        .await
+}
+
+/// The scopes of `request` a user whose role is now `role` is asked for, and
+/// can approve: what the role lost since the client asked is left out.
+pub(super) async fn scopes_within(
+    state: &HekatekeyState,
+    request: &BackchannelRequest,
+    role: Option<Role>,
+) -> Result<Vec<String>, ApiError> {
+    within_role(state, request.org_id, role, &request.parameters.scopes).await
+}
+
+/// [`scopes_within`] the role the user has now.
+pub(super) async fn scopes_now(
+    state: &HekatekeyState,
+    request: &BackchannelRequest,
+) -> Result<Vec<String>, ApiError> {
+    let role = member_in_good_standing(state, request.org_id, request.user_id).await?;
+    scopes_within(state, request, role).await
 }
 
 /// How a decision was made, for the audit log.
@@ -101,6 +126,7 @@ pub(super) async fn decide(
     client_ctx: &ClientContext,
     request: &BackchannelRequest,
     session: &BrowserSession,
+    signed_in: &SignedIn,
     approve: bool,
     channel: Channel,
 ) -> Result<Decided, ApiError> {
@@ -114,9 +140,9 @@ pub(super) async fn decide(
         }
         None => None,
     };
-    let still_allowed = member_in_good_standing(state, request.org_id, request.user_id)
-        .await?
-        .is_some()
+    let role = member_in_good_standing(state, request.org_id, request.user_id).await?;
+    let scopes = scopes_within(state, request, role).await?;
+    let still_allowed = role.is_some()
         && client.is_some()
         && (request.agent_id.is_none()
             || agent
@@ -128,7 +154,7 @@ pub(super) async fn decide(
             "clientId": request.client_id,
             "agentId": request.agent_id,
             "approvalId": request.approval_id,
-            "scope": request.parameters.scopes.join(" "),
+            "scope": scopes.join(" "),
             "bindingMessage": request.parameters.binding_message,
             "authorizationDetails": request.parameters.authorization_details,
             "channel": channel.as_str(),
@@ -169,14 +195,13 @@ pub(super) async fn decide(
         .and_then(Value::as_array)
         .map(|entries| Value::Array(settings.grants.details.enrich(entries)));
     let (user_id, org_id) = (request.user_id, request.org_id);
-    let signed_in = session.signed_in();
     let grant_session =
-        crate::auth::routes::start_session(state, user_id, org_id, client_ctx, &signed_in).await?;
+        crate::auth::routes::start_session(state, user_id, org_id, client_ctx, signed_in).await?;
     let grant = ApprovedGrant {
         user_id: request.user_id,
         org_id: request.org_id,
         session_id: grant_session.session_id,
-        scopes: request.parameters.scopes.clone(),
+        scopes: scopes.clone(),
         resources: request.parameters.resources.clone(),
         auth_time: session.auth_time,
         acr: Some(acr_for(&session.amr).to_string()),

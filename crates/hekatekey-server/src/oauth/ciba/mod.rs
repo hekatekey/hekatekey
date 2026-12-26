@@ -92,7 +92,7 @@ use hekatekey_identity::backchannel::{
 use hekatekey_identity::client_assertion::single_jwt;
 use hekatekey_identity::device::{ApprovedGrant, PollDecision};
 use hekatekey_identity::jose::{
-    audiences, check_times, string_claim, JwsAlgorithm, TimeRules, VerificationKeys,
+    audiences, check_times, numeric_claim, string_claim, JwsAlgorithm, TimeRules, VerificationKeys,
 };
 use hekatekey_identity::oauth_client::OAuthClient;
 use hekatekey_identity::oidc::{
@@ -112,7 +112,10 @@ use super::device::{invalid_details, polling_error, requested_resources, request
 use super::interaction::{self, BrowserSession};
 use super::params::Params;
 use crate::auth::login_hardening::{self, ClientContext};
-use crate::auth::token_routes::{member_in_good_standing, token_config, OAuthError, TokenRequest};
+use crate::auth::routes::SignedIn;
+use crate::auth::token_routes::{
+    member_in_good_standing, token_config, within_role, OAuthError, TokenRequest,
+};
 use crate::auth::{CurrentUser, HekatekeyState};
 use crate::clients::authenticator::{
     self, AuthEndpoint, AuthenticatedClient, PresentedCredentials,

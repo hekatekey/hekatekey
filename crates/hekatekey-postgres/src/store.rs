@@ -256,6 +256,18 @@ impl OrganizationStore for PgOrganizationStore {
             return Err(Error::not_found("Organization", org_id.to_string()));
         }
         member_names::delete_unreachable(&mut tx, &unreachable).await?;
+        // Keyed by scope, not by a foreign key: a scope is also `global`.
+        for table in [
+            "hekatekey_ui_assets",
+            "hekatekey_ui_stylesheets",
+            "hekatekey_ui_templates",
+        ] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE scope = $1"))
+                .bind(format!("org:{org_id}"))
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
         tx.commit().await.map_err(db_err)
     }
 

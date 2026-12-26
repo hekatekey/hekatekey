@@ -4,16 +4,19 @@
 //!
 //! Hekatekey signs every realm's tokens with the deployment's keys, so each
 //! realm lists the same ones: the active key per algorithm is `ACTIVE`, a
-//! key published before it signs or while it retires is `PASSIVE`. `publicKey` and
-//! `certificate` (base64 DER and X.509) are left out: the public keys are
-//! in the realm's JWKS (`/protocol/openid-connect/certs`), and Hekatekey
-//! issues no certificates for its token keys. Keys are managed with Hekatekey's key
-//! rotation, not through Keycloak key provider components.
+//! key published before it signs or while it retires is `PASSIVE`.
+//! `publicKey` is the base64 `SubjectPublicKeyInfo`, without PEM armor
+//! (`KeyResource.java:96`). There is no `certificate`: Hekatekey issues none
+//! for its token keys, and Keycloak leaves it out for a key without one.
+//! Keys are managed with Hekatekey's key rotation, not through Keycloak key
+//! provider components.
 
 use std::collections::BTreeMap;
 
 use axum::extract::{Path, State};
 use axum::Json;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use chrono::Utc;
 use hekatekey_identity::signing_key::{is_publishable, SigningKeyState};
 use serde_json::{json, Value};
@@ -68,6 +71,9 @@ pub(super) async fn list(
             "algorithm": alg,
             "use": "SIG",
         });
+        if let Some(der) = key.public_jwk.spki_der() {
+            entry["publicKey"] = json!(STANDARD.encode(der));
+        }
         if let Some(until) = key.retire_after {
             entry["validTo"] = json!(millis(until));
         }

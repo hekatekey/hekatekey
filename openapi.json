@@ -2945,6 +2945,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "The settings kept changing meanwhile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -3181,6 +3191,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "interaction",
+            "in": "query",
+            "description": "The sign-in that led here",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
           }
         ],
         "responses": {
@@ -3214,6 +3234,16 @@
             "in": "path",
             "description": "The request",
             "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "interaction",
+            "in": "query",
+            "description": "The sign-in that led here",
+            "required": false,
             "schema": {
               "type": "string",
               "format": "uuid"
@@ -3346,7 +3376,7 @@
             }
           },
           "403": {
-            "description": "A stronger sign-in is needed (step-up), or a token issued to an application",
+            "description": "With the code `sign_in_again`: a stronger or a new sign-in is needed, for which `approveUrl` asks. Or a token issued to an application",
             "content": {
               "application/json": {
                 "schema": {
@@ -3457,6 +3487,92 @@
           },
           "404": {
             "description": "Unknown organization or disabled/unknown provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {}
+        ]
+      },
+      "post": {
+        "tags": [
+          "broker"
+        ],
+        "summary": "[`broker_callback`] for a provider whose answer is a form that its page\nposts (`response_mode=form_post`: Apple). The browser goes on by a\nredirect, which carries the cookies a cross-site `POST` does not.",
+        "operationId": "broker_callback_form",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "description": "Organization UUID or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "alias",
+            "in": "path",
+            "description": "Identity provider alias",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "code, state, error, user",
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "303": {
+            "description": "Signed in and redirected to target or OAuth interaction"
+          },
+          "400": {
+            "description": "Invalid/replayed state, token exchange or ID token error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Account linking or JIT provisioning refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown organization or disabled/unknown provider",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "The provider answers with a redirect",
             "content": {
               "application/json": {
                 "schema": {
@@ -3606,7 +3722,7 @@
             }
           },
           "403": {
-            "description": "The account belongs to no organization",
+            "description": "The account belongs to no organization; with the code `sign_in_again` the sign-in was ended while it was made",
             "content": {
               "application/json": {
                 "schema": {
@@ -4026,7 +4142,7 @@
             }
           },
           "403": {
-            "description": "Cross-site, or the account no longer belongs to any organization",
+            "description": "Cross-site, or the account no longer belongs to any organization; with the code `sign_in_again` the sign-in has ended",
             "content": {
               "application/json": {
                 "schema": {
@@ -4155,7 +4271,7 @@
             }
           },
           "403": {
-            "description": "Cross-site request, disabled account, or account has no active organization",
+            "description": "Cross-site request, disabled account, or account has no active organization; with the code `sign_in_again` the sign-in was ended while it was made",
             "content": {
               "application/json": {
                 "schema": {
@@ -4364,7 +4480,7 @@
             }
           },
           "403": {
-            "description": "Not a recent, direct sign-in",
+            "description": "Not a direct sign-in, or with the code `sign_in_again` not a recent one",
             "content": {
               "application/json": {
                 "schema": {
@@ -4410,7 +4526,7 @@
             }
           },
           "403": {
-            "description": "Not a recent, direct sign-in",
+            "description": "Not a direct sign-in, or with the code `sign_in_again` not a recent one",
             "content": {
               "application/json": {
                 "schema": {
@@ -5279,7 +5395,7 @@
             }
           },
           "403": {
-            "description": "Not a member of that organization",
+            "description": "Not a member of that organization; with the code `sign_in_again` the session is too old or its sign-ins were ended: accepted after signing in again",
             "content": {
               "application/json": {
                 "schema": {
@@ -5643,7 +5759,7 @@
         "tags": [
           "organizations"
         ],
-        "summary": "Accept an invitation and sign in to its organization: as the signed-in\nuser (whose email must match), with the existing account's password, or\nby creating the account with a new password. An existing account with MFA\njoins and is answered 202 with a challenge, as `POST /auth/login` does.",
+        "summary": "Accept an invitation and sign in to its organization: as the signed-in\nuser (whose email must match), with the existing account's password, or\nby creating the account with a new password. An existing account with MFA\njoins and is answered 202 with a challenge, as `POST /auth/login` does.\nAccepting does not verify the email: whoever invites also gets the token,\nso it says nothing about who reads that address.",
         "operationId": "accept_invitation",
         "parameters": [
           {
@@ -5708,7 +5824,7 @@
             }
           },
           "403": {
-            "description": "Signed in as a different email, or the existing account is disabled; with `joined_action_required`, joined, and the organization asks for something before the first sign-in to it; with `invitation_sign_in_again` the sign-in has ended: the invitation is still valid, and is accepted after another one",
+            "description": "Signed in as a different email, or the existing account is disabled; with the code `joined_action_required`, joined, and the organization asks for something before the first sign-in to it; with the code `sign_in_again` the sign-in has ended: the invitation is still valid, and is accepted after another one",
             "content": {
               "application/json": {
                 "schema": {
@@ -7122,6 +7238,16 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "The session is for one organization only; with the code `sign_in_again` the session is too old or its sign-ins were ended: accepted after signing in again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -8016,7 +8142,7 @@
         "tags": [
           "organizations"
         ],
-        "summary": "Invite someone by email. The response carries the redemption token.",
+        "summary": "Invite someone by email. The response carries the redemption token, for\nwhoever invites to hand over when this server sends no email.",
         "operationId": "create_invitation",
         "requestBody": {
           "content": {
@@ -11461,7 +11587,7 @@
               "string",
               "null"
             ],
-            "description": "For whom it may act through token exchange: `none`, `sponsor`\n(default) or `members`."
+            "description": "For whom it may act through token exchange: `none`, `sponsor`\n(default) or `members` (owners and admins only)."
           },
           "name": {
             "type": "string"
@@ -11478,7 +11604,7 @@
             "items": {
               "type": "string"
             },
-            "description": "The most any of its tokens may carry; each in the scope catalog."
+            "description": "The most any of its tokens may carry; each in the scope catalog and,\nunless an owner or admin registers it, among the caller's role's."
           },
           "sponsorUserId": {
             "type": [
@@ -11571,7 +11697,7 @@
           },
           "providerPreset": {
             "type": "string",
-            "description": "`google`, `github`, `microsoft`, `apple`, or `generic_oidc`."
+            "description": "`google`, `github`, `microsoft`, `apple`, `facebook`, `linkedin`, `gitlab`,\n`x`, `bitbucket`, `paypal`, `openshift`, `stack_overflow`,\n`generic_oidc` or `generic_oauth2`."
           },
           "scopes": {
             "type": [
@@ -11581,6 +11707,16 @@
             "items": {
               "type": "string"
             }
+          },
+          "settings": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IdentityProviderSettings"
+              }
+            ]
           },
           "tokenEndpoint": {
             "type": [
@@ -11594,7 +11730,8 @@
               "null"
             ]
           }
-        }
+        },
+        "additionalProperties": false
       },
       "CreateInvitationRequest": {
         "type": "object",
@@ -12221,6 +12358,13 @@
           "error"
         ],
         "properties": {
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What a client can act on. `sign_in_again` (403): the user is signed in,\nbut this needs a new sign-in, after which the same request is accepted."
+          },
           "error": {
             "type": "string"
           }
@@ -12797,6 +12941,234 @@
           }
         }
       },
+      "IdentityProviderClaimFilter": {
+        "type": "object",
+        "description": "Only users with this claim; `value` is a regular expression for the whole\nof it.",
+        "required": [
+          "name",
+          "value"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "IdentityProviderClaimNames": {
+        "type": "object",
+        "description": "Generic OAuth 2.0: the claims, or paths (`profile.email`), that describe\nthe user.",
+        "properties": {
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "familyName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "givenName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "IdentityProviderSettings": {
+        "type": "object",
+        "description": "What sets a provider apart beyond its endpoints. A setting that the\nprovider's kind does not have is refused.",
+        "properties": {
+          "apiUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "GitHub: the address of an installation's API."
+          },
+          "baseUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "GitHub, GitLab and OpenShift: an installation's address."
+          },
+          "claimFilter": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IdentityProviderClaimFilter"
+              }
+            ]
+          },
+          "claims": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IdentityProviderClaimNames"
+              }
+            ]
+          },
+          "clientAssertionAlg": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`client_secret_jwt`: `HS256`, `HS384` or `HS512`."
+          },
+          "clientAssertionAudience": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The token endpoint when absent."
+          },
+          "clientAuth": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`client_secret_post`, `client_secret_basic`,\n`client_secret_basic_unencoded` or `client_secret_jwt`."
+          },
+          "confirmsEmails": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "GitHub and GitLab: the installation confirms its users' emails, so\nthat one it marks verified counts as such."
+          },
+          "defaultProvider": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Sign-in goes straight to this provider."
+          },
+          "grantReadToken": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Give the users this provider creates the role that reads them."
+          },
+          "hideOnLogin": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "hostedDomain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Google: Workspace domains, comma-separated, or `*` for any."
+          },
+          "keyId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "offlineAccess": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Google: ask for a refresh token."
+          },
+          "profileFields": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Facebook: more fields of the profile, comma-separated."
+          },
+          "requestKey": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stack Overflow: the application's request key."
+          },
+          "sandbox": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "PayPal."
+          },
+          "shareRefreshToken": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Those applications get the refresh token too."
+          },
+          "storeTokens": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Keep the tokens the provider issues, for applications to read."
+          },
+          "teamId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Apple: with `keyId`, the client secret is the key's `.p8` file."
+          },
+          "tenantId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Microsoft: a directory's id or domain, `common`, `organizations` or\n`consumers`."
+          },
+          "tokenReaders": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The applications that may read them, by `clientId`. None unless named."
+          }
+        },
+        "additionalProperties": false
+      },
       "IdentityProviderView": {
         "type": "object",
         "description": "An upstream Identity Provider as returned by the API — never exposes the\n`clientSecret`.",
@@ -12815,6 +13187,7 @@
           "enabled",
           "jitProvisioning",
           "linkByVerifiedEmail",
+          "settings",
           "createdAt",
           "updatedAt"
         ],
@@ -12866,13 +13239,16 @@
           },
           "providerPreset": {
             "type": "string",
-            "description": "`google`, `github`, `microsoft`, `apple`, or `generic_oidc`."
+            "description": "`google`, `github`, `microsoft`, `apple`, `facebook`, `linkedin`, `gitlab`,\n`x`, `bitbucket`, `paypal`, `openshift`, `stack_overflow`,\n`generic_oidc` or `generic_oauth2`."
           },
           "scopes": {
             "type": "array",
             "items": {
               "type": "string"
             }
+          },
+          "settings": {
+            "$ref": "#/components/schemas/IdentityProviderSettings"
           },
           "tokenEndpoint": {
             "type": "string"
@@ -14607,7 +14983,7 @@
           },
           "stepUpRequired": {
             "type": "boolean",
-            "description": "Whether approving needs a stronger sign-in than this session's (use\n`approveUrl` in a browser then)."
+            "description": "Whether approving needs a stronger or a newer sign-in than this\nsession's (use `approveUrl` in a browser then)."
           }
         }
       },
@@ -16406,6 +16782,13 @@
           "clientId"
         ],
         "properties": {
+          "alias": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The alias it has: an alias does not change."
+          },
           "authorizationEndpoint": {
             "type": [
               "string",
@@ -16467,6 +16850,17 @@
               "type": "string"
             }
           },
+          "settings": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/IdentityProviderSettings",
+                "description": "Omit to keep the existing settings."
+              }
+            ]
+          },
           "tokenEndpoint": {
             "type": [
               "string",
@@ -16479,7 +16873,8 @@
               "null"
             ]
           }
-        }
+        },
+        "additionalProperties": false
       },
       "UpdateOrganizationRequest": {
         "type": "object",

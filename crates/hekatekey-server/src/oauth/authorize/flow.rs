@@ -363,7 +363,7 @@ pub(super) async fn needs_fresh_login(
             return Ok(true);
         }
     }
-    let subject = session.user_id.to_string();
+    let subject = crate::clients::subject_seen_by(state, client, session.user_id).await?;
     if request
         .id_token_hint_sub
         .as_deref()
@@ -464,7 +464,7 @@ pub(crate) async fn advance(
             None => return Ok(Step::Login),
         }
     };
-    let subject = identity.user_id.to_string();
+    let subject = crate::clients::subject_seen_by(state, &flow.client, identity.user_id).await?;
     if let Some(hint) = &request.id_token_hint_sub {
         if *hint != subject {
             return Err(error(
@@ -601,7 +601,8 @@ pub(crate) async fn advance(
         if let Some(session) = elsewhere {
             let lifetimes = &state.org_settings(org_id).await?.tokens.sessions;
             let remember_me = lifetimes.remembers(session.remember_me);
-            let limits = lifetimes.session_since(remember_me, session.auth_time, Utc::now());
+            let limits =
+                lifetimes.session_since(remember_me, session.signed_in().since(), Utc::now());
             if limits.is_none() {
                 if prompt_none {
                     return Err(error(
@@ -658,9 +659,26 @@ pub(crate) async fn advance(
         ));
     }
 
+    let demanded = outstanding(state, org_id, identity.user_id).await?;
+    // An approval starts a session of its own, for whoever asked for it: by
+    // a session that can start no other, or that what is demanded of the user
+    // would end, the user signs in again first.
+    if !identity.fresh && (request.device.is_some() || request.approval.is_some()) {
+        let session = flow.browser.as_ref().map(|session| session.signed_in());
+        let usable = match session {
+            Some(session) if !demanded.iter().any(|action| action.changes_credentials()) => {
+                session.is_usable(state, identity.user_id, org_id).await?
+            }
+            _ => false,
+        };
+        if !usable {
+            sign_in_again(state, flow).await?;
+            return Ok(Step::Login);
+        }
+    }
+
     // What the organization demands of the user comes before any session of
     // theirs, whichever way they signed in and whatever they opened.
-    let demanded = outstanding(state, org_id, identity.user_id).await?;
     if let Some(action) = demanded.first() {
         return demand(state, flow, &identity, org_id, *action).await;
     }
@@ -758,11 +776,27 @@ pub(crate) async fn advance(
     // 4. Consent. Authorization details are a per-transaction question, and
     // a device is always confirmed (RFC 8628 §5.4): neither is covered by an
     // earlier grant, nor skipped for a first-party client.
-    let scopes = request.scopes.clone();
     let per_request = request.authorization_details.is_some() || request.device.is_some();
     let consented_here = flow.interaction.as_ref().is_some_and(|i| i.state.consented);
     let skip_consent =
         consented_here || (flow.policy.first_party && !request.prompt.consent && !per_request);
+    // The user is asked for, and approves, only what their role holds here.
+    // With nothing to approve, the grant is the request, and each token gets
+    // what the role holds then.
+    let mut scopes = request.scopes.clone();
+    if consented_here || !skip_consent {
+        let role = member_in_good_standing(state, org_id, identity.user_id).await?;
+        scopes = within_role(state, org_id, role, &request.scopes).await?;
+    }
+    if let Some(offered) = flow
+        .interaction
+        .as_ref()
+        .filter(|_| consented_here)
+        .and_then(|i| i.state.offered_scopes.as_ref())
+    {
+        scopes.retain(|scope| offered.contains(scope));
+    }
+    flow.request.scopes = scopes.clone();
     // Under a FAPI profile every authorization is its own decision: the
     // user consents each time (FAPI 2.0 §5.3.2.2-13, an informed decision
     // per request), never on a remembered grant.

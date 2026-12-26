@@ -184,13 +184,13 @@ impl MfaStore for DynamoMfaStore {
         Ok(accepted.await?.is_some())
     }
 
-    async fn disable_totp(&self, user_id: Uuid, keep: Option<Uuid>) -> Result<(), Error> {
+    async fn disable_totp(&self, user_id: Uuid) -> Result<(), Error> {
         for attempt in 0..MAX_RACES {
             let mut tx = Tx::new();
             tx.delete(&self.table, mfa_key(user_id), None);
             tx.delete(&self.table, codes_key(user_id), None);
             let key = user_key(user_id);
-            let ended = end_sign_ins(&self.table, &mut tx, user_id, key, keep).await?;
+            let ended = end_sign_ins(&self.table, &mut tx, key).await?;
             if ended.is_none() {
                 // Nobody has a factor without an account.
                 return Ok(());
@@ -209,12 +209,7 @@ impl MfaStore for DynamoMfaStore {
         Ok(self.enrollment(user_id, true).await?.is_some())
     }
 
-    async fn generate_backup_codes(
-        &self,
-        user_id: Uuid,
-        count: u8,
-        keep: Option<Uuid>,
-    ) -> Result<Vec<String>, Error> {
+    async fn generate_backup_codes(&self, user_id: Uuid, count: u8) -> Result<Vec<String>, Error> {
         let inactive = || invalid("backup codes require an active TOTP enrollment");
         // Asked first only to not hash for nothing; the transaction decides.
         if !self.is_totp_enabled(user_id).await? {
@@ -223,17 +218,23 @@ impl MfaStore for DynamoMfaStore {
         let codes: Vec<String> = (0..count)
             .map(|_| generate_backup_code_plaintext())
             .collect();
-        let hashes = codes
-            .iter()
-            .map(|code| hash_backup_code(code))
-            .collect::<Result<Vec<_>, _>>()?;
+        // Argon2id is slow on purpose: off the async threads.
+        let to_hash = codes.clone();
+        let hashes = tokio::task::spawn_blocking(move || {
+            to_hash
+                .iter()
+                .map(|code| hash_backup_code(code))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .await
+        .map_err(|e| Error::Internal(e.to_string()))??;
         for attempt in 0..MAX_RACES {
             let mut tx = Tx::new();
             let active = Expr::new("attribute_exists(confirmed_at)");
             let active = tx.check(&self.table, mfa_key(user_id), active);
             let item = Item::new(codes_key(user_id), "mfa_codes").with("code_hashes", &hashes[..]);
             tx.put(&self.table, item, None);
-            end_sign_ins(&self.table, &mut tx, user_id, user_key(user_id), keep).await?;
+            end_sign_ins(&self.table, &mut tx, user_key(user_id)).await?;
             match self.table.commit(tx).await {
                 Ok(()) => return Ok(codes),
                 Err(e) if e.failed_at(active) => return Err(inactive()),
@@ -251,7 +252,14 @@ impl MfaStore for DynamoMfaStore {
                 return Ok(false);
             };
             let hashes = item.strings("code_hashes")?;
-            let matching = hashes.iter().position(|h| verify_backup_code_hash(code, h));
+            let (code, stored) = (code.to_string(), hashes.clone());
+            let matching = tokio::task::spawn_blocking(move || {
+                stored
+                    .iter()
+                    .position(|hash| verify_backup_code_hash(&code, hash))
+            })
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))?;
             let Some(index) = matching else {
                 return Ok(false);
             };

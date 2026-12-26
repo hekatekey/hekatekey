@@ -614,7 +614,17 @@ pub(super) async fn check_refresh_binding(
         // `scope` claim would describe less than the token can do here.
         // (Token exchange is the way to a narrower token.) A wider one is
         // never granted (RFC 6749 §6, RFC 9700 §4.14.2).
-        if parse_scope_string(raw).as_ref() != Some(&status.family.scopes) {
+        // What the role no longer holds may be left out, as in the last
+        // response's `scope`.
+        let family = &status.family;
+        let held = held_scopes(auth, family)
+            .await
+            .map_err(|_| OAuthError::server("checking access", "access check failed"))?;
+        let repeats = parse_scope_string(raw).is_some_and(|requested| {
+            requested.is_subset_of(&family.scopes)
+                && family.scopes.intersect(&held).is_subset_of(&requested)
+        });
+        if !repeats {
             return Err(OAuthError::invalid_scope(
                 "a refresh may only repeat the originally granted scope",
             ));
@@ -645,6 +655,14 @@ pub(super) async fn check_refresh_binding(
         }
     }
     Ok((inspected.status, bound_certificate))
+}
+
+/// What the role of `family`'s user holds now.
+async fn held_scopes(auth: &HekatekeyState, family: &RefreshFamily) -> Result<ScopeSet, ApiError> {
+    match member_in_good_standing(auth, family.org_id, family.user_id).await? {
+        Some(role) => role_scopes(auth, family.org_id, role).await,
+        None => Ok(ScopeSet::empty()),
+    }
 }
 
 /// What the refresh tokens of one family are judged by, and the session
@@ -783,15 +801,9 @@ pub(crate) async fn refresh_grant_with(
         .org_settings(status.family.org_id)
         .await
         .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?;
-    let membership = match auth
-        .orgs
-        .get_membership(status.family.org_id, status.family.user_id)
+    let role = member_in_good_standing(auth, status.family.org_id, status.family.user_id)
         .await
-    {
-        Ok(membership) => Some(membership).filter(|m| m.status == MemberStatus::Active),
-        Err(e) if e.is_not_found() => None,
-        Err(e) => return Err(OAuthError::server("reading a membership", e)),
-    };
+        .map_err(|_| OAuthError::server("checking access", "access check failed"))?;
     let next = generate_refresh_token();
     let outcome = service
         .refresh
@@ -838,7 +850,7 @@ pub(crate) async fn refresh_grant_with(
     used.record(auth).await;
     // Whether the user may still act in the organization is checked at every
     // refresh, not frozen at sign-in.
-    let Some(membership) = membership else {
+    let Some(role) = role else {
         let _ = service
             .refresh
             .revoke_family(family.family_id, FamilyRevocationReason::MembershipEnded)
@@ -859,9 +871,7 @@ pub(crate) async fn refresh_grant_with(
             "the user is no longer a member of this organization",
         ));
     };
-    let scopes = family
-        .scopes
-        .intersect(&settings.scopes_for_role(membership.role));
+    let scopes = family.scopes.intersect(&settings.scopes_for_role(role));
     let (access_token, claims) = service
         .mint_with(
             config.access_token_alg(),
@@ -869,7 +879,7 @@ pub(crate) async fn refresh_grant_with(
                 family.user_id,
                 family.org_id,
                 scopes,
-                membership.role,
+                role,
                 family.family_id,
                 used.ends_at(&family),
             ),
@@ -900,7 +910,7 @@ pub(crate) async fn refresh_grant_with(
         token_type: token_type_of(&claims),
         expires_in: claims.exp - claims.iat,
         refresh_token: Some(next),
-        scope: scope_string(&family.scopes),
+        scope: claims.scope,
         issued_token_type: None,
         id_token: None,
     }))

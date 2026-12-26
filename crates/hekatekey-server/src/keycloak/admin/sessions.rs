@@ -10,6 +10,10 @@
 //! client admin URLs to push a revocation policy to (back-channel logout
 //! replaces them), so both `logout-all` and `push-revocation` answer an
 //! empty `GlobalRequestResult`.
+//!
+//! As in Keycloak, `manage-users` is enough to end anyone's session, an
+//! owner's included (`RealmAdminResource.java:731` and `:755`): it gives
+//! nobody a right, and whoever is signed out signs in again.
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;

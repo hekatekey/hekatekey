@@ -25,7 +25,7 @@ fn email_taken() -> Error {
     Error::bad_request("an account with this email already exists")
 }
 
-async fn create_account(
+pub(super) async fn create_account(
     tx: &mut Tx,
     user_id: Uuid,
     account: &NewAccount<'_>,

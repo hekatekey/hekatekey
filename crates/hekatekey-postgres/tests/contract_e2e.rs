@@ -3,9 +3,15 @@
 
 use std::str::FromStr;
 
+use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::storage::Storage;
 use hekatekey_storage_contract::administration;
+use hekatekey_storage_contract::broker::BrokerStores;
 use hekatekey_storage_contract::configuration::ConfigurationStores;
+use hekatekey_storage_contract::installation::{InstallationStores, OperatorStores};
+use hekatekey_storage_contract::logout::LogoutStores;
+use hekatekey_storage_contract::pages::PagesStores;
+use hekatekey_storage_contract::passkeys::PasskeyStores;
 use hekatekey_storage_contract::saml::SamlStores;
 use hekatekey_storage_contract::{DirectoryStores, MemberNameStores, RequiredActionStores, Stores};
 use sqlx::postgres::PgConnectOptions;
@@ -105,6 +111,11 @@ async fn open_saml() -> Option<(SamlStores, TestDb)> {
     Some((storage.into(), db))
 }
 
+async fn open_broker() -> Option<(BrokerStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    Some((storage.into(), db))
+}
+
 async fn open_configuration() -> Option<(ConfigurationStores, TestDb)> {
     let (storage, db) = scratch().await?;
     let stores = ConfigurationStores {
@@ -115,13 +126,68 @@ async fn open_configuration() -> Option<(ConfigurationStores, TestDb)> {
     Some((stores, db))
 }
 
+async fn open_installation() -> Option<(InstallationStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let stores = InstallationStores {
+        installer: storage.installer,
+        seal: storage.seal,
+        settings: storage.settings,
+        orgs: storage.orgs,
+        credentials: storage.credentials,
+    };
+    Some((stores, db))
+}
+
+async fn open_operator() -> Option<(OperatorStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let stores = OperatorStores {
+        installer: storage.installer,
+        orgs: storage.orgs,
+        admin: storage.admin,
+    };
+    Some((stores, db))
+}
+
+async fn open_logout() -> Option<(LogoutStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let stores = LogoutStores {
+        orgs: storage.orgs,
+        sessions: storage.sessions,
+        refresh_tokens: storage.refresh_tokens,
+        logout: storage.logout,
+    };
+    Some((stores, db))
+}
+
+async fn open_passkeys() -> Option<(PasskeyStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    let stores = PasskeyStores {
+        orgs: storage.orgs,
+        sessions: storage.sessions,
+        admin: storage.admin,
+        passkeys: storage.webauthn,
+    };
+    Some((stores, db))
+}
+
+async fn open_pages() -> Option<(PagesStores, TestDb)> {
+    let (storage, db) = scratch().await?;
+    Some((PagesStores { ui: storage.ui }, db))
+}
+
 hekatekey_storage_contract::identity_contract!(open);
 hekatekey_storage_contract::configuration_contract!(open_configuration);
 hekatekey_storage_contract::member_name_contract!(open_member_names);
 hekatekey_storage_contract::directory_contract!(open_directories);
 hekatekey_storage_contract::required_action_contract!(open_required_actions);
+hekatekey_storage_contract::installation_contract!(open_installation);
 hekatekey_storage_contract::keycloak_contract!(open);
+hekatekey_storage_contract::logout_contract!(open_logout);
+hekatekey_storage_contract::operator_contract!(open_operator);
+hekatekey_storage_contract::pages_contract!(open_pages);
+hekatekey_storage_contract::passkey_contract!(open_passkeys);
 hekatekey_storage_contract::saml_contract!(open_saml);
+hekatekey_storage_contract::broker_contract!(open_broker);
 
 /// Over what is there, two groups of one name included.
 #[tokio::test]
@@ -188,5 +254,182 @@ async fn events_are_in_order_whatever_the_clock_says() {
     };
     let stores = Stores::from(storage);
     administration::events_are_in_order_whatever_the_clock_says(&stores, ahead).await;
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn passwords_are_in_order_whatever_the_clock_says() {
+    let Some((pool, db)) = scratch_pool().await else {
+        return;
+    };
+    let ahead = async |user: Uuid, at: chrono::DateTime<chrono::Utc>| {
+        for set in ["users SET sign_ins_since", "credentials SET updated_at"] {
+            let set = format!("UPDATE hekatekey_{set} = $2 WHERE user_id = $1");
+            let set = sqlx::query(&set).bind(user).bind(at);
+            assert_eq!(set.execute(&pool).await.unwrap().rows_affected(), 1);
+        }
+    };
+    let stores = Stores::from(hekatekey_postgres::storage(pool.clone()));
+    administration::passwords_are_in_order_whatever_the_clock_says(&stores, ahead).await;
+    db.cleanup().await;
+}
+
+/// How many statements in this database wait for a lock.
+async fn waiting(pool: &sqlx::PgPool) -> i64 {
+    let blocked = "SELECT count(*) FROM pg_stat_activity \
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    sqlx::query_scalar(blocked).fetch_one(pool).await.unwrap()
+}
+
+/// Removing a factor and deleting the account at once: whichever is first,
+/// the other one waits before it holds anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_factor_goes_while_its_account_is_deleted() {
+    let Some((pool, db)) = scratch_pool().await else {
+        return;
+    };
+    let storage = hekatekey_postgres::storage(pool.clone());
+    let org = storage.orgs.create_organization("Acme").await;
+    let org = org.unwrap().org_id;
+    for factor in ["authenticator", "backup codes", "passkey"] {
+        let user = Uuid::now_v7();
+        let email = format!("{}@example.test", factor.replace(' ', "-"));
+        let created = storage.orgs.upsert_user(user, Some(&email), None).await;
+        created.unwrap();
+        let passkey = Uuid::now_v7();
+        let totp = "INSERT INTO hekatekey_mfa (user_id, org_id, secret_base32, confirmed_at) \
+                    VALUES ($1, $2, '', now())";
+        let key = "INSERT INTO hekatekey_webauthn_credentials \
+                   (id, account_id, credential_id, public_key_cose, algorithm) \
+                   VALUES ($2, $1, $2::text::bytea, '', -7)";
+        for (sql, id) in [(totp, org), (key, passkey)] {
+            let added = sqlx::query(sql).bind(user).bind(id).execute(&pool).await;
+            added.unwrap();
+        }
+        let mut deleting = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM hekatekey_users WHERE user_id = $1 FOR UPDATE")
+            .bind(user)
+            .execute(&mut *deleting)
+            .await
+            .unwrap();
+        let stores = storage.clone();
+        let removing = tokio::spawn(async move {
+            match factor {
+                "authenticator" => stores.mfa.disable_totp(user).await.is_ok(),
+                "backup codes" => {
+                    // There is nobody left to have them.
+                    stores.mfa.generate_backup_codes(user, 1).await.is_err()
+                }
+                _ => {
+                    let removed = stores.webauthn.delete_credential(user, passkey).await;
+                    removed.is_ok_and(|removed| !removed)
+                }
+            }
+        });
+        while waiting(&pool).await == 0 {
+            assert!(!removing.is_finished(), "{factor}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        sqlx::query("DELETE FROM hekatekey_users WHERE user_id = $1")
+            .bind(user)
+            .execute(&mut *deleting)
+            .await
+            .expect(factor);
+        deleting.commit().await.unwrap();
+        assert!(removing.await.unwrap(), "{factor}");
+    }
+    db.cleanup().await;
+}
+
+/// Whatever ends sign-ins waits for the sessions that are being started, and
+/// so finds them.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_ends_sign_ins_waits_for_the_sessions_being_started() {
+    let Some((pool, db)) = scratch_pool().await else {
+        return;
+    };
+    let storage = hekatekey_postgres::storage(pool.clone());
+    let org = storage.orgs.create_organization("Acme").await;
+    let org = org.unwrap().org_id;
+    for event in [
+        "signed out everywhere",
+        "ended everywhere",
+        "ended here",
+        "signed out here",
+        "all signed out here",
+        "another password",
+        "password removed",
+        "disabled",
+        "suspended here",
+        "organization suspended",
+        "not before",
+        "removed",
+    ] {
+        let email = format!("{}@example.test", event.replace(' ', "-"));
+        let user = Uuid::now_v7();
+        let created = storage.orgs.upsert_user(user, Some(&email), None).await;
+        created.unwrap();
+        let (role, active) = (Role::Member, MemberStatus::Active);
+        let joined = storage.orgs.add_member(org, user, role, active).await;
+        joined.unwrap();
+        let credentials = &storage.credentials;
+        let set = credentials.set_password_hash(user, "first", 0, None).await;
+        set.unwrap();
+
+        // A session's own locks, before it reads what ended.
+        let mut starting = pool.begin().await.unwrap();
+        for (row, id) in [
+            ("hekatekey_organizations WHERE org_id", org),
+            ("hekatekey_users WHERE user_id", user),
+            ("hekatekey_memberships WHERE user_id", user),
+        ] {
+            sqlx::query(&format!("SELECT 1 FROM {row} = $1 FOR KEY SHARE"))
+                .bind(id)
+                .execute(&mut *starting)
+                .await
+                .unwrap();
+        }
+        let (stores, now) = (storage.clone(), chrono::Utc::now());
+        let ending = tokio::spawn(async move {
+            let (sessions, admin) = (&stores.sessions, &stores.admin);
+            match event {
+                "signed out everywhere" => {
+                    let revoked = sessions.revoke_all_sessions_for_user(user).await;
+                    revoked.map(|_| ())
+                }
+                "ended everywhere" => sessions.end_sign_ins(user, None).await.map(|_| ()),
+                "ended here" => {
+                    let ended = sessions.end_sign_ins(user, Some(org)).await;
+                    ended.map(|_| ())
+                }
+                "signed out here" => {
+                    let revoked = admin.revoke_sessions_for_user_in_org(org, user).await;
+                    revoked.map(|_| ())
+                }
+                "all signed out here" => admin.revoke_all_sessions_for_org(org).await.map(|_| ()),
+                "another password" => {
+                    let credentials = &stores.credentials;
+                    let set = credentials.set_password_hash(user, "second", 0, None).await;
+                    set.map(|_| ())
+                }
+                "password removed" => stores.credentials.delete_password_hash(user).await,
+                "disabled" => admin.set_user_disabled(user, true).await,
+                "suspended here" => admin.set_member_suspended(org, user, true).await,
+                "organization suspended" => {
+                    admin.set_organization_suspended(org, true).await?;
+                    admin.set_organization_suspended(org, false).await
+                }
+                "not before" => admin.set_tokens_not_before(org, Some(now)).await,
+                "removed" => stores.orgs.remove_member(org, user).await,
+                _ => unreachable!("{event}"),
+            }
+        });
+        while waiting(&pool).await == 0 {
+            assert!(!ending.is_finished(), "{event} does not wait");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        starting.rollback().await.unwrap();
+        ending.await.unwrap().unwrap();
+    }
     db.cleanup().await;
 }

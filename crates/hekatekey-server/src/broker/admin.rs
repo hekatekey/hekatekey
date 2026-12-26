@@ -13,18 +13,117 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{
-    IdentityProvider, NewIdentityProvider, ProviderPreset, UpdateIdentityProvider,
+    IdentityProvider, ProviderInput, ProviderPreset, ProviderSettings,
 };
 use hekatekey_identity::rules;
-use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{json, Value};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{prepare_provider, ProviderInput};
+use super::prepare_provider;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::CurrentUser;
 use crate::{internal_error, ApiError, ErrorResponse, HekatekeyState};
+
+/// What sets a provider apart beyond its endpoints. A setting that the
+/// provider's kind does not have is refused.
+#[derive(Deserialize, ToSchema)]
+#[schema(as = IdentityProviderSettings)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)] // The shape of a `ProviderSettings` in a request.
+pub struct ProviderSettingsBody {
+    /// `client_secret_post`, `client_secret_basic`,
+    /// `client_secret_basic_unencoded` or `client_secret_jwt`.
+    client_auth: Option<String>,
+    /// `client_secret_jwt`: `HS256`, `HS384` or `HS512`.
+    client_assertion_alg: Option<String>,
+    /// The token endpoint when absent.
+    client_assertion_audience: Option<String>,
+    /// Apple: with `keyId`, the client secret is the key's `.p8` file.
+    team_id: Option<String>,
+    key_id: Option<String>,
+    /// Microsoft: a directory's id or domain, `common`, `organizations` or
+    /// `consumers`.
+    tenant_id: Option<String>,
+    /// Google: Workspace domains, comma-separated, or `*` for any.
+    hosted_domain: Option<String>,
+    /// Google: ask for a refresh token.
+    offline_access: Option<bool>,
+    #[schema(value_type = Option<ClaimNamesBody>)]
+    claims: Option<ClaimNamesBody>,
+    #[schema(value_type = Option<ClaimFilterBody>)]
+    claim_filter: Option<ClaimFilterBody>,
+    /// GitHub, GitLab and OpenShift: an installation's address.
+    base_url: Option<String>,
+    /// GitHub: the address of an installation's API.
+    api_url: Option<String>,
+    /// GitHub and GitLab: the installation confirms its users' emails, so
+    /// that one it marks verified counts as such.
+    confirms_emails: Option<bool>,
+    /// PayPal.
+    sandbox: Option<bool>,
+    /// Stack Overflow: the application's request key.
+    request_key: Option<String>,
+    /// Facebook: more fields of the profile, comma-separated.
+    profile_fields: Option<String>,
+    /// Keep the tokens the provider issues, for applications to read.
+    store_tokens: Option<bool>,
+    /// The applications that may read them, by `clientId`. None unless named.
+    token_readers: Option<Vec<String>>,
+    /// Those applications get the refresh token too.
+    share_refresh_token: Option<bool>,
+    /// Give the users this provider creates the role that reads them.
+    grant_read_token: Option<bool>,
+    /// Sign-in goes straight to this provider.
+    default_provider: Option<bool>,
+    hide_on_login: Option<bool>,
+}
+
+/// Generic OAuth 2.0: the claims, or paths (`profile.email`), that describe
+/// the user.
+#[derive(Deserialize, ToSchema)]
+#[schema(as = IdentityProviderClaimNames)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+pub struct ClaimNamesBody {
+    subject: Option<String>,
+    username: Option<String>,
+    name: Option<String>,
+    given_name: Option<String>,
+    family_name: Option<String>,
+    email: Option<String>,
+}
+
+/// Only users with this claim; `value` is a regular expression for the whole
+/// of it.
+#[derive(Deserialize, ToSchema)]
+#[schema(as = IdentityProviderClaimFilter)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+pub struct ClaimFilterBody {
+    name: String,
+    value: String,
+}
+
+/// The settings of a request. One this server does not know is refused: it
+/// may be the misspelled name of one that keeps somebody out.
+fn known_settings<'de, D: Deserializer<'de>>(body: D) -> Result<ProviderSettings, D::Error> {
+    known_settings_if_any(body).map(Option::unwrap_or_default)
+}
+
+fn known_settings_if_any<'de, D: Deserializer<'de>>(
+    body: D,
+) -> Result<Option<ProviderSettings>, D::Error> {
+    let body = Value::deserialize(body)?;
+    if body.is_null() {
+        return Ok(None);
+    }
+    ProviderSettingsBody::deserialize(&body).map_err(D::Error::custom)?;
+    let settings = ProviderSettings::deserialize(body).map_err(D::Error::custom)?;
+    Ok(Some(settings))
+}
 
 /// An upstream Identity Provider as returned by the API — never exposes the
 /// `clientSecret`.
@@ -35,7 +134,9 @@ pub struct IdentityProviderView {
     pub organization_id: Uuid,
     pub alias: String,
     pub display_name: String,
-    /// `google`, `github`, `microsoft`, `apple`, or `generic_oidc`.
+    /// `google`, `github`, `microsoft`, `apple`, `facebook`, `linkedin`, `gitlab`,
+    /// `x`, `bitbucket`, `paypal`, `openshift`, `stack_overflow`,
+    /// `generic_oidc` or `generic_oauth2`.
     pub provider_preset: String,
     pub issuer_url: String,
     pub authorization_endpoint: String,
@@ -50,6 +151,8 @@ pub struct IdentityProviderView {
     pub enabled: bool,
     pub jit_provisioning: bool,
     pub link_by_verified_email: bool,
+    #[schema(value_type = ProviderSettingsBody)]
+    pub settings: ProviderSettings,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -73,6 +176,7 @@ impl From<IdentityProvider> for IdentityProviderView {
             enabled: p.enabled,
             jit_provisioning: p.jit_provisioning,
             link_by_verified_email: p.link_by_verified_email,
+            settings: p.settings,
             created_at: p.created_at,
             updated_at: p.updated_at,
         }
@@ -81,11 +185,13 @@ impl From<IdentityProvider> for IdentityProviderView {
 
 /// Request body for creating an upstream Identity Provider.
 #[derive(Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateIdentityProviderRequest {
     pub alias: String,
     pub display_name: Option<String>,
-    /// `google`, `github`, `microsoft`, `apple`, or `generic_oidc`.
+    /// `google`, `github`, `microsoft`, `apple`, `facebook`, `linkedin`, `gitlab`,
+    /// `x`, `bitbucket`, `paypal`, `openshift`, `stack_overflow`,
+    /// `generic_oidc` or `generic_oauth2`.
     #[serde(default = "default_preset")]
     pub provider_preset: String,
     pub issuer_url: Option<String>,
@@ -102,6 +208,9 @@ pub struct CreateIdentityProviderRequest {
     pub jit_provisioning: bool,
     #[serde(default)]
     pub link_by_verified_email: bool,
+    #[serde(default, deserialize_with = "known_settings")]
+    #[schema(value_type = Option<ProviderSettingsBody>)]
+    pub settings: ProviderSettings,
     /// When `true`, fetch `{issuerUrl}/.well-known/openid-configuration` to
     /// fill any omitted endpoints.
     #[serde(default)]
@@ -110,8 +219,10 @@ pub struct CreateIdentityProviderRequest {
 
 /// Request body for replacing an upstream Identity Provider's configuration.
 #[derive(Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateIdentityProviderRequest {
+    /// The alias it has: an alias does not change.
+    pub alias: Option<String>,
     pub display_name: Option<String>,
     pub provider_preset: Option<String>,
     pub issuer_url: Option<String>,
@@ -130,6 +241,10 @@ pub struct UpdateIdentityProviderRequest {
     pub jit_provisioning: bool,
     #[serde(default)]
     pub link_by_verified_email: bool,
+    /// Omit to keep the existing settings.
+    #[serde(default, deserialize_with = "known_settings_if_any")]
+    #[schema(value_type = Option<ProviderSettingsBody>)]
+    pub settings: Option<ProviderSettings>,
     #[serde(default)]
     pub discover: bool,
 }
@@ -153,12 +268,21 @@ fn require_manager(user: &CurrentUser) -> Result<(), ApiError> {
     }
 }
 
+fn store_error(e: hekatekey_core::Error) -> ApiError {
+    match e.status_code() {
+        409 => ApiError::new(StatusCode::CONFLICT, e.to_string()),
+        400 => ApiError::new(StatusCode::BAD_REQUEST, e.to_string()),
+        _ => internal_error("storing an identity provider", e),
+    }
+}
+
 fn parse_preset(raw: &str) -> Result<ProviderPreset, ApiError> {
     ProviderPreset::parse(raw).ok_or_else(|| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
             format!(
-                "unknown providerPreset {raw:?}: use google, github, microsoft, apple, or generic_oidc"
+                "unknown providerPreset {raw:?}: use one of {}",
+                ProviderPreset::ALL.map(ProviderPreset::as_str).join(", ")
             ),
         )
     })
@@ -235,6 +359,7 @@ pub async fn create_identity_provider(
             enabled: body.enabled,
             jit_provisioning: body.jit_provisioning,
             link_by_verified_email: body.link_by_verified_email,
+            settings: body.settings,
             discover: body.discover,
         },
         None,
@@ -251,30 +376,9 @@ pub async fn create_identity_provider(
     let created = state
         .storage
         .identity_providers
-        .create(NewIdentityProvider {
-            id,
-            org_id: user.org_id,
-            alias: prepared.alias,
-            display_name: prepared.display_name,
-            provider_preset: prepared.preset,
-            issuer_url: prepared.issuer_url,
-            authorization_endpoint: prepared.authorization_endpoint,
-            token_endpoint: prepared.token_endpoint,
-            jwks_uri: prepared.jwks_uri,
-            userinfo_endpoint: prepared.userinfo_endpoint,
-            client_id: prepared.client_id,
-            encrypted_client_secret: prepared.encrypted_client_secret,
-            scopes: prepared.scopes,
-            enabled: prepared.enabled,
-            jit_provisioning: prepared.jit_provisioning,
-            link_by_verified_email: prepared.link_by_verified_email,
-        })
+        .create(prepared)
         .await
-        .map_err(|e| match e.status_code() {
-            409 => ApiError::new(StatusCode::CONFLICT, e.to_string()),
-            400 => ApiError::new(StatusCode::BAD_REQUEST, e.to_string()),
-            _ => internal_error("creating identity provider", e),
-        })?;
+        .map_err(store_error)?;
 
     login_hardening::record(
         &state,
@@ -360,6 +464,12 @@ pub async fn update_identity_provider(
         Some(raw) => parse_preset(raw)?,
         None => existing.provider_preset,
     };
+    if body.alias.is_some_and(|given| given != existing.alias) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "the alias of an identity provider does not change",
+        ));
+    }
 
     let before = existing.clone();
     let prepared = prepare_provider(
@@ -383,6 +493,7 @@ pub async fn update_identity_provider(
             enabled: body.enabled,
             jit_provisioning: body.jit_provisioning,
             link_by_verified_email: body.link_by_verified_email,
+            settings: body.settings.unwrap_or(existing.settings),
             discover: body.discover,
         },
         Some(&before),
@@ -392,27 +503,11 @@ pub async fn update_identity_provider(
     let updated = state
         .storage
         .identity_providers
-        .update(
-            user.org_id,
-            &alias,
-            UpdateIdentityProvider {
-                display_name: prepared.display_name,
-                provider_preset: prepared.preset,
-                issuer_url: prepared.issuer_url,
-                authorization_endpoint: prepared.authorization_endpoint,
-                token_endpoint: prepared.token_endpoint,
-                jwks_uri: prepared.jwks_uri,
-                userinfo_endpoint: prepared.userinfo_endpoint,
-                client_id: prepared.client_id,
-                encrypted_client_secret: prepared.encrypted_client_secret,
-                scopes: prepared.scopes,
-                enabled: prepared.enabled,
-                jit_provisioning: prepared.jit_provisioning,
-                link_by_verified_email: prepared.link_by_verified_email,
-            },
-        )
+        .update(user.org_id, &before.alias, prepared.into())
         .await
-        .map_err(|e| internal_error("updating identity provider", e))?;
+        .map_err(store_error)?;
+    let links_dropped = updated.links_dropped;
+    let updated = updated.provider;
 
     login_hardening::record(
         &state,
@@ -424,6 +519,7 @@ pub async fn update_identity_provider(
                 "providerId": updated.id,
                 "alias": updated.alias,
                 "enabled": updated.enabled,
+                "linksDropped": links_dropped,
             })),
     )
     .await;

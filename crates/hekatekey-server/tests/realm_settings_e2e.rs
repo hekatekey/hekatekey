@@ -388,6 +388,7 @@ async fn a_shorter_limit_ends_what_is_already_running() {
         .sql(
             "UPDATE hekatekey_sessions SET created_at = created_at - interval '2 hours', \
              auth_time = auth_time - interval '2 hours', \
+             proved_at = proved_at - interval '2 hours', \
              last_seen_at = last_seen_at - interval '2 hours' \
              WHERE created_at = (SELECT max(created_at) FROM hekatekey_sessions)",
         )
@@ -561,11 +562,17 @@ async fn a_session_enters_another_realm_with_the_age_of_its_sign_in() {
     let pool = &world.pool;
     let age = |hours: i64| {
         let sql = format!(
-            "UPDATE hekatekey_sessions SET auth_time = now() - interval '{hours} hours' \
+            "UPDATE hekatekey_sessions SET auth_time = now() - interval '{hours} hours', \
+             proved_at = now() - interval '{hours} hours' \
              WHERE created_at = (SELECT max(created_at) FROM hekatekey_sessions)"
         );
         async move { sqlx::query(&sql).execute(pool).await.unwrap() }
     };
+
+    // The password is older than every sign-in below.
+    world
+        .sql("UPDATE hekatekey_credentials SET updated_at = now() - interval '1 day'")
+        .await;
 
     // Recent enough: a session for the rest of the time.
     let browser = Browser::new(app);

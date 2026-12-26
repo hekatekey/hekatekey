@@ -180,7 +180,7 @@ normalized: trimmed, without a trailing slash.
 
 | Field | Type | Default | Scope | Meaning |
 |---|---|---|---|---|
-| `publicUrl` | URL or `null` | `null` | global | Absolute `http(s)` URL of the web application people use. Password-reset and invitation emails link here (`/reset-password?token=…`, `/invite/{token}`); links are never built from request headers. `null`: those emails are not sent (the invitation token is still returned to the inviter). |
+| `publicUrl` | URL or `null` | `null` | global | Absolute `http(s)` URL of the web application people use. Password-reset and invitation emails link here (`/reset-password?token=…`, `/invite/{token}`); links are never built from request headers. `null`: those emails are not sent (the invitation token is still returned to the inviter, to hand over). Accepting an invitation does not verify the address; a password reset by email does. |
 | `signup` | string | `"invite-only"` | global | `open` (anyone may create an account and organization), `first-account-only` (only while no account exists — after `hekatekey init` this means invitation only), `invite-only` (accounts are created only by accepting an invitation). An identity provider on the internet should not let strangers create organizations; opt into `open` deliberately. |
 | `mailer` | string | `"log"` | global | `log` writes each email to the log (recipient redacted at `info`, full body only at `debug`); `none` drops them. Neither delivers. With an `[smtp]` section in `hekatekey.toml`, email goes through that relay and this setting is not used; without one, the server warns at start. A host can also plug in a provider through the library (`HekatekeyState::with_mailer`). |
 | `secureCookies` | bool | `false` | global | Add `Secure` to the session cookie. Turn on whenever the server is reached over HTTPS. |
@@ -229,7 +229,9 @@ A session that runs out tells no client: that is no logout. Signing out of it, o
 signing in again in its place, still reaches the clients it signed the user in to.
 
 A session that enters another organization counts that organization's lifetime
-from when the person signed in: once it is over, they sign in again.
+from when the person signed in: once it is over, they sign in again. A sign-in
+through an identity provider counts from here, however long ago the person signed
+in there.
 
 Over the Admin API a value equal to the deployment's is not stored as the
 organization's own (a representation read and written back would otherwise fix
@@ -413,6 +415,30 @@ there, with a warning in the log for each realm:
 - `internationalizationEnabled: false` alone is not carried over: a realm that
   was read and written back had it without anyone asking for it.
 
+### When a sign-in is asked for once more
+
+Some events end what the account's sign-ins proved: a changed password, a
+second factor added or removed, a passkey removed, new backup codes, signing
+out of the other devices. The browser it was done in stays signed in, and its
+applications go on. Before that session can lead to another one, its user signs
+in once more: to switch to or create an organization, accept an invitation, or
+approve a device or a decoupled request (CIBA).
+
+- On the hosted pages the sign-in page appears, and what was asked for is there
+  after it. A change made in the middle of a sign-in does not interrupt it.
+- The JSON routes answer 403 with `"code": "sign_in_again"`, always the same.
+  The request is accepted after a new sign-in; an invitation stays open. A
+  session older than the other organization allows gets the same answer, and one
+  that is not recent enough to change passkeys.
+
+### Upgrading: sign-ins in progress
+
+Stop every instance of the earlier version before migration `0028_sign_ins`:
+beside the new one, it writes sessions and second factor challenges without
+what a sign-in now has to prove. The migration forgets the challenges that wait
+for a code and the reset links that are open, so whoever is at one of these
+starts again. Sessions go on.
+
 ### Passkeys (WebAuthn)
 
 | Field | Type | Default | Scope | Meaning |
@@ -449,7 +475,7 @@ there, with a warning in the log for each realm:
 | `tokens.responseSigningAlgorithm` | string | `"ML-DSA-65"` | global, **organization** (`responseSigningAlgorithm`) | Same values: the algorithm of ID tokens, JARM responses, back-channel logout tokens and JWT introspection responses for a client that registered none, and what a newly registered client gets as `id_token_signed_response_alg`. On an organization, omitting it follows the organization's `signingAlgorithm` when set, otherwise the global value. A client whose library cannot verify ML-DSA registers `ES256`, `PS256` or `RS256` (OpenID Connect Registration and RFC 9701 name RS256 as the default; Hekatekey deliberately does not). FAPI 2.0 clients always get PS256 or ES256. |
 | `tokens.keyRetireGraceSeconds` | integer 0–86400 | `90` | global | How much longer than the access-token lifetime a rotated-out key stays in the JWKS. A safe floor (lifetime + key cache + clock leeway) always applies. A rotation publishes the new key before it signs: see [Rotating signing keys](#rotating-signing-keys). |
 | `tokens.clockLeewaySeconds` | integer 0–300 | `30` | global | Clock-skew tolerance on `exp`/`nbf`/`iat`. |
-| `tokens.keyAdminOrg` | UUID or `null` | `null` | global | Owners of this organization may list and rotate signing keys, the SAML ones included, besides platform operators. |
+| `tokens.keyAdminOrg` | UUID or `null` | `null` | global | Owners of this organization may list and rotate signing keys, the SAML ones included, besides platform operators; neither through an identity provider's sign-in. |
 | `tokens.resources` | — | — | — | Removed: resources live in the resource registry (see [Resources](#resources-rfc-8707)). A stored list is moved into the registry as global entries when the server migrates its schema; a settings document naming it is refused. |
 
 ### Rotating signing keys
@@ -573,6 +599,120 @@ What the provider may do beyond that is off until turned on:
 | `allowIdpInitiated` | Accept a response to no request of this server, as from an application portal. Without it, a response is accepted only in the browser that started the sign-in. |
 | `groupMappings` | Pairs of `value`, a group the provider names, and `groupId`, a group here. Each sign-in puts the user in the mapped groups that are asserted and takes them out of the others. No other group is touched or made, and a group with a role that administers the realm cannot be mapped. |
 
+### Identity providers
+
+An owner or administrator of an organization adds OpenID Connect and OAuth 2.0
+providers at `/organizations/current/identity-providers`, or through the
+Keycloak Admin API (`/admin/realms/{realm}/identity-provider/instances`).
+`providerPreset` says which, and fills in the endpoints and scopes:
+
+| `providerPreset` | Keycloak's `providerId` | An email counts as verified when |
+|---|---|---|
+| `google`, `linkedin`, `apple`, `generic_oidc` | `google`, `linkedin-openid-connect`, none, `oidc` | the ID token has `email_verified` |
+| `microsoft` | `microsoft` | the ID token has `xms_edov`, an optional claim to add to the application there |
+| `github` | `github` | the account's list of emails marks it verified, on github.com |
+| `gitlab` | `gitlab` | the account has a `confirmed_at`, on gitlab.com |
+| `bitbucket` | `bitbucket` | the account's list of emails marks it confirmed |
+| `x` | `twitter` | X sends it (`confirmed_email`) |
+| `paypal` | `paypal` | the profile has `email_verified` |
+| `facebook` | `facebook` | never |
+| `openshift`, `stack_overflow` | `openshift-v4`, `stackoverflow` | they send no email |
+| `generic_oauth2` | `oauth2` | the profile has `email_verified`, unless `claims.email` names another claim |
+
+A GitHub Enterprise Server or a GitLab of one's own may not confirm emails at
+all, so theirs count as verified only with the setting `confirmsEmails`.
+
+A Microsoft user is known by the `tid` and `oid` of the ID token, the same for
+every application, and is refused without them. A link that an earlier version
+made by `sub` is rewritten the next time its user signs in, or removed when the
+user has one by the new name, with an audit event (`broker_identity_renamed`)
+either way. Work and school and
+personal accounts follow the same rules; a personal account has not been tried
+with the real service.
+
+Only a verified email links to an account that exists, and only with
+`linkByVerifiedEmail`. Someone who comes without an email from Facebook, X,
+OpenShift or Stack Overflow gets an account of this organization alone, known
+by the user name there, or by `{alias}.{id}` when that is taken.
+
+X here is OAuth 2.0: the consumer key and secret that Keycloak's `twitter` used
+do not work, and the application needs an OAuth 2.0 client id and secret. Its
+address of return, as for all of them, is `/auth/broker/{org}/{alias}/callback`
+or `/realms/{realm}/broker/{alias}/endpoint`, whichever the sign-in started at.
+
+`settings` has the rest. A setting that means nothing to the provider is
+refused, and so is a name this server does not know. In the Admin API only
+who administers the whole realm adds a provider, changes who answers for its
+users, asks it for more (`defaultScope`, `offlineAccess`) or gives its tokens
+to more; `manage-identity-providers` alone does the rest. That API refuses an
+unknown `config` name that sounds like a restriction (a domain, a tenant, a
+filter) and names the others in the `Hekatekey-Without-Effect` header.
+
+| Setting | Meaning |
+|---|---|
+| `clientAuth` | How this server authenticates at the token endpoint: `client_secret_post` (the default; `client_secret_basic` for X), `client_secret_basic`, `client_secret_basic_unencoded` or `client_secret_jwt`. `private_key_jwt` is refused: it needs a key of the organization's own, which there is not yet. |
+| `clientAssertionAlg`, `clientAssertionAudience` | For `client_secret_jwt` only: the algorithm (`HS256` by default) and the `aud` (the token endpoint by default). |
+| `teamId`, `keyId` | Apple. With them `clientSecret` is the key's `.p8` file, and each request carries a secret signed with it that lasts a minute. Without them it is the JWT itself, which somebody has to renew. |
+| `tenantId` | Microsoft: a directory's id or domain, `common` (the default), `organizations` or `consumers`. A token's issuer must be the directory it says it is from, and that directory one the tenant allows. |
+| `hostedDomain` | Google: Workspace domains, comma-separated, or `*` for any. Everybody else is refused. |
+| `offlineAccess` | Google: ask for a refresh token. |
+| `claims` | `generic_oauth2`: the claim, or path (`profile.email`), with the `subject`, `username`, `name`, `givenName`, `familyName` and `email`. |
+| `claimFilter` | `{"name", "value"}`: only users who have the claim, with a value that the regular expression matches whole. |
+| `baseUrl`, `apiUrl` | The address of a GitHub Enterprise Server, a GitLab or an OpenShift; `apiUrl` is GitHub's, `{baseUrl}/api/v3` unless given. |
+| `confirmsEmails` | GitHub Enterprise Server and a GitLab of one's own: the installation confirms the emails of its accounts. |
+| `sandbox` | PayPal. |
+| `requestKey` | Stack Overflow, which requires it. |
+| `profileFields` | Facebook: more fields to ask for. |
+| `storeTokens` | Keep the tokens the provider issues, sealed under the root key. |
+| `grantReadToken` | Give the users this provider creates the role that reads them. |
+| `tokenReaders` | The `clientId`s of the applications that may read them; none by default. A name stays here when its client is deleted, and a client made with it later is a reader too: take it out. |
+| `shareRefreshToken` | Give those applications the refresh token too. |
+| `defaultProvider` | A sign-in goes straight to this provider, at most one of the organization's. Whoever comes back without having signed in gets the page, and so does a request with an empty `kc_idp_hint`. |
+| `hideOnLogin` | Leave it out of the sign-in page. `kc_idp_hint` still names it. |
+
+The client secret must be entered again when the kind of provider, the token
+endpoint, the client id or the way of authenticating changes.
+
+When the server that says who the users are changes, their links are removed,
+and do not come back with the old configuration: each user is linked, or
+created, as at a first sign-in. The audit event of the change
+(`identity_provider_updated`) says how many went, in `linksDropped`. A slash at
+the end of the issuer makes no other server: with `discover` the issuer stays
+as the provider's document writes it, and without it as given, which must be
+the one in its tokens. A sign-in under way during a change may be told to start
+again.
+
+With `storeTokens`, an application reads what the provider issued for its user at
+`GET /realms/{realm}/broker/{alias}/token`, with an access token that has the
+role `read-token` of the client `broker`, issued to one of the `tokenReaders`.
+The refresh token is left out unless `shareRefreshToken` is on, and each read is
+in the audit log. An access token about to end is refreshed first, once however
+many ask; when that fails, the next try is ten seconds later. Turning the setting off deletes them, and so does a new token
+endpoint or client id.
+
+When the user cancels at the provider or it fails, the browser returns to the
+sign-in page with a message. Signing out here does not sign out there.
+
+#### New and recent sign-ins
+
+`auth_time` of a user who came in through one of these providers is the one in
+the provider's ID token, or the time of the sign-in here when it does not say.
+
+When the application asks for a new sign-in (`prompt=login`, `max_age=0`, an
+action of the user's such as a new password) or a recent one (`max_age`), the
+provider must say when it was. The answer is refused when `auth_time` is
+missing, or earlier than what was asked: than the moment the user was sent to
+the provider for a new sign-in, or than `max_age` ago. One minute of difference
+between the clocks is accepted.
+
+| `providerPreset` | A new or recent sign-in |
+|---|---|
+| `generic_oidc` | Asked with `prompt=login` and `max_age=0`, or with the application's `max_age`. A provider that is sent a `max_age` must return `auth_time` (OpenID Connect Core, section 2). |
+| `microsoft` | Asked the same way. Add `auth_time` to the ID token in the app registration, where it is an [optional claim](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference). |
+| `google` | Asked for `auth_time` with the `claims` parameter. Google returns it only to an app that is in production and verified, with [session age claims](https://developers.google.com/identity/siwg/security-bundle) turned on. Nothing asks Google for a new sign-in: with a Google session already open, `prompt=login` is refused, and `max_age` is accepted while that session is recent enough. |
+| `apple` | Accepted when the ID token has a recent enough `auth_time`. Apple documents neither that claim nor a way to ask for a new sign-in. |
+| `linkedin`, `github`, `gitlab`, `bitbucket`, `x`, `paypal`, `facebook`, `openshift`, `stack_overflow`, `generic_oauth2` | Not available: LinkedIn's ID token does not say when the user signed in, and the others are OAuth 2.0, which has no way to. The user is not sent there and gets an error; as `defaultProvider` it is passed over and the sign-in page opens. |
+
 ### DPoP (sender-constrained tokens)
 
 | Field | Type | Default | Scope | Meaning |
@@ -619,9 +759,13 @@ true` (RFC 8705 §3.4) to have every access token bound to its certificate
 | `tokenExchange.maxDelegationDepth` | integer 1–10 | `3` | global | Longest chain of actors (`act` nesting) a token may carry: user → agent → sub-agent → … |
 | `tokenExchange.acceptRefreshTokens` | bool | `false` | global | Accept refresh tokens as `subject_token`. |
 
-Who an agent may act for is set per agent (`mayActFor`: `none`, `sponsor`
-or `members`) by its organization's owners and admins, and a subject
-token's `may_act` claim, when present, must also name the agent.
+Who an agent may act for is set per agent when it is registered
+(`mayActFor`: `none`, `sponsor` or `members`), and a subject token's
+`may_act` claim, when present, must also name the agent. Owners and admins
+register agents with any scope of the catalog, for any sponsor. Other members,
+except viewers, register agents that they sponsor themselves, with the scopes
+of their own role (`roleScopes`) and without `members`. An agent introspects
+only the tokens issued to it or that name it as audience.
 
 ### Device authorization, CIBA and rich authorization requests
 
@@ -742,7 +886,21 @@ a session ended through any instance is noticed within two seconds.
 | Field | Type | Default | Scope | Meaning |
 |---|---|---|---|---|
 | `scopeCatalog` | list of scope names | `[]` | global | The scopes API keys may be minted with, and what the metadata document lists as `scopes_supported`. Empty: no key can carry any scope. |
-| `roleScopes` | map role → list of scope names | `{}` | global | Scopes a signed-in member holds by role (`owner`, `admin`, `member`, `viewer`); every name must be in `scopeCatalog`. A role without an entry holds none. Changing it applies to every session and live access token on its next request. |
+| `roleScopes` | map role → list of scope names | `{}` | global | Scopes a signed-in member holds by role (`owner`, `admin`, `member`, `viewer`); every name must be in `scopeCatalog`. A role without an entry holds none. It limits every token issued for a member, those of applications included (see below). Changing it applies to every session on its next request and to every token at its next issue or refresh; this server's own API and introspection apply it to live tokens at once. |
+
+An application gets a member's token with a scope of the catalog only while
+the member's role holds it, whatever the grant. With the authorization code,
+device, CIBA and password grants a scope the member lacks is left out, not
+refused, as in Keycloak: the consent and approval pages do not offer it, and
+the `scope` of the token response names what was issued. The grant keeps what
+the member approved, and each refresh applies the role the member has by then.
+The JWT bearer and token exchange grants issue what the member holds when no
+`scope` is asked for, and refuse one the member lacks with `invalid_scope`.
+Introspection answers with the scopes a token has now, in the signed answer
+too.
+The OpenID scopes (`openid`, `profile`, `email`, `address`, `phone`,
+`offline_access`, `organizations`) need no entry, and neither do the scopes of
+API keys and `client_credentials` clients, which are their own.
 
 A scope name is 1–64 characters of `a-z`, `0-9`, `:`, `.`, `_`, `-`.
 Hekatekey attaches no meaning to scopes: it validates them, checks them
@@ -794,7 +952,7 @@ Organization document fields for clients:
 | `registrationPolicy` | string | Overrides `clients.registration.policy` for registrations into this organization. |
 | `metadataDocumentAllowedDomains`, `metadataDocumentDeniedDomains` | lists | Replace the global lists when this organization is involved. |
 | `authorizationDetailsTypes` | list | RFC 9396 types this organization accepts besides the global ones (same shape as `authorizationDetails.types`). |
-| `jwtBearerIssuers` | list | Issuers whose JWT authorization grants (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, RFC 7523) this organization's clients may exchange for a member's access token. Each entry: `issuer` (the exact `iss`), exactly one of `jwks` (a JWK Set) and `jwksUri` (https), `algorithms` (default: every asymmetric one), `linkByEmail` (default `true`: an unknown `sub` is linked to the active member with the assertion's `email` when `email_verified` is `true`; a platform operator is never linked nor signed in, and a locked account gets no token), `allowedClients` (default: any client of the organization registered for the grant), `idJag` (default `true`: accept Identity Assertion JWT Authorization Grants, `typ: oauth-id-jag+jwt`, which must name the presenting client). |
+| `jwtBearerIssuers` | list | Issuers whose JWT authorization grants (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, RFC 7523) this organization's clients may exchange for a member's access token. Each entry: `issuer` (the exact `iss`), exactly one of `jwks` (a JWK Set) and `jwksUri` (https), `algorithms` (default: every asymmetric one), `linkByEmail` (default `true`: an unknown `sub` is linked to the active member with the assertion's `email` when `email_verified` is `true`; a platform operator is never linked nor signed in, and a locked account gets no token), `allowedClients` (default: any client of the organization registered for the grant), `idJag` (default `true`: accept Identity Assertion JWT Authorization Grants, `typ: oauth-id-jag+jwt`, which must name the presenting client). The assertion's own `scope`, when it has one, is the most its token gets: a request for more is `invalid_scope`. |
 
 Clients also register, for the grants above: `grant_types` with
 `urn:ietf:params:oauth:grant-type:device_code` (a device client needs no

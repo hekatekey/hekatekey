@@ -46,6 +46,7 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::credential_store::NEXT_PASSWORD;
 use crate::directory_store;
 use crate::keycloak_service_account_store;
 use crate::keycloak_store;
@@ -55,6 +56,7 @@ use crate::owners;
 use crate::password_reset_store::end_links_to_other_addresses;
 use crate::required_action_store::{demand, write_realm_actions};
 use crate::saml_store::{insert_service_provider, replace_service_provider, set_realm_key};
+use crate::session_store::NEXT_EVENT;
 
 /// Hekatekey's membership roles, realm roles of every realm already.
 const MEMBERSHIP_ROLES: [&str; 4] = ["owner", "admin", "member", "viewer"];
@@ -168,7 +170,7 @@ pub async fn import(
         write_saml_key(&mut tx, org_id, key, run, &mut summary).await?;
     }
     member_names::lock_org(&mut tx, org_id).await?;
-    let had = owners::usable_owners(&mut tx, org_id).await?;
+    let (could_act, could_not) = owners::active_owners(&mut tx, org_id).await?;
     // Every realm's own admin roles, for the mappings that name them.
     let admin_roles =
         keycloak_service_account_store::seed_realm_management(&mut tx, org_id).await?;
@@ -246,33 +248,49 @@ pub async fn import(
         }
     }
 
-    let mut left = owners::usable_owners(&mut tx, org_id).await?;
+    let (mut left, _) = owners::active_owners(&mut tx, org_id).await?;
+    // Nobody who can act is made an owner, so those there were stay, also
+    // when none of them can.
+    let had = match could_act.is_empty() {
+        true => &could_not,
+        false => &could_act,
+    };
     if left.is_empty() && !had.is_empty() {
-        sqlx::query(
+        let restored = sqlx::query(
             "UPDATE hekatekey_memberships SET role = 'owner' \
-             WHERE org_id = $1 AND user_id = ANY($2)",
+             WHERE org_id = $1 AND user_id = ANY($2) AND role <> 'owner'",
         )
         .bind(org_id)
-        .bind(&had)
+        .bind(had)
         .execute(&mut *tx)
         .await
-        .map_err(db_err)?;
-        left = owners::usable_owners(&mut tx, org_id).await?;
-        if left.is_empty() {
+        .map_err(db_err)?
+        .rows_affected();
+        (left, _) = owners::active_owners(&mut tx, org_id).await?;
+        if left.is_empty() && !could_act.is_empty() {
             return Err(Error::bad_request(
                 "the import would leave the organization without an owner who can act: the realm \
                  disables the ones it has",
             ));
         }
+        if restored > 0 {
+            finding(
+                &mut summary,
+                Severity::Changed,
+                "organization".to_string(),
+                "no role of the realm makes an owner, so the organization's owners stay owners"
+                    .to_string(),
+            );
+        }
+    }
+    if left.is_empty() && !had.is_empty() {
         finding(
             &mut summary,
-            Severity::Changed,
+            Severity::Info,
             "organization".to_string(),
-            "no role of the realm makes an owner, so the organization's owners stay owners"
-                .to_string(),
+            "the organization's owners are suspended or disabled: none of them can act".to_string(),
         );
-    }
-    if left.is_empty() {
+    } else if left.is_empty() {
         finding(
             &mut summary,
             Severity::Info,
@@ -707,7 +725,7 @@ async fn write_user(
     .await
     .map_err(db_err)?;
     let by_email: Option<Uuid> = sqlx::query_scalar(
-        "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1) FOR UPDATE",
+        "SELECT user_id FROM hekatekey_users WHERE lower(email) = lower($1) FOR NO KEY UPDATE",
     )
     .bind(&user.email)
     .fetch_optional(&mut **tx)
@@ -814,13 +832,14 @@ async fn write_user(
     let created = owned && known_member.is_none();
     let mut new_fingerprint = last_hash.clone();
     if owned {
-        sqlx::query(
+        sqlx::query(&format!(
             "UPDATE hekatekey_users SET email = coalesce($2, email), display_name = $3, \
                  email_verified = CASE WHEN $2 IS NULL THEN email_verified ELSE $5 END, \
                  updated_at = now(), \
-                 disabled_at = CASE WHEN $4 THEN NULL ELSE coalesce(disabled_at, now()) END \
-             WHERE user_id = $1",
-        )
+                 disabled_at = CASE WHEN $4 THEN NULL ELSE coalesce(disabled_at, now()) END, \
+                 sign_ins_since = CASE WHEN $4 THEN sign_ins_since ELSE {NEXT_EVENT} END \
+             WHERE user_id = $1"
+        ))
         .bind(user_id)
         .bind(account_email)
         .bind(&user.display_name)
@@ -845,12 +864,12 @@ async fn write_user(
             };
             if replace {
                 // The same one again is not a password set today.
-                sqlx::query(
+                sqlx::query(&format!(
                     "INSERT INTO hekatekey_credentials (user_id, password_hash) VALUES ($1, $2) \
                      ON CONFLICT (user_id) DO UPDATE SET password_hash = EXCLUDED.password_hash, \
-                         updated_at = clock_timestamp() \
-                     WHERE hekatekey_credentials.password_hash <> EXCLUDED.password_hash",
-                )
+                         updated_at = {NEXT_PASSWORD} \
+                     WHERE hekatekey_credentials.password_hash <> EXCLUDED.password_hash"
+                ))
                 .bind(user_id)
                 .bind(hash)
                 .execute(&mut **tx)

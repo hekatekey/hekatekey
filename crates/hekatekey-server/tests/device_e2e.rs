@@ -216,6 +216,51 @@ async fn a_device_is_approved_on_another_screen_and_polls_for_its_tokens() {
 }
 
 // req: rfc8628-3.5-c, rfc8628-3.5-d, rfc8628-3.5-e, rfc8628-6.1-b
+/// A session that proves no more goes on, but approves nothing: its user signs
+/// in again, on the way in and after the question was asked.
+#[tokio::test]
+async fn a_session_that_proves_no_more_signs_in_again_to_approve() {
+    let Some((pool, db)) = isolated_pool("device_again").await else {
+        return;
+    };
+    let app = spawn(&pool, settings(false)).await;
+    let user = signup(&app, "ada@example.com", "Acme").await;
+    let client_id = device_client(&app, &user, json!({})).await;
+    let ended = async || {
+        let sessions = &app.state.storage().sessions;
+        let user = user.user_id.parse().unwrap();
+        sessions.end_sign_ins(user, None).await.unwrap();
+    };
+    let browser = Browser::new(&app);
+    let approved = async |consent: &testing::oidc::Page, device: &Value| {
+        let done = browser.approve(consent).await.page();
+        let outcome = done.attr("#result", "data-outcome");
+        assert_eq!(outcome.as_deref(), Some("approved"), "{}", done.body);
+        let code = device["device_code"].as_str().unwrap();
+        assert_eq!(poll(&app, &client_id, code).await.0, 200);
+    };
+    let (_, device) = start(&app, &client_id, &[]).await;
+    let code = device["user_code"].as_str().unwrap();
+    approved(&to_consent(&app, &browser, &user, code).await, &device).await;
+
+    ended().await;
+    let (_, device) = start(&app, &client_id, &[]).await;
+    let code = device["user_code"].as_str().unwrap();
+    // `to_consent` finds the sign-in page.
+    approved(&to_consent(&app, &browser, &user, code).await, &device).await;
+
+    let (_, device) = start(&app, &client_id, &[]).await;
+    let page = browser.open(&format!("{}/device", app.base)).await.page();
+    let code = [("user_code", device["user_code"].as_str().unwrap())];
+    let consent = browser.submit(&page, &code, None).await.page();
+    ended().await;
+    let login = browser.approve(&consent).await.page();
+    assert!(login.has("input[name=password]"), "{}", login.body);
+    let consent = browser.login(&login, &user.email, PASSWORD).await.page();
+    approved(&consent, &device).await;
+    db.cleanup().await;
+}
+
 #[tokio::test]
 async fn polling_too_fast_declining_and_expiry() {
     let Some((pool, db)) = isolated_pool("device_errors").await else {
@@ -639,5 +684,55 @@ async fn a_device_asks_for_authorization_details_and_its_tokens_carry_them() {
         (status, body["error"].as_str()),
         (400, Some("invalid_authorization_details"))
     );
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_devices_api_scopes_are_those_the_approvers_role_holds() {
+    let Some((pool, db)) = isolated_pool("device_role_scopes").await else {
+        return;
+    };
+    let patch = json!({ "roleScopes": { "owner": [], "admin": ["reports:read"] } });
+    let app = spawn(&pool, patch).await;
+    let user = signup(&app, "ada@example.com", "Acme").await;
+    let client_id = device_client(&app, &user, json!({})).await;
+    let form = [("scope", "openid reports:read")];
+    let started = post_form(
+        &app,
+        "/oauth/device_authorization",
+        &[("client_id", client_id.as_str()), form[0]],
+        None,
+    )
+    .await
+    .2;
+    let browser = Browser::new(&app);
+    let code = started["user_code"].as_str().unwrap();
+    let consent = to_consent(&app, &browser, &user, code).await;
+    assert!(!consent.body.contains("reports:read"), "{}", consent.body);
+    browser.approve(&consent).await.page();
+    let device_code = started["device_code"].as_str().unwrap();
+    let (status, tokens) = poll(&app, &client_id, device_code).await;
+    assert_eq!(status, 200, "{tokens}");
+    assert_eq!(tokens["scope"], "openid");
+    let (_, access) = decode_jwt(tokens["access_token"].as_str().unwrap());
+    assert_eq!(access["scope"], "openid");
+    // It was never approved, so a role that holds it does not add it.
+    sqlx::query("UPDATE hekatekey_memberships SET role = 'admin'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let renewed = post_form(
+        &app,
+        "/oauth/token",
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
+            ("client_id", &client_id),
+        ],
+        None,
+    )
+    .await
+    .2;
+    assert_eq!(renewed["scope"], "openid", "{renewed}");
     db.cleanup().await;
 }

@@ -56,15 +56,18 @@ impl PgCredentialStore {
     }
 }
 
+/// When a password that replaces another one is set: now, but later than that
+/// one, whatever the clock says.
+pub(crate) const NEXT_PASSWORD: &str = "GREATEST(clock_timestamp(), \
+     hekatekey_credentials.updated_at + interval '1 microsecond')";
+
 /// Lock the account for a change of its password: when that was set.
 async fn lock_password(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: Uuid,
 ) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
-    sqlx::query("SELECT 1 FROM hekatekey_users WHERE user_id = $1 FOR NO KEY UPDATE")
-        .bind(user_id)
-        .execute(&mut **tx)
-        .await?;
+    let account = crate::session_store::SignInsOf::Account(user_id);
+    account.lock(tx).await?;
     sqlx::query_scalar("SELECT updated_at FROM hekatekey_credentials WHERE user_id = $1 FOR UPDATE")
         .bind(user_id)
         .fetch_optional(&mut **tx)
@@ -99,12 +102,12 @@ pub(crate) async fn replace_password(
     .bind(i64::try_from(keep).unwrap_or(i64::MAX))
     .execute(&mut **tx)
     .await?;
-    sqlx::query(
+    sqlx::query(&format!(
         "INSERT INTO hekatekey_credentials (user_id, password_hash) \
          VALUES ($1, $2) \
          ON CONFLICT (user_id) DO UPDATE \
-            SET password_hash = EXCLUDED.password_hash, updated_at = clock_timestamp()",
-    )
+            SET password_hash = EXCLUDED.password_hash, updated_at = {NEXT_PASSWORD}"
+    ))
     .bind(user_id)
     .bind(password_hash)
     .execute(&mut **tx)
@@ -181,7 +184,7 @@ impl CredentialStore for PgCredentialStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
-            crate::session_store::end_sign_ins(&mut tx, user_id, None)
+            crate::session_store::end_sign_ins(&mut tx, user_id)
                 .await
                 .map_err(db_err)?;
         }

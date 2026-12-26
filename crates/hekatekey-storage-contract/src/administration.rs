@@ -1,13 +1,11 @@
 //! See the crate documentation.
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use chrono::{DateTime, Duration, DurationRound, TimeZone, Utc};
 use hekatekey_identity::admin::{session_ref, AccessState, MemberQuery};
 use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::org_store::{Organization, OrganizationStore, User};
 use hekatekey_identity::role::{MemberStatus, Role};
-use hekatekey_identity::session::{
-    NewSession, OwnEvent, PasswordSeen, Proof, Session, SessionLimits,
-};
+use hekatekey_identity::session::{NewSession, PasswordSeen, Proof, Session, SessionLimits};
 use uuid::Uuid;
 
 use crate::{last_owner, Stores};
@@ -246,14 +244,14 @@ pub async fn sign_ins_in_progress_end_where_the_event_was(stores: &Stores) {
             }
             "ended everywhere" => {
                 let before = state(user, here).await.account_sign_ins_since;
-                let ended = stores.sessions.end_sign_ins(user, None, None).await;
+                let ended = stores.sessions.end_sign_ins(user, None).await;
                 let ended = ended.unwrap();
                 assert_eq!(ended.before, before);
                 let now = state(user, here).await.account_sign_ins_since;
                 assert_eq!(now, Some(ended.at));
             }
             "ended here" => {
-                let ended = stores.sessions.end_sign_ins(user, Some(here), None).await;
+                let ended = stores.sessions.end_sign_ins(user, Some(here)).await;
                 assert_eq!(
                     state(user, here).await.sign_ins_since,
                     Some(ended.unwrap().at)
@@ -280,13 +278,9 @@ pub async fn sign_ins_in_progress_end_where_the_event_was(stores: &Stores) {
                 admin.set_organization_suspended(here, true).await.unwrap();
                 admin.set_organization_suspended(here, false).await.unwrap();
             }
-            "second factor removed" => stores.mfa.disable_totp(user, None).await.unwrap(),
+            "second factor removed" => stores.mfa.disable_totp(user).await.unwrap(),
             "backup codes replaced" => {
-                stores
-                    .mfa
-                    .generate_backup_codes(user, 1, None)
-                    .await
-                    .unwrap();
+                stores.mfa.generate_backup_codes(user, 1).await.unwrap();
             }
             "password removed" => {
                 stores.credentials.delete_password_hash(user).await.unwrap();
@@ -335,14 +329,10 @@ pub async fn sign_ins_in_progress_end_where_the_event_was(stores: &Stores) {
     assert!(has_ended(&state, state.account_sign_ins_since.unwrap()));
     // Who is not known has nothing to end.
     let nobody = Uuid::now_v7();
+    stores.sessions.end_sign_ins(nobody, None).await.unwrap();
     stores
         .sessions
-        .end_sign_ins(nobody, None, None)
-        .await
-        .unwrap();
-    stores
-        .sessions
-        .end_sign_ins(nobody, Some(here), None)
+        .end_sign_ins(nobody, Some(here))
         .await
         .unwrap();
 }
@@ -443,49 +433,29 @@ pub async fn no_session_starts_from_a_sign_in_that_ended(stores: &Stores) {
     }
 }
 
-/// The session from which its user ends the other sign-ins still proves who
-/// they are, and no other session does.
-pub async fn the_session_its_user_acts_in_goes_on_proving_who_they_are(stores: &Stores) {
-    let (org, [_, _, member, _]) = seeded_org(&stores.orgs, "Kept").await;
+/// The session from which its user ends their sign-ins goes on, but proves no
+/// more than the others who they are: signing in again does.
+pub async fn the_session_its_user_acts_in_stays_open_and_proves_no_more(stores: &Stores) {
+    let (org, [_, _, member, _]) = seeded_org(&stores.orgs, "Acting").await;
     let (user, org) = (member.user_id, org.org_id);
-    let read = async |session: &Session| {
-        let session = stores.sessions.get_session(session.session_id).await;
-        Proof::by_session(&session.unwrap())
-    };
     for only in [None, Some(org)] {
         let signed_in = proof_now(stores, user).await;
-        let own = start(stores, user, org, signed_in).await.unwrap();
-        let other = start(stores, user, org, signed_in).await.unwrap();
-        // Twice: it is kept each time.
-        for _ in 0..2 {
-            let kept = Some(own.session_id);
-            let ended = stores.sessions.end_sign_ins(user, only, kept).await;
-            ended.unwrap();
-            assert!(start(stores, user, org, read(&own).await).await.is_some());
-            assert!(start(stores, user, org, read(&other).await).await.is_none());
-            assert!(start(stores, user, org, signed_in).await.is_none());
+        let session = start(stores, user, org, signed_in).await.unwrap();
+        let ended = stores.sessions.end_sign_ins(user, only).await;
+        ended.unwrap();
+        assert!(is_open(stores, &session).await);
+        let read = stores.sessions.get_session(session.session_id).await;
+        for proof in [Proof::by_session(&read.unwrap()), signed_in] {
+            assert!(start(stores, user, org, proof).await.is_none());
         }
-        assert!(is_open(stores, &other).await, "that is another step");
-        // One that proved no more does not again by being kept.
-        let kept = Some(other.session_id);
-        let ended = stores.sessions.end_sign_ins(user, only, kept).await;
-        ended.unwrap();
-        assert!(start(stores, user, org, read(&other).await).await.is_none());
-        // Nor one that is over.
-        let last = start(stores, user, org, proof_now(stores, user).await).await;
-        let last = last.unwrap();
-        let revoked = stores.sessions.revoke_session(last.session_id).await;
-        revoked.unwrap();
-        let kept = Some(last.session_id);
-        let ended = stores.sessions.end_sign_ins(user, only, kept).await;
-        ended.unwrap();
-        assert!(start(stores, user, org, read(&last).await).await.is_none());
+        let again = proof_now(stores, user).await;
+        assert!(start(stores, user, org, again).await.is_some());
     }
 }
 
-/// What its user does from a sign-in, or a session, does not make it count
-/// again where an organization had ended it, nor after an event that was
-/// first.
+/// What its user does from a sign-in does not make it count again where an
+/// organization had ended it, or ends it since, nor after an event of the
+/// account that was first or comes later.
 pub async fn an_event_of_its_own_hides_no_other(stores: &Stores) {
     let (orgs, admin) = (&stores.orgs, &stores.admin);
     let (here, [_, _, member, _]) = seeded_org(orgs, "Here").await;
@@ -495,41 +465,30 @@ pub async fn an_event_of_its_own_hides_no_other(stores: &Stores) {
     joined.await.unwrap();
 
     let signing_in = proof_now(stores, user).await;
-    let session = start(stores, user, here, signing_in).await.unwrap();
     let signed_out = admin.revoke_sessions_for_user_in_org(there, user).await;
     signed_out.unwrap();
     // A session of here, started since, goes no further than the sign-in.
     let later = start(stores, user, here, signing_in).await.unwrap();
     let later = Proof::by_session(&later);
     assert!(start(stores, user, there, later).await.is_none());
-    let kept = Some(session.session_id);
-    for only in [None, Some(here)] {
-        let ended = stores
-            .sessions
-            .end_sign_ins(user, only, kept)
-            .await
-            .unwrap();
-        let session = stores.sessions.get_session(session.session_id).await;
-        let by_session = Proof::by_session(&session.unwrap());
-        assert!(start(stores, user, here, by_session).await.is_some());
-        assert!(start(stores, user, there, by_session).await.is_none());
-        if only.is_none() {
-            let own_event = Some(OwnEvent {
-                at: ended.at,
-                org_id: None,
-            });
-            let goes_on = Proof {
-                own_event,
-                ..signing_in
-            };
-            assert!(signing_in.outlives(ended.before));
-            assert!(start(stores, user, here, goes_on).await.is_some());
-            assert!(start(stores, user, there, goes_on).await.is_none());
-        }
-    }
+
+    let ended = stores.sessions.end_sign_ins(user, None).await.unwrap();
+    assert!(signing_in.outlives(ended.before));
+    let goes_on = Proof {
+        own_event: Some(ended.at),
+        ..signing_in
+    };
+    let session = start(stores, user, here, goes_on).await.unwrap();
+    assert!(start(stores, user, there, goes_on).await.is_none());
+    // The exception is the sign-in's, and not of the session it ends in.
+    let by_session = Proof::by_session(&session);
+    assert!(start(stores, user, here, by_session).await.is_none());
+    let signed_out = admin.revoke_sessions_for_user_in_org(here, user).await;
+    signed_out.unwrap();
+    assert!(start(stores, user, here, goes_on).await.is_none());
 
     // Two at once: the second is told of the first.
-    let end = || stores.sessions.end_sign_ins(user, None, None);
+    let end = || stores.sessions.end_sign_ins(user, None);
     let (one, other) = tokio::join!(end(), end());
     let (one, other) = (one.unwrap(), other.unwrap());
     let (first, second) = if one.at < other.at {
@@ -538,6 +497,11 @@ pub async fn an_event_of_its_own_hides_no_other(stores: &Stores) {
         (other, one)
     };
     assert_eq!(second.before, Some(first.at));
+    let goes_on = Proof {
+        own_event: Some(first.at),
+        ..signing_in
+    };
+    assert!(!goes_on.outlives(Some(second.at)));
 }
 
 /// Every event is after the last one, and what begins after it goes on, also
@@ -563,7 +527,7 @@ pub async fn events_are_in_order_whatever_the_clock_says(
         let (org, [_, _, member, _]) = seeded_org(orgs, event).await;
         let (user, org) = (member.user_id, org.org_id);
         // There is one of each kind.
-        sessions.end_sign_ins(user, None, None).await.unwrap();
+        sessions.end_sign_ins(user, None).await.unwrap();
         admin
             .revoke_sessions_for_user_in_org(org, user)
             .await
@@ -587,10 +551,10 @@ pub async fn events_are_in_order_whatever_the_clock_says(
                 sessions.revoke_all_sessions_for_user(user).await.unwrap();
             }
             "ended everywhere" => {
-                sessions.end_sign_ins(user, None, None).await.unwrap();
+                sessions.end_sign_ins(user, None).await.unwrap();
             }
             "ended here" => {
-                sessions.end_sign_ins(user, Some(org), None).await.unwrap();
+                sessions.end_sign_ins(user, Some(org)).await.unwrap();
             }
             "signed out here" => {
                 let here = admin.revoke_sessions_for_user_in_org(org, user);
@@ -628,6 +592,46 @@ pub async fn events_are_in_order_whatever_the_clock_says(
     }
 }
 
+/// A password is later than the one it replaces, and a reset link than what
+/// ended its account's sign-ins, also where the clock is behind them. `ahead`
+/// moves both times of an account; not one of [`crate::contract_tests`] either.
+pub async fn passwords_are_in_order_whatever_the_clock_says(
+    stores: &Stores,
+    ahead: impl AsyncFn(Uuid, DateTime<Utc>),
+) {
+    let (credentials, resets) = (&stores.credentials, &stores.password_resets);
+    let (user, email) = (Uuid::now_v7(), "ahead@example.test");
+    let created = stores.orgs.upsert_user(user, Some(email), None).await;
+    created.unwrap();
+    let set = async |hash| {
+        let set = credentials.set_password_hash(user, hash, 1, None).await;
+        assert!(set.unwrap());
+        credentials.password_set_at(user).await.unwrap().unwrap()
+    };
+    set("first").await;
+    stores.credentials.delete_password_hash(user).await.unwrap();
+    set("second").await;
+    let future = Utc::now() + Duration::hours(1);
+    let future = future.duration_trunc(Duration::seconds(1)).unwrap();
+    ahead(user, future).await;
+    let link = async |token| {
+        let made = resets.create_password_reset(user, email, token, Duration::hours(1));
+        let link = made.await.unwrap();
+        assert_eq!(link.expires_at - link.created_at, Duration::hours(1));
+        link
+    };
+    let before = link("one").await;
+    assert!(before.created_at > future);
+    assert_eq!(before.password_set_at, Some(future));
+    let third = set("third").await;
+    assert!(third > future);
+    let fourth = set("fourth").await;
+    assert!(fourth > third);
+    let after = link("two").await;
+    assert!(after.created_at > fourth);
+    assert_eq!(after.password_set_at, Some(fourth));
+}
+
 /// Of signing out everywhere and starting a session from an earlier sign-in,
 /// or from an open session, whichever is first: there is no session, or one
 /// that no read takes for valid once the event is done. The same where the
@@ -651,7 +655,7 @@ pub async fn an_event_and_a_session_at_once_leave_none_open(stores: &Stores) {
                     here.await.unwrap();
                 }
                 _ => {
-                    sessions.end_sign_ins(user, None, None).await.unwrap();
+                    sessions.end_sign_ins(user, None).await.unwrap();
                     let listed = sessions.list_active_sessions_for_user(user).await;
                     for session in listed.unwrap() {
                         let revoked = sessions.revoke_session(session.session_id).await;

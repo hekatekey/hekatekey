@@ -1100,13 +1100,18 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: crate::memberships::MIGRATIONS,
     },
     Migration {
-        version: "0027_sign_ins",
+        version: "0027_identity_providers",
+        description: "Identity providers: settings, one default, and the tokens they issue",
+        sql: crate::broker_store::SETTINGS_MIGRATIONS,
+    },
+    Migration {
+        version: "0028_sign_ins",
         description:
             "When sign-ins in progress ended, and whom a password reset link was mailed to",
         sql: crate::session_store::SIGN_IN_MIGRATIONS,
     },
     Migration {
-        version: "0028_required_actions",
+        version: "0029_required_actions",
         description: "What members must do before signing in, and the actions each realm uses",
         sql: crate::required_action_store::MIGRATIONS,
     },
@@ -1152,7 +1157,8 @@ pub async fn applied_migrations(pool: &PgPool) -> Result<Vec<AppliedMigration>, 
 /// transaction that holds the lock: it ends with the transaction, also behind
 /// a pooler that hands each transaction another connection, and a failure
 /// leaves the schema as it was. Warm restarts skip bundles whose recorded
-/// checksum already matches.
+/// checksum already matches. A database a newer version migrated is an error,
+/// and stays as it was.
 pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
@@ -1161,6 +1167,27 @@ pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::Error> {
         .await?;
     run_statements(&mut tx).await?;
     tx.commit().await
+}
+
+/// An error when a recorded migration is newer than every one of
+/// [`ALL_MIGRATIONS`]: this version would put its older statements over a
+/// schema it does not know. Keycloak refuses to start then, too
+/// (`DefaultMigrationManager.java:168`).
+fn refuse_newer<'a>(recorded: impl Iterator<Item = &'a String>) -> Result<(), sqlx::Error> {
+    let number = |version: &str| version.split('_').next()?.parse::<usize>().ok();
+    let newest = recorded.max_by_key(|version| number(version));
+    match newest {
+        Some(version) if number(version) > Some(ALL_MIGRATIONS.len()) => {
+            Err(sqlx::Error::Configuration(
+                format!(
+                    "a newer version of Hekatekey migrated this database (to {version}); \
+                     run that version or a later one"
+                )
+                .into(),
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
@@ -1178,6 +1205,8 @@ async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error
         let checksum: String = row.get("checksum_sha256");
         recorded.insert(version, checksum);
     }
+
+    refuse_newer(recorded.keys())?;
 
     // Strip full-line `--` comments before splitting on `;`: a `;` inside a
     // comment would otherwise split a statement in two. No statement may
@@ -1319,7 +1348,15 @@ async fn backfill_legacy_resources(conn: &mut sqlx::PgConnection) -> Result<(), 
 mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
+    use sqlx::Connection;
     use uuid::Uuid;
+
+    /// As `migrate`: in one transaction.
+    async fn run_statements(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+        let mut tx = conn.begin().await?;
+        super::run_statements(&mut tx).await?;
+        tx.commit().await
+    }
 
     #[test]
     fn migration_registry_has_unique_ordered_versions_with_sha256_checksums() {

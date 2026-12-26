@@ -57,7 +57,7 @@ use super::login_hardening::{count_request, enforce_rate_limit, record, ClientCo
 use super::new_password::{self, Holder};
 use super::routes::normalize_email;
 use super::{clear_session_cookie, is_same_origin, HekatekeyState};
-use crate::ldap::password::{keeper, link_of, read_only, set, Keeper, Own};
+use crate::ldap::password::{keeper, link_of, read_only, set, Keeper};
 use crate::{internal_error, ApiError, ErrorResponse};
 
 /// What every well-formed forgot-password request is told.
@@ -391,11 +391,7 @@ pub async fn reset_password(
         return Err(invalid_link());
     }
 
-    let own = Own {
-        evidence,
-        session: None,
-    };
-    if let Err(not_set) = set(auth, reset.user_id, body.new_password, own).await {
+    if let Err(not_set) = set(auth, reset.user_id, body.new_password, evidence).await {
         if not_set.unchanged {
             // A directory with rules of its own: the link is for another try.
             let resets = &auth.password_resets;

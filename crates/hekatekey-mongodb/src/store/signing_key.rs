@@ -109,13 +109,34 @@ async fn insert(
     let key = key_from(&document)?;
     let taken = || Error::Database("the key id is taken".into());
     tx.insert_new(SIGNING_KEYS, document, taken).await?;
-    hold(tx, &holder, &new.kid, sealed_document(&new.sealed_private)).await?;
+    hold(tx, &holder, &new.kid, &new.sealed_private).await?;
     Ok(key)
 }
 
-async fn hold(tx: &mut Tx, holder: &str, kid: &str, sealed: Document) -> Result<(), TxError> {
-    let secret = doc! { "_id": holder, "kid": kid, "sealed": sealed };
+/// Give `holder` the private half of `kid`, in place of the one it has.
+pub(super) async fn hold(
+    tx: &mut Tx,
+    holder: &str,
+    kid: &str,
+    sealed: &SealedPrivateKey,
+) -> Result<(), TxError> {
+    let secret = doc! { "_id": holder, "kid": kid, "sealed": sealed_document(sealed) };
     tx.put(SIGNING_KEY_SECRETS, holder, secret).await
+}
+
+/// The key whose private half `holder` has, and that half.
+pub(super) async fn held(
+    tx: &mut Tx,
+    holder: &str,
+) -> Result<Option<(String, SealedPrivateKey)>, TxError> {
+    let secret = tx.find(SIGNING_KEY_SECRETS, doc! { "_id": holder }).await?;
+    let Some(secret) = secret else {
+        return Ok(None);
+    };
+    let sealed = secret
+        .opt("sealed", |sealed| sealed.as_document().cloned())?
+        .ok_or_else(|| Error::Database("a signing key is incomplete".into()))?;
+    Ok(Some((secret.text("kid")?, sealed_from(&sealed)?)))
 }
 
 async fn set(tx: &mut Tx, kid: &str, fields: Document) -> Result<(), TxError> {
@@ -164,16 +185,12 @@ impl SigningKeyStore for MongoSigningKeyStore {
         alg: SigningAlgorithm,
     ) -> Result<Option<(SigningKey, SealedPrivateKey)>, Error> {
         transaction!(&self.db, |tx| {
-            let secret = tx.find(SIGNING_KEY_SECRETS, doc! { "_id": active(alg) });
-            let Some(secret) = secret.await? else {
+            let Some((kid, sealed)) = held(tx, &active(alg)).await? else {
                 return Ok(None);
             };
-            let key = doc! { "_id": secret.text("kid")? };
-            let key = tx.find(SIGNING_KEYS, key).await?;
-            let sealed = secret.opt("sealed", |sealed| sealed.as_document().cloned())?;
-            match (key, sealed) {
-                (Some(key), Some(sealed)) => Ok(Some((key_from(&key)?, sealed_from(&sealed)?))),
-                _ => Err(Error::Database("the active signing key is incomplete".into()).into()),
+            match tx.find(SIGNING_KEYS, doc! { "_id": kid }).await? {
+                Some(key) => Ok(Some((key_from(&key)?, sealed))),
+                None => Err(Error::Database("the active signing key is incomplete".into()).into()),
             }
         })
     }
@@ -209,15 +226,13 @@ impl SigningKeyStore for MongoSigningKeyStore {
                 return Ok(None);
             };
             tx.lock(LOCK).await?;
-            let held = doc! { "_id": next(alg), "kid": &due.kid };
-            let secret = tx.find(SIGNING_KEY_SECRETS, held.clone()).await?;
-            let sealed = secret
-                .map(|secret| secret.opt("sealed", |sealed| sealed.as_document().cloned()))
-                .transpose()?
-                .flatten()
+            let secret = held(tx, &next(alg)).await?;
+            let (_, sealed) = secret
+                .filter(|(kid, _)| *kid == due.kid)
                 .ok_or_else(|| Error::Database("the next signing key is incomplete".into()))?;
-            hold(tx, &active(alg), &due.kid, sealed).await?;
-            tx.delete(SIGNING_KEY_SECRETS, held).await?;
+            hold(tx, &active(alg), &due.kid, &sealed).await?;
+            tx.delete(SIGNING_KEY_SECRETS, doc! { "_id": next(alg) })
+                .await?;
             apply(tx, &plan, now).await?;
             let state = SigningKeyState::Active.as_str();
             let fields = doc! { "state": state, "activated_at": micros(now) };

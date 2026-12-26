@@ -265,6 +265,12 @@ impl PgPruner {
             .begin()
             .await
             .map_err(|e| Error::Database(format!("starting prune lock transaction: {e}")))?;
+        // This transaction only waits, for as long as the deletes take: a
+        // timeout the server has for idle ones would give up the lock.
+        sqlx::query("SET LOCAL idle_in_transaction_session_timeout = 0")
+            .execute(&mut *lock_tx)
+            .await
+            .map_err(|e| Error::Database(format!("keeping the prune lock: {e}")))?;
         let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
             .bind(Self::LOCK_KEY)
             .fetch_one(&mut *lock_tx)
