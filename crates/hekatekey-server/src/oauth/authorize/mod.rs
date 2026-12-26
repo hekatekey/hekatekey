@@ -69,7 +69,7 @@ use crate::auth::routes::{try_start_session, SignedIn};
 use crate::auth::token_routes::{member_in_good_standing, token_config, within_role, TokenConfig};
 use crate::auth::HekatekeyState;
 use crate::ui::i18n::Locale;
-use crate::ui::required_action::{self, RequiredAction};
+use crate::ui::required_action;
 use crate::ApiError;
 
 // ── the validated request ────────────────────────────────────────────────

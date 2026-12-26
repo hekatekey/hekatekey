@@ -21,6 +21,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::authorization::constant_time_eq;
+use hekatekey_identity::required_actions::RequiredAction;
 use hekatekey_identity::role::MemberStatus;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -31,7 +32,6 @@ use super::authorize::AuthorizationRequest;
 use crate::auth::evidence::{Evidence, Held};
 use crate::auth::routes::SignedIn;
 use crate::auth::{cookie_session_id, cookie_value, HekatekeyState};
-use crate::ui::required_action::RequiredAction;
 use crate::ApiError;
 
 /// The browser-binding cookie.
