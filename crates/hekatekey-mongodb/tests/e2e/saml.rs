@@ -11,8 +11,9 @@ use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::saml::keys::NewSamlSigningKey;
 use hekatekey_identity::saml::models::{
-    NewSamlIdentityProvider, NewSamlServiceProvider, SamlAuthRequestRecord, SamlClientSettings,
-    SamlProviderSettings, SamlServiceProvider, UpdateSamlServiceProvider,
+    MetadataUpdate, NewSamlIdentityProvider, NewSamlServiceProvider, SamlAuthRequestRecord,
+    SamlClientSettings, SamlProviderSettings, SamlServiceProvider, UpdateSamlIdentityProvider,
+    UpdateSamlServiceProvider,
 };
 use hekatekey_identity::saml::store::{
     KeyStepOutcome, SamlNameIdStore, SamlProviderStore, SamlRequestStore, SamlServiceProviderStore,
@@ -236,6 +237,144 @@ async fn an_alias_is_one_providers_whatever_its_case() {
         .create_provider(&provider(org, "corp"))
         .await
         .unwrap();
+    w.test.drop().await;
+}
+
+#[tokio::test]
+async fn a_change_to_a_provider_is_not_written_over_another() {
+    let Some(w) = world().await else { return };
+    let (org, start) = (w.org().await, now());
+    let at = |minutes| start + Duration::minutes(minutes);
+    let mut new = provider(org, "corp");
+    new.metadata_refresh_at = Some(at(10));
+    let read = w.saml.create_provider(&new).await.unwrap();
+
+    // Of several instances, one reads the metadata, and only when it is time.
+    let claim = |when, next| w.saml.claim_metadata_refresh(read.id, when, next);
+    assert!(!claim(at(9), at(15)).await.unwrap());
+    let claimed = join_all((0..5).map(|_| claim(at(10), at(15)))).await;
+    let claimed = claimed.into_iter().filter(|one| *one.as_ref().unwrap());
+    assert_eq!(claimed.count(), 1);
+
+    let metadata = |url: &str| MetadataUpdate {
+        sso_url: url.into(),
+        x509_certs_pem: vec!["two".into(), "three".into()],
+        valid_until: Some(at(60)),
+        refresh_at: at(30),
+        signed: true,
+    };
+    let by_admin = UpdateSamlIdentityProvider {
+        display_name: "Renamed".into(),
+        entity_id: read.entity_id.clone(),
+        sso_url: "https://idp.test/admin".into(),
+        x509_certs_pem: read.x509_certs_pem.clone(),
+        name_id_format: read.name_id_format.clone(),
+        want_assertions_signed: true,
+        enabled: false,
+        jit_provisioning: false,
+        settings: SamlProviderSettings::default(),
+        metadata_valid_until: None,
+        metadata_refresh_at: None,
+        metadata_signed: false,
+    };
+    // Both read the same: one is written, and the other is told.
+    let by_worker = metadata("https://idp.test/worker");
+    let (admin, worker) = tokio::join!(
+        w.saml.update_provider(&read, &by_admin),
+        w.saml.update_metadata(&read, &by_worker),
+    );
+    let (admin, worker) = (admin.unwrap(), worker.unwrap());
+    assert!(admin.is_some() ^ worker.is_some());
+    let written = admin.or(worker).unwrap();
+    assert!(written.updated_at > read.updated_at);
+    let stored = w.saml.get_provider(org, read.id).await.unwrap();
+    assert_eq!(stored.as_ref(), Some(&written));
+
+    let last = metadata("https://idp.test/last");
+    let last = w.saml.update_metadata(&written, &last).await;
+    let last = last.unwrap().unwrap();
+    assert_eq!(last.x509_certs_pem, ["two", "three"]);
+    assert_eq!(last.metadata_valid_until, Some(at(60)));
+    assert!(last.metadata_signed);
+    assert_eq!(last.display_name, written.display_name);
+    assert!(!claim(at(29), at(40)).await.unwrap());
+    assert!(claim(at(30), at(40)).await.unwrap());
+    w.test.drop().await;
+}
+
+#[tokio::test]
+async fn a_name_in_the_url_is_one_clients() {
+    let Some(w) = world().await else { return };
+    let (org, other) = (w.org().await, w.org().await);
+    let named = |org, entity_id: &str, url_name: Option<&str>| {
+        let mut new = service_provider(org, entity_id);
+        new.settings.idp_initiated_url_name = url_name.map(str::to_string);
+        new
+    };
+    let new = named(org, "one", Some("sign-in"));
+    let one = w.saml.create_service_provider(&new).await.unwrap();
+    assert_eq!(one.settings, new.settings);
+    let taken = named(org, "two", Some("sign-in"));
+    let refused = w.saml.create_service_provider(&taken).await;
+    assert_eq!(refused.unwrap_err().status_code(), 400);
+    // Refused, it did not take its entity id either.
+    for (org, entity_id, url_name) in [
+        (org, "two", None),
+        (org, "three", None),
+        (other, "one", Some("sign-in")),
+    ] {
+        let new = named(org, entity_id, url_name);
+        w.saml.create_service_provider(&new).await.unwrap();
+    }
+
+    let mut update = renamed(&one, "one");
+    update.settings.idp_initiated_url_name = Some("entry".into());
+    let updated = w.saml.update_service_provider(org, one.id, &update).await;
+    let updated = updated.unwrap().unwrap();
+    assert_eq!(updated.settings, update.settings);
+    let find = async |name: &str| {
+        let found = w.saml.get_service_provider_by_url_name(org, name).await;
+        found.unwrap()
+    };
+    assert_eq!(find("sign-in").await, None);
+    assert_eq!(find("entry").await, Some(updated));
+    w.test.drop().await;
+}
+
+#[tokio::test]
+async fn instances_that_change_the_saml_key_at_once_agree() {
+    let Some(w) = world().await else { return };
+    let keys = |name: &str| {
+        (0..5)
+            .map(|n| key(&format!("{name}-{n}")))
+            .collect::<Vec<_>>()
+    };
+    let first = keys("first");
+    let made = join_all(first.iter().map(|key| w.saml.ensure_active_saml_key(key))).await;
+    made.into_iter().for_each(|made| made.unwrap());
+    assert_eq!(w.saml.list_saml_keys().await.unwrap().len(), 1);
+
+    let next = keys("next");
+    let prepared = join_all(next.iter().map(|key| w.saml.prepare_saml_key(key))).await;
+    let prepared: Vec<_> = prepared.into_iter().map(Result::unwrap).collect();
+    assert!(prepared.iter().all(|(key, _)| *key == prepared[0].0));
+    assert_eq!(prepared.iter().filter(|(_, new)| *new).count(), 1);
+
+    let (kid, at) = (&prepared[0].0.kid, now());
+    let activated = join_all((0..5).map(|_| w.saml.activate_saml_key(kid, at))).await;
+    let changed = activated
+        .into_iter()
+        .filter(|outcome| matches!(outcome.as_ref().unwrap(), KeyStepOutcome::Changed(_)));
+    assert_eq!(changed.count(), 1);
+    let (active, _) = w.saml.active_saml_key().await.unwrap().unwrap();
+    assert_eq!(active.kid, *kid);
+    // The one that signs is not retired, and no key comes back.
+    let refused = w.saml.retire_saml_key(kid, at).await.unwrap();
+    assert!(matches!(refused, KeyStepOutcome::Refused(_)));
+    let keys = w.saml.list_saml_keys().await.unwrap();
+    let previous = keys.iter().find(|key| key.kid != *kid).unwrap();
+    let refused = w.saml.activate_saml_key(&previous.kid, at).await.unwrap();
+    assert!(matches!(refused, KeyStepOutcome::Refused(_)));
     w.test.drop().await;
 }
 
