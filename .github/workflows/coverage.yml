@@ -11,6 +11,11 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   COVERAGE_FLOOR_PERCENT: "80.0"
+  # Under these paths, every file must reach the floor on its own.
+  COVERAGE_FLOOR_PER_FILE: >-
+    hekatekey-server/src/broker/
+    hekatekey-server/src/saml/
+    hekatekey-server/src/keycloak/admin/identity_providers.rs
 
 jobs:
   coverage:
@@ -69,7 +74,7 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
 
-      - name: Publish coverage summary and enforce 80% line floor
+      - name: Publish coverage summary and enforce the line floors
         run: |
           python3 - <<'PY'
           import json
@@ -104,6 +109,9 @@ jobs:
               "| Module | Covered | Total | Coverage |",
               "| --- | ---: | ---: | ---: |",
           ]
+          per_file = tuple(os.environ["COVERAGE_FLOOR_PER_FILE"].split())
+          matched = set()
+          below = []
           modules = {}
           for entry in report["data"][0]["files"]:
               path = entry["filename"].split("/crates/", 1)[-1]
@@ -111,9 +119,22 @@ jobs:
               covered, count = modules.get(module, (0, 0))
               counts = entry["summary"]["lines"]
               modules[module] = (covered + counts["covered"], count + counts["count"])
+              gated = [prefix for prefix in per_file if path.startswith(prefix)]
+              matched.update(gated)
+              if counts["count"] and counts["percent"] < floor:
+                  below.append((counts["percent"], path, bool(gated)))
           for module, (covered, count) in sorted(modules.items()):
               if count:
                   md.append(f"| `{module}` | {covered} | {count} | {100 * covered / count:.2f}% |")
+          md += [
+              "",
+              f"### Files below {floor:.1f}%",
+              "",
+              "| File | Coverage | Gate |",
+              "| --- | ---: | :---: |",
+          ]
+          for percent, path, gated in sorted(below):
+              md.append(f"| `{path}` | {percent:.2f}% | {'FAIL' if gated else '—'} |")
           md.append("")
           summary_text = "\n".join(md)
           print(summary_text)
@@ -123,10 +144,22 @@ jobs:
               with open(summary_path, "a", encoding="utf-8") as out:
                   out.write(summary_text)
 
+          errors = [
+              f"{path} has {percent:.2f}% line coverage, below the {floor:.1f}% gate."
+              for percent, path, gated in sorted(below)
+              if gated
+          ]
+          errors += [
+              f"COVERAGE_FLOOR_PER_FILE names {prefix}, which matches no file."
+              for prefix in per_file
+              if prefix not in matched
+          ]
           if line_pct < floor:
-              print(
-                  f"::error::Workspace line coverage {line_pct:.2f}% is below the {floor:.1f}% gate.",
-                  file=sys.stderr,
+              errors.append(
+                  f"Workspace line coverage {line_pct:.2f}% is below the {floor:.1f}% gate."
               )
+          for error in errors:
+              print(f"::error::{error}", file=sys.stderr)
+          if errors:
               sys.exit(1)
           PY
