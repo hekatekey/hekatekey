@@ -1098,7 +1098,12 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: saml_store::PROVIDER_MIGRATIONS,
     },
     Migration {
-        version: "0026_sign_ins",
+        version: "0026_memberships",
+        description: "Group memberships and provider links that end with the membership",
+        sql: crate::memberships::MIGRATIONS,
+    },
+    Migration {
+        version: "0027_sign_ins",
         description:
             "When sign-ins in progress ended, and whom a password reset link was mailed to",
         sql: crate::session_store::SIGN_IN_MIGRATIONS,

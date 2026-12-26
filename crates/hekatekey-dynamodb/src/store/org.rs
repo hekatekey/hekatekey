@@ -13,10 +13,11 @@ use super::{
     activity_key, get_array, live, lost_race, member_key, now, org_key, query_org, user_key,
     user_org_key, user_pk, MAX_RACES,
 };
+use super::{federation, group};
 use crate::item::Item;
 use crate::key::Key;
 use crate::table::Table;
-use crate::tx::{backoff, Expr, Tx};
+use crate::tx::{backoff, Expr, Tx, MAX_ACTIONS};
 use crate::unique::Unique;
 use crate::work::{self, Job};
 use crate::TxError;
@@ -187,6 +188,41 @@ pub(crate) fn create_member(
     let pointer = Item::new(user_org_key(user_id, org_id), "user_org").with("org_id", org_id);
     tx.put(table, pointer, None);
     Ok((membership, put))
+}
+
+/// Require the membership, for an item that ends with it ([`tied_to_member`]).
+/// It counts as a change of the membership, so none is added while it ends.
+pub(crate) fn tie_to_member(table: &Table, tx: &mut Tx, org_id: Uuid, user_id: Uuid) -> usize {
+    let bump = Expr::new("SET v = v + :one").value(":one", 1);
+    let key = member_key(org_id, user_id);
+    tx.update(table, key, bump, Some(Expr::exists()))
+}
+
+/// The items that end with a membership, each next to its reverse, and what
+/// has to hold to delete it.
+async fn tied_to_member(
+    table: &Table,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Vec<(Key, Option<Expr>)>, Error> {
+    let (groups, links) = (format!("UG#{user_id}#"), format!("UF#{user_id}#"));
+    let (groups, links) = tokio::try_join!(
+        query_org(table, org_id, &groups),
+        query_org(table, org_id, &links)
+    )?;
+    let mut tied = Vec::new();
+    for reverse in groups {
+        let group_id = reverse.uuid("group_id")?;
+        tied.push((group::group_member_key(org_id, group_id, user_id), None));
+        tied.push((reverse.key()?, None));
+    }
+    for reverse in links {
+        let link = federation::link_key(org_id, reverse.str("link_hash")?);
+        let theirs = Expr::new("attribute_not_exists(pk) OR user_id = :user_id");
+        tied.push((link, Some(theirs.value(":user_id", user_id))));
+        tied.push((reverse.key()?, None));
+    }
+    Ok(tied)
 }
 
 /// Require that the account may join `org_id`: it exists and, without an
@@ -425,30 +461,55 @@ impl OrganizationStore for DynamoOrganizationStore {
         Ok(membership)
     }
 
+    /// Atomic for up to 48 groups and links together. Beyond that the first go
+    /// before; if it is interrupted then, removing the member again ends it.
     async fn remove_member(&self, org_id: Uuid, user_id: Uuid) -> Result<(), Error> {
-        for attempt in 0..MAX_RACES {
-            let mut tx = Tx::new();
-            let keys = [member_key(org_id, user_id), activity_key(org_id, user_id)];
-            let [found, activity] = get_array(&self.table, keys).await?;
-            let Some(found) = found else {
-                return Err(no_member(org_id, user_id));
-            };
-            let unchanged = same_mark(Some(&found))?.and(&Expr::exists().text);
-            tx.delete(&self.table, member_key(org_id, user_id), Some(unchanged));
-            tx.delete(&self.table, user_org_key(user_id, org_id), None);
-            // What they proved before does not count when they are added again.
-            let key = activity_key(org_id, user_id);
-            let at = next_event(activity.as_ref())?
-                .0
-                .max(next_event(Some(&found))?.0);
-            let ended = Expr::new("SET sign_ins_since = :now").value(":now", at);
-            let same = same_mark(activity.as_ref())?;
-            tx.update(&self.table, key, ended, Some(same));
-            match self.table.commit(tx).await {
-                Ok(()) => return delete_unreachable(&self.table, user_id).await,
-                // Another event was first.
-                Err(TxError::Condition(_)) => backoff(attempt).await,
-                Err(e) => return Err(e.unexpected("remove member")),
+        'race: for attempt in 0..MAX_RACES {
+            let key = member_key(org_id, user_id);
+            let keys = [key.clone(), activity_key(org_id, user_id)];
+            let [member, activity] = get_array(&self.table, keys).await?;
+            let member = member.ok_or_else(|| no_member(org_id, user_id))?;
+            let mut revision = member.revision()?;
+            let tied = tied_to_member(&self.table, org_id, user_id).await?;
+            let mut chunks = tied.chunks(MAX_ACTIONS - 4).peekable();
+            loop {
+                let mut tx = Tx::new();
+                for (key, condition) in chunks.next().unwrap_or_default() {
+                    tx.delete(&self.table, key.clone(), condition.clone());
+                }
+                let last = chunks.peek().is_none();
+                let unchanged = same_mark(Some(&member))?
+                    .and("v = :at_revision")
+                    .value(":at_revision", revision);
+                let mut guards = Vec::new();
+                if last {
+                    tx.delete(&self.table, user_org_key(user_id, org_id), None);
+                    guards.push(tx.delete(&self.table, key.clone(), Some(unchanged)));
+                    // What they proved before does not count when they are
+                    // added again.
+                    let at = next_event(activity.as_ref())?
+                        .0
+                        .max(next_event(Some(&member))?.0);
+                    let ended = Expr::new("SET sign_ins_since = :now").value(":now", at);
+                    let same = same_mark(activity.as_ref())?;
+                    let key = activity_key(org_id, user_id);
+                    guards.push(tx.update(&self.table, key, ended, Some(same)));
+                } else {
+                    // Moved, so that of two removals only one goes on: what
+                    // the other read may be someone else's by now.
+                    let bump = Expr::new("SET v = v + :one").value(":one", 1);
+                    guards.push(tx.update(&self.table, key.clone(), bump, Some(unchanged)));
+                }
+                match self.table.commit(tx).await {
+                    Ok(()) if last => return delete_unreachable(&self.table, user_id).await,
+                    Ok(()) => revision += 1,
+                    // Another change, or another event, was first.
+                    Err(e) if guards.iter().any(|guard| e.failed_at(*guard)) => {
+                        backoff(attempt).await;
+                        continue 'race;
+                    }
+                    Err(e) => return Err(e.unexpected("remove member")),
+                }
             }
         }
         Err(lost_race("membership"))
