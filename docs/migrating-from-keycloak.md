@@ -247,8 +247,9 @@ needs the role in the scope of the client that signs the user in. Offline access
 ends with the session.
 
 A user's token issued to an application administers nothing, unless it has the
-`realm-admin` scope. `realm-management` roles mapped to the scope of its client
-do not change that; Keycloak accepts them.
+`realm-admin` scope, and then that realm alone, also when the user operates the
+platform. A token an agent acts with is refused. `realm-management` roles mapped
+to the scope of the client do not change that; Keycloak accepts them.
 
 ## LDAP directories
 
