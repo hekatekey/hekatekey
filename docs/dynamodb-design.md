@@ -24,42 +24,27 @@ PostgreSQL stays the default and the reference implementation.
   writes in two Regions.
 - DAX. It serves eventually consistent reads, which would delay revocation.
 
-## 1. What has to change outside the new crate
+## 1. What a backend provides
 
-The issue describes 27 traits. They cover `hekatekey-identity`, but not
-everything the server stores. As of `e0e4295`:
+`hekatekey-server` contains no SQL and does not depend on a database driver.
+It works on `hekatekey_identity::storage::Storage`: one trait object per store,
+the installer (`install::Installer`: schema and first-time initialization), the
+health probe and the pruner. `HekatekeyState::with_storage` takes any `Storage`.
 
-| Coupling to PostgreSQL | Size |
-|---|---|
-| Storage methods with no trait, outside Keycloak (OIDC sessions and interactions, logout, hosted UI, token bindings, settings, seal, provisioning, installation, initial access tokens, replay, federated identities, `exchange_recording`, `member_standing`, ...) | about 80 methods |
-| Keycloak storage functions taking a `PgPool` | 24 functions |
-| SQL written directly in `hekatekey-server` | 35 statements: 31 in the Keycloak code, 3 in `ui/required_action.rs`, 1 in `auth/routes.rs` |
-| `HekatekeyState` and its services | hold a `PgPool` and concrete `Pg*Store` types |
-
-So the 27 traits alone do not produce a server that runs on DynamoDB. The
-wiring criterion needs **storage ports** first:
-
-1. New traits in `hekatekey-identity` for the methods above, grouped as the
-   PostgreSQL stores group them today. `AccessTokenDenylist`,
-   `PermissionCatalog` and `SecurityEventSink` already exist and are also
-   implemented.
-2. A `Storage` bundle of `Arc<dyn ...>` in `hekatekey-server`.
-   `HekatekeyState::new(pool)` remains and builds the PostgreSQL bundle;
-   `HekatekeyState::with_storage(storage)` takes any other.
-3. `hekatekey-postgres` implements the new traits by delegating to its
-   inherent methods, which stay public: moving them would break callers that
-   do not import the trait. No SQL changes, and the existing tests must pass
-   unmodified.
+A backend crate builds that bundle, as `hekatekey_postgres::storage` does. The
+traits have no default methods, so a server starts on a backend only when every
+store is there. The `hekatekey` binary opens the backend in `src/backend.rs`,
+chosen by the scheme of `database_url`.
 
 ### Keycloak compatibility
 
 The Keycloak-compatible Admin API is relational in nature (composite roles,
 client-scope links, realm documents) and holds most of the direct SQL. It gets
-a port of its own, `KeycloakStore`: the 24 functions and the 31 statements move
-behind it, and `hekatekey-server` is left with no SQL at all.
+two ports of its own: `KeycloakStore`, and `KeycloakImporter` for
+`hekatekey import-keycloak`.
 
-In `Storage` this port is optional. PostgreSQL always provides it. The DynamoDB
-backend implements it as its last step (section 13); until then its Keycloak
+In `Storage` both are optional. PostgreSQL provides them. The DynamoDB
+backend implements them as its last step (section 13); until then its Keycloak
 routes are not mounted, and `hekatekey import-keycloak` refuses a DynamoDB
 target with an explicit error. Everything else in the API is served.
 
@@ -441,13 +426,13 @@ are late.
 ## 9. Command line and configuration
 
 ```sh
-hekatekey init  --storage dynamodb --dynamodb-table hekatekey --create-table
-hekatekey serve --storage dynamodb --dynamodb-table hekatekey
+hekatekey init  --database-url 'dynamodb://hekatekey?region=us-east-1' --create-table
+hekatekey serve --database-url 'dynamodb://hekatekey?region=us-east-1'
 ```
 
-- `--storage` is `postgres` (default) or `dynamodb`. `hekatekey.toml` accepts
-  a `[dynamodb]` section with `table`, `region` and `endpoint_url`. Naming
-  both databases is an error.
+- The scheme of the URL chooses the backend. For `dynamodb://` the host is the
+  table; `region` and `endpoint_url` are query parameters. There is one database
+  setting, so naming two databases is impossible.
 - `--create-table` creates the table (on-demand, point-in-time recovery,
   deletion protection, TTL). Without it, `init` expects a table made by the
   operator's own tooling and checks its keys, indexes and TTL. `serve` never
@@ -462,7 +447,7 @@ hekatekey serve --storage dynamodb --dynamodb-table hekatekey
 
 **An exception to a rule.** Hekatekey reads nothing from environment
 variables. Lambda and ECS deliver AWS credentials through them, so with
-`--storage dynamodb` the SDK's standard credential and region chain applies.
+`dynamodb://` the SDK's standard credential and region chain applies.
 Endpoint and table are still only read from flags and the file.
 
 Minimum permissions for `serve`, on the table and its indexes: `GetItem`,
@@ -520,7 +505,7 @@ guarantees above need them.
 
 Each step is a pull request that leaves `main` working.
 
-1. **Storage ports** (section 1), PostgreSQL only, no behavior change.
+1. **Storage ports** (section 1), PostgreSQL only, no behavior change. Done.
 2. **Crate foundation:** keys, item codec, transactions with retries,
    sentinels, table creation, test harness, CI container.
 3. **Core identity:** organizations, users, credentials, groups, invitations,

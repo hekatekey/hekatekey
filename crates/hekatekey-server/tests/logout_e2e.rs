@@ -421,7 +421,8 @@ async fn logout_asks_ends_the_session_and_returns_to_the_rp_with_state() {
     settings["issuer"] = json!(base);
     store_settings(&pool, &settings).await;
     let events = Arc::new(Events::default());
-    let state = HekatekeyState::new(pool.clone()).with_event_sink(events.clone());
+    let state = HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()))
+        .with_event_sink(events.clone());
     state.install_root_key(&RootKey::generate());
     let app = serve(state, listener, base);
 

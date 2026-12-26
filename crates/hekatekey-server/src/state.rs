@@ -105,13 +105,7 @@ pub enum UnsealError {
 }
 
 impl HekatekeyState {
-    /// State over a PostgreSQL pool, sealed, with settings read from the
-    /// database.
-    pub fn new(pool: hekatekey_postgres::PgPool) -> Self {
-        Self::with_storage(hekatekey_postgres::storage(pool))
-    }
-
-    /// State over any backend's stores, sealed, with settings read from
+    /// State over a backend's stores, sealed, with settings read from
     /// them.
     pub fn with_storage(storage: Storage) -> Self {
         let outbound = Arc::new(Outbound::default());

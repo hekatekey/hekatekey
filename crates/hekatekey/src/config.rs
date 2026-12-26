@@ -1,6 +1,6 @@
 //! `hekatekey.toml`: process-level connection configuration.
 //!
-//! Every identity setting lives in PostgreSQL. The file holds only what
+//! Every identity setting lives in the database. The file holds only what
 //! cannot live in the database:
 //!
 //! ```toml
@@ -27,15 +27,11 @@
 //! ```
 
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 
 use hekatekey_identity::ssrf::PrivateHosts;
-use hekatekey_server::outbound::{
-    load_trusted_cas, to_pem, Outbound, OutboundConfig, ProxyMappings,
-};
+use hekatekey_server::outbound::{load_trusted_cas, Outbound, OutboundConfig, ProxyMappings};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use sqlx::postgres::PgConnectOptions;
 
 /// The default local configuration file.
 pub const CONFIG_FILE: &str = "hekatekey.toml";
@@ -331,49 +327,6 @@ pub fn read_secret_file(path: &Path, what: &str) -> Result<String, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("reading the {what} file {}: {e}", path.display()))?;
     Ok(raw.trim_end_matches(['\n', '\r']).to_string())
-}
-
-/// The driver's options for `url`, trusting the certificate authorities of
-/// `outbound` besides the public roots and the URL's own `sslrootcert`.
-/// Whether the certificate is checked at all stays the URL's `sslmode`.
-fn connect_options(url: &str, outbound: &Outbound) -> Result<PgConnectOptions, String> {
-    // The error would repeat the URL, and with it the password.
-    let options = PgConnectOptions::from_str(url)
-        .map_err(|_| "the database URL is not a valid postgres:// URL".to_string())?;
-    if outbound.trusted_cas().is_empty() {
-        return Ok(options);
-    }
-    let mut pem = to_pem(outbound.trusted_cas());
-    // The driver holds one source of authorities: merge the URL's into it.
-    let own = url::Url::parse(url).ok().and_then(|url| {
-        url.query_pairs()
-            .filter(|(key, _)| matches!(&**key, "sslrootcert" | "ssl-root-cert" | "ssl-ca"))
-            .last()
-            .map(|(_, value)| value.into_owned())
-    });
-    if let Some(own) = own {
-        if own.trim_start().starts_with("-----BEGIN") {
-            pem.push_str(&own);
-        } else {
-            pem.push_str(
-                &std::fs::read_to_string(&own)
-                    .map_err(|e| format!("reading the database URL's sslrootcert {own}: {e}"))?,
-            );
-        }
-    }
-    Ok(options.ssl_root_cert_from_pem(pem.into_bytes()))
-}
-
-pub async fn connect(
-    url: &str,
-    max_connections: u32,
-    outbound: &Outbound,
-) -> Result<sqlx::PgPool, String> {
-    sqlx::postgres::PgPoolOptions::new()
-        .max_connections(max_connections)
-        .connect_with(connect_options(url, outbound)?)
-        .await
-        .map_err(|e| format!("connecting to the database: {e}"))
 }
 
 #[cfg(test)]

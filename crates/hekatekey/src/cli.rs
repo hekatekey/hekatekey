@@ -73,7 +73,7 @@ enum Command {
 
 #[derive(Args, Debug)]
 pub struct DatabaseArgs {
-    /// Postgres connection URL. Overrides the configuration file.
+    /// Storage URL; its scheme chooses the backend (`postgres://...`). Overrides the configuration file.
     #[arg(long)]
     pub database_url: Option<String>,
     /// The configuration file (`database_url` and optional `[smtp]`,

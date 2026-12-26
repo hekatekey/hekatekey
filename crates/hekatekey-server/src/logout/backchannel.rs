@@ -41,7 +41,7 @@ use hekatekey_identity::logout::{
 };
 use hekatekey_identity::signing_key::SigningAlgorithm;
 use hekatekey_identity::ssf::delivery::retry_delay;
-use hekatekey_postgres::BackchannelLogout;
+use hekatekey_identity::storage::BackchannelLogout;
 
 use super::settings::LogoutSettings;
 use crate::outbound::{Outbound, OutboundError};

@@ -6,7 +6,7 @@
 //! the sealed root key and whatever else the seed provisions
 //! ([`Provisioning`]: organizations, accounts, memberships, resources, OAuth
 //! clients) — validated first, then written in one transaction (see
-//! `hekatekey_postgres::install`). It refuses to touch a database that was
+//! [`hekatekey_identity::install::Installer`]). It refuses to touch a database that was
 //! already initialized and reports [`InitResult::AlreadyInitialized`]
 //! instead.
 //!
@@ -20,15 +20,14 @@ use std::collections::{BTreeSet, HashMap};
 use chrono::Utc;
 use hekatekey_core::Error;
 use hekatekey_identity::authorization::{validate_resource_indicator, ResourceServer};
+use hekatekey_identity::install::{self, InitOutcome, Installation};
 use hekatekey_identity::oauth_client::{
     generate_client_id, looks_like_client_id, validate_metadata, ClientMetadata, ClientSource,
     NewOAuthClient, TokenEndpointAuthMethod,
 };
 use hekatekey_identity::role::Role;
 use hekatekey_identity::seal::{KeyProvider, PassphraseKdfParams, PassphraseKeyProvider, RootKey};
-use hekatekey_postgres::install::{self, InitOutcome, Installation};
-use hekatekey_postgres::{NewAccount, StoredClientPolicy};
-use sqlx::PgPool;
+use hekatekey_identity::storage::{NewAccount, Storage, StoredClientPolicy};
 use uuid::Uuid;
 
 use crate::auth::routes::{
@@ -150,14 +149,13 @@ fn api(e: crate::ApiError) -> Error {
 }
 
 /// Initialize an empty database. See the module doc comment.
-pub async fn initialize(pool: &PgPool, request: InitRequest) -> Result<InitResult, Error> {
-    hekatekey_postgres::schema::migrate(pool)
-        .await
-        .map_err(|e| Error::Database(e.to_string()))?;
+pub async fn initialize(storage: &Storage, request: InitRequest) -> Result<InitResult, Error> {
+    let installer = &storage.installer;
+    installer.migrate().await?;
     // Checked up front too, so a second run neither prompts for nor hashes
-    // anything it will not use. `install::initialize` checks again under a
-    // lock, which is what makes concurrent runs safe.
-    if install::is_initialized(pool).await? {
+    // anything it will not use. The installer checks again as it writes,
+    // which is what makes concurrent runs safe.
+    if installer.is_initialized().await? {
         return Ok(InitResult::AlreadyInitialized);
     }
 
@@ -193,9 +191,8 @@ pub async fn initialize(pool: &PgPool, request: InitRequest) -> Result<InitResul
     let root = RootKey::generate();
     let seal = provider.seal(&root).await?;
 
-    let outcome = install::initialize(
-        pool,
-        Installation {
+    let outcome = installer
+        .initialize(Installation {
             operator: NewAccount {
                 email: &email,
                 display_name: display_name.as_deref(),
@@ -228,9 +225,8 @@ pub async fn initialize(pool: &PgPool, request: InitRequest) -> Result<InitResul
                 resources: plan.resources,
                 clients: plan.clients,
             },
-        },
-    )
-    .await?;
+        })
+        .await?;
     Ok(match outcome {
         InitOutcome::Initialized {
             operator_id,
@@ -548,13 +544,15 @@ async fn plan(
 /// Refuse unless the database was initialized, then migrate (so an
 /// upgraded binary brings the schema up to date). An uninitialized database
 /// is left untouched.
-pub async fn ensure_initialized(pool: &PgPool) -> Result<(), NotReady> {
-    match install::is_initialized(pool).await {
+pub async fn ensure_initialized(storage: &Storage) -> Result<(), NotReady> {
+    match storage.installer.is_initialized().await {
         Ok(true) => {}
         Ok(false) => return Err(NotReady::NotInitialized),
         Err(e) => return Err(NotReady::Database(e)),
     }
-    hekatekey_postgres::schema::migrate(pool)
+    storage
+        .installer
+        .migrate()
         .await
-        .map_err(|e| NotReady::Database(Error::Database(e.to_string())))
+        .map_err(NotReady::Database)
 }

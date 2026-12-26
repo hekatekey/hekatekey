@@ -14,7 +14,6 @@ categories = ["authentication", "web-programming::http-server"]
 [dependencies]
 hekatekey-core = { workspace = true }
 hekatekey-identity = { workspace = true }
-hekatekey-postgres = { workspace = true }
 hekatekey-resource = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }
@@ -23,10 +22,6 @@ tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_path_to_error = { workspace = true }
-# Retained for PostgreSQL setup/migrations (`setup`, `migrate`), `test-support`,
-# and legacy `PgPool` convenience constructors; `HekatekeyState` itself is
-# storage-agnostic.
-sqlx = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
 base64 = { workspace = true }
@@ -78,12 +73,15 @@ futures-util = { workspace = true, optional = true }
 # The `test-support` feature: `hekatekey_server::testing`, the harness the
 # HTTP end-to-end tests share (a scratch database, a real server on an
 # ephemeral port, OAuth/OIDC/SCIM helpers, a local HTTPS server). Nothing
-# in the library uses these.
+# in the library uses these: the server knows its storage only through
+# `hekatekey_identity::storage`.
+hekatekey-postgres = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true }
 
 [features]
 browser-tests = ["dep:chromiumoxide", "dep:futures-util"]
-test-support = ["dep:rcgen"]
+test-support = ["dep:hekatekey-postgres", "dep:rcgen", "dep:sqlx"]
 
 [[test]]
 name = "browser_e2e"
@@ -93,6 +91,8 @@ required-features = ["browser-tests"]
 # The tests use `hekatekey_server::testing`.
 hekatekey-server = { path = ".", features = ["test-support"] }
 aws-lc-rs = { workspace = true }
+hekatekey-postgres = { workspace = true }
+sqlx = { workspace = true }
 rcgen = { workspace = true }
 tower = { workspace = true }
 opentelemetry_sdk = { workspace = true }

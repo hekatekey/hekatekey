@@ -1052,8 +1052,9 @@ async fn spawn_native(pool: &sqlx::PgPool, client_ca: &Ca, patch: Value) -> Nati
         settings[key] = value.clone();
     }
     store_settings(pool, &settings).await;
-    let state = hekatekey_server::HekatekeyState::new(pool.clone())
-        .with_client_cas(tls.client_cas().clone());
+    let state =
+        hekatekey_server::HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()))
+            .with_client_cas(tls.client_cas().clone());
     state.install_root_key(&hekatekey_identity::seal::RootKey::generate());
     let router = testing::router(state);
     tokio::spawn(async move {
