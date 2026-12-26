@@ -113,6 +113,59 @@ async fn audit_types(pool: &sqlx::PgPool) -> Vec<String> {
 // ── MFA ──────────────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_invitation_accepted_by_password_asks_for_the_second_factor() {
+    let Some((pool, test_db)) = isolated_pool("mfa_invitation").await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = spawn(&pool, json!({})).await;
+    let (ada, _) = signup(&app, "ada@example.com", "Ada").await;
+    let (secret, _) = enable_mfa(&app, &ada).await;
+    let (owner, _) = signup(&app, "owner@example.com", "Acme").await;
+    let invite = async || {
+        let (status, created) = call(
+            owner
+                .post(app.url("/organizations/current/invitations"))
+                .json(&json!({ "email": "ada@example.com", "role": "member" })),
+        )
+        .await;
+        assert_eq!(status, 201, "{created}");
+        app.url(&format!(
+            "/invitations/{}/accept",
+            created["token"].as_str().unwrap()
+        ))
+    };
+    let accept = invite().await;
+    let password = json!({ "password": PASSWORD });
+
+    // A disabled account does not join.
+    let disable = async |sql: &str| {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    };
+    disable("UPDATE hekatekey_users SET disabled_at = now() WHERE email = 'ada@example.com'").await;
+    let (status, body) = call(browser().post(&accept).json(&password)).await;
+    assert_eq!(status, 403, "{body}");
+    disable("UPDATE hekatekey_users SET disabled_at = NULL").await;
+
+    let device = browser();
+    let (status, headers, challenge) =
+        call_with_headers(device.post(&accept).json(&password)).await;
+    assert_eq!(status, 202, "{challenge}");
+    assert_eq!(challenge["mfaRequired"], true);
+    assert!(!sets_session(&headers));
+    assert_eq!(call(device.get(app.url("/auth/me"))).await.0, 401);
+
+    let (status, me) = call(device.post(app.url("/auth/mfa/verify")).json(&json!({
+        "challengeToken": challenge["challengeToken"], "code": next_step_code(&secret, 1)
+    })))
+    .await;
+    assert_eq!(status, 200, "{me}");
+    assert_eq!(me["organization"]["name"], "Acme");
+
+    test_db.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn mfa_enrollment_two_step_sign_in_backup_codes_and_disabling() {
     let Some((pool, test_db)) = isolated_pool("mfa").await else {
         eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");

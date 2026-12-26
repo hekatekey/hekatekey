@@ -685,7 +685,8 @@ impl ScimStore for PgScimStore {
         if exclusive {
             if let Some(email) = &write.account_email {
                 sqlx::query(
-                    "UPDATE hekatekey_users SET email = $2, updated_at = now() \
+                    "UPDATE hekatekey_users \
+                     SET email = $2, email_verified = false, updated_at = now() \
                      WHERE user_id = $1 AND email <> $2",
                 )
                 .bind(user_id)

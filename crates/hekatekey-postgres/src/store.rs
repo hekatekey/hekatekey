@@ -213,7 +213,9 @@ impl OrganizationStore for PgOrganizationStore {
             "INSERT INTO hekatekey_users (user_id, email, display_name) \
              VALUES ($1, $2, $3) \
              ON CONFLICT (user_id) DO UPDATE \
-                SET email = EXCLUDED.email, display_name = EXCLUDED.display_name, updated_at = now() \
+                SET email = EXCLUDED.email, display_name = EXCLUDED.display_name, updated_at = now(), \
+                    email_verified = hekatekey_users.email_verified \
+                        AND hekatekey_users.email = EXCLUDED.email \
              RETURNING user_id, email, display_name, created_at",
         )
         .bind(user_id)
