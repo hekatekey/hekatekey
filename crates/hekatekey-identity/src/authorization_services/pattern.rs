@@ -14,7 +14,7 @@ use regex::{Regex, RegexBuilder};
 const MAX_LENGTH: usize = 1_000;
 
 /// How many compiled patterns are kept, of all resource servers together.
-const KEPT: usize = 400;
+const KEPT: usize = 250;
 
 static COMPILED: LazyLock<Mutex<HashMap<String, Regex>>> = LazyLock::new(Mutex::default);
 
@@ -46,7 +46,7 @@ pub(super) fn whole_match(pattern: &str) -> Result<Regex, String> {
     }
     .whole()?;
     RegexBuilder::new(&format!(r"\A(?:{rust})\z"))
-        .size_limit(1 << 19)
+        .size_limit(1 << 20)
         .dfa_size_limit(1 << 18)
         .build()
         .map_err(|e| match e {
