@@ -17,12 +17,29 @@ use hekatekey_identity::saml::store::SamlProviderStore;
 use hekatekey_identity::saml::NAMEID_FORMAT_EMAIL;
 use hekatekey_identity::signing_key::SealedPrivateKey;
 use hekatekey_identity::storage::FederatedIdentityStore;
-use hekatekey_mongodb::bson::{doc, Document};
+use hekatekey_mongodb::bson::spec::BinarySubtype;
+use hekatekey_mongodb::bson::{doc, Binary, Bson, Document};
 use hekatekey_mongodb::store::*;
 use hekatekey_mongodb::work;
 use uuid::Uuid;
 
-use crate::support::{migrated, TestDb};
+use crate::support::{migrated, Sent, TestDb};
+
+fn bson_uuid(id: Uuid) -> Bson {
+    Bson::Binary(Binary {
+        subtype: BinarySubtype::Uuid,
+        bytes: id.as_bytes().to_vec(),
+    })
+}
+
+async fn wait_for_command(sent: &Sent, name: &str) {
+    loop {
+        if sent.lock().unwrap().iter().any(|e| e.command_name == name) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
 
 struct World {
     test: TestDb,
@@ -382,5 +399,406 @@ async fn a_subject_is_linked_to_the_first_and_only_active_members_are_found() {
     let member = w.orgs.add_member(other, ada, pending.0, pending.1);
     member.await.unwrap();
     assert_eq!(by_email(other, "ada@acme.test").await.unwrap(), None);
+    w.test.drop().await;
+}
+
+#[tokio::test]
+async fn disabled_accounts_and_suspended_members_are_not_found_by_email() {
+    let Some(w) = world().await else { return };
+    let org = w.org().await;
+    let ada = w.member(org, "ada@acme.test").await;
+    let bob = w.member(org, "bob@acme.test").await;
+    let carol = w.member(org, "carol@acme.test").await;
+    let at = Utc::now().timestamp_micros();
+
+    assert_eq!(
+        w.federated
+            .member_by_email(org, "ada@acme.test")
+            .await
+            .unwrap(),
+        Some(ada)
+    );
+    assert_eq!(
+        w.federated
+            .member_by_email(org, "bob@acme.test")
+            .await
+            .unwrap(),
+        Some(bob)
+    );
+    assert_eq!(
+        w.federated
+            .member_by_email(org, "carol@acme.test")
+            .await
+            .unwrap(),
+        Some(carol)
+    );
+
+    // Suspended membership is refused.
+    w.test
+        .db
+        .collection::<Document>("memberships")
+        .update_one(
+            doc! { "_id": format!("{org}:{ada}") },
+            doc! { "$set": { "suspended_at": at } },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        w.federated
+            .member_by_email(org, "ada@acme.test")
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Disabled account is refused.
+    w.test
+        .db
+        .collection::<Document>("users")
+        .update_one(
+            doc! { "_id": bson_uuid(bob) },
+            doc! { "$set": { "disabled_at": at } },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        w.federated
+            .member_by_email(org, "bob@acme.test")
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Deleted organization (before its job finishes) is refused.
+    w.test
+        .db
+        .collection::<Document>("organizations")
+        .delete_one(doc! { "_id": bson_uuid(org) })
+        .await
+        .unwrap();
+    assert_eq!(
+        w.federated
+            .member_by_email(org, "carol@acme.test")
+            .await
+            .unwrap(),
+        None
+    );
+    w.test.drop().await;
+}
+
+/// While an account deletion job is paused between reading link ids and
+/// deleting them in a transaction, a new user claims the same subject. The
+/// deletion job must not remove the new user's link or token.
+#[tokio::test]
+async fn account_deletion_job_spares_a_link_replaced_by_another_user() {
+    let Some(w) = world().await else { return };
+    let org = w.org().await;
+    let old_user = w.member(org, "old@acme.test").await;
+    let new_user = w.member(org, "new@acme.test").await;
+    let up = w.providers.create(oidc(org, "up")).await.unwrap();
+    let old_link = w
+        .links
+        .link(old_user, org, up.version(), "shared", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(w
+        .tokens
+        .put(up.version(), old_link.id, &sealed(1))
+        .await
+        .unwrap());
+
+    // Simulate old_user deleted (and its membership already gone) with a
+    // pending Job::Account still to clean up broker_federated_identities.
+    w.test
+        .db
+        .collection::<Document>("users")
+        .delete_one(doc! { "_id": bson_uuid(old_user) })
+        .await
+        .unwrap();
+    w.test
+        .db
+        .collection::<Document>("memberships")
+        .delete_one(doc! { "_id": format!("{org}:{old_user}") })
+        .await
+        .unwrap();
+    let due = Utc::now() - Duration::minutes(1);
+    w.test
+        .db
+        .collection::<Document>("work")
+        .insert_one(doc! {
+            "_id": format!("account:{old_user}"),
+            "nonce": bson_uuid(Uuid::new_v4()),
+            "kind": "account",
+            "ids": [bson_uuid(old_user)],
+            "due": due.timestamp_micros(),
+        })
+        .await
+        .unwrap();
+
+    let app = format!("reaper-{old_user}");
+    let (reaper, sent) = w.test.instance_named(&app).await;
+    // Pause reaper's first `update` (`require(tx)` on `work`), right after
+    // `ids()` has already collected the `_id` of old_user's broker link.
+    let fault = w
+        .test
+        .fail(
+            1,
+            doc! {
+                "failCommands": ["update"], "blockConnection": true,
+                "blockTimeMS": 1500, "appName": &app,
+            },
+        )
+        .await;
+
+    let run = work::finish_due(&reaper, Utc::now());
+    let meanwhile = async {
+        wait_for_command(&sent, "update").await;
+        let new_link = w
+            .links
+            .link(new_user, org, up.version(), "shared", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_link.account_id, new_user);
+        assert!(w
+            .tokens
+            .put(up.version(), new_link.id, &sealed(2))
+            .await
+            .unwrap());
+        fault.clear().await;
+    };
+    let (finished, ()) = tokio::join!(run, meanwhile);
+    assert_eq!(finished.unwrap(), 1);
+
+    let kept = w
+        .links
+        .find_by_subject(up.id, "shared")
+        .await
+        .unwrap()
+        .expect("new user's link must survive");
+    assert_eq!(kept.account_id, new_user);
+    let token = w
+        .tokens
+        .get(org, new_user, up.id)
+        .await
+        .unwrap()
+        .expect("new user's token must survive");
+    assert_eq!(token.sealed, sealed(2));
+    w.test.drop().await;
+}
+
+/// A sign-in under way that read a provider before a concurrent update must
+/// conflict with that update even when `epoch` does not change (e.g. disabling
+/// the provider or rotating SAML certificates), and must return `None` when
+/// `epoch` does change so callers can roll back JIT accounts.
+#[tokio::test]
+async fn concurrent_provider_updates_conflict_with_as_read() {
+    let Some(w) = world().await else { return };
+    let org = w.org().await;
+    let ada = w.member(org, "ada@acme.test").await;
+
+    // 1. OIDC link vs update that keeps `epoch` (`enabled = false`).
+    let up = w.providers.create(oidc(org, "up")).await.unwrap();
+    let app = format!("linker-oidc-{}", up.id);
+    let (other, sent) = w.test.instance_named(&app).await;
+    let other_links = MongoBrokerIdentityStore::new(other);
+    let fault = w
+        .test
+        .fail(
+            1,
+            doc! {
+                "failCommands": ["update"], "blockConnection": true,
+                "blockTimeMS": 1500, "appName": &app,
+            },
+        )
+        .await;
+    let linking = other_links.link(ada, org, up.version(), "s1", None);
+    let updating = async {
+        wait_for_command(&sent, "update").await;
+        let mut disabled = UpdateIdentityProvider::from(oidc(org, "up"));
+        disabled.enabled = false;
+        let updated = w.providers.update(org, "up", disabled).await.unwrap();
+        assert_eq!(updated.links_dropped, 0);
+        fault.clear().await;
+    };
+    let (linked, ()) = tokio::join!(linking, updating);
+    assert!(linked.unwrap().is_none(), "stale sign-in must not link");
+    assert!(w
+        .links
+        .find_by_subject(up.id, "s1")
+        .await
+        .unwrap()
+        .is_none());
+
+    // 2. SAML link vs update that keeps `epoch` (certificate rotation).
+    let corp = w.saml.create_provider(&saml(org, "corp")).await.unwrap();
+    let app = format!("linker-saml-{}", corp.id);
+    let (other, sent) = w.test.instance_named(&app).await;
+    let other_saml_links = MongoBrokerIdentityStore::saml(other);
+    let fault = w
+        .test
+        .fail(
+            1,
+            doc! {
+                "failCommands": ["update"], "blockConnection": true,
+                "blockTimeMS": 1500, "appName": &app,
+            },
+        )
+        .await;
+    let linking = other_saml_links.link(ada, org, version(&corp), "s2", None);
+    let updating = async {
+        wait_for_command(&sent, "update").await;
+        let mut rotated = with_entity_id(&corp, &corp.entity_id);
+        rotated.x509_certs_pem = vec!["new-cert".into()];
+        assert!(w
+            .saml
+            .update_provider(&corp, &rotated)
+            .await
+            .unwrap()
+            .is_some());
+        fault.clear().await;
+    };
+    let (linked, ()) = tokio::join!(linking, updating);
+    assert!(
+        linked.unwrap().is_none(),
+        "stale SAML sign-in must not link"
+    );
+    assert!(w
+        .saml_links
+        .find_by_subject(corp.id, "s2")
+        .await
+        .unwrap()
+        .is_none());
+
+    // 3. OIDC link vs update that changes `epoch` (`issuer_url`): link must
+    // return None rather than committing a dead link and skipping JIT rollback.
+    let up2 = w.providers.create(oidc(org, "up2")).await.unwrap();
+    let app = format!("linker-epoch-{}", up2.id);
+    let (other, sent) = w.test.instance_named(&app).await;
+    let other_links = MongoBrokerIdentityStore::new(other);
+    let fault = w
+        .test
+        .fail(
+            1,
+            doc! {
+                "failCommands": ["update"], "blockConnection": true,
+                "blockTimeMS": 1500, "appName": &app,
+            },
+        )
+        .await;
+    let linking = other_links.link(ada, org, up2.version(), "s3", None);
+    let updating = async {
+        wait_for_command(&sent, "update").await;
+        let mut changed = UpdateIdentityProvider::from(oidc(org, "up2"));
+        changed.issuer_url = "https://other.test".into();
+        let updated = w.providers.update(org, "up2", changed).await.unwrap();
+        assert_eq!(updated.links_dropped, 0);
+        fault.clear().await;
+    };
+    let (linked, ()) = tokio::join!(linking, updating);
+    assert!(linked.unwrap().is_none());
+    assert!(w
+        .links
+        .find_by_subject(up2.id, "s3")
+        .await
+        .unwrap()
+        .is_none());
+
+    // 4. Token put vs update that keeps `token_epoch` (`enabled = false`).
+    let up3 = w.providers.create(oidc(org, "up3")).await.unwrap();
+    let link = w
+        .links
+        .link(ada, org, up3.version(), "s4", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let app = format!("linker-tok-{}", up3.id);
+    let (other, sent) = w.test.instance_named(&app).await;
+    let other_tokens = MongoBrokerTokenStore::new(other);
+    let fault = w
+        .test
+        .fail(
+            1,
+            doc! {
+                "failCommands": ["update"], "blockConnection": true,
+                "blockTimeMS": 1500, "appName": &app,
+            },
+        )
+        .await;
+    let token = sealed(9);
+    let putting = other_tokens.put(up3.version(), link.id, &token);
+    let updating = async {
+        wait_for_command(&sent, "update").await;
+        let mut disabled = UpdateIdentityProvider::from(oidc(org, "up3"));
+        disabled.enabled = false;
+        w.providers.update(org, "up3", disabled).await.unwrap();
+        fault.clear().await;
+    };
+    let (stored, ()) = tokio::join!(putting, updating);
+    assert!(!stored.unwrap(), "stale sign-in must not store a token");
+    assert!(w.tokens.get(org, ada, up3.id).await.unwrap().is_none());
+    w.test.drop().await;
+}
+
+#[tokio::test]
+async fn broker_ignores_deleted_accounts_and_organizations_before_jobs_finish() {
+    let Some(w) = world().await else { return };
+    let (org, other) = (w.org().await, w.org().await);
+    let ada = w.member(org, "ada@acme.test").await;
+    let bob = w.member(org, "bob@acme.test").await;
+    let up = w.providers.create(oidc(org, "up")).await.unwrap();
+    assert!(w.links.list_for_account(org, bob).await.unwrap().is_empty());
+
+    let link = w
+        .links
+        .link(ada, org, up.version(), "s", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(w
+        .tokens
+        .put(up.version(), link.id, &sealed(5))
+        .await
+        .unwrap());
+    let kept = w.tokens.get(org, ada, up.id).await.unwrap().unwrap();
+    // Provider belongs to `org`, not `other`.
+    assert!(w.tokens.get(other, ada, up.id).await.unwrap().is_none());
+
+    // Delete `ada` without running Job::Account.
+    w.test
+        .db
+        .collection::<Document>("users")
+        .delete_one(doc! { "_id": bson_uuid(ada) })
+        .await
+        .unwrap();
+    assert!(w.links.list_for_account(org, ada).await.unwrap().is_empty());
+    assert!(w.tokens.get(org, ada, up.id).await.unwrap().is_none());
+    assert!(!w
+        .tokens
+        .put(up.version(), link.id, &sealed(6))
+        .await
+        .unwrap());
+    let now = Utc::now().trunc_subsecs(6);
+    assert!(!w
+        .tokens
+        .claim_refresh(link.id, kept.revision, now, now + Duration::seconds(30))
+        .await
+        .unwrap());
+
+    // Delete `org` without running Job::Organization.
+    w.test
+        .db
+        .collection::<Document>("organizations")
+        .delete_one(doc! { "_id": bson_uuid(org) })
+        .await
+        .unwrap();
+    let update = UpdateIdentityProvider::from(oidc(org, "up"));
+    assert!(w
+        .providers
+        .update(org, "up", update)
+        .await
+        .unwrap_err()
+        .is_not_found());
     w.test.drop().await;
 }

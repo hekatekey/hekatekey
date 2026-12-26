@@ -101,6 +101,17 @@ fn email_value<'a>(normalized: &'a [&'a str]) -> Unique<'a> {
     }
 }
 
+/// The account document with `email`, read with `linearizable`.
+pub(super) async fn find_user_by_email(db: &Db, email: &str) -> Result<Option<Document>, Error> {
+    let wanted = normalized(email);
+    let value = [wanted.as_str()];
+    email_value(&value)
+        .find(db, USERS, |user| {
+            Ok(user.opt_text("email")?.as_deref().map(normalized).as_ref() == Some(&wanted))
+        })
+        .await
+}
+
 /// The name of a member in an organization, by its [`user_name_key`].
 fn user_name_value<'a>(org_and_key: &'a [&'a str]) -> Unique<'a> {
     Unique {
@@ -517,13 +528,7 @@ impl OrganizationStore for MongoOrganizationStore {
 
     #[tracing::instrument(skip(self, email))]
     async fn get_user_by_email(&self, email: &str) -> Result<User, Error> {
-        let wanted = normalized(email);
-        let value = [wanted.as_str()];
-        let found = email_value(&value)
-            .find(&self.db, USERS, |user| {
-                Ok(user.opt_text("email")?.as_deref().map(normalized).as_ref() == Some(&wanted))
-            })
-            .await?;
+        let found = find_user_by_email(&self.db, email).await?;
         user_from(&found.ok_or_else(|| Error::not_found("User", email.to_string()))?)
     }
 

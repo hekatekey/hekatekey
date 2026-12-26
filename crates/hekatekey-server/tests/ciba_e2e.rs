@@ -525,6 +525,30 @@ async fn declined_expired_and_foreign_requests() {
     world.db.cleanup().await;
 }
 
+#[tokio::test]
+async fn an_id_token_hint_names_the_user_of_a_pairwise_client() {
+    let Some(world) = world("ciba_pairwise", json!({}), None).await else {
+        return;
+    };
+    let pairwise =
+        json!({ "subject_type": "pairwise", "redirect_uris": ["https://pos.example.test/cb"] });
+    let client = ciba_client(&world, "poll", pairwise).await;
+    let by_name = [("scope", "openid"), ("login_hint", "ada@example.com")];
+    let (status, started) = bc_authorize(&world, &client, &by_name).await;
+    assert_eq!(status, 200, "{started}");
+    let approval_id = pending(&world).await[0]["id"].as_str().unwrap().to_string();
+    inbox_decide(&world, &approval_id, "approve").await;
+    let (_, tokens) = poll(&world, &client, started["auth_req_id"].as_str().unwrap()).await;
+    let id_token = tokens["id_token"].as_str().unwrap();
+
+    let by_token = [("scope", "openid"), ("id_token_hint", id_token)];
+    let (status, started) = bc_authorize(&world, &client, &by_token).await;
+    assert_eq!(status, 200, "{started}");
+    let asked = pending(&world).await;
+    assert_eq!(asked.len(), 1, "the same user is asked");
+    world.db.cleanup().await;
+}
+
 // req: oidc-ciba-7.1-d, oidc-ciba-9-b, oidc-ciba-10.2-a, oidc-ciba-10.2-b, oidc-ciba-10.2-c, oidc-ciba-10.1-d
 #[tokio::test]
 async fn ping_mode_the_client_is_told_to_poll() {
@@ -1684,5 +1708,105 @@ async fn a_member_without_an_email_is_asked_by_user_name() {
     assert_eq!(status, 200, "{tokens}");
     let (_, id) = decode_jwt(tokens["id_token"].as_str().unwrap());
     assert_eq!(id["sub"], bob.as_str());
+    world.db.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_approvals_api_scopes_are_those_the_users_role_holds() {
+    let patch = json!({ "roleScopes": { "owner": ["reports:read"] } });
+    let Some(world) = world("ciba_role_scopes", patch, None).await else {
+        return;
+    };
+    let extra = json!({ "scope": "openid reports:read reports:write" });
+    let client = ciba_client(&world, "poll", extra).await;
+    let ask = [
+        ("scope", "openid reports:read reports:write"),
+        ("login_hint", "ada@example.com"),
+    ];
+    let (status, started) = bc_authorize(&world, &client, &ask).await;
+    assert_eq!(status, 200, "{started}");
+    let asked = pending(&world).await.remove(0);
+    assert_eq!(asked["scopes"], json!(["openid", "reports:read"]));
+    inbox_decide(&world, asked["id"].as_str().unwrap(), "approve").await;
+    // What was approved, less what the role lost since.
+    sqlx::query("UPDATE hekatekey_memberships SET role = 'viewer'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let id = started["auth_req_id"].as_str().unwrap();
+    let (status, tokens) = poll(&world, &client, id).await;
+    assert_eq!(status, 200, "{tokens}");
+    assert_eq!(tokens["scope"], "openid");
+    let (_, access) = decode_jwt(tokens["access_token"].as_str().unwrap());
+    assert_eq!(access["scope"], "openid");
+    world.db.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_approval_is_for_the_scopes_the_users_role_holds_when_deciding() {
+    let Some(world) = world("ciba_role_change", json!({}), None).await else {
+        return;
+    };
+    let scope = "openid reports:read reports:write";
+    let extra = json!({ "scope": scope, "grant_types": [CIBA_GRANT, "refresh_token"] });
+    let client = ciba_client(&world, "poll", extra).await;
+    let set_role = async |role: &str| {
+        sqlx::query("UPDATE hekatekey_memberships SET role = $1")
+            .bind(role)
+            .execute(&world.pool)
+            .await
+            .unwrap();
+    };
+    let ask = [("scope", scope), ("login_hint", "ada@example.com")];
+    for channel in ["inbox", "page"] {
+        set_role("owner").await;
+        let (status, started) = bc_authorize(&world, &client, &ask).await;
+        assert_eq!(status, 200, "{started}");
+        let all = json!(["openid", "reports:read", "reports:write"]);
+        assert_eq!(pending(&world).await[0]["scopes"], all);
+        // Listed, shown and approved: what the role still holds.
+        set_role("viewer").await;
+        let asked = pending(&world).await.remove(0);
+        assert_eq!(asked["scopes"], json!(["openid", "reports:read"]));
+        let id = asked["id"].as_str().unwrap();
+        if channel == "inbox" {
+            inbox_decide(&world, id, "approve").await;
+        } else {
+            let browser = Browser::new(&world.app);
+            let page = browser
+                .open(&world.app.url(&format!("/approve/{id}")))
+                .await;
+            let page = browser
+                .login(&page.page(), "ada@example.com", PASSWORD)
+                .await
+                .page();
+            assert!(page.body.contains("reports:read"), "{}", page.body);
+            assert!(!page.body.contains("reports:write"), "{}", page.body);
+            browser
+                .submit(&page, &[], Some(("decision", "approve")))
+                .await
+                .page();
+        }
+        let audited: String = sqlx::query_scalar(
+            "SELECT metadata->>'scope' FROM hekatekey_audit_events \
+             WHERE event_type = 'authorization_granted' ORDER BY recorded_at DESC, event_id DESC LIMIT 1",
+        )
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+        assert_eq!(audited, "openid reports:read", "{channel}");
+        // The grant is what was approved, whatever the role becomes.
+        set_role("owner").await;
+        let id = started["auth_req_id"].as_str().unwrap();
+        let (status, tokens) = poll(&world, &client, id).await;
+        assert_eq!(status, 200, "{tokens}");
+        assert_eq!(tokens["scope"], "openid reports:read", "{channel}");
+        let token = tokens["refresh_token"].as_str().unwrap();
+        let form = [("grant_type", "refresh_token"), ("refresh_token", token)];
+        let basic = Some((client.0.as_str(), client.1.as_str()));
+        let (status, _, next) = post_form(&world.app, "/oauth/token", &form, basic).await;
+        assert_eq!(status, 200, "{next}");
+        assert_eq!(next["scope"], "openid reports:read", "{channel}");
+    }
     world.db.cleanup().await;
 }

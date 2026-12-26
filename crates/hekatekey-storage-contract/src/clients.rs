@@ -338,6 +338,49 @@ pub async fn federated_links_and_the_pairwise_salt(stores: &Stores) {
     suspend.unwrap();
     assert_eq!(by_email(acme).await.unwrap(), None);
 
+    // Disabled accounts and deleted organizations are refused too.
+    stores
+        .orgs
+        .add_member(acme, bob, role.0, role.1)
+        .await
+        .unwrap();
+    let carol = user(stores, "carol@example.com").await;
+    stores
+        .orgs
+        .add_member(acme, carol, role.0, role.1)
+        .await
+        .unwrap();
+    assert_eq!(
+        links
+            .member_by_email(acme, "bob@example.com")
+            .await
+            .unwrap(),
+        Some(bob)
+    );
+    stores.admin.set_user_disabled(bob, true).await.unwrap();
+    assert_eq!(
+        links
+            .member_by_email(acme, "bob@example.com")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        links
+            .member_by_email(acme, "carol@example.com")
+            .await
+            .unwrap(),
+        Some(carol)
+    );
+    stores.orgs.delete_organization(acme).await.unwrap();
+    assert_eq!(
+        links
+            .member_by_email(acme, "carol@example.com")
+            .await
+            .unwrap(),
+        None
+    );
+
     let salts = &stores.subject_salt;
     let first = salts.get_or_create(&[1u8; 32]).await.unwrap();
     assert_eq!(first, [1u8; 32]);

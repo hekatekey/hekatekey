@@ -1,6 +1,6 @@
 //! SAML: signing keys, Service Providers, who is signed in to them and how
-//! they know a user. Run with [`crate::saml_contract!`] and
-//! [`crate::saml_session_contract!`].
+//! they know a user. Run with [`crate::saml_contract!`],
+//! [`crate::saml_keycloak_contract!`] and [`crate::saml_session_contract!`].
 
 use std::sync::Arc;
 

@@ -144,6 +144,9 @@ pub struct ProofRequest<'a> {
     /// At a protected resource, the access token presented with the proof:
     /// `ath` is then required and checked. `None` at the token endpoint.
     pub access_token: Option<&'a str>,
+    /// The thumbprint of the key that access token is bound to (`cnf.jkt`):
+    /// a proof by another key is refused. `None` at the token endpoint.
+    pub bound_to: Option<&'a str>,
 }
 
 /// A proof that passed every check.
@@ -515,7 +518,8 @@ impl DpopVerifier {
         self.nonces.as_ref().map(|nonces| nonces.issue(now))
     }
 
-    /// Every check of the module doc comment, including replay.
+    /// Every check of the module doc comment, including replay. Only a
+    /// proof that passes all the others is remembered.
     pub async fn verify(
         &self,
         proof: &str,
@@ -625,6 +629,12 @@ pub fn verify_proof(
         return Err(DpopError::IatOutOfWindow);
     }
 
+    if let Some(bound_to) = request.bound_to {
+        if !bool::from(bound_to.as_bytes().ct_eq(jkt.as_bytes())) {
+            return Err(DpopError::KeyMismatch);
+        }
+    }
+
     if let Some(token) = request.access_token {
         let ath = claim_str(&claims, "ath")?;
         if !bool::from(ath.as_bytes().ct_eq(access_token_hash(token).as_bytes())) {
@@ -668,6 +678,7 @@ mod tests {
             method: "POST",
             url: URL,
             access_token: None,
+            bound_to: None,
         }
     }
 
@@ -1069,6 +1080,36 @@ mod tests {
                 .unwrap_err(),
             DpopError::Replayed
         );
+    }
+
+    // req: rfc9449-4.3-l, rfc9449-6-b
+    #[tokio::test]
+    async fn a_proof_by_another_key_is_not_remembered() {
+        let (key, other) = (EcKey::generate(), EcKey::generate());
+        let cache = Arc::new(MemoryReplayCache::new(1));
+        let verifier = DpopVerifier::new(DpopPolicy::default(), cache);
+        let bound_to = key.thumbprint();
+        let request = ProofRequest {
+            bound_to: Some(&bound_to),
+            ..request()
+        };
+        let proof = |key: &EcKey| {
+            let mut c = claims();
+            c["iat"] = json!(unix_now());
+            proof_with(key, header(key), c)
+        };
+        assert_eq!(
+            verifier
+                .verify(&proof(&other), &request, unix_now())
+                .await
+                .unwrap_err(),
+            DpopError::KeyMismatch
+        );
+        // The one place in the cache is still free.
+        verifier
+            .verify(&proof(&key), &request, unix_now())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
