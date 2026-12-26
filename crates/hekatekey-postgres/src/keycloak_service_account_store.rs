@@ -12,14 +12,16 @@ use std::collections::BTreeMap;
 
 use hekatekey_core::Error;
 use hekatekey_identity::keycloak_admin_roles::{
-    realm_management_client_id, AdminRole, REALM_MANAGEMENT,
+    broker_client_id, realm_management_client_id, AdminRole, BROKER, READ_TOKEN, REALM_MANAGEMENT,
 };
 use hekatekey_identity::keycloak_storage::ServiceAccount;
 use hekatekey_identity::oauth_client::ClientMetadata;
 use serde_json::json;
 use sqlx::types::Json;
-use sqlx::{PgConnection, PgExecutor, Row};
+use sqlx::{PgConnection, PgExecutor, Postgres, Row, Transaction};
 use uuid::Uuid;
+
+use crate::keycloak_store::lock_client_names;
 
 /// The schema (idempotent; run by [`crate::schema::migrate`]).
 pub const MIGRATIONS: &str = r#"
@@ -225,27 +227,26 @@ pub(crate) async fn set_group<'e>(
     Ok(())
 }
 
-/// Give the realm its `realm-management` client, the roles and their
-/// composites, whatever part of them is missing. The client has no grant
-/// and no secret: it only holds the roles, as Keycloak's bearer-only one.
-/// Returns the roles' ids by name.
-pub(crate) async fn seed_realm_management(
+/// A client that only holds roles, unless the realm has it: no grant and no
+/// secret, as Keycloak's bearer-only ones.
+async fn insert_roles_client(
     connection: &mut PgConnection,
     org_id: Uuid,
-) -> Result<BTreeMap<&'static str, Uuid>, Error> {
-    let client_id = realm_management_client_id(org_id);
+    client_id: &str,
+    name: &str,
+) -> Result<(), Error> {
     let metadata = ClientMetadata::from_json(&json!({
-        "client_name": "${client_realm-management}",
+        "client_name": format!("${{client_{name}}}"),
         "grant_types": [],
         "response_types": [],
         "token_endpoint_auth_method": "client_secret_basic"
     }))
-    .map_err(|e| Error::Internal(format!("the realm-management client: {}", e.description)))?;
+    .map_err(|e| Error::Internal(format!("the {name} client: {}", e.description)))?;
     sqlx::query(
         "INSERT INTO hekatekey_oauth_clients (client_id, org_id, source, metadata) \
          VALUES ($1, $2, 'admin', $3) ON CONFLICT DO NOTHING",
     )
-    .bind(&client_id)
+    .bind(client_id)
     .bind(org_id)
     .bind(Json(&metadata))
     .execute(&mut *connection)
@@ -256,11 +257,70 @@ pub(crate) async fn seed_realm_management(
          VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
     )
     .bind(org_id)
-    .bind(REALM_MANAGEMENT)
-    .bind(&client_id)
+    .bind(name)
+    .bind(client_id)
     .execute(&mut *connection)
     .await
     .map_err(db_err)?;
+    Ok(())
+}
+
+/// The realm's `broker` client and its `read-token` role, made where missing.
+/// A client an administrator already called so is the one.
+pub(crate) async fn seed_broker(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+) -> Result<Uuid, Error> {
+    lock_client_names(tx, org_id).await?;
+    let connection: &mut PgConnection = tx;
+    let named = "SELECT client_id FROM hekatekey_keycloak_clients \
+                 WHERE org_id = $1 AND keycloak_client_id = $2";
+    let known: Option<String> = sqlx::query_scalar(named)
+        .bind(org_id)
+        .bind(BROKER)
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(db_err)?;
+    let client_id = match known {
+        Some(client_id) => client_id,
+        None => {
+            let client_id = broker_client_id(org_id);
+            insert_roles_client(connection, org_id, &client_id, BROKER).await?;
+            client_id
+        }
+    };
+    sqlx::query(
+        "INSERT INTO hekatekey_keycloak_roles (role_id, org_id, client_id, name, description) \
+         VALUES (gen_random_uuid(), $1, $2, $3, $4) ON CONFLICT DO NOTHING",
+    )
+    .bind(org_id)
+    .bind(&client_id)
+    .bind(READ_TOKEN)
+    .bind(format!("${{role_{READ_TOKEN}}}"))
+    .execute(&mut *connection)
+    .await
+    .map_err(db_err)?;
+    sqlx::query_scalar(
+        "SELECT role_id FROM hekatekey_keycloak_roles \
+         WHERE org_id = $1 AND client_id = $2 AND name = $3",
+    )
+    .bind(org_id)
+    .bind(&client_id)
+    .bind(READ_TOKEN)
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(db_err)
+}
+
+/// Give the realm its `realm-management` client, the roles and their
+/// composites, whatever part of them is missing.
+/// Returns the roles' ids by name.
+pub(crate) async fn seed_realm_management(
+    connection: &mut PgConnection,
+    org_id: Uuid,
+) -> Result<BTreeMap<&'static str, Uuid>, Error> {
+    let client_id = realm_management_client_id(org_id);
+    insert_roles_client(connection, org_id, &client_id, REALM_MANAGEMENT).await?;
     let mut ids = BTreeMap::new();
     let (mut role_ids, mut names, mut descriptions) = (Vec::new(), Vec::new(), Vec::new());
     let (mut parents, mut children) = (Vec::new(), Vec::new());

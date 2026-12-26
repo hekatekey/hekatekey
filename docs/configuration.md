@@ -569,26 +569,119 @@ What the provider may do beyond that is off until turned on:
 | `allowIdpInitiated` | Accept a response to no request of this server, as from an application portal. Without it, a response is accepted only in the browser that started the sign-in. |
 | `groupMappings` | Pairs of `value`, a group the provider names, and `groupId`, a group here. Each sign-in puts the user in the mapped groups that are asserted and takes them out of the others. No other group is touched or made, and a group with a role that administers the realm cannot be mapped. |
 
-### New sign-ins at an OpenID Connect provider
+### Identity providers
 
-`auth_time` of a user who came in through an OpenID Connect identity provider
-(`/organizations/current/identity-providers`) is the one in the provider's ID
-token, or the time of the sign-in here when the provider does not say.
+An owner or administrator of an organization adds OpenID Connect and OAuth 2.0
+providers at `/organizations/current/identity-providers`, or through the
+Keycloak Admin API (`/admin/realms/{realm}/identity-provider/instances`).
+`providerPreset` says which, and fills in the endpoints and scopes:
+
+| `providerPreset` | Keycloak's `providerId` | An email counts as verified when |
+|---|---|---|
+| `google`, `linkedin`, `apple`, `generic_oidc` | `google`, `linkedin-openid-connect`, none, `oidc` | the ID token has `email_verified` |
+| `microsoft` | `microsoft` | the ID token has `xms_edov`, an optional claim to add to the application there |
+| `github` | `github` | the account's list of emails marks it verified, on github.com |
+| `gitlab` | `gitlab` | the account has a `confirmed_at`, on gitlab.com |
+| `bitbucket` | `bitbucket` | the account's list of emails marks it confirmed |
+| `x` | `twitter` | X sends it (`confirmed_email`) |
+| `paypal` | `paypal` | the profile has `email_verified` |
+| `facebook` | `facebook` | never |
+| `openshift`, `stack_overflow` | `openshift-v4`, `stackoverflow` | they send no email |
+| `generic_oauth2` | `oauth2` | the profile has `email_verified`, unless `claims.email` names another claim |
+
+A GitHub Enterprise Server or a GitLab of one's own may not confirm emails at
+all, so theirs count as verified only with the setting `confirmsEmails`.
+
+A Microsoft user is known by the `tid` and `oid` of the ID token, the same for
+every application, and is refused without them. A link that an earlier version
+made by `sub` is rewritten the next time its user signs in, or removed when the
+user has one by the new name, with an audit event (`broker_identity_renamed`)
+either way. Work and school and
+personal accounts follow the same rules; a personal account has not been tried
+with the real service.
+
+Only a verified email links to an account that exists, and only with
+`linkByVerifiedEmail`. Someone who comes without an email from Facebook, X,
+OpenShift or Stack Overflow gets an account of this organization alone, known
+by the user name there, or by `{alias}.{id}` when that is taken.
+
+X here is OAuth 2.0: the consumer key and secret that Keycloak's `twitter` used
+do not work, and the application needs an OAuth 2.0 client id and secret. Its
+address of return, as for all of them, is `/auth/broker/{org}/{alias}/callback`
+or `/realms/{realm}/broker/{alias}/endpoint`, whichever the sign-in started at.
+
+`settings` has the rest. A setting that means nothing to the provider is
+refused, and so is a name this server does not know. In the Admin API only
+who administers the whole realm adds a provider, changes who answers for its
+users, asks it for more (`defaultScope`, `offlineAccess`) or gives its tokens
+to more; `manage-identity-providers` alone does the rest. That API refuses an
+unknown `config` name that sounds like a restriction (a domain, a tenant, a
+filter) and names the others in the `Hekatekey-Without-Effect` header.
+
+| Setting | Meaning |
+|---|---|
+| `clientAuth` | How this server authenticates at the token endpoint: `client_secret_post` (the default; `client_secret_basic` for X), `client_secret_basic`, `client_secret_basic_unencoded` or `client_secret_jwt`. `private_key_jwt` is refused: it needs a key of the organization's own, which there is not yet. |
+| `clientAssertionAlg`, `clientAssertionAudience` | For `client_secret_jwt` only: the algorithm (`HS256` by default) and the `aud` (the token endpoint by default). |
+| `teamId`, `keyId` | Apple. With them `clientSecret` is the key's `.p8` file, and each request carries a secret signed with it that lasts a minute. Without them it is the JWT itself, which somebody has to renew. |
+| `tenantId` | Microsoft: a directory's id or domain, `common` (the default), `organizations` or `consumers`. A token's issuer must be the directory it says it is from, and that directory one the tenant allows. |
+| `hostedDomain` | Google: Workspace domains, comma-separated, or `*` for any. Everybody else is refused. |
+| `offlineAccess` | Google: ask for a refresh token. |
+| `claims` | `generic_oauth2`: the claim, or path (`profile.email`), with the `subject`, `username`, `name`, `givenName`, `familyName` and `email`. |
+| `claimFilter` | `{"name", "value"}`: only users who have the claim, with a value that the regular expression matches whole. |
+| `baseUrl`, `apiUrl` | The address of a GitHub Enterprise Server, a GitLab or an OpenShift; `apiUrl` is GitHub's, `{baseUrl}/api/v3` unless given. |
+| `confirmsEmails` | GitHub Enterprise Server and a GitLab of one's own: the installation confirms the emails of its accounts. |
+| `sandbox` | PayPal. |
+| `requestKey` | Stack Overflow, which requires it. |
+| `profileFields` | Facebook: more fields to ask for. |
+| `storeTokens` | Keep the tokens the provider issues, sealed under the root key. |
+| `grantReadToken` | Give the users this provider creates the role that reads them. |
+| `tokenReaders` | The `clientId`s of the applications that may read them; none by default. A name stays here when its client is deleted, and a client made with it later is a reader too: take it out. |
+| `shareRefreshToken` | Give those applications the refresh token too. |
+| `defaultProvider` | A sign-in goes straight to this provider, at most one of the organization's. Whoever comes back without having signed in gets the page, and so does a request with an empty `kc_idp_hint`. |
+| `hideOnLogin` | Leave it out of the sign-in page. `kc_idp_hint` still names it. |
+
+The client secret must be entered again when the kind of provider, the token
+endpoint, the client id or the way of authenticating changes.
+
+When the server that says who the users are changes, their links are removed,
+and do not come back with the old configuration: each user is linked, or
+created, as at a first sign-in. The audit event of the change
+(`identity_provider_updated`) says how many went, in `linksDropped`. A slash at
+the end of the issuer makes no other server: with `discover` the issuer stays
+as the provider's document writes it, and without it as given, which must be
+the one in its tokens. A sign-in under way during a change may be told to start
+again.
+
+With `storeTokens`, an application reads what the provider issued for its user at
+`GET /realms/{realm}/broker/{alias}/token`, with an access token that has the
+role `read-token` of the client `broker`, issued to one of the `tokenReaders`.
+The refresh token is left out unless `shareRefreshToken` is on, and each read is
+in the audit log. An access token about to end is refreshed first, once however
+many ask; when that fails, the next try is ten seconds later. Turning the setting off deletes them, and so does a new token
+endpoint or client id.
+
+When the user cancels at the provider or it fails, the browser returns to the
+sign-in page with a message. Signing out here does not sign out there.
+
+#### New and recent sign-ins
+
+`auth_time` of a user who came in through one of these providers is the one in
+the provider's ID token, or the time of the sign-in here when it does not say.
 
 When the application asks for a new sign-in (`prompt=login`, `max_age=0`, an
 action of the user's such as a new password) or a recent one (`max_age`), the
-provider must say when it was. It is asked with `prompt=login` and `max_age=0`
-for the first and with the application's `max_age` for the second. The answer is refused when `auth_time`
-is missing, or earlier than what was asked: than the moment the user was sent
-to the provider for a new sign-in, or than `max_age` ago. One minute of
-difference between the clocks is accepted. What that means for each provider:
+provider must say when it was. The answer is refused when `auth_time` is
+missing, or earlier than what was asked: than the moment the user was sent to
+the provider for a new sign-in, or than `max_age` ago. One minute of difference
+between the clocks is accepted.
 
-| Provider | A new or recent sign-in |
+| `providerPreset` | A new or recent sign-in |
 |---|---|
-| OpenID Connect | Works when the provider returns `auth_time`, which it must when it is sent a `max_age` (OpenID Connect Core, section 2). |
-| Google | Asked for `auth_time` with the `claims` parameter. Google returns it only to an app that is in production and verified and has [session age claims](https://developers.google.com/identity/siwg/security-bundle) turned on. Google has no way to ask for a new sign-in, so `prompt=login` succeeds only for a user who does sign in to Google again; with an open Google session it is refused. Use `max_age` with a time that suits the application. |
-| Microsoft | Returned once `auth_time` is an [optional claim](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference) of the ID token in the app registration. |
-| GitHub, and any provider without an ID token (no `jwksUri`) | Not available: OAuth 2.0 alone does not say when the user signed in. The sign-in is refused before the user is sent there. |
+| `generic_oidc` | Asked with `prompt=login` and `max_age=0`, or with the application's `max_age`. A provider that is sent a `max_age` must return `auth_time` (OpenID Connect Core, section 2). |
+| `microsoft` | Asked the same way. Add `auth_time` to the ID token in the app registration, where it is an [optional claim](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference). |
+| `google` | Asked for `auth_time` with the `claims` parameter. Google returns it only to an app that is in production and verified, with [session age claims](https://developers.google.com/identity/siwg/security-bundle) turned on. Nothing asks Google for a new sign-in: with a Google session already open, `prompt=login` is refused, and `max_age` is accepted while that session is recent enough. |
+| `apple` | Accepted when the ID token has a recent enough `auth_time`. Apple documents neither that claim nor a way to ask for a new sign-in. |
+| `linkedin`, `github`, `gitlab`, `bitbucket`, `x`, `paypal`, `facebook`, `openshift`, `stack_overflow`, `generic_oauth2` | Not available: LinkedIn's ID token does not say when the user signed in, and the others are OAuth 2.0, which has no way to. The user is not sent there and gets an error; as `defaultProvider` it is passed over and the sign-in page opens. |
 
 ### DPoP (sender-constrained tokens)
 

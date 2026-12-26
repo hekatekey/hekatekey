@@ -18,7 +18,9 @@ use std::collections::HashSet;
 
 use axum::http::Method;
 use hekatekey_identity::keycloak_admin_roles::AdminRole::{self, *};
-use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, AdminRoles};
+use hekatekey_identity::keycloak_admin_roles::{
+    broker_client_id, realm_management_client_id, AdminRoles, BROKER, REALM_MANAGEMENT,
+};
 use hekatekey_identity::keycloak_storage::RoleHolder;
 use hekatekey_identity::oauth_client::OAuthClient;
 use hekatekey_identity::role::Role;
@@ -362,15 +364,23 @@ impl Admin {
     }
 }
 
-/// The `realm-management` client and its roles are the same in every realm
-/// and not anyone's to change.
+/// The `realm-management` and `broker` clients and their roles are the same in
+/// every realm and not anyone's to change. A client an administrator named
+/// `broker` before there was that is not it.
 pub(super) fn check_not_built_in(realm: &Realm, client_id: Option<&str>) -> KcResult<()> {
-    if client_id == Some(realm_management_client_id(realm.org_id).as_str()) {
-        return Err(KcError::bad_request(
-            "realm-management and its roles are built in and cannot be changed",
-        ));
+    let built_in = [
+        (REALM_MANAGEMENT, realm_management_client_id(realm.org_id)),
+        (BROKER, broker_client_id(realm.org_id)),
+    ];
+    let found = built_in
+        .iter()
+        .find(|(_, id)| Some(id.as_str()) == client_id);
+    match found {
+        Some((name, _)) => Err(KcError::bad_request(format!(
+            "{name} and its roles are built in and cannot be changed"
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 #[cfg(test)]

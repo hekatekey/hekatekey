@@ -5,7 +5,7 @@
 
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration, Utc};
-use hekatekey_identity::broker::{IdentityProvider, ProviderPreset, ID_TOKEN_LEEWAY_SECONDS};
+use hekatekey_identity::broker::{IdentityProvider, SignInAge, ID_TOKEN_LEEWAY_SECONDS};
 use hekatekey_identity::jose::numeric_claim;
 use serde_json::{Map, Value};
 
@@ -13,8 +13,7 @@ use super::account::authenticated_since;
 use crate::oauth::interaction::Interaction;
 use crate::ApiError;
 
-/// How Google is asked for `auth_time`, which it then calls session age
-/// (<https://developers.google.com/identity/siwg/security-bundle>).
+/// `auth_time`, asked for as Google documents.
 const GOOGLE_CLAIMS: &str = r#"{"id_token":{"auth_time":{"essential":true}}}"#;
 
 /// Since when the user must have signed in at the provider for `interaction`,
@@ -26,14 +25,13 @@ pub(super) fn since(
     started: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    let since = authenticated_since(interaction?, now)?;
+    let since = authenticated_since(&interaction?.state.request, now)?;
     Some(if since < now { since } else { started })
 }
 
 /// `authorize_url`, asking for the sign-in the request that waits for it
 /// wants, and for its `auth_time`: `max_age` makes that claim required
-/// (OpenID Connect Core §2). Google has no way to ask for a new sign-in, only
-/// for the claim. Refused when the provider has no ID token to say it in.
+/// (OpenID Connect Core §2). Refused when the provider would not say.
 pub(super) fn ask(
     authorize_url: String,
     provider: &IdentityProvider,
@@ -43,20 +41,23 @@ pub(super) fn ask(
     let Some(since) = since(interaction, now, now) else {
         return Ok(authorize_url);
     };
-    if provider.jwks_uri.is_none() {
-        return Err(unknown_age());
-    }
     let mut url = url::Url::parse(&authorize_url)
         .map_err(|e| crate::internal_error("reading the authorization URL", e))?;
-    if provider.provider_preset == ProviderPreset::Google {
-        url.query_pairs_mut().append_pair("claims", GOOGLE_CLAIMS);
-    } else if since < now {
-        let age = (now - since).num_seconds().to_string();
-        url.query_pairs_mut().append_pair("max_age", &age);
-    } else {
-        url.query_pairs_mut()
-            .append_pair("prompt", "login")
-            .append_pair("max_age", "0");
+    match provider.provider_preset.sign_in_age() {
+        SignInAge::PromptAndMaxAge if since < now => {
+            let age = (now - since).num_seconds().to_string();
+            url.query_pairs_mut().append_pair("max_age", &age);
+        }
+        SignInAge::PromptAndMaxAge => {
+            url.query_pairs_mut()
+                .append_pair("prompt", "login")
+                .append_pair("max_age", "0");
+        }
+        SignInAge::EssentialClaim => {
+            url.query_pairs_mut().append_pair("claims", GOOGLE_CLAIMS);
+        }
+        SignInAge::Unasked => {}
+        SignInAge::Unknown => return Err(unknown_age()),
     }
     Ok(url.into())
 }
@@ -65,11 +66,16 @@ pub(super) fn ask(
 /// provider does not say and nobody asked. Refused when it is before `since`,
 /// not said although there is a `since`, or yet to come.
 pub(super) fn auth_time(
+    provider: SignInAge,
     claims: &Map<String, Value>,
     since: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Result<DateTime<Utc>, ApiError> {
-    let said = numeric_claim(claims, "auth_time").map_err(|e| refused(&e.to_string()))?;
+    let said = match provider {
+        // What describes the user is no ID token, whatever it has.
+        SignInAge::Unknown => None,
+        _ => numeric_claim(claims, "auth_time").map_err(|e| refused(&e.to_string()))?,
+    };
     let Some(said) = said else {
         return if since.is_some() {
             Err(unknown_age())
@@ -115,7 +121,8 @@ mod tests {
         let hour_ago = Some(now - Duration::hours(1));
         let read = |said: Value, since| {
             let claims = json!({ "auth_time": said });
-            auth_time(claims.as_object().unwrap(), since, now)
+            let provider = SignInAge::PromptAndMaxAge;
+            auth_time(provider, claims.as_object().unwrap(), since, now)
                 .ok()
                 .map(|t| t.timestamp())
         };
