@@ -172,9 +172,18 @@ pub async fn import(
 
     write_settings(&mut tx, org_id, plan, run, &mut summary).await?;
 
+    let mut client_policy = policy.clone();
+    if let Some(alg) = plan.organization_settings.signing_algorithm.as_deref() {
+        if let Some(pos) = client_policy.id_token_algs.iter().position(|a| a == alg) {
+            client_policy.id_token_algs[..=pos].rotate_right(1);
+        }
+    }
+
     let mut clients: BTreeMap<&str, String> = BTreeMap::new();
     for client in &plan.clients {
-        if let Some(id) = write_client(&mut tx, org_id, client, policy, &mut summary).await? {
+        if let Some(id) =
+            write_client(&mut tx, org_id, client, &client_policy, &mut summary).await?
+        {
             clients.insert(client.keycloak_client_id.as_str(), id);
         }
     }

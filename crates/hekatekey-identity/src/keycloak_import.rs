@@ -272,6 +272,8 @@ pub struct OrganizationSettingsPatch {
     pub session_ttl_hours: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_token_ttl_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signing_algorithm: Option<String>,
 }
 
 /// Settings that are deployment-wide in Hekatekey (`GlobalSettings`). The
@@ -724,15 +726,34 @@ fn plan_settings(
             report.push(Severity::Unmapped, format!("realm.{flag}"), message);
         }
     }
-    if let Some(alg) = &export.default_signature_algorithm {
-        report.push(
-            Severity::Info,
-            "realm.defaultSignatureAlgorithm",
-            format!(
-                "Keycloak signed with {alg}; Hekatekey signs with its deployment's \
-                 tokens.signingAlgorithm"
-            ),
-        );
+    if let Some(raw) = export
+        .default_signature_algorithm
+        .as_deref()
+        .map(str::trim)
+        .filter(|alg| !alg.is_empty())
+    {
+        if let Some(alg) = crate::signing_key::SigningAlgorithm::parse(raw) {
+            org.signing_algorithm = Some(alg.as_str().to_string());
+            report.push(
+                Severity::Info,
+                "realm.defaultSignatureAlgorithm",
+                format!(
+                    "imported as this organization's signingAlgorithm ({}); clear the override to \
+                     use the deployment default",
+                    alg.as_str()
+                ),
+            );
+        } else {
+            report.push(
+                Severity::Unmapped,
+                "realm.defaultSignatureAlgorithm",
+                format!(
+                    "Keycloak signed with {raw}, which Hekatekey does not sign with; tokens will \
+                     use the deployment's tokens.signingAlgorithm (supported per-realm values: \
+                     ML-DSA-65, ML-DSA-87, ES256, RS256, PS256)"
+                ),
+            );
+        }
     }
     if !export.identity_providers.is_empty() {
         report.push(
@@ -1820,6 +1841,7 @@ mod tests {
     fn realm_settings_map_or_are_reported() {
         let e = export(serde_json::json!({
             "realm": "test", "accessTokenLifespan": 30, "ssoSessionMaxLifespan": 36000,
+            "defaultSignatureAlgorithm": "RS256",
             "bruteForceProtected": true, "failureFactor": 5, "maxFailureWaitSeconds": 900,
             "registrationAllowed": true, "sslRequired": "external",
             "passwordPolicy": "length(12) and digits(1)"
@@ -1830,6 +1852,10 @@ mod tests {
             Some(60)
         );
         assert_eq!(plan.organization_settings.session_ttl_hours, Some(10));
+        assert_eq!(
+            plan.organization_settings.signing_algorithm.as_deref(),
+            Some("RS256")
+        );
         let lockout = plan.global_settings.lockout.as_ref().unwrap();
         assert_eq!((lockout.max_failures, lockout.lock_seconds), (5, 900));
         assert_eq!(plan.global_settings.signup.as_deref(), Some("open"));
@@ -1837,6 +1863,17 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.subject == "realm.passwordPolicy.digits"));
+
+        let unsupported = export(serde_json::json!({
+            "realm": "test", "defaultSignatureAlgorithm": "RS512"
+        }));
+        let plan = plan_import(&unsupported, &ImportOptions::default(), &mut || {
+            "x".to_string()
+        });
+        assert_eq!(plan.organization_settings.signing_algorithm, None);
+        assert!(plan.findings.iter().any(|f| {
+            f.severity == Severity::Unmapped && f.subject == "realm.defaultSignatureAlgorithm"
+        }));
     }
 
     #[test]

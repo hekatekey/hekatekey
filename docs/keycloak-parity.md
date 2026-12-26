@@ -59,9 +59,11 @@ P2 rows have no issue of their own; [#26](https://github.com/hekatekey/hekatekey
 - Default signing is **ML-DSA-65** (`kty: AKP`). Keycloak client libraries that
   pick the first JWKS key or only understand RSA/EC (older keycloak-js
   `public_key` use, keycloak-connect, `python-jose`) fail to verify tokens
-  unless the deployment signs with RS256/ES256. Treat as **P0 for
-  compatibility**: `tokens.signingAlgorithm` (`RS256`, `ES256`, `PS256`)
-  switches the whole deployment; a per-realm switch is open.
+  unless the deployment or the realm switches to RS256, ES256 or PS256:
+  `tokens.signingAlgorithm` switches the whole deployment, and per-organization
+  `signingAlgorithm` / `responseSigningAlgorithm` (or the Keycloak realm's
+  `defaultSignatureAlgorithm`) switches one realm while other realms keep
+  ML-DSA-65.
 - OAuth 2.1: no implicit, no password grant, no `plain` PKCE, no wildcard
   redirect URIs.
 

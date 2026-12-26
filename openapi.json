@@ -13426,6 +13426,14 @@
             "description": "Who may register clients into this organization through\n`POST /oauth/register`: `open`, `initial-access-token` or\n`disabled`.",
             "default": null
           },
+          "responseSigningAlgorithm": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the\nalgorithm ID tokens, JARM responses, back-channel logout tokens and\nJWT introspection responses for clients of this organization that\nregistered none are signed with. Absent/`null` follows this\norganization's `signingAlgorithm` when set, otherwise the global\n`tokens.responseSigningAlgorithm`.",
+            "default": null
+          },
           "sessionTtlHours": {
             "type": [
               "integer",
@@ -13433,6 +13441,14 @@
             ],
             "format": "int64",
             "description": "Session lifetime for sessions in this organization (1 to 8760\nhours).",
+            "default": null
+          },
+          "signingAlgorithm": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the\nalgorithm access tokens of this organization are signed with. Also\nbecomes this organization's default for signed responses unless\n`responseSigningAlgorithm` is set.",
             "default": null
           },
           "theme": {

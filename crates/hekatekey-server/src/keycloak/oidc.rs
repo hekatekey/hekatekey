@@ -629,15 +629,21 @@ fn introspection_response(token: Option<&str>, mut body: Map<String, Value>) -> 
 }
 
 /// Keycloak's `GET /realms/{realm}`.
+///
+/// Matches Keycloak's `PublicRealmResource.realmRep`: `public_key` always
+/// carries the active `RS256` RSA SubjectPublicKeyInfo DER (legacy clients
+/// assume RSA here; realms signing with `ES256`, `PS256` or `ML-DSA-*` are
+/// verified through the realm's JWKS at `/protocol/openid-connect/certs`).
 async fn realm_info(state: &HekatekeyState, realm: &Realm, issuer: &str) -> Response {
     let mut public_key = Value::Null;
     if !state.tokens.is_sealed() {
         // The RS256 key, bootstrapped like the JWKS route does.
         let _ = state.tokens.signer(SigningAlgorithm::Rs256).await;
     }
-    if let Ok(jwks) = state.tokens.jwks().await {
-        if let Some((n, e)) = jwks.keys.iter().find_map(|key| {
-            (key.kty == "RSA")
+    if let Ok((jwks, active_count)) = state.tokens.jwks_with_active_count().await {
+        let active = &jwks.keys[..active_count.min(jwks.keys.len())];
+        if let Some((n, e)) = active.iter().find_map(|key| {
+            (key.alg == SigningAlgorithm::Rs256.as_str() && key.kty == "RSA")
                 .then(|| key.n.as_deref().zip(key.e.as_deref()))
                 .flatten()
         }) {

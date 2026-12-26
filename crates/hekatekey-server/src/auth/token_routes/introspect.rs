@@ -183,9 +183,19 @@ pub async fn introspect(
         .ok_or_else(|| OAuthError::invalid_request("token is required"))?;
     let audience = caller.client_id.clone();
     let signing_alg = caller.signing_alg;
+    let caller_org_id = caller.org_id;
     let body = introspect_token(auth, &config, caller, token).await?;
     let mut response = if jwt {
-        let alg = signing_alg.unwrap_or(config.settings.response_signing_algorithm);
+        let alg = match signing_alg {
+            Some(alg) => alg,
+            None => {
+                auth.org_settings(caller_org_id)
+                    .await
+                    .map_err(|_| OAuthError::server("loading settings", "settings unavailable"))?
+                    .tokens
+                    .response_signing_algorithm
+            }
+        };
         let claims = serde_json::json!({
             "iss": config.issuer,
             "aud": audience,

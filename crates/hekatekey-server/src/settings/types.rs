@@ -457,6 +457,18 @@ pub struct OrganizationSettings {
     /// longer value is capped at the global one when used, because signing
     /// keys are retired on the global lifetime's schedule.
     pub access_token_ttl_seconds: Option<i64>,
+    /// `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the
+    /// algorithm access tokens of this organization are signed with. Also
+    /// becomes this organization's default for signed responses unless
+    /// `responseSigningAlgorithm` is set.
+    pub signing_algorithm: Option<String>,
+    /// `ML-DSA-65`, `ML-DSA-87`, `ES256`, `RS256` or `PS256`: the
+    /// algorithm ID tokens, JARM responses, back-channel logout tokens and
+    /// JWT introspection responses for clients of this organization that
+    /// registered none are signed with. Absent/`null` follows this
+    /// organization's `signingAlgorithm` when set, otherwise the global
+    /// `tokens.responseSigningAlgorithm`.
+    pub response_signing_algorithm: Option<String>,
     /// This organization's look, laid over the global theme field by field.
     pub theme: Option<ThemeSettings>,
     /// A host name (`login.acme.com`) whose requests are this

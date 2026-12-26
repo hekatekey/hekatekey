@@ -405,7 +405,10 @@ pub async fn metadata_response(state: &HekatekeyState) -> Result<Response, ApiEr
             "access tokens are not configured on this deployment: set the `issuer` or `publicUrl` setting",
         )
     })?;
-    let settings = state.global_settings().await?;
+    let settings = match crate::keycloak::current() {
+        Some(realm) => state.org_settings(realm.org_id).await?,
+        None => state.global_settings().await?,
+    };
     let catalog = settings.scope_catalog.scopes().clone();
     let mut document = discovery_document(&config, &catalog, &settings.clients, &settings.oauth);
     // RFC 9728 §4: the deployment-wide registrations (an organization's

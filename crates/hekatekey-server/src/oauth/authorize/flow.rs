@@ -7,13 +7,15 @@ use super::*;
 pub(crate) const JARM_TTL_SECONDS: i64 = 300;
 
 /// JARM §2.1: the response parameters as one JWT for `client_id`, signed
-/// with its `authorization_signed_response_alg` (RS256 by default, JARM
-/// §3; under a FAPI profile PS256 unless it registered PS256 or ES256).
-/// `iss` goes only inside the JWT (FAPI 2.0 Message Signing §5.4.1).
+/// with its `authorization_signed_response_alg` (else its organization's or
+/// deployment's `responseSigningAlgorithm`; under a FAPI profile PS256 unless
+/// it registered PS256 or ES256). `iss` goes only inside the JWT (FAPI 2.0
+/// Message Signing §5.4.1).
 pub(super) async fn jarm_response(
     state: &HekatekeyState,
     issuer: &str,
     client_id: &str,
+    org_id: Option<Uuid>,
     params: &[(&str, String)],
 ) -> Result<String, ApiError> {
     use hekatekey_identity::signing_key::SigningAlgorithm;
@@ -28,13 +30,20 @@ pub(super) async fn jarm_response(
     let alg = if crate::fapi::profile_for(state, &client).await?.is_fapi() {
         crate::fapi::fapi_signing_algorithm(registered)
     } else {
-        registered.unwrap_or(
-            state
-                .global_settings()
-                .await?
-                .tokens
-                .response_signing_algorithm,
-        )
+        match registered {
+            Some(alg) => alg,
+            None => {
+                let effective_org = client
+                    .org_id
+                    .or(org_id)
+                    .or_else(|| crate::keycloak::current().map(|realm| realm.org_id));
+                let settings = match effective_org {
+                    Some(org_id) => state.org_settings(org_id).await?,
+                    None => state.global_settings().await?,
+                };
+                settings.tokens.response_signing_algorithm
+            }
+        }
     };
     let now = Utc::now().timestamp();
     let mut claims = serde_json::Map::new();
@@ -72,7 +81,15 @@ pub(crate) async fn respond_to_client(
     reply: ClientResponse<'_>,
 ) -> Response {
     let all: Vec<(&str, String)> = if reply.mode.is_jwt() {
-        match jarm_response(state, reply.issuer, reply.client_id, &reply.params).await {
+        match jarm_response(
+            state,
+            reply.issuer,
+            reply.client_id,
+            reply.theme_org,
+            &reply.params,
+        )
+        .await
+        {
             Ok(jwt) => vec![("response", jwt)],
             Err(e) => return e.into_response(),
         }
