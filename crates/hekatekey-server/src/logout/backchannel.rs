@@ -153,10 +153,11 @@ pub async fn notice_ended_sessions(state: &HekatekeyState) -> Result<(u32, u32),
         let grants = store.ended_grants(BATCH).await?;
         let count = grants.len();
         for grant in grants {
-            let uri = match crate::clients::lookup_client(state, &grant.client_id, None).await {
-                Ok(client) => client.metadata.backchannel_logout_uri.clone(),
-                Err(_) => None,
-            };
+            let uri =
+                match crate::clients::lookup_client_even_disabled(state, &grant.client_id).await {
+                    Ok(client) => client.metadata.backchannel_logout_uri.clone(),
+                    Err(_) => None,
+                };
             if store.end_grant(&grant, uri.as_deref()).await? {
                 ended += 1;
                 if uri.is_some() {
@@ -178,7 +179,8 @@ pub async fn logout_token(
     issuer: &str,
     logout: &BackchannelLogout,
 ) -> Result<Option<String>, Error> {
-    let Ok(client) = crate::clients::lookup_client(state, &logout.client_id, None).await else {
+    let Ok(client) = crate::clients::lookup_client_even_disabled(state, &logout.client_id).await
+    else {
         return Ok(None);
     };
     let subjects = state.oauth.subject_resolver().await?;

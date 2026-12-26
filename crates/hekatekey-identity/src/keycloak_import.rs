@@ -321,6 +321,7 @@ pub struct PlannedClient {
     pub require_pkce: bool,
     /// CORS origins besides the redirect URIs' own.
     pub web_origins: Vec<String>,
+    pub enabled: bool,
 }
 
 impl std::fmt::Debug for PlannedClient {
@@ -988,11 +989,6 @@ fn plan_client(
         );
         return None;
     }
-    if client.enabled == Some(false) {
-        report.push(Severity::Skipped, subject, "disabled in Keycloak");
-        return None;
-    }
-
     let mut metadata = ClientMetadata {
         client_name: client
             .name
@@ -1300,6 +1296,7 @@ fn plan_client(
         secret_generated,
         first_party: !client.consent_required,
         require_pkce,
+        enabled: client.enabled != Some(false),
         web_origins,
     })
 }

@@ -9,13 +9,13 @@ a row updates it and the counts here.
 
 | Area | Rows | Implemented | Different | Partial | Missing | Open P0 | Open P1 | Open P2 |
 |---|---|---|---|---|---|---|---|---|
-| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 221 | 27 | 31 | 71 | 92 | 19 | 53 | 91 |
+| [OAuth 2.0, OpenID Connect, tokens and client policies](keycloak-parity/oidc.md) | 221 | 28 | 31 | 71 | 91 | 19 | 52 | 91 |
 | [Admin REST API, representations and realm import](keycloak-parity/admin-api.md) | 222 | 15 | 7 | 103 | 97 | 38 | 91 | 71 |
 | [Sign-in, account, credentials, pages and languages](keycloak-parity/authentication.md) | 177 | 6 | 17 | 48 | 106 | 40 | 79 | 35 |
 | [SAML, identity brokering, LDAP, organizations and SCIM](keycloak-parity/federation.md) | 184 | 9 | 17 | 42 | 116 | 45 | 52 | 61 |
 | [Authorization Services, admin permissions, workflows, events and sessions](keycloak-parity/authorization.md) | 123 | 10 | 12 | 18 | 83 | 25 | 46 | 30 |
 | [Configuration, CLI, clustering, Kubernetes, console and extensions](keycloak-parity/operations.md) | 190 | 11 | 38 | 67 | 74 | 5 | 83 | 53 |
-| **Total** | 1117 | 78 | 122 | 349 | 568 | 172 | 404 | 341 |
+| **Total** | 1117 | 79 | 122 | 349 | 567 | 172 | 403 | 341 |
 
 A row is a feature or a tight group of them, so the counts measure work and not
 a percentage of Keycloak. A feature that two areas touch (service accounts,
@@ -107,7 +107,7 @@ P2 rows have no issue of their own; [#26](https://github.com/hekatekey/hekatekey
 | JARM | | `implemented` | `jarm_e2e` | — | — | — |
 | FAPI 2.0 Security Profile and Message Signing | | `implemented` | `fapi_e2e` | — | — | — |
 | FAPI-CIBA | | `implemented` | `discovery.rs:296-318` | — | — | — |
-| SCIM 2.0 RFC 7643/7644 | Users, Groups, Bulk, filter, PATCH, `/Me`, discovery | `implemented` | `scim_*_e2e` (6 suites) | — | — | — |
+| SCIM 2.0 RFC 7643/7644 | Users, Groups, Bulk, filter, PATCH, discovery | `implemented`; `/Me` answers 501 | `scim_*_e2e` (6 suites) | — | — | — |
 | SSF 1.0 / CAEP / RISC | transmitter, streams, verification, push/poll | `implemented` | `ssf_e2e` | — | — | — |
 | UMA 2.0 Grant / Federated Authorization | | `missing` | — | — | P1 (Keycloak Authorization Services users) | XL |
 | SAML 2.0 Web SSO | | `partial` (service provider and identity provider) | `saml2_e2e` | — | P1 | L |

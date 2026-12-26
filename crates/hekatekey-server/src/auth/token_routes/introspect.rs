@@ -130,8 +130,8 @@ pub(super) fn wants_introspection_jwt(headers: &HeaderMap) -> bool {
 /// With `Accept: application/token-introspection+jwt` the answer is a
 /// signed JWT (RFC 9701): `iss`, `aud` (the caller's client id), `iat` and
 /// the response in `token_introspection`, typed `token-introspection+jwt`
-/// and signed with the caller's `introspection_signed_response_alg` (RS256
-/// by default).
+/// and signed with the caller's `introspection_signed_response_alg` (by
+/// default the deployment's `tokens.responseSigningAlgorithm`).
 #[utoipa::path(
     post,
     path = "/oauth/introspect",
@@ -265,6 +265,9 @@ pub(super) async fn introspect_token(
         {
             return Ok(inactive());
         }
+        if disabled(auth, &family.client_id).await? {
+            return Ok(inactive());
+        }
         let authorized_caller = family.client_id == caller.client_id
             || (caller.api_key.is_some() && family.client_id == FIRST_PARTY_CLIENT_ID);
         if !authorized_caller {
@@ -323,7 +326,7 @@ pub(super) async fn introspect_token(
     else {
         return Ok(inactive());
     };
-    if claims.org_id != caller.org_id {
+    if claims.org_id != caller.org_id || disabled(auth, &claims.client_id).await? {
         return Ok(inactive());
     }
     let general = claims.aud.contains(&config.audience());
@@ -368,6 +371,21 @@ pub(super) async fn introspect_token(
         acr: claims.acr.clone(),
         authorization_details: claims.authorization_details.clone(),
     })
+}
+
+/// Whether the client a token was issued to has been disabled
+/// (`AccessTokenIntrospectionProvider.java:295`).
+async fn disabled(auth: &HekatekeyState, client_id: &str) -> Result<bool, OAuthError> {
+    if !hekatekey_identity::oauth_client::looks_like_client_id(client_id) {
+        return Ok(false);
+    }
+    let client = auth
+        .oauth
+        .store
+        .get(client_id)
+        .await
+        .map_err(|e| OAuthError::server("introspecting a token", e))?;
+    Ok(client.is_some_and(|client| !client.enabled))
 }
 
 /// Who is asking to revoke (RFC 7009 §2.1).

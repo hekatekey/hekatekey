@@ -116,7 +116,11 @@ async fn migrations_are_idempotent() {
     let initial = hekatekey_postgres::schema::applied_migrations(&pool)
         .await
         .unwrap();
-    assert_eq!(initial.len(), 12, "all 12 versioned migrations recorded");
+    assert_eq!(
+        initial.len(),
+        hekatekey_postgres::schema::ALL_MIGRATIONS.len(),
+        "every versioned migration recorded"
+    );
     let expected_versions: Vec<&str> = hekatekey_postgres::schema::ALL_MIGRATIONS
         .iter()
         .map(|m| m.version)
@@ -160,7 +164,8 @@ async fn migrations_are_idempotent() {
         .await
         .unwrap();
     let saml_spec = hekatekey_postgres::schema::ALL_MIGRATIONS
-        .last()
+        .iter()
+        .find(|m| m.version == "0012_saml")
         .expect("0012_saml present");
     let saml_row = after_evolve
         .iter()

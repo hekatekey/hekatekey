@@ -30,8 +30,8 @@ What is supported, in short:
 - `response_type=code` only (no implicit or hybrid flows), `response_mode`
   `query` or `form_post` — or, JWT-secured (JARM), `jwt` / `query.jwt` or
   `form_post.jwt`: the response is then one JWT in `response`, signed with
-  the client's `authorization_signed_response_alg` (`RS256` by default,
-  `PS256` or `ES256`), carrying `iss`, `aud` (your client id), `exp` and
+  the client's `authorization_signed_response_alg` (`ML-DSA-65` by default,
+  or `ML-DSA-87`, `PS256`, `ES256`, `RS256`), carrying `iss`, `aud` (your client id), `exp` and
   the usual `code`/`state` or `error` parameters. Verify it against the
   JWKS before reading anything in it. A client may restrict itself to some
   modes with the `response_modes` metadata.
@@ -60,7 +60,10 @@ What is supported, in short:
   Pushing can be required per client (`require_pushed_authorization_requests`
   metadata) or for the whole server (`oauth.requirePushedAuthorizationRequests`).
 - ID tokens are signed with the client's `id_token_signed_response_alg`
-  (`RS256` by default, `PS256` or `ES256`). Access tokens are RFC 9068 JWTs
+  (`ML-DSA-65` by default, or `ML-DSA-87`, `PS256`, `ES256`, `RS256`; the
+  deployment sets the default with `tokens.responseSigningAlgorithm`). A
+  library that cannot verify ML-DSA needs one of the classical ones
+  registered for its client. Access tokens are RFC 9068 JWTs
   (`typ: at+jwt`).
 - Codes live 60 seconds by default, are single-use, and bound to the
   client, redirect URI and PKCE verifier. Presenting a code twice revokes

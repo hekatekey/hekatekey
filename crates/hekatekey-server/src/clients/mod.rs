@@ -259,6 +259,9 @@ pub enum ClientLookupError {
     /// No such client (or not in the organization asked for).
     #[error("unknown client")]
     Unknown,
+    /// The client is registered and disabled.
+    #[error("the client is disabled")]
+    Disabled,
     /// A metadata document client that could not be used.
     #[error(transparent)]
     MetadataDocument(#[from] CimdError),
@@ -273,14 +276,35 @@ pub enum ClientLookupError {
 /// - `https://...` — a client ID metadata document, fetched and cached, under
 ///   the domain policy of `org_id` (or the global one);
 /// - anything else — unknown.
+///
+/// A disabled client is an error of its own.
 pub async fn lookup_client(
     state: &HekatekeyState,
     client_id: &str,
     org_id: Option<Uuid>,
 ) -> Result<OAuthClient, ClientLookupError> {
-    lookup(state, client_id, org_id, false)
+    usable(lookup(state, client_id, org_id, false).await?).map(|(client, _)| client)
+}
+
+/// [`lookup_client`] in any organization, disabled clients included: for
+/// those who manage a client, and to tell it of a logout.
+pub(crate) async fn lookup_client_even_disabled(
+    state: &HekatekeyState,
+    client_id: &str,
+) -> Result<OAuthClient, ClientLookupError> {
+    lookup(state, client_id, None, false)
         .await
         .map(|(client, _)| client)
+}
+
+type Found = (OAuthClient, Option<String>);
+
+fn usable(found: Found) -> Result<Found, ClientLookupError> {
+    if found.0.enabled {
+        Ok(found)
+    } else {
+        Err(ClientLookupError::Disabled)
+    }
 }
 
 /// [`lookup_client`] in any organization, with the client's stored secret
@@ -291,7 +315,7 @@ pub(crate) async fn lookup_client_with_secret_hash(
     state: &HekatekeyState,
     client_id: &str,
 ) -> Result<(OAuthClient, Option<String>), ClientLookupError> {
-    lookup(state, client_id, None, true).await
+    usable(lookup(state, client_id, None, true).await?)
 }
 
 async fn lookup(

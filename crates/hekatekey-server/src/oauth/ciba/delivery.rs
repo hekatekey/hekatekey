@@ -495,6 +495,7 @@ async fn deliver_one(
     let client = match crate::clients::lookup_client(state, &request.client_id, None).await {
         Ok(client) => client,
         Err(crate::clients::ClientLookupError::Unknown)
+        | Err(crate::clients::ClientLookupError::Disabled)
         | Err(crate::clients::ClientLookupError::MetadataDocument(
             CimdError::InvalidUrl(_) | CimdError::InvalidDocument(_) | CimdError::HostNotAllowed,
         )) => {

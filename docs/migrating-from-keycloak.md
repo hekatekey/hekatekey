@@ -101,7 +101,7 @@ import rows of the
   users (`service-account-*`): Hekatekey clients use `client_credentials`
   directly.
 - Bearer-only clients (register the API as a resource server), SAML clients,
-  disabled clients, `client-secret-jwt` and `client-x509` clients (register them
+  `client-secret-jwt` and `client-x509` clients (register them
   in Hekatekey: `client_secret_jwt` needs a secret sealed under the root key, and
   Keycloak's X.509 subject is a regular expression), clients left with no OAuth
   2.1 grant or no exact redirect URI, and clients the registration policy
@@ -129,7 +129,7 @@ import rows of the
   `duplicateEmailsAllowed`.
 - Keycloak-specific client scopes (`roles`, `web-origins`, `acr`, `basic`,
   `microprofile-jwt`, `organization`, `service_account`) and protocol mappers
-  (custom claims are configured in Hekatekey).
+  (there is no way to add custom claims to tokens yet).
 - Identity providers, user federation, custom authentication flows, SMTP
   settings (SMTP lives in `hekatekey.toml`), user required actions and linked
   identity-provider accounts.

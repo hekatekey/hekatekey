@@ -211,6 +211,7 @@ pub(crate) async fn client(
             ..ClientMetadata::default()
         },
         source: ClientSource::Admin,
+        enabled: true,
         created_at: sp.created_at,
         updated_at: sp.updated_at,
         has_secret: false,

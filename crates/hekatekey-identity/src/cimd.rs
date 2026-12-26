@@ -178,6 +178,7 @@ pub fn validate_document(
         org_id: None::<Uuid>,
         metadata,
         source: ClientSource::MetadataDocument,
+        enabled: true,
         created_at: fetched_at,
         updated_at: fetched_at,
         has_secret: false,

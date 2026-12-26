@@ -5,6 +5,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
+use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::group::Group;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -13,7 +14,8 @@ use uuid::Uuid;
 use super::roles::group_role_view;
 use super::users::{all_records, representations};
 use super::{created, db, object, page, search_term, Admin, KcError, KcResult, Realm};
-use crate::HekatekeyState;
+use crate::auth::login_hardening::{record, ClientContext};
+use crate::{HekatekeyState, Principal};
 
 /// Every group of the organization with its path (`/parent/child`), in
 /// path order.
@@ -166,11 +168,22 @@ pub(super) async fn get(
     let realm = admin.realm(&state, &realm).await?;
     let all = group_paths(&state, realm.org_id).await?;
     let (path, group) = find(&state, &realm, &id).await?;
-    let mut value = group_tree(&all, &group, &path, 0);
-    let (realm_roles, client_roles) = group_role_view(&state, &realm, group.group_id).await?;
+    Ok(Json(with_roles(&state, &realm, &all, &group, &path).await?))
+}
+
+/// One group with its sub-groups and the roles mapped to it.
+async fn with_roles(
+    state: &HekatekeyState,
+    realm: &Realm,
+    all: &[(String, Group)],
+    group: &Group,
+    path: &str,
+) -> KcResult<Value> {
+    let mut value = group_tree(all, group, path, 0);
+    let (realm_roles, client_roles) = group_role_view(state, realm, group.group_id).await?;
     value["realmRoles"] = realm_roles;
     value["clientRoles"] = client_roles;
-    Ok(Json(value))
+    Ok(value)
 }
 
 pub(super) async fn by_path(
@@ -185,7 +198,26 @@ pub(super) async fn by_path(
         .iter()
         .find(|(p, _)| *p == wanted)
         .ok_or_else(|| KcError::not_found("Group path does not exist"))?;
-    Ok(Json(group_tree(&all, g, p, 0)))
+    Ok(Json(with_roles(&state, &realm, &all, g, p).await?))
+}
+
+/// The audit event of a change to a group: an admin event of the realm.
+async fn audit(
+    state: &HekatekeyState,
+    admin: &Admin,
+    context: &ClientContext,
+    realm: &Realm,
+    event: AuditEventType,
+    group_id: Uuid,
+) {
+    let mut entry = context
+        .event(event)
+        .maybe_org(Some(realm.org_id))
+        .metadata(json!({ "groupId": group_id.to_string(), "source": "keycloak-admin" }));
+    if let Principal::User { user_id, .. } = &admin.principal {
+        entry = entry.actor_user(*user_id);
+    }
+    record(state, entry).await;
 }
 
 fn group_name(body: &serde_json::Map<String, Value>) -> KcResult<String> {
@@ -242,11 +274,14 @@ async fn create_in(
 pub(super) async fn create(
     State(state): State<HekatekeyState>,
     admin: Admin,
+    context: ClientContext,
     Path(realm): Path<String>,
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
     let id = create_in(&state, &realm, None, body).await?;
+    let event = AuditEventType::ScimGroupCreated;
+    audit(&state, &admin, &context, &realm, event, id).await;
     Ok(created(&state, &format!("/admin/realms/{}/groups/{id}", realm.name)).await)
 }
 
@@ -275,12 +310,15 @@ pub(super) async fn children(
 pub(super) async fn create_child(
     State(state): State<HekatekeyState>,
     admin: Admin,
+    context: ClientContext,
     Path((realm, id)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
     let (_, parent) = find(&state, &realm, &id).await?;
     let child = create_in(&state, &realm, Some(parent.group_id), body).await?;
+    let event = AuditEventType::ScimGroupCreated;
+    audit(&state, &admin, &context, &realm, event, child).await;
     Ok(created(
         &state,
         &format!("/admin/realms/{}/groups/{child}", realm.name),
@@ -292,6 +330,7 @@ pub(super) async fn create_child(
 pub(super) async fn update(
     State(state): State<HekatekeyState>,
     admin: Admin,
+    context: ClientContext,
     Path((realm, id)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> KcResult<StatusCode> {
@@ -319,6 +358,8 @@ pub(super) async fn update(
                 .rename_group(realm.org_id, group.group_id, &name)
                 .await
                 .map_err(db("renaming a group"))?;
+            let event = AuditEventType::ScimGroupUpdated;
+            audit(&state, &admin, &context, &realm, event, group.group_id).await;
         }
     }
     Ok(StatusCode::NO_CONTENT)
@@ -328,6 +369,7 @@ pub(super) async fn update(
 pub(super) async fn delete(
     State(state): State<HekatekeyState>,
     admin: Admin,
+    context: ClientContext,
     Path((realm, id)): Path<(String, String)>,
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
@@ -337,6 +379,8 @@ pub(super) async fn delete(
         .groups
         .delete_group(realm.org_id, group.group_id)
         .await?;
+    let event = AuditEventType::ScimGroupDeleted;
+    audit(&state, &admin, &context, &realm, event, group.group_id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

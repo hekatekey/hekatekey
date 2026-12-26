@@ -721,7 +721,7 @@ async fn finish(
     if let Some(ended) = &ended {
         let sid = session_ref(ended.session_id).to_string();
         for client_id in &ended.clients {
-            let Ok(rp) = crate::clients::lookup_client(state, client_id, None).await else {
+            let Ok(rp) = crate::clients::lookup_client_even_disabled(state, client_id).await else {
                 continue;
             };
             if let Some(uri) = &rp.metadata.frontchannel_logout_uri {

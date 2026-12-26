@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HekateKey Documentation — Complete Reference</title>
-<meta name="description" content="Searchable reference documentation for HekateKey v0.2.0: installation, zero-env configuration, post-quantum cryptography (ML-DSA-65/87, ML-KEM-768, TLS 1.3 X25519MLKEM768), OAuth 2.1, OIDC, FAPI 2.0, DPoP, mTLS, CIBA, RAR, SCIM 2.0, SSF/CAEP, Tesseral UI, and Axum SDK.">
+<meta name="description" content="Searchable reference documentation for HekateKey v0.2.1: installation, zero-env configuration, post-quantum cryptography (ML-DSA-65/87, ML-KEM-768, TLS 1.3 X25519MLKEM768), OAuth 2.1, OIDC, FAPI 2.0, DPoP, mTLS, CIBA, RAR, SCIM 2.0, SSF/CAEP, Tesseral UI, and Axum SDK.">
 <link rel="canonical" href="https://hekatekey.dev/docs.html">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="HekateKey">
 <meta property="og:title" content="HekateKey Documentation — Complete Reference">
-<meta property="og:description" content="Complete reference documentation for HekateKey v0.2.0 with ⌘K instant search and deep anchors on every section.">
+<meta property="og:description" content="Complete reference documentation for HekateKey v0.2.1 with ⌘K instant search and deep anchors on every section.">
 <meta property="og:url" content="https://hekatekey.dev/docs.html">
 <meta property="og:image" content="https://hekatekey.dev/og-card.png">
 <link rel="icon" href="logo-mark.svg" type="image/svg+xml">
@@ -216,7 +216,7 @@ dialog.search-dialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filte
       <a class="brand" href="index.html">
         <img src="logo-mark.svg" alt="HekateKey mark" width="28" height="28">
         <span>hekatekey</span>
-        <span class="brand-sub">docs · v0.2.0</span>
+        <span class="brand-sub">docs · v0.2.1</span>
       </a>
     </div>
 
@@ -281,7 +281,7 @@ dialog.search-dialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filte
       <div class="nav-group-hd" data-doc-grp="3">UI, SDK &amp; Reference</div>
       <ul>
         <li><a href="#ui-console" data-doc-nav="ui-console">Tesseral UI &amp; Admin Console</a></li>
-        <li><a href="#crates-sdk" data-doc-nav="crates-sdk">6 Crates &amp; Axum SDK</a></li>
+        <li><a href="#crates-sdk" data-doc-nav="crates-sdk">8 Crates &amp; Axum SDK</a></li>
         <li><a href="#conformance" data-doc-nav="conformance">OIDF Conformance</a></li>
       </ul>
     </div>
@@ -289,7 +289,7 @@ dialog.search-dialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filte
 
   <main class="doc-main">
     <section class="doc-section" id="overview">
-      <div class="doc-kicker" data-doc-s="overview_k">HekateKey v0.2.0</div>
+      <div class="doc-kicker" data-doc-s="overview_k">HekateKey v0.2.1</div>
       <h1><span data-doc-s="overview_h">Overview &amp; Architectural Guarantees</span> <a class="anchor-link" href="#overview">#</a></h1>
       <p data-doc-html="overview_p">HekateKey replaces heavy JVM identity servers and per-MAU SaaS bills with one Apache-2.0 Rust binary (<code>hekatekey</code>) over PostgreSQL: WebAuthn Passkeys, encrypted TOTP, per-org OIDC brokering, OAuth 2.1, FAPI 2.0, AI agent delegation, Prometheus <code>/metrics</code>, and end-to-end NIST post-quantum crypto.</p>
       <div class="table-wrap">
@@ -313,13 +313,13 @@ dialog.search-dialog::backdrop { background: rgba(0, 0, 0, 0.52); backdrop-filte
 cargo install hekatekey
 
 # Or pull the multi-arch container image from GHCR
-docker pull ghcr.io/hekatekey/hekatekey:0.2.0</code></pre>
+docker pull ghcr.io/hekatekey/hekatekey:0.2.1</code></pre>
     </section>
 
     <section class="doc-section" id="configuration">
       <div class="doc-kicker" data-doc-s="config_k">Configuration</div>
       <h2><span data-doc-s="config_h">Zero-Env Configuration &amp; Seed Provisioning</span> <a class="anchor-link" href="#configuration">#</a></h2>
-      <p data-doc-html="config_p1"><code>hekatekey.toml</code> accepts only <code>database_url</code> and an optional <code>[smtp]</code> section. Any unknown key is rejected on startup.</p>
+      <p data-doc-html="config_p1"><code>hekatekey.toml</code> accepts only <code>database_url</code> and the optional <code>[smtp]</code> and <code>[telemetry]</code> sections. Any unknown key is rejected on startup.</p>
       <pre data-code-lang="toml"><code>database_url = "postgres://hekatekey@db.internal/hekatekey?sslmode=verify-full"
 
 [smtp] # optional; without it, mail logs to stdout
@@ -357,7 +357,7 @@ signingAlgorithm = "ML-DSA-65"</code></pre>
     </section>
 
     <section class="doc-section" id="pqc">
-      <div class="doc-kicker" data-doc-s="pqc_k">Cryptography · v0.2.0</div>
+      <div class="doc-kicker" data-doc-s="pqc_k">Cryptography · v0.2.1</div>
       <h2><span data-doc-s="pqc_h">Post-Quantum Cryptography (FIPS 203 &amp; 204)</span> <a class="anchor-link" href="#pqc">#</a></h2>
       <ul>
         <li data-doc-html="pqc_li1"><strong>TLS 1.3 Hybrid Key Exchange (<code>X25519MLKEM768</code>, FIPS 203):</strong> Native TLS termination (<code>hekatekey serve --tls-cert</code>), outbound HTTP clients (JWKS, CIMD, CIBA, SSF), SMTP (<code>lettre</code>), and PostgreSQL (<code>sqlx</code>) run exclusively on <code>rustls 0.23.49</code> + <code>aws-lc-rs</code>.</li>
@@ -409,13 +409,13 @@ signingAlgorithm = "ML-DSA-65"</code></pre>
     <section class="doc-section" id="ui-console">
       <div class="doc-kicker" data-doc-s="ui_k">Interfaces</div>
       <h2><span data-doc-s="ui_h">Tesseral Hosted UI &amp; Built-in Admin Console</span> <a class="anchor-link" href="#ui-console">#</a></h2>
-      <p data-doc-html="ui_p1">Hosted pages (<code>login</code>, <code>mfa</code>, <code>consent</code>, <code>organization</code>, <code>device</code>, <code>approve</code>, <code>logout</code>) are server-rendered with <strong>zero JavaScript</strong>, strict CSP (<code>frame-ancestors 'none'</code>), EN/PT-BR localization, and per-organization theme/CSS/template customization verified against the OIDF UI contract.</p>
+      <p data-doc-html="ui_p1">Hosted pages (<code>login</code>, <code>mfa</code>, <code>consent</code>, <code>organization</code>, <code>device</code>, <code>approve</code>, <code>logout</code>) are server-rendered with <strong>zero JavaScript</strong> (only the passkey button needs it), strict CSP (<code>frame-ancestors 'none'</code>), EN/PT-BR localization, and per-organization theme/CSS/template customization verified against the OIDF UI contract.</p>
       <p data-doc-html="ui_p2">The embedded <strong>Admin Console</strong> at <code>/console</code> requires no build step and manages unseal, signing-key rotation (including PQC keys), organizations, members, sessions, OAuth clients, API keys, AI agents, RFC 8707 resources, SCIM tokens, audit logs, deployment settings, and live Tesseral UI previews.</p>
     </section>
 
     <section class="doc-section" id="crates-sdk">
       <div class="doc-kicker" data-doc-s="crates_k">Rust Workspace</div>
-      <h2><span data-doc-s="crates_h">6 Core Crates &amp; Axum Resource SDK</span> <a class="anchor-link" href="#crates-sdk">#</a></h2>
+      <h2><span data-doc-s="crates_h">8 Crates &amp; Axum Resource SDK</span> <a class="anchor-link" href="#crates-sdk">#</a></h2>
       <div class="table-wrap">
         <table>
           <thead><tr><th data-doc-s="crates_th1">Crate</th><th data-doc-s="crates_th2">Version</th><th data-doc-s="crates_th3">Purpose</th></tr></thead>
@@ -425,19 +425,20 @@ signingAlgorithm = "ML-DSA-65"</code></pre>
             <tr><td><code>hekatekey-postgres</code></td><td>0.2.1</td><td data-doc-html="crates_r3">PostgreSQL storage implementations, schema migrations, settings, seal, and init.</td></tr>
             <tr><td><code>hekatekey-resource</code></td><td>0.2.1</td><td data-doc-html="crates_r4">Resource-server SDK with Axum layer: offline JWT/introspection, DPoP, mTLS binding, RFC 9728 metadata.</td></tr>
             <tr><td><code>hekatekey-server</code></td><td>0.2.1</td><td data-doc-html="crates_r5">Embeddable HTTP server (<code>router</code>, <code>HekateKeyState</code>), HekateKey hosted UI, <code>/console</code>, SMTP mailer.</td></tr>
-            <tr><td><code>hekatekey</code></td><td>0.2.1</td><td data-doc-html="crates_r6">Standalone <code>hekatekey</code> CLI binary (<code>init</code>, <code>serve</code>, <code>openapi</code>).</td></tr>
+            <tr><td><code>hekatekey</code></td><td>0.2.1</td><td data-doc-html="crates_r6">Standalone <code>hekatekey</code> CLI binary (<code>init</code>, <code>serve</code>, <code>import-keycloak</code>, <code>openapi</code>).</td></tr>
           </tbody>
         </table>
       </div>
-      <pre data-code-lang="rust"><code>use hekatekey_resource::{ResourceServer, ResourceServerConfig};
+      <pre data-code-lang="rust"><code>use std::sync::Arc;
+use hekatekey_resource::axum::ResourceLayer;
+use hekatekey_resource::{DpopMode, ResourceServer, ResourceServerConfig};
 
-let rs = ResourceServer::new(
-    ResourceServerConfig::new("https://api.example.com", "https://hekatekey.dev")
-        .require_dpop(true)
-)?;
+let mut config = ResourceServerConfig::new("https://api.example.com", "https://id.example.com");
+config.dpop = DpopMode::Required;
+let rs = Arc::new(ResourceServer::new(config)?);
 let router = axum::Router::new()
     .route("/reports", axum::routing::get(handler))
-    .layer(rs.layer());</code></pre>
+    .layer(ResourceLayer::new(rs));</code></pre>
     </section>
 
     <section class="doc-section" id="conformance">
