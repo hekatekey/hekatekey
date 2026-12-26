@@ -25,6 +25,7 @@ use hekatekey_identity::role::Role;
 use hekatekey_identity::session_lifetimes::ClientLifetimes;
 use hekatekey_identity::slug::{is_valid_slug, SLUG_RULE};
 use hekatekey_identity::storage::StoredClientPolicy;
+use hekatekey_identity::web_origin::is_origin;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -168,23 +169,6 @@ impl ClientPolicy {
         }
         problems
     }
-}
-
-pub(crate) fn is_origin(raw: &str) -> bool {
-    url::Url::parse(raw).is_ok_and(|url| {
-        let loopback = url.host_str().is_some_and(|host| {
-            host == "localhost"
-                || host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        });
-        (url.scheme() == "https" || (url.scheme() == "http" && loopback))
-            && url.host_str().is_some()
-            && url.path() == "/"
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && !raw.ends_with('/')
-    })
 }
 
 /// The policy in force for `client`.

@@ -15,6 +15,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::keycloak_representation::client::client_uuid;
 use hekatekey_identity::oauth_client::{ClientMetadata, ClientSource, OAuthClient};
 use hekatekey_identity::saml::keycloak::{self as rules, SIGNING_CERTIFICATE};
 use hekatekey_identity::saml::keys::generate_saml_signing_key;
@@ -25,7 +26,7 @@ use hekatekey_identity::saml::xmldsig::cert_pem_to_base64_body;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::clients::{actor, client_uuid, org_clients};
+use super::clients::{actor, org_clients};
 use super::{Admin, KcError, KcResult, Realm};
 use crate::auth::login_hardening::ClientContext;
 use crate::clients::registration::audit;
