@@ -16,7 +16,7 @@ use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::authorization_services::evaluate::{local_time, GroupNode, TooMuch};
 use hekatekey_identity::authorization_services::representation::{
-    export, mentioned_resources, mentioned_users, policy_json, resource_json, scope_json,
+    export, mentioned_queries, mentioned_users, policy_json, resource_json, scope_json,
     server_json, Directory, Draft, Form, NamedClient, NamedRole, Names, Refusal,
 };
 use hekatekey_identity::authorization_services::{
@@ -25,7 +25,7 @@ use hekatekey_identity::authorization_services::{
 };
 use hekatekey_identity::keycloak_representation::{client::client_uuid, role::MEMBERSHIP};
 use hekatekey_identity::oauth_client::{ClientMetadata, OAuthClient};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer as _};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
@@ -38,7 +38,7 @@ use crate::HekatekeyState;
 
 pub(crate) mod evaluation;
 
-use evaluation::off_thread;
+use evaluation::{in_place, Bounded, Place};
 
 const DEFAULT_MAX: i64 = 100;
 
@@ -58,7 +58,16 @@ pub(super) struct Server {
     settings: Settings,
     directory: Directory,
     moment: Moment,
+    /// Where work on it is done, from before it was read.
+    place: Option<Place>,
 }
+
+/// How much the URIs and attributes of the resources one request reads can
+/// take ([`Resource::size`]).
+const MAX_SIZE: usize = 16 << 20;
+
+/// What [`answer`] writes to.
+type Answer = serde_json::Serializer<Bounded>;
 
 /// What an earlier attempt read of a resource server at one moment: it went
 /// on changing between one read and the next.
@@ -113,10 +122,27 @@ async fn load(
         settings,
         directory,
         moment: moment.clone(),
+        place: None,
     })
 }
 
-/// [`load`], to change it: a client that can do more than the caller is not
+/// [`load`], once there is a place to work in: what is read for the work is
+/// a part of what it costs.
+async fn load_to_work(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &str,
+    id: &str,
+    moment: &Moment,
+) -> KcResult<Server> {
+    let org_id = admin.realm(state, realm).await?.org_id;
+    let place = evaluation::place(org_id).await?;
+    let mut server = load(state, admin, realm, id, moment).await?;
+    server.place = Some(place);
+    Ok(server)
+}
+
+/// [`load_to_work`], to change it: a client that can do more than the caller is not
 /// the caller's to change, as at the routes of the client itself.
 async fn load_to_change(
     state: &HekatekeyState,
@@ -125,7 +151,7 @@ async fn load_to_change(
     id: &str,
 ) -> KcResult<Server> {
     // Always of now: what is written has to be on top of it.
-    let server = load(state, admin, realm, id, &Moment::default()).await?;
+    let server = load_to_work(state, admin, realm, id, &Moment::default()).await?;
     admin
         .check_client(state, &server.realm, &server.client)
         .await?;
@@ -339,10 +365,17 @@ impl Server {
         let all = MAX_RESOURCES as i64 + 1;
         let query = ResourceQuery {
             max: Some(query.max.map_or(all, |max| max.min(all))),
-            max_scopes: Some(MAX_LINKS as i64 + 1),
+            max_scopes: query.max_scopes.or(Some(MAX_LINKS as i64 + 1)),
+            max_size: Some(MAX_SIZE as i64),
             ..query
         };
         let found = self.find(state, &query).await?;
+        if found.iter().map(Resource::size).sum::<usize>() > MAX_SIZE {
+            return Err(KcError::bad_request(format!(
+                "More than {} MiB of URIs and attributes: {instead}",
+                MAX_SIZE >> 20
+            )));
+        }
         for (count, most, what) in [
             (found.len(), MAX_RESOURCES, "resources"),
             (scopes_of(&found), MAX_LINKS, "scopes of the resources"),
@@ -363,18 +396,8 @@ impl Server {
         state: &HekatekeyState,
         mut resources: Vec<Resource>,
     ) -> KcResult<Vec<Resource>> {
-        let kinds: BTreeSet<String> = (resources.iter())
-            .filter(|resource| resource.owner != Owner::Server)
-            .filter_map(|resource| resource.kind.clone())
-            .collect();
         let mut known: HashSet<Uuid> = resources.iter().map(|resource| resource.id).collect();
-        if !kinds.is_empty() {
-            let query = ResourceQuery {
-                kinds: Some(kinds.into_iter().collect()),
-                owner: Some(Owner::Server),
-                brief: true,
-                ..ResourceQuery::default()
-            };
+        if let Some(query) = typed_query(&resources) {
             let instead = "too many have the type of a resource of a user";
             let typed = self.bounded(state, query, instead).await?;
             resources.extend(typed.into_iter().filter(|typed| known.insert(typed.id)));
@@ -422,29 +445,9 @@ impl Server {
     ) -> KcResult<Vec<Resource>> {
         let users = mentioned_users(body);
         self.know(state, users.clone()).await?;
-        let mentioned = mentioned_resources(body);
         let mut resources = Vec::new();
-        if !mentioned.is_empty() {
-            let query = ResourceQuery {
-                mentioned: Some(mentioned.clone()),
-                brief: true,
-                ..ResourceQuery::default()
-            };
-            resources = self.find(state, &query).await?;
-            // One of a user, by name: only its owner makes it that one.
-            let mentioned: HashSet<String> = mentioned.into_iter().collect();
-            for user in self.directory.users_named(&users) {
-                let query = ResourceQuery {
-                    owner: Some(Owner::User(user)),
-                    brief: true,
-                    ..ResourceQuery::default()
-                };
-                let instead = "one user has too many";
-                resources.extend(
-                    (self.bounded(state, query, instead).await?.into_iter())
-                        .filter(|resource| mentioned.contains(&resource.name)),
-                );
-            }
+        for query in mentioned_queries(body, &self.directory.users_named(&users)) {
+            resources.extend(self.bounded(state, query, "name fewer at once").await?);
         }
         resources.extend(more);
         let mut seen = HashSet::new();
@@ -464,13 +467,26 @@ impl Server {
         self.with_types(state, resources).await
     }
 
+    /// The place [`load_to_work`] waited for, or one from now on.
+    async fn place(&mut self) -> KcResult<Place> {
+        if let Some(place) = &self.place {
+            return Ok(place.clone());
+        }
+        let place = evaluation::place(self.realm.org_id).await?;
+        self.place = Some(place.clone());
+        Ok(place)
+    }
+
     /// Put changes together, knowing `resources`: `work` says which.
     async fn draft<T: Send + 'static>(
-        self,
+        mut self,
         resources: Vec<Resource>,
         work: impl FnOnce(&mut Draft<'_>) -> Result<T, Refusal> + Send + 'static,
     ) -> KcResult<Drafted<T>> {
-        let (server, drafted) = off_thread(move || {
+        let place = self.place().await?;
+        // Not for what comes after: writing waits for others.
+        self.place = None;
+        let (server, drafted) = in_place(place, move || {
             let drafted = {
                 let mut draft = Draft::new(self.settings.clone(), resources, &self.directory);
                 work(&mut draft).map(|made| (made, draft.changes))
@@ -513,10 +529,20 @@ impl<T> Drafted<T> {
     }
 }
 
-/// What `work` makes, as JSON: both where they hold up nothing else.
-async fn answer<T: Serialize>(work: impl FnOnce() -> T + Send + 'static) -> KcResult<Response> {
-    let written = off_thread(move || serde_json::to_vec(&work())).await?;
-    let written = written.map_err(|e| KcError::internal("an answer", e))?;
+/// The JSON that `work` writes of a resource server, where it holds up
+/// nothing else, and only so much of it ([`MAX_ANSWER`]).
+///
+/// [`MAX_ANSWER`]: evaluation::MAX_ANSWER
+async fn answer(
+    mut server: Server,
+    work: impl FnOnce(&Server, &mut Answer) -> serde_json::Result<()> + Send + 'static,
+) -> KcResult<Response> {
+    let place = server.place().await?;
+    let written = in_place(place, move || {
+        let mut out = Answer::new(Bounded::default());
+        work(&server, &mut out).map(|()| out.into_inner().0)
+    });
+    let written = written.await?.map_err(evaluation::unwritten)?;
     Ok(([(header::CONTENT_TYPE, "application/json")], written).into_response())
 }
 
@@ -650,10 +676,13 @@ pub(super) async fn turn_on(
     let (name, id) = (&realm.name, &id);
     let settings = &settings.cloned().map(Arc::new);
     let server = consistently(|| async move {
-        let server = load(state, admin, name, id, &Moment::default()).await?;
+        let now = Moment::default();
         match settings {
-            None => Ok(server),
-            Some(settings) => imported(state, server, settings.clone()).await,
+            None => load(state, admin, name, id, &now).await,
+            Some(settings) => {
+                let server = load_to_work(state, admin, name, id, &now).await?;
+                imported(state, server, settings.clone()).await
+            }
         }
     })
     .await?;
@@ -734,15 +763,20 @@ pub(super) async fn get_settings(
 ) -> KcResult<Response> {
     let moment = Moment::default();
     let (mut server, resources) = consistently(|| async {
-        let server = load(&state, &admin, &realm, &id, &moment).await?;
-        let resources = server.find(&state, &ResourceQuery::default()).await?;
+        let server = load_to_work(&state, &admin, &realm, &id, &moment).await?;
+        let instead = "an export holds no more";
+        let all = server.bounded(&state, ResourceQuery::default(), instead);
+        let resources = all.await?;
         Ok((server, resources))
     })
     .await?;
     let mut users = users_of_policies(&server.settings);
     users.extend(owners(&resources));
     server.know(&state, users).await?;
-    answer(move || export(&server.settings, &resources, &server.directory)).await
+    answer(server, move |server, out| {
+        export(&server.settings, &resources, &server.directory).serialize(out)
+    })
+    .await
 }
 
 pub(super) async fn import(
@@ -855,7 +889,7 @@ async fn filtered(
     };
     let candidates = server.bounded(state, patterned, instead).await?;
     let target = target.clone();
-    off_thread(move || {
+    in_place(server.place().await?, move || {
         let patterns = (candidates.iter()).flat_map(|r| r.uris.iter().map(String::as_str));
         let best = uri::best_match(patterns, &target).map(str::to_string);
         best.and_then(|best| candidates.into_iter().find(|r| r.uris.contains(&best)))
@@ -873,14 +907,14 @@ pub(super) async fn list_resources(
 ) -> KcResult<Response> {
     let moment = Moment::default();
     consistently(|| async {
-        let mut server = load(&state, &admin, &realm, &id, &moment).await?;
+        let mut server = load_to_work(&state, &admin, &realm, &id, &moment).await?;
         let found = filtered(&state, &mut server, &filter).await?;
         server.know(&state, owners(&found)).await?;
         let deep = filter.deep.unwrap_or(true);
-        answer(move || -> Vec<Value> {
+        answer(server, move |server, out| {
             let names = Names::new(&server.settings, &server.directory);
-            let shown = |resource| resource_json(resource, &names, deep);
-            found.iter().map(shown).collect()
+            // One at a time: together they can be longer than an answer.
+            out.collect_seq((found.iter()).map(|resource| resource_json(resource, &names, deep)))
         })
         .await
     })
@@ -1032,7 +1066,7 @@ pub(super) async fn of_resource(
         let server = load(&state, &admin, &realm, &id, &moment).await?;
         let resource = server.resource(&state, &resource).await?;
         if what == "attributes" {
-            return Ok(Json(json!(resource.attributes)));
+            return Ok(Json(json!(resource.attributes.unwrap_or_default())));
         }
         let all = server.with_types(&state, vec![resource.clone()]).await?;
         let resources: HashSet<Uuid> = all.iter().map(|resource| resource.id).collect();
@@ -1163,20 +1197,23 @@ pub(super) async fn update_scope(
     .await
 }
 
-async fn having_scope(
-    state: &HekatekeyState,
-    server: &Server,
-    scope: Uuid,
-    max: Option<i64>,
-) -> KcResult<Vec<Resource>> {
-    let query = ResourceQuery {
+fn having_scope(scope: Uuid) -> ResourceQuery {
+    ResourceQuery {
         any_scope: Some(vec![scope]),
-        max,
         brief: true,
         max_scopes: Some(0),
         ..ResourceQuery::default()
-    };
-    server.find(state, &query).await
+    }
+}
+
+/// The ids and names of what matches `query`.
+async fn named(state: &HekatekeyState, server: Server, query: ResourceQuery) -> KcResult<Response> {
+    let found = server.bounded(state, query, "list the resources").await?;
+    answer(server, move |_, out| {
+        let named = |r: &Resource| json!({ "_id": r.id, "name": r.name });
+        out.collect_seq(found.iter().map(named))
+    })
+    .await
 }
 
 pub(super) async fn delete_scope(
@@ -1187,7 +1224,11 @@ pub(super) async fn delete_scope(
     consistently(|| async {
         let server = load_to_change(&state, &admin, &realm, &id).await?;
         let scope = server.scope(&scope)?;
-        if !(having_scope(&state, &server, scope, Some(1)).await?).is_empty() {
+        let one = ResourceQuery {
+            max: Some(1),
+            ..having_scope(scope)
+        };
+        if !server.find(&state, &one).await?.is_empty() {
             return Err(KcError::bad_request(
                 "Scopes can not be removed while associated with resources.",
             ));
@@ -1210,23 +1251,20 @@ pub(super) async fn of_scope(
     State(state): State<HekatekeyState>,
     admin: Admin,
     Path((realm, id, scope, what)): Path<(String, String, String, String)>,
-) -> KcResult<Json<Value>> {
+) -> KcResult<Response> {
     let moment = Moment::default();
     consistently(|| async {
-        let server = load(&state, &admin, &realm, &id, &moment).await?;
+        let server = load_to_work(&state, &admin, &realm, &id, &moment).await?;
         let scope = server.scope(&scope)?;
         match what.as_str() {
-            "resources" => Ok(Json(
-                (having_scope(&state, &server, scope, None).await?.iter())
-                    .map(|resource| json!({ "_id": resource.id, "name": resource.name }))
-                    .collect(),
-            )),
-            "permissions" => Ok(Json(
-                (server.settings.policies.iter())
-                    .filter(|policy| policy.scopes.contains(&scope))
-                    .map(brief)
-                    .collect(),
-            )),
+            "resources" => named(&state, server, having_scope(scope)).await,
+            "permissions" => {
+                answer(server, move |server, out| {
+                    let all = server.settings.policies.iter();
+                    out.collect_seq(all.filter(|p| p.scopes.contains(&scope)).map(brief))
+                })
+                .await
+            }
             _ => Err(KcError::not_found("HTTP 404 Not Found")),
         }
     })
@@ -1262,13 +1300,13 @@ fn form(permission: bool, typed: bool, kind: PolicyKind) -> Form {
 }
 
 /// These policies, each with what it is about when `fields` asks for
-/// everything; `answered` makes the answer of them.
-async fn shown<T: Serialize>(
+/// everything; `alone`: not as a list.
+async fn shown(
     state: &HekatekeyState,
     server: Server,
     policies: Vec<(Policy, Form)>,
     fields: Option<&str>,
-    answered: impl FnOnce(Vec<Value>) -> T + Send + 'static,
+    alone: bool,
 ) -> KcResult<Response> {
     let full = fields == Some("*");
     let mut resources: HashMap<Uuid, Resource> = HashMap::new();
@@ -1292,7 +1330,7 @@ async fn shown<T: Serialize>(
             )));
         }
     }
-    answer(move || {
+    answer(server, move |server, out| {
         let names = Names::new(&server.settings, &server.directory);
         let shown = |(policy, form): (Policy, Form)| {
             let mut value = policy_json(&policy, form);
@@ -1307,7 +1345,12 @@ async fn shown<T: Serialize>(
             }
             value
         };
-        answered(policies.into_iter().map(shown).collect())
+        let mut all = policies.into_iter().map(shown);
+        if alone {
+            all.next().serialize(out)
+        } else {
+            out.collect_seq(all)
+        }
     })
     .await
 }
@@ -1320,8 +1363,7 @@ async fn shown_alone(
     form: Form,
     fields: Option<&str>,
 ) -> KcResult<Response> {
-    let alone = |mut shown: Vec<Value>| shown.pop();
-    shown(state, server, vec![(policy, form)], fields, alone).await
+    shown(state, server, vec![(policy, form)], fields, true).await
 }
 
 async fn list_where(
@@ -1346,7 +1388,8 @@ async fn list_where(
                 ..ResourceQuery::default()
             },
         };
-        let found = server.find(state, &query).await?;
+        let instead = "say more of the name of the resource";
+        let found = server.bounded(state, query, instead).await?;
         if found.is_empty() {
             return Ok(none());
         }
@@ -1388,8 +1431,7 @@ async fn list_where(
     let found = (found.into_iter())
         .map(|policy| (policy.clone(), formed(policy)))
         .collect();
-    let list = |shown: Vec<Value>| shown;
-    shown(state, server, found, q.fields.as_deref(), list).await
+    shown(state, server, found, q.fields.as_deref(), false).await
 }
 
 async fn search_where(
@@ -1418,7 +1460,7 @@ pub(super) async fn list_policies<const PERMISSION: bool>(
 ) -> KcResult<Response> {
     let moment = Moment::default();
     consistently(|| async {
-        let server = load(&state, &admin, &realm, &id, &moment).await?;
+        let server = load_to_work(&state, &admin, &realm, &id, &moment).await?;
         list_where(&state, server, PERMISSION, None, &q).await
     })
     .await
@@ -1432,7 +1474,7 @@ pub(super) async fn search_policy<const PERMISSION: bool>(
 ) -> KcResult<Response> {
     let moment = Moment::default();
     consistently(|| async {
-        let server = load(&state, &admin, &realm, &id, &moment).await?;
+        let server = load_to_work(&state, &admin, &realm, &id, &moment).await?;
         search_where(&state, server, PERMISSION, None, &q).await
     })
     .await
@@ -1526,7 +1568,7 @@ pub(super) async fn get_policy<const PERMISSION: bool>(
 ) -> KcResult<Response> {
     let moment = Moment::default();
     consistently(|| async {
-        let server = load(&state, &admin, &realm, &id, &moment).await?;
+        let server = load_to_work(&state, &admin, &realm, &id, &moment).await?;
         if let Some(kind) = PolicyKind::parse(&policy) {
             return list_where(&state, server, PERMISSION, Some(kind), &q).await;
         }
@@ -1573,7 +1615,8 @@ async fn write(
             brief: true,
             ..ResourceQuery::default()
         };
-        about = server.find(state, &query).await?;
+        let instead = "the policy is about too many";
+        about = server.bounded(state, query, instead).await?;
     }
     let resources = server.mentioned_by_policies(state, &body, about).await?;
     let mut body = object(body)?;
@@ -1651,44 +1694,44 @@ pub(super) async fn delete_policy(
 /// policy.
 async fn links(
     state: &HekatekeyState,
-    server: &Server,
-    policy: &Policy,
+    server: Server,
+    policy: Uuid,
     what: &str,
-) -> KcResult<Json<Value>> {
-    let shown = |policies: Vec<&Policy>| -> Value {
-        policies
-            .into_iter()
-            .map(|policy| policy_json(policy, Form::Typed(policy.kind)))
-            .collect()
-    };
-    let all = server.settings.policies.iter();
-    let applied: HashSet<&Uuid> = policy.policies.iter().collect();
-    Ok(Json(match what {
-        "associatedPolicies" => shown(all.filter(|other| applied.contains(&other.id)).collect()),
-        "dependentPolicies" => shown(
-            all.filter(|other| other.policies.contains(&policy.id))
-                .collect(),
-        ),
-        "scopes" => {
-            let names = Names::new(&server.settings, &server.directory);
-            (policy.scopes.iter())
-                .filter_map(|id| names.scopes.get(id))
-                .map(|scope| json!({ "id": scope.id, "name": scope.name }))
-                .collect()
-        }
+) -> KcResult<Response> {
+    let of = |server: &Server| server.settings.policy(policy).cloned();
+    let policy = of(&server).ok_or_else(|| KcError::not_found("Could not find policy"))?;
+    let what = match what {
         "resources" => {
             let query = ResourceQuery {
-                ids: Some(policy.resources.clone()),
+                ids: Some(policy.resources),
                 brief: true,
                 max_scopes: Some(0),
                 ..ResourceQuery::default()
             };
-            (server.find(state, &query).await?.iter())
-                .map(|resource| json!({ "_id": resource.id, "name": resource.name }))
-                .collect()
+            return named(state, server, query).await;
         }
+        "associatedPolicies" | "dependentPolicies" | "scopes" => what.to_string(),
         _ => return Err(KcError::not_found("HTTP 404 Not Found")),
-    }))
+    };
+    answer(server, move |server, out| {
+        let shown = |policy: &Policy| policy_json(policy, Form::Typed(policy.kind));
+        let all = server.settings.policies.iter();
+        match what.as_str() {
+            "associatedPolicies" => {
+                let applied: HashSet<&Uuid> = policy.policies.iter().collect();
+                out.collect_seq(all.filter(|p| applied.contains(&p.id)).map(shown))
+            }
+            "dependentPolicies" => {
+                out.collect_seq(all.filter(|p| p.policies.contains(&policy.id)).map(shown))
+            }
+            _ => {
+                let names = Names::new(&server.settings, &server.directory);
+                let scopes = policy.scopes.iter().filter_map(|id| names.scopes.get(id));
+                out.collect_seq(scopes.map(|s| json!({ "id": s.id, "name": s.name })))
+            }
+        }
+    })
+    .await
 }
 
 type OfTyped = Path<(String, String, String, String)>;
@@ -1702,12 +1745,10 @@ pub(super) async fn get_typed<const PERMISSION: bool>(
 ) -> KcResult<Response> {
     let moment = Moment::default();
     consistently(|| async {
-        let server = load(&state, &admin, &realm, &id, &moment).await?;
+        let server = load_to_work(&state, &admin, &realm, &id, &moment).await?;
         let Some(kind) = PolicyKind::parse(&first) else {
-            let policy = server.policy(&first)?;
-            return Ok(links(&state, &server, policy, &second)
-                .await?
-                .into_response());
+            let policy = server.policy(&first)?.id;
+            return links(&state, server, policy, &second).await;
         };
         if second == "search" {
             return search_where(&state, server, PERMISSION, Some(kind), &q).await;
@@ -1758,16 +1799,17 @@ pub(super) async fn of_typed(
     State(state): State<HekatekeyState>,
     admin: Admin,
     Path((realm, id, kind, policy, what)): Path<(String, String, String, String, String)>,
-) -> KcResult<Json<Value>> {
+) -> KcResult<Response> {
     let moment = Moment::default();
     consistently(|| async {
-        let server = load(&state, &admin, &realm, &id, &moment).await?;
+        let server = load_to_work(&state, &admin, &realm, &id, &moment).await?;
         let kind = kind_or_404(&kind)?;
         let policy = server.policy(&policy)?;
         if policy.kind != kind {
             return Err(KcError::not_found("Could not find policy"));
         }
-        links(&state, &server, policy, &what).await
+        let policy = policy.id;
+        links(&state, server, policy, &what).await
     })
     .await
 }

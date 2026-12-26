@@ -1,13 +1,15 @@
 //! The Authorization Services of a client in a realm import, inside the
 //! importer's transaction: all of them, or none and why.
 
+use std::collections::HashSet;
+
 use hekatekey_core::Error;
 use hekatekey_identity::authorization_services::evaluate::GroupNode;
 use hekatekey_identity::authorization_services::representation::{
-    mentioned_users, Directory, Draft, NamedClient, NamedRole,
+    mentioned_queries, mentioned_users, typed_query, Directory, Draft, NamedClient, NamedRole,
 };
 use hekatekey_identity::authorization_services::{
-    Applied, ResourceQuery, ResourceServer, Target, NEEDS_CONFIDENTIAL,
+    Applied, ResourceServer, Target, NEEDS_CONFIDENTIAL,
 };
 use hekatekey_identity::keycloak_representation::client::client_uuid;
 use serde_json::Value;
@@ -34,11 +36,20 @@ pub(crate) async fn import(
         Err(Error::Validation { .. }) => return Ok(Some(NEEDS_CONFIDENTIAL.into())),
         enabled => enabled?,
     };
-    let directory = directory(&mut attempt, org_id, &mentioned_users(exported)).await?;
+    let users = mentioned_users(exported);
+    let directory = directory(&mut attempt, org_id, &users).await?;
     let Some(current) = settings(&mut attempt, client_id).await? else {
         return Ok(Some("the client does not exist".into()));
     };
-    let known = resources(&mut attempt, client_id, &ResourceQuery::default()).await?;
+    let mut known = Vec::new();
+    for query in mentioned_queries(exported, &directory.users_named(&users)) {
+        known.extend(resources(&mut attempt, client_id, &query).await?);
+    }
+    if let Some(query) = typed_query(&known) {
+        known.extend(resources(&mut attempt, client_id, &query).await?);
+    }
+    let mut seen = HashSet::new();
+    known.retain(|resource| seen.insert(resource.id));
     let revision = current.revision;
     let mut draft = Draft::new(current, known, &directory);
     if let Err(refusal) = draft.import(exported) {

@@ -46,6 +46,7 @@ use hekatekey_identity::saml::keycloak::is_saml;
 use hekatekey_identity::storage::StoredClientPolicy;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use tracing::Instrument;
 use uuid::Uuid;
 
 use super::permissions::check_not_built_in;
@@ -342,6 +343,21 @@ pub(super) async fn create(
     context: ClientContext,
     Path(realm): Path<String>,
     Json(body): Json<Value>,
+) -> KcResult<Response> {
+    // To its end, even if whoever asked goes away: a client is made with all
+    // that was asked for, or not at all.
+    let made = make(state, admin, context, realm, body).in_current_span();
+    tokio::spawn(made)
+        .await
+        .map_err(|e| KcError::internal("creating a client", e))?
+}
+
+async fn make(
+    state: HekatekeyState,
+    admin: Admin,
+    context: ClientContext,
+    realm: String,
+    body: Value,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
     let body = object(body)?;

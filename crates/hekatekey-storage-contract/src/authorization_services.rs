@@ -47,7 +47,7 @@ fn resource(name: &str, scopes: &[&Scope]) -> Resource {
         icon_uri: None,
         owner: Owner::Server,
         owner_managed_access: false,
-        attributes: BTreeMap::new(),
+        attributes: Some(BTreeMap::new()),
         scopes: scopes.iter().map(|scope| scope.id).collect(),
     }
 }
@@ -206,7 +206,10 @@ pub async fn a_resource_server_reads_back_what_was_written(stores: &Authorizatio
         uris: vec!["/album/{id}".into(), "/Album".into()],
         icon_uri: Some("https://x/a".into()),
         owner_managed_access: true,
-        attributes: BTreeMap::from([("k".to_string(), vec!["v".to_string(), "w".to_string()])]),
+        attributes: Some(BTreeMap::from([(
+            "k".to_string(),
+            vec!["v".to_string(), "w".to_string()],
+        )])),
         ..resource("album", &[&edit, &view])
     };
     // A name is unique for an owner.
@@ -852,7 +855,7 @@ pub async fn settings_and_resources_are_read_at_one_moment(stores: &Authorizatio
     let full = Resource {
         kind: Some("album".into()),
         uris: vec!["/a".into()],
-        attributes: BTreeMap::from([("a".into(), vec!["b".into()])]),
+        attributes: Some(BTreeMap::from([("a".into(), vec!["b".into()])])),
         display_name: Some("Full".into()),
         icon_uri: Some("/i".into()),
         ..resource("full", &[&settings.scopes[0]])
@@ -865,12 +868,31 @@ pub async fn settings_and_resources_are_read_at_one_moment(stores: &Authorizatio
     };
     let short = Resource {
         uris: Vec::new(),
-        attributes: BTreeMap::new(),
+        attributes: None,
         display_name: None,
         icon_uri: None,
-        ..full
+        ..full.clone()
     };
     assert_eq!(resources(stores, &api, &brief).await, [short]);
+    // Attributes that were not read are not written over.
+    let unread = Resource {
+        attributes: None,
+        ..full.clone()
+    };
+    let set = [Change::SetResource(unread.clone())];
+    assert_eq!(apply(stores, &api, &set).await, Applied::Done);
+    assert_eq!(resources(stores, &api, &named("full")).await, [full]);
+    let none = Resource {
+        id: Uuid::new_v4(),
+        name: "none".into(),
+        ..unread
+    };
+    let added = [Change::AddResource(none)];
+    assert_eq!(apply(stores, &api, &added).await, Applied::Done);
+    let none = resources(stores, &api, &named("none")).await.remove(0);
+    assert_eq!(none.attributes, Some(BTreeMap::new()));
+    let gone = [Change::DeleteResource(none.id)];
+    assert_eq!(apply(stores, &api, &gone).await, Applied::Done);
 
     // Only so many scopes, of all the resources together. Each has one.
     let api = &api;
@@ -887,6 +909,38 @@ pub async fn settings_and_resources_are_read_at_one_moment(stores: &Authorizatio
     };
     for (most, expected) in [(None, 21), (Some(50), 21), (Some(5), 5), (Some(0), 0)] {
         assert_eq!(read(most).await, (21, expected), "{most:?}");
+    }
+
+    // Only so much of URIs and attributes: up to the first that is too much.
+    let big = |name: &str| Resource {
+        kind: Some("big".into()),
+        uris: vec!["/caf\u{e9}".into(), "/b".into()],
+        attributes: Some(BTreeMap::from([
+            ("none".into(), Vec::new()),
+            ("some".into(), vec!["v".into(), "\u{e9}".into()]),
+        ])),
+        ..resource(name, &[])
+    };
+    let one = big("b1").size() as i64;
+    assert_eq!(one, 6 + 2 + 4 + 4 + 1 + 2 + 6 * 32);
+    let more = ["b1", "b2", "b3"].map(|name| Change::AddResource(big(name)));
+    assert_eq!(apply(stores, api, &more).await, Applied::Done);
+    for (max_size, expected) in [
+        (None, 3),
+        (Some(3 * one), 3),
+        (Some(2 * one), 3),
+        (Some(2 * one - 1), 2),
+        (Some(0), 1),
+    ] {
+        let query = ResourceQuery {
+            kinds: Some(vec!["big".into()]),
+            max_size,
+            ..ResourceQuery::default()
+        };
+        let found = resources(stores, api, &query).await;
+        let names: Vec<&str> = found.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["b1", "b2", "b3"][..expected], "{max_size:?}");
+        assert_eq!(found[0].uris.len(), 2);
     }
 }
 

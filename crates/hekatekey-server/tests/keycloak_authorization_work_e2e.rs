@@ -80,5 +80,27 @@ async fn work_on_a_resource_server_waits_for_a_place() {
     }
     drop(held);
     assert_eq!(get("/settings").await.status, 200);
+
+    // Whoever creates a client can go before it has its settings: it gets
+    // them all the same.
+    let held = hold_authorization_work().await;
+    let left = json!({ "clientId": "left", "secret": "vault-secret",
+                       "redirectUris": ["https://app.example.test/callback"],
+                       "authorizationServicesEnabled": true,
+                       "authorizationSettings": { "scopes": [{ "name": "lend" }] } });
+    let left = world.admin(Method::POST, "/clients", left);
+    let answered = tokio::time::timeout(Duration::from_secs(2), left).await;
+    assert!(answered.is_err(), "answered without a place");
+    drop(held);
+    let made = "SELECT count(*) FROM hekatekey_authz_scopes s \
+                JOIN hekatekey_keycloak_clients c USING (client_id) \
+                WHERE c.keycloak_client_id = 'left' AND s.name = 'lend'";
+    let made = async {
+        while world.number(made).await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let made = tokio::time::timeout(Duration::from_secs(20), made).await;
+    assert!(made.is_ok(), "a client without its settings");
     world.done().await;
 }

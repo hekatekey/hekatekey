@@ -1208,7 +1208,7 @@ mod tests {
             icon_uri: None,
             owner: Owner::Server,
             owner_managed_access: false,
-            attributes: BTreeMap::new(),
+            attributes: None,
             scopes: scopes.iter().map(|id| Uuid::from_u128(*id)).collect(),
         }
     }

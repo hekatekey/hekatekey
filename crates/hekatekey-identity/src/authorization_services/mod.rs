@@ -151,7 +151,9 @@ pub struct Resource {
     pub icon_uri: Option<String>,
     pub owner: Owner,
     pub owner_managed_access: bool,
-    pub attributes: BTreeMap<String, Vec<String>>,
+    /// `None` when they were not read ([`ResourceQuery::brief`]) or not said:
+    /// written, it leaves those there are.
+    pub attributes: Option<BTreeMap<String, Vec<String>>>,
     pub scopes: Vec<Uuid>,
 }
 
@@ -364,12 +366,28 @@ impl Settings {
     }
 }
 
+/// What each URI, attribute and value counts for besides its text.
+pub const TEXT_SIZE: usize = 32;
+
+impl Resource {
+    /// What its URIs and attributes take, about: they are most of what a
+    /// resource can hold.
+    pub fn size(&self) -> usize {
+        let attributes = self.attributes.iter().flatten();
+        let attributes = attributes.flat_map(|(name, values)| std::iter::once(name).chain(values));
+        (self.uris.iter().chain(attributes))
+            .map(|text| text.len() + TEXT_SIZE)
+            .sum()
+    }
+}
+
 /// Which resources to read. Every condition given must hold; the answer is
 /// ordered by name.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResourceQuery {
     pub ids: Option<Vec<Uuid>>,
-    /// The id, or the whole name of one the resource server owns.
+    /// The id, or the whole name of one that `owner` has; without `owner`,
+    /// of one that the resource server has.
     pub mentioned: Option<Vec<String>>,
     /// Part of the name, without case; `*` stands for anything.
     pub name_like: Option<String>,
@@ -394,6 +412,9 @@ pub struct ResourceQuery {
     /// as many, others may be missing: a reader asks for one more than it
     /// can use.
     pub max_scopes: Option<i64>,
+    /// No more after those whose [`Resource::size`] together is more than
+    /// this: the first that is too much is there, for the reader to see.
+    pub max_size: Option<i64>,
 }
 
 /// One change to a resource server. An `Add` is of something new, a `Set`

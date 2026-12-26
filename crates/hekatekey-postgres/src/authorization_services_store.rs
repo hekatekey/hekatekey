@@ -14,7 +14,7 @@ use hekatekey_core::Error;
 use hekatekey_identity::authorization_services::{
     Applied, AuthorizationServicesStore, Change, Enforcement, Logic, Owner, Policy, PolicyKind,
     Reference, Resource, ResourceQuery, ResourceServer, Scope, Settings, Strategy, Target,
-    NEEDS_CONFIDENTIAL,
+    NEEDS_CONFIDENTIAL, TEXT_SIZE,
 };
 use hekatekey_identity::oauth_client::ClientMetadata;
 use hekatekey_identity::role::normalize_role;
@@ -366,6 +366,12 @@ pub(crate) async fn enable(
     server: &ResourceServer,
 ) -> Result<bool, Error> {
     let mut tx = conn.begin().await.map_err(db_err)?;
+    // The organization before the client, as its deletion does.
+    sqlx::query("SELECT 1 FROM hekatekey_organizations WHERE org_id = $1 FOR KEY SHARE")
+        .bind(org_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
     // Whoever changes the metadata waits here, or is waited for.
     let metadata: Option<Json<ClientMetadata>> = sqlx::query_scalar(
         "SELECT metadata FROM hekatekey_oauth_clients WHERE client_id = $1 AND org_id = $2 \
@@ -578,10 +584,25 @@ pub(crate) async fn resources(
     client_id: &str,
     query: &ResourceQuery,
 ) -> Result<Vec<Resource>, Error> {
-    let mut sql: QueryBuilder<Postgres> = QueryBuilder::new(if query.brief {
+    let max_size = query.max_size.filter(|_| !query.brief);
+    let mut sql: QueryBuilder<Postgres> = QueryBuilder::new(match max_size {
+        None => String::new(),
+        // As `Resource::size`; `before`: that of those before it.
+        Some(_) => {
+            "SELECT * FROM (SELECT *, sum(size) OVER (ORDER BY name, resource_id) - size AS before \
+         FROM (SELECT r.*, \
+             (SELECT coalesce(sum(octet_length(uri) + {TEXT}), 0) FROM unnest(r.uris) uri) \
+             + (SELECT coalesce(sum(octet_length(a.key) + {TEXT} \
+                    + (SELECT coalesce(sum(octet_length(v) + {TEXT}), 0) \
+                       FROM jsonb_array_elements_text(a.value) v)), 0) \
+                FROM jsonb_each(r.attributes) a) AS size FROM ("
+                .replace("{TEXT}", &TEXT_SIZE.to_string())
+        }
+    });
+    sql.push(if query.brief {
         "SELECT r.resource_id, r.name, NULL::text AS display_name, r.kind, '{}'::text[] AS uris, \
          NULL::text AS icon_uri, r.owner_user, r.owner_account, r.owner_managed_access, \
-         '{}'::jsonb AS attributes FROM hekatekey_authz_resources r WHERE r.client_id = "
+         NULL::jsonb AS attributes FROM hekatekey_authz_resources r WHERE r.client_id = "
     } else {
         "SELECT r.* FROM hekatekey_authz_resources r WHERE r.client_id = "
     });
@@ -594,9 +615,13 @@ pub(crate) async fn resources(
     if let Some(mentioned) = &query.mentioned {
         sql.push(" AND (r.resource_id::text = ANY(")
             .push_bind(mentioned)
-            .push(") OR (r.owner_user IS NULL AND r.owner_account IS NULL AND r.name = ANY(")
+            .push(") OR (r.name = ANY(")
             .push_bind(mentioned)
-            .push(")))");
+            .push(")");
+        if query.owner.is_none() {
+            sql.push(" AND r.owner_user IS NULL AND r.owner_account IS NULL");
+        }
+        sql.push("))");
     }
     for (column, value) in [("name", &query.name_like), ("kind", &query.kind_like)] {
         if let Some(value) = value {
@@ -645,11 +670,16 @@ pub(crate) async fn resources(
         .push_bind(query.first.max(0))
         .push(" LIMIT ")
         .push_bind(query.max.filter(|max| *max >= 0));
+    if let Some(max_size) = max_size {
+        sql.push(") r) sized) summed WHERE before <= ")
+            .push_bind(max_size)
+            .push(" ORDER BY name, resource_id");
+    }
     let rows = sql.build().fetch_all(&mut *conn).await.map_err(db_err)?;
 
     let mut found = Vec::with_capacity(rows.len());
     for row in &rows {
-        let attributes: Json<BTreeMap<String, Vec<String>>> =
+        let attributes: Option<Json<BTreeMap<String, Vec<String>>>> =
             row.try_get("attributes").map_err(db_err)?;
         let user: Option<Uuid> = row.try_get("owner_user").map_err(db_err)?;
         let account: Option<Uuid> = row.try_get("owner_account").map_err(db_err)?;
@@ -662,7 +692,7 @@ pub(crate) async fn resources(
             icon_uri: row.try_get("icon_uri").map_err(db_err)?,
             owner: user.or(account).map_or(Owner::Server, Owner::User),
             owner_managed_access: row.try_get("owner_managed_access").map_err(db_err)?,
-            attributes: attributes.0,
+            attributes: attributes.map(|attributes| attributes.0),
             scopes: Vec::new(),
         });
     }
@@ -923,11 +953,11 @@ async fn write_resource(
         "INSERT INTO hekatekey_authz_resources \
              (resource_id, client_id, org_id, name, display_name, kind, uris, icon_uri, \
               owner_user, owner_account, owner_managed_access, attributes) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, coalesce($12, '{}'::jsonb))"
     } else {
         "UPDATE hekatekey_authz_resources SET name = $4, display_name = $5, kind = $6, \
              uris = $7, icon_uri = $8, owner_user = $9, owner_account = $10, \
-             owner_managed_access = $11, attributes = $12 \
+             owner_managed_access = $11, attributes = coalesce($12, attributes) \
          WHERE resource_id = $1 AND client_id = $2 AND org_id = $3"
     })
     .bind(resource.id)
@@ -941,7 +971,7 @@ async fn write_resource(
     .bind(user)
     .bind(account)
     .bind(resource.owner_managed_access)
-    .bind(Json(&resource.attributes))
+    .bind(resource.attributes.as_ref().map(Json))
     .execute(&mut *conn)
     .await?;
     if written(&result) == Applied::Missing {

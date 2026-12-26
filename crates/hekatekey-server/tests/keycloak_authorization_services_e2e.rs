@@ -1460,6 +1460,229 @@ async fn changes_at_the_same_time_are_all_made_or_refused() {
     db.cleanup().await;
 }
 
+/// As in Keycloak, what is not said about the attributes leaves them as they
+/// are, by whichever way a resource is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resource_written_without_its_attributes_keeps_them() {
+    let (app, db, _pool) = setup!("kc_authz_attributes");
+    let acme = acme(&app).await;
+    let ana = acme.user("ana").await;
+    let server = acme.resource_server("vault", json!({})).await;
+    let resources = format!("{server}/resource");
+    let kept = json!({ "color": ["red", "blue"] });
+    for owner in [None, Some(json!({ "id": ana }))] {
+        let mut album = json!({ "name": "Album", "attributes": kept });
+        if let Some(owner) = &owner {
+            album["owner"] = owner.clone();
+        }
+        let made = acme.add(&resources, album.clone()).await;
+        let path = format!("{resources}/{}", made["_id"].as_str().unwrap());
+        album.as_object_mut().unwrap().remove("attributes");
+        let mut with_id = album.clone();
+        with_id["_id"] = made["_id"].clone();
+        // More of the same resource, in one import, keeps them too.
+        let import = |album: &Value, uri: &str| {
+            let mut again = album.clone();
+            again["uris"] = json!([uri]);
+            json!({ "resources": [album, again] })
+        };
+        for (way, body) in [
+            ("by name", album.clone()),
+            ("by id", with_id.clone()),
+            ("import by name", import(&album, "/a")),
+            ("import by id", import(&with_id, "/b")),
+        ] {
+            let done = if way.starts_with("import") {
+                acme.post(&format!("{server}/import"), body).await
+            } else {
+                acme.put(&path, body).await
+            };
+            assert_eq!(done.status, 204, "{way} {owner:?}: {}", done.text);
+            let read = acme.get(&path).await.body;
+            assert_eq!(read["attributes"], kept, "{way} {owner:?}: {read}");
+        }
+        assert_eq!(acme.get(&path).await.body["uris"], json!(["/b"]));
+        // A policy about it reads it in brief, and does not write it.
+        let about = json!({ "name": format!("about {}", owner.is_some()),
+                            "resources": [made["_id"]] });
+        acme.add(&format!("{server}/permission/resource"), about)
+            .await;
+        assert_eq!(acme.get(&path).await.body["attributes"], kept);
+        with_id["attributes"] = json!({});
+        assert_eq!(acme.put(&path, with_id).await.status, 204);
+        assert_eq!(acme.get(&path).await.body["attributes"], json!({}));
+    }
+    db.cleanup().await;
+}
+
+/// A member's token has only the scopes their role holds, and an evaluation
+/// is of such a token.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_evaluation_has_the_scopes_the_members_role_holds() {
+    let (app, db, pool) = setup!("kc_authz_role_scopes");
+    let acme = acme(&app).await;
+    let ana = acme.user("ana").await;
+    let server = acme.resource_server("vault", json!({})).await;
+    let write = json!({ "name": "reports:write", "protocol": "openid-connect" });
+    let write = acme.create("/client-scopes", write).await;
+    let client = server.strip_suffix("/authz/resource-server").unwrap();
+    let link = format!("{client}/default-client-scopes/{write}");
+    assert_eq!(acme.put(&link, Value::Null).await.status, 204);
+    let settings = json!({
+        "resources": [{ "name": "Reports" }, { "name": "Claimed" }],
+        "policies": [
+            { "name": "writes", "type": "client-scope",
+              "config": { "clientScopes": "[{\"id\":\"reports:write\",\"required\":true}]" } },
+            { "name": "says so", "type": "regex",
+              "config": { "targetClaim": "scope", "pattern": ".*reports:write.*" } },
+            { "name": "reports", "type": "resource",
+              "config": { "resources": "[\"Reports\"]", "applyPolicies": "[\"writes\"]" } },
+            { "name": "claimed", "type": "resource",
+              "config": { "resources": "[\"Claimed\"]", "applyPolicies": "[\"says so\"]" } }
+        ]
+    });
+    let imported = acme.post(&format!("{server}/import"), settings).await;
+    assert_eq!(imported.status, 204, "{}", imported.text);
+    for (role, expected) in [("member", "PERMIT"), ("viewer", "DENY")] {
+        sqlx::query("UPDATE hekatekey_memberships SET role = $1 WHERE user_id = $2::uuid")
+            .bind(role)
+            .bind(&ana)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for resource in ["Reports", "Claimed"] {
+            let ask = json!({ "userId": ana, "resources": [{ "name": resource }] });
+            let (status, answer) = acme.evaluate(&server, ask).await;
+            assert_eq!(status, expected, "{role} {resource}: {answer}");
+        }
+    }
+    // Who gets no token has no evaluation either.
+    sqlx::query("UPDATE hekatekey_memberships SET status = 'suspended' WHERE user_id = $1::uuid")
+        .bind(&ana)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ask = json!({ "userId": ana, "resources": [{ "name": "Reports" }] });
+    let evaluate = format!("{server}/policy/evaluate");
+    acme.refused(&evaluate, ask, 400, "is not active").await;
+    db.cleanup().await;
+}
+
+/// What an evaluation reads is limited, also when it asks for little of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_evaluation_reads_only_so_many_scopes_of_resources() {
+    let (app, db, pool) = setup!("kc_authz_links");
+    let acme = acme(&app).await;
+    let server = acme.resource_server("vault", json!({})).await;
+    let first = json!({ "name": "0", "type": "album", "scopes": [{ "name": "0" }] });
+    acme.add(&format!("{server}/resource"), first).await;
+    for sql in [
+        "INSERT INTO hekatekey_authz_scopes (scope_id, client_id, name) \
+         SELECT gen_random_uuid(), client_id, n::text \
+         FROM hekatekey_authz_servers, generate_series(1, 499) n",
+        "INSERT INTO hekatekey_authz_resources \
+         (resource_id, client_id, org_id, name, kind, uris, owner_managed_access, attributes) \
+         SELECT gen_random_uuid(), client_id, org_id, n::text, 'album', '{}', false, '{}' \
+         FROM hekatekey_authz_resources, generate_series(1, 200) n",
+        "INSERT INTO hekatekey_authz_resource_scopes (resource_id, scope_id) \
+         SELECT resource_id, scope_id FROM hekatekey_authz_resources, hekatekey_authz_scopes \
+         ON CONFLICT DO NOTHING",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    let ask = json!({ "resources": [{ "type": "album", "scopes": [{ "name": "0" }] }] });
+    let evaluate = format!("{server}/policy/evaluate");
+    acme.refused(&evaluate, ask.clone(), 400, "100000").await;
+    let one = "DELETE FROM hekatekey_authz_resources WHERE name = '1'";
+    sqlx::query(one).execute(&pool).await.unwrap();
+    assert_eq!(acme.evaluate(&server, ask).await.0, "DENY");
+    db.cleanup().await;
+}
+
+/// Who deletes an organization takes it first and its clients then: so does
+/// who turns a client into a resource server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_becomes_a_resource_server_after_its_organization_is_held() {
+    let (app, db, pool) = setup!("kc_authz_order");
+    let acme = acme(&app).await;
+    acme.robot("robot").await;
+    let robot = acme.client_id("robot").await;
+    let client = format!("/clients/{robot}");
+    let on = json!({ "authorizationServicesEnabled": true });
+    let mut held = pool.begin().await.unwrap();
+    let organization = "SELECT 1 FROM hekatekey_organizations o WHERE EXISTS \
+                        (SELECT 1 FROM hekatekey_oauth_clients c WHERE c.org_id = o.org_id) \
+                        FOR UPDATE";
+    sqlx::query(organization).execute(&mut *held).await.unwrap();
+    let free = async {
+        let waiting = "SELECT count(*) FROM pg_stat_activity \
+                       WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        for _ in 0..400 {
+            let count: i64 = sqlx::query_scalar(waiting).fetch_one(&pool).await.unwrap();
+            if count > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let clients = "SELECT 1 FROM hekatekey_oauth_clients FOR UPDATE NOWAIT";
+        let locked = sqlx::query(clients).execute(&mut *held).await;
+        held.rollback().await.unwrap();
+        locked
+    };
+    let (answer, locked) = tokio::join!(acme.put(&client, on), free);
+    assert!(locked.is_ok(), "{locked:?}");
+    assert_eq!(answer.status, 204, "{}", answer.text);
+    db.cleanup().await;
+}
+
+/// What is read whole is limited in number and in length.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_or_a_list_holds_only_so_much() {
+    let (app, db, pool) = setup!("kc_authz_export");
+    let acme = acme(&app).await;
+    let server = acme.resource_server("vault", json!({})).await;
+    let first = json!({ "name": "first", "scopes": [{ "name": "read" }] });
+    acme.add(&format!("{server}/resource"), first).await;
+    let scopes = acme.get(&format!("{server}/scope")).await.body;
+    let scope = scopes[0]["id"].as_str().unwrap();
+    let settings = format!("{server}/settings");
+    let all = format!("{server}/resource?max=-1");
+    let having = format!("{server}/scope/{scope}/resources");
+    let more = "INSERT INTO hekatekey_authz_resources \
+                (resource_id, client_id, org_id, name, uris, owner_managed_access, attributes) \
+                SELECT gen_random_uuid(), client_id, org_id, n::text, '{}', false, $2 \
+                FROM hekatekey_authz_resources, generate_series(1, $1) n WHERE name = 'first'";
+    let linked = "INSERT INTO hekatekey_authz_resource_scopes (resource_id, scope_id) \
+                  SELECT resource_id, scope_id \
+                  FROM hekatekey_authz_resources, hekatekey_authz_scopes ON CONFLICT DO NOTHING";
+    let others = "DELETE FROM hekatekey_authz_resources WHERE name <> 'first'";
+    for (count, length, said) in [
+        (10_000, 0, "More than 10000 resources"),
+        (17, 1 << 20, "More than 16 MiB"),
+        // Read, and longer once it is written.
+        (15, 1 << 20, "longer than 16 MiB"),
+    ] {
+        // A quotation mark is two characters in JSON.
+        let attributes = json!({ "a": ["\"".repeat(length)] });
+        let made = sqlx::query(more).bind(count).bind(attributes);
+        made.execute(&pool).await.unwrap();
+        sqlx::query(linked).execute(&pool).await.unwrap();
+        for path in [&settings, &all] {
+            let read = acme.get(path).await;
+            assert_eq!(read.status, 400, "{path} {said}");
+            assert!(read.text.contains(said), "{path}: {}", read.text);
+        }
+        // Without what is long, it is only the number.
+        let read = acme.get(&having).await;
+        assert_eq!(read.status, if length == 0 { 400 } else { 200 }, "{said}");
+        sqlx::query(others).execute(&pool).await.unwrap();
+        for path in [&settings, &all, &having] {
+            assert_eq!(acme.get(path).await.status, 200, "{path}");
+        }
+    }
+    db.cleanup().await;
+}
+
 /// The clients every realm has are nobody's to change, so none of them is made
 /// a resource server.
 #[tokio::test(flavor = "multi_thread")]

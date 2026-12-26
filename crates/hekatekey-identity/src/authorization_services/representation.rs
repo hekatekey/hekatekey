@@ -317,9 +317,8 @@ const RESOURCE_FIELDS: [&str; 14] = [
     "resource_scopes",
 ];
 
-/// The names and ids of resources a representation mentions, for its reader
-/// to load before a [`Draft`].
-pub fn mentioned_resources(body: &Value) -> Vec<String> {
+/// The names and ids of resources a representation mentions.
+fn mentioned_resources(body: &Value) -> Vec<String> {
     let mut found = BTreeSet::new();
     let mut add = |value: Option<&Value>| match value {
         Some(Value::Array(values)) => {
@@ -345,6 +344,39 @@ pub fn mentioned_resources(body: &Value) -> Vec<String> {
         }
     }
     found.into_iter().collect()
+}
+
+/// What finds the resources `body` mentions, `users` being those it names:
+/// a resource of a user, by name, is only found with its owner.
+pub fn mentioned_queries(body: &Value, users: &BTreeSet<Uuid>) -> Vec<ResourceQuery> {
+    let mentioned = mentioned_resources(body);
+    if mentioned.is_empty() {
+        return Vec::new();
+    }
+    let owners = users.iter().map(|user| Some(Owner::User(*user)));
+    (std::iter::once(None).chain(owners))
+        .map(|owner| ResourceQuery {
+            mentioned: Some(mentioned.clone()),
+            owner,
+            brief: true,
+            ..ResourceQuery::default()
+        })
+        .collect()
+}
+
+/// What finds the resource server's own resources that share a type with
+/// one of `resources` that is somebody else's.
+pub fn typed_query(resources: &[Resource]) -> Option<ResourceQuery> {
+    let kinds: BTreeSet<&String> = (resources.iter())
+        .filter(|resource| resource.owner != Owner::Server)
+        .filter_map(|resource| resource.kind.as_ref())
+        .collect();
+    (!kinds.is_empty()).then(|| ResourceQuery {
+        kinds: Some(kinds.into_iter().cloned().collect()),
+        owner: Some(Owner::Server),
+        brief: true,
+        ..ResourceQuery::default()
+    })
 }
 
 /// The ids and usernames of users a representation mentions.
@@ -732,9 +764,8 @@ impl<'a> Draft<'a> {
             }
         }
         let attributes = match body.get("attributes") {
-            None | Some(Value::Null) => {
-                (existing.as_ref()).map_or_else(BTreeMap::new, |r| r.attributes.clone())
-            }
+            // Those there are stay, whether they are known here or not.
+            None | Some(Value::Null) => existing.as_ref().and_then(|r| r.attributes.clone()),
             Some(Value::Object(given)) => {
                 let mut attributes = BTreeMap::new();
                 for (name, values) in given {
@@ -745,7 +776,7 @@ impl<'a> Draft<'a> {
                     };
                     attributes.insert(name.clone(), values);
                 }
-                attributes
+                Some(attributes)
             }
             Some(_) => return invalid("attributes must be an object"),
         };
@@ -777,9 +808,11 @@ impl<'a> Draft<'a> {
         let texts = [&resource.name].into_iter().chain(&resource.uris);
         short(texts.chain(&resource.display_name))?;
         short(resource.kind.iter().chain(&resource.icon_uri))?;
-        short(resource.attributes.keys())?;
-        short(resource.attributes.values().flatten())?;
-        let attributes = resource.attributes.values().map(|values| 1 + values.len());
+        let attributes = resource.attributes.iter().flatten();
+        for (name, values) in attributes.clone() {
+            short([name].into_iter().chain(values))?;
+        }
+        let attributes = attributes.map(|(_, values)| 1 + values.len());
         for (count, what) in [
             (resource.uris.len(), "URIs"),
             (resource.scopes.len(), "scopes"),
@@ -1680,7 +1713,7 @@ pub fn resource_json(resource: &Resource, names: &Names<'_>, deep: bool) -> Valu
     optional(&mut value, "icon_uri", &resource.icon_uri);
     if deep {
         value["scopes"] = names.scopes_json(&resource.scopes);
-        value["attributes"] = json!(resource.attributes);
+        value["attributes"] = json!(resource.attributes.clone().unwrap_or_default());
     }
     value
 }
@@ -1840,7 +1873,7 @@ pub fn export(settings: &Settings, resources: &[Resource], directory: &Directory
                 // It keeps its id, the only way a permission can name it.
                 Owner::User(id) => value["owner"] = json!({ "name": known.users.get(&id) }),
             }
-            value["attributes"] = json!(resource.attributes);
+            value["attributes"] = json!(resource.attributes.clone().unwrap_or_default());
             value["scopes"] = (resource.scopes.iter())
                 .filter_map(|id| scopes.get(id))
                 .map(|name| json!({ "name": name }))
@@ -2468,7 +2501,7 @@ mod tests {
             icon_uri: None,
             owner,
             owner_managed_access: false,
-            attributes: BTreeMap::new(),
+            attributes: None,
             scopes: scopes.to_vec(),
         };
         let mut resources: Vec<Resource> = (1..1_000)

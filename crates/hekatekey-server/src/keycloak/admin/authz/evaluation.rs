@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use axum::extract::{Path, State};
 use axum::Json;
@@ -16,9 +16,10 @@ use hekatekey_identity::token::{AccessTokenClaims, AccessTokenGrant, TokenSubjec
 
 use serde::Serialize;
 use serde_json::value::RawValue;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
 use super::*;
+use crate::auth::token_routes::{member_in_good_standing, within_role};
 use crate::keycloak::{claims, scoped};
 
 /// How many resources, types and sets of scopes can be asked for by name,
@@ -38,7 +39,7 @@ const MAX_CONTEXT: usize = 64 * 1024;
 
 /// How long an answer can be, in bytes: it repeats every policy at every
 /// resource it was applied to.
-const MAX_ANSWER: usize = 16 << 20;
+pub(super) const MAX_ANSWER: usize = 16 << 20;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -96,12 +97,10 @@ pub(in crate::keycloak::admin) async fn evaluate(
             "context: at most {MAX_ATTRIBUTES} attributes and {MAX_CONTEXT} bytes"
         )));
     }
-    // What is read for an evaluation is a part of what it costs.
-    let place = place().await?;
     let moment = Moment::default();
-    let (server, caller, questions) =
+    let (mut server, caller, questions) =
         consistently(|| read(&state, &admin, &realm, &id, &asked, &moment)).await?;
-    let answer = in_place(place, move || {
+    let answer = in_place(server.place().await?, move || {
         let (settings, groups) = (&server.settings, &server.directory.groups);
         let budget = Budget::default();
         let evaluator = Evaluator::new(settings, groups, &caller, &budget);
@@ -116,18 +115,49 @@ pub(in crate::keycloak::admin) async fn evaluate(
 /// less than there are processors, as the same threads check passwords.
 static PLACES: LazyLock<usize> = LazyLock::new(|| {
     let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
-    (processors / 2).clamp(1, 4)
+    (processors / 2).clamp(2, 4)
 });
 
+/// How much of it can be one realm's: the others always find a place it did
+/// not take.
+static OF_A_REALM: LazyLock<usize> = LazyLock::new(|| *PLACES / 2);
+
 static FREE: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(*PLACES)));
+
+/// The share of each realm that has work or waits for it.
+static REALMS: LazyLock<Mutex<HashMap<Uuid, Weak<Semaphore>>>> = LazyLock::new(Mutex::default);
+
+fn share_of(org_id: Uuid) -> Arc<Semaphore> {
+    let mut realms = REALMS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(share) = realms.get(&org_id).and_then(Weak::upgrade) {
+        return share;
+    }
+    realms.retain(|_, share| share.strong_count() > 0);
+    let share = Arc::new(Semaphore::new(*OF_A_REALM));
+    realms.insert(org_id, Arc::downgrade(&share));
+    share
+}
 
 /// How long a request waits for a place.
 const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Wait for a place to work in; 503 when there is none for long.
-async fn place() -> KcResult<OwnedSemaphorePermit> {
-    match tokio::time::timeout(MAX_WAIT, FREE.clone().acquire_owned()).await {
-        Ok(place) => place.map_err(|e| KcError::internal("work on a resource server", e)),
+/// A place to work in, of a realm's share and of all there are, until the
+/// last clone of it goes.
+#[derive(Clone)]
+pub(super) struct Place(#[allow(dead_code)] Arc<[OwnedSemaphorePermit; 2]>);
+
+/// Wait for a place for work of the realm `org_id`; 503 when there is none
+/// for long.
+pub(super) async fn place(org_id: Uuid) -> KcResult<Place> {
+    let taken = async {
+        // Its own share first: what waits for that is in nobody else's way.
+        let own = share_of(org_id).acquire_owned().await?;
+        Ok(Place(Arc::new([own, FREE.clone().acquire_owned().await?])))
+    };
+    match tokio::time::timeout(MAX_WAIT, taken).await {
+        Ok(place) => {
+            place.map_err(|e: AcquireError| KcError::internal("work on a resource server", e))
+        }
         Err(_) => Err(KcError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "Too much is asked for at once: try again later",
@@ -137,8 +167,8 @@ async fn place() -> KcResult<OwnedSemaphorePermit> {
 
 /// Do `work` where it holds up nothing else. It keeps its place until it
 /// ends, also when nobody waits for the answer any more.
-async fn in_place<T: Send + 'static>(
-    place: OwnedSemaphorePermit,
+pub(super) async fn in_place<T: Send + 'static>(
+    place: Place,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> KcResult<T> {
     tokio::task::spawn_blocking(move || {
@@ -147,14 +177,6 @@ async fn in_place<T: Send + 'static>(
     })
     .await
     .map_err(|e| KcError::internal("work on a resource server", e))
-}
-
-/// [`in_place`], once there is one. Not for who already has a place: it
-/// would wait for its own.
-pub(super) async fn off_thread<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> KcResult<T> {
-    in_place(place().await?, work).await
 }
 
 /// Every place there is, for a test to see what waits for one.
@@ -179,7 +201,7 @@ async fn read(
     asked: &Asked,
     moment: &Moment,
 ) -> KcResult<(Server, Caller, Questions)> {
-    let mut server = load(state, admin, realm, id, moment).await?;
+    let mut server = load_to_work(state, admin, realm, id, moment).await?;
     if asked.entitlements {
         return Err(KcError::bad_request(
             "entitlements: ask with no resources to evaluate all of them",
@@ -253,16 +275,27 @@ async fn caller(
             .ok_or_else(|| KcError::bad_request(format!("User [{user}] could not be found")))?;
         caller.subject = Some(subject);
         let links = state.keycloak().client_scope_links(org_id, &client).await?;
-        let scopes: Vec<&(Uuid, String)> = (server.directory.client_scopes.iter())
+        let mut scopes: Vec<&(Uuid, String)> = (server.directory.client_scopes.iter())
             .filter(|(id, _)| links.contains(&(*id, false)))
             .collect();
-        caller.client_scopes = scopes.iter().map(|(id, _)| *id).collect();
-        let names: Vec<&str> = scopes.iter().map(|(_, name)| name.as_str()).collect();
         let account = state.keycloak().service_account(org_id, subject).await?;
         let role = match &account {
             Some(_) => None,
-            None => Some(state.orgs.get_membership(org_id, subject).await?.role),
+            None => {
+                let role = member_in_good_standing(state, org_id, subject).await?;
+                // There is no token to show what it would do.
+                let refused = || KcError::bad_request(format!("User [{user}] is not active"));
+                Some(role.ok_or_else(refused)?)
+            }
         };
+        if role.is_some() {
+            // A member's token has only those that their role holds.
+            let names: Vec<String> = scopes.iter().map(|(_, name)| name.clone()).collect();
+            let held = within_role(state, org_id, role, &names).await?;
+            scopes.retain(|(_, name)| held.contains(name));
+        }
+        caller.client_scopes = scopes.iter().map(|(id, _)| *id).collect();
+        let names: Vec<&str> = scopes.iter().map(|(_, name)| name.as_str()).collect();
         caller.claims = token_claims(state, server, &client, subject, role, &names).await?;
         held_by(state, org_id, subject, account.is_some(), &mut caller).await?;
         caller.stored_roles.extend(role.map(Target::MembershipRole));
@@ -613,7 +646,8 @@ struct GrantedResource<'a> {
 }
 
 /// A text that ends with an error at [`MAX_ANSWER`].
-struct Bounded(Vec<u8>);
+#[derive(Default)]
+pub(super) struct Bounded(pub(super) Vec<u8>);
 
 impl Write for Bounded {
     fn write(&mut self, more: &[u8]) -> std::io::Result<usize> {
@@ -708,7 +742,7 @@ fn answer(
 
     // Those of no resource first, as their name starts with "Any".
     decided.sort_by_key(|(resource, _)| resource.map(|r| (&r.name, r.id)));
-    let mut out = Bounded(Vec::new());
+    let mut out = Bounded::default();
     write!(out, "{{\"results\":[").map_err(unfinished)?;
     for (at, (resource, decision)) in decided.iter().enumerate() {
         if at > 0 {
@@ -789,7 +823,7 @@ fn answer(
 
 fn too_long() -> KcError {
     KcError::bad_request(format!(
-        "The answer would be longer than {} MiB: ask for fewer resources",
+        "The answer would be longer than {} MiB: ask for less",
         MAX_ANSWER >> 20
     ))
 }
@@ -799,11 +833,11 @@ fn unfinished(_: std::io::Error) -> KcError {
     too_long()
 }
 
-fn unwritten(e: serde_json::Error) -> KcError {
+pub(super) fn unwritten(e: serde_json::Error) -> KcError {
     if e.is_io() {
         too_long()
     } else {
-        KcError::internal("the answer of an evaluation", e)
+        KcError::internal("an answer", e)
     }
 }
 
@@ -815,15 +849,19 @@ mod tests {
     #[tokio::test]
     async fn only_so_much_is_worked_on_at_once_also_when_nobody_waits() {
         let most = *PLACES;
-        assert!((1..=4).contains(&most));
+        assert!((2..=4).contains(&most));
         let (now, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        // Each of another realm.
         let run = || {
             let (now, peak) = (now.clone(), peak.clone());
-            tokio::spawn(off_thread(move || {
-                peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                std::thread::sleep(std::time::Duration::from_millis(30));
-                now.fetch_sub(1, Ordering::SeqCst);
-            }))
+            tokio::spawn(async move {
+                let work = move || {
+                    peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    now.fetch_sub(1, Ordering::SeqCst);
+                };
+                in_place(place(Uuid::new_v4()).await?, work).await
+            })
         };
         let first: Vec<_> = (0..most).map(|_| run()).collect();
         while peak.load(Ordering::SeqCst) < most {
@@ -835,5 +873,21 @@ mod tests {
             assert!(waiting.await.unwrap().is_ok());
         }
         assert_eq!(peak.load(Ordering::SeqCst), most);
+
+        // One realm takes its share, and another still finds a place.
+        let (one, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut held = Vec::new();
+        for _ in 0..*OF_A_REALM {
+            held.push(place(one).await.ok().unwrap());
+        }
+        let soon = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(soon, place(one)).await.is_err());
+        assert!(tokio::time::timeout(soon, place(other)).await.is_ok());
+        held.pop();
+        assert!(tokio::time::timeout(soon, place(one)).await.is_ok());
+        drop(held);
+        // Nothing is kept of a realm without work.
+        drop(share_of(other));
+        assert!(!REALMS.lock().unwrap().contains_key(&one));
     }
 }
