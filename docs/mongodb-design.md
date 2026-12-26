@@ -29,9 +29,34 @@ and [quotas](https://docs.cloud.google.com/firestore/mongodb-compatibility/quota
 MongoDB's [production considerations](https://www.mongodb.com/docs/manual/core/transactions-production-consideration/)
 for transactions.
 
-Not verified yet, and the subject of the spike in #138: that the Rust driver
-connects to Firestore, that repeating `commitTransaction` there is safe, and
-that TTL and unique indexes can be created through the driver.
+### Tried on Firestore
+
+The foundation of this crate ran unchanged on a Firestore Enterprise database,
+on 2026-12-26 (#138), from a machine far from it:
+
+| Tried | Result |
+|---|---|
+| Rust driver, signed in with a Google access token | connects; `hello` answers as a sharded cluster |
+| Six transactions on one counter at once, the first creates it | all counted, in 11 runs |
+| Five claims of one unique value at once | one wins, four are told it is taken |
+| Two transactions that decide from one set | both commit without a lock document; with it, one is refused |
+| Reads with `linearizable` | accepted, and as fast as with `majority` from there |
+| A lease asked for four times at once | one holder |
+| A TTL index with `expireAfterSeconds: 0` | an expired document was gone within minutes |
+| Creating an index, on an almost empty collection | 45 to 75 s each, one after the other |
+| A unique index on a field some documents lack | refused: a missing field counts as a value |
+| `commitTransaction` sent again after it succeeded | error 112, without a label |
+
+Two of these matter to the design:
+
+- **A lost commit answer.** On MongoDB the repeated commit succeeds. Firestore
+  answers that the transaction is gone, so the caller gets an error although the
+  transaction was applied. It is never applied twice.
+- **Slow indexes.** `migrate` renews its lease after each index, not only after
+  each step, and an instance that waits does so for as long as the lease is
+  being renewed.
+
+Not tried: signing in with the service account of the runtime, and a failover.
 
 ## 2. Documents
 
