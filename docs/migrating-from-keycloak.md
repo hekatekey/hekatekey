@@ -246,8 +246,8 @@ TOTP enrollment is kept. Masked secrets are not regenerated on a re-run.
 
 Roles follow `--map-role` on each run. When no role
 of the realm makes an owner, the owners the organization already has stay
-owners, and the report says so. A run that disables all of them is refused and
-changes nothing.
+owners, also when they are suspended or disabled, and the report says so. A run
+that disables all of them is refused and changes nothing.
 
 ## Passwords
 
