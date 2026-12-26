@@ -13,8 +13,8 @@
 //!
 //! **Passwordless sign-in** (public, same-origin & rate-limited):
 //! - `POST /auth/passkeys/login/start` — create a single-use authentication
-//!   challenge and W3C `PublicKeyCredentialRequestOptions` JSON (discoverable
-//!   by default, or scoped by optional `email`).
+//!   challenge and W3C `PublicKeyCredentialRequestOptions` JSON. It names
+//!   no credential: the authenticator offers the discoverable ones.
 //! - `POST /auth/passkeys/login/finish` — atomically consume the challenge,
 //!   verify the assertion signature and monotonic `signCount`, enforce account
 //!   lockout & disabled-account checks, record elevated `amr`/`acr` (`hwk`,
@@ -62,7 +62,8 @@ use crate::{internal_error, ApiError, ErrorResponse};
 #[serde(rename_all = "camelCase", default)]
 pub struct PasskeyRegisterStartRequest {
     /// Request a discoverable (resident) credential from the authenticator.
-    /// Defaults to `false` (`residentKey: "preferred"`).
+    /// Defaults to `true`, as Keycloak's passwordless policy: only such a
+    /// passkey can sign in. `false` asks for `residentKey: "preferred"`.
     pub require_resident_key: Option<bool>,
 }
 
@@ -122,9 +123,6 @@ pub struct PasskeyListResponse {
 #[derive(Deserialize, Default, ToSchema)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PasskeyLoginStartRequest {
-    /// Optional account email for non-discoverable passkeys. Omit for
-    /// discoverable (usernameless) passkey sign-in.
-    pub email: Option<String>,
     /// Sign in to this organization when the user belongs to it; otherwise
     /// the first active organization.
     pub organization_id: Option<Uuid>,
@@ -325,7 +323,7 @@ pub async fn register_passkey_start(
         &stored.challenge,
         &existing,
         cfg.require_user_verification,
-        body.require_resident_key.unwrap_or(false),
+        body.require_resident_key.unwrap_or(true),
         cfg.challenge_ttl,
     );
     let options_value = serde_json::to_value(&options)
@@ -538,7 +536,9 @@ pub async fn delete_passkey(
 
 // ── passwordless / passkey sign-in ───────────────────────────────────────
 
-/// Start a passwordless passkey sign-in ceremony.
+/// Start a passwordless passkey sign-in ceremony. Nobody is identified yet, so
+/// the answer is the same for everyone and lists no credential, as in Keycloak
+/// (`WebAuthnAuthenticator.java:125`).
 #[utoipa::path(
     post,
     path = "/auth/passkeys/login/start",
@@ -565,29 +565,6 @@ pub async fn login_passkey_start(
     }
     let (rp, cfg) = resolve_relying_party(&state).await?;
 
-    let mut account_id = None;
-    let mut allowed_credentials = Vec::new();
-    if let Some(raw_email) = body
-        .email
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let email = raw_email.to_ascii_lowercase();
-        if let Ok(user) = state.orgs.get_user_by_email(&email).await {
-            let creds = state
-                .storage
-                .webauthn
-                .list_credentials_for_account(user.user_id)
-                .await
-                .map_err(|e| internal_error("listing passkeys", e))?;
-            if !creds.is_empty() {
-                account_id = Some(user.user_id);
-                allowed_credentials = creds;
-            }
-        }
-    }
-
     let challenge_val = generate_challenge();
     let stored = state
         .storage
@@ -595,7 +572,7 @@ pub async fn login_passkey_start(
         .create_challenge(
             &challenge_val,
             WebAuthnChallengeKind::Authentication,
-            account_id,
+            None,
             body.organization_id,
             cfg.require_user_verification,
             cfg.challenge_ttl,
@@ -606,7 +583,7 @@ pub async fn login_passkey_start(
     let options = build_authentication_options(
         &rp,
         &stored.challenge,
-        &allowed_credentials,
+        &[],
         cfg.require_user_verification,
         cfg.challenge_ttl,
     );
