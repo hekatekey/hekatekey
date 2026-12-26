@@ -558,6 +558,9 @@ async fn write_user(
             return Ok(());
         }
     }
+    // What a directory says of an email holds in the organization, not for
+    // the account.
+    let account_email = user.email.as_ref().filter(|_| user.directory.is_none());
     let (user_id, owned, last_hash): (Uuid, bool, Option<String>) = match known {
         Some((user_id, owns_account, imported, last_hash)) => {
             summary.users_updated += 1;
@@ -610,7 +613,7 @@ async fn write_user(
                     "INSERT INTO hekatekey_users (user_id, email, display_name) VALUES ($1, $2, $3)",
                 )
                 .bind(id)
-                .bind(&user.email)
+                .bind(account_email)
                 .bind(&user.display_name)
                 .execute(&mut **tx)
                 .await
@@ -632,7 +635,7 @@ async fn write_user(
              WHERE user_id = $1",
         )
         .bind(user_id)
-        .bind(&user.email)
+        .bind(account_email)
         .bind(&user.display_name)
         .bind(user.enabled)
         .bind(user.email_verified)
@@ -772,11 +775,14 @@ async fn write_user(
         user_id,
         dn: entry.dn.clone(),
         suspended: false,
+        gone_since: None,
         groups: groups
             .filter_map(|path| group_ids.get(path.as_str()).copied())
             .collect(),
         roles: roles.mapped(&entry.realm_roles, &entry.client_roles, clients),
         checked_at: Utc::now(),
+        refreshed_at: Utc::now(),
+        sign_out_due: false,
     };
     if !directory_store::insert_link(&mut **tx, &link)
         .await

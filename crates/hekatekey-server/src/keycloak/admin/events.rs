@@ -343,6 +343,7 @@ fn admin_event_type(event: &AuditEvent) -> Option<(&'static str, &'static str, S
         T::ComponentCreated => ("CREATE", "COMPONENT", component()),
         T::ComponentUpdated => ("UPDATE", "COMPONENT", component()),
         T::ComponentDeleted => ("DELETE", "COMPONENT", component()),
+        T::DirectoryNameReleased => ("UPDATE", "USER", user()),
         T::DirectorySynchronized => (
             "ACTION",
             "USER_STORAGE_PROVIDER",

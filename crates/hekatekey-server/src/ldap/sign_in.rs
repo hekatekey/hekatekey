@@ -7,13 +7,13 @@
 //! with its exact DN.
 //!
 //! **Nothing is revealed.** Whatever the name is, the same is done until a
-//! password is right: one Argon2 verification, the same searches in every
-//! directory, and one bind, with a random name and password where there is
-//! no entry to try. While a directory does not answer, everyone who fails is
+//! password is right: one Argon2 verification, and in every directory the
+//! same searches and one bind, with a random name and password where there
+//! is no entry to try. While a directory does not answer, everyone who fails is
 //! told that, not only its users.
 
 use axum::http::StatusCode;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
 use hekatekey_core::Error;
 use hekatekey_identity::audit::AuditEventType;
@@ -25,6 +25,7 @@ use hekatekey_identity::org_store::User;
 use hekatekey_identity::rate_limit::{check_rate_limit, RateLimitPolicy};
 use hekatekey_identity::scim::precis::user_name_key;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::member::{self, MemberError, Realm};
 use super::password::{is_replaced, log_unavailable};
@@ -106,6 +107,12 @@ enum Found {
     Ambiguous,
 }
 
+/// Why someone whose password is right does not get in.
+enum Refused {
+    Because(&'static str),
+    Unavailable,
+}
+
 fn storage(e: Error) -> ApiError {
     internal_error("signing in with a directory", e)
 }
@@ -118,6 +125,7 @@ impl Attempt<'_> {
         password: &str,
     ) -> Result<Checked, ApiError> {
         let state = self.state;
+        let read_at = Utc::now();
         let store = member::store(state).map_err(storage)?;
         let known_id = known.as_ref().map_or(Uuid::nil(), |user| user.user_id);
         let locked = is_account_locked(state, known_id).await?;
@@ -156,71 +164,57 @@ impl Attempt<'_> {
         // same is done, without the password.
         let ours = (kept_here && (member || replaced)) || (foreign && member);
         let (found, mut unavailable) = self.find(name, link.as_ref()).await;
-        let candidate = if ours || locked {
+        let mut candidate = if ours || locked {
             None
         } else {
             self.unlocked(found).await?
         };
-        let (directory, dn, decoy, entry) = match &candidate {
-            Some((directory, entry, link)) => (
-                Some(*directory),
-                entry.dn.clone(),
-                None,
-                Some((entry, link)),
-            ),
-            None => {
-                let nobody = Uuid::new_v4().to_string();
-                let directory = self.directories.first();
-                let dn = directory.map(|d| dn::child(&d.username_attribute, &nobody, &d.users_dn));
-                (directory, dn.unwrap_or_default(), Some(nobody), None)
+        // The member's own password took the place of the directory's, and
+        // they were not found here by this name.
+        if let Some((directory, _, Some(link))) = &candidate {
+            let replaced = is_replaced(state, directory, link.user_id).await;
+            if replaced.map_err(storage)? {
+                candidate = None;
             }
-        };
-        let mut answered = false;
-        let answer = match directory {
-            None => {
-                unavailable = true;
-                Bind::Refused
-            }
-            Some(directory) => {
-                // An empty password stays one, which is refused here.
-                let password = match &decoy {
-                    Some(nobody) if !password.is_empty() => nobody,
-                    _ => password,
-                };
-                match state.ldap.bind(directory, &dn, password).await {
-                    Ok(answer) => {
-                        answered = true;
-                        answer
-                    }
-                    Err(e) => {
-                        log_unavailable(directory, &e);
-                        unavailable = true;
-                        Bind::Refused
-                    }
-                }
-            }
-        };
-        if let (Some(directory), Some((entry, _))) = (directory, &entry) {
-            let must_change = answer == Bind::MustChange;
-            if answer == Bind::Accepted
-                || (must_change && directory.edit_mode == EditMode::Writable)
-            {
-                match self.member(directory, entry).await? {
-                    Some(user) => {
+        }
+        let tried = candidate.as_ref();
+        let tried = tried.map(|(directory, entry, _)| (*directory, entry.dn.as_str()));
+        let (answer, silent) = self.bind(tried, password).await;
+        unavailable |= silent || self.directories.is_empty();
+        let answered = answer.is_some();
+        let entrys = candidate
+            .as_ref()
+            .and_then(|(.., link)| link.as_ref().map(|link| link.user_id));
+        if let Some((directory, entry, _)) = &candidate {
+            let must_change = answer == Some(Bind::MustChange);
+            let writable = directory.edit_mode == EditMode::Writable;
+            if answer == Some(Bind::Accepted) || (must_change && writable) {
+                let refused = match self.member(directory, entry, read_at).await? {
+                    Ok(user) => {
                         return Ok(Checked::Verified(Box::new(Verified {
                             user,
                             federated_org: Some(self.org),
                             must_change,
                         })))
                     }
-                    None => return Ok(Checked::Wrong),
-                }
+                    Err(refused) => refused,
+                };
+                let (reason, checked) = match refused {
+                    Refused::Because(reason) => (reason, Checked::Wrong),
+                    Refused::Unavailable => ("directory_unavailable", Checked::Unavailable),
+                };
+                self.failed(entrys, reason).await;
+                return Ok(checked);
+            }
+            // Right too: no guess, and nothing to lock out for.
+            if must_change {
+                self.failed(entrys, "password_must_change").await;
+                return Ok(Checked::Wrong);
             }
         }
 
         // 3. Wrong, or not known.
-        let refused = entry.is_some() && answered;
-        let entrys = entry.and_then(|(_, link)| link.as_ref().map(|link| link.user_id));
+        let refused = candidate.is_some() && answered;
         let whose = entrys.or(known.map(|user| user.user_id));
         let failed = ours || refused || !unavailable;
         if let (Some(user_id), false, true) = (whose, locked, failed) {
@@ -232,8 +226,17 @@ impl Attempt<'_> {
             (.., Some(_)) => "invalid_password",
             _ => "unknown_account",
         };
+        self.failed(whose, reason).await;
+        Ok(if unavailable {
+            Checked::Unavailable
+        } else {
+            Checked::Wrong
+        })
+    }
+
+    async fn failed(&self, whose: Option<Uuid>, reason: &str) {
         record(
-            state,
+            self.state,
             self.client
                 .event(AuditEventType::LoginFailed)
                 .org(self.org)
@@ -241,11 +244,43 @@ impl Attempt<'_> {
                 .metadata(serde_json::json!({ "reason": reason })),
         )
         .await;
-        Ok(if unavailable {
-            Checked::Unavailable
-        } else {
-            Checked::Wrong
-        })
+    }
+
+    /// One bind in every directory: as `tried` in its own, as nobody in the
+    /// others. What its own answered, and whether any did not.
+    async fn bind(
+        &self,
+        tried: Option<(&Directory, &str)>,
+        password: &str,
+    ) -> (Option<Bind>, bool) {
+        let binds = self.directories.iter().map(|directory| {
+            let own = tried.filter(|(its, _)| its.id == directory.id);
+            let nobody = Uuid::new_v4().to_string();
+            let (dn, password) = match own {
+                Some((_, dn)) => (dn.to_string(), password.to_string()),
+                None => (
+                    dn::child(&directory.username_attribute, &nobody, &directory.users_dn),
+                    // An empty password is refused before it is sent.
+                    if password.is_empty() {
+                        String::new()
+                    } else {
+                        nobody
+                    },
+                ),
+            };
+            let password = Zeroizing::new(password);
+            async move {
+                let answer = self.state.ldap.bind(directory, &dn, &password).await;
+                if let Err(e) = &answer {
+                    log_unavailable(directory, e);
+                }
+                (own.is_some(), answer)
+            }
+        });
+        let answers = join_all(binds).await;
+        let silent = answers.iter().any(|(_, answer)| answer.is_err());
+        let own = answers.into_iter().find(|(own, _)| *own);
+        (own.and_then(|(_, answer)| answer.ok()), silent)
     }
 
     fn directory(&self, id: &str) -> Option<&Directory> {
@@ -277,23 +312,20 @@ impl Attempt<'_> {
             }
         }
         // A member whose name is new in the directory, or no longer theirs
-        // there. Asked for nobody otherwise, to take as long.
+        // there. The others are asked for nobody, to take as long.
         let missing = link.filter(|_| picked.is_none());
-        let nobody = Uuid::new_v4().simple().to_string();
-        // Their directory may be disabled.
-        let theirs = missing.and_then(|link| Some((link, self.directory(&link.component_id)?)));
-        let (id, asked) = match theirs {
-            Some((link, directory)) => (&link.external_id, Some(directory)),
-            None => (&nobody, self.directories.first()),
-        };
-        if let Some(directory) = asked {
+        let identified = self.directories.iter().map(|directory| async move {
+            let theirs = missing.filter(|link| link.component_id == directory.id);
+            let nobody = Uuid::new_v4().simple().to_string();
+            let id = theirs.map_or(nobody.as_str(), |link| &link.external_id);
             let search = directory.identified(&[id]);
-            match self.state.ldap.search(directory, &search).await {
-                Ok(entries) => {
-                    if theirs.is_some() {
-                        picked = Some((directory, Ok(only(entries))));
-                    }
-                }
+            let found = self.state.ldap.search(directory, &search).await;
+            (directory, theirs.is_some(), found)
+        });
+        for (directory, theirs, found) in join_all(identified).await {
+            match found {
+                Ok(entries) if theirs => picked = Some((directory, Ok(only(entries)))),
+                Ok(_) => {}
                 Err(e) => {
                     log_unavailable(directory, &e);
                     unavailable = true;
@@ -369,36 +401,43 @@ impl Attempt<'_> {
     }
 
     /// The member an entry is, imported the first time.
-    async fn member(&self, directory: &Directory, entry: &Entry) -> Result<Option<User>, ApiError> {
+    async fn member(
+        &self,
+        directory: &Directory,
+        entry: &Entry,
+        read_at: DateTime<Utc>,
+    ) -> Result<Result<User, Refused>, ApiError> {
         let state = self.state;
-        let mut realm = Realm::load(state, self.org).await.map_err(storage)?;
-        let mut applied = member::apply(state, directory, &mut realm, entry).await;
+        let mut realm = Realm::new(self.org);
+        let mut applied = member::apply(state, directory, &mut realm, entry, read_at, None).await;
         if matches!(applied, Err(MemberError::NameTaken))
             && self.refresh_holder(directory, &mut realm, entry).await?
         {
-            applied = member::apply(state, directory, &mut realm, entry).await;
+            applied = member::apply(state, directory, &mut realm, entry, read_at, None).await;
         }
-        let refused = |error: MemberError| {
-            tracing::warn!(
-                org_id = %self.org, component_id = %directory.id, %error,
-                "a directory's user cannot sign in"
-            );
+        let error = match applied {
+            Ok((_, link)) if link.suspended => return Ok(Err(Refused::Because("disabled"))),
+            Ok((_, link)) => {
+                let user = state.orgs.get_user(link.user_id).await;
+                return Ok(Ok(user.map_err(storage)?));
+            }
+            Err(MemberError::Storage(e)) => return Err(storage(e)),
+            Err(error) => error,
         };
-        match applied {
-            Ok((_, link)) if link.suspended => {
-                refused(MemberError::Disabled);
-                Ok(None)
+        tracing::warn!(
+            org_id = %self.org, component_id = %directory.id, %error,
+            "a directory's user cannot sign in"
+        );
+        Ok(Err(match error {
+            // What the directory gives them is not known.
+            MemberError::Directory(_) | MemberError::Mapper { .. } => Refused::Unavailable,
+            MemberError::NameTaken => {
+                let reported = member::report_name_taken(state, directory, entry).await;
+                reported.map_err(storage)?;
+                Refused::Because("user_name_taken")
             }
-            Ok((_, link)) => Ok(Some(
-                state.orgs.get_user(link.user_id).await.map_err(storage)?,
-            )),
-            Err(MemberError::Storage(e)) => Err(storage(e)),
-            Err(MemberError::Directory(e)) => Err(super::password::unavailable(directory, &e)),
-            Err(e) => {
-                refused(e);
-                Ok(None)
-            }
-        }
+            _ => Refused::Because("directory_entry_unusable"),
+        }))
     }
 
     /// Bring whoever has the entry's name here up to date, if they are the
@@ -425,11 +464,14 @@ impl Attempt<'_> {
             return Ok(false);
         };
         let search = directory.identified(&[&link.external_id]);
+        let read_at = Utc::now();
         let found = state.ldap.search(directory, &search).await;
         match found.map(only) {
-            Ok(Found::One(theirs)) => Ok(member::apply(state, directory, realm, &theirs)
-                .await
-                .is_ok()),
+            Ok(Found::One(theirs)) => Ok(member::apply(
+                state, directory, realm, &theirs, read_at, None,
+            )
+            .await
+            .is_ok()),
             _ => Ok(false),
         }
     }

@@ -101,6 +101,9 @@ pub enum DirectoryError {
     TooLarge,
     #[error("the directory returned more entries than the limit")]
     TooMany,
+    /// A change was sent and its answer lost: it may have been made.
+    #[error("the directory did not confirm the change")]
+    Unconfirmed,
 }
 
 impl DirectoryError {
@@ -114,9 +117,10 @@ impl DirectoryError {
             DirectoryError::ForbiddenAddress
             | DirectoryError::Plaintext
             | DirectoryError::Connect => "ConnectionFailed",
-            DirectoryError::Timeout | DirectoryError::Protocol | DirectoryError::TooLarge => {
-                "CommunicationError"
-            }
+            DirectoryError::Timeout
+            | DirectoryError::Protocol
+            | DirectoryError::TooLarge
+            | DirectoryError::Unconfirmed => "CommunicationError",
             DirectoryError::Result { .. } | DirectoryError::TooMany => "NamingError",
         }
     }
@@ -135,7 +139,7 @@ pub trait Pages: Send {
 /// one is an error, a reference among the results is skipped.
 #[async_trait]
 pub trait DirectoryClient: Send + Sync {
-    /// Entries page by page, without a limit on their number.
+    /// Entries page by page, up to `search.limit`.
     async fn pages(
         &self,
         directory: &Directory,
@@ -159,6 +163,8 @@ pub trait DirectoryClient: Send + Sync {
         password: &str,
     ) -> Result<Bind, DirectoryError>;
 
+    /// Change an entry. [`DirectoryError::Unconfirmed`] when nobody can say
+    /// whether it was; after any other error it was not.
     async fn modify(
         &self,
         directory: &Directory,

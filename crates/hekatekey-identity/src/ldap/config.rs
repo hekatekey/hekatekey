@@ -1,6 +1,7 @@
 //! A directory's settings, checked (`LDAPConfig.java`,
 //! `LDAPStorageProviderFactory.java`).
 
+use std::fmt::Display;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use super::component::Component;
 use super::dn::Dn;
 use super::filter::{is_attribute, Filter};
 use super::mapper::Mapper;
+use super::store::RemovalGuard;
 
 /// Entries asked for per page; also the most Active Directory gives.
 pub const MAX_PAGE: usize = 1000;
@@ -21,6 +23,19 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Keycloak waits for ever; a sign-in here does not.
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SERVERS: usize = 8;
+/// Members one directory may have, unless `maxUsers` says otherwise, and the
+/// most it can say.
+const DEFAULT_MAX_USERS: usize = 100_000;
+const HIGHEST_MAX_USERS: usize = 1_000_000;
+/// See [`RemovalGuard`]: `removalGuardMinimum` and `removalGuardPercent`.
+const DEFAULT_REMOVAL_GUARD: RemovalGuard = RemovalGuard {
+    minimum: 10,
+    percent: 25,
+};
+
+/// Whether the directory's emails are the accounts': see
+/// [`Directory::trust_email`].
+pub const TRUST_EMAIL: &str = "trustEmail";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditMode {
@@ -28,7 +43,8 @@ pub enum EditMode {
     ReadOnly,
     /// Passwords are written to the directory.
     Writable,
-    /// What changes here stays here, and wins.
+    /// A password set here stays here and replaces the directory's; names
+    /// and emails are the directory's again at the next synchronization.
     Unsynced,
 }
 
@@ -122,6 +138,12 @@ pub struct Directory {
     /// Passwords are set with the password modify operation (RFC 3062).
     pub password_modify: bool,
     pub validate_password_policy: bool,
+    /// The email of an entry becomes the account's, verified, in the whole
+    /// deployment. Only a platform operator turns this on.
+    pub trust_email: bool,
+    /// The most members it may have, and entries a run reads.
+    pub max_users: usize,
+    pub removal_guard: RemovalGuard,
     pub sync: SyncPeriods,
     pub mappers: Vec<Mapper>,
 }
@@ -138,6 +160,23 @@ fn number(component: &Component, key: &str, name: &str) -> Checked<Option<i64>> 
                 .map_err(|_| format!("{name} must be a number"))
         })
         .transpose()
+}
+
+/// The number `key` says, if it is from `low` to `high`.
+fn within<T: Copy + Display + PartialOrd + TryFrom<i64>>(
+    component: &Component,
+    key: &str,
+    low: T,
+    high: T,
+    default: T,
+) -> Checked<T> {
+    match number(component, key, key)? {
+        None => Ok(default),
+        Some(value) => T::try_from(value)
+            .ok()
+            .filter(|value| (low..=high).contains(value))
+            .ok_or_else(|| format!("{key} must be a number from {low} to {high}")),
+    }
 }
 
 fn attribute(component: &Component, key: &str, default: &str) -> Checked<String> {
@@ -390,6 +429,30 @@ impl Directory {
                 .then_some(page_size),
             password_modify: component.flag("usePasswordModifyExtendedOp"),
             validate_password_policy,
+            trust_email: component.flag(TRUST_EMAIL),
+            max_users: within(
+                component,
+                "maxUsers",
+                1,
+                HIGHEST_MAX_USERS,
+                DEFAULT_MAX_USERS,
+            )?,
+            removal_guard: RemovalGuard {
+                minimum: within(
+                    component,
+                    "removalGuardMinimum",
+                    1,
+                    u32::MAX,
+                    DEFAULT_REMOVAL_GUARD.minimum,
+                )?,
+                percent: within(
+                    component,
+                    "removalGuardPercent",
+                    0,
+                    100,
+                    DEFAULT_REMOVAL_GUARD.percent,
+                )?,
+            },
             sync: SyncPeriods {
                 full: period(component, "fullSyncPeriod")?,
                 changed: period(component, "changedSyncPeriod")?,
@@ -691,5 +754,41 @@ pub(crate) mod tests {
                 &["MSAD account controls"]
             )
         );
+    }
+
+    #[test]
+    fn limits_have_defaults_and_bounds() {
+        let plain = directory(&[], &[]).unwrap();
+        assert!(!plain.trust_email);
+        assert_eq!(plain.max_users, 100_000);
+        assert_eq!(
+            (plain.removal_guard.minimum, plain.removal_guard.percent),
+            (10, 25)
+        );
+        let set = directory(
+            &[
+                ("maxUsers", "5"),
+                ("removalGuardMinimum", "2"),
+                ("removalGuardPercent", "100"),
+                (TRUST_EMAIL, "true"),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert!(set.trust_email);
+        assert_eq!(set.max_users, 5);
+        assert_eq!(
+            (set.removal_guard.minimum, set.removal_guard.percent),
+            (2, 100)
+        );
+        for (key, value) in [
+            ("maxUsers", "0"),
+            ("maxUsers", "1000001"),
+            ("maxUsers", "many"),
+            ("removalGuardMinimum", "0"),
+            ("removalGuardPercent", "101"),
+        ] {
+            assert!(directory(&[(key, value)], &[]).is_err(), "{key} {value}");
+        }
     }
 }

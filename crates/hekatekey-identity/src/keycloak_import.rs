@@ -1694,6 +1694,18 @@ fn plan_users(
                 }
             }
         }
+        if link.is_some() && role.can_manage() {
+            report.push(
+                Severity::Skipped,
+                subject.clone(),
+                format!(
+                    "the role map gives {} to a user of a directory: whoever answers for the \
+                     directory could sign in with it, so the user is imported as a member",
+                    role.as_str()
+                ),
+            );
+            role = Role::Member;
+        }
         report_admin_roles(&subject, &user.client_roles, report);
         let display_name = match (&user.first_name, &user.last_name) {
             (Some(f), Some(l)) => Some(format!("{f} {l}")),
@@ -2067,6 +2079,48 @@ mod tests {
             &mut || "x".to_string(),
         );
         assert!(plan.is_blocked());
+    }
+
+    #[test]
+    fn a_role_map_gives_no_administration_to_a_directorys_users() {
+        let user = |name: &str, link: Option<&str>| {
+            serde_json::json!({
+                "username": name, "realmRoles": ["ops"], "federationLink": link,
+                "attributes": { "LDAP_ID": [name], "LDAP_ENTRY_DN": ["uid=x,dc=test"] },
+            })
+        };
+        let e = export(serde_json::json!({
+            "realm": "test",
+            "roles": {"realm": [{"name": "ops"}]},
+            "users": [user("a", Some("corp")), user("b", Some("corp")), user("c", None)],
+            "components": { "org.keycloak.storage.UserStorageProvider": [{
+                "id": "corp", "name": "corp", "providerId": "ldap", "config": {
+                    "connectionUrl": ["ldaps://ldap.test"], "usersDn": ["dc=test"],
+                    "authType": ["none"], "editMode": ["READ_ONLY"], "trustEmail": ["true"],
+                },
+            }]},
+        }));
+        let role_map = BTreeMap::from([("ops".to_string(), Role::Admin)]);
+        let options = ImportOptions {
+            role_map,
+            ..ImportOptions::default()
+        };
+        let plan = plan_import(&e, &options, &mut || "x".to_string());
+        let roles: Vec<Role> = plan.users.iter().map(|user| user.role).collect();
+        assert_eq!(
+            roles,
+            [Role::Member, Role::Member, Role::Admin],
+            "{:?}",
+            plan.findings
+        );
+        let said = |what: &str| {
+            let findings = plan.findings.iter();
+            findings.filter(|f| f.message.contains(what)).count()
+        };
+        assert_eq!(said("to a user of a directory"), 2, "each");
+        assert_eq!(plan.directories.len(), 1);
+        assert!(!plan.directories[0].component.flag("trustEmail"));
+        assert!(said("trustEmail") > 0);
     }
 
     #[test]

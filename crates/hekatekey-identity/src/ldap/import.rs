@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 use super::component::{
     is_component_id, Component, BIND_CREDENTIAL, LDAP, STORAGE_MAPPER, STORAGE_PROVIDER,
 };
-use super::config::{Directory, EditMode, Tls};
+use super::config::{Directory, EditMode, Tls, TRUST_EMAIL};
 use super::mapper::{Mapper, MapperKind, MembershipsOf, LDAP_ENTRY_DN, LDAP_ID};
 
 /// A directory to create, disabled: an import has no bind password to give
@@ -190,6 +190,12 @@ fn directory(exported: &Exported, notes: &mut Notes) -> Option<PlannedDirectory>
         "imported disabled and without its bind credential: enter the credential and enable it \
          for its users to sign in",
     );
+    notes.push(
+        false,
+        &component,
+        "the emails of its users are kept in the organization: their accounts have none, unless \
+         a platform operator turns trustEmail on",
+    );
     if opened.connection.servers.iter().any(|s| s.tls == Tls::None) {
         notes.push(
             false,
@@ -217,6 +223,11 @@ fn directory(exported: &Exported, notes: &mut Notes) -> Option<PlannedDirectory>
 }
 
 fn adjust(component: &mut Component, notes: &mut Notes) {
+    if component.flag(TRUST_EMAIL) {
+        let why = "it would make the directory's emails those of accounts in the whole \
+                   deployment, which only a platform operator turns on";
+        notes.change(component, TRUST_EMAIL, "false", why);
+    }
     for (key, why) in [
         ("allowKerberosAuthentication", "Kerberos is not supported"),
         (
@@ -321,14 +332,14 @@ mod tests {
         assert_eq!(component.id, "dir");
         assert_eq!(component.get("enabled"), Some("false"));
         assert!(!format!("{planned:?} {notes:?}").contains("very secret"));
-        assert_eq!(notes.len(), 1);
+        assert_eq!(notes.len(), 2);
     }
 
     #[test]
     fn what_has_no_behaviour_here_is_adjusted_or_left_out() {
         let config = json!({
             "allowKerberosAuthentication": ["true"], "syncRegistrations": ["true"],
-            "importEnabled": ["false"], "referral": ["follow"],
+            "importEnabled": ["false"], "referral": ["follow"], "trustEmail": ["true"],
         });
         let mappers = json!([
             { "id": "g", "name": "groups", "providerId": "group-ldap-mapper", "config": {
@@ -343,6 +354,10 @@ mod tests {
             json!("nonsense"),
         ]);
         assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].component.get(TRUST_EMAIL), Some("false"));
+        assert!(notes
+            .iter()
+            .any(|note| note.message.starts_with("trustEmail")));
         assert_eq!(planned[0].mappers.len(), 1);
         assert_eq!(planned[0].mappers[0].get("mode"), Some("READ_ONLY"));
         let left_out = notes.iter().filter(|note| note.left_out);

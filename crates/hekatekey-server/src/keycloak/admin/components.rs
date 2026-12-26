@@ -5,7 +5,9 @@
 //! Adding a directory, or changing one, takes a full administrator: whoever
 //! answers for it can sign in as its users. The bind password is sealed,
 //! shown as `**********`, and asked for again when the directory's address
-//! or bind DN changes, so that it is never sent somewhere else.
+//! or bind DN changes, so that it is never sent somewhere else. An email is
+//! an account's in every organization, so only a platform operator has a
+//! directory's emails trusted (`trustEmail`).
 
 use std::collections::HashMap;
 
@@ -13,15 +15,18 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::ldap::component::{
     is_component_id, Component, BIND_CREDENTIAL, LDAP, STORAGE_PROVIDER,
 };
-use hekatekey_identity::ldap::config::{default_mappers, same_destination, Directory, Tls};
-use hekatekey_identity::ldap::mapper::MapperKind;
-use hekatekey_identity::ldap::store::{DirectoryStore, Link, StoredComponent, SyncKind};
+use hekatekey_identity::ldap::config::{
+    default_mappers, same_destination, Directory, Tls, TRUST_EMAIL,
+};
+use hekatekey_identity::ldap::store::{DirectoryStore, Link, Seen, StoredComponent, SyncKind};
+use hekatekey_identity::scim::precis::user_name_key;
+use hekatekey_identity::scim::store::{AccountEmail, ScimStoreError, UserWrite};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -227,10 +232,26 @@ fn check_trust(
     let trusted = before
         .is_some_and(|before| before.is_directory() && !new_password && of(before) == of(after));
     if trusted {
-        Ok(())
-    } else {
-        admin.check_everything()
+        return Ok(());
     }
+    admin.check_everything()?;
+    // One that is turned off can be left as it is.
+    if after.is_directory() && !crate::ldap::is_disabled(after) {
+        check_email_trust(admin, after)?;
+    }
+    Ok(())
+}
+
+/// Who may decide what `directory` says of its users, and who says it.
+fn check_email_trust(admin: &Admin, directory: &Component) -> KcResult<()> {
+    if directory.flag(TRUST_EMAIL) && !admin.operator {
+        return Err(KcError::new(
+            StatusCode::FORBIDDEN,
+            "only a platform operator can have a directory's emails trusted, or change a \
+             directory that has: turn off trustEmail first",
+        ));
+    }
+    Ok(())
 }
 
 /// `POST /components`.
@@ -285,6 +306,7 @@ pub(super) async fn create(
             .iter()
             .find(|stored| stored.component.is_directory() && stored.component.id == parent)
             .ok_or_else(|| KcError::bad_request("the mapper's directory does not exist"))?;
+        check_email_trust(&admin, &parent.component)?;
         let mut mappers = plain(&existing);
         mappers.push(component.clone());
         check(
@@ -417,6 +439,7 @@ pub(super) async fn update(
         }
         let parent = old.parent_id.as_deref().unwrap_or_default();
         let (parent, _) = find(&state, org_id, parent).await?;
+        check_email_trust(&admin, &parent.component)?;
         let has_password = parent.secret.is_some();
         check(&state, org_id, &parent.component, &mappers, has_password)?;
     }
@@ -436,13 +459,8 @@ pub(super) async fn update(
         let revision = Uuid::new_v4();
         (old, StoredComponent { revision, ..new })
     }));
-    for (expected, change) in &changes {
-        let store = store(&state)?;
-        if !store.update_component(org_id, *expected, change).await? {
-            return Err(KcError::conflict(
-                "the component was changed meanwhile; read it and try again",
-            ));
-        }
+    if !store(&state)?.update_components(org_id, &changes).await? {
+        return Err(changed_meanwhile());
     }
     let event = AuditEventType::ComponentUpdated;
     admin.audit(&state, org_id, event, None, details).await;
@@ -453,6 +471,10 @@ pub(super) async fn update(
         }
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn changed_meanwhile() -> KcError {
+    KcError::conflict("the component was changed meanwhile; read it and try again")
 }
 
 /// The directory's user name mappers when `usernameLDAPAttribute` changes
@@ -487,7 +509,9 @@ fn rename_username(
 async fn links(state: &HekatekeyState, org_id: Uuid, id: &str) -> KcResult<Vec<Link>> {
     let any = Utc::now() + Duration::days(1);
     let limit = i32::MAX.unsigned_abs();
-    Ok(store(state)?.unchecked(org_id, id, any, limit).await?)
+    let store = store(state)?;
+    let links = store.unseen(org_id, id, Seen::Checked, any, None, limit);
+    Ok(links.await?)
 }
 
 /// Delete the directory's members, except owners, who are signed out: an
@@ -529,9 +553,10 @@ pub(super) async fn delete(
         let mut closed = stored.clone();
         closed.component.set("enabled", "false");
         closed.revision = Uuid::new_v4();
-        store(&state)?
-            .update_component(org_id, stored.revision, &closed)
-            .await?;
+        let changes = [(stored.revision, closed)];
+        if !store(&state)?.update_components(org_id, &changes).await? {
+            return Err(changed_meanwhile());
+        }
         remove_members(&state, &admin, &realm, client, &id).await?;
     }
     if !store(&state)?.delete_component(org_id, &id).await? {
@@ -635,6 +660,20 @@ fn failure(error: MemberError) -> KcError {
     }
 }
 
+async fn finish(
+    run: impl std::future::Future<Output = Result<sync::Outcome, MemberError>> + Send + 'static,
+) -> KcResult<Option<Counts>> {
+    // It goes on when the caller does not wait for it.
+    let outcome = tokio::spawn(run)
+        .await
+        .map_err(|e| KcError::internal("synchronizing a directory", e))?
+        .map_err(failure)?;
+    Ok(match outcome {
+        sync::Outcome::Done(counts) => Some(counts),
+        sync::Outcome::Busy => None,
+    })
+}
+
 fn result(counts: Option<Counts>) -> Value {
     let (ignored, counts) = (counts.is_none(), counts.unwrap_or_default());
     let status = if ignored {
@@ -644,8 +683,15 @@ fn result(counts: Option<Counts>) -> Value {
             0 => String::new(),
             n => format!(", {n} users failed sync! See server log for more details"),
         };
+        let held = match counts.held {
+            None => String::new(),
+            Some(n) => format!(
+                ", {n} users are gone from the directory: too many at once, so none was \
+                 suspended until an administrator confirms it"
+            ),
+        };
         format!(
-            "{} imported users, {} updated users, {} removed users{failed}",
+            "{} imported users, {} updated users, {} removed users{failed}{held}",
             counts.added, counts.updated, counts.removed
         )
     };
@@ -675,19 +721,12 @@ pub(super) async fn synchronize(
         Some("triggerChangedUsersSync") => SyncKind::Changed,
         Some(other) => return Err(KcError::bad_request(format!("Unknown action: {other}"))),
     };
-    // It goes on when the caller does not wait for it.
+    let task = sync::Task::Asked(kind);
     let run = {
         let state = state.clone();
-        tokio::spawn(async move { sync::run(&state, org_id, &id, Some(kind)).await })
+        async move { sync::run(&state, org_id, &id, task).await }
     };
-    let outcome = run
-        .await
-        .map_err(|e| KcError::internal("synchronizing a directory", e))?
-        .map_err(failure)?;
-    let counts = match outcome {
-        sync::Outcome::Done(counts) => Some(counts),
-        sync::Outcome::Busy => None,
-    };
+    let counts = finish(run).await?;
     let result = result(counts);
     let mut details = details(&stored.component);
     details["result"] = result["status"].clone();
@@ -752,25 +791,136 @@ pub(super) async fn synchronize_mapper(
         }
         _ => return Err(KcError::bad_request("Unknown direction")),
     }
-    let (stored, all) = find(&state, org_id, &parent).await?;
-    let directory = crate::ldap::open(&state, org_id, &stored, &all)?;
-    let directory = directory.map_err(KcError::bad_request)?;
-    let mapper = directory.mappers.iter().find(|mapper| mapper.id == id);
-    let mapper = mapper.ok_or_else(not_found)?;
-    let counts = match &mapper.kind {
-        MapperKind::Memberships(memberships) => {
-            let mut groups = member::Realm::load(&state, org_id).await?;
-            member::sync_memberships(&state, &directory, &mut groups, &id, memberships)
-                .await
-                .map_err(failure)?
-        }
-        // Nothing of its own to read, as in Keycloak.
-        _ => Counts::default(),
+    find_directory(&state, org_id, &parent).await?;
+    let (mapper, _) = find(&state, org_id, &id).await?;
+    if mapper.component.parent_id.as_deref() != Some(&parent) {
+        return Err(not_found());
+    }
+    let run = {
+        let (state, parent, id) = (state.clone(), parent.clone(), id.clone());
+        async move { sync::run_mapper(&state, org_id, &parent, &id).await }
     };
-    let result = result(Some(counts));
+    let result = result(finish(run).await?);
     let mut details = json!({ "componentId": parent, "mapperId": id });
     details["result"] = result["status"].clone();
     let event = AuditEventType::DirectorySynchronized;
     admin.audit(&state, org_id, event, None, details).await;
     Ok(Json(result))
+}
+
+/// `GET /user-storage/{id}/status`: how current what is known of the
+/// directory's members is. Not Keycloak's.
+pub(super) async fn status(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    find_directory(&state, realm.org_id, &id).await?;
+    let store = store(&state)?;
+    let sync = store.sync_state(realm.org_id, &id).await?;
+    let sync = sync.ok_or_else(not_found)?;
+    let members = store.count_links(realm.org_id, &id).await?;
+    let gone = store.count_gone(realm.org_id, &id, DateTime::UNIX_EPOCH);
+    let gone = gone.await?;
+    let run = |last: Option<DateTime<Utc>>, failed: Option<DateTime<Utc>>| {
+        let millis = |at: Option<DateTime<Utc>>| at.map(|at| at.timestamp_millis());
+        json!({ "lastSuccess": millis(last), "lastFailure": millis(failed) })
+    };
+    let mut check = run(sync.check, sync.check_failed);
+    check["ageSeconds"] = json!(sync.check_age().num_seconds());
+    Ok(Json(json!({
+        "id": id,
+        "members": members,
+        "goneMembers": gone,
+        "heldRemovals": sync.held.unwrap_or(0),
+        "check": check,
+        "refresh": run(sync.refresh, sync.refresh_failed),
+        "fullSync": run(sync.full, sync.full_failed),
+        "changedUsersSync": run(sync.changed, sync.changed_failed),
+    })))
+}
+
+/// `POST /user-storage/{id}/confirm-removals`: suspend the missing members
+/// the last check left alone for being too many. Not Keycloak's.
+pub(super) async fn confirm_removals(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id)): Path<(String, String)>,
+) -> KcResult<Json<Value>> {
+    let realm = admin.realm(&state, &realm).await?;
+    admin.check_everything()?;
+    let org_id = realm.org_id;
+    let stored = find_directory(&state, org_id, &id).await?;
+    let sync = store(&state)?.sync_state(org_id, &id).await?;
+    if sync.is_none_or(|sync| sync.held.is_none()) {
+        return Err(KcError::conflict("there are no removals to confirm"));
+    }
+    let run = {
+        let state = state.clone();
+        async move { sync::run(&state, org_id, &id, sync::Task::Confirm).await }
+    };
+    let result = result(finish(run).await?);
+    let mut details = details(&stored.component);
+    details["confirmedRemovals"] = json!(true);
+    details["result"] = result["status"].clone();
+    let event = AuditEventType::DirectorySynchronized;
+    admin.audit(&state, org_id, event, None, details).await;
+    Ok(Json(result))
+}
+
+/// `POST /user-storage/{id}/members/{user}/release-name`: rename a member
+/// the directory no longer has, so that an entry with their name can come in
+/// as somebody else. Not Keycloak's.
+pub(super) async fn release_name(
+    State(state): State<HekatekeyState>,
+    admin: Admin,
+    Path((realm, id, user)): Path<(String, String, Uuid)>,
+) -> KcResult<StatusCode> {
+    let realm = admin.realm(&state, &realm).await?;
+    admin.check_everything()?;
+    let org_id = realm.org_id;
+    let link = store(&state)?.link_of(org_id, user).await?;
+    let link = link.filter(|link| link.component_id == id);
+    let link = link.ok_or_else(|| KcError::not_found("User not found"))?;
+    if link.gone_since.is_none() {
+        return Err(KcError::conflict("the directory still has this user"));
+    }
+    let scim = &state.storage.scim;
+    let current = scim.get_user(org_id, "", user).await?;
+    let current = current.ok_or_else(|| KcError::not_found("User not found"))?;
+    let name = format!("former-{user}");
+    let document = current.provisioned.as_ref().map(|p| p.document.clone());
+    let mut document = document.unwrap_or_default();
+    document.remove("emails");
+    let write = UserWrite {
+        user_name_key: user_name_key(&name)
+            .ok_or_else(|| KcError::internal("releasing a name", "not a user name"))?,
+        user_name: name,
+        document,
+        domain: "ldap".into(),
+        external_id: None,
+        role: None,
+        active: None,
+        password_hash: None,
+        account_email: AccountEmail::Set(None),
+        account_display_name: None,
+    };
+    let written = scim.update_user(org_id, user, current.revision, &write);
+    written.await.map_err(|e| match e {
+        ScimStoreError::RevisionMismatch => {
+            KcError::conflict("the user was changed meanwhile; try again")
+        }
+        e => KcError::internal("releasing a name", e),
+    })?;
+    admin
+        .audit(
+            &state,
+            org_id,
+            AuditEventType::DirectoryNameReleased,
+            Some(user),
+            json!({ "componentId": id, "username": current.user_name() }),
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
 }

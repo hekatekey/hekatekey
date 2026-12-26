@@ -1062,7 +1062,7 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: member_names::MIGRATIONS,
     },
     Migration {
-        version: "0030_ldap",
+        version: "0019_ldap",
         description: "LDAP directories, the members imported from them and their synchronization",
         sql: crate::directory_store::MIGRATIONS,
     },

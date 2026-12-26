@@ -401,6 +401,19 @@ pub fn router() -> OpenApiRouter<HekatekeyState> {
             &format!("{r}/user-storage/{{id}}/unlink-users"),
             post(components::unlink),
         )
+        // Not Keycloak's
+        .at(
+            &format!("{r}/user-storage/{{id}}/status"),
+            get(components::status),
+        )
+        .at(
+            &format!("{r}/user-storage/{{id}}/confirm-removals"),
+            post(components::confirm_removals),
+        )
+        .at(
+            &format!("{r}/user-storage/{{id}}/members/{{user}}/release-name"),
+            post(components::release_name),
+        )
         .at(
             &format!("{r}/user-storage/{{id}}/mappers/{{mapper}}/sync"),
             post(components::synchronize_mapper),

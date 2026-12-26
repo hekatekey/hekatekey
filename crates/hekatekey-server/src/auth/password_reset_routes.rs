@@ -53,7 +53,7 @@ use uuid::Uuid;
 use super::login_hardening::{record, ClientContext};
 use super::routes::{normalize_email, validate_password_for_policy};
 use super::{clear_session_cookie, is_same_origin, HekatekeyState};
-use crate::ldap::password::{keeper, link_of, read_only, Keeper};
+use crate::ldap::password::{keeper, link_of, read_only, set, Keeper};
 use crate::{internal_error, ApiError, ErrorResponse};
 
 /// What every well-formed forgot-password request is told.
@@ -186,7 +186,13 @@ pub(crate) async fn issue_password_reset(
     auth: &HekatekeyState,
     user: &User,
 ) -> Result<bool, ApiError> {
-    let Some(email) = user.email.as_deref() else {
+    let email = match &user.email {
+        Some(email) => Some(email.clone()),
+        None => super::sign_in_name::directory_email(&auth.storage, None, user.user_id)
+            .await
+            .map_err(|e| internal_error("password reset: reading the email", e))?,
+    };
+    let Some(email) = email.as_deref() else {
         tracing::info!(user_id = %user.user_id, "no password reset: the account has no email");
         return Ok(false);
     };
@@ -309,7 +315,16 @@ pub async fn reset_password(
         return Err(invalid_link());
     }
 
-    crate::ldap::password::set(auth, reset.user_id, body.new_password).await?;
+    if let Err(not_set) = set(auth, reset.user_id, body.new_password).await {
+        if not_set.unchanged {
+            // A directory with rules of its own: the link is for another try.
+            let resets = &auth.password_resets;
+            if let Err(e) = resets.unmark_password_reset_used(reset.reset_id).await {
+                tracing::warn!(error = %e, "a password reset link that changed nothing is spent");
+            }
+        }
+        return Err(not_set.into());
+    }
     // The password has changed; failing to end the old sessions is a 500,
     // not a silent success, because a stolen session might still be alive.
     auth.tokens

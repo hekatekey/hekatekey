@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use hekatekey_identity::ldap::client::{Change, DirectoryError, Entry, Scope, Search};
-use hekatekey_identity::ldap::config::{Connection as Settings, Server, Tls};
+use hekatekey_identity::ldap::config::{Connection as Settings, Server, Tls, MAX_PAGE};
 use hekatekey_identity::ldap::filter::Filter;
 use rasn::prelude::*;
 use rasn_ldap as wire;
@@ -22,6 +22,8 @@ use crate::outbound::{Outbound, OutboundError};
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 /// The most read before the entries are used.
 const MAX_BYTES: usize = 64 * 1024 * 1024;
+/// The most read for each entry asked for.
+const BYTES_PER_ENTRY: usize = 1024 * 1024;
 /// The longest one page may take, however steadily it comes.
 const MAX_PAGE_TIME: Duration = Duration::from_secs(120);
 /// Pages without an entry before a server is not believed.
@@ -264,6 +266,8 @@ impl Connection {
         search: &Search,
         paging: &mut Paging,
     ) -> Result<Vec<Entry>, DirectoryError> {
+        let max_bytes = search.limit.saturating_add(1);
+        let max_bytes = max_bytes.saturating_mul(BYTES_PER_ENTRY).min(MAX_BYTES);
         let deadline = Instant::now() + MAX_PAGE_TIME;
         let controls = match (paging.size, &paging.cookie) {
             (Some(size), cookie) => {
@@ -281,7 +285,7 @@ impl Connection {
             // Without the control, one answer read in parts.
             Some(id) => id,
             None => {
-                let request = ProtocolOp::SearchRequest(request(search));
+                let request = ProtocolOp::SearchRequest(request(search, paging.size.is_some()));
                 let id = self.send(request, controls).await?;
                 paging.running = paging.size.is_none().then_some(id);
                 id
@@ -289,20 +293,25 @@ impl Connection {
         };
         let mut entries = Vec::new();
         loop {
-            if paging.size.is_none() && entries.len() >= hekatekey_identity::ldap::config::MAX_PAGE
-            {
+            if paging.size.is_none() && entries.len() >= MAX_PAGE {
                 return Ok(entries);
             }
-            let (message, size) = self.receive(id).await?;
+            let room = max_bytes.saturating_sub(paging.bytes);
+            let (message, size) = self.receive(id, room).await?;
             paging.bytes += size;
-            if paging.bytes > MAX_BYTES {
-                return Err(DirectoryError::TooLarge);
-            }
             if Instant::now() > deadline {
                 return Err(DirectoryError::Timeout);
             }
             match message.protocol_op {
-                ProtocolOp::SearchResEntry(found) => entries.push(entry(found)),
+                // The rest is not read.
+                ProtocolOp::SearchResEntry(_) if paging.entries >= search.limit => {
+                    paging.is_over = true;
+                    return Ok(entries);
+                }
+                ProtocolOp::SearchResEntry(found) => {
+                    paging.entries += 1;
+                    entries.push(entry(found));
+                }
                 // Never followed.
                 ProtocolOp::SearchResRef(_) => {}
                 ProtocolOp::SearchResDone(wire::SearchResultDone(result)) => {
@@ -311,10 +320,18 @@ impl Connection {
                     }
                     check(result.result_code, &result.diagnostic_message)?;
                     paging.running = None;
-                    paging.cookie = match paging.size {
+                    let cookie = match paging.size {
                         Some(_) => cookie(message.controls)?,
                         None => Vec::new(),
                     };
+                    // The same page again. Not told by the cookie alone:
+                    // 389 Directory Server gives one for the whole search.
+                    let first = entries.first().map(|entry| entry.dn.clone());
+                    if cookie == paging.cookie && first.is_some() && first == paging.first {
+                        return Err(DirectoryError::Protocol);
+                    }
+                    paging.first = first;
+                    paging.cookie = cookie;
                     paging.done = paging.cookie.is_empty();
                     paging.empty = if entries.is_empty() {
                         paging.empty + 1
@@ -333,7 +350,7 @@ impl Connection {
 
     async fn call(&mut self, operation: ProtocolOp) -> Result<ProtocolOp, DirectoryError> {
         let id = self.send(operation, None).await?;
-        Ok(self.receive(id).await?.0.protocol_op)
+        Ok(self.receive(id, MAX_MESSAGE).await?.0.protocol_op)
     }
 
     async fn send(
@@ -359,9 +376,14 @@ impl Connection {
         }
     }
 
-    /// The next message, which must answer request `id`, and its size.
-    async fn receive(&mut self, id: u32) -> Result<(LdapMessage, usize), DirectoryError> {
-        let bytes = tokio::time::timeout(self.read_timeout, self.read_message())
+    /// The next message of up to `max` bytes, which must answer request
+    /// `id`, and its size.
+    async fn receive(
+        &mut self,
+        id: u32,
+        max: usize,
+    ) -> Result<(LdapMessage, usize), DirectoryError> {
+        let bytes = tokio::time::timeout(self.read_timeout, self.read_message(max))
             .await
             .map_err(|_| DirectoryError::Timeout)??;
         let message = decode(&bytes)?;
@@ -375,9 +397,12 @@ impl Connection {
         Ok((message, bytes.len()))
     }
 
-    async fn read_message(&mut self) -> Result<Vec<u8>, DirectoryError> {
+    async fn read_message(&mut self, max: usize) -> Result<Vec<u8>, DirectoryError> {
         loop {
             if let Some(size) = message_size(&self.buffer)? {
+                if size > max {
+                    return Err(DirectoryError::TooLarge);
+                }
                 if self.buffer.len() >= size {
                     let rest = self.buffer.split_off(size);
                     return Ok(std::mem::replace(&mut self.buffer, rest));
@@ -397,6 +422,12 @@ pub(super) struct Paging {
     /// Entries per page; `None`: the server is not asked for pages.
     size: Option<usize>,
     cookie: Vec<u8>,
+    /// The first entry of the last page.
+    first: Option<String>,
+    /// Read so far.
+    entries: usize,
+    /// There were more entries than the search's limit.
+    pub(super) is_over: bool,
     /// The request whose answer is being read.
     running: Option<u32>,
     pub(super) done: bool,
@@ -410,6 +441,9 @@ impl Paging {
         Paging {
             size,
             cookie: Vec::new(),
+            first: None,
+            entries: 0,
+            is_over: false,
             running: None,
             done: false,
             empty: 0,
@@ -502,11 +536,13 @@ fn entry(found: wire::SearchResultEntry) -> Entry {
     }
 }
 
-fn request(search: &Search) -> wire::SearchRequest {
-    let limit = search
-        .limit
-        .checked_add(1)
-        .and_then(|n| u32::try_from(n).ok());
+fn request(search: &Search, is_paged: bool) -> wire::SearchRequest {
+    // One more than the limit, to tell it was passed. A large one is only
+    // counted here: OpenLDAP refuses a request for more than it would give.
+    let limit = match u32::try_from(search.limit) {
+        Ok(limit) if !is_paged && search.limit < MAX_PAGE => limit + 1,
+        _ => 0,
+    };
     wire::SearchRequest::new(
         search.base.as_str().into(),
         match search.scope {
@@ -515,8 +551,7 @@ fn request(search: &Search) -> wire::SearchRequest {
             Scope::Subtree => wire::SearchRequestScope::WholeSubtree,
         },
         wire::SearchRequestDerefAliases::NeverDerefAliases,
-        // One more than the limit, to tell it was passed.
-        limit.unwrap_or(0),
+        limit,
         0,
         false,
         filter(&search.filter),

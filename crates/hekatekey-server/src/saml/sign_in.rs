@@ -270,6 +270,12 @@ async fn assertion(
         .get_user(user_id)
         .await
         .map_err(|e| internal_error("loading user for SAML assertion", e))?;
+    let email = match &user.email {
+        Some(email) => Some(email.clone()),
+        None => sign_in_name::directory_email(&state.storage, Some(org_id), user_id)
+            .await
+            .map_err(|e| internal_error("reading a directory's email", e))?,
+    };
     let profile = state
         .provider
         .oidc
@@ -293,7 +299,7 @@ async fn assertion(
         .unwrap_or(&sp.name_id_format);
     let name_id = if name_id_format.contains("persistent") {
         user_id.to_string()
-    } else if let Some(email) = &user.email {
+    } else if let Some(email) = &email {
         email.clone()
     } else if name_id_format.ends_with("emailAddress") {
         return refuse(state, ctx, sign_in, Refusal::NoEmail).await;
@@ -309,7 +315,7 @@ async fn assertion(
             name_id: &name_id,
             name_id_format,
             session_index: &session_index(session_id),
-            email: user.email.as_deref(),
+            email: email.as_deref(),
             given_name: profile.as_ref().and_then(|p| p.given_name.as_deref()),
             surname: profile.as_ref().and_then(|p| p.family_name.as_deref()),
             display_name: profile

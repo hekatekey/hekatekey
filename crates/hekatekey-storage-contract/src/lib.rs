@@ -157,6 +157,7 @@ macro_rules! identity_contract {
             password_reset::a_reset_is_found_by_hash_and_redeemed_exactly_once,
             password_reset::a_new_reset_supersedes_the_previous_pending_one,
             password_reset::an_expired_reset_cannot_be_redeemed,
+            password_reset::a_reset_is_given_back_unless_there_is_a_newer_one,
             password_reset::requests_are_counted_per_user_within_the_window,
             password_reset::a_reset_for_an_unknown_user_is_not_found,
             password_reset::concurrent_requests_leave_exactly_one_pending_reset,
@@ -228,6 +229,9 @@ macro_rules! member_name_contract {
 pub struct DirectoryStores {
     pub orgs: Arc<dyn OrganizationStore>,
     pub directories: Arc<dyn DirectoryStore>,
+    pub admin: Arc<dyn AdminStorage>,
+    pub groups: Arc<dyn GroupStore>,
+    pub scim: Arc<dyn ScimStore>,
 }
 
 /// [`identity_contract!`] for a backend that has a `DirectoryStore`; `$open`
@@ -240,6 +244,9 @@ macro_rules! directory_contract {
             directories::an_entry_is_imported_once_and_never_into_an_account,
             directories::concurrent_imports_of_an_entry_make_one_member,
             directories::links_are_kept_per_organization,
+            directories::a_member_goes_by_the_email_of_the_document,
+            directories::a_suspension_has_its_reasons,
+            directories::a_mappers_group_is_created_once,
             directories::one_instance_synchronizes_a_directory,
         }
     };

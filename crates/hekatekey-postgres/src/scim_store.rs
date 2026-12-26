@@ -473,6 +473,13 @@ impl ScimStore for PgScimStore {
                  UNION ALL \
                  SELECT user_id, 1 FROM hekatekey_scim_users \
                  WHERE org_id = $1 AND user_name_key = $2 \
+                 UNION ALL \
+                 SELECT min(s.user_id::text)::uuid, 2 FROM hekatekey_scim_users s \
+                 JOIN hekatekey_users u ON u.user_id = s.user_id AND u.email IS NULL \
+                 JOIN hekatekey_memberships m ON m.user_id = s.user_id AND m.org_id = $1 \
+                     AND m.suspended_at IS NULL \
+                 WHERE $3 AND s.org_id = $1 AND lower(s.document #>> '{emails,0,value}') = $2 \
+                 HAVING count(*) = 1 \
              ) named ORDER BY rank LIMIT 1",
         )
         .bind(org_id)
@@ -1024,6 +1031,11 @@ async fn apply_membership_changes(
                 > 0;
         }
         None => {}
+    }
+    if outcome.deactivated || outcome.reactivated {
+        crate::directory_store::suspended_here(tx, org_id, user_id, outcome.deactivated)
+            .await
+            .map_err(store_err)?;
     }
     Ok(outcome)
 }

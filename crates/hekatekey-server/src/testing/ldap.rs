@@ -42,6 +42,17 @@ pub enum Fault {
     Unavailable,
     /// Searches answer something that is not LDAP.
     Garbage,
+    /// Paged searches never come to an end.
+    EndlessPages,
+    /// Paged searches answer the same page with the same cookie again.
+    SamePage,
+    /// Its password policy accepts none.
+    RefusesPasswords,
+    /// Changes of the account's control attributes are refused, those of its
+    /// password not.
+    KeepsControl,
+    /// Changes are made, and the connection closed instead of an answer.
+    LosesAnswers,
 }
 
 pub struct TestEntry {
@@ -60,6 +71,9 @@ struct State {
     binds: Vec<(String, String)>,
     /// The filters and page sizes of every search.
     searches: Vec<(String, Option<u32>)>,
+    /// Searches for everyone wait, and how many did.
+    held: bool,
+    waiting: usize,
 }
 
 /// The directory's own account.
@@ -244,6 +258,19 @@ impl TestLdap {
         self.state.lock().unwrap().connections
     }
 
+    /// Whether searches for every user wait from now on.
+    pub fn hold_everyone(&self, held: bool) {
+        self.state.lock().unwrap().held = held;
+    }
+
+    /// Until a search for every user waits.
+    pub async fn everyone_is_held(&self) {
+        while self.state.lock().unwrap().waiting == 0 {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     /// The binds asked for since the last call: name and password.
     pub fn take_binds(&self) -> Vec<(String, String)> {
         std::mem::take(&mut self.state.lock().unwrap().binds)
@@ -364,10 +391,27 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                     (control.control_type.as_ref() == PAGED_RESULTS)
                         .then(|| rasn::ber::decode::<PagedResults>(&control.control_value?).ok())?
                 });
+                if is_everyone(&request) && state.lock().unwrap().held {
+                    state.lock().unwrap().waiting += 1;
+                    while state.lock().unwrap().held {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    state.lock().unwrap().waiting -= 1;
+                }
                 search(id, &request, page, &mut state.lock().unwrap(), &mut paged)
             }
             _ => return None,
         };
+        let changes = matches!(
+            answers[..],
+            [LdapMessage {
+                protocol_op: ProtocolOp::ModifyResponse(_) | ProtocolOp::ExtendedResp(_),
+                ..
+            }]
+        );
+        if changes && fault == Some(Fault::LosesAnswers) {
+            return None;
+        }
         let mut out: Vec<u8> = answers.iter().flat_map(bytes).collect();
         if start_tls && fault == Some(Fault::Injects) {
             let response =
@@ -448,6 +492,21 @@ fn set_password(value: Option<OctetString>, state: &mut State) -> bool {
 
 fn modify(request: wire::ModifyRequest, state: &mut State) -> ResultCode {
     let active_directory = state.active_directory;
+    let keeps_control = state.fault == Some(Fault::KeepsControl);
+    let is_control = |change: &wire::ModifyRequestChanges| {
+        let name = &change.modification.r#type;
+        name.eq_ignore_ascii_case("pwdLastSet") || name.eq_ignore_ascii_case("userAccountControl")
+    };
+    if keeps_control && request.changes.iter().any(is_control) {
+        return ResultCode::UnwillingToPerform;
+    }
+    let is_password = |change: &wire::ModifyRequestChanges| {
+        let name = &change.modification.r#type;
+        name.eq_ignore_ascii_case("unicodePwd")
+    };
+    if state.fault == Some(Fault::RefusesPasswords) && request.changes.iter().any(is_password) {
+        return ResultCode::UnwillingToPerform;
+    }
     let Some(entry) = state
         .entries
         .iter_mut()
@@ -502,6 +561,50 @@ fn modify(request: wire::ModifyRequest, state: &mut State) -> ResultCode {
     ResultCode::Success
 }
 
+/// A search for every user, and not for some by name or identifier.
+fn is_everyone(request: &wire::SearchRequest) -> bool {
+    let filter = written(&request.filter);
+    let of_some = ["(entryUUID=", "(uid=", "(mail="];
+    request.scope != wire::SearchRequestScope::BaseObject
+        && request.base_object.eq_ignore_ascii_case(PEOPLE)
+        && !of_some.iter().any(|name| filter.contains(name))
+}
+
+/// A page of people nobody has seen before, or (`same`) always the first one,
+/// and that there are more.
+fn endless(id: u32, size: u32, same: bool) -> Vec<LdapMessage> {
+    let mut answers = Vec::new();
+    for at in 0..size {
+        let person = if same {
+            uuid::Uuid::from_u128(u128::from(at))
+        } else {
+            uuid::Uuid::new_v4()
+        };
+        let person = person.to_string();
+        let attributes = ["entryUUID", "uid"].map(|name| {
+            let values: Vec<OctetString> = vec![person.clone().into_bytes().into()];
+            wire::PartialAttribute::new(name.into(), values.into())
+        });
+        let dn = format!("uid={person},{PEOPLE}");
+        let found = wire::SearchResultEntry::new(dn.as_str().into(), attributes.to_vec());
+        answers.push(LdapMessage::new(id, ProtocolOp::SearchResEntry(found)));
+    }
+    let done = wire::SearchResultDone(result(ResultCode::Success, ""));
+    let mut done = LdapMessage::new(id, ProtocolOp::SearchResDone(done));
+    done.controls = Some(vec![paged_control(b"more".to_vec())]);
+    answers.push(done);
+    answers
+}
+
+fn paged_control(cookie: Vec<u8>) -> wire::Control {
+    let value = PagedResults {
+        size: 0,
+        cookie: cookie.into(),
+    };
+    let value = rasn::ber::encode(&value).unwrap();
+    wire::Control::new(PAGED_RESULTS.to_vec().into(), false, Some(value.into()))
+}
+
 fn search(
     id: u32,
     request: &wire::SearchRequest,
@@ -529,6 +632,11 @@ fn search(
             )];
         }
         Some(Fault::Unavailable) => return vec![done(ResultCode::Unavailable)],
+        Some(fault @ (Fault::EndlessPages | Fault::SamePage)) if is_everyone(request) => {
+            // More than was asked for when no pages were.
+            let size = page.map_or(100, |page| page.size);
+            return endless(id, size, fault == Fault::SamePage);
+        }
         _ => {}
     }
     let base = request.base_object.to_ascii_lowercase();
@@ -583,16 +691,7 @@ fn search(
         } else {
             uuid::Uuid::new_v4().as_bytes().to_vec()
         };
-        let value = PagedResults {
-            size: 0,
-            cookie: cookie.clone().into(),
-        };
-        let value = rasn::ber::encode(&value).unwrap();
-        last.controls = Some(vec![wire::Control::new(
-            PAGED_RESULTS.to_vec().into(),
-            false,
-            Some(value.into()),
-        )]);
+        last.controls = Some(vec![paged_control(cookie.clone())]);
         *paged = Some((cookie, rest));
     }
     let mut answers: Vec<LdapMessage> = left

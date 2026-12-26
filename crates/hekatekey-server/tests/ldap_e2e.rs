@@ -7,13 +7,16 @@
 
 use std::sync::Arc;
 
+use hekatekey_identity::ldap::store::{SyncOutcome, Work};
+use hekatekey_identity::mailer::{EmailMessage, Mailer};
 use hekatekey_identity::ssrf::PrivateHosts;
 use hekatekey_server::outbound::{Outbound, OutboundConfig};
 use hekatekey_server::testing::ldap::{
     Fault, Security, TestLdap, BIND_DN, BIND_PASSWORD, GROUPS, PEOPLE,
 };
 use hekatekey_server::testing::scim::{bearer, mint, send, Resp};
-use hekatekey_server::testing::{isolated_pool, oidc::*, serve, spawn_with_outbound, App, TestDb};
+use hekatekey_server::testing::{isolated_pool, oidc::*, serve, spawn_with_routes, App, TestDb};
+use hekatekey_server::HekatekeyState;
 use reqwest::Method;
 use serde_json::{json, Value};
 
@@ -39,9 +42,12 @@ fn dn(uid: &str) -> String {
     format!("uid={uid},{PEOPLE}")
 }
 
-fn outbound(ldap: &TestLdap, private: &[&str], plaintext: bool) -> Arc<Outbound> {
+fn outbound(servers: &[&TestLdap], private: &[&str], plaintext: bool) -> Arc<Outbound> {
     let config = OutboundConfig {
-        trusted_cas: vec![ldap.ca_der.clone().into()],
+        trusted_cas: servers
+            .iter()
+            .map(|ldap| ldap.ca_der.clone().into())
+            .collect(),
         private_hosts: PrivateHosts::parse(private).unwrap(),
         allow_plaintext_ldap: plaintext,
         ..OutboundConfig::default()
@@ -50,16 +56,38 @@ fn outbound(ldap: &TestLdap, private: &[&str], plaintext: bool) -> Arc<Outbound>
 }
 
 async fn world_with(label: &str, ldap: TestLdap, settings: Value) -> Option<World> {
+    let outbound = outbound(&[&ldap], &["localhost"], false);
+    world_from(label, ldap, settings, move |state| {
+        state.with_outbound(outbound)
+    })
+    .await
+}
+
+/// With a second directory's server that is trusted.
+async fn world_beside(label: &str, other: &TestLdap) -> Option<World> {
+    let ldap = TestLdap::start(Security::Tls).await;
+    let outbound = outbound(&[&ldap, other], &["localhost"], false);
+    world_from(label, ldap, json!({}), move |state| {
+        state.with_outbound(outbound)
+    })
+    .await
+}
+
+async fn world_from(
+    label: &str,
+    ldap: TestLdap,
+    settings: Value,
+    customize: impl FnOnce(HekatekeyState) -> HekatekeyState,
+) -> Option<World> {
     let Some((pool, db)) = isolated_pool(label).await else {
         eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
         return None;
     };
-    let outbound = outbound(&ldap, &["localhost"], false);
     let mut limits = json!({ "rateLimit": { "maxRequests": 1000, "windowSeconds": 60 } });
     for (key, value) in settings.as_object().unwrap() {
         limits[key] = value.clone();
     }
-    let app = spawn_with_outbound(&pool, limits, outbound).await;
+    let app = spawn_with_routes(&pool, limits, customize, Default::default()).await;
     let owner = signup(&app, "owner@example.com", "Acme").await;
     let slug = json!({ "slug": "acme" });
     let slug = owner
@@ -264,9 +292,18 @@ impl World {
     async fn an_hour_later(&self) {
         for sql in [
             "UPDATE hekatekey_directory_sync SET created_at = created_at - interval '1 hour', \
-             full_at = full_at - interval '1 hour', changed_at = changed_at - interval '1 hour', \
-             check_at = check_at - interval '1 hour', failed_at = failed_at - interval '1 hour'",
-            "UPDATE hekatekey_directory_users SET checked_at = checked_at - interval '1 hour'",
+             full_at = full_at - interval '1 hour', \
+             full_failed_at = full_failed_at - interval '1 hour', \
+             changed_at = changed_at - interval '1 hour', \
+             changed_failed_at = changed_failed_at - interval '1 hour', \
+             refresh_at = refresh_at - interval '1 hour', \
+             refresh_failed_at = refresh_failed_at - interval '1 hour', \
+             check_at = check_at - interval '1 hour', \
+             check_failed_at = check_failed_at - interval '1 hour', \
+             confirmed_at = confirmed_at - interval '1 hour'",
+            "UPDATE hekatekey_directory_users SET checked_at = checked_at - interval '1 hour', \
+             refreshed_at = refreshed_at - interval '1 hour', \
+             gone_since = gone_since - interval '1 hour'",
         ] {
             sqlx::query(sql).execute(&self.pool).await.unwrap();
         }
@@ -274,6 +311,31 @@ impl World {
 
     async fn worker(&self) -> usize {
         self.app.state.run_directory_worker_once().await.unwrap()
+    }
+
+    async fn status(&self, directory: &str) -> Value {
+        self.get(&format!("/user-storage/{directory}/status")).await
+    }
+
+    async fn is_enabled(&self, name: &str) -> bool {
+        self.user(name).await.unwrap()["enabled"] == true
+    }
+
+    /// The reasons of the failed sign-ins, oldest first.
+    async fn failures(&self) -> Vec<String> {
+        self.audited("login_failed", "reason").await
+    }
+
+    async fn audited(&self, event: &str, key: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT coalesce(metadata->>$2, '') FROM hekatekey_audit_events \
+             WHERE event_type = $1 ORDER BY created_at, event_id",
+        )
+        .bind(event)
+        .bind(key)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
     }
 
     /// Binds asked for since the last call, but for the server's own.
@@ -640,7 +702,8 @@ async fn who_leaves_the_directory_is_signed_out() {
     // Not at once, but without anyone asking for it.
     assert_eq!(world.worker().await, 0);
     world.an_hour_later().await;
-    assert_eq!(world.worker().await, 1);
+    // Looked up, and brought up to date.
+    assert_eq!(world.worker().await, 2);
     assert_eq!(world.worker().await, 0);
     for (n, uid) in ["ana", "bia", "caio"].into_iter().enumerate() {
         let (browser, tokens) = &signed[n];
@@ -745,6 +808,9 @@ async fn synchronizing_reads_everyone_then_what_changed() {
         .execute(&world.pool)
         .await
         .unwrap();
+    // The known members first, who were all read lately.
+    assert_eq!(world.worker().await, 1);
+    assert_eq!(world.user("user03").await.unwrap()["lastName"], "Silva");
     assert_eq!(world.worker().await, 1);
     assert_eq!(world.user("user03").await.unwrap()["lastName"], "Changed");
     assert_eq!(world.user("user04").await.unwrap()["lastName"], "Silva");
@@ -773,15 +839,17 @@ async fn one_server_at_a_time_synchronizes_a_directory() {
     let org = uuid::Uuid::parse_str(&world.owner.org).unwrap();
     let other = uuid::Uuid::new_v4();
     let lease = chrono::Duration::minutes(5);
-    let claimed = store.claim_sync(org, &directory, other, lease).await;
-    assert!(claimed.unwrap());
+    let claimed = store.claim_sync(org, &directory, Work::Read, other, lease);
+    assert!(claimed.await.unwrap());
     assert_eq!(world.full_sync(&directory).await["ignored"], true);
     world.an_hour_later().await;
+    // Looking up the members is work of its own.
+    assert_eq!(world.worker().await, 1);
     assert_eq!(world.worker().await, 0);
     assert!(world.user("ana").await.is_none());
 
-    let released = store.release_sync(org, &directory, other, None).await;
-    released.unwrap();
+    let released = store.release_sync(org, &directory, Work::Read, other, SyncOutcome::Nothing);
+    released.await.unwrap();
     assert_eq!(world.worker().await, 1);
     assert_eq!(world.full_sync(&directory).await["added"], 1);
     world.done().await;
@@ -1254,6 +1322,16 @@ async fn only_a_full_administrator_says_who_answers_for_the_users() {
             Value::Null,
         ),
         (Method::POST, format!("{storage}/unlink-users"), Value::Null),
+        (
+            Method::POST,
+            format!("{storage}/confirm-removals"),
+            Value::Null,
+        ),
+        (
+            Method::POST,
+            format!("{storage}/members/{directory}/release-name"),
+            Value::Null,
+        ),
     ] {
         let refused = ask(method.clone(), &path, body).await;
         assert_eq!(refused.status, 403, "{method} {path}: {}", refused.text);
@@ -1261,12 +1339,54 @@ async fn only_a_full_administrator_says_who_answers_for_the_users() {
     let sync = format!("{storage}/sync?action=triggerFullSync");
     assert_eq!(ask(Method::POST, &sync, Value::Null).await.status, 200);
 
+    let status = format!("{storage}/status");
+    assert_eq!(ask(Method::GET, &status, Value::Null).await.status, 200);
+
     // Not another organization's administrator, for whom there is none.
     let stranger = signup(&world.app, "carla@example.com", "Other").await;
     let token = send(stranger.api.post(world.app.url("/auth/token"))).await;
     let stranger = bearer(token.body["access_token"].as_str().unwrap());
     let url = world.app.url(&format!("/admin/realms/acme{component}"));
     assert_eq!(send(stranger.get(url)).await.status, 404);
+
+    // Who, in an organization of their own, has everything but the word on
+    // whose an email is: that is the whole deployment's.
+    let other = send(stranger.get(world.app.url("/admin/realms"))).await;
+    let other = other.body[0]["realm"].as_str().unwrap().to_string();
+    let theirs = |method: Method, path: &str, body: Value| {
+        let url = world.app.url(&format!("/admin/realms/{other}{path}"));
+        send(stranger.request(method, url).json(&body))
+    };
+    let trusting = world.settings(&[("trustEmail", "true")]);
+    let refused = theirs(Method::POST, "/components", trusting.clone()).await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    let made = theirs(Method::POST, "/components", world.settings(&[])).await;
+    assert_eq!(made.status, 201, "{}", made.text);
+    let id = made.header("location").unwrap();
+    let path = format!("/components/{}", id.rsplit('/').next().unwrap());
+    let refused = theirs(Method::PUT, &path, trusting.clone()).await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+
+    // Nor on a directory an operator trusts, but for turning that off.
+    let url = world.app.url(&format!("/admin/realms/{other}{path}"));
+    let trusted = send(world.api().await.put(url).json(&trusting)).await;
+    assert_eq!(trusted.status, 204, "{}", trusted.text);
+    let mut moved = trusting.clone();
+    moved["config"]["usersDn"] = json!([GROUPS]);
+    let mapper = json!({
+        "name": "mail", "providerId": "user-attribute-ldap-mapper", "providerType": MAPPER,
+        "parentId": path.rsplit('/').next().unwrap(),
+        "config": { "ldap.attribute": ["cn"], "user.model.attribute": ["email"] },
+    });
+    for (method, path, body) in [
+        (Method::PUT, path.as_str(), moved),
+        (Method::POST, "/components", mapper),
+    ] {
+        let refused = theirs(method, path, body).await;
+        assert_eq!(refused.status, 403, "{path}: {}", refused.text);
+    }
+    let off = theirs(Method::PUT, &path, world.settings(&[])).await;
+    assert_eq!(off.status, 204, "{}", off.text);
     world.done().await;
 }
 
@@ -1276,7 +1396,7 @@ async fn a_directorys_address_follows_the_operators_rules() {
     let world = world!("ldap_address");
     let start = |private: &'static [&'static str], plaintext| {
         let state = world.app.state.clone();
-        let state = state.with_outbound(outbound(&world.ldap, private, plaintext));
+        let state = state.with_outbound(outbound(&[&world.ldap], private, plaintext));
         async move {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1440,5 +1560,777 @@ async fn an_imported_realm_keeps_its_directorys_users() {
     // Again, what was set here stays.
     assert_eq!(import().await.unwrap().directories_created, 0);
     assert_eq!(world.try_in("ana", SECRET).await, Signed::In);
+    world.done().await;
+}
+
+/// A mapper that fails says nothing about who is still there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_mapper_does_not_keep_who_left_signed_in() {
+    let world = world!("ldap_bad_mapper");
+    for uid in ["ana", "bia"] {
+        world.ldap.add_person(uid, SECRET);
+    }
+    let directory = world.connect(&[("fullSyncPeriod", "600")]).await;
+    let (_, tokens) = world.tokens("ana", SECRET).await;
+    assert_eq!(world.try_in("bia", SECRET).await, Signed::In);
+    // Groups that are in each other.
+    let group = |name: &str| format!("cn={name},{GROUPS}");
+    world.ldap.add_group("a", &[&group("b"), &dn("bia")]);
+    world.ldap.add_group("b", &[&group("a")]);
+    world
+        .mapper(
+            &directory,
+            "group-ldap-mapper",
+            &[
+                ("groups.dn", GROUPS),
+                ("mode", "READ_ONLY"),
+                ("preserve.group.inheritance", "true"),
+            ],
+        )
+        .await;
+    world.ldap.remove(&dn("ana"));
+    world.ldap.add_person("caio", SECRET);
+    world.an_hour_later().await;
+    world.worker().await;
+    assert!(!world.is_enabled("ana").await);
+    assert_ne!(world.refresh(&tokens).await.status, 200);
+    assert!(world.is_enabled("bia").await);
+    // The mapper is reported, and everyone else read all the same.
+    let synced = world.full_sync(&directory).await;
+    assert_ne!(synced["failed"], 0, "{synced}");
+    assert!(world.user("caio").await.is_some());
+    let status = world.status(&directory).await;
+    assert_ne!(status["check"]["lastSuccess"], Value::Null, "{status}");
+    assert_eq!(status["check"]["lastFailure"], Value::Null, "{status}");
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn members_are_checked_while_everyone_is_read() {
+    let world = world!("ldap_long_sync");
+    world.ldap.add_person("ana", SECRET);
+    world.ldap.add_person("bia", SECRET);
+    let directory = world.connect(&[]).await;
+    assert_eq!(world.try_in("ana", SECRET).await, Signed::In);
+    world.ldap.hold_everyone(true);
+    let sync = world.full_sync(&directory);
+    let meanwhile = async {
+        world.ldap.everyone_is_held().await;
+        world.ldap.remove(&dn("ana"));
+        world.an_hour_later().await;
+        assert_eq!(world.worker().await, 1);
+        assert!(!world.is_enabled("ana").await);
+        // Users are read once at a time.
+        assert_eq!(world.full_sync(&directory).await["ignored"], true);
+        world.ldap.hold_everyone(false);
+    };
+    let (synced, ()) = tokio::join!(sync, meanwhile);
+    assert_eq!(synced["added"], 1, "{synced}");
+    assert!(!world.is_enabled("ana").await);
+    world.done().await;
+}
+
+/// One that never ends is its own organization's problem, and not for long.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_endless_directory_holds_up_no_other() {
+    let endless = TestLdap::start(Security::Tls).await;
+    let Some(world) = world_beside("ldap_endless", &endless).await else {
+        return;
+    };
+    let settings = [
+        ("connectionUrl", endless.url()),
+        ("fullSyncPeriod", "600".to_string()),
+        ("maxUsers", "30".to_string()),
+        ("batchSizeForSync", "20".to_string()),
+    ];
+    let other = world
+        .connect(
+            &settings
+                .each_ref()
+                .map(|(key, value)| (*key, value.as_str())),
+        )
+        .await;
+    let healthy = world.connect(&[("fullSyncPeriod", "600")]).await;
+    world.ldap.add_person("ana", SECRET);
+    assert_eq!(world.full_sync(&healthy).await["added"], 1);
+    world.ldap.remove(&dn("ana"));
+    world.ldap.add_person("bia", SECRET);
+    world.an_hour_later().await;
+
+    // As long as it goes on.
+    endless.hold_everyone(true);
+    let state = world.app.state.clone();
+    let worker = tokio::spawn(async move { state.run_directory_worker_once().await.unwrap() });
+    endless.everyone_is_held().await;
+    while world.user("bia").await.is_none() || world.is_enabled("ana").await {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!worker.is_finished());
+
+    // And when it returns new people for ever: no more than it may have.
+    endless.fault(Some(Fault::EndlessPages));
+    endless.hold_everyone(false);
+    worker.await.unwrap();
+    let status = world.status(&other).await;
+    assert_eq!(status["members"], 30, "{status}");
+    assert_ne!(status["fullSync"]["lastFailure"], Value::Null, "{status}");
+    assert_eq!(status["fullSync"]["lastSuccess"], Value::Null, "{status}");
+    let path = format!("/user-storage/{other}/sync?action=triggerFullSync");
+    assert_eq!(world.post(&path, Value::Null).await.status, 502);
+    assert_eq!(world.status(&other).await["members"], 30);
+    world.done().await;
+}
+
+/// More likely than all of them leaving: a changed setting or permission.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_members_gone_at_once_wait_for_an_administrator() {
+    let world = world!("ldap_breaker");
+    let directory = world
+        .connect(&[("removalGuardMinimum", "2"), ("removalGuardPercent", "40")])
+        .await;
+    let mut entries = Vec::new();
+    for n in 0..6 {
+        let uid = format!("user{n}");
+        entries.push(world.ldap.add_person(&uid, SECRET));
+    }
+    world.full_sync(&directory).await;
+    let confirm = format!("/user-storage/{directory}/confirm-removals");
+    assert_eq!(world.post(&confirm, Value::Null).await.status, 409);
+    let enabled = || async {
+        let mut enabled = Vec::new();
+        for n in 0..6 {
+            enabled.push(world.is_enabled(&format!("user{n}")).await);
+        }
+        enabled
+    };
+
+    // One at a time they go.
+    world.ldap.remove(&dn("user0"));
+    let synced = world.full_sync(&directory).await;
+    assert_eq!(synced["removed"], 1, "{synced}");
+    // As long as they are not too many within the hour: three of the six.
+    for uid in ["user1", "user2"] {
+        world.ldap.remove(&dn(uid));
+    }
+    let synced = world.full_sync(&directory).await;
+    assert_eq!(synced["removed"], 0, "{synced}");
+    assert_eq!(enabled().await, [false, true, true, true, true, true]);
+
+    // Three of five, and one disabled: only that is certain.
+    world.an_hour_later().await;
+    world.ldap.remove(&dn("user3"));
+    assert_eq!(world.worker().await, 1);
+    assert_eq!(enabled().await, [false, true, true, true, true, true]);
+    let status = world.status(&directory).await;
+    assert_eq!(status["heldRemovals"], 3, "{status}");
+    assert_ne!(status["check"]["lastFailure"], Value::Null, "{status}");
+    let held = world.audited("directory_removals_held", "missing").await;
+    assert_eq!(held, ["2"], "once");
+
+    let confirmed = world.post(&confirm, Value::Null).await;
+    assert_eq!(confirmed.status, 200, "{}", confirmed.text);
+    assert_eq!(confirmed.body["removed"], 3, "{}", confirmed.text);
+    assert_eq!(enabled().await, [false, false, false, false, true, true]);
+    let status = world.status(&directory).await;
+    assert_eq!(status["heldRemovals"], 0, "{status}");
+    assert_eq!(status["goneMembers"], 4, "{status}");
+    assert_eq!(world.post(&confirm, Value::Null).await.status, 409);
+    world.done().await;
+}
+
+/// Two entries under one name are told apart by nobody: neither gone, nor
+/// let in.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_cannot_be_read_of_a_member_is_not_their_leaving() {
+    let ldap = TestLdap::start(Security::Tls).await.as_active_directory();
+    let Some(world) = world_with("ldap_unclear", ldap, json!({})).await else {
+        return;
+    };
+    let ana = world.ldap.add_person("ana", SECRET);
+    for uid in ["bia", "caio"] {
+        world.ldap.add_person(uid, SECRET);
+    }
+    let directory = world.connect(&active_directory("READ_ONLY")).await;
+    let mapper = "msad-user-account-control-mapper";
+    world.mapper(&directory, mapper, &[]).await;
+    world.full_sync(&directory).await;
+    world.ldap.add_person("twin", SECRET);
+    world.ldap.set(&dn("twin"), "entryUUID", &[&ana]);
+    // No name in the attribute the settings say.
+    world.ldap.set(&dn("bia"), "uid", &[]);
+    // In 2001.
+    let past = "126227808000000000";
+    world.ldap.set(&dn("caio"), "accountExpires", &[past]);
+    world.an_hour_later().await;
+    world.worker().await;
+    let mut enabled = Vec::new();
+    for uid in ["ana", "bia", "caio"] {
+        enabled.push(world.is_enabled(uid).await);
+    }
+    assert_eq!(enabled, [true, true, false]);
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn groups_follow_the_directory_without_a_sign_in() {
+    let world = world!("ldap_group_check");
+    world.ldap.add_person("ana", SECRET);
+    let ana = dn("ana");
+    world.ldap.add_group("sales", &[&ana]);
+    let directory = world.connect(&[]).await;
+    let config = [("groups.dn", GROUPS), ("mode", "READ_ONLY")];
+    world.mapper(&directory, "group-ldap-mapper", &config).await;
+    assert_eq!(world.try_in("ana", SECRET).await, Signed::In);
+    assert_eq!(world.groups_of("ana").await, ["/sales"]);
+    // What applications get from a SAML client is not the directory's.
+    let id = uuid::Uuid::parse_str(&world.id_of("ana").await).unwrap();
+    let org = uuid::Uuid::parse_str(&world.owner.org).unwrap();
+    let keycloak = world.app.state.storage().keycloak.clone().unwrap();
+    let mut attributes = keycloak.user_attributes(org, &[id]).await.unwrap()[&id].clone();
+    let name_id = "saml.persistent.name.id.for.https://sp.example";
+    attributes[name_id] = json!(["G-1"]);
+    let set = keycloak.set_user_attributes(org, id, &attributes).await;
+    set.unwrap();
+
+    world.ldap.set(&format!("cn=sales,{GROUPS}"), "member", &[]);
+    world.ldap.add_group("support", &[&ana]);
+    world.ldap.set(&ana, "sn", &["Souza"]);
+    world.an_hour_later().await;
+    assert_eq!(world.worker().await, 2);
+    assert_eq!(world.groups_of("ana").await, ["/support"]);
+    let user = world.user("ana").await.unwrap();
+    assert_eq!(user["lastName"], "Souza");
+    let attributes = keycloak.user_attributes(org, &[id]).await.unwrap();
+    assert_eq!(attributes[&id][name_id], json!(["G-1"]));
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn groups_of_one_name_are_not_created_again() {
+    for inheritance in ["false", "true"] {
+        let world = world!("ldap_same_names");
+        world.ldap.add_person("ana", SECRET);
+        let ana = dn("ana");
+        world.ldap.add_group("sales", &[&ana]);
+        world.ldap.add_group("team", &[&ana]);
+        // `sales` is here twice, each inside another group, and `team` twice
+        // next to each other, which the storage allows.
+        for top in ["north", "south"] {
+            let parent = world.create("/groups", json!({ "name": top })).await;
+            let path = format!("/groups/{parent}/children");
+            let made = world.post(&path, json!({ "name": "sales" })).await;
+            assert_eq!(made.status, 201, "{}", made.text);
+        }
+        let org = uuid::Uuid::parse_str(&world.owner.org).unwrap();
+        for _ in 0..2 {
+            let insert =
+                "INSERT INTO hekatekey_groups (group_id, org_id, name) VALUES ($1, $2, 'team')";
+            sqlx::query(insert)
+                .bind(uuid::Uuid::now_v7())
+                .bind(org)
+                .execute(&world.pool)
+                .await
+                .unwrap();
+        }
+        let directory = world.connect(&[]).await;
+        let config = [
+            ("groups.dn", GROUPS),
+            ("mode", "READ_ONLY"),
+            ("preserve.group.inheritance", inheritance),
+        ];
+        let mapper = world.mapper(&directory, "group-ldap-mapper", &config).await;
+        let count = || async {
+            let count = "SELECT count(*) FROM hekatekey_groups";
+            let count: i64 = sqlx::query_scalar(count)
+                .fetch_one(&world.pool)
+                .await
+                .unwrap();
+            count
+        };
+        world.full_sync(&directory).await;
+        // Only the top one was missing.
+        assert_eq!(count().await, 7, "inheritance {inheritance}");
+        for _ in 0..2 {
+            world.full_sync(&directory).await;
+            assert_eq!(world.try_in("ana", SECRET).await, Signed::In);
+        }
+        let path =
+            format!("/user-storage/{directory}/mappers/{mapper}/sync?direction=fedToKeycloak");
+        let synced = world.post(&path, Value::Null).await;
+        assert_eq!(synced.body["added"], 0);
+        assert_eq!(count().await, 7, "inheritance {inheritance}");
+        world.done().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_groups_of_the_directory_are_dropped_with_it() {
+    let world = world!("ldap_drop");
+    world.ldap.add_person("ana", SECRET);
+    let ana = dn("ana");
+    for name in ["sales", "support", "admins"] {
+        world.ldap.add_group(name, &[&ana]);
+    }
+    world.create("/groups", json!({ "name": "by hand" })).await;
+    let directory = world.connect(&[]).await;
+    let config = [
+        ("groups.dn", GROUPS),
+        ("mode", "READ_ONLY"),
+        ("drop.non.existing.groups.during.sync", "true"),
+    ];
+    let mapper = world.mapper(&directory, "group-ldap-mapper", &config).await;
+    world.full_sync(&directory).await;
+    let groups = || async {
+        let groups = world.get("/groups").await;
+        let groups = groups.as_array().unwrap().iter();
+        let mut names: Vec<_> = groups
+            .map(|group| group["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(groups().await, ["admins", "by hand", "sales", "support"]);
+    // One of them administers the realm since.
+    let clients = world.get("/clients?clientId=realm-management").await;
+    let management = clients[0]["id"].as_str().unwrap().to_string();
+    let role = world
+        .get(&format!("/clients/{management}/roles/realm-admin"))
+        .await;
+    let found = world.get("/groups?search=admins").await;
+    let admins = found[0]["id"].as_str().unwrap();
+    let path = format!("/groups/{admins}/role-mappings/clients/{management}");
+    assert_eq!(world.post(&path, json!([role])).await.status, 204);
+
+    // Never by a sign-in, and she is in the group no longer.
+    for name in ["support", "admins"] {
+        world.ldap.remove(&format!("cn={name},{GROUPS}"));
+    }
+    assert_eq!(world.try_in("ana", SECRET).await, Signed::In);
+    assert_eq!(world.groups_of("ana").await, ["/sales"]);
+    assert_eq!(groups().await.len(), 4);
+    let path = format!("/user-storage/{directory}/mappers/{mapper}/sync?direction=fedToKeycloak");
+    let synced = world.post(&path, Value::Null).await;
+    assert_eq!(synced.body["removed"], 1, "{}", synced.text);
+    assert_eq!(groups().await, ["admins", "by hand", "sales"]);
+
+    // No group at all is a mistake, not a decision.
+    world.ldap.remove(&format!("cn=sales,{GROUPS}"));
+    let refused = world.post(&path, Value::Null).await;
+    assert_eq!(refused.status, 502, "{}", refused.text);
+    let synced = world.full_sync(&directory).await;
+    assert_ne!(synced["failed"], 0, "{synced}");
+    assert_eq!(groups().await, ["admins", "by hand", "sales"]);
+    world.done().await;
+}
+
+/// As NetIQ eDirectory has it, whose `guid` is written in the order of its
+/// bytes (`LDAPUtil.decodeGuid`).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edirectory_user_is_told_by_the_identifier_keycloak_has() {
+    let world = world!("ldap_edirectory");
+    world.ldap.add_person("ana", SECRET);
+    let id = "bcdf4a91-ccb1-ae49-a18f-bcdf4a91ccff";
+    let bytes = uuid::Uuid::parse_str(id).unwrap().as_bytes().to_vec();
+    world.ldap.set_bytes(&dn("ana"), "guid", vec![bytes]);
+    let directory = world
+        .connect(&[("vendor", "edirectory"), ("uuidLDAPAttribute", "guid")])
+        .await;
+    assert_eq!(world.try_in("ana", SECRET).await, Signed::In);
+    let ana = world.user("ana").await.unwrap();
+    assert_eq!(ana["attributes"]["LDAP_ID"], json!([id]));
+    // Found again by it: by a run, and under another name.
+    world.an_hour_later().await;
+    assert_eq!(world.worker().await, 2);
+    assert!(world.is_enabled("ana").await);
+    world.ldap.set(&dn("ana"), "uid", &["ana.souza"]);
+    assert_eq!(world.try_in("ana.souza", SECRET).await, Signed::In);
+    assert_eq!(world.id_of("ana.souza").await, ana["id"].as_str().unwrap());
+    let status = world.status(&directory).await;
+    assert_eq!(status["members"], 1);
+    world.done().await;
+}
+
+/// An Active Directory with the names of attributes the test server has.
+fn active_directory(mode: &'static str) -> [(&'static str, &'static str); 5] {
+    [
+        ("vendor", "ad"),
+        ("editMode", mode),
+        ("userObjectClasses", "inetOrgPerson"),
+        ("usernameLDAPAttribute", "uid"),
+        ("uuidLDAPAttribute", "entryUUID"),
+    ]
+}
+
+impl World {
+    /// A reset link's token for a user, as if it had been sent.
+    async fn reset_token(&self, name: &str) -> String {
+        use hekatekey_identity::password_reset as reset;
+        let user = uuid::Uuid::parse_str(&self.id_of(name).await).unwrap();
+        let token = reset::generate_password_reset_token();
+        let hash = reset::hash_password_reset_token(&token);
+        let resets = &self.app.state.storage().password_resets;
+        let ttl = chrono::Duration::minutes(30);
+        let made = resets.create_password_reset(user, &hash, ttl).await;
+        made.unwrap();
+        token
+    }
+
+    async fn use_reset(&self, token: &str, new: &str) -> Resp {
+        let body = json!({ "token": token, "newPassword": new });
+        let url = self.app.url("/auth/password/reset");
+        send(reqwest::Client::new().post(url).json(&body)).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_password_always_ends_sessions_and_only_then_spends_the_link() {
+    const NEW: &str = "a brand new password";
+    const NEWER: &str = "an even newer password";
+    let ldap = TestLdap::start(Security::Tls).await.as_active_directory();
+    let Some(world) = world_with("ldap_half_written", ldap, json!({})).await else {
+        return;
+    };
+    world.ldap.add_person("ana", SECRET);
+    world.ldap.set(&dn("ana"), "userAccountControl", &["512"]);
+    let directory = world.connect(&active_directory("WRITABLE")).await;
+    let mapper = "msad-user-account-control-mapper";
+    world.mapper(&directory, mapper, &[]).await;
+    let kept = || world.ldap.values(&dn("ana"), "userPassword");
+
+    // Refused: nothing changed, and the link is still good.
+    let (_, tokens) = world.tokens("ana", SECRET).await;
+    let token = world.reset_token("ana").await;
+    world.ldap.fault(Some(Fault::RefusesPasswords));
+    let refused = world.use_reset(&token, NEW).await;
+    assert_eq!(refused.status, 400, "{}", refused.text);
+    world.ldap.fault(None);
+    assert_eq!(kept(), [SECRET]);
+    assert_eq!(world.refresh(&tokens).await.status, 200);
+
+    // Set, though the rest was not: that is a new password.
+    world.ldap.fault(Some(Fault::KeepsControl));
+    let (_, tokens) = world.tokens("ana", SECRET).await;
+    let reset = world.use_reset(&token, NEW).await;
+    assert_eq!(reset.status, 204, "{}", reset.text);
+    assert_eq!(kept(), [NEW]);
+    assert_ne!(world.refresh(&tokens).await.status, 200);
+    let again = world.use_reset(&token, NEWER).await;
+    assert_eq!(again.status, 400, "used once: {}", again.text);
+
+    // Nobody knows: signed out, and the link is spent.
+    world.ldap.fault(None);
+    for by_admin in [false, true] {
+        let (_, tokens) = world.tokens("ana", &kept()[0]).await;
+        let token = world.reset_token("ana").await;
+        world.ldap.fault(Some(Fault::LosesAnswers));
+        let lost = if by_admin {
+            world.reset("ana", NEW).await
+        } else {
+            world.use_reset(&token, NEWER).await
+        };
+        assert_eq!(lost.status, 502, "{}", lost.text);
+        world.ldap.fault(None);
+        assert_eq!(kept(), [if by_admin { NEW } else { NEWER }]);
+        assert_ne!(world.refresh(&tokens).await.status, 200, "{by_admin}");
+        if !by_admin {
+            assert_eq!(world.use_reset(&token, NEW).await.status, 400);
+        }
+    }
+    world.done().await;
+}
+
+/// A right password is no guess, whatever comes of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_right_password_that_does_not_sign_in_is_recorded_and_locks_nobody() {
+    let lockout = json!({ "lockout": {
+        "maxFailures": 2, "lockSeconds": 3600, "windowSeconds": 3600
+    }});
+    let ldap = TestLdap::start(Security::Tls).await.as_active_directory();
+    let Some(world) = world_with("ldap_right", ldap, lockout).await else {
+        return;
+    };
+    world.ldap.add_person("ana", SECRET);
+    world.connect(&[]).await;
+    assert_eq!(world.try_in("ana", SECRET).await, Signed::In);
+    world.ldap.set(&dn("ana"), "pwdLastSet", &["0"]);
+    for _ in 0..4 {
+        world.is_refused("ana", SECRET).await;
+    }
+    world.ldap.set(&dn("ana"), "pwdLastSet", &["1"]);
+    assert_eq!(world.try_in("ana", SECRET).await, Signed::In);
+    // Someone here has the name.
+    world.local_user(json!({ "username": "bia" })).await;
+    world.ldap.add_person("ana2", SECRET);
+    assert_eq!(world.try_in("ana2", SECRET).await, Signed::In);
+    world.ldap.set(&dn("ana2"), "uid", &["bia"]);
+    let email = "ana2@directory.example";
+    world.is_refused(email, SECRET).await;
+    let mut wanted = vec!["password_must_change"; 4];
+    wanted.push("user_name_taken");
+    assert_eq!(world.failures().await, wanted);
+    let conflicts = world
+        .audited("directory_name_conflict", "holderIsGone")
+        .await;
+    assert_eq!(conflicts, ["false"]);
+    world.done().await;
+}
+
+/// Everybody costs every directory the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn several_directories_hear_the_same_for_everyone() {
+    let other = TestLdap::start(Security::Tls).await;
+    let Some(world) = world_beside("ldap_two", &other).await else {
+        return;
+    };
+    world.ldap.add_person("ana", SECRET);
+    other.add_person("bia", SECRET);
+    world.connect(&[("connectionUrl", &other.url())]).await;
+    world.connect(&[]).await;
+    for name in ["ana", "bia"] {
+        assert_eq!(world.try_in(name, SECRET).await, Signed::In);
+    }
+    let own = |ldap: &TestLdap| {
+        let binds = ldap.take_binds().into_iter();
+        binds.filter(|(dn, _)| dn != BIND_DN).collect::<Vec<_>>()
+    };
+    for ldap in [&world.ldap, &other] {
+        own(ldap);
+        ldap.take_searches();
+    }
+    let mut heard = Vec::new();
+    for name in ["ana", "bia", "nobody"] {
+        world.is_refused(name, "wrong password").await;
+        for (ldap, has) in [(&world.ldap, "ana"), (&other, "bia")] {
+            let binds = own(ldap);
+            assert_eq!(binds.len(), 1, "{name}");
+            // The other directory does not hear what was typed.
+            assert_eq!(binds[0].1 == "wrong password", name == has, "{name}");
+            heard.push(ldap.take_searches().len());
+        }
+    }
+    assert!(heard.iter().all(|n| *n == heard[0]), "{heard:?}");
+
+    // While one is down, who is not in the other cannot be told apart.
+    other.fault(Some(Fault::Down));
+    assert_eq!(world.try_in("ana", SECRET).await, Signed::In);
+    let failed = world.try_in("ana", "wrong password").await;
+    assert_eq!(world.try_in("nobody", "wrong password").await, failed);
+    assert_eq!(world.try_in("bia", SECRET).await, failed);
+    world.done().await;
+}
+
+/// Someone new under the name of someone who left gets in once an
+/// administrator says that the name is free.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_name_of_someone_who_left_can_be_released() {
+    let world = world!("ldap_release");
+    world.ldap.add_person("ana", SECRET);
+    let directory = world.connect(&[]).await;
+    assert_eq!(world.try_in("ana", SECRET).await, Signed::In);
+    let first = world.id_of("ana").await;
+    let release = format!("/user-storage/{directory}/members/{first}/release-name");
+    let refused = world.post(&release, Value::Null).await;
+    assert_eq!(refused.status, 409, "{}", refused.text);
+
+    world.ldap.remove(&dn("ana"));
+    world.ldap.add_person("ana", "of the second ana");
+    let synced = world.full_sync(&directory).await;
+    assert_eq!(
+        (&synced["removed"], &synced["failed"]),
+        (&json!(1), &json!(1))
+    );
+    world.is_refused("ana", "of the second ana").await;
+    let conflicts = world
+        .audited("directory_name_conflict", "holderIsGone")
+        .await;
+    assert_eq!(conflicts, ["false", "true"]);
+
+    let released = world.post(&release, Value::Null).await;
+    assert_eq!(released.status, 204, "{}", released.text);
+    let released = world.audited("directory_name_released", "username").await;
+    assert_eq!(released, ["ana"]);
+    let email = "ana@directory.example";
+    for name in ["ana", email] {
+        let signed = world.try_in(name, "of the second ana").await;
+        assert_eq!(signed, Signed::In, "{name}");
+        world.is_refused(name, SECRET).await;
+    }
+    assert_ne!(world.id_of("ana").await, first);
+    let former = world.get(&format!("/users/{first}")).await;
+    assert_eq!(former["username"], format!("former-{first}"));
+    assert_eq!(former["enabled"], false);
+    assert_eq!(former.get("email"), None);
+    world.done().await;
+}
+
+/// An administrator's word lasts, whatever the directory says after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_administrators_suspension_outlasts_the_directorys() {
+    let ldap = TestLdap::start(Security::Tls).await.as_active_directory();
+    let Some(world) = world_with("ldap_two_reasons", ldap, json!({})).await else {
+        return;
+    };
+    let set = |uid: &str, control: &str| {
+        let ldap = &world.ldap;
+        ldap.set(&dn(uid), "userAccountControl", &[control]);
+    };
+    for uid in ["ana", "bia"] {
+        world.ldap.add_person(uid, SECRET);
+        set(uid, "512");
+    }
+    let directory = world.connect(&[]).await;
+    let mapper = "msad-user-account-control-mapper";
+    world.mapper(&directory, mapper, &[]).await;
+    world.full_sync(&directory).await;
+    for uid in ["ana", "bia"] {
+        set(uid, "514");
+    }
+    world.full_sync(&directory).await;
+    // Suspended already: by the directory. Now by the organization as well.
+    let org = &world.owner.org;
+    let token = mint(&world.app, &world.owner.api, org, json!({ "name": "idp" })).await;
+    let ana = world.id_of("ana").await;
+    let body = json!({
+        "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+        "Operations": [{ "op": "replace", "path": "active", "value": false }],
+    });
+    let url = world.app.url(&format!("/scim/v2/{org}/Users/{ana}"));
+    let scim = bearer(token["token"].as_str().unwrap());
+    assert_eq!(send(scim.patch(url).json(&body)).await.status, 200);
+    for uid in ["ana", "bia"] {
+        set(uid, "512");
+    }
+    world.full_sync(&directory).await;
+    assert!(!world.is_enabled("ana").await);
+    assert!(world.is_enabled("bia").await);
+    world.done().await;
+}
+
+#[derive(Default)]
+struct Mail(std::sync::Mutex<Vec<EmailMessage>>);
+
+#[async_trait::async_trait]
+impl Mailer for Mail {
+    async fn send(&self, message: &EmailMessage) -> Result<(), hekatekey_core::Error> {
+        self.0.lock().unwrap().push(message.clone());
+        Ok(())
+    }
+}
+
+/// The organization's word is not the owner's: an account has an email in
+/// every organization.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_email_a_directory_states_is_the_organizations_only() {
+    let mail = Arc::new(Mail::default());
+    let settings = json!({ "publicUrl": "https://id.example.test" });
+    let ldap = TestLdap::start(Security::Tls).await;
+    let (outbound, mailer) = (outbound(&[&ldap], &["localhost"], false), mail.clone());
+    let customize = |state: HekatekeyState| state.with_outbound(outbound).with_mailer(mailer);
+    let Some(world) = world_from("ldap_emails", ldap, settings, customize).await else {
+        return;
+    };
+    let email = "ana@directory.example";
+    world.ldap.add_person("ana", SECRET);
+    let writable = [("editMode", "WRITABLE")];
+    let directory = world.connect(&writable).await;
+    let orgs = world.app.state.storage().orgs.clone();
+    let claims = |tokens: &Value| decode_jwt(tokens["id_token"].as_str().unwrap()).1;
+
+    let (_, tokens) = world.tokens("ana", SECRET).await;
+    let seen = claims(&tokens);
+    assert_eq!(
+        (&seen["email"], &seen["email_verified"]),
+        (&json!(email), &json!(false)),
+        "{seen}"
+    );
+    assert!(orgs.get_user_by_email(email).await.is_err());
+    assert_eq!(world.user("ana").await.unwrap()["email"], email);
+    // It is where a new password of the directory's is asked for.
+    let id = world.id_of("ana").await;
+    let path = format!("/users/{id}/execute-actions-email");
+    let actions = json!(["UPDATE_PASSWORD"]);
+    let sent = world.admin(Method::PUT, &path, actions).await;
+    assert_eq!(sent.status, 204, "{}", sent.text);
+    let to: Vec<String> = mail
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| m.to.clone())
+        .collect();
+    assert_eq!(to, [email]);
+    // Its owner signs up with it, somewhere else.
+    let owner = signup(&world.app, email, "Other").await;
+    let seen = claims(&world.tokens("ana", SECRET).await.1);
+    assert_ne!(seen["sub"], owner.user_id.as_str());
+
+    // Trusted, by an operator, it is the account's, unless it is another's.
+    world.ldap.add_person("bia", SECRET);
+    let path = format!("/components/{directory}");
+    let trusted = world.settings(&[("editMode", "WRITABLE"), ("trustEmail", "true")]);
+    let changed = world.admin(Method::PUT, &path, trusted).await;
+    assert_eq!(changed.status, 204, "{}", changed.text);
+    let seen = claims(&world.tokens("bia", SECRET).await.1);
+    assert_eq!(seen["email_verified"], true, "{seen}");
+    let account = orgs.get_user_by_email("bia@directory.example").await;
+    assert_eq!(account.unwrap().user_id.to_string(), seen["sub"]);
+    world.full_sync(&directory).await;
+    let account = orgs.get_user_by_email(email).await.unwrap();
+    assert_eq!(account.user_id.to_string(), owner.user_id);
+    world.done().await;
+}
+
+/// The directory's password is the first factor; a second one is kept here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directorys_user_can_have_a_second_factor_and_a_profile() {
+    let world = world!("ldap_mfa");
+    world.ldap.add_person("ana", SECRET);
+    world.connect(&[]).await;
+    let (browser, _) = world.tokens("ana", SECRET).await;
+    let session = browser
+        .post_form(&world.app.url("/auth/token"), &[])
+        .await
+        .json();
+    let ana = bearer(session["access_token"].as_str().unwrap());
+    let ask = |path: &str, body: Value| {
+        let url = world.app.url(path);
+        send(ana.post(url).json(&body))
+    };
+    // Not by whoever finds the browser open.
+    let refused = ask("/auth/mfa/enroll", json!({ "password": "wrong password" })).await;
+    assert_eq!(refused.status, 401, "{}", refused.text);
+    let enrolled = ask("/auth/mfa/enroll", json!({ "password": SECRET })).await;
+    assert_eq!(enrolled.status, 200, "{}", enrolled.text);
+    let secret = enrolled.body["secret"].as_str().unwrap();
+    let now = chrono::Utc::now();
+    let code = hekatekey_identity::mfa::generate_current_totp_code(secret, now).unwrap();
+    let confirmed = ask("/auth/mfa/confirm", json!({ "code": code })).await;
+    assert_eq!(confirmed.status, 200, "{}", confirmed.text);
+    let browser = Browser::new(&world.app);
+    let (login, _) = world.login_page(&browser).await;
+    let page = browser.login(&login, "ana", SECRET).await.page();
+    assert!(!page.has("button#consent-approve"), "{}", page.body);
+    assert!(
+        page.has("input[autocomplete=one-time-code]"),
+        "{}",
+        page.body
+    );
+
+    // What the directory keeps is not changed here; the rest is hers.
+    let url = world.app.url("/auth/profile");
+    let profile = send(ana.get(&url)).await.body;
+    let put = |changes: Value| {
+        let mut body = profile.clone();
+        for (key, value) in changes.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        send(ana.put(&url).json(&body))
+    };
+    let refused = put(json!({ "familyName": "Souza" })).await;
+    assert_eq!(refused.status, 403, "{}", refused.text);
+    let saved = put(json!({ "nickname": "Aninha" })).await;
+    assert_eq!(saved.status, 200, "{}", saved.text);
+    let user = world.user("ana").await.unwrap();
+    assert_eq!(user["lastName"], "Silva");
     world.done().await;
 }

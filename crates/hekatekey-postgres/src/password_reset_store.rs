@@ -139,4 +139,31 @@ impl PasswordResetStore for PgPasswordResetStore {
         .map_err(db_err)?;
         Ok(result.rows_affected() == 1)
     }
+
+    #[tracing::instrument(skip(self), fields(%reset_id))]
+    async fn unmark_password_reset_used(&self, reset_id: Uuid) -> Result<bool, Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // The row `create_password_reset` locks: none is created meanwhile.
+        sqlx::query(
+            "SELECT 1 FROM hekatekey_users u JOIN hekatekey_password_resets r USING (user_id) \
+             WHERE r.reset_id = $1 FOR NO KEY UPDATE OF u",
+        )
+        .bind(reset_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        let result = sqlx::query(
+            "UPDATE hekatekey_password_resets r SET used_at = NULL \
+             WHERE r.reset_id = $1 AND r.used_at IS NOT NULL AND r.superseded_at IS NULL \
+               AND NOT EXISTS (SELECT 1 FROM hekatekey_password_resets newer \
+                   WHERE newer.user_id = r.user_id AND newer.reset_id <> r.reset_id \
+                     AND newer.created_at >= r.created_at)",
+        )
+        .bind(reset_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(result.rows_affected() == 1)
+    }
 }

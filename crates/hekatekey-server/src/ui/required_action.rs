@@ -649,10 +649,10 @@ async fn update_password(
     match password::set(state, user_id, new.to_string()).await {
         Ok(()) => {}
         // The directory's own policy.
-        Err(e) if e.status() == StatusCode::BAD_REQUEST => {
+        Err(e) if e.error.status() == StatusCode::BAD_REQUEST => {
             return Ok(Done::Again("action.error.password_refused"))
         }
-        Err(e) => return Err(e),
+        Err(e) => return Err(e.into()),
     }
     crate::auth::login_hardening::record(
         state,

@@ -8,6 +8,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::ldap::config::EditMode;
 use hekatekey_identity::oidc::{is_e164, Address, UserProfile};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -87,6 +88,9 @@ pub(super) async fn member_profile(
     let Some(mut profile) = profile.map_err(|e| internal_error("loading the profile", e))? else {
         return Ok(None);
     };
+    crate::auth::sign_in_name::fill_email(&state.storage, org_id, user_id, &mut profile)
+        .await
+        .map_err(|e| internal_error("reading a directory's email", e))?;
     if let Some(realm) = crate::keycloak::current() {
         // As in the realm's access tokens, also for a member without a name
         // of their own.
@@ -228,6 +232,18 @@ async fn store(
     if !operator {
         // Keep the verification flag an operator set, unless the number changed.
         let current = load(state, user_id).await?;
+        let names =
+            |of: &ProfileDocument| [&of.name, &of.given_name, &of.family_name].map(Clone::clone);
+        if names(&input) != names(&current) {
+            let mode = crate::ldap::password::edit_mode(state, user_id).await;
+            let mode = mode.map_err(|e| internal_error("reading a member's directory", e))?;
+            if matches!(mode, Some(EditMode::ReadOnly | EditMode::Writable)) {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "your name is kept in the organization's directory: change it there",
+                ));
+            }
+        }
         profile.phone_number_verified = current
             .phone_number_verified
             .filter(|_| current.phone_number == profile.phone_number);

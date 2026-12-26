@@ -15,8 +15,10 @@
 //! another member's email.
 
 use hekatekey_identity::oauth_client::OAuthClient;
+use hekatekey_identity::oidc::UserProfile;
 use hekatekey_identity::org_store::User;
 use hekatekey_identity::scim::precis::user_name_key;
+use hekatekey_identity::storage::Storage;
 use uuid::Uuid;
 
 use super::HekatekeyState;
@@ -101,6 +103,51 @@ async fn member(
     };
     let found = state.storage.scim.member_named(org, &key, by_email).await;
     found.map_err(|e| internal_error("looking up a member by name", e))
+}
+
+/// The email a directory states for a member whose account has none, in `org`
+/// (`None`: the member's own). It is the organization's word, not verified,
+/// and not used while another member goes by it.
+pub(crate) async fn directory_email(
+    storage: &Storage,
+    org: Option<Uuid>,
+    user_id: Uuid,
+) -> Result<Option<String>, hekatekey_core::Error> {
+    let Some(directories) = &storage.directories else {
+        return Ok(None);
+    };
+    let org = match org {
+        Some(org) => Some(org),
+        None => directories.organization_of(user_id).await?,
+    };
+    let Some(org) = org else { return Ok(None) };
+    if directories.link_of(org, user_id).await?.is_none() {
+        return Ok(None);
+    }
+    let member = storage.scim.get_user(org, "", user_id).await?;
+    let email = member.and_then(|member| {
+        let emails = member.provisioned?.document.remove("emails")?;
+        emails[0]["value"].as_str().map(str::to_string)
+    });
+    let Some(key) = email.as_deref().and_then(user_name_key) else {
+        return Ok(None);
+    };
+    let whose = storage.scim.member_named(org, &key, true).await?;
+    Ok(email.filter(|_| whose == Some(user_id)))
+}
+
+/// Give `profile` the member's [`directory_email`] if it has none.
+pub(crate) async fn fill_email(
+    storage: &Storage,
+    org: Uuid,
+    user_id: Uuid,
+    profile: &mut UserProfile,
+) -> Result<(), hekatekey_core::Error> {
+    if profile.email.is_none() {
+        profile.email = directory_email(storage, Some(org), user_id).await?;
+        profile.email_verified = profile.email.as_ref().map(|_| false);
+    }
+    Ok(())
 }
 
 fn found(user: Result<User, hekatekey_core::Error>) -> Result<Option<User>, ApiError> {

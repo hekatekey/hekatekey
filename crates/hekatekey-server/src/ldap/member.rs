@@ -5,11 +5,12 @@
 //! What a directory says never gives administration of anything: a member
 //! is imported as a plain member, and groups and roles that lead to an
 //! administrator's role are left out. Whoever answers for the directory can
-//! otherwise make themselves one.
+//! otherwise make themselves one. Its emails are the organization's word and
+//! not the account's ([`Directory::trust_email`]).
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
 use hekatekey_identity::audit::{AuditEventType, NewAuditEvent};
 use hekatekey_identity::group::Group;
@@ -18,8 +19,8 @@ use hekatekey_identity::keycloak_storage::{KeycloakRole, RoleHolder};
 use hekatekey_identity::ldap::client::{DirectoryError, Entry};
 use hekatekey_identity::ldap::config::Directory;
 use hekatekey_identity::ldap::mapper::{
-    group_tree, DirectoryUser, EntryError, GroupTreeError, MapperKind, Memberships, MembershipsOf,
-    UserMemberships,
+    group_tree, DirectoryUser, EntryError, GroupTreeError, Mapper, MapperKind, Memberships,
+    MembershipsOf, UserMemberships,
 };
 use hekatekey_identity::ldap::store::{DirectoryStore, ImportError, Link};
 use hekatekey_identity::refresh::FamilyRevocationReason;
@@ -30,6 +31,7 @@ use hekatekey_identity::security_event::InitiatingEntity;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use super::sync::Lease;
 use crate::auth::login_hardening::record;
 use crate::ssf::events::{self, Audience};
 use crate::HekatekeyState;
@@ -44,10 +46,22 @@ pub(crate) enum MemberError {
     Entry(#[from] EntryError),
     #[error("the user name is another member's")]
     NameTaken,
-    #[error("the directory has the account disabled")]
-    Disabled,
+    #[error("the directory has as many members here as it may")]
+    Full,
+    /// Reading a mapper's groups or roles failed.
+    #[error("mapper {name:?}: {error}")]
+    Mapper {
+        name: String,
+        error: Box<MemberError>,
+    },
     #[error(transparent)]
     Groups(#[from] GroupTreeError),
+    #[error("there is no group {0}")]
+    NoSuchPath(String),
+    #[error("the directory returned no groups: those created here were left alone")]
+    NoGroups,
+    #[error("the run took too long and goes on next time")]
+    TimeLimit,
     #[error(transparent)]
     Directory(#[from] DirectoryError),
     #[error(transparent)]
@@ -55,12 +69,36 @@ pub(crate) enum MemberError {
 }
 
 impl MemberError {
-    /// Whether it says something about this entry only.
+    /// Whether a run can go on with the next entry: it says something about
+    /// this one, or about a mapper.
     pub(crate) fn is_of_the_entry(&self) -> bool {
         matches!(
             self,
-            MemberError::Entry(_) | MemberError::NameTaken | MemberError::Disabled
+            MemberError::Entry(_)
+                | MemberError::NameTaken
+                | MemberError::Full
+                | MemberError::Mapper { .. }
         )
+    }
+
+    /// Whether the directory itself did not answer.
+    pub(crate) fn is_unanswered(&self) -> bool {
+        match self {
+            MemberError::Directory(DirectoryError::Result { .. }) => false,
+            MemberError::Directory(_) => true,
+            MemberError::Mapper { error, .. } => error.is_unanswered(),
+            _ => false,
+        }
+    }
+
+    fn of(mapper: &Mapper, error: MemberError) -> Self {
+        match error {
+            error @ (MemberError::Storage(_) | MemberError::TimeLimit) => error,
+            error => MemberError::Mapper {
+                name: mapper.name.clone(),
+                error: Box::new(error),
+            },
+        }
     }
 }
 
@@ -71,17 +109,128 @@ pub(crate) enum Change {
     None,
 }
 
-/// What groups and roles the organization has, read once per run.
+/// The groups of an organization, by what they are looked up by.
+#[derive(Default)]
+struct Groups {
+    by_id: HashMap<Uuid, Group>,
+    /// Oldest first, the order in which Keycloak takes the first match.
+    by_name: HashMap<String, Vec<Uuid>>,
+}
+
+impl Groups {
+    fn new(mut groups: Vec<Group>) -> Self {
+        groups.sort_by_key(|group| (group.created_at, group.group_id));
+        let mut all = Groups::default();
+        for group in groups {
+            all.insert(group);
+        }
+        all
+    }
+
+    fn insert(&mut self, group: Group) {
+        let id = group.group_id;
+        let named = self.by_name.entry(group.name.clone()).or_default();
+        if !named.contains(&id) {
+            named.push(id);
+        }
+        self.by_id.insert(id, group);
+    }
+
+    fn remove(&mut self, id: Uuid) {
+        if let Some(group) = self.by_id.remove(&id) {
+            if let Some(named) = self.by_name.get_mut(&group.name) {
+                named.retain(|other| *other != id);
+            }
+        }
+    }
+
+    fn named(&self, name: &str) -> impl Iterator<Item = &Group> {
+        let ids = self.by_name.get(name).into_iter().flatten();
+        ids.filter_map(|id| self.by_id.get(id))
+    }
+
+    /// The group and those it is in; members of one have the roles of all.
+    fn with_parents(&self, id: Uuid) -> Vec<Uuid> {
+        let mut path = vec![id];
+        while let Some(parent) = self
+            .by_id
+            .get(&path[path.len() - 1])
+            .and_then(|group| group.parent_group_id)
+            .filter(|parent| !path.contains(parent))
+        {
+            path.push(parent);
+        }
+        path
+    }
+
+    /// The group at `/a/b`: `Some(None)` for the top, `None` when there is
+    /// none.
+    fn at_path(&self, path: &str) -> Option<Option<Uuid>> {
+        path.split('/')
+            .filter(|name| !name.is_empty())
+            .try_fold(None, |parent, name| self.child(parent, name).map(Some))
+    }
+
+    fn child(&self, parent: Option<Uuid>, name: &str) -> Option<Uuid> {
+        let mut named = self.named(name);
+        named
+            .find(|group| group.parent_group_id == parent)
+            .map(|group| group.group_id)
+    }
+
+    /// The first group `name` below `top`, however deep.
+    fn below(&self, top: Option<Uuid>, name: &str) -> Option<Uuid> {
+        let mut named = self.named(name);
+        named
+            .find(|group| self.is_below(group.group_id, top))
+            .map(|group| group.group_id)
+    }
+
+    fn is_below(&self, id: Uuid, top: Option<Uuid>) -> bool {
+        top.is_none_or(|top| id != top && self.with_parents(id).contains(&top))
+    }
+
+    /// Those of `created` a directory no longer has, those inside before
+    /// those around them. One stays with a group inside it that does.
+    fn dropped(
+        &self,
+        created: &HashSet<Uuid>,
+        kept: &HashSet<Uuid>,
+        top: Option<Uuid>,
+    ) -> Vec<Uuid> {
+        let is_candidate =
+            |id: &Uuid| created.contains(id) && !kept.contains(id) && self.is_below(*id, top);
+        let candidates: HashSet<Uuid> = self.by_id.keys().copied().filter(is_candidate).collect();
+        let staying = self.by_id.keys().filter(|id| !candidates.contains(id));
+        let around: HashSet<Uuid> = staying.flat_map(|id| self.with_parents(*id)).collect();
+        let mut dropped: Vec<Uuid> = candidates.difference(&around).copied().collect();
+        dropped.sort_by_key(|id| (std::cmp::Reverse(self.with_parents(*id).len()), *id));
+        dropped
+    }
+}
+
+/// A role is one client's, by its Hekatekey id, or (`None`) the realm's.
+type RoleName = (Option<String>, String);
+
+#[derive(Default)]
+struct Roles {
+    by_name: HashMap<RoleName, Uuid>,
+    /// Those that are, or contain, one of `realm-management`'s.
+    admin: HashSet<Uuid>,
+}
+
+/// What groups and roles the organization has: read when the directory
+/// gives a user the first one, and once per run.
 pub(crate) struct Realm {
     org_id: Uuid,
-    groups: Vec<Group>,
-    /// By the client's Hekatekey id, `None` for the realm's.
-    roles: Vec<KeycloakRole>,
-    /// Roles that are, or contain, one of `realm-management`'s.
-    admin_roles: HashSet<Uuid>,
-    /// Whether a group itself holds one of those.
+    groups: Option<Groups>,
+    roles: Option<Roles>,
+    /// Whether a group itself holds an administrator's role.
     admin_groups: HashMap<Uuid, bool>,
-    /// Mappers whose groups were read from the directory in this run.
+    /// Clients of the mappers' settings, by Keycloak `clientId`.
+    clients: HashMap<String, Option<String>>,
+    /// Mappers whose groups were read from the directory in this run, or
+    /// could not be.
     synced: HashSet<String>,
 }
 
@@ -91,47 +240,50 @@ pub(crate) fn store(state: &HekatekeyState) -> Result<&dyn DirectoryStore, Error
 }
 
 impl Realm {
-    pub(crate) async fn load(state: &HekatekeyState, org_id: Uuid) -> Result<Self, Error> {
-        let edges = state.keycloak().composite_edges(org_id).await?;
-        let mut admin_roles: HashSet<Uuid> =
-            AdminRole::ALL.iter().map(|role| role.id(org_id)).collect();
-        let mut queue: Vec<Uuid> = admin_roles.iter().copied().collect();
-        while let Some(child) = queue.pop() {
-            for (parent, _) in edges.iter().filter(|(_, c)| *c == child) {
-                if admin_roles.insert(*parent) {
-                    queue.push(*parent);
-                }
-            }
-        }
-        Ok(Realm {
+    pub(crate) fn new(org_id: Uuid) -> Self {
+        Realm {
             org_id,
-            groups: state.storage.groups.list_groups_for_org(org_id).await?,
-            roles: state.keycloak().all_roles(org_id).await?,
-            admin_roles,
+            groups: None,
+            roles: None,
             admin_groups: HashMap::new(),
+            clients: HashMap::new(),
             synced: HashSet::new(),
-        })
-    }
-
-    fn group(&self, id: Uuid) -> Option<&Group> {
-        self.groups.iter().find(|group| group.group_id == id)
-    }
-
-    /// The group and those it is in; members of one have the roles of all.
-    fn with_parents(&self, id: Uuid) -> Vec<Uuid> {
-        let mut path = vec![id];
-        while let Some(parent) = self
-            .group(path[path.len() - 1])
-            .and_then(|group| group.parent_group_id)
-            .filter(|parent| !path.contains(parent))
-        {
-            path.push(parent);
         }
-        path
     }
 
+    async fn groups(&mut self, state: &HekatekeyState) -> Result<&mut Groups, Error> {
+        if self.groups.is_none() {
+            let groups = state.storage.groups.list_groups_for_org(self.org_id);
+            self.groups = Some(Groups::new(groups.await?));
+        }
+        Ok(self.groups.get_or_insert_with(Groups::default))
+    }
+
+    async fn roles(&mut self, state: &HekatekeyState) -> Result<&mut Roles, Error> {
+        if self.roles.is_none() {
+            self.roles = Some(read_roles(state, self.org_id).await?);
+        }
+        Ok(self.roles.get_or_insert_with(Roles::default))
+    }
+
+    /// The Hekatekey id of a client.
+    async fn client(
+        &mut self,
+        state: &HekatekeyState,
+        client: &str,
+    ) -> Result<Option<String>, Error> {
+        if let Some(known) = self.clients.get(client) {
+            return Ok(known.clone());
+        }
+        let keycloak = state.keycloak();
+        let id = keycloak.hekatekey_client_id(self.org_id, client).await?;
+        self.clients.insert(client.to_string(), id.clone());
+        Ok(id)
+    }
+
+    /// Whether members of the group have an administrator's role.
     async fn administers(&mut self, state: &HekatekeyState, group: Uuid) -> Result<bool, Error> {
-        for id in self.with_parents(group) {
+        for id in self.groups(state).await?.with_parents(group) {
             let holds = match self.admin_groups.get(&id) {
                 Some(holds) => *holds,
                 None => {
@@ -139,7 +291,8 @@ impl Realm {
                         .keycloak()
                         .held_roles(self.org_id, RoleHolder::Group(id))
                         .await?;
-                    let holds = held.iter().any(|r| self.admin_roles.contains(&r.role_id));
+                    let admin = &self.roles(state).await?.admin;
+                    let holds = held.iter().any(|role| admin.contains(&role.role_id));
                     self.admin_groups.insert(id, holds);
                     holds
                 }
@@ -151,45 +304,51 @@ impl Realm {
         Ok(false)
     }
 
-    /// The group at `/a/b`: `Some(None)` for the top, `None` when there is
-    /// none, or two.
-    fn at_path(&self, path: &str) -> Option<Option<Uuid>> {
-        path.split('/')
-            .filter(|name| !name.is_empty())
-            .try_fold(None, |parent, name| self.child(parent, name).map(Some))
-    }
-
-    fn child(&self, parent: Option<Uuid>, name: &str) -> Option<Uuid> {
-        self.only(|group| group.parent_group_id == parent && group.name == name)
-    }
-
-    fn only(&self, is: impl Fn(&Group) -> bool) -> Option<Uuid> {
-        let mut found = self.groups.iter().filter(|group| is(group));
-        match (found.next(), found.next()) {
-            (Some(group), None) => Some(group.group_id),
-            _ => None,
-        }
-    }
-
-    fn within(&self, id: Uuid, top: Option<Uuid>) -> bool {
-        top.is_none_or(|top| id != top && self.with_parents(id).contains(&top))
-    }
-
-    async fn create_group(
+    /// The mapper's group `name` directly under `parent`, created if there
+    /// is none, and whether it was.
+    async fn group_under(
         &mut self,
         state: &HekatekeyState,
-        name: &str,
+        mapper: &Mapper,
         parent: Option<Uuid>,
-    ) -> Result<Uuid, Error> {
-        let group = state
-            .storage
-            .groups
-            .create_group(self.org_id, name, parent)
-            .await?;
+        name: &str,
+    ) -> Result<(Uuid, bool), Error> {
+        let org_id = self.org_id;
+        let groups = self.groups(state).await?;
+        if let Some(id) = groups.child(parent, name) {
+            return Ok((id, false));
+        }
+        let created = store(state)?.group_under(org_id, &mapper.id, parent, name);
+        let (group, new) = created.await?;
         let id = group.group_id;
-        self.groups.push(group);
-        Ok(id)
+        groups.insert(group);
+        Ok((id, new))
     }
+}
+
+async fn read_roles(state: &HekatekeyState, org_id: Uuid) -> Result<Roles, Error> {
+    let mut parents: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for (parent, child) in state.keycloak().composite_edges(org_id).await? {
+        parents.entry(child).or_default().push(parent);
+    }
+    let mut admin: HashSet<Uuid> = AdminRole::ALL.iter().map(|role| role.id(org_id)).collect();
+    let mut queue: Vec<Uuid> = admin.iter().copied().collect();
+    while let Some(child) = queue.pop() {
+        for parent in parents.get(&child).into_iter().flatten() {
+            if admin.insert(*parent) {
+                queue.push(*parent);
+            }
+        }
+    }
+    let mut roles = Roles {
+        admin,
+        ..Roles::default()
+    };
+    for role in state.keycloak().all_roles(org_id).await? {
+        let name = (role.client_id, role.name);
+        roles.by_name.entry(name).or_insert(role.role_id);
+    }
+    Ok(roles)
 }
 
 /// A run's report, as Keycloak's `SynchronizationResult`.
@@ -199,30 +358,44 @@ pub(crate) struct Counts {
     pub updated: u32,
     pub removed: u32,
     pub failed: u32,
+    /// Members that are missing and were not suspended, being too many.
+    pub held: Option<u32>,
+}
+
+impl Counts {
+    pub(super) fn add(&mut self, other: Counts) {
+        self.added += other.added;
+        self.updated += other.updated;
+        self.removed += other.removed;
+        self.failed += other.failed;
+        self.held = self.held.or(other.held);
+    }
 }
 
 /// Read a mapper's groups or roles from the directory into the
-/// organization.
-pub(crate) async fn sync_memberships(
-    state: &HekatekeyState,
+/// organization. Only a synchronization does: `lease` is its own.
+pub(super) async fn sync_memberships(
+    lease: &Lease<'_>,
     directory: &Directory,
     realm: &mut Realm,
-    mapper_id: &str,
+    mapper: &Mapper,
     memberships: &Memberships,
 ) -> Result<Counts, MemberError> {
-    let entries = state
-        .ldap
-        .search(directory, &memberships.everything())
-        .await?;
-    let found: Vec<_> = entries
-        .iter()
-        .filter_map(|entry| memberships.group(entry))
-        .collect();
-    let mut counts = Counts {
-        failed: u32::try_from(entries.len() - found.len()).unwrap_or(u32::MAX),
-        ..Counts::default()
-    };
-    realm.synced.insert(mapper_id.to_string());
+    let state = lease.state;
+    realm.synced.insert(mapper.id.clone());
+    let mut counts = Counts::default();
+    let mut found = Vec::new();
+    let search = memberships.everything();
+    let mut pages = state.ldap.pages(directory, &search).await?;
+    while let Some(entries) = pages.next().await? {
+        lease.go_on().await?;
+        for entry in &entries {
+            match memberships.group(entry) {
+                Some(group) => found.push(group),
+                None => counts.failed += 1,
+            }
+        }
+    }
     let MembershipsOf::Groups {
         preserve_inheritance,
         drop_missing,
@@ -230,6 +403,7 @@ pub(crate) async fn sync_memberships(
     } = &memberships.of
     else {
         for group in &found {
+            lease.go_on().await?;
             match role_named(state, realm, memberships, &group.name).await? {
                 Some((_, true)) => counts.added += 1,
                 Some((_, false)) => counts.updated += 1,
@@ -238,62 +412,50 @@ pub(crate) async fn sync_memberships(
         }
         return Ok(counts);
     };
-    let Some(top) = realm.at_path(path) else {
-        return Err(Error::bad_request(format!("there is no group {path}")).into());
-    };
+    let top = realm.groups(state).await?.at_path(path);
+    let top = top.ok_or_else(|| MemberError::NoSuchPath(path.clone()))?;
+    let is_empty = found.is_empty();
     let tree = if *preserve_inheritance {
         group_tree(found)?
     } else {
         found.into_iter().map(|group| (group, None)).collect()
     };
+    // Looked up where each belongs, the first of that name there, as Keycloak
+    // does (`updateKeycloakGroupTreeEntry`).
     let mut places: Vec<Uuid> = Vec::with_capacity(tree.len());
     for (group, parent) in &tree {
+        lease.go_on().await?;
         let parent = parent.map(|at| places[at]).or(top);
-        // Found by name wherever it is, as Keycloak does; one that moved in
-        // the directory stays where it is here.
-        let known = if *preserve_inheritance {
-            realm.only(|g| g.name == group.name && realm.within(g.group_id, top))
+        let (id, new) = realm
+            .group_under(state, mapper, parent, &group.name)
+            .await?;
+        if new {
+            counts.added += 1;
         } else {
-            realm.child(parent, &group.name)
-        };
-        places.push(match known {
-            Some(id) => {
-                counts.updated += 1;
-                id
-            }
-            None => {
-                counts.added += 1;
-                realm.create_group(state, &group.name, parent).await?
-            }
-        });
+            counts.updated += 1;
+        }
+        places.push(id);
     }
     if *drop_missing {
+        // Keycloak deletes every group below the path that is not in the
+        // directory. Here only those the mapper created go, and none on the
+        // word of a directory that shows no group at all.
+        let created = store(state)?.groups_created(realm.org_id, &mapper.id);
+        let created: HashSet<Uuid> = created.await?.into_iter().collect();
         let kept: HashSet<Uuid> = places.into_iter().collect();
-        let dropped: Vec<Uuid> = realm
-            .groups
-            .iter()
-            .map(|group| group.group_id)
-            .filter(|id| !kept.contains(id) && realm.within(*id, top))
-            // What is under one that stays goes, what is above it does not.
-            .filter(|id| {
-                !kept
-                    .iter()
-                    .any(|kept| realm.with_parents(*kept).contains(id))
-            })
-            .collect();
+        let dropped = realm.groups(state).await?.dropped(&created, &kept, top);
+        if is_empty && !dropped.is_empty() {
+            return Err(MemberError::NoGroups);
+        }
         for id in dropped {
-            if realm.group(id).is_none() || realm.administers(state, id).await? {
+            lease.go_on().await?;
+            if realm.administers(state, id).await? {
                 continue;
             }
-            state.storage.groups.delete_group(realm.org_id, id).await?;
+            let groups = &state.storage.groups;
+            ignore_missing(groups.delete_group(realm.org_id, id).await)?;
+            realm.groups(state).await?.remove(id);
             counts.removed += 1;
-            let gone: HashSet<Uuid> = realm
-                .groups
-                .iter()
-                .map(|group| group.group_id)
-                .filter(|other| realm.with_parents(*other).contains(&id))
-                .collect();
-            realm.groups.retain(|group| !gone.contains(&group.group_id));
         }
     }
     Ok(counts)
@@ -312,11 +474,7 @@ async fn role_named(
     };
     let client = match client {
         None => None,
-        Some(id) => match state
-            .keycloak()
-            .hekatekey_client_id(realm.org_id, id)
-            .await?
-        {
+        Some(id) => match realm.client(state, id).await? {
             Some(id) if id != realm_management_client_id(realm.org_id) => Some(id),
             _ => return Ok(None),
         },
@@ -335,30 +493,27 @@ async fn find_or_create_role(
     if client_id.is_none() && membership.contains(&name.to_ascii_lowercase().as_str()) {
         return Ok(None);
     }
-    let known = |realm: &Realm| {
-        let mut roles = realm.roles.iter();
-        roles
-            .find(|role| role.client_id == client_id && role.name == name)
-            .map(|role| role.role_id)
-    };
-    if let Some(id) = known(realm) {
-        return Ok(Some((id, false)));
+    let org_id = realm.org_id;
+    let key: RoleName = (client_id, name.to_string());
+    if let Some(id) = realm.roles(state).await?.by_name.get(&key) {
+        return Ok(Some((*id, false)));
     }
     let role = KeycloakRole {
         role_id: Uuid::now_v7(),
-        client_id: client_id.clone(),
+        client_id: key.0.clone(),
         name: name.to_string(),
         description: None,
         attributes: json!({}),
     };
-    if state.keycloak().create_role(realm.org_id, &role).await? {
-        let id = role.role_id;
-        realm.roles.push(role);
-        return Ok(Some((id, true)));
+    if state.keycloak().create_role(org_id, &role).await? {
+        let roles = realm.roles(state).await?;
+        roles.by_name.insert(key, role.role_id);
+        return Ok(Some((role.role_id, true)));
     }
     // Created meanwhile.
-    realm.roles = state.keycloak().all_roles(realm.org_id).await?;
-    Ok(known(realm).map(|id| (id, false)))
+    realm.roles = None;
+    let known = realm.roles(state).await?.by_name.get(&key);
+    Ok(known.map(|id| (*id, false)))
 }
 
 /// Groups and roles the directory gives a user: those to follow, and those
@@ -371,62 +526,23 @@ struct Granted {
     imported_roles: HashSet<Uuid>,
 }
 
+/// `lease`: of the synchronization the user is read in.
 async fn granted(
     state: &HekatekeyState,
     directory: &Directory,
     realm: &mut Realm,
     entry: &Entry,
     importing: bool,
+    lease: Option<&Lease<'_>>,
 ) -> Result<Granted, MemberError> {
     let mut granted = Granted::default();
     for mapper in &directory.mappers {
-        match &mapper.kind {
-            MapperKind::HardcodedGroup { path } => {
-                match realm.at_path(path).flatten() {
-                    Some(id) => granted.groups.insert(id),
-                    None => continue,
-                };
-            }
-            MapperKind::HardcodedRole { role } => {
-                if let Some(id) = hardcoded_role(state, realm, role).await? {
-                    granted.roles.insert(id);
-                }
-            }
-            MapperKind::Memberships(memberships) if importing || !memberships.import_only => {
-                let names = match memberships.of_user(entry) {
-                    UserMemberships::Known(names) => names,
-                    UserMemberships::Search(search) => {
-                        let found = state.ldap.search(directory, &search).await?;
-                        let groups = found.iter().filter_map(|entry| memberships.group(entry));
-                        groups.map(|group| group.name).collect()
-                    }
-                };
-                let once = memberships.import_only;
-                for name in names {
-                    if matches!(memberships.of, MembershipsOf::Roles { .. }) {
-                        let role = role_named(state, realm, memberships, &name).await?;
-                        if let Some((id, _)) = role {
-                            let to = if once {
-                                &mut granted.imported_roles
-                            } else {
-                                &mut granted.roles
-                            };
-                            to.insert(id);
-                        }
-                    } else if let Some(id) =
-                        group_named(state, directory, realm, &mapper.id, memberships, &name).await?
-                    {
-                        let to = if once {
-                            &mut granted.imported_groups
-                        } else {
-                            &mut granted.groups
-                        };
-                        to.insert(id);
-                    }
-                }
-            }
-            _ => {}
-        }
+        let given = granted_by(state, directory, realm, mapper, entry, importing, lease).await;
+        let given = given.map_err(|error| MemberError::of(mapper, error))?;
+        granted.groups.extend(given.groups);
+        granted.roles.extend(given.roles);
+        granted.imported_groups.extend(given.imported_groups);
+        granted.imported_roles.extend(given.imported_roles);
     }
     for groups in [&mut granted.groups, &mut granted.imported_groups] {
         for id in groups.clone() {
@@ -436,7 +552,62 @@ async fn granted(
         }
     }
     for roles in [&mut granted.roles, &mut granted.imported_roles] {
-        roles.retain(|id| !realm.admin_roles.contains(id));
+        if !roles.is_empty() {
+            let admin = &realm.roles(state).await?.admin;
+            roles.retain(|id| !admin.contains(id));
+        }
+    }
+    Ok(granted)
+}
+
+async fn granted_by(
+    state: &HekatekeyState,
+    directory: &Directory,
+    realm: &mut Realm,
+    mapper: &Mapper,
+    entry: &Entry,
+    importing: bool,
+    lease: Option<&Lease<'_>>,
+) -> Result<Granted, MemberError> {
+    let mut granted = Granted::default();
+    match &mapper.kind {
+        MapperKind::HardcodedGroup { path } => {
+            let group = realm.groups(state).await?.at_path(path).flatten();
+            granted.groups.extend(group);
+        }
+        MapperKind::HardcodedRole { role } => {
+            granted
+                .roles
+                .extend(hardcoded_role(state, realm, role).await?);
+        }
+        MapperKind::Memberships(memberships) if importing || !memberships.import_only => {
+            let names = match memberships.of_user(entry) {
+                UserMemberships::Known(names) => names,
+                UserMemberships::Search(search) => {
+                    let found = state.ldap.search(directory, &search).await?;
+                    let groups = found.iter().filter_map(|entry| memberships.group(entry));
+                    groups.map(|group| group.name).collect()
+                }
+            };
+            let of_roles = matches!(memberships.of, MembershipsOf::Roles { .. });
+            let to = match (of_roles, memberships.import_only) {
+                (true, true) => &mut granted.imported_roles,
+                (true, false) => &mut granted.roles,
+                (false, true) => &mut granted.imported_groups,
+                (false, false) => &mut granted.groups,
+            };
+            for name in names {
+                if of_roles {
+                    let role = role_named(state, realm, memberships, &name).await?;
+                    to.extend(role.map(|(id, _)| id));
+                } else {
+                    let group =
+                        group_named(state, directory, realm, mapper, memberships, &name, lease);
+                    to.extend(group.await?);
+                }
+            }
+        }
+        _ => {}
     }
     Ok(granted)
 }
@@ -445,35 +616,27 @@ async fn granted(
 /// (`KeycloakModelUtils.parseRole`).
 async fn hardcoded_role(
     state: &HekatekeyState,
-    realm: &Realm,
+    realm: &mut Realm,
     role: &str,
 ) -> Result<Option<Uuid>, Error> {
-    let find = |client: Option<&str>, name: &str| {
-        let mut roles = realm.roles.iter();
-        roles
-            .find(|role| role.client_id.as_deref() == client && role.name == name)
-            .map(|role| role.role_id)
-    };
+    let mut key: RoleName = (None, role.to_string());
     for (at, _) in role.match_indices('.') {
-        let (client, name) = (&role[..at], &role[at + 1..]);
-        let client = state
-            .keycloak()
-            .hekatekey_client_id(realm.org_id, client)
-            .await?;
-        if let Some(client) = client {
-            return Ok(find(Some(&client), name));
+        if let Some(client) = realm.client(state, &role[..at]).await? {
+            key = (Some(client), role[at + 1..].to_string());
+            break;
         }
     }
-    Ok(find(None, role))
+    Ok(realm.roles(state).await?.by_name.get(&key).copied())
 }
 
 async fn group_named(
     state: &HekatekeyState,
     directory: &Directory,
     realm: &mut Realm,
-    mapper_id: &str,
+    mapper: &Mapper,
     memberships: &Memberships,
     name: &str,
+    lease: Option<&Lease<'_>>,
 ) -> Result<Option<Uuid>, MemberError> {
     let MembershipsOf::Groups {
         preserve_inheritance,
@@ -483,29 +646,29 @@ async fn group_named(
     else {
         return Ok(None);
     };
-    let Some(top) = realm.at_path(path) else {
+    let Some(top) = realm.groups(state).await?.at_path(path) else {
         return Ok(None);
     };
     if !preserve_inheritance {
-        if realm
-            .groups
-            .iter()
-            .any(|group| group.parent_group_id == top && group.name == name)
-        {
-            return Ok(realm.child(top, name));
-        }
-        return Ok(Some(realm.create_group(state, name, top).await?));
-    }
-    let find =
-        |realm: &Realm| realm.only(|group| group.name == name && realm.within(group.group_id, top));
-    if let Some(id) = find(realm) {
+        let (id, _) = realm.group_under(state, mapper, top, name).await?;
         return Ok(Some(id));
     }
-    // Where it belongs is only known from the whole tree.
-    if !realm.synced.contains(mapper_id) {
-        sync_memberships(state, directory, realm, mapper_id, memberships).await?;
+    if let Some(id) = realm.groups(state).await?.below(top, name) {
+        return Ok(Some(id));
     }
-    Ok(find(realm))
+    // Where it belongs is only known from the whole tree, which a sign-in
+    // does not read: it is the user's from the next synchronization on.
+    if let Some(lease) = lease.filter(|_| !realm.synced.contains(&mapper.id)) {
+        Box::pin(sync_memberships(
+            lease,
+            directory,
+            realm,
+            mapper,
+            memberships,
+        ))
+        .await?;
+    }
+    Ok(realm.groups(state).await?.below(top, name))
 }
 
 fn document(user: &DirectoryUser, mut document: Map<String, Value>) -> Map<String, Value> {
@@ -536,7 +699,17 @@ fn document(user: &DirectoryUser, mut document: Map<String, Value>) -> Map<Strin
     document
 }
 
-fn write(user: &DirectoryUser, stored: Map<String, Value>) -> Result<UserWrite, EntryError> {
+/// The email the account is to have: none, unless the directory's are
+/// trusted.
+fn account_email<'u>(directory: &Directory, user: &'u DirectoryUser) -> Option<&'u str> {
+    user.email.as_deref().filter(|_| directory.trust_email)
+}
+
+fn write(
+    directory: &Directory,
+    user: &DirectoryUser,
+    stored: Map<String, Value>,
+) -> Result<UserWrite, EntryError> {
     let names = [user.first_name.as_deref(), user.last_name.as_deref()];
     let full_name = names.into_iter().flatten().collect::<Vec<_>>().join(" ");
     Ok(UserWrite {
@@ -548,60 +721,75 @@ fn write(user: &DirectoryUser, stored: Map<String, Value>) -> Result<UserWrite, 
         role: None,
         active: None,
         password_hash: None,
-        account_email: AccountEmail::Set(user.email.clone()),
+        account_email: AccountEmail::Set(account_email(directory, user).map(str::to_string)),
         account_display_name: (!full_name.is_empty()).then_some(full_name),
     })
 }
 
 /// Bring the member of `entry` up to date, importing them if there is none.
-/// Disabled entries are imported suspended.
-pub(crate) async fn apply(
+/// Disabled entries are imported suspended. `read_at` is when the entry was
+/// read, or before: what was learned of the member since stays.
+pub(super) async fn apply(
     state: &HekatekeyState,
     directory: &Directory,
     realm: &mut Realm,
     entry: &Entry,
+    read_at: DateTime<Utc>,
+    lease: Option<&Lease<'_>>,
 ) -> Result<(Change, Link), MemberError> {
     let user = directory.user(entry)?;
     let store = store(state)?;
     let org_id = directory.org_id;
     let ids = [user.external_id.clone()];
     let known = store.links(org_id, &directory.id, &ids).await?.pop();
-    // Whatever else the entry says, or fails to.
-    if let Some(mut link) = known.clone().filter(|_| !user.enabled) {
-        link.checked_at = Utc::now();
-        if !link.suspended || stands(state, &link).await? {
-            suspend(state, &mut link, "disabled").await?;
+    if let Some(link) = &known {
+        if link.checked_at > read_at {
+            return Ok((Change::None, link.clone()));
+        }
+        // Whatever else the entry says, or fails to.
+        if !user.enabled && (!link.suspended || stands(state, link).await?) {
+            let mut link = link.clone();
+            suspend(state, &link, false).await?;
+            link.suspended = true;
+            link.checked_at = read_at;
+            store.update_link(&link).await?;
             return Ok((Change::Updated, link));
         }
     }
-    let granted = granted(state, directory, realm, entry, known.is_none()).await?;
+    let granted = granted(state, directory, realm, entry, known.is_none(), lease).await?;
     let (mut change, mut link) = match known {
-        Some(link) => (update(state, &user, &link).await?, link),
-        None => match import(state, directory, &user).await {
+        Some(link) => (update(state, directory, &user, &link).await?, link),
+        None if store.count_links(org_id, &directory.id).await? >= directory.max_users as u64 => {
+            return Err(MemberError::Full)
+        }
+        None => match import(state, directory, &user, read_at).await {
             Ok(link) => (Change::Imported, link),
             // By another instance, or another sign-in, meanwhile.
             Err(ImportError::AlreadyLinked) => {
                 let link = store.links(org_id, &directory.id, &ids).await?.pop();
                 let link =
                     link.ok_or_else(|| Error::Internal("an imported member is gone".into()))?;
-                (update(state, &user, &link).await?, link)
+                (update(state, directory, &user, &link).await?, link)
             }
             Err(ImportError::NameTaken) => return Err(MemberError::NameTaken),
             Err(ImportError::Storage(e)) => return Err(e.into()),
         },
     };
+    if directory.trust_email {
+        verify_email(state, &user, &link).await?;
+    }
     let moved = link.dn != user.dn;
     link.dn.clone_from(&user.dn);
-    link.checked_at = Utc::now();
+    link.checked_at = read_at;
+    link.refreshed_at = read_at;
     let regrouped = grant(state, &mut link, granted).await?;
+    store.update_link(&link).await?;
     if user.enabled && link.suspended {
-        restore(state, &mut link).await?;
+        restore(state, &link).await?;
+        link.suspended = false;
         change = Change::Updated;
-    } else {
-        store.update_link(&link).await?;
-        if change == Change::None && (moved || regrouped) {
-            change = Change::Updated;
-        }
+    } else if change == Change::None && (moved || regrouped) {
+        change = Change::Updated;
     }
     Ok((change, link))
 }
@@ -610,9 +798,10 @@ async fn import(
     state: &HekatekeyState,
     directory: &Directory,
     user: &DirectoryUser,
+    read_at: DateTime<Utc>,
 ) -> Result<Link, ImportError> {
     let internal = |e: EntryError| ImportError::Storage(Error::Internal(e.to_string()));
-    let mut write = write(user, Map::new()).map_err(internal)?;
+    let mut write = write(directory, user, Map::new()).map_err(internal)?;
     write.active = Some(user.enabled);
     let link = Link {
         org_id: directory.org_id,
@@ -621,9 +810,12 @@ async fn import(
         user_id: Uuid::now_v7(),
         dn: user.dn.clone(),
         suspended: !user.enabled,
+        gone_since: None,
         groups: Vec::new(),
         roles: Vec::new(),
-        checked_at: Utc::now(),
+        checked_at: read_at,
+        refreshed_at: read_at,
+        sign_out_due: false,
     };
     store(state)?.import_user(&link, &write).await?;
     state
@@ -643,6 +835,7 @@ async fn import(
 /// The member's names, email and attributes.
 async fn update(
     state: &HekatekeyState,
+    directory: &Directory,
     user: &DirectoryUser,
     link: &Link,
 ) -> Result<Change, MemberError> {
@@ -656,16 +849,14 @@ async fn update(
         Some(provisioned) => (provisioned.document.clone(), Some(&provisioned.user_name)),
         None => (Map::new(), None),
     };
-    let mut next = write(user, stored.clone())?;
-    let same_email = current.email == user.email;
-    // An email that is another account's stays theirs; the document has it.
+    let mut next = write(directory, user, stored.clone())?;
     let same = next.document == stored && name == Some(&next.user_name);
-    if !same || (!same_email && next.document.get("emails") != stored.get("emails")) {
-        if same_email {
-            next.account_email = AccountEmail::Keep;
-        }
+    let same_email = current.email.as_deref() == account_email(directory, user);
+    if same_email {
+        next.account_email = AccountEmail::Keep;
+    }
+    if (!same || !same_email) && rewrite(state, link, &current, next, same).await? {
         change = Change::Updated;
-        rewrite(state, link, &current, next).await?;
     }
 
     let attributes = state
@@ -694,31 +885,56 @@ async fn update(
     Ok(change)
 }
 
+/// Whether anything was written. `same`: only the account's email changes.
 async fn rewrite(
     state: &HekatekeyState,
     link: &Link,
     current: &ScimUserRecord,
     mut next: UserWrite,
-) -> Result<(), MemberError> {
+    same: bool,
+) -> Result<bool, MemberError> {
     let write = |next: UserWrite| async move {
         let scim = &state.storage.scim;
         scim.update_user(link.org_id, link.user_id, current.revision, &next)
             .await
     };
     let mut result = write(next.clone()).await;
-    if matches!(result, Err(ScimStoreError::Uniqueness(_))) {
+    if matches!(result, Err(ScimStoreError::Uniqueness(_)))
+        && next.account_email != AccountEmail::Keep
+    {
+        // An email that is another account's stays theirs.
+        if same {
+            return Ok(false);
+        }
         next.account_email = AccountEmail::Keep;
         result = write(next.clone()).await;
     }
     match result {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(true),
         // Someone else goes by the new name: the old one stays.
         Err(ScimStoreError::Uniqueness(_)) => Err(MemberError::NameTaken),
         // Written meanwhile; the next run is soon enough.
-        Err(ScimStoreError::RevisionMismatch) => Ok(()),
+        Err(ScimStoreError::RevisionMismatch) => Ok(false),
         Err(ScimStoreError::Storage(e)) => Err(e.into()),
         Err(e) => Err(Error::Internal(e.to_string()).into()),
     }
+}
+
+/// As `LDAPStorageProvider.doImportUser` with `trustEmail`; only the email
+/// the directory states, not another the account has.
+async fn verify_email(
+    state: &HekatekeyState,
+    user: &DirectoryUser,
+    link: &Link,
+) -> Result<(), Error> {
+    let oidc = &state.provider.oidc;
+    let Some(profile) = oidc.user_profile(link.user_id).await? else {
+        return Ok(());
+    };
+    if user.email.is_some() && profile.email == user.email && profile.email_verified != Some(true) {
+        oidc.set_email_verified(link.user_id, true).await?;
+    }
+    Ok(())
 }
 
 /// Give what the directory gives now and take away what it gave before.
@@ -804,37 +1020,33 @@ fn ignore_missing(result: Result<(), Error>) -> Result<(), Error> {
     }
 }
 
-/// End the member's access: their membership here, sessions and refresh
-/// tokens, and store the link.
-pub(crate) async fn suspend(
+/// End the member's access because the directory has them disabled, or no
+/// more (`gone`): their membership here, sessions and refresh tokens. A
+/// sign-out that fails is due until it succeeds. Whether they had access.
+pub(super) async fn suspend(
     state: &HekatekeyState,
-    link: &mut Link,
-    why: &'static str,
-) -> Result<(), Error> {
+    link: &Link,
+    gone: bool,
+) -> Result<bool, Error> {
     let (org, user) = (link.org_id, link.user_id);
-    let member = state.storage.admin.get_member_record(org, user).await?;
-    if member.suspended_at.is_none() {
-        // Stored first: a suspension nobody owns is never lifted.
-        link.suspended = true;
-        store(state)?.update_link(link).await?;
-        let admin = &state.storage.admin;
-        admin.set_member_suspended(org, user, true).await?;
-        audit(
-            state,
-            link,
-            AuditEventType::DirectoryUserSuspended,
-            json!({ "reason": why }),
-        )
-        .await;
-        if member.membership.role == Role::Owner {
+    let store = store(state)?;
+    let suspended = store.suspend_linked(link, gone).await?;
+    if suspended {
+        let reason = if gone { "removed" } else { "disabled" };
+        let event = AuditEventType::DirectoryUserSuspended;
+        audit(state, link, event, json!({ "reason": reason })).await;
+        let member = state.orgs.get_membership(org, user).await;
+        if member.is_ok_and(|member| member.role == Role::Owner) {
             tracing::warn!(org_id = %org, user_id = %user, "a directory suspended an owner");
         }
         let audience = Audience::Organization(org);
         events::account_disabled(state, user, audience, REASON).await;
-    } else {
-        store(state)?.update_link(link).await?;
     }
-    sign_out(state, link).await
+    if suspended || link.sign_out_due {
+        sign_out(state, link).await?;
+        store.signed_out(link).await?;
+    }
+    Ok(suspended)
 }
 
 const REASON: &str = "The organization's directory has the user disabled, or no longer";
@@ -850,21 +1062,49 @@ pub(crate) async fn sign_out(state: &HekatekeyState, link: &Link) -> Result<(), 
     Ok(())
 }
 
-/// Undo [`suspend`], and store the link.
-async fn restore(state: &HekatekeyState, link: &mut Link) -> Result<(), Error> {
-    let (org, user) = (link.org_id, link.user_id);
-    let admin = &state.storage.admin;
-    admin.set_member_suspended(org, user, false).await?;
-    link.suspended = false;
-    store(state)?.update_link(link).await?;
-    audit(
+/// Undo [`suspend`], except for whom an administrator suspended too.
+pub(super) async fn restore(state: &HekatekeyState, link: &Link) -> Result<(), Error> {
+    if store(state)?.restore_linked(link).await? {
+        let event = AuditEventType::DirectoryUserRestored;
+        audit(state, link, event, json!({})).await;
+        let audience = Audience::Organization(link.org_id);
+        events::account_enabled(state, link.user_id, audience, REASON).await;
+    }
+    Ok(())
+}
+
+/// Tell the organization that a directory has an entry under the name of a
+/// member who is not that entry: they are never linked by name.
+pub(super) async fn report_name_taken(
+    state: &HekatekeyState,
+    directory: &Directory,
+    entry: &Entry,
+) -> Result<(), Error> {
+    let name = entry.text(&directory.username_attribute);
+    let holder = match name.and_then(user_name_key) {
+        Some(key) => {
+            let scim = &state.storage.scim;
+            scim.member_named(directory.org_id, &key, false).await?
+        }
+        None => None,
+    };
+    let link = match holder {
+        Some(holder) => store(state)?.link_of(directory.org_id, holder).await?,
+        None => None,
+    };
+    record(
         state,
-        link,
-        AuditEventType::DirectoryUserRestored,
-        json!({}),
+        NewAuditEvent::new(AuditEventType::DirectoryNameConflict)
+            .org(directory.org_id)
+            .maybe_target_user(holder)
+            .metadata(json!({
+                "componentId": directory.id,
+                "externalId": directory.external_id(entry),
+                // Only then can the name be released.
+                "holderIsGone": link.is_some_and(|link| link.gone_since.is_some()),
+            })),
     )
     .await;
-    events::account_enabled(state, user, Audience::Organization(org), REASON).await;
     Ok(())
 }
 

@@ -561,6 +561,7 @@ async fn update_user(
     ctx.caller.require_write()?;
     let id = parse_id(raw_id)?;
     let mut hashed: Option<(String, String)> = None;
+    let mut in_directory = false;
     for _ in 0..WRITE_ATTEMPTS {
         let record = load_user(ctx, id).await?;
         let (current, etag) = render::user(&ctx.base, &record);
@@ -573,6 +574,7 @@ async fn update_user(
         }
         let mut next = user_input(normalize(ResourceKind::User, &proposed)?)?;
         let now = user_input(normalize(ResourceKind::User, &current)?)?;
+        let sets_active = next.active.is_some();
         match semantics {
             Semantics::Put => {
                 if next.role.is_none() {
@@ -608,6 +610,14 @@ async fn update_user(
         if unchanged {
             // Deactivating again finishes a sign-out that failed before.
             if next.active == Some(false) {
+                // And lasts when it was only their directory's word.
+                if sets_active {
+                    let admin = &ctx.state.storage.admin;
+                    let pinned = admin.set_member_suspended(ctx.caller.org_id, id, true);
+                    pinned
+                        .await
+                        .map_err(|e| internal("suspending a member", e))?;
+                }
                 end_member_access(ctx, id).await?;
             }
             return Ok(Outcome::new(
@@ -647,6 +657,18 @@ async fn update_user(
             },
             None => None,
         };
+        // First, as it may be refused: nothing else is changed then.
+        if let (Keeper::Directory(directory, link), Some(password), false) =
+            (&keeper, &next.password, in_directory)
+        {
+            let password = prepare_password(password);
+            crate::ldap::password::write(&ctx.state, directory, link, &password)
+                .await
+                .map_err(|not_set| of_directory(not_set.into()))?;
+            in_directory = true;
+            // Whatever comes of the rest.
+            end_all_sessions(ctx, id).await?;
+        }
         let write = next.write(&ctx.caller, password_hash, email);
         match ctx
             .store()
@@ -654,15 +676,7 @@ async fn update_user(
             .await
         {
             Ok(mut update) => {
-                if let (Keeper::Directory(directory, link), Some(password)) =
-                    (&keeper, &next.password)
-                {
-                    let password = prepare_password(password);
-                    crate::ldap::password::write(&ctx.state, directory, link, &password)
-                        .await
-                        .map_err(of_directory)?;
-                    update.password_changed = true;
-                }
+                update.password_changed |= in_directory;
                 let updated = load_user(ctx, id).await?;
                 after_user_update(ctx, id, update, attributes_changed, &record, &updated).await?;
                 return Ok(Outcome::new(

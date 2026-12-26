@@ -219,6 +219,7 @@ impl UserAdminStore for PgAdminStore {
         user_id: Uuid,
         suspended: bool,
     ) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
         let result = sqlx::query(
             "UPDATE hekatekey_memberships \
              SET suspended_at = CASE WHEN $3 THEN COALESCE(suspended_at, now()) ELSE NULL END \
@@ -227,12 +228,16 @@ impl UserAdminStore for PgAdminStore {
         .bind(org_id)
         .bind(user_id)
         .bind(suspended)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
         if result.rows_affected() == 0 {
             return Err(Error::not_found("Membership", user_id.to_string()));
         }
+        crate::directory_store::suspended_here(&mut tx, org_id, user_id, suspended)
+            .await
+            .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
         Ok(())
     }
 

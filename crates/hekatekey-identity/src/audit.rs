@@ -186,6 +186,15 @@ pub enum AuditEventType {
     DirectoryUserSuspended,
     /// Such a suspension ended: the directory has the member again.
     DirectoryUserRestored,
+    /// A directory has an entry under the user name of a member who is not
+    /// that entry: it was not linked, nor imported.
+    DirectoryNameConflict,
+    /// An administrator took the user name from a member their directory no
+    /// longer has.
+    DirectoryNameReleased,
+    /// So many members were missing from a directory at once that none was
+    /// suspended.
+    DirectoryRemovalsHeld,
     /// A directory was synchronized on an administrator's request.
     DirectorySynchronized,
     /// A directory, or a mapper of one, was added to an organization.
@@ -325,7 +334,7 @@ pub enum AuditEventType {
 }
 
 impl AuditEventType {
-    pub const ALL: [AuditEventType; 117] = [
+    pub const ALL: [AuditEventType; 120] = [
         AuditEventType::LoginSucceeded,
         AuditEventType::LoginFailed,
         AuditEventType::LockedOut,
@@ -380,6 +389,9 @@ impl AuditEventType {
         AuditEventType::DirectoryUserImported,
         AuditEventType::DirectoryUserSuspended,
         AuditEventType::DirectoryUserRestored,
+        AuditEventType::DirectoryNameConflict,
+        AuditEventType::DirectoryNameReleased,
+        AuditEventType::DirectoryRemovalsHeld,
         AuditEventType::DirectorySynchronized,
         AuditEventType::ComponentCreated,
         AuditEventType::ComponentUpdated,
@@ -501,6 +513,9 @@ impl AuditEventType {
             AuditEventType::DirectoryUserImported => "directory_user_imported",
             AuditEventType::DirectoryUserSuspended => "directory_user_suspended",
             AuditEventType::DirectoryUserRestored => "directory_user_restored",
+            AuditEventType::DirectoryNameConflict => "directory_name_conflict",
+            AuditEventType::DirectoryNameReleased => "directory_name_released",
+            AuditEventType::DirectoryRemovalsHeld => "directory_removals_held",
             AuditEventType::DirectorySynchronized => "directory_synchronized",
             AuditEventType::ComponentCreated => "component_created",
             AuditEventType::ComponentUpdated => "component_updated",

@@ -282,7 +282,8 @@ pub trait ScimStore: Send + Sync {
     /// The member `key` ([`super::precis::user_name_key`] of what was typed)
     /// signs in as: the one whose account email it is, when `by_email`, else
     /// the one whose user name it is (Keycloak's order,
-    /// `KeycloakModelUtils.java:341`).
+    /// `KeycloakModelUtils.java:341`), else, `by_email`, the only member let
+    /// in whose account has no email and whose document has this one.
     ///
     /// An answer tells whether a name exists: it must not reach the caller
     /// before a password verified, and a miss must cost the same work.

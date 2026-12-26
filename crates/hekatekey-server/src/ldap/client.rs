@@ -209,6 +209,14 @@ impl LdapClient {
     }
 }
 
+/// The error of a change that was sent: only an answer says it was not made.
+fn unconfirmed(error: DirectoryError) -> DirectoryError {
+    match error {
+        error @ DirectoryError::Result { .. } => error,
+        _ => DirectoryError::Unconfirmed,
+    }
+}
+
 fn with_pool<T>(pools: &Pools, key: (Uuid, String), use_it: impl FnOnce(&mut Pool) -> T) -> T {
     let mut pools = pools.lock().expect("directory pools");
     let result = use_it(pools.entry(key).or_default());
@@ -270,6 +278,10 @@ impl Pages for RunningSearch {
     async fn next(&mut self) -> Result<Option<Vec<Entry>>, DirectoryError> {
         let entries = match self.first.take() {
             Some(entries) => entries,
+            None if self.paging.is_over => {
+                self.lease = None;
+                return Err(DirectoryError::TooMany);
+            }
             None => {
                 let Some(lease) = self.lease.as_mut() else {
                     return Ok(None);
@@ -320,10 +332,10 @@ impl DirectoryClient for LdapClient {
         // Few entries need no pages.
         let size = directory.page_size.filter(|size| search.limit > *size);
         let (mut lease, mut paging, mut entries) = self.start(directory, search, size).await?;
-        while !paging.done && entries.len() <= search.limit {
+        while !paging.done && !paging.is_over {
             entries.extend(lease.connection.page(search, &mut paging).await?);
         }
-        if entries.len() > search.limit {
+        if paging.is_over {
             return Err(DirectoryError::TooMany);
         }
         give_back(&self.pools, &directory.into(), lease).await;
@@ -373,7 +385,7 @@ impl DirectoryClient for LdapClient {
         let mut lease = self.fresh(directory).await?;
         let result = lease.connection.modify(dn, changes).await;
         lease.connection.close().await;
-        result
+        result.map_err(unconfirmed)
     }
 
     async fn set_password(
@@ -385,7 +397,7 @@ impl DirectoryClient for LdapClient {
         let mut lease = self.fresh(directory).await?;
         let result = lease.connection.set_password(dn, password).await;
         lease.connection.close().await;
-        result
+        result.map_err(unconfirmed)
     }
 
     async fn test(&self, directory: &Directory, authenticate: bool) -> Result<(), DirectoryError> {
@@ -618,6 +630,80 @@ mod tests {
             .unwrap();
         assert_eq!(pages.next().await.unwrap().unwrap().len(), 25);
         assert!(pages.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_search_ends_at_its_limit_or_at_the_same_page() {
+        let server = TestLdap::start(Security::Tls).await;
+        let client = client(&server);
+        let settings = [("batchSizeForSync", "10"), ("maxUsers", "35")];
+        let directory = directory(&server.url(), &settings);
+        for (fault, pages_read, expected) in [
+            (Fault::EndlessPages, 4, DirectoryError::TooMany),
+            (Fault::SamePage, 1, DirectoryError::Protocol),
+        ] {
+            server.fault(Some(fault));
+            let everyone = directory.everyone(None);
+            let mut pages = client.pages(&directory, &everyone).await.unwrap();
+            let (mut read, mut entries) = (0, 0);
+            let error = loop {
+                match pages.next().await {
+                    Ok(page) => {
+                        read += 1;
+                        entries += page.expect("no end").len();
+                    }
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!((read, error), (pages_read, expected));
+            assert!(entries <= 35);
+        }
+        // A lookup asks for no more than it needs either.
+        server.fault(Some(Fault::EndlessPages));
+        let mut search = directory.everyone(None);
+        search.limit = 1;
+        server.take_searches();
+        assert_eq!(
+            client.search(&directory, &search).await,
+            Err(DirectoryError::TooMany)
+        );
+        assert_eq!(server.take_searches().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_reads_few_bytes() {
+        let server = TestLdap::start(Security::Tls).await;
+        let client = client(&server);
+        let directory = directory(&server.url(), &[]);
+        let id = server.add_person("ana", "x");
+        let large = "x".repeat(3 * 1024 * 1024);
+        server.set(&ana(), "cn", &[&large]);
+        let mut search = directory.identified(&[&id]);
+        search.attributes.push("cn".into());
+        search.limit = 1;
+        assert_eq!(
+            client.search(&directory, &search).await,
+            Err(DirectoryError::TooLarge)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_change_without_an_answer_may_have_been_made() {
+        let server = TestLdap::start(Security::Tls).await;
+        server.add_person("ana", "old-password");
+        let (client, directory) = (client(&server), directory(&server.url(), &[]));
+        server.fault(Some(Fault::LosesAnswers));
+        let new = "new-password";
+        let changed = client.set_password(&directory, &ana(), new).await;
+        assert_eq!(changed, Err(DirectoryError::Unconfirmed));
+        assert_eq!(server.values(&ana(), "userPassword"), [new]);
+        // Never sent.
+        server.fault(Some(Fault::Down));
+        let changed = client.set_password(&directory, &ana(), "x").await;
+        assert!(!matches!(
+            changed,
+            Ok(()) | Err(DirectoryError::Unconfirmed)
+        ));
     }
 
     #[tokio::test]

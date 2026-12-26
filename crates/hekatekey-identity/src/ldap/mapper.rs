@@ -318,6 +318,11 @@ pub enum EntryError {
 
 /// `ACCOUNTDISABLE` of `userAccountControl`.
 const ACCOUNT_DISABLED: i64 = 0x2;
+/// `accountExpires` of an account that never does, besides 0.
+const NEVER_EXPIRES: i64 = i64::MAX;
+/// From the first day of 1601 to that of 1970, in seconds: Active Directory
+/// counts from the one, in tenths of a microsecond.
+const FROM_1601: i64 = 11_644_473_600;
 /// `PASSWD_NOTREQD` and `PASSWORD_EXPIRED`, cleared by a new password.
 const PASSWORD_FLAGS: i64 = 0x20 | 0x80_0000;
 
@@ -331,9 +336,10 @@ impl Directory {
         self.uuid_attribute.eq_ignore_ascii_case("objectGUID")
     }
 
-    /// Identifiers that are bytes, not text.
-    fn binary_identifier(&self) -> bool {
-        self.is_guid() || self.vendor == Vendor::EDirectory
+    /// The identifier of eDirectory: a GUID too, written as its bytes are
+    /// (`LDAPUtil.decodeGuid`).
+    fn is_edirectory_guid(&self) -> bool {
+        self.vendor == Vendor::EDirectory && self.uuid_attribute.eq_ignore_ascii_case("guid")
     }
 
     /// An entry's stable identifier, as text.
@@ -343,8 +349,8 @@ impl Directory {
         };
         let id = if self.is_guid() {
             Uuid::from_bytes_le(value.as_slice().try_into().ok()?).to_string()
-        } else if self.binary_identifier() {
-            value.iter().map(|byte| format!("{byte:02x}")).collect()
+        } else if self.is_edirectory_guid() {
+            Uuid::from_slice(value).ok()?.to_string()
         } else {
             std::str::from_utf8(value).ok()?.trim().to_string()
         };
@@ -355,14 +361,10 @@ impl Directory {
         if self.is_guid() {
             return Some(Uuid::parse_str(external_id).ok()?.to_bytes_le().to_vec());
         }
-        if !self.binary_identifier() {
-            return Some(external_id.as_bytes().to_vec());
+        if self.is_edirectory_guid() {
+            return Some(Uuid::parse_str(external_id).ok()?.as_bytes().to_vec());
         }
-        external_id
-            .as_bytes()
-            .chunks(2)
-            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-            .collect()
+        Some(external_id.as_bytes().to_vec())
     }
 
     /// What is asked for of a user's entry.
@@ -372,7 +374,7 @@ impl Directory {
             self.username_attribute.as_str(),
         ];
         match self.vendor {
-            Vendor::ActiveDirectory => names.push("userAccountControl"),
+            Vendor::ActiveDirectory => names.extend(["userAccountControl", "accountExpires"]),
             Vendor::RedHat => names.push("nsAccountLock"),
             _ => names.push("pwdAccountLockedTime"),
         }
@@ -473,7 +475,7 @@ impl Directory {
                 Filter::AtLeast(modified.into(), since),
             ])
         });
-        self.search(changed, usize::MAX)
+        self.search(changed, self.max_users)
     }
 
     /// The search that tells whether the users DN can be read at all.
@@ -502,7 +504,7 @@ impl Directory {
             external_id,
             dn: entry.dn.clone(),
             username: username.to_string(),
-            enabled: self.is_enabled(entry),
+            enabled: self.is_enabled(entry, Utc::now()),
             ..DirectoryUser::default()
         };
         for mapper in &self.mappers {
@@ -538,17 +540,20 @@ impl Directory {
         Ok(user)
     }
 
-    fn is_enabled(&self, entry: &Entry) -> bool {
-        let control = entry
-            .text("userAccountControl")
-            .and_then(|control| control.parse::<i64>().ok())
-            .unwrap_or(0);
+    /// Whether the directory lets the user in now, as far as the entry says.
+    fn is_enabled(&self, entry: &Entry, now: DateTime<Utc>) -> bool {
+        let number = |attribute: &str| entry.text(attribute)?.parse::<i64>().ok();
+        let control = number("userAccountControl").unwrap_or(0);
+        let expired = number("accountExpires")
+            .filter(|at| !matches!(*at, 0 | NEVER_EXPIRES))
+            .is_some_and(|at| at / 10_000_000 - FROM_1601 <= now.timestamp());
         let is = |attribute: &str, value: &str| {
             entry
                 .text(attribute)
                 .is_some_and(|found| found.eq_ignore_ascii_case(value))
         };
         control & ACCOUNT_DISABLED == 0
+            && !expired
             && !is("msDS-UserAccountDisabled", "true")
             && !is("nsAccountLock", "true")
             // Locked by an administrator, not by wrong passwords
@@ -898,10 +903,37 @@ mod tests {
         };
         assert!(enabled("ad", "userAccountControl", "512"));
         assert!(!enabled("ad", "userAccountControl", "514"));
+        // Never, in both ways; at the start of 2001; in the year 3000.
+        for (expires, still) in [
+            ("0", true),
+            ("9223372036854775807", true),
+            ("126227808000000000", false),
+            ("441481536000000000", true),
+        ] {
+            assert_eq!(enabled("ad", "accountExpires", expires), still, "{expires}");
+        }
         assert!(!enabled("rhds", "nsAccountLock", "TRUE"));
         assert!(!enabled("other", "pwdAccountLockedTime", "000001010000Z"));
         assert!(enabled("other", "pwdAccountLockedTime", "20260101000000Z"));
         assert_eq!(control_with_password(0x200 | 0x20 | 0x2 | 0x80_0000), 0x202);
+    }
+
+    /// The value of `LDAPUtilTest.testEncodeEDirectoryGUID`: what Keycloak
+    /// has in `LDAP_ID`, so that its users are found again.
+    #[test]
+    fn edirectory_guids_are_written_as_keycloak_does() {
+        const ID: &str = "bcdf4a91-ccb1-ae49-a18f-bcdf4a91ccff";
+        let directory = directory(&[("vendor", "edirectory")], &[]).unwrap();
+        let bytes = vec![
+            0xbc, 0xdf, 0x4a, 0x91, 0xcc, 0xb1, 0xae, 0x49, 0xa1, 0x8f, 0xbc, 0xdf, 0x4a, 0x91,
+            0xcc, 0xff,
+        ];
+        let mut entry = Entry::default();
+        entry.attributes.insert("guid".into(), vec![bytes.clone()]);
+        assert_eq!(directory.external_id(&entry).as_deref(), Some(ID));
+        assert_eq!(directory.identifier(ID), Some(bytes));
+        entry.attributes.insert("guid".into(), vec![vec![1, 2, 3]]);
+        assert_eq!(directory.external_id(&entry), None);
     }
 
     #[test]

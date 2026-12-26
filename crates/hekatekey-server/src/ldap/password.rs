@@ -155,25 +155,46 @@ pub(crate) fn read_only() -> ApiError {
     )
 }
 
+/// Why a password was not set, or not for certain.
+#[derive(Debug)]
+pub(crate) struct NotSet {
+    pub error: ApiError,
+    /// Whether the old password surely still holds. Otherwise everyone who
+    /// was signed in with it is signed out.
+    pub unchanged: bool,
+}
+
+impl From<ApiError> for NotSet {
+    fn from(error: ApiError) -> Self {
+        NotSet {
+            error,
+            unchanged: true,
+        }
+    }
+}
+
+impl From<NotSet> for ApiError {
+    fn from(not_set: NotSet) -> Self {
+        not_set.error
+    }
+}
+
 /// Set an account's password, already checked against the policy, where it
-/// is kept.
+/// is kept. The caller signs out who has to be when it was set.
 pub(crate) async fn set(
     state: &HekatekeyState,
     user_id: Uuid,
     password: String,
-) -> Result<(), ApiError> {
+) -> Result<(), NotSet> {
     match keeper(state, user_id).await? {
-        Keeper::ReadOnly => Err(read_only()),
+        Keeper::ReadOnly => Err(read_only().into()),
         Keeper::Directory(directory, link) => write(state, &directory, &link, &password).await,
         Keeper::Here => {
             let hash = argon2_pool::hash_password(password)
                 .await
                 .map_err(|e| internal_error("hashing a password", e))?;
-            state
-                .credentials
-                .set_password_hash(user_id, &hash)
-                .await
-                .map_err(|e| internal_error("changing the password", e))
+            let stored = state.credentials.set_password_hash(user_id, &hash).await;
+            stored.map_err(|e| internal_error("changing the password", e).into())
         }
     }
 }
@@ -184,7 +205,7 @@ pub(crate) async fn write(
     directory: &Directory,
     link: &Link,
     password: &str,
-) -> Result<(), ApiError> {
+) -> Result<(), NotSet> {
     let gone = || {
         ApiError::new(
             StatusCode::CONFLICT,
@@ -203,25 +224,54 @@ pub(crate) async fn write(
         };
         state.ldap.modify(directory, &entry.dn, &[change]).await
     };
-    let result = match result {
-        Ok(()) => {
-            let changes = account_changes(directory, &entry);
-            if changes.is_empty() {
-                Ok(())
-            } else {
-                state.ldap.modify(directory, &entry.dn, &changes).await
-            }
-        }
-        refused => refused,
-    };
-    result.map_err(|e| match e {
+    match result {
+        Ok(()) => {}
         // unwillingToPerform, constraintViolation: its password policy.
-        DirectoryError::Result { code: 19 | 53, .. } => ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "the organization's directory does not accept this password".to_string(),
-        ),
-        e => unavailable(directory, &e),
-    })
+        Err(DirectoryError::Result { code: 19 | 53, .. }) => {
+            let message = "the organization's directory does not accept this password".to_string();
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, message).into());
+        }
+        Err(e @ DirectoryError::Unconfirmed) => {
+            log_unavailable(directory, &e);
+            sign_out_everywhere(state, link.user_id).await?;
+            return Err(NotSet {
+                error: ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "the organization's directory did not confirm the new password: it may \
+                     hold already. Sign in with it, or with the old one"
+                        .to_string(),
+                ),
+                unchanged: false,
+            });
+        }
+        Err(e) => return Err(unavailable(directory, &e).into()),
+    }
+    let changes = account_changes(directory, &entry);
+    if !changes.is_empty() {
+        // The new password holds by now, whatever comes of this.
+        if let Err(error) = state.ldap.modify(directory, &entry.dn, &changes).await {
+            tracing::warn!(
+                org_id = %link.org_id, component_id = link.component_id, user_id = %link.user_id,
+                %error, "a password was changed, but not the account's control attributes"
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn sign_out_everywhere(state: &HekatekeyState, user_id: Uuid) -> Result<(), NotSet> {
+    let ended = async {
+        let refresh = &state.tokens.refresh;
+        refresh.revoke_families_for_user(user_id, None).await?;
+        state.sessions.revoke_all_sessions_for_user(user_id).await
+    };
+    match ended.await {
+        Ok(_) => Ok(()),
+        Err(e) => Err(NotSet {
+            error: internal_error("signing out after a password change", e),
+            unchanged: false,
+        }),
+    }
 }
 
 /// Active Directory's password attribute: quoted, in UTF-16.
