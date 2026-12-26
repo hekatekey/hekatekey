@@ -256,8 +256,12 @@ pub struct DomainPolicy {
     pub denied: Vec<String>,
 }
 
+fn normalize_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
 fn host_matches(pattern: &str, host: &str) -> bool {
-    let pattern = pattern.trim().to_ascii_lowercase();
+    let pattern = normalize_host(pattern);
     match pattern.strip_prefix("*.") {
         Some(suffix) => host.len() > suffix.len() + 1 && host.ends_with(&format!(".{suffix}")),
         None => pattern == host,
@@ -266,7 +270,7 @@ fn host_matches(pattern: &str, host: &str) -> bool {
 
 impl DomainPolicy {
     pub fn permits(&self, host: &str) -> bool {
-        let host = host.to_ascii_lowercase();
+        let host = normalize_host(host);
         if self.denied.iter().any(|p| host_matches(p, &host)) {
             return false;
         }
@@ -468,6 +472,13 @@ mod tests {
         assert!(policy.permits("A.B.Example.com"));
         assert!(!policy.permits("example.com"));
         assert!(!policy.permits("evil.example.com"));
+        assert!(!policy.permits("evil.example.com."));
+        assert!(policy.permits("app.example.com."));
+        let wild_deny = DomainPolicy {
+            allowed: vec![],
+            denied: vec!["*.example.com".into()],
+        };
+        assert!(!wild_deny.permits("sub.example.com."));
         assert!(!policy.permits("notexample.com"));
         assert!(policy.permits("partner.test"));
         assert!(!policy.permits("sub.partner.test"));
