@@ -2128,7 +2128,7 @@ mod tests {
             ),
             (
                 "at most 500 attributes",
-                json!({ "name": "r", "attributes": { "a": vec!["v"; 500] } }),
+                json!({ "name": "r", "attributes": { "a": (0..500).map(|i| i.to_string()).collect::<Vec<_>>() } }),
             ),
             (
                 "at most 500 scopes",

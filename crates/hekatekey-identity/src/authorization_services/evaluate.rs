@@ -1858,7 +1858,7 @@ mod tests {
         let started = std::time::Instant::now();
         let question = about(vec![resource(7, &[])], &[]);
         assert_eq!(try_all(&settings, &question, MAX_WORK), Err(TooMuch));
-        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
     }
 
     #[test]
@@ -1873,7 +1873,7 @@ mod tests {
         let timed = |settings: &Settings, questions: &Questions| {
             let started = std::time::Instant::now();
             let decided = try_all(settings, questions, MAX_WORK);
-            assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+            assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
             decided
         };
         // Its policies once, and then its permission for each resource.

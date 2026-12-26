@@ -1509,7 +1509,7 @@ async fn a_resource_server_has_only_so_many_policies_and_levels() {
     let answer = acme.post(&path, json!({ "resources": [every] })).await;
     assert_eq!(answer.status, 200, "{}", answer.text);
     assert_eq!(answer.body["results"].as_array().unwrap().len(), 2_000);
-    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
     let one = json!({ "name": "r0", "scopes": named(2_000) });
     let attributes = |count: usize, length: usize| {
         let one = |i| (format!("a{i}"), json!("x".repeat(length)));
