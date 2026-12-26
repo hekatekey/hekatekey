@@ -1273,7 +1273,7 @@ async fn authorization_settings_are_imported_whole_or_not_at_all() {
     ] {
         let mut policies = good.clone();
         policies.as_array_mut().unwrap().push(bad);
-        let run = ImportRun::default();
+        let run = ImportRun::new(TotpSeeds::AsTheyCame);
         let summary = import(
             &pool,
             &with_policies(policies),
@@ -1296,7 +1296,7 @@ async fn authorization_settings_are_imported_whole_or_not_at_all() {
             .findings
             .iter()
             .any(|f| f.message.contains("authorizationSe")));
-        let run = ImportRun::default();
+        let run = ImportRun::new(TotpSeeds::AsTheyCame);
         let summary = import(&pool, &plan, &administrator_policy(), &run)
             .await
             .unwrap();
@@ -1317,7 +1317,7 @@ async fn authorization_settings_are_imported_whole_or_not_at_all() {
     library.metadata.response_types = Some(vec!["code".into()]);
     library.metadata.redirect_uris = vec!["https://books.example/cb".into()];
     library.authorization = None;
-    let run = ImportRun::default();
+    let run = ImportRun::new(TotpSeeds::AsTheyCame);
     let summary = import(&pool, &plan, &administrator_policy(), &run).await;
     let findings = summary.unwrap().findings;
     let mut refused = findings.iter().filter(|f| f.subject == "client:library");
@@ -1350,9 +1350,14 @@ async fn an_upgraded_realm_gets_the_admin_roles_it_lacks() {
         return;
     };
     let plan = with_policies(serde_json::json!([]));
-    import(&pool, &plan, &administrator_policy(), &ImportRun::default())
-        .await
-        .unwrap();
+    import(
+        &pool,
+        &plan,
+        &administrator_policy(),
+        &ImportRun::new(TotpSeeds::AsTheyCame),
+    )
+    .await
+    .unwrap();
     let roles = "SELECT count(*) FROM hekatekey_keycloak_roles \
                  WHERE name IN ('view-authorization', 'manage-authorization')";
     let held = "SELECT count(*) FROM hekatekey_keycloak_role_composites c \

@@ -1557,7 +1557,7 @@ async fn an_evaluation_has_the_scopes_the_members_role_holds() {
         }
     }
     // Who gets no token has no evaluation either.
-    sqlx::query("UPDATE hekatekey_memberships SET status = 'suspended' WHERE user_id = $1::uuid")
+    sqlx::query("UPDATE hekatekey_memberships SET status = 'pending' WHERE user_id = $1::uuid")
         .bind(&ana)
         .execute(&pool)
         .await
@@ -1594,8 +1594,8 @@ async fn an_evaluation_reads_only_so_many_scopes_of_resources() {
     let evaluate = format!("{server}/policy/evaluate");
     acme.refused(&evaluate, ask.clone(), 400, "Too much to evaluate")
         .await;
-    let one = "DELETE FROM hekatekey_authz_resources WHERE name = '1'";
-    sqlx::query(one).execute(&pool).await.unwrap();
+    let half = "DELETE FROM hekatekey_authz_resources WHERE length(name) = 3";
+    sqlx::query(half).execute(&pool).await.unwrap();
     assert_eq!(acme.evaluate(&server, ask).await.0, "DENY");
     db.cleanup().await;
 }

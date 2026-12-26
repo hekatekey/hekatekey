@@ -17,7 +17,7 @@ use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::authorization_services::evaluate::{local_time, GroupNode, TooMuch};
 use hekatekey_identity::authorization_services::representation::{
     export, mentioned_queries, mentioned_users, policy_json, resource_json, scope_json,
-    server_json, Directory, Draft, Form, NamedClient, NamedRole, Names, Refusal,
+    server_json, typed_query, Directory, Draft, Form, NamedClient, NamedRole, Names, Refusal,
 };
 use hekatekey_identity::authorization_services::{
     uri, Applied, AuthorizationServicesStore, Change, Owner, Policy, PolicyKind, Resource,
