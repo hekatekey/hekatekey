@@ -12,7 +12,9 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
-use hekatekey_identity::broker::{IdentityProvider, ProviderPreset, ProviderSettings};
+use hekatekey_identity::broker::{
+    IdentityProvider, ProviderInput, ProviderPreset, ProviderSettings,
+};
 use hekatekey_identity::rules;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -20,7 +22,7 @@ use serde_json::{json, Value};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{prepare_provider, ProviderInput};
+use super::prepare_provider;
 use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::CurrentUser;
 use crate::{internal_error, ApiError, ErrorResponse, HekatekeyState};

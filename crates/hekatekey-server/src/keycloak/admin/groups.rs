@@ -7,6 +7,7 @@ use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::group::Group;
+use hekatekey_identity::keycloak_representation::group;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -229,15 +230,6 @@ async fn audit(
     record(state, entry).await;
 }
 
-fn group_name(body: &serde_json::Map<String, Value>) -> KcResult<String> {
-    body.get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| KcError::bad_request("Group name is missing"))
-}
-
 async fn sibling_taken(
     state: &HekatekeyState,
     realm: &Realm,
@@ -265,7 +257,7 @@ async fn create_in(
             ));
         }
     }
-    let name = group_name(&body)?;
+    let name = group::name(&body)?;
     if sibling_taken(state, realm, parent, &name, None).await? {
         return Err(KcError::conflict(match parent {
             None => format!("Top level group named '{name}' already exists."),
@@ -347,7 +339,7 @@ pub(super) async fn update(
     let (_, group) = find(&state, &realm, &id).await?;
     let body = object(body)?;
     if body.contains_key("name") {
-        let name = group_name(&body)?;
+        let name = group::name(&body)?;
         if name != group.name {
             // Other systems put people in a group by its name.
             admin.check_grants(

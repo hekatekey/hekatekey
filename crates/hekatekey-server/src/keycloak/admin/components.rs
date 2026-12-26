@@ -31,12 +31,12 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::identity_providers::MASKED_SECRET;
 use super::{created, object, Admin, KcError, KcResult, Realm};
 use crate::auth::login_hardening::ClientContext;
 use crate::ldap::member::{self, Counts, MemberError};
 use crate::ldap::{secret_label, sync};
 use crate::HekatekeyState;
+use hekatekey_identity::keycloak_representation::identity_provider::MASKED_SECRET;
 
 fn store(state: &HekatekeyState) -> KcResult<&dyn DirectoryStore> {
     let store = state.storage.directories.as_deref();

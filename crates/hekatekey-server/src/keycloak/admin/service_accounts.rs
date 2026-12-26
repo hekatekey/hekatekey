@@ -12,6 +12,7 @@
 
 use chrono::Utc;
 use hekatekey_identity::keycloak_admin_roles::{BROKER, REALM_MANAGEMENT};
+use hekatekey_identity::keycloak_representation::user;
 use hekatekey_identity::keycloak_storage::{service_account_username, RoleHolder, ServiceAccount};
 use hekatekey_identity::oauth_client::{
     client_subject_uuid, ClientMetadata, OAuthClient, GRANT_CLIENT_CREDENTIALS,
@@ -21,7 +22,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::clients::ClientIds;
-use super::users::{all_records, normalized_attributes, record};
+use super::users::{all_records, record};
 use super::{db, millis, Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
 
@@ -196,7 +197,7 @@ pub(super) async fn update(
         account.last_name = name(last);
     }
     if let Some(attributes) = body.get("attributes").filter(|v| !v.is_null()) {
-        account.attributes = normalized_attributes(attributes)?;
+        account.attributes = user::attributes(attributes)?;
     }
     state
         .keycloak()

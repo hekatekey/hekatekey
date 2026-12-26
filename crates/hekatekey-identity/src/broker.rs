@@ -209,6 +209,32 @@ impl IdentityProvider {
     }
 }
 
+/// Input to create or update an Identity Provider, shared between the native
+/// HekateKey API and the Keycloak Admin API.
+#[derive(Clone, Debug)]
+pub struct ProviderInput {
+    pub alias: String,
+    pub display_name: Option<String>,
+    pub preset: ProviderPreset,
+    pub issuer_url: Option<String>,
+    pub authorization_endpoint: Option<String>,
+    pub token_endpoint: Option<String>,
+    pub jwks_uri: Option<String>,
+    pub userinfo_endpoint: Option<String>,
+    pub client_id: String,
+    /// `None` = keep existing secret on update (no secret on create);
+    /// `Some("")` = clear secret; `Some(secret)` = envelope-encrypt under KEK.
+    pub client_secret: Option<String>,
+    pub scopes: Option<Vec<String>>,
+    pub enabled: bool,
+    pub jit_provisioning: bool,
+    pub link_by_verified_email: bool,
+    pub settings: ProviderSettings,
+    /// When `true`, fetch `{issuer_url}/.well-known/openid-configuration` to
+    /// populate any omitted endpoints.
+    pub discover: bool,
+}
+
 /// Parameters for creating a new [`IdentityProvider`].
 #[derive(Clone, Debug)]
 pub struct NewIdentityProvider {

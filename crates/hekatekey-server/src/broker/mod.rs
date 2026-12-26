@@ -22,7 +22,7 @@ use hekatekey_identity::broker::microsoft::Tenant;
 use hekatekey_identity::broker::{
     broker_secret_label, discovery_url_for_issuer, microsoft, parse_discovery_document,
     validate_alias, validate_provider_fields, ClientAuthMethod, IdentityProvider,
-    NewIdentityProvider, ProviderConfigValidation, ProviderPreset, ProviderSettings, MAX_ALIAS_LEN,
+    NewIdentityProvider, ProviderConfigValidation, ProviderInput, ProviderPreset, MAX_ALIAS_LEN,
 };
 use hekatekey_identity::saml::models::SamlIdentityProvider;
 use serde_json::Value;
@@ -36,32 +36,6 @@ pub(crate) const BROKER_FETCH_LIMITS: FetchLimits = FetchLimits {
     max_bytes: 256 * 1024,
     timeout: StdDuration::from_secs(10),
 };
-
-/// Input to create or update an Identity Provider, shared between the native
-/// HekateKey API and the Keycloak Admin API.
-#[derive(Clone, Debug)]
-pub(crate) struct ProviderInput {
-    pub alias: String,
-    pub display_name: Option<String>,
-    pub preset: ProviderPreset,
-    pub issuer_url: Option<String>,
-    pub authorization_endpoint: Option<String>,
-    pub token_endpoint: Option<String>,
-    pub jwks_uri: Option<String>,
-    pub userinfo_endpoint: Option<String>,
-    pub client_id: String,
-    /// `None` = keep existing secret on update (no secret on create);
-    /// `Some("")` = clear secret; `Some(secret)` = envelope-encrypt under KEK.
-    pub client_secret: Option<String>,
-    pub scopes: Option<Vec<String>>,
-    pub enabled: bool,
-    pub jit_provisioning: bool,
-    pub link_by_verified_email: bool,
-    pub settings: ProviderSettings,
-    /// When `true`, fetch `{issuer_url}/.well-known/openid-configuration` to
-    /// populate any omitted endpoints.
-    pub discover: bool,
-}
 
 /// The alias `kc_idp_hint` names. An empty one asks for the sign-in page,
 /// whatever the default provider.
