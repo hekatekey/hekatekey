@@ -52,10 +52,11 @@ async fn a_resource_server_gets_a_signed_introspection_response() {
     let app = spawn(&pool, json!({})).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let (rs_id, rs_secret) = resource_server(&app, &user, json!({})).await;
+    let (key_id, key) = create_api_key(&app, &user.api, json!(["reports:read"])).await;
     let (_, _, tokens) = token_request(
         &app,
         &[("grant_type", "client_credentials")],
-        Some((&rs_id, &rs_secret)),
+        Some((&key_id, &secret_of(&key))),
         None,
     )
     .await;
@@ -81,29 +82,58 @@ async fn a_resource_server_gets_a_signed_introspection_response() {
     assert!(claims.get("sub").is_none() && claims.get("exp").is_none());
     let inner = &claims["token_introspection"];
     assert_eq!(inner["active"], true);
-    assert_eq!(inner["client_id"], rs_id);
+    assert_eq!(inner["client_id"], key_id);
     assert_eq!(inner["scope"], "reports:read");
     assert!(
         inner["org_id"].is_string(),
         "service-specific members inside"
     );
 
-    // Another client's token in the same organization is reported inactive.
-    let (key_id, key) = create_api_key(&app, &user.api, json!(["reports:read"])).await;
-    let (_, _, other_tokens) = token_request(
+    // A dynamically registered client cannot introspect another client's token,
+    // only its own (or one naming it in `aud`).
+    let (status, _, iat) = call(
+        user.api
+            .post(app.url(&format!(
+                "/admin/organizations/{}/initial-access-tokens",
+                user.org
+            )))
+            .json(&json!({})),
+    )
+    .await;
+    assert_eq!(status, 201, "{iat}");
+    let (status, _, dynamic) = call(
+        reqwest::Client::new()
+            .post(app.url("/oauth/register"))
+            .bearer_auth(iat["token"].as_str().unwrap())
+            .json(&json!({
+                "client_name": "Dynamic App",
+                "grant_types": ["client_credentials"],
+                "response_types": [],
+                "scope": "reports:read"
+            })),
+    )
+    .await;
+    assert_eq!(status, 201, "{dynamic}");
+    let dyn_id = dynamic["client_id"].as_str().unwrap();
+    let dyn_secret = dynamic["client_secret"].as_str().unwrap();
+    let (_, _, dyn_other) = introspect_jwt(&app, Some((dyn_id, dyn_secret)), access).await;
+    let dyn_other_claims = verify_with_jwks(&app, &dyn_other).await;
+    assert_eq!(
+        dyn_other_claims["token_introspection"],
+        json!({ "active": false })
+    );
+    let (_, _, dyn_tokens) = token_request(
         &app,
         &[("grant_type", "client_credentials")],
-        Some((&key_id, &secret_of(&key))),
+        Some((dyn_id, dyn_secret)),
         None,
     )
     .await;
-    let other_access = other_tokens["access_token"].as_str().unwrap();
-    let (_, _, other_body) = introspect_jwt(&app, Some((&rs_id, &rs_secret)), other_access).await;
-    let other_claims = verify_with_jwks(&app, &other_body).await;
-    assert_eq!(
-        other_claims["token_introspection"],
-        json!({ "active": false })
-    );
+    let dyn_access = dyn_tokens["access_token"].as_str().unwrap();
+    let (_, _, dyn_own) = introspect_jwt(&app, Some((dyn_id, dyn_secret)), dyn_access).await;
+    let dyn_own_claims = verify_with_jwks(&app, &dyn_own).await;
+    assert_eq!(dyn_own_claims["token_introspection"]["active"], true);
+    assert_eq!(dyn_own_claims["token_introspection"]["client_id"], dyn_id);
 
     // An unknown token: active false, and nothing else.
     let (_, _, body) = introspect_jwt(&app, Some((&rs_id, &rs_secret)), "not-a-token").await;
@@ -143,10 +173,11 @@ async fn only_authenticated_callers_get_one_in_their_algorithm() {
     )
     .await;
     let (other_rs, other_secret) = resource_server(&app, &other, json!({})).await;
+    let (key_id, key) = create_api_key(&app, &user.api, json!(["reports:read"])).await;
     let (_, _, tokens) = token_request(
         &app,
         &[("grant_type", "client_credentials")],
-        Some((&rs_id, &rs_secret)),
+        Some((&key_id, &secret_of(&key))),
         None,
     )
     .await;

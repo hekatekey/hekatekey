@@ -495,6 +495,30 @@ async fn introspection_scopes_oauth_clients_and_checks_refresh_standing() {
     let (client_a, secret_a) = register_cc("Client A").await;
     let (client_b, secret_b) = register_cc("Client B").await;
 
+    let (status, _, iat) = call(
+        world
+            .owner
+            .post(app.url(&format!("/admin/organizations/{org}/initial-access-tokens")))
+            .json(&json!({})),
+    )
+    .await;
+    assert_eq!(status, 201, "{iat}");
+    let (status, _, dyn_created) = call(
+        reqwest::Client::new()
+            .post(app.url("/oauth/register"))
+            .bearer_auth(iat["token"].as_str().unwrap())
+            .json(&json!({
+                "client_name": "Dynamic Client",
+                "grant_types": ["client_credentials"],
+                "response_types": [],
+                "scope": "reports:read"
+            })),
+    )
+    .await;
+    assert_eq!(status, 201, "{dyn_created}");
+    let dyn_id = dyn_created["client_id"].as_str().unwrap();
+    let dyn_secret = dyn_created["client_secret"].as_str().unwrap();
+
     let (status, _, tok_a) = token_request(
         app,
         &[("grant_type", "client_credentials")],
@@ -505,18 +529,38 @@ async fn introspection_scopes_oauth_clients_and_checks_refresh_standing() {
     assert_eq!(status, 200, "{tok_a}");
     let access_a = tok_a["access_token"].as_str().unwrap();
 
-    // Client A sees its own token; Client B in the same organization does not.
+    let (status, _, tok_dyn) = token_request(
+        app,
+        &[("grant_type", "client_credentials")],
+        Some((dyn_id, dyn_secret)),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{tok_dyn}");
+    let access_dyn = tok_dyn["access_token"].as_str().unwrap();
+
+    // Admin-provisioned confidential clients in the same organization can
+    // introspect general-audience access tokens; dynamically registered
+    // clients can introspect only their own tokens (or tokens addressed to them).
     assert_eq!(
         introspect(app, &client_a, &secret_a, access_a).await["active"],
         true
     );
     assert_eq!(
-        introspect(app, &client_b, &secret_b, access_a).await,
+        introspect(app, &client_b, &secret_b, access_a).await["active"],
+        true
+    );
+    assert_eq!(
+        introspect(app, dyn_id, dyn_secret, access_dyn).await["active"],
+        true
+    );
+    assert_eq!(
+        introspect(app, dyn_id, dyn_secret, access_a).await,
         json!({ "active": false })
     );
 
-    // Neither an OAuth client nor a resource-bound API key can introspect
-    // another client's or first-party session's refresh token.
+    // Neither an OAuth client (admin or dynamic) nor a resource-bound API key
+    // can introspect another client's or first-party session's refresh token.
     let (member_browser, member_me) =
         add_member(app, &world.owner, "member@example.com", "member").await;
     let member_uid = user_id(&member_me);
@@ -538,6 +582,10 @@ async fn introspection_scopes_oauth_clients_and_checks_refresh_standing() {
 
     assert_eq!(
         introspect(app, &client_a, &secret_a, refresh).await,
+        json!({ "active": false })
+    );
+    assert_eq!(
+        introspect(app, dyn_id, dyn_secret, refresh).await,
         json!({ "active": false })
     );
     assert_eq!(

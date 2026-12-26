@@ -576,8 +576,8 @@ fn check_open_registration_grants(
             existing.is_some_and(|prev| prev.grant_types().iter().any(|g| g == grant));
         if requested && !already_allowed {
             return Err(metadata_error(format!(
-                "open dynamic registration does not allow the `{grant}` grant; \
-                 an initial access token is required"
+                "the `{grant}` grant cannot be added through self-service registration; \
+                 an initial access token at registration or an administrator is required"
             )));
         }
     }
@@ -931,9 +931,7 @@ async fn update(
         .ok_or_else(|| server_error("updating a client", "client without organization"))?;
     let settings = state.org_settings(org_id).await.map_err(Reply::from)?;
     let metadata = prepare_metadata(state, &settings, &body).await?;
-    if settings.clients.registration_policy == RegistrationPolicy::Open {
-        check_open_registration_grants(&metadata, Some(&client.metadata))?;
-    }
+    check_open_registration_grants(&metadata, Some(&client.metadata))?;
     let new_secret =
         reconcile_secret(state, &client, &metadata, settings.clients.secret_ttl).await?;
     let updated = state

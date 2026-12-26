@@ -2,12 +2,13 @@ use super::*;
 
 // ── introspection + revocation ───────────────────────────────────────────
 
-/// Who is calling introspection: the organization, and the API key's
-/// client when it is one (an OAuth client is `None`).
+/// Who is calling introspection: the organization, the API key's client
+/// when it is one, and the OAuth client's source when it is an OAuth client.
 #[derive(Clone, Debug)]
 pub(super) struct Caller {
     org_id: Uuid,
     api_key: Option<Uuid>,
+    oauth_source: Option<hekatekey_identity::oauth_client::ClientSource>,
     /// The caller's client id: the `aud` of a JWT response (RFC 9701 §5).
     client_id: String,
     /// The OAuth client's `introspection_signed_response_alg` (RFC 9701
@@ -61,6 +62,7 @@ pub(super) async fn caller(
         return Ok(Some(Caller {
             org_id,
             api_key: None,
+            oauth_source: Some(client.client.source.clone()),
             client_id: client.client.client_id.clone(),
             // FAPI 2.0 §5.4.1: PS256 or ES256 for a FAPI client.
             signing_alg: if client.profile.is_fapi() {
@@ -79,6 +81,7 @@ pub(super) async fn caller(
         return Ok(Some(Caller {
             org_id: client.org_id,
             api_key: Some(client.client_id),
+            oauth_source: None,
             client_id: client.client_id.to_string(),
             signing_alg: None,
         }));
@@ -89,6 +92,7 @@ pub(super) async fn caller(
         }) => Some(Caller {
             org_id: *org_id,
             api_key: Some(*client_id),
+            oauth_source: None,
             client_id: client_id.to_string(),
             signing_alg: None,
         }),
@@ -207,10 +211,13 @@ pub async fn introspect(
 }
 
 /// Scope introspection to the caller's organization and authority (RFC 7662 §4):
-/// resource servers see only tokens addressed to their resource, OAuth clients
-/// see only tokens issued to themselves or explicitly addressed to them in `aud`,
-/// and an organization API key without a sub-resource sees default-audience
-/// tokens and first-party session refresh tokens.
+/// resource-bound API keys see only tokens addressed to their resource,
+/// admin-provisioned confidential OAuth clients and default organization API
+/// keys see default-audience access tokens of their organization, dynamically
+/// registered and metadata-document OAuth clients see only access tokens issued
+/// to themselves or explicitly addressed to them in `aud`, and refresh tokens
+/// are visible only to the owning client (or a default organization API key for
+/// first-party sessions).
 pub(super) async fn introspect_token(
     auth: &HekatekeyState,
     config: &TokenConfig,
@@ -314,7 +321,9 @@ pub(super) async fn introspect_token(
         claims.aud.contains(resource)
     } else if !general {
         claims.aud.contains(&caller.client_id)
-    } else if caller.api_key.is_some() {
+    } else if caller.api_key.is_some()
+        || caller.oauth_source == Some(hekatekey_identity::oauth_client::ClientSource::Admin)
+    {
         true
     } else {
         claims.client_id == caller.client_id || claims.aud.contains(&caller.client_id)
