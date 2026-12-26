@@ -2490,7 +2490,11 @@ mod tests {
         let about = theirs.id.to_string();
         resources.push(theirs);
         let policy = |i: usize| {
-            let scopes = if i % 2 == 0 { "[\"s9999\"]" } else { "[]" };
+            let scopes = if i.is_multiple_of(2) {
+                "[\"s9999\"]"
+            } else {
+                "[]"
+            };
             json!({ "name": format!("p{i}"), "type": "scope",
                     "config": { "resources": json!([about]).to_string(), "scopes": scopes } })
         };
