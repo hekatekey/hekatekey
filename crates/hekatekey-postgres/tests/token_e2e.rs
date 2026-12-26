@@ -288,3 +288,50 @@ async fn key_rotation_keeps_old_tokens_verifiable_while_retiring_and_not_after()
 
     db.cleanup().await;
 }
+
+/// What a user or a client has live is found without reading every family.
+#[tokio::test]
+async fn live_refresh_families_are_found_by_user_and_by_client() {
+    let Some((pool, db)) = isolated_pool("families").await else {
+        return;
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    // Families of made-up users, one in ten live, for the planner to choose
+    // as it does with real ones.
+    for statement in [
+        "SET session_replication_role = replica",
+        "INSERT INTO hekatekey_refresh_families \
+             (family_id, org_id, user_id, session_id, scopes, absolute_expires_at, client_id, \
+              revoked_at) \
+         SELECT gen_random_uuid(), gen_random_uuid(), \
+                lpad(to_hex(n / 10), 32, '0')::uuid, gen_random_uuid(), '{}', \
+                now() + interval '1 day', 'app-' || (n / 10), \
+                CASE WHEN n % 10 > 0 THEN now() END \
+         FROM generate_series(1, 20000) AS n",
+        "ANALYZE hekatekey_refresh_families",
+    ] {
+        sqlx::query(statement).execute(&mut *conn).await.unwrap();
+    }
+    for (condition, index) in [
+        (
+            "user_id = '00000000-0000-0000-0000-000000000001'",
+            "hekatekey_refresh_families_live_user_idx",
+        ),
+        (
+            "client_id = 'app-1'",
+            "hekatekey_refresh_families_live_client_idx",
+        ),
+    ] {
+        let plan: Vec<String> = sqlx::query_scalar(&format!(
+            "EXPLAIN UPDATE hekatekey_refresh_families SET revoked_at = now() \
+             WHERE {condition} AND revoked_at IS NULL"
+        ))
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+        assert!(plan.iter().any(|line| line.contains(index)), "{plan:?}");
+    }
+    drop(conn);
+    pool.close().await;
+    db.cleanup().await;
+}
