@@ -106,6 +106,22 @@ impl AdminRole {
     }
 }
 
+/// The Keycloak `clientId` of the client whose role [`READ_TOKEN`] lets a
+/// user's applications read the tokens an identity provider issued for them.
+pub const BROKER: &str = "broker";
+
+pub const READ_TOKEN: &str = "read-token";
+
+/// The Hekatekey id of the realm's `broker` client.
+pub fn broker_client_id(org_id: Uuid) -> String {
+    hekatekey_client_id(&org_id.to_string(), BROKER)
+}
+
+/// The Hekatekey ids of the clients every realm has.
+pub fn built_in_client_ids(org_id: Uuid) -> [String; 2] {
+    [realm_management_client_id(org_id), broker_client_id(org_id)]
+}
+
 /// The Hekatekey id of the realm's `realm-management` client.
 pub fn realm_management_client_id(org_id: Uuid) -> String {
     hekatekey_client_id(&org_id.to_string(), REALM_MANAGEMENT)

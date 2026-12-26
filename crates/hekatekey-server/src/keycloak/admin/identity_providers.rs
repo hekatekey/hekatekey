@@ -10,21 +10,22 @@
 //! HekateKey's [`hekatekey_identity::broker::IdentityProviderStore`]. Secrets
 //! are envelope-encrypted under the sealed root key and masked as `"**********"`
 //! on read (preserving the existing encrypted secret when `"**********"` or
-//! absent is sent back on `PUT`, unless the token endpoint or the client id
-//! changes, matching Keycloak's behavior).
+//! absent is sent back on `PUT`, unless the token endpoint, the client id or the
+//! client authentication changes, matching Keycloak's behavior).
 
 use std::collections::BTreeMap;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::broker::{
     IdentityProvider, NewIdentityProvider, ProviderPreset, UpdateIdentityProvider,
 };
 use hekatekey_identity::keycloak_contents::{unmapped, Unmapped};
-use hekatekey_identity::keycloak_representation::string;
+use hekatekey_identity::keycloak_representation::identity_provider::{read, representation};
+use hekatekey_identity::keycloak_representation::{string, switch};
 use hekatekey_identity::saml::keycloak::certificate;
 use hekatekey_identity::saml::xmldsig::cert_pem_to_base64_body;
 use hekatekey_identity::saml::{NewSamlIdentityProvider, SamlIdentityProvider};
@@ -32,196 +33,18 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::{
-    created, db, log_without_effect, typed, without_effect, Admin, KcError, KcResult, Kind,
+    created, db, log_without_effect, object, typed, without_effect, Admin, KcError, KcResult, Kind,
+    Realm,
 };
 use crate::auth::login_hardening::{self, ClientContext};
-use crate::broker::{prepare_provider, PreparedProvider, ProviderInput};
+use crate::broker::prepare_provider;
 use crate::saml::admin as saml;
 use crate::HekatekeyState;
-
-/// What Keycloak shows in place of a stored secret.
-pub(super) const MASKED_SECRET: &str = "**********";
-
-fn keycloak_provider_id(preset: ProviderPreset) -> &'static str {
-    match preset {
-        ProviderPreset::Google => "google",
-        ProviderPreset::Github => "github",
-        ProviderPreset::Microsoft => "microsoft",
-        ProviderPreset::Apple => "apple",
-        ProviderPreset::GenericOidc => "oidc",
-    }
-}
-
-fn representation(p: &IdentityProvider) -> Value {
-    let mut config = Map::new();
-    config.insert("issuer".into(), json!(p.issuer_url));
-    config.insert("authorizationUrl".into(), json!(p.authorization_endpoint));
-    config.insert("tokenUrl".into(), json!(p.token_endpoint));
-    if let Some(jwks) = &p.jwks_uri {
-        config.insert("jwksUrl".into(), json!(jwks));
-        config.insert("useJwksUrl".into(), json!("true"));
-    }
-    if let Some(userinfo) = &p.userinfo_endpoint {
-        config.insert("userInfoUrl".into(), json!(userinfo));
-    }
-    config.insert("clientId".into(), json!(p.client_id));
-    if p.encrypted_client_secret.is_some() {
-        config.insert("clientSecret".into(), json!(MASKED_SECRET));
-    }
-    config.insert("defaultScope".into(), json!(p.scopes.join(" ")));
-    config.insert(
-        "jitProvisioning".into(),
-        json!(if p.jit_provisioning { "true" } else { "false" }),
-    );
-    config.insert(
-        "linkByVerifiedEmail".into(),
-        json!(if p.link_by_verified_email {
-            "true"
-        } else {
-            "false"
-        }),
-    );
-
-    json!({
-        "alias": p.alias,
-        "displayName": p.display_name,
-        "internalId": p.id.to_string(),
-        "providerId": keycloak_provider_id(p.provider_preset),
-        "enabled": p.enabled,
-        "trustEmail": p.link_by_verified_email,
-        "storeToken": false,
-        "addReadTokenRoleOnCreate": false,
-        "authenticateByDefault": false,
-        "linkOnly": !p.jit_provisioning,
-        "firstBrokerLoginFlowAlias": "first broker login",
-        "config": Value::Object(config),
-    })
-}
-
-fn cfg_str(config: &Map<String, Value>, key: &str) -> Option<String> {
-    config
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-fn cfg_bool(config: &Map<String, Value>, key: &str) -> Option<bool> {
-    config.get(key).and_then(|v| match v {
-        Value::Bool(b) => Some(*b),
-        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" => Some(true),
-            "false" | "0" => Some(false),
-            _ => None,
-        },
-        _ => None,
-    })
-}
-
-fn parse_kc_input(
-    body: &Map<String, Value>,
-    alias_override: Option<&str>,
-    existing: Option<&IdentityProvider>,
-) -> KcResult<ProviderInput> {
-    let alias = alias_override
-        .map(str::to_string)
-        .or_else(|| {
-            body.get("alias")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .ok_or_else(|| KcError::bad_request("`alias` is required"))?;
-
-    let provider_id_raw = body
-        .get("providerId")
-        .and_then(Value::as_str)
-        .or_else(|| existing.map(|p| keycloak_provider_id(p.provider_preset)))
-        .unwrap_or("oidc");
-    let preset = ProviderPreset::parse(provider_id_raw).ok_or_else(|| {
-        KcError::bad_request(format!("unsupported providerId {provider_id_raw:?}"))
-    })?;
-
-    let config = body
-        .get("config")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-
-    let display_name = body
-        .get("displayName")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| existing.map(|p| p.display_name.clone()));
-
-    let client_id = cfg_str(&config, "clientId")
-        .or_else(|| existing.map(|p| p.client_id.clone()))
-        .ok_or_else(|| KcError::bad_request("`config.clientId` is required"))?;
-
-    let client_secret = match config.get("clientSecret").and_then(Value::as_str) {
-        None => None,
-        Some(MASKED_SECRET) => None, // Keep existing sealed secret unchanged.
-        Some(other) => Some(other.to_string()),
-    };
-
-    let scopes = cfg_str(&config, "defaultScope")
-        .map(|s| s.split_whitespace().map(str::to_string).collect::<Vec<_>>())
-        .or_else(|| existing.map(|p| p.scopes.clone()));
-
-    let enabled = body
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .or_else(|| existing.map(|p| p.enabled))
-        .unwrap_or(true);
-
-    let link_only = body.get("linkOnly").and_then(Value::as_bool);
-    let jit_provisioning = cfg_bool(&config, "jitProvisioning")
-        .or_else(|| link_only.map(|lo| !lo))
-        .or_else(|| existing.map(|p| p.jit_provisioning))
-        .unwrap_or(true);
-
-    let link_by_verified_email = cfg_bool(&config, "linkByVerifiedEmail")
-        .or_else(|| body.get("trustEmail").and_then(Value::as_bool))
-        .or_else(|| existing.map(|p| p.link_by_verified_email))
-        .unwrap_or(false);
-
-    let discover = cfg_bool(&config, "discover").unwrap_or(false);
-
-    Ok(ProviderInput {
-        alias,
-        display_name,
-        preset,
-        issuer_url: cfg_str(&config, "issuer").or_else(|| existing.map(|p| p.issuer_url.clone())),
-        authorization_endpoint: cfg_str(&config, "authorizationUrl")
-            .or_else(|| existing.map(|p| p.authorization_endpoint.clone())),
-        token_endpoint: cfg_str(&config, "tokenUrl")
-            .or_else(|| existing.map(|p| p.token_endpoint.clone())),
-        jwks_uri: cfg_str(&config, "jwksUrl").or_else(|| existing.and_then(|p| p.jwks_uri.clone())),
-        userinfo_endpoint: cfg_str(&config, "userInfoUrl")
-            .or_else(|| existing.and_then(|p| p.userinfo_endpoint.clone())),
-        client_id,
-        client_secret,
-        scopes,
-        enabled,
-        jit_provisioning,
-        link_by_verified_email,
-        discover,
-    })
-}
 
 /// A provider of either protocol, ready to be created.
 pub(super) enum NewProvider {
     Oidc(Box<NewIdentityProvider>),
     Saml(Box<NewSamlIdentityProvider>),
-}
-
-impl NewProvider {
-    fn alias(&self) -> &str {
-        match self {
-            NewProvider::Oidc(provider) => &provider.alias,
-            NewProvider::Saml(provider) => &provider.alias,
-        }
-    }
 }
 
 /// The provider an IdentityProviderRepresentation describes, for `org_id`,
@@ -231,37 +54,31 @@ pub(super) async fn prepare(
     org_id: Uuid,
     body: &Map<String, Value>,
 ) -> KcResult<NewProvider> {
-    if body.get("providerId").and_then(Value::as_str) == Some(SAML) {
-        let alias = body.get("alias").and_then(Value::as_str);
-        let alias = alias.ok_or_else(|| KcError::bad_request("`alias` is required"))?;
-        let provider = saml::new_provider(state, org_id, alias, saml_input(alias, body)?).await?;
+    if string(body, "providerId") == Some(SAML) {
+        let provider = new_saml(state, org_id, body).await?;
         return Ok(NewProvider::Saml(Box::new(provider)));
     }
-    let input = parse_kc_input(body, None, None)?;
-    let id = Uuid::now_v7();
-    let prepared = prepare_provider(state, org_id, id, input, None).await?;
-    Ok(NewProvider::Oidc(Box::new(NewIdentityProvider {
-        id,
-        org_id,
-        alias: prepared.alias,
-        display_name: prepared.display_name,
-        provider_preset: prepared.preset,
-        issuer_url: prepared.issuer_url,
-        authorization_endpoint: prepared.authorization_endpoint,
-        token_endpoint: prepared.token_endpoint,
-        jwks_uri: prepared.jwks_uri,
-        userinfo_endpoint: prepared.userinfo_endpoint,
-        client_id: prepared.client_id,
-        encrypted_client_secret: prepared.encrypted_client_secret,
-        scopes: prepared.scopes,
-        enabled: prepared.enabled,
-        jit_provisioning: prepared.jit_provisioning,
-        link_by_verified_email: prepared.link_by_verified_email,
-    })))
+    let (input, _) = read(body, None)?;
+    let provider = prepare_provider(state, org_id, Uuid::now_v7(), input, None).await?;
+    Ok(NewProvider::Oidc(Box::new(provider)))
+}
+
+async fn new_saml(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    body: &Map<String, Value>,
+) -> KcResult<NewSamlIdentityProvider> {
+    let alias = string(body, "alias").ok_or_else(|| KcError::bad_request("`alias` is required"))?;
+    Ok(saml::new_provider(state, org_id, alias, saml_input(alias, body)?).await?)
 }
 
 /// Keycloak's `providerId` of a SAML provider.
 const SAML: &str = "saml";
+
+fn cfg_str(config: &Map<String, Value>, key: &str) -> Option<String> {
+    let text = string(config, key).map(str::trim);
+    text.filter(|text| !text.is_empty()).map(str::to_string)
+}
 
 /// A SAML provider as its own API takes it. `trustEmail` does not link
 /// members by email: SAML does not say whether an email was verified.
@@ -269,7 +86,8 @@ fn saml_input(alias: &str, body: &Map<String, Value>) -> KcResult<saml::Provider
     let empty = Map::new();
     let config = body.get("config").and_then(Value::as_object);
     let config = config.unwrap_or(&empty);
-    let follows = cfg_bool(config, "useMetadataDescriptorUrl") == Some(true);
+    let on = |key: &str| config.get(key).and_then(switch) == Some(true);
+    let follows = on("useMetadataDescriptorUrl");
     let metadata_url = cfg_str(config, "metadataDescriptorUrl").filter(|_| follows);
     // What the metadata says takes the place of these.
     let own = |key: &str| cfg_str(config, key).filter(|_| metadata_url.is_none());
@@ -291,7 +109,7 @@ fn saml_input(alias: &str, body: &Map<String, Value>) -> KcResult<saml::Provider
         sso_url: own("singleSignOnServiceUrl"),
         x509_certs_pem: certificates,
         name_id_format: cfg_str(config, "nameIDPolicyFormat"),
-        want_assertions_signed: cfg_bool(config, "wantAssertionsSigned") == Some(true),
+        want_assertions_signed: on("wantAssertionsSigned"),
         enabled: flag("enabled") != Some(false),
         jit_provisioning: flag("linkOnly") != Some(true),
         link_by_email: false,
@@ -344,21 +162,30 @@ async fn saml_provider(
 }
 
 /// An identity provider signs in whoever it vouches for, administrators
-/// included. So a caller with less than the whole realm may not add one, nor
-/// change who answers for an existing one or have it link members by email.
-fn check_trust(admin: &Admin, before: &IdentityProvider, after: &PreparedProvider) -> KcResult<()> {
-    let links = after.link_by_verified_email && !before.link_by_verified_email;
-    let moved = before.provider_preset != after.preset
-        || before.issuer_url != after.issuer_url
-        || before.authorization_endpoint != after.authorization_endpoint
-        || before.token_endpoint != after.token_endpoint
-        || before.jwks_uri != after.jwks_uri
-        || before.userinfo_endpoint != after.userinfo_endpoint
-        || before.client_id != after.client_id;
-    if links || moved {
+/// included, and its tokens are its users'. So a caller with less than the
+/// whole realm may not add one, nor widen what an existing one is trusted
+/// with ([`IdentityProvider::widened_by`]).
+fn check_trust(
+    admin: &Admin,
+    before: &IdentityProvider,
+    after: &UpdateIdentityProvider,
+) -> KcResult<()> {
+    if before.widened_by(after) {
         admin.check_everything()?;
     }
     Ok(())
+}
+
+/// Which credentials are OAuth 1.0a's cannot be told from them.
+fn warn_of_x(before: Option<&IdentityProvider>, after: &IdentityProvider) {
+    let x = ProviderPreset::X;
+    if after.provider_preset == x && before.is_none_or(|p| p.provider_preset != x) {
+        tracing::warn!(
+            alias = after.alias,
+            "keycloak admin: X is OAuth 2.0 here; the consumer key and secret that \
+             Keycloak's twitter uses do not work"
+        );
+    }
 }
 
 /// `GET /admin/realms/{realm}/identity-provider/instances`.
@@ -410,43 +237,21 @@ pub(super) async fn create(
     Json(body): Json<Value>,
 ) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
-    let body = typed(Kind::Provider, body)?;
-    // An identity provider signs in whoever it vouches for.
     admin.check_everything()?;
-    let saml = body.get("providerId").and_then(Value::as_str) == Some(SAML);
-    let Unmapped {
-        unsupported,
-        left_out,
-    } = unmapped(&body);
-    if saml && !unsupported.is_empty() {
-        let message = format!("not supported: {}", unsupported.join("; "));
-        return Err(KcError::not_implemented(message));
+    if body.get("providerId").and_then(Value::as_str) == Some(SAML) {
+        return create_saml(&state, &admin, &realm, body).await;
     }
-    // An OpenID Connect provider is made without them, and says so.
-    let unread: Vec<String> = unsupported.into_iter().chain(left_out).collect();
-    let provider = prepare(&state, realm.org_id, &body).await?;
-    let taken = provider.alias().to_string();
-    if crate::broker::alias_taken(&state, realm.org_id, &taken).await? {
+    let body = object(body)?;
+    let (input, unread) = read(&body, None)?;
+    let id = Uuid::now_v7();
+    let prepared = prepare_provider(&state, realm.org_id, id, input, None).await?;
+    if crate::broker::alias_taken(&state, realm.org_id, &prepared.alias).await? {
         return Err(KcError::conflict(format!(
-            "Identity Provider {taken} already exists."
+            "Identity Provider {} already exists.",
+            prepared.alias
         )));
     }
-    let path = format!(
-        "/admin/realms/{}/identity-provider/instances/{taken}",
-        realm.name
-    );
-    let created_idp = match provider {
-        NewProvider::Oidc(provider) => state.storage.identity_providers.create(*provider).await?,
-        NewProvider::Saml(provider) => {
-            let made = state.saml.store.create_provider(&provider).await?;
-            let event = AuditEventType::SamlProviderCreated;
-            let mut told = saml::audited(&made);
-            told["leftOut"] = json!(unread);
-            admin.audit(&state, realm.org_id, event, None, told).await;
-            log_without_effect("identity provider", &taken, &unread);
-            return Ok(without_effect(created(&state, &path).await, &unread));
-        }
-    };
+    let created_idp = state.storage.identity_providers.create(prepared).await?;
 
     let mut event = client_ctx
         .event(AuditEventType::IdentityProviderCreated)
@@ -462,8 +267,49 @@ pub(super) async fn create(
     }
     login_hardening::record(&state, event).await;
 
-    log_without_effect("identity provider", &taken, &unread);
+    warn_of_x(None, &created_idp);
+    log_without_effect("identity provider", &created_idp.alias, &unread);
+    let path = format!(
+        "/admin/realms/{}/identity-provider/instances/{}",
+        realm.name, created_idp.alias
+    );
     Ok(without_effect(created(&state, &path).await, &unread))
+}
+
+/// A SAML provider from its representation: one with a setting that keeps
+/// people out, and that has no place here, is not made.
+async fn create_saml(
+    state: &HekatekeyState,
+    admin: &Admin,
+    realm: &Realm,
+    body: Value,
+) -> KcResult<Response> {
+    let body = typed(Kind::Provider, body)?;
+    let Unmapped {
+        unsupported,
+        left_out,
+    } = unmapped(&body);
+    if !unsupported.is_empty() {
+        let message = format!("not supported: {}", unsupported.join("; "));
+        return Err(KcError::not_implemented(message));
+    }
+    let provider = new_saml(state, realm.org_id, &body).await?;
+    let taken = &provider.alias;
+    if crate::broker::alias_taken(state, realm.org_id, taken).await? {
+        let message = format!("Identity Provider {taken} already exists.");
+        return Err(KcError::conflict(message));
+    }
+    let made = state.saml.store.create_provider(&provider).await?;
+    let event = AuditEventType::SamlProviderCreated;
+    let mut told = saml::audited(&made);
+    told["leftOut"] = json!(left_out);
+    admin.audit(state, realm.org_id, event, None, told).await;
+    log_without_effect("identity provider", taken, &left_out);
+    let path = format!(
+        "/admin/realms/{}/identity-provider/instances/{taken}",
+        realm.name
+    );
+    Ok(without_effect(created(state, &path).await, &left_out))
 }
 
 /// `GET /admin/realms/{realm}/identity-provider/instances/{alias}`.
@@ -493,7 +339,7 @@ pub(super) async fn update(
     client_ctx: ClientContext,
     Path((realm, alias)): Path<(String, String)>,
     Json(body): Json<Value>,
-) -> KcResult<StatusCode> {
+) -> KcResult<Response> {
     let realm = admin.realm(&state, &realm).await?;
     if saml_provider(&state, realm.org_id, &alias).await?.is_some() {
         return Err(KcError::not_implemented(
@@ -507,35 +353,20 @@ pub(super) async fn update(
         .await
         .map_err(db("loading identity provider"))?
         .ok_or_else(|| KcError::not_found("Identity provider not found"))?;
-    let body = typed(Kind::Provider, body)?;
-    let input = parse_kc_input(&body, Some(&existing.alias), Some(&existing))?;
-    let prepared =
-        prepare_provider(&state, realm.org_id, existing.id, input, Some(&existing)).await?;
-    check_trust(&admin, &existing, &prepared)?;
+    let body = object(body)?;
+    let (input, unread) = read(&body, Some(&existing))?;
+    // Before anything is asked of anybody, and again with the answer.
+    check_trust(&admin, &existing, &input.asked_of(&existing))?;
+    let prepared = prepare_provider(&state, realm.org_id, existing.id, input, Some(&existing));
+    let update = UpdateIdentityProvider::from(prepared.await?);
+    check_trust(&admin, &existing, &update)?;
 
-    let updated = state
-        .storage
-        .identity_providers
-        .update(
-            realm.org_id,
-            &alias,
-            UpdateIdentityProvider {
-                display_name: prepared.display_name,
-                provider_preset: prepared.preset,
-                issuer_url: prepared.issuer_url,
-                authorization_endpoint: prepared.authorization_endpoint,
-                token_endpoint: prepared.token_endpoint,
-                jwks_uri: prepared.jwks_uri,
-                userinfo_endpoint: prepared.userinfo_endpoint,
-                client_id: prepared.client_id,
-                encrypted_client_secret: prepared.encrypted_client_secret,
-                scopes: prepared.scopes,
-                enabled: prepared.enabled,
-                jit_provisioning: prepared.jit_provisioning,
-                link_by_verified_email: prepared.link_by_verified_email,
-            },
-        )
+    let providers = &state.storage.identity_providers;
+    let updated = providers
+        .update(realm.org_id, &existing.alias, update)
         .await?;
+    let links_dropped = updated.links_dropped;
+    let updated = updated.provider;
 
     let mut event = client_ctx
         .event(AuditEventType::IdentityProviderUpdated)
@@ -544,13 +375,19 @@ pub(super) async fn update(
             "providerId": updated.id,
             "alias": updated.alias,
             "enabled": updated.enabled,
+            "linksDropped": links_dropped,
         }));
     if let crate::Principal::User { user_id, .. } = admin.principal {
         event = event.actor_user(user_id);
     }
     login_hardening::record(&state, event).await;
 
-    Ok(StatusCode::NO_CONTENT)
+    warn_of_x(Some(&existing), &updated);
+    log_without_effect("identity provider", &updated.alias, &unread);
+    Ok(without_effect(
+        StatusCode::NO_CONTENT.into_response(),
+        &unread,
+    ))
 }
 
 /// `DELETE /admin/realms/{realm}/identity-provider/instances/{alias}`.

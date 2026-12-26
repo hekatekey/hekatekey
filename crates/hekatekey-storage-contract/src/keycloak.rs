@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use hekatekey_identity::keycloak_admin_roles::{
-    realm_management_client_id, AdminRole, REALM_MANAGEMENT,
+    broker_client_id, realm_management_client_id, AdminRole, BROKER, READ_TOKEN, REALM_MANAGEMENT,
 };
 use hekatekey_identity::keycloak_storage::{
     KeycloakRole, KeycloakStore, RealmMailServer, RoleHolder, ServiceAccount,
@@ -236,6 +236,23 @@ pub async fn a_realm_gets_its_admin_roles_once(stores: &Stores) {
     granted.await.unwrap();
     let held = store.effective_roles(acme, wanted.user_id).await.unwrap();
     assert_eq!(held, ids(acme), "realm-admin contains the others");
+}
+
+/// Each realm has a `broker` client whose role reads stored tokens.
+pub async fn a_realm_gets_its_broker_client_once(stores: &Stores) {
+    let store = keycloak(stores);
+    let (acme, other) = (org(stores, "Acme").await, org(stores, "Other").await);
+    let role_id = store.seed_broker(acme).await.unwrap();
+    assert_eq!(store.seed_broker(acme).await.unwrap(), role_id);
+    assert_ne!(store.seed_broker(other).await.unwrap(), role_id);
+    let client_id = broker_client_id(acme);
+    let named = store.hekatekey_client_id(acme, BROKER).await.unwrap();
+    assert_eq!(named.as_deref(), Some(client_id.as_str()));
+    let client = stores.oauth_clients.get(&client_id).await.unwrap().unwrap();
+    assert!(client.metadata.grant_types().is_empty() && !client.has_secret);
+    let roles = store.roles(acme, Some(&client_id)).await.unwrap();
+    let names: Vec<_> = roles.iter().map(|r| (r.role_id, r.name.as_str())).collect();
+    assert_eq!(names, [(role_id, READ_TOKEN)]);
 }
 
 /// The mail server of a realm is the realm's own, and comes back as it was

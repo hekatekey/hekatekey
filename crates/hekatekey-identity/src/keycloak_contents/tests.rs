@@ -306,8 +306,26 @@ fn a_provider_has_what_its_route_reads_and_the_rest_is_told() {
     let told = contents.left_out.told();
     let up = "identityProviders up";
     let secret = format!("{up}: clientSecret (masked: set it again)");
+    let pkce = format!("{up}: config.pkceEnabled");
     let mode = format!("{up}: config.syncMode");
-    assert_eq!(told, [&secret, &mode, "identityProviders.storeToken"]);
+    assert_eq!(told, [&secret, &pkce, &mode]);
+
+    // What SAML has no place for, and what nobody knows the effect of.
+    let saml = json!({ "alias": "corp", "providerId": "saml", "storeToken": true,
+        "config": { "syncMode": "IMPORT", "validateSignature": "false" } });
+    let contents = read_body(json!({ "identityProviders": [saml] }))
+        .ok()
+        .unwrap();
+    let corp = "identityProviders corp";
+    let signature = format!("{corp}: config.validateSignature");
+    let mode = format!("{corp}: config.syncMode");
+    let told = contents.left_out.told();
+    assert_eq!(told, [&mode, &signature, "identityProviders.storeToken"]);
+    let refused = refused(
+        json!({ "identityProviders": [{ "alias": "up", "providerId": "oidc",
+        "config": { "clientId": "x", "somethingNew": "hidden" } }] }),
+    );
+    assert_eq!(refused.unsupported, [format!("{up}: config.somethingNew")]);
 }
 
 /// As in Keycloak, a mapping makes the role it names.

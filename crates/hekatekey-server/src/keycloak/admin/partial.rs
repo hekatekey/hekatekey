@@ -17,7 +17,7 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, Request, State};
 use axum::Json;
 use hekatekey_identity::audit::AuditEventType as Event;
-use hekatekey_identity::keycloak_admin_roles::realm_management_client_id;
+use hekatekey_identity::keycloak_admin_roles::built_in_client_ids;
 use hekatekey_identity::keycloak_contents::partial::{
     Action, Item, Known, KnownClient, KnownProtocol, KnownUser, Partial, ResourceType,
 };
@@ -381,7 +381,7 @@ impl Holders {
     }
 
     /// A RolesRepresentation, without the roles every realm has: Hekatekey's
-    /// membership roles and those of `realm-management`.
+    /// membership roles and those of the built-in clients.
     async fn roles(&self, state: &HekatekeyState, with_clients: bool) -> KcResult<Value> {
         let store = state.keycloak();
         let all = store.all_roles(self.org_id).await?;
@@ -390,12 +390,12 @@ impl Holders {
         for (parent, child) in store.composite_edges(self.org_id).await? {
             children.entry(parent).or_default().push(child);
         }
-        let built_in = realm_management_client_id(self.org_id);
+        let built_in = built_in_client_ids(self.org_id);
         let mut realm = Vec::new();
         let mut clients: BTreeMap<String, Vec<Value>> = BTreeMap::new();
         for role in &all {
             let client = role.client_id.as_ref();
-            if client == Some(&built_in) || (client.is_some() && !with_clients) {
+            if client.is_some_and(|c| built_in.contains(c)) || (client.is_some() && !with_clients) {
                 continue;
             }
             let mut shown = json!({
