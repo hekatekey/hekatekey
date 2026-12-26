@@ -304,6 +304,41 @@ async fn two_agents(world: &World, may_act_for: &str) -> Agents {
 
 // req: rfc8693-2.1-j, rfc8693-4.1-a, rfc8693-4.1-b, rfc8693-2.1-d
 #[tokio::test]
+async fn an_agents_tokens_last_as_long_as_its_client_says() {
+    let Some(world) = setup("tx_lifetime", json!({})).await else {
+        return;
+    };
+    let app = &world.app;
+    let agents = two_agents(&world, "sponsor").await;
+    let user = user_access_token(&world).await;
+    let policy = hekatekey_identity::storage::StoredClientPolicy {
+        lifetimes: serde_json::from_value(json!({ "accessTokenSeconds": 90 })).unwrap(),
+        ..Default::default()
+    };
+    let store = app.state.storage().oidc.clone();
+    let set = store.set_client_policy(&agents.a_client, &policy, None);
+    set.await.unwrap();
+
+    let (status, delegated) = exchange(
+        app,
+        &[
+            ("subject_token", &user),
+            ("subject_token_type", ACCESS_TOKEN_TYPE),
+            ("resource", MCP),
+        ],
+        Some((&agents.a_client, &agents.a_key)),
+        Some(&agents.a_key),
+    )
+    .await;
+    assert_eq!(status, 200, "{delegated}");
+    assert_eq!(delegated["expires_in"], 90);
+    let (client, key) = (&agents.a_client, &agents.a_key);
+    let (_, _, own) = agent_token(app, ISSUER, client, key, &[("resource", MCP)]).await;
+    assert_eq!(own["expires_in"], 90, "{own}");
+    world.db.cleanup().await;
+}
+
+#[tokio::test]
 async fn delegation_nests_actors_user_to_agent_to_sub_agent() {
     let Some(world) = setup("tx_chain", json!({})).await else {
         return;

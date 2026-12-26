@@ -16,9 +16,10 @@ use hekatekey_identity::client::ScopeSet;
 use hekatekey_identity::device::{DeviceRequest, NewDeviceAuthorization};
 use hekatekey_identity::oauth_client::{ClientMetadata, ClientSource, NewOAuthClient};
 use hekatekey_identity::refresh::{
-    FamilyRevocationReason, NewRefreshFamily, RefreshExchange, RefreshRejection,
+    FamilyRevocationReason, NewRefreshFamily, RefreshExchange, RefreshPolicy, RefreshRejection,
+    RefreshRule,
 };
-use hekatekey_identity::session::SessionLimits;
+use hekatekey_identity::session::{SessionLimits, SessionRule};
 use hekatekey_identity::signing_key::{generate_signing_key, KeyEncryptionKey, SigningKeyState};
 use hekatekey_storage_contract::Stores;
 use support::{drop_table, stores, test_table};
@@ -81,6 +82,13 @@ async fn family(stores: &Stores, account: &Account, token: &str, offline: bool) 
     let idle = Utc::now() + DAY;
     let family = stores.refresh_tokens.create_family(new, token, idle).await;
     family.unwrap().family_id
+}
+
+fn rule() -> RefreshRule {
+    RefreshRule {
+        policy: RefreshPolicy::default(),
+        session: SessionRule::every(SessionLimits::lasting(DAY)),
+    }
 }
 
 async fn revoked(stores: &Stores, family: Uuid) -> bool {
@@ -154,7 +162,7 @@ async fn revoking_many_families_takes_effect_before_each_is_stamped() {
     assert!(revoked(&stores, families[0]).await);
     assert!(!revoked(&stores, families[1]).await, "offline access");
     let tokens = &stores.refresh_tokens;
-    let refused = tokens.exchange("a0", "next", DAY).await.unwrap();
+    let refused = tokens.exchange("a0", "next", &rule()).await.unwrap();
     assert!(matches!(
         refused,
         RefreshExchange::Rejected {
@@ -191,14 +199,15 @@ async fn a_refresh_racing_a_revocation_never_leaves_a_usable_token() {
     for n in 0..20 {
         let (first, next) = (format!("t{n}"), format!("n{n}"));
         let id = family(&stores, &account, &first, false).await;
+        let rule = rule();
         let (exchange, revoke) = tokio::join!(
-            tokens.exchange(&first, &next, DAY),
+            tokens.exchange(&first, &next, &rule),
             tokens.revoke_families_for_session(account.session, FamilyRevocationReason::Revoked)
         );
         exchange.unwrap();
         assert_eq!(revoke.unwrap(), 1);
         assert!(revoked(&stores, id).await);
-        let after = tokens.exchange(&next, "after", DAY).await.unwrap();
+        let after = tokens.exchange(&next, "after", &rule).await.unwrap();
         assert!(!matches!(after, RefreshExchange::Rotated { .. }));
     }
     drop_table(table).await;

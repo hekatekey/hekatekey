@@ -27,6 +27,7 @@
 //!   reported, not enabled.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
@@ -50,7 +51,13 @@ use crate::oauth_client::{
 use crate::org_store::usable_email;
 use crate::password_rules::PasswordRules;
 use crate::role::Role;
-use crate::session_lifetimes::{ClientLifetimes, LifetimeOverrides};
+use crate::saml::keycloak as saml_client;
+use crate::saml::keycloak_key::{active_key, ExportedKey, KEY_PROVIDER};
+use crate::saml::UpdateSamlServiceProvider;
+use crate::session_lifetimes::{
+    ClientLifetimes, LifetimeOverrides, MAX_LIFETIME_SECONDS, WHILE_SIGNED_IN,
+};
+use crate::signing_key::KeyEncryptionKey;
 use crate::slug::{is_valid_slug, SLUG_RULE};
 
 // ── applying a plan ──────────────────────────────────────────────────────
@@ -119,6 +126,9 @@ pub struct ImportRun {
     /// Also write the deployment-wide settings (signup, secure
     /// cookies), which affect every organization.
     pub apply_global_settings: bool,
+    /// What the realm's SAML signing key is sealed with. Without it the key
+    /// is reported and left out.
+    pub kek: Option<Arc<KeyEncryptionKey>>,
 }
 
 /// A random secret for clients whose export masked theirs.
@@ -414,6 +424,14 @@ impl std::fmt::Debug for PlannedClient {
     }
 }
 
+/// A SAML client to create (or update on a re-run).
+#[derive(Clone, Debug)]
+pub struct PlannedSamlClient {
+    /// Keycloak's `clientId`: the Service Provider's entity id.
+    pub keycloak_client_id: String,
+    pub client: UpdateSamlServiceProvider,
+}
+
 /// A realm or client role, kept for the realm-compatibility layer
 /// (`realm_access` / `resource_access` claims).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -502,6 +520,9 @@ pub struct ImportPlan {
     pub roles: Vec<PlannedRole>,
     pub groups: Vec<PlannedGroup>,
     pub clients: Vec<PlannedClient>,
+    pub saml_clients: Vec<PlannedSamlClient>,
+    /// The key the realm signs SAML with, when it has SAML clients.
+    pub saml_key: Option<ExportedKey>,
     pub users: Vec<PlannedUser>,
     pub service_accounts: Vec<PlannedServiceAccount>,
     pub findings: Vec<Finding>,
@@ -630,6 +651,17 @@ pub fn plan_import(
         .iter()
         .filter_map(|client| plan_client(&realm, client, options, generate_secret, &mut report))
         .collect();
+    let saml_clients: Vec<PlannedSamlClient> = export
+        .clients
+        .iter()
+        .filter(|client| client.protocol.as_deref() == Some(saml_client::PROTOCOL))
+        .filter_map(|client| plan_saml_client(client, options, &mut report))
+        .collect();
+    let saml_key = if saml_clients.is_empty() {
+        None
+    } else {
+        plan_saml_key(export, &mut report)
+    };
     for group in &groups {
         report_admin_roles(
             &format!("group:{}", group.path),
@@ -648,6 +680,8 @@ pub fn plan_import(
         roles,
         groups,
         clients,
+        saml_clients,
+        saml_key,
         users,
         service_accounts,
         findings: report.0,
@@ -831,8 +865,16 @@ fn plan_settings(
     let mut org = OrganizationSettingsPatch::default();
     let mut global = GlobalSettingsPatch::default();
 
-    if let Some(seconds) = export.access_token_lifespan.filter(|s| *s > 0) {
-        let clamped = seconds.clamp(60, 3600);
+    // -1 is "as long as the session".
+    if let Some(seconds) = export
+        .access_token_lifespan
+        .filter(|s| *s > 0 || *s == WHILE_SIGNED_IN)
+    {
+        let clamped = if seconds == WHILE_SIGNED_IN {
+            3600
+        } else {
+            seconds.clamp(60, 3600)
+        };
         org.access_token_ttl_seconds = Some(clamped);
         if clamped != seconds {
             report.push(
@@ -1124,8 +1166,8 @@ fn plan_uris(
                     Severity::Changed,
                     subject,
                     format!(
-                        "{field} {uri:?} dropped: wildcards have no OAuth 2.1 equivalent (exact \
-                         matching); register each exact URI"
+                        "{field} {uri:?} dropped: a wildcard has no equivalent (URIs match \
+                         exactly); register each exact URI"
                     ),
                 );
             } else {
@@ -1133,8 +1175,8 @@ fn plan_uris(
                     Severity::Error,
                     subject,
                     format!(
-                        "{field} {uri:?} is a wildcard, which OAuth 2.1 does not allow (exact \
-                         matching). Replace it with exact URIs in Keycloak and export again, or \
+                        "{field} {uri:?} is a wildcard, which Hekatekey does not take (URIs \
+                         match exactly). Replace it with exact URIs in Keycloak and export again, or \
                          pass --drop-wildcard-redirects to import without it"
                     ),
                 );
@@ -1160,37 +1202,131 @@ fn origin_of(uri: &str) -> Option<String> {
 
 /// The client's own lifetimes; an access token's is brought into Hekatekey's
 /// 60 to 3600 seconds, and one the deployment does not reach is capped there.
+/// One that cannot be kept is reported, and the others are.
 fn plan_client_lifetimes(
     client: &ClientExport,
     subject: &str,
     report: &mut Report,
 ) -> ClientLifetimes {
     let attributes: Map<String, Value> = client.attributes.clone().into_iter().collect();
-    let planned = keycloak_realm::client_lifetimes(&attributes).and_then(|mut own| {
-        let asked = own.access_token_seconds;
-        own.access_token_seconds = asked.map(|seconds| seconds.clamp(60, 3600));
-        if own.access_token_seconds != asked {
-            report.push(
-                Severity::Changed,
-                subject,
-                "access.token.lifespan is brought into Hekatekey's 60 to 3600 s",
-            );
-        }
-        let problems = own.problems(chrono::Duration::seconds(3600));
-        if problems.is_empty() {
-            Ok(own)
-        } else {
-            Err(problems.join("; "))
-        }
+    let (mut own, problems) = keycloak_realm::client_lifetimes(&attributes);
+    for problem in problems {
+        let message = format!("not imported: {problem}");
+        report.push(Severity::Changed, subject, message);
+    }
+    let asked = own.access_token_seconds;
+    own.access_token_seconds = asked.map(|seconds| match seconds {
+        WHILE_SIGNED_IN => seconds,
+        seconds => seconds.clamp(60, 3600),
     });
-    planned.unwrap_or_else(|problem| {
+    if own.access_token_seconds != asked {
         report.push(
             Severity::Changed,
             subject,
-            format!("its session lifetimes are not imported: {problem}"),
+            "access.token.lifespan is brought into Hekatekey's 60 to 3600 s",
         );
-        ClientLifetimes::default()
-    })
+    }
+    let sessions = [
+        &mut own.session_idle_seconds,
+        &mut own.session_max_seconds,
+        &mut own.offline_session_idle_seconds,
+        &mut own.offline_session_max_seconds,
+    ];
+    let mut shortened = false;
+    for seconds in sessions.into_iter().flatten() {
+        shortened |= *seconds > MAX_LIFETIME_SECONDS;
+        *seconds = MAX_LIFETIME_SECONDS.min(*seconds);
+    }
+    if shortened {
+        report.push(
+            Severity::Changed,
+            subject,
+            format!("its session lifetimes are at most {MAX_LIFETIME_SECONDS} s"),
+        );
+    }
+    own
+}
+
+fn plan_saml_client(
+    client: &ClientExport,
+    options: &ImportOptions,
+    report: &mut Report,
+) -> Option<PlannedSamlClient> {
+    let subject = format!("client:{}", client.client_id);
+    let errors = |report: &Report| {
+        let errors = report.0.iter().filter(|f| f.severity == Severity::Error);
+        errors.count()
+    };
+    let before = errors(report);
+    let redirect_uris = plan_uris(
+        client,
+        &subject,
+        "redirect URI",
+        &client.redirect_uris,
+        options,
+        report,
+    );
+    if errors(report) > before {
+        return None;
+    }
+    let mut body = client.rest.clone();
+    let known = json!({
+        "clientId": client.client_id,
+        "name": client.name.as_deref().filter(|n| !n.starts_with("${")),
+        "enabled": client.enabled.unwrap_or(true),
+        "rootUrl": client.root_url.as_deref().filter(|u| !u.starts_with("${")),
+        "consentRequired": client.consent_required,
+        "bearerOnly": client.bearer_only,
+        "standardFlowEnabled": client.standard_flow_enabled.unwrap_or(true),
+        "serviceAccountsEnabled": client.service_accounts_enabled,
+        "frontchannelLogout": client.frontchannel_logout,
+        "redirectUris": redirect_uris,
+        "attributes": client.attributes,
+        "protocolMappers": client.protocol_mappers,
+    });
+    if let Value::Object(known) = known {
+        body.extend(known);
+    }
+    // An export of an old release has none: the default mapper applies.
+    if !client.default_client_scopes.is_empty() {
+        body.insert(
+            "defaultClientScopes".to_string(),
+            json!(client.default_client_scopes),
+        );
+    }
+    match saml_client::apply(&body, None) {
+        Ok(wanted) => {
+            for unsupported in wanted.unsupported {
+                report.push(Severity::Changed, subject.clone(), unsupported);
+            }
+            Some(PlannedSamlClient {
+                keycloak_client_id: client.client_id.clone(),
+                client: wanted.client,
+            })
+        }
+        Err(why) => {
+            report.push(Severity::Skipped, subject, why);
+            None
+        }
+    }
+}
+
+fn plan_saml_key(export: &RealmExport, report: &mut Report) -> Option<ExportedKey> {
+    let providers = export.components.get(KEY_PROVIDER);
+    let why = match providers.and_then(|providers| active_key(providers)) {
+        Some(Ok(key)) => return Some(key),
+        Some(Err(why)) => why,
+        None => "the export has no active RS256 key".to_string(),
+    };
+    report.push(
+        Severity::Changed,
+        "realm.keys",
+        format!(
+            "the key the realm signs SAML with is not kept: {why}. Every service provider needs \
+             the certificate of this server's metadata"
+        ),
+    );
+    None
 }
 
 fn plan_client(
@@ -1213,17 +1349,18 @@ fn plan_client(
         );
         return None;
     }
-    if client
-        .protocol
-        .as_deref()
-        .is_some_and(|p| p != "openid-connect")
-    {
-        report.push(
-            Severity::Skipped,
-            subject,
-            "only OpenID Connect clients are imported",
-        );
-        return None;
+    match client.protocol.as_deref() {
+        None | Some("openid-connect") => {}
+        // plan_saml_client
+        Some(saml_client::PROTOCOL) => return None,
+        Some(other) => {
+            report.push(
+                Severity::Skipped,
+                subject,
+                format!("clients of protocol {other:?} are not imported"),
+            );
+            return None;
+        }
     }
     if client.bearer_only {
         report.push(

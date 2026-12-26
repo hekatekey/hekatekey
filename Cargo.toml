@@ -114,7 +114,8 @@ ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "pkcs
 shake = { version = "0.1", default-features = false }
 ml-kem = { version = "0.3", default-features = false, features = ["getrandom", "zeroize"] }
 url = "2"
-# Host patterns of the outbound proxy mappings (linear-time matching).
+# Host patterns of the outbound proxy mappings and the `regexPattern` of a
+# realm's password policy (linear-time matching).
 regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 # SCIM: Unicode normalization for user-name and filter comparisons (RFC 7644 §5, §7.8).
 unicode-normalization = "0.1"

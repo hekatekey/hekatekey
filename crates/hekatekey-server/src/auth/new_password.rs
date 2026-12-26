@@ -94,15 +94,15 @@ async fn not_used_before(
     let now = Utc::now();
     let mut used = Vec::new();
     match state.credentials.get_password_hash(user_id).await {
-        Ok(hash) => used.push((hash, now)),
-        Err(e) if e.is_not_found() => return Ok(()),
+        Ok(hash) => used.push((0, hash, now)),
+        Err(e) if e.is_not_found() => {}
         Err(e) => return Err(failed(e)),
     }
     let previous = state.credentials.previous_passwords(user_id).await;
-    for previous in previous.map_err(failed)? {
-        used.push((previous.password_hash, previous.set_at));
+    for (place, previous) in (1..).zip(previous.map_err(failed)?) {
+        used.push((place, previous.password_hash, previous.set_at));
     }
-    for (place, (hash, set_at)) in used.into_iter().enumerate() {
+    for (place, hash, set_at) in used {
         let violation = rules
             .iter()
             .find_map(|rules| rules.remembers(place, set_at, now));
@@ -115,25 +115,26 @@ async fn not_used_before(
     Ok(())
 }
 
-/// Keep the current password among the previous ones, as many as the
-/// account's organizations look back at. Before it is replaced.
-pub(crate) async fn retire_current(state: &HekatekeyState, user_id: Uuid) -> Result<(), ApiError> {
+/// How many of the account's previous passwords its organizations look back
+/// at.
+pub(crate) async fn keeps(state: &HekatekeyState, user_id: Uuid) -> Result<usize, ApiError> {
     let mut keep = 0;
     for org_id in organizations(state, user_id).await? {
         keep = keep.max(state.org_settings(org_id).await?.password_rules.keeps());
     }
-    let retired = state.credentials.retire_password(user_id, keep).await;
-    retired.map_err(|e| internal_error("keeping the previous password", e))
+    Ok(keep)
 }
 
-/// Replace the password of an account with one that passed [`check`].
+/// Replace the password of an account with one that passed [`check`], and
+/// keep the old one for as long as the rules look back.
 pub(crate) async fn store(
     state: &HekatekeyState,
     user_id: Uuid,
     password_hash: &str,
 ) -> Result<(), ApiError> {
-    retire_current(state, user_id).await?;
-    let stored = state.credentials.set_password_hash(user_id, password_hash);
+    let keep = keeps(state, user_id).await?;
+    let credentials = &state.credentials;
+    let stored = credentials.set_password_hash(user_id, password_hash, keep);
     stored
         .await
         .map_err(|e| internal_error("changing the password", e))

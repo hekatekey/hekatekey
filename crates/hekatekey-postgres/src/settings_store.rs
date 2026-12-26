@@ -79,6 +79,37 @@ impl PgSettingsStore {
         Ok(row)
     }
 
+    /// [`Self::put`], only while the document is still at `version` (`None`:
+    /// while there is none). `None`: it is not, and nothing was written.
+    pub async fn replace(
+        &self,
+        scope: SettingsScope,
+        document: &serde_json::Value,
+        version: Option<i64>,
+        updated_by: Option<Uuid>,
+    ) -> Result<Option<SettingsRow>, Error> {
+        let insert = format!(
+            "INSERT INTO hekatekey_settings (id, org_id, document, updated_by) \
+             VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING RETURNING {COLUMNS}"
+        );
+        let update = format!(
+            "UPDATE hekatekey_settings SET document = $3, version = version + 1, \
+                 updated_at = now(), updated_by = $4 \
+             WHERE id = $1 AND version = $2 RETURNING {COLUMNS}"
+        );
+        let written = match version {
+            None => sqlx::query(&insert).bind(scope.id()).bind(scope.org_id()),
+            Some(version) => sqlx::query(&update).bind(scope.id()).bind(version),
+        };
+        let row = written
+            .bind(document)
+            .bind(updated_by)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| write_error(e, scope))?;
+        row.as_ref().map(row_to_settings).transpose()
+    }
+
     /// Remove an organization's overrides (it then follows the global
     /// settings). `false` when there were none. The global row cannot be
     /// deleted.
@@ -115,13 +146,15 @@ pub(crate) async fn put_in(
     .bind(updated_by)
     .fetch_one(&mut **tx)
     .await
-    .map_err(|e| {
-        if let sqlx::Error::Database(database) = &e {
-            if database.code().as_deref() == Some("23503") {
-                return Error::not_found("Organization", scope.id());
-            }
-        }
-        db_err(e)
-    })?;
+    .map_err(|e| write_error(e, scope))?;
     row_to_settings(&row)
+}
+
+fn write_error(e: sqlx::Error, scope: SettingsScope) -> Error {
+    if let sqlx::Error::Database(database) = &e {
+        if database.code().as_deref() == Some("23503") {
+            return Error::not_found("Organization", scope.id());
+        }
+    }
+    db_err(e)
 }

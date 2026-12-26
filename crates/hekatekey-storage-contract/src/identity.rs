@@ -5,7 +5,7 @@ use hekatekey_identity::credential::{hash_password, Authenticator, PasswordAuthe
 use hekatekey_identity::mfa::generate_current_totp_code;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules;
-use hekatekey_identity::session::{is_session_active, SessionLimits};
+use hekatekey_identity::session::{is_session_active, SessionLimits, SessionRule};
 use uuid::Uuid;
 
 use crate::Stores;
@@ -547,7 +547,7 @@ pub async fn authenticate_with_correct_wrong_and_unknown_credentials(stores: &St
 
     let hash = hash_password("correct horse battery staple").unwrap();
     credential_store
-        .set_password_hash(user.user_id, &hash)
+        .set_password_hash(user.user_id, &hash, 0)
         .await
         .unwrap();
 
@@ -600,7 +600,7 @@ pub async fn authenticate_with_correct_wrong_and_unknown_credentials(stores: &St
             store.get_password_hash(user.user_id).await.unwrap()
         }
     };
-    let set = credential_store.set_password_hash(user.user_id, "first");
+    let set = credential_store.set_password_hash(user.user_id, "first", 0);
     set.await.unwrap();
     assert_eq!(rehash("first", "second").await, "second");
     assert_eq!(rehash("first", "third").await, "second");
@@ -622,12 +622,11 @@ pub async fn previous_passwords_are_kept_newest_first(stores: &Stores) {
 
     // Nothing to keep yet.
     assert_eq!(store.password_set_at(id).await.unwrap(), None);
-    store.retire_password(id, 3).await.unwrap();
+    store.set_password_hash(id, "one", 3).await.unwrap();
     assert!(kept().await.is_empty());
 
-    for hash in ["one", "two", "three", "four"] {
-        store.retire_password(id, 2).await.unwrap();
-        store.set_password_hash(id, hash).await.unwrap();
+    for hash in ["two", "three", "four"] {
+        store.set_password_hash(id, hash, 2).await.unwrap();
     }
     assert_eq!(kept().await, ["three", "two"]);
 
@@ -637,7 +636,19 @@ pub async fn previous_passwords_are_kept_newest_first(stores: &Stores) {
     store.rehash_password(id, "four", "4").await.unwrap();
     assert_eq!(store.password_set_at(id).await.unwrap(), set_at);
 
-    store.retire_password(id, 0).await.unwrap();
+    // Of changes at once, each keeps the one it replaced.
+    let set = |hash| {
+        let store = store.clone();
+        async move { store.set_password_hash(id, hash, 10).await.unwrap() }
+    };
+    tokio::join!(set("five"), set("six"), set("seven"));
+    let mut all = kept().await;
+    assert_eq!(all.len(), 5);
+    all.push(store.get_password_hash(id).await.unwrap());
+    all.sort();
+    assert_eq!(all, ["4", "five", "seven", "six", "three", "two"]);
+
+    store.set_password_hash(id, "eight", 0).await.unwrap();
     assert!(kept().await.is_empty());
 }
 
@@ -648,6 +659,7 @@ pub async fn previous_passwords_are_kept_newest_first(stores: &Stores) {
 pub async fn session_created_then_revoked_is_no_longer_active(stores: &Stores) {
     let org_store = stores.orgs.clone();
     let session_store = stores.sessions.clone();
+    let hour = SessionRule::every(SessionLimits::lasting(Duration::hours(1)));
 
     let org = org_store.create_organization("Acme Inc").await.unwrap();
     let user = org_store
@@ -670,7 +682,7 @@ pub async fn session_created_then_revoked_is_no_longer_active(stores: &Stores) {
         )
         .await
         .unwrap();
-    assert!(is_session_active(&session, Utc::now()));
+    assert!(is_session_active(&session, &hour, Utc::now()));
 
     let active_sessions = session_store
         .list_active_sessions_for_user(user.user_id)
@@ -692,7 +704,7 @@ pub async fn session_created_then_revoked_is_no_longer_active(stores: &Stores) {
     let fetched = session_store.get_session(session.session_id).await.unwrap();
     assert!(fetched.revoked_at.is_some());
     assert!(
-        !is_session_active(&fetched, Utc::now()),
+        !is_session_active(&fetched, &hour, Utc::now()),
         "a revoked session must never be reported active"
     );
 
@@ -747,6 +759,8 @@ pub async fn an_idle_session_ends_and_never_comes_back(stores: &Stores) {
         own.len()
     };
 
+    let long = SessionRule::every(SessionLimits::lasting(Duration::hours(10)));
+
     let live = start(Some(Duration::minutes(30))).await.unwrap();
     assert!(live.remember_me);
     let first = live.idle_expires_at.unwrap();
@@ -766,7 +780,7 @@ pub async fn an_idle_session_ends_and_never_comes_back(stores: &Stores) {
     assert_eq!(listed().await, 1);
 
     let ended = start(Some(Duration::seconds(-1))).await.unwrap();
-    assert!(!is_session_active(&ended, Utc::now()));
+    assert!(!is_session_active(&ended, &long, Utc::now()));
     assert_eq!(listed().await, 1);
     for idle in [Some(Duration::hours(1)), None] {
         sessions
@@ -775,6 +789,7 @@ pub async fn an_idle_session_ends_and_never_comes_back(stores: &Stores) {
             .unwrap();
         assert!(!is_session_active(
             &read(ended.session_id).await,
+            &long,
             Utc::now()
         ));
     }

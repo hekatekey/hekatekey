@@ -25,6 +25,7 @@ use hekatekey_identity::invitation::{
     generate_invitation_token, hash_invitation_token, invitation_state, validate_invitation_role,
     Invitation, InvitationState, DEFAULT_INVITATION_TTL_DAYS,
 };
+use hekatekey_identity::lockout::{Cleared, FailedFactor};
 use hekatekey_identity::oidc::amr_for;
 use hekatekey_identity::org_store::{usable_email, Membership};
 use hekatekey_identity::password_policy::{
@@ -36,6 +37,7 @@ use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::rules;
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
 use hekatekey_identity::session::SessionToken;
+use hekatekey_identity::session_lifetimes::SessionLifetimes;
 use hekatekey_identity::storage::NewAccount;
 use hekatekey_identity::storage::SessionAuthentication;
 use serde::{Deserialize, Serialize};
@@ -574,7 +576,9 @@ pub(crate) struct OidcSession {
 /// Start a session for `user_id` in `org_id` that authenticated at
 /// `auth_time` with `amr` (an organization switch keeps the original
 /// authentication's time and methods). `remember_me`: the user asked for it;
-/// it counts only where the organization offers it.
+/// it counts only where the organization offers it. The session ends as if
+/// it had started at `auth_time`; a sign-in too old for the organization is
+/// refused.
 pub(crate) async fn start_oidc_session(
     auth: &HekatekeyState,
     user_id: Uuid,
@@ -587,6 +591,9 @@ pub(crate) async fn start_oidc_session(
     let settings = auth.org_settings(org_id).await?;
     let lifetimes = &settings.tokens.sessions;
     let remember_me = lifetimes.remembers(remember_me);
+    let limits = lifetimes
+        .session_since(remember_me, auth_time, Utc::now())
+        .ok_or_else(sign_in_again)?;
     // The address comes from `ClientContext`, which only believes a
     // forwarded-for header when the TCP peer is a trusted proxy — see
     // `super::client_ip`.
@@ -597,7 +604,7 @@ pub(crate) async fn start_oidc_session(
             token.session_id(),
             user_id,
             org_id,
-            lifetimes.session(remember_me),
+            limits,
             client.ip_string().as_deref(),
             client.user_agent.as_deref(),
         )
@@ -610,8 +617,30 @@ pub(crate) async fn start_oidc_session(
         .map_err(|e| platform("recording the session's authentication", e))?;
     Ok(OidcSession {
         session_id: session.session_id,
-        cookie: session_cookie(&settings.auth, &token, lifetimes.cookie(remember_me)),
+        cookie: session_cookie(
+            &settings.auth,
+            &token,
+            lifetimes.cookie(remember_me).map(|_| limits.max),
+        ),
     })
+}
+
+fn sign_in_again() -> ApiError {
+    forbidden("you signed in too long ago for that organization: sign in again")
+}
+
+/// 403 unless a sign-in as old as `authentication` can still start a session
+/// under `lifetimes`.
+fn require_recent_sign_in(
+    lifetimes: &SessionLifetimes,
+    authentication: &SessionAuthentication,
+    remember_me: bool,
+) -> Result<(), ApiError> {
+    let remember_me = lifetimes.remembers(remember_me);
+    lifetimes
+        .session_since(remember_me, authentication.auth_time, Utc::now())
+        .map(|_| ())
+        .ok_or_else(sign_in_again)
 }
 
 /// 404 unless organization `org_id` exists.
@@ -864,8 +893,10 @@ pub async fn login(
         return Ok(refused);
     }
     let known = super::sign_in_name::resolve(auth, None, &body.email).await?;
-    let Some(user) = login_hardening::check_password(auth, known, &body.password, &client).await?
-    else {
+    let (name, wanted) = (&body.email, body.organization_id);
+    let checked =
+        login_hardening::check_password(auth, name, known, wanted, &body.password, &client);
+    let Some(user) = checked.await? else {
         auth.metrics.record_auth_failure("login_failed");
         return Err(login_hardening::wrong_credentials());
     };
@@ -884,6 +915,10 @@ pub async fn login(
         .or_else(|| organizations.first())
         .map(|organization| organization.organization_id)
         .ok_or_else(|| forbidden("this account does not belong to any organization"))?;
+    if login_hardening::is_locked_at(auth, user.user_id, chosen, &client).await? {
+        auth.metrics.record_auth_failure("login_failed");
+        return Err(login_hardening::wrong_credentials());
+    }
     if let Some(challenge) =
         super::mfa_routes::begin_mfa_challenge(auth, user.user_id, chosen, &client).await?
     {
@@ -1026,6 +1061,13 @@ pub async fn switch_organization(
         remembered,
     )
     .await?;
+    let next = crate::saml::logout::Replacement {
+        user_id: user.user_id,
+        org_id: body.organization_id,
+        session_id: Some(session.session_id),
+    };
+    let ended = (user.session_id, user.user_id, user.org_id);
+    crate::saml::logout::replaced(auth, ended, next).await;
     if let Err(e) = auth.sessions.revoke_session(user.session_id).await {
         tracing::warn!(error = %e, "could not revoke the previous session");
     } else {
@@ -1057,7 +1099,8 @@ pub async fn switch_organization(
         (status = 400, description = "The new password is invalid or the same as the current one", body = ErrorResponse),
         (status = 401, description = "Not signed in, or wrong current password", body = ErrorResponse),
         (status = 403, description = "Called with an API key, or cross-site", body = ErrorResponse),
-        (status = 429, description = "Too many failed attempts; try again later", body = ErrorResponse),
+        (status = 429, description = "Too many failed attempts, or requests from this address; try again later", body = ErrorResponse),
+        (status = 503, description = "The rate limiter is unavailable; nothing was checked", body = ErrorResponse),
     )
 )]
 pub async fn change_password(
@@ -1065,7 +1108,7 @@ pub async fn change_password(
     user: CurrentUser,
     client: ClientContext,
     Json(body): Json<ChangePasswordRequest>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     // Same-origin is already enforced: `CurrentUser` only exists for a
     // cookie session, and `authenticate` refuses cross-site writes carrying
     // one before this handler runs.
@@ -1075,9 +1118,13 @@ pub async fn change_password(
         .get_user(user.user_id)
         .await
         .map_err(|e| platform("loading the user", e))?;
+    if let Some(refused) = login_hardening::enforce_rate_limit(auth, "password", &client).await {
+        return Ok(refused);
+    }
     // The account lockout, not a separate counter: a wrong current password
     // here is a password guess like any other.
-    if login_hardening::is_account_locked(auth, user.user_id).await? {
+    let _turn = login_hardening::turn(auth, user.user_id).await;
+    if login_hardening::is_account_locked(auth, user.user_id, Some(user.org_id)).await? {
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "too many failed sign-in attempts; try again in a few minutes".to_string(),
@@ -1095,7 +1142,7 @@ pub async fn change_password(
             auth,
             user.user_id,
             Some(user.org_id),
-            hekatekey_identity::lockout::FailedFactor::Password,
+            FailedFactor::Password,
             &client,
         )
         .await;
@@ -1104,7 +1151,7 @@ pub async fn change_password(
             "wrong current password".to_string(),
         ));
     }
-    login_hardening::clear_failures(auth, user.user_id).await;
+    login_hardening::clear_failures(auth, user.user_id, Some(user.org_id), Cleared::Password).await;
 
     let account = Holder::Account(user.user_id);
     new_password::check(auth, account, &body.new_password).await?;
@@ -1177,7 +1224,7 @@ pub async fn change_password(
         "The password was changed",
     )
     .await;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 // ── organizations ────────────────────────────────────────────────────────
@@ -1204,6 +1251,8 @@ pub async fn create_organization(
     let authentication = session_authentication(auth, user.session_id).await?;
     let remembered = remembered(auth, user.session_id).await?;
     let name = validate_name(&body.name, "organization name")?;
+    let lifetimes = &auth.global_settings().await?.tokens.sessions;
+    require_recent_sign_in(lifetimes, &authentication, remembered)?;
     let organization = auth
         .orgs
         .create_organization(&name)
@@ -1232,6 +1281,13 @@ pub async fn create_organization(
         remembered,
     )
     .await?;
+    let next = crate::saml::logout::Replacement {
+        user_id: user.user_id,
+        org_id: organization.org_id,
+        session_id: Some(session.session_id),
+    };
+    let ended = (user.session_id, user.user_id, user.org_id);
+    crate::saml::logout::replaced(auth, ended, next).await;
     if let Err(e) = auth.sessions.revoke_session(user.session_id).await {
         tracing::warn!(error = %e, "could not revoke the previous session");
     } else {
@@ -1529,7 +1585,19 @@ pub async fn leave_organization(
     } else {
         active_organizations(auth, user.user_id).await?
     };
-    let Some(next) = remaining.first() else {
+    // Signed out when nothing is left, or what is left wants a new sign-in.
+    let mut next = None;
+    if let Some(first) = remaining.first() {
+        let lifetimes = &auth
+            .org_settings(first.organization_id)
+            .await?
+            .tokens
+            .sessions;
+        if require_recent_sign_in(lifetimes, &authentication, remembered).is_ok() {
+            next = Some(first);
+        }
+    }
+    let Some(next) = next else {
         let mut response = StatusCode::NO_CONTENT.into_response();
         response.headers_mut().append(
             header::SET_COOKIE,
@@ -1875,6 +1943,12 @@ pub async fn accept_invitation(
         Some(current) => session_authentication(auth, current.session_id).await?,
         None => password_authentication(None),
     };
+    let remember_me = match &signed_in {
+        Some(current) => remembered(auth, current.session_id).await?,
+        None => false,
+    };
+    let lifetimes = &auth.org_settings(invitation.org_id).await?.tokens.sessions;
+    require_recent_sign_in(lifetimes, &authentication, remember_me)?;
     let user_id = match (signed_in, existing) {
         (Some(current), _) => {
             let profile = auth
@@ -1907,9 +1981,11 @@ pub async fn accept_invitation(
             {
                 return Ok(refused);
             }
-            let Some(verified) =
-                login_hardening::check_password(auth, Some(account), password, &client).await?
-            else {
+            let (name, org_id) = (&invitation.email, Some(invitation.org_id));
+            let known = Some(account);
+            let checked =
+                login_hardening::check_password(auth, name, known, org_id, password, &client);
+            let Some(verified) = checked.await? else {
                 return Err(ApiError::new(
                     StatusCode::UNAUTHORIZED,
                     "wrong password".to_string(),
@@ -1929,7 +2005,7 @@ pub async fn accept_invitation(
                 email_proved(auth, account_id).await;
                 return Ok(challenge);
             }
-            login_hardening::clear_failures(auth, account_id).await;
+            login_hardening::clear_failures(auth, account_id, org_id, Cleared::Password).await;
             account_id
         }
         (None, None) => {
@@ -1962,6 +2038,13 @@ pub async fn accept_invitation(
     };
 
     if let Some(current) = signed_in {
+        let next = crate::saml::logout::Replacement {
+            user_id,
+            org_id: invitation.org_id,
+            session_id: None,
+        };
+        let ended = (current.session_id, current.user_id, current.org_id);
+        crate::saml::logout::replaced(auth, ended, next).await;
         if let Err(e) = auth.sessions.revoke_session(current.session_id).await {
             tracing::warn!(error = %e, "could not revoke the previous session");
         } else {
@@ -1983,7 +2066,7 @@ pub async fn accept_invitation(
         invitation.org_id,
         &client,
         &authentication,
-        false,
+        remember_me,
     )
     .await?;
     crate::ssf::events::session_established(

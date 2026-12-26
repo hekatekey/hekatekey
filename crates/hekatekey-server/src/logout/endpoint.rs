@@ -73,6 +73,7 @@ use crate::auth::token_routes::{token_config, TokenConfig};
 use crate::auth::{clear_session_cookie, cookie_value, HekatekeyState};
 use crate::oauth::interaction::{self, random_token, sha256_hex, BrowserSession, BROWSER_COOKIE};
 use crate::oauth::params::Params;
+use crate::saml::logout::{self as saml_logout, Stop};
 use crate::ui::i18n::Locale;
 use crate::ui::render;
 use crate::ui::templates::Page;
@@ -116,7 +117,7 @@ impl LogoutRequest {
     }
 
     /// Where the browser goes after signing out, with `state` (§2, §3).
-    fn redirect_target(&self) -> Option<String> {
+    pub(crate) fn redirect_target(&self) -> Option<String> {
         let uri = self.redirect_uri.as_deref()?;
         let mut params = Vec::new();
         if let Some(state) = &self.state {
@@ -397,7 +398,7 @@ async fn present(
         // The POSTed request is used up either way.
         let _ = state.logout.store.complete_request(id, Utc::now()).await;
     }
-    let browser = match interaction::browser_session(state, headers).await {
+    let browser = match interaction::browser_session_to_end(state, headers).await {
         Ok(browser) => browser,
         Err(e) => return e.into_response(),
     };
@@ -417,6 +418,10 @@ async fn present(
             settings.logout.revoke_offline_tokens,
         )
         .await;
+        let ended = match ended {
+            Ok(ended) => ended,
+            Err(e) => return e.into_response(),
+        };
         return finish(
             state,
             config,
@@ -571,7 +576,7 @@ pub async fn logout_confirm(
     }
     let locale = render::locale_for(&headers, &request.ui_locales, None);
     let client = client_of(&state, &request).await;
-    let browser = match interaction::browser_session(&state, &headers).await {
+    let browser = match interaction::browser_session_to_end(&state, &headers).await {
         Ok(browser) => browser,
         Err(e) => return e.into_response(),
     };
@@ -596,16 +601,18 @@ pub async fn logout_confirm(
         Err(e) => return e.into_response(),
     };
     let ended = match &browser {
-        Some(session) => Some(
-            end_session(
-                &state,
-                &client_ctx,
-                session,
-                request.client_id.as_deref(),
-                settings.logout.revoke_offline_tokens,
-            )
-            .await,
-        ),
+        Some(session) => match end_session(
+            &state,
+            &client_ctx,
+            session,
+            request.client_id.as_deref(),
+            settings.logout.revoke_offline_tokens,
+        )
+        .await
+        {
+            Ok(ended) => Some(ended),
+            Err(e) => return e.into_response(),
+        },
         None => None,
     };
     finish(&state, &config, &request, client.as_ref(), ended, locale).await
@@ -617,17 +624,19 @@ pub(crate) struct EndedSession {
     pub org_id: Uuid,
     /// The RPs that signed in through it.
     pub clients: Vec<String>,
+    /// The SAML Service Providers the browser is to be taken to.
+    pub saml: Vec<Stop>,
 }
 
-/// End `session` (see the module doc comment). Failures after the session
-/// row is revoked are logged, never returned: the user is signed out.
+/// End `session` (see the module doc comment). Fails when it stays open;
+/// failures after that are logged, never returned: the user is signed out.
 pub(crate) async fn end_session(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
     session: &BrowserSession,
     initiating_client: Option<&str>,
     revoke_offline: bool,
-) -> EndedSession {
+) -> Result<EndedSession, crate::ApiError> {
     let clients = state
         .logout
         .store
@@ -637,8 +646,18 @@ pub(crate) async fn end_session(
             tracing::error!(error = %e, "listing the session's clients");
             Vec::new()
         });
-    if let Err(e) = state.sessions.revoke_session(session.session_id).await {
-        tracing::error!(error = %e, "ending the session at the end-session endpoint");
+    // Before the session ends, and the worker sees that it did.
+    let saml = saml_logout::stops_of(state, session.session_id, session.org_id)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "listing the session's SAML Service Providers");
+            Vec::new()
+        });
+    match state.sessions.revoke_session(session.session_id).await {
+        Err(e) if !e.is_not_found() => {
+            return Err(crate::internal_error("ending a session", e));
+        }
+        _ => {}
     }
     // Back-Channel Logout §2.7: the session's refresh tokens die with it
     // (they are bound to it; this makes it explicit), offline ones only by
@@ -684,16 +703,57 @@ pub(crate) async fn end_session(
     )
     .await;
     super::wake(state);
-    EndedSession {
+    Ok(EndedSession {
         session_id: session.session_id,
         org_id: session.org_id,
         clients,
+        saml,
+    })
+}
+
+/// `Set-Cookie`s that end the session in the browser.
+pub(crate) fn cleared_cookies(auth: &crate::auth::AuthConfig) -> Vec<HeaderValue> {
+    vec![
+        clear_session_cookie(auth),
+        super::session::clear_browser_state_cookie(auth),
+        crate::keycloak::login_status::clear_session_cookie(auth),
+    ]
+}
+
+/// The front-channel logout URLs of the RPs of `ended`.
+pub(crate) async fn frontchannel_urls(
+    state: &HekatekeyState,
+    config: &TokenConfig,
+    ended: &EndedSession,
+) -> Vec<String> {
+    let sid = session_ref(ended.session_id).to_string();
+    let mut urls = Vec::new();
+    for client_id in &ended.clients {
+        let Ok(rp) = crate::clients::lookup_client_even_disabled(state, client_id).await else {
+            continue;
+        };
+        if let Some(uri) = &rp.metadata.frontchannel_logout_uri {
+            urls.push(frontchannel_logout_url(uri, &config.issuer, &sid));
+        }
     }
+    urls
+}
+
+/// What the browser gets once every SAML Service Provider was told.
+pub(crate) async fn signed_out(
+    state: &HekatekeyState,
+    request: &LogoutRequest,
+    org_id: Uuid,
+) -> Result<Response, crate::ApiError> {
+    let client = client_of(state, request).await;
+    let locale = render::locale_for(&HeaderMap::new(), &request.ui_locales, None);
+    Ok(last_page(state, request, client.as_ref(), Some(org_id), locale).await)
 }
 
 /// After signing out (or with nothing to sign out of): the front-channel
 /// page when RPs of the ended session registered a front-channel logout
-/// URI, else the redirect to the RP, else the signed-out page.
+/// URI, then its SAML Service Providers, else the redirect to the RP, else
+/// the signed-out page.
 async fn finish(
     state: &HekatekeyState,
     config: &TokenConfig,
@@ -702,66 +762,85 @@ async fn finish(
     ended: Option<EndedSession>,
     locale: Locale,
 ) -> Response {
-    let secure = state
+    let Some(mut ended) = ended else {
+        return last_page(
+            state,
+            request,
+            client,
+            client.and_then(|c| c.org_id),
+            locale,
+        )
+        .await;
+    };
+    let auth = state
         .global_settings()
         .await
         .map(|s| s.auth.clone())
         .unwrap_or_default();
-    let cookies: Vec<HeaderValue> = if ended.is_some() {
-        vec![
-            clear_session_cookie(&secure),
-            super::session::clear_browser_state_cookie(&secure),
-            crate::keycloak::login_status::clear_session_cookie(&secure),
-        ]
-    } else {
-        Vec::new()
-    };
-    let org = ended
-        .as_ref()
-        .map(|e| e.org_id)
-        .or_else(|| client.and_then(|c| c.org_id));
-    let mut frames: Vec<String> = Vec::new();
-    if let Some(ended) = &ended {
-        let sid = session_ref(ended.session_id).to_string();
-        for client_id in &ended.clients {
-            let Ok(rp) = crate::clients::lookup_client_even_disabled(state, client_id).await else {
-                continue;
-            };
-            if let Some(uri) = &rp.metadata.frontchannel_logout_uri {
-                frames.push(frontchannel_logout_url(uri, &config.issuer, &sid));
-            }
-        }
-    }
-    let target = request.redirect_target();
-    let problem = problem_text(state, org, locale, request.problem.as_deref()).await;
-    let client_json = client.map(|c| crate::oauth::pages::client_context(c, locale));
+    let org = Some(ended.org_id);
+    let frames = frontchannel_urls(state, config, &ended).await;
+    let stops = std::mem::take(&mut ended.saml);
     let response = if !frames.is_empty() {
-        let origins: Vec<String> = frames.iter().filter_map(|f| origin_of(f)).collect();
-        render::render_frontchannel_page(
-            state,
-            org,
-            locale,
-            json!({
-                "cancelled": false,
-                "problem": problem,
-                "client": client_json,
-                "frontchannel": { "frames": frames, "continue": target },
-            }),
-            &origins,
-        )
-        .await
-    } else if let Some(target) = target {
-        crate::oauth::see_other(&target)
+        let next = if stops.is_empty() {
+            Ok(request.redirect_target())
+        } else {
+            saml_logout::later(state, ended.org_id, stops, request.clone())
+                .await
+                .map(Some)
+        };
+        match next {
+            Ok(next) => {
+                let origins: Vec<String> = frames.iter().filter_map(|f| origin_of(f)).collect();
+                let problem = problem_text(state, org, locale, request.problem.as_deref()).await;
+                render::render_frontchannel_page(
+                    state,
+                    org,
+                    locale,
+                    json!({
+                        "cancelled": false,
+                        "problem": problem,
+                        "client": client.map(|c| crate::oauth::pages::client_context(c, locale)),
+                        "frontchannel": { "frames": frames, "continue": next },
+                    }),
+                    &origins,
+                )
+                .await
+            }
+            Err(e) => e.into_response(),
+        }
+    } else if !stops.is_empty() {
+        saml_logout::start(state, ended.org_id, stops, request.clone())
+            .await
+            .unwrap_or_else(IntoResponse::into_response)
     } else {
-        render::render_page(
-            state,
-            org,
-            locale,
-            Page::LoggedOut,
-            json!({ "cancelled": false, "problem": problem, "client": client_json }),
-            StatusCode::OK,
-        )
-        .await
+        last_page(state, request, client, org, locale).await
     };
-    interaction::with_cookies(response, cookies)
+    interaction::with_cookies(response, cleared_cookies(&auth))
+}
+
+/// The redirect to the RP, else the signed-out page.
+async fn last_page(
+    state: &HekatekeyState,
+    request: &LogoutRequest,
+    client: Option<&OAuthClient>,
+    org: Option<Uuid>,
+    locale: Locale,
+) -> Response {
+    if let Some(target) = request.redirect_target() {
+        return crate::oauth::see_other(&target);
+    }
+    let problem = problem_text(state, org, locale, request.problem.as_deref()).await;
+    render::render_page(
+        state,
+        org,
+        locale,
+        Page::LoggedOut,
+        json!({
+            "cancelled": false,
+            "problem": problem,
+            "client": client.map(|c| crate::oauth::pages::client_context(c, locale)),
+        }),
+        StatusCode::OK,
+    )
+    .await
 }

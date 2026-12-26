@@ -26,9 +26,9 @@
 //! - **Unlocking.** Automatic once `locked_until` passes; the counter reads
 //!   as zero from then on (see [`effective_failed_attempts`]) so the owner
 //!   gets a full fresh allowance, not one attempt before re-locking. A
-//!   successful sign-in (both factors, when the account has MFA) clears the
-//!   state outright via [`LockoutStore::clear`], which is also the
-//!   operation an administrator's "unlock this account" calls.
+//!   successful sign-in (both factors, when the account has MFA) clears it
+//!   via [`LockoutStore::clear`], which is also the operation an
+//!   administrator's "unlock this account" calls.
 //!
 //! # Account existence must not leak through this
 //!
@@ -137,7 +137,7 @@ pub struct LockoutState {
     pub locked_until: Option<DateTime<Utc>>,
     /// Temporary locks since the counter was last cleared.
     pub temporary_lockouts: u32,
-    /// Wrong second factors since then.
+    /// Wrong second factors since a right one.
     pub second_factor_failures: u32,
     /// Locked until an administrator unlocks it.
     pub permanent: bool,
@@ -221,10 +221,28 @@ pub fn register_failure(
             last_failed_at: Some(now),
             locked_until: newly_locked.then(|| now + policy.lockout_duration),
             temporary_lockouts: u32::from(newly_locked),
-            second_factor_failures: 0,
+            second_factor_failures: count_second_factor(state, factor),
             permanent: false,
         },
         newly_locked,
+    }
+}
+
+fn count_second_factor(state: &LockoutState, factor: FailedFactor) -> u32 {
+    let one = u32::from(factor == FailedFactor::Second);
+    state.second_factor_failures.saturating_add(one)
+}
+
+impl LockoutState {
+    /// The state after [`Cleared::Password`].
+    pub fn without_password_failures(&self) -> LockoutState {
+        if self.permanent {
+            return *self;
+        }
+        LockoutState {
+            second_factor_failures: self.second_factor_failures,
+            ..LockoutState::default()
+        }
     }
 }
 
@@ -243,12 +261,13 @@ impl LockoutGrowth {
         factor: FailedFactor,
         now: DateTime<Utc>,
     ) -> FailureOutcome {
-        // A count that started again takes the locks and second factors
-        // counted with it.
-        let (mut lockouts, mut second_factor_failures) = match failures {
-            1 => (0, 0),
-            _ => (state.temporary_lockouts, state.second_factor_failures),
+        // A count that started again takes the locks counted with it, not the
+        // wrong second factors: only a right one does.
+        let mut lockouts = match failures {
+            1 => 0,
+            _ => state.temporary_lockouts,
         };
+        let second_factor_failures = count_second_factor(state, factor);
         let limit = policy.max_failed_attempts.max(1);
         let steps = match self.strategy {
             _ if self.only_permanent() => 0,
@@ -279,9 +298,6 @@ impl LockoutGrowth {
                 locked_until = Some(now + wait);
             }
         }
-        if factor == FailedFactor::Second {
-            second_factor_failures += 1;
-        }
         let permanent = (self.second_factor_failures > 0
             && second_factor_failures > self.second_factor_failures)
             || (self.permanent
@@ -301,32 +317,70 @@ impl LockoutGrowth {
     }
 }
 
-/// Storage for [`LockoutState`], one per user. User-global, never
-/// org-scoped — the same as the password it protects
-/// ([`crate::credential::CredentialStore`]).
+/// Whose failed attempts a [`LockoutState`] counts: an account's, in the
+/// whole deployment or at one organization that has a policy of its own.
+/// The counts are apart, so that no organization locks an account's sign-in
+/// anywhere but at itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LockoutKey {
+    pub user_id: Uuid,
+    /// `None`: the deployment's count.
+    pub org_id: Option<Uuid>,
+}
+
+impl LockoutKey {
+    pub fn deployment(user_id: Uuid) -> Self {
+        LockoutKey {
+            user_id,
+            org_id: None,
+        }
+    }
+
+    pub fn organization(user_id: Uuid, org_id: Uuid) -> Self {
+        LockoutKey {
+            user_id,
+            org_id: Some(org_id),
+        }
+    }
+}
+
+/// How much [`LockoutStore::clear`] forgets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cleared {
+    /// Failures and temporary locks, after a sign-in without a second factor
+    /// or a password reset. Wrong second factors stay counted, and a
+    /// permanent lock stays.
+    Password,
+    /// Everything, after a completed second factor or by an administrator.
+    Everything,
+}
+
+/// Storage for [`LockoutState`], one per [`LockoutKey`].
 #[async_trait]
 pub trait LockoutStore: Send + Sync {
-    /// The stored state for `user_id`, or [`LockoutState::default`] when
+    /// The stored state for `key`, or [`LockoutState::default`] when
     /// there is none. Must not error for an unknown user: a login handler
     /// calls this before it knows whether the email matched anyone, and
     /// an error there would be an existence oracle.
-    async fn get_lockout_state(&self, user_id: Uuid) -> Result<LockoutState, Error>;
+    async fn get_lockout_state(&self, key: LockoutKey) -> Result<LockoutState, Error>;
 
-    /// Apply [`register_failure`] to `user_id`'s stored state at `now`
+    /// Apply [`register_failure`] to the state stored for `key` at `now`
     /// and persist the result, atomically with respect to other calls for
-    /// the same user: N concurrent failures must leave the count N higher,
+    /// the same key: N concurrent failures must leave the count N higher,
     /// never fewer.
     async fn record_failed_attempt(
         &self,
-        user_id: Uuid,
+        key: LockoutKey,
         policy: &LockoutPolicy,
         factor: FailedFactor,
         now: DateTime<Utc>,
     ) -> Result<FailureOutcome, Error>;
 
-    /// Forget every failure and any lock — after a successful sign-in, or
-    /// an administrator unlocking the account. Idempotent.
-    async fn clear(&self, user_id: Uuid) -> Result<(), Error>;
+    /// Forget the failures counted for `key`. Idempotent.
+    async fn clear(&self, key: LockoutKey, what: Cleared) -> Result<(), Error>;
+
+    /// [`Cleared::Password`] for every count of the account.
+    async fn clear_password_failures(&self, user_id: Uuid) -> Result<(), Error>;
 }
 
 #[cfg(test)]

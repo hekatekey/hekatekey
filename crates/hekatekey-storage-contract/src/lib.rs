@@ -33,6 +33,7 @@ use hekatekey_identity::storage::{
 
 pub mod administration;
 pub mod clients;
+pub mod configuration;
 pub mod grants;
 pub mod identity;
 pub mod keycloak;
@@ -150,6 +151,7 @@ macro_rules! identity_contract {
             administration::session_administration_never_crosses_the_organization_boundary,
             login_hardening::lockout_counts_locks_and_clears,
             login_hardening::a_permanent_lock_ends_only_when_cleared,
+            login_hardening::an_organizations_count_is_apart_from_the_deployments,
             login_hardening::concurrent_failures_are_all_counted,
             login_hardening::rate_limit_counts_exactly_under_concurrency,
             login_hardening::mfa_challenges_are_single_use_expire_and_burn_after_too_many_wrong_codes,
@@ -187,6 +189,7 @@ macro_rules! identity_contract {
             tokens::replaying_an_old_refresh_token_revokes_the_whole_family,
             tokens::concurrent_exchanges_rotate_once_and_burn_the_family,
             tokens::renewing_keeps_the_refresh_token,
+            tokens::a_limit_shortened_since_ends_what_was_issued_before,
             tokens::rotation_is_audited_with_the_rotation,
             tokens::ending_a_session_ends_its_families,
             tokens::a_clients_families_are_revoked_together,
@@ -207,6 +210,7 @@ macro_rules! identity_contract {
 pub struct MemberNameStores {
     pub orgs: Arc<dyn OrganizationStore>,
     pub scim: Arc<dyn ScimStore>,
+    pub credentials: Arc<dyn CredentialStore>,
 }
 
 /// [`identity_contract!`] for the user names of members; `$open` returns
@@ -220,6 +224,7 @@ macro_rules! member_name_contract {
             member_names::a_name_and_an_email_never_name_two_members,
             member_names::a_user_without_an_email_goes_with_the_membership,
             member_names::an_account_shared_with_another_organization_keeps_its_email,
+            member_names::a_password_only_its_organization_may_set_is_replaced_with_its_history,
         }
     };
 }
@@ -239,13 +244,31 @@ macro_rules! keycloak_contract {
 }
 
 /// The same for SAML, which a backend may not have yet: `$open` returns
-/// `Option<(Arc<dyn SamlStorage>, Guard)>`.
+/// `Option<(SamlStores, Guard)>`.
 #[macro_export]
 macro_rules! saml_contract {
     ($open:path) => {
         $crate::contract_tests! { $open;
             saml::a_saml_key_is_rolled_over_one_step_at_a_time,
             saml::instances_agree_on_one_saml_key,
+            saml::a_service_provider_keeps_its_settings,
+            saml::an_ended_session_leaves_its_service_providers_to_be_told,
+            saml::a_replaced_session_is_no_logout,
+            saml::a_client_name_is_one_clients,
+            saml::a_persistent_name_id_is_given_once,
+            saml::a_realm_may_have_its_own_saml_key,
+        }
+    };
+}
+
+/// [`identity_contract!`] for settings and client policies; `$open` returns
+/// [`ConfigurationStores`](configuration::ConfigurationStores).
+#[macro_export]
+macro_rules! configuration_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            configuration::a_client_policy_keeps_the_clients_lifetimes,
+            configuration::settings_are_replaced_only_at_the_version_that_was_read,
         }
     };
 }

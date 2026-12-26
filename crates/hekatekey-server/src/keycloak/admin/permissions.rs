@@ -128,7 +128,13 @@ pub(super) fn need(method: &Method, path: &str) -> Option<Need> {
         ),
         "/clients/{id}/client-secret" => Need::Each(&[&[ManageClients]]),
         "/clients/{id}/roles/{name}/users" => Need::Each(&[READ_CLIENTS, SEARCH_USERS]),
+        // These answer with a private key.
+        "/clients/{id}/certificates/{attr}/generate"
+        | "/clients/{id}/certificates/{attr}/generate-and-download"
+        | "/clients/{id}/certificates/{attr}/download" => Need::Full,
         "/clients/{id}"
+        | "/clients/{id}/certificates/{attr}"
+        | "/clients/{id}/certificates/{attr}/upload-certificate"
         | "/clients/{id}/service-account-user"
         | "/clients/{id}/roles"
         | "/clients/{id}/roles/{name}"

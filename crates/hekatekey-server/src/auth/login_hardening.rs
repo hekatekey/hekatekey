@@ -20,23 +20,25 @@
 //! ([`LoginHardeningConfig::trusted_proxies`], empty by default).
 //!
 //! **Configuration** is a plain [`LoginHardeningConfig`], built from the
-//! settings documents in the database (see [`crate::settings`]); lockout,
-//! rate limit and trusted proxies are deployment-wide, the MFA challenge
-//! lifetime may be overridden per organization.
+//! settings documents in the database (see [`crate::settings`]); rate limit
+//! and trusted proxies are deployment-wide, the MFA challenge lifetime may be
+//! overridden per organization, and an organization may have a lockout of its
+//! own, which counts apart (see [`counts`]).
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, FromRequestParts};
 use axum::http::request::Parts;
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration, Utc};
 use hekatekey_identity::audit::{AuditEventType, AuditStore, NewAuditEvent};
 use hekatekey_identity::lockout::{
-    is_locked, FailedFactor, LockoutPolicy, LockoutState, LockoutStore,
+    is_locked, Cleared, FailedFactor, LockoutKey, LockoutPolicy, LockoutStore,
 };
 use hekatekey_identity::mfa::MfaStore;
 use hekatekey_identity::mfa_challenge::DEFAULT_MFA_CHALLENGE_TTL_SECS;
@@ -44,6 +46,7 @@ use hekatekey_identity::org_store::User;
 use hekatekey_identity::rate_limit::{check_rate_limit, RateLimitPolicy, RateLimitStore};
 use hekatekey_identity::storage::{MfaChallengeStorage, Storage};
 use hekatekey_identity::webauthn::WebAuthnStore;
+use tokio::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
 use super::client_ip::{client_ip, TrustedProxies};
@@ -53,6 +56,10 @@ use crate::{internal_error, ApiError, ErrorResponse};
 /// Every this many rate-limit hits, expired counters and challenges are
 /// swept in the background. Correctness never depends on it.
 const PURGE_EVERY_N_HITS: u64 = 500;
+
+/// How many accounts have their credentials checked at the same time, at
+/// most; two that share a turn only wait for each other.
+const TURNS: usize = 4096;
 
 /// The one message every failed sign-in gets, whatever the reason.
 pub(crate) const WRONG_CREDENTIALS: &str = "wrong email or password";
@@ -100,6 +107,8 @@ pub struct LoginHardening {
     pub(crate) challenges: Arc<dyn MfaChallengeStorage>,
     pub(crate) webauthn: Arc<dyn WebAuthnStore>,
     hits: AtomicU64,
+    /// See [`turn`].
+    turns: Box<[Mutex<()>]>,
 }
 
 impl LoginHardening {
@@ -113,6 +122,7 @@ impl LoginHardening {
             challenges: storage.mfa_challenges.clone(),
             webauthn: storage.webauthn.clone(),
             hits: AtomicU64::new(0),
+            turns: (0..TURNS).map(|_| Mutex::new(())).collect(),
         }
     }
 }
@@ -244,8 +254,6 @@ async fn enforce_rate_limit_with(
     client: &ClientContext,
     policy: RateLimitPolicy,
 ) -> Option<Response> {
-    let hardening = &auth.hardening;
-    let key = format!("{scope}:{}", rate_limit_bucket(client.ip));
     if client.ip.is_none() {
         tracing::warn!(
             scope,
@@ -253,6 +261,40 @@ async fn enforce_rate_limit_with(
              (serve with into_make_service_with_connect_info)"
         );
     }
+    let bucket = rate_limit_bucket(client.ip);
+    let refused = count_request(auth, scope, &bucket, client, policy).await;
+    refused.err().map(IntoResponse::into_response)
+}
+
+/// A request over a limit.
+pub(crate) struct OverLimit {
+    /// 429, or 503 when it could not be counted.
+    pub status: StatusCode,
+    pub message: &'static str,
+    /// `Retry-After` and, when counted, `X-RateLimit-*`.
+    pub headers: HeaderMap,
+}
+
+impl IntoResponse for OverLimit {
+    fn into_response(self) -> Response {
+        let error = self.message.to_string();
+        let mut response = (self.status, Json(ErrorResponse { error })).into_response();
+        response.headers_mut().extend(self.headers);
+        response
+    }
+}
+
+/// Count one request in `bucket` of `scope`, whatever that names. As
+/// [`enforce_rate_limit`], for a limit that is not of an address.
+pub(crate) async fn count_request(
+    auth: &HekatekeyState,
+    scope: &'static str,
+    bucket: &str,
+    client: &ClientContext,
+    policy: RateLimitPolicy,
+) -> Result<(), OverLimit> {
+    let hardening = &auth.hardening;
+    let key = format!("{scope}:{bucket}");
     maybe_purge(hardening);
     let decision = match check_rate_limit(hardening.rate_limits.as_ref(), &key, &policy, Utc::now())
         .await
@@ -260,21 +302,18 @@ async fn enforce_rate_limit_with(
         Ok(decision) => decision,
         Err(e) => {
             tracing::error!(error = %e, scope, "rate limiter unavailable; refusing the request");
-            let mut response = (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(ErrorResponse {
-                    error: "sign-in is temporarily unavailable; try again shortly".to_string(),
-                }),
-            )
-                .into_response();
-            response
-                .headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
-            return Some(response);
+            return Err(OverLimit {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "sign-in is temporarily unavailable; try again shortly",
+                headers: HeaderMap::from_iter([(
+                    header::RETRY_AFTER,
+                    HeaderValue::from_static("5"),
+                )]),
+            });
         }
     };
     if decision.allowed {
-        return None;
+        return Ok(());
     }
     // One audit row per source per window (the first refusal), not one per
     // refused request: a flood must not become a flood of audit writes.
@@ -287,14 +326,7 @@ async fn enforce_rate_limit_with(
         )
         .await;
     }
-    let mut response = (
-        StatusCode::TOO_MANY_REQUESTS,
-        Json(ErrorResponse {
-            error: "too many requests; try again later".to_string(),
-        }),
-    )
-        .into_response();
-    let headers = response.headers_mut();
+    let mut headers = HeaderMap::new();
     headers.insert(
         header::RETRY_AFTER,
         HeaderValue::from(decision.retry_after_secs),
@@ -308,7 +340,11 @@ async fn enforce_rate_limit_with(
         "x-ratelimit-reset",
         HeaderValue::from(decision.reset_at.timestamp()),
     );
-    Some(response)
+    Err(OverLimit {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        message: "too many requests; try again later",
+        headers,
+    })
 }
 
 fn maybe_purge(hardening: &LoginHardening) {
@@ -371,25 +407,58 @@ pub(crate) async fn record_action(
 
 // ── lockout ──────────────────────────────────────────────────────────────
 
-/// The policy that locks `user_id`, if any does. An account of one
-/// organization follows that organization's settings; one shared by several,
-/// the deployment's, so that none of them decides for the others.
-pub(crate) async fn lockout_policy(
+/// The failed attempts a sign-in of `user_id` at `org_id` is held to: those
+/// at the organization, when its settings have a lockout of their own, and
+/// the account's in the whole deployment, unless it belongs to that
+/// organization alone. A sign-in that names no organization of the account's
+/// is at the only one there is, or at none.
+async fn counts(
     auth: &HekatekeyState,
     user_id: Uuid,
-) -> Result<Option<LockoutPolicy>, ApiError> {
+    org_id: Option<Uuid>,
+) -> Result<Vec<(LockoutKey, LockoutPolicy)>, ApiError> {
     let organizations = auth.orgs.list_organizations_for_user(user_id).await;
     let organizations =
         organizations.map_err(|e| internal_error("listing a user's organizations", e))?;
-    let settings = match organizations.as_slice() {
-        [only] => auth.org_settings(only.org_id).await?,
-        _ => auth.global_settings().await?,
+    let only = match organizations.as_slice() {
+        [only] => Some(only.org_id),
+        _ => None,
     };
-    Ok(settings.hardening.lockout)
+    let at = org_id
+        .filter(|org_id| organizations.iter().any(|org| org.org_id == *org_id))
+        .or(only);
+    let own = match at {
+        Some(org_id) => auth.org_settings(org_id).await?.brute_force.clone(),
+        None => None,
+    };
+    let everywhere = own.is_none() || only.is_none();
+    let mut counts = Vec::new();
+    if let (Some(org_id), Some(policy)) = (at, own.and_then(|own| own.policy())) {
+        counts.push((LockoutKey::organization(user_id, org_id), policy));
+    }
+    if everywhere {
+        let policy = auth.global_settings().await?.hardening.lockout;
+        counts.extend(policy.map(|policy| (LockoutKey::deployment(user_id), policy)));
+    }
+    Ok(counts)
+}
+
+/// Wait for the other checks of the same account's credentials (`who`: its
+/// id, or the name nobody has) in this process, and keep the next ones
+/// waiting while the answer lives. Without it, requests at the same time
+/// would all be checked before the first one is counted. Another instance
+/// may be checking one more each.
+pub(crate) async fn turn(auth: &HekatekeyState, who: impl Hash) -> MutexGuard<'_, ()> {
+    let turns = &auth.hardening.turns;
+    let mut hasher = DefaultHasher::new();
+    who.hash(&mut hasher);
+    turns[(hasher.finish() % turns.len() as u64) as usize]
+        .lock()
+        .await
 }
 
 /// Count a failed credential check (password or second factor) against
-/// `user_id`, and record `locked_out` when this one locked the account.
+/// `user_id` at `org_id`, and record `locked_out` when this one locked it.
 /// Errors are logged, not returned: the caller is already answering "no".
 pub(crate) async fn record_credential_failure(
     auth: &HekatekeyState,
@@ -398,76 +467,85 @@ pub(crate) async fn record_credential_failure(
     factor: FailedFactor,
     client: &ClientContext,
 ) {
-    let hardening = &auth.hardening;
-    let policy = match lockout_policy(auth, user_id).await {
-        Ok(Some(policy)) => policy,
-        Ok(None) => return,
-        Err(_) => {
-            tracing::warn!(
-                "settings unavailable; counting the failure under the default lockout policy"
-            );
-            LockoutPolicy::default()
+    let counts = counts(auth, user_id, org_id).await.unwrap_or_else(|_| {
+        tracing::warn!(
+            "settings unavailable; counting the failure under the default lockout policy"
+        );
+        vec![(LockoutKey::deployment(user_id), LockoutPolicy::default())]
+    });
+    for (key, policy) in counts {
+        let lockouts = &auth.hardening.lockouts;
+        let counted = lockouts.record_failed_attempt(key, &policy, factor, Utc::now());
+        match counted.await {
+            Ok(outcome) if outcome.newly_locked => {
+                tracing::warn!(%user_id, org_id = ?key.org_id, "account locked after repeated failed sign-in attempts");
+                record(
+                    auth,
+                    client
+                        .event(AuditEventType::LockedOut)
+                        .maybe_org(key.org_id.or(org_id))
+                        .target_user(user_id)
+                        .metadata(serde_json::json!({
+                            "attempts": outcome.state.failed_attempts,
+                            "lockedUntil": outcome.state.locked_until,
+                            "permanent": outcome.state.permanent,
+                        })),
+                )
+                .await;
+            }
+            Ok(_) => {}
+            Err(e) => tracing::error!(error = %e, %user_id, "could not count a failed sign-in"),
         }
-    };
-    match hardening
-        .lockouts
-        .record_failed_attempt(user_id, &policy, factor, Utc::now())
-        .await
-    {
-        Ok(outcome) if outcome.newly_locked => {
-            tracing::warn!(%user_id, "account locked after repeated failed sign-in attempts");
-            record(
-                auth,
-                client
-                    .event(AuditEventType::LockedOut)
-                    .maybe_org(org_id)
-                    .target_user(user_id)
-                    .metadata(serde_json::json!({
-                        "attempts": outcome.state.failed_attempts,
-                        "lockedUntil": outcome.state.locked_until,
-                        "permanent": outcome.state.permanent,
-                    })),
-            )
-            .await;
-        }
-        Ok(_) => {}
-        Err(e) => tracing::error!(error = %e, %user_id, "could not count a failed sign-in"),
     }
 }
 
-/// Whether `user_id` is locked right now. A store error is an error (500),
-/// not "unlocked".
+/// Whether `user_id` is locked right now for a sign-in at `org_id`. A store
+/// error is an error (500), not "unlocked".
 pub(crate) async fn is_account_locked(
     auth: &HekatekeyState,
     user_id: Uuid,
+    org_id: Option<Uuid>,
 ) -> Result<bool, ApiError> {
-    let policy = lockout_policy(auth, user_id).await?;
-    let state = lockout_state(auth, user_id).await?;
-    Ok(policy.is_some() && is_locked(&state, Utc::now()))
+    for (key, _) in counts(auth, user_id, org_id).await? {
+        let state = auth.hardening.lockouts.get_lockout_state(key).await;
+        let state = state.map_err(|e| internal_error("reading the account lockout", e))?;
+        if is_locked(&state, Utc::now()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-pub(crate) async fn lockout_state(
-    auth: &HekatekeyState,
-    user_id: Uuid,
-) -> Result<LockoutState, ApiError> {
-    let state = auth.hardening.lockouts.get_lockout_state(user_id).await;
-    state.map_err(|e| internal_error("reading the account lockout", e))
-}
-
-/// End what a forgotten password locked, once its owner set another. A
-/// permanent lock is an administrator's to end.
+/// End what a forgotten password locked, everywhere, once its owner set
+/// another. A permanent lock is an administrator's to end, and wrong second
+/// factors still count.
 pub(crate) async fn clear_after_reset(auth: &HekatekeyState, user_id: Uuid) {
-    match lockout_state(auth, user_id).await {
-        Ok(state) if state.permanent => {}
-        _ => clear_failures(auth, user_id).await,
+    let lockouts = &auth.hardening.lockouts;
+    if let Err(e) = lockouts.clear_password_failures(user_id).await {
+        tracing::warn!(error = %e, %user_id, "could not clear failed sign-in attempts");
     }
 }
 
-/// Forget failed attempts after a completed sign-in. Logged, not returned:
-/// the user has proven who they are, and a stale counter only costs them.
-pub(crate) async fn clear_failures(auth: &HekatekeyState, user_id: Uuid) {
-    if let Err(e) = auth.hardening.lockouts.clear(user_id).await {
+/// Forget failed attempts after a completed sign-in at `org_id`. Logged, not
+/// returned: the user has proven who they are, and a stale counter only
+/// costs them.
+pub(crate) async fn clear_failures(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Option<Uuid>,
+    what: Cleared,
+) {
+    let failed = |e: &dyn std::fmt::Display| {
         tracing::warn!(error = %e, %user_id, "could not clear failed sign-in attempts");
+    };
+    let counts = match counts(auth, user_id, org_id).await {
+        Ok(counts) => counts,
+        Err(e) => return failed(&e.message()),
+    };
+    for (key, _) in counts {
+        if let Err(e) = auth.hardening.lockouts.clear(key, what).await {
+            failed(&e);
+        }
     }
 }
 
@@ -478,7 +556,8 @@ pub(crate) fn wrong_credentials() -> ApiError {
 /// The password half of a sign-in, with the lockout applied. `Some(user)`
 /// only when the password is right AND the account is not locked; every
 /// failure is `None` and the caller answers [`wrong_credentials`]. `known` is
-/// whose name was typed (see `super::sign_in_name`), if anyone's.
+/// whose `name` was typed (see `super::sign_in_name`), if anyone's; `org_id`
+/// where, if the sign-in is at one organization.
 ///
 /// Constant work with respect to what failed: the lockout is read whether or
 /// not the name is anyone's (an unknown one reads the nil id's state, which
@@ -489,12 +568,18 @@ pub(crate) fn wrong_credentials() -> ApiError {
 /// small against the Argon2 cost.
 pub(crate) async fn check_password(
     auth: &HekatekeyState,
+    name: &str,
     known: Option<User>,
+    org_id: Option<Uuid>,
     password: &str,
     client: &ClientContext,
 ) -> Result<Option<User>, ApiError> {
     let known_id = known.as_ref().map(|user| user.user_id);
-    let locked = is_account_locked(auth, known_id.unwrap_or(Uuid::nil())).await?;
+    let _turn = match known_id {
+        Some(user_id) => turn(auth, user_id).await,
+        None => turn(auth, name.trim().to_lowercase()).await,
+    };
+    let locked = is_account_locked(auth, known_id.unwrap_or(Uuid::nil()), org_id).await?;
 
     let verified =
         super::argon2_pool::authenticate_password(&auth.credentials, known, password).await;
@@ -517,7 +602,7 @@ pub(crate) async fn check_password(
         }
         (None, false) => {
             if let Some(user_id) = known_id {
-                record_credential_failure(auth, user_id, None, FailedFactor::Password, client)
+                record_credential_failure(auth, user_id, org_id, FailedFactor::Password, client)
                     .await;
             }
             record(
@@ -535,8 +620,33 @@ pub(crate) async fn check_password(
     }
 }
 
-/// Record a completed sign-in: clears the failure count and writes
-/// `login_succeeded`. `method` is `password`, `totp` or `backup_code`.
+/// Whether `user_id`, whose credentials were right, is locked at the
+/// organization the sign-in turned out to be at. Recorded as any refusal of a
+/// locked account.
+pub(crate) async fn is_locked_at(
+    auth: &HekatekeyState,
+    user_id: Uuid,
+    org_id: Uuid,
+    client: &ClientContext,
+) -> Result<bool, ApiError> {
+    let locked = is_account_locked(auth, user_id, Some(org_id)).await?;
+    if locked {
+        record(
+            auth,
+            client
+                .event(AuditEventType::LoginFailed)
+                .org(org_id)
+                .target_user(user_id)
+                .metadata(serde_json::json!({ "reason": "locked", "credentialsMatched": true })),
+        )
+        .await;
+    }
+    Ok(locked)
+}
+
+/// Record a completed sign-in: clears the failures it makes up for and writes
+/// `login_succeeded`. `method` is `password`, `totp`, `backup_code` or
+/// `passkey`; only a right second factor clears the wrong ones.
 pub(crate) async fn record_sign_in(
     auth: &HekatekeyState,
     user_id: Uuid,
@@ -544,7 +654,11 @@ pub(crate) async fn record_sign_in(
     client: &ClientContext,
     method: &'static str,
 ) {
-    clear_failures(auth, user_id).await;
+    let what = match method {
+        "totp" | "backup_code" => Cleared::Everything,
+        _ => Cleared::Password,
+    };
+    clear_failures(auth, user_id, Some(org_id), what).await;
     record(
         auth,
         client

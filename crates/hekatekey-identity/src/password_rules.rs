@@ -36,6 +36,7 @@ pub struct PasswordRules {
     common_passwords: bool,
     max_auth_age: Option<i64>,
     without_effect: Vec<String>,
+    unreadable: bool,
 }
 
 /// Whose password it is.
@@ -74,6 +75,11 @@ pub enum RuleViolation {
     History(usize),
     #[error("the password must not be one used in the last {0} days")]
     Age(i64),
+    #[error(
+        "no password can be set: the organization's password policy cannot be read, and an \
+         operator has to correct it"
+    )]
+    Unreadable,
 }
 
 fn number(name: &str, config: Option<&str>, default: i64, max: i64) -> Result<i64, String> {
@@ -111,6 +117,44 @@ impl PasswordRules {
             rules.add(name, config)?;
         }
         Ok(rules)
+    }
+
+    /// The rules of a policy that is there and cannot be read: they refuse
+    /// every new password.
+    pub fn unreadable() -> Self {
+        PasswordRules {
+            unreadable: true,
+            ..PasswordRules::default()
+        }
+    }
+
+    /// The rule of a password from `min` to `max` characters long.
+    pub fn between(min: usize, max: usize) -> Self {
+        PasswordRules {
+            length: Some(min),
+            max_length: Some(max),
+            ..PasswordRules::default()
+        }
+    }
+
+    /// Whether no password is as long as both these rules and `other` ask
+    /// for. What a pattern asks for is not looked into.
+    pub fn contradicts(&self, other: &PasswordRules) -> bool {
+        let longest = [self.max_length, other.max_length].into_iter().flatten();
+        let Some(longest) = longest.min() else {
+            return false;
+        };
+        let most = |number: fn(&PasswordRules) -> Option<usize>| number(self).max(number(other));
+        let kinds: usize = [
+            most(|rules| rules.digits),
+            most(|rules| rules.lower_case),
+            most(|rules| rules.upper_case),
+            most(|rules| rules.special_chars),
+        ]
+        .into_iter()
+        .flatten()
+        .sum();
+        most(|rules| rules.length).unwrap_or(0).max(kinds) > longest
     }
 
     fn add(&mut self, name: &str, config: Option<&str>) -> Result<(), String> {
@@ -166,6 +210,9 @@ impl PasswordRules {
 
     /// Check everything but the previous passwords.
     pub fn check(&self, password: &str, owner: PasswordOwner<'_>) -> Result<(), RuleViolation> {
+        if self.unreadable {
+            return Err(RuleViolation::Unreadable);
+        }
         let characters = password.chars().count();
         let having = |is: fn(char) -> bool| password.chars().filter(|c| is(*c)).count();
         let least = |min: Option<usize>, has: usize| min.filter(|min| has < *min);
@@ -442,6 +489,43 @@ mod tests {
         assert!(!rules.expired(now - Duration::days(89), now));
         assert!(rules.expired(now - Duration::days(90), now));
         assert!(!PasswordRules::default().expired(now - Duration::days(9000), now));
+    }
+
+    #[test]
+    fn rules_that_no_password_meets_together_are_told() {
+        let rules = |raw: &str| PasswordRules::parse(raw).unwrap();
+        for (one, other, contradict) in [
+            ("length(20)", "maxLength(16)", true),
+            ("maxLength(16)", "length(16)", false),
+            ("length(20)", "length(30)", false),
+            ("maxLength(5) and digits(3)", "upperCase(3)", true),
+            (
+                "maxLength(6) and digits(3)",
+                "upperCase(3) and digits(2)",
+                false,
+            ),
+            ("maxLength(4) and length(5)", "", true),
+        ] {
+            assert_eq!(
+                rules(one).contradicts(&rules(other)),
+                contradict,
+                "{one}, {other}"
+            );
+            assert_eq!(
+                rules(other).contradicts(&rules(one)),
+                contradict,
+                "{other}, {one}"
+            );
+        }
+        assert!(rules("length(129)").contradicts(&PasswordRules::between(8, 128)));
+    }
+
+    #[test]
+    fn a_policy_that_cannot_be_read_allows_no_new_password() {
+        let rules = PasswordRules::unreadable();
+        let refused = rules.check("a perfectly good one", ANA);
+        assert_eq!(refused, Err(RuleViolation::Unreadable));
+        assert!(!rules.looks_back() && !rules.expires());
     }
 
     #[test]

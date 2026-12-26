@@ -2,8 +2,10 @@
 //! account lockout of the realm's members (Keycloak
 //! `AttackDetectionResource.java:83-185`).
 //!
-//! Failures are counted per account: one that belongs to several realms
-//! follows the deployment's lockout, and only an operator may clear it.
+//! A realm with brute-force settings of its own has a count of its own, which
+//! is what these show and clear. Without them its members follow the
+//! deployment's count, which spans the whole account: of one that belongs to
+//! several realms, only an operator reads or clears it.
 //! `disabled` is a lock, temporary (`failedLoginNotBefore` its end, in
 //! seconds) or permanent (the largest number of seconds there is); clearing
 //! ends either, where Keycloak disables the user on a permanent one and
@@ -15,22 +17,52 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
 use hekatekey_identity::audit::{AuditEventType, AuditQuery};
-use hekatekey_identity::lockout::{effective_failed_attempts, is_locked};
+use hekatekey_identity::lockout::{
+    effective_failed_attempts, is_locked, Cleared, LockoutKey, LockoutPolicy,
+};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::service_accounts::account;
 use super::users::all_records;
-use super::{millis, Admin, KcError, KcResult};
-use crate::auth::login_hardening::lockout_policy;
+use super::{millis, Admin, KcResult};
 use crate::HekatekeyState;
 
-/// Whether `user_id` belongs to more than one organization. Lockout state
-/// and global password-login audit records span the whole account, so a
-/// single organization's admin must not read another organization's failure
-/// context or clear the shared lockout.
+/// Whether `user_id` belongs to more than one organization: the
+/// deployment's count of it is then not one realm's to see or clear, nor is
+/// the address of a sign-in elsewhere.
 async fn is_shared_account(state: &HekatekeyState, user_id: Uuid) -> KcResult<bool> {
     Ok(state.orgs.list_organizations_for_user(user_id).await?.len() > 1)
+}
+
+/// The count `admin` sees of a member of `org_id`, and the policy it is
+/// under, if any.
+async fn count_of(
+    state: &HekatekeyState,
+    admin: &Admin,
+    org_id: Uuid,
+    user_id: Uuid,
+    shared: bool,
+) -> KcResult<Option<(LockoutKey, LockoutPolicy)>> {
+    let settings = state.org_settings(org_id).await?;
+    let (key, policy) = match &settings.brute_force {
+        Some(own) => (LockoutKey::organization(user_id, org_id), own.policy()),
+        None if shared && !admin.operator => return Ok(None),
+        None => (LockoutKey::deployment(user_id), settings.hardening.lockout),
+    };
+    Ok(policy.map(|policy| (key, policy)))
+}
+
+/// End every count of a member of `org_id` that `admin` may end.
+async fn clear(state: &HekatekeyState, admin: &Admin, org_id: Uuid, user_id: Uuid) -> KcResult<()> {
+    let lockouts = &state.hardening.lockouts;
+    let own = LockoutKey::organization(user_id, org_id);
+    lockouts.clear(own, Cleared::Everything).await?;
+    if admin.operator || !is_shared_account(state, user_id).await? {
+        let deployment = LockoutKey::deployment(user_id);
+        lockouts.clear(deployment, Cleared::Everything).await?;
+    }
+    Ok(())
 }
 
 /// `GET .../brute-force/users/{id}`.
@@ -41,8 +73,8 @@ pub(super) async fn user_status(
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
     let user = account(&state, realm.org_id, &id).await?.user_id();
-    let lockout = state.hardening.lockouts.get_lockout_state(user).await?;
-    let Some(policy) = lockout_policy(&state, user).await? else {
+    let shared = is_shared_account(&state, user).await?;
+    let Some((key, policy)) = count_of(&state, &admin, realm.org_id, user, shared).await? else {
         return Ok(Json(json!({
             "disabled": false,
             "numFailures": 0,
@@ -53,10 +85,10 @@ pub(super) async fn user_status(
             "failedLoginNotBefore": 0,
         })));
     };
+    let lockout = state.hardening.lockouts.get_lockout_state(key).await?;
     let now = Utc::now();
     let failures = effective_failed_attempts(&lockout, &policy, now);
     let locked = is_locked(&lockout, now);
-    let shared = is_shared_account(&state, user).await?;
     let last_ip = if shared && !admin.operator {
         state
             .hardening
@@ -118,14 +150,7 @@ pub(super) async fn clear_user(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     let user = account(&state, realm.org_id, &id).await?.user_id();
-    if !admin.operator && is_shared_account(&state, user).await? {
-        return Err(KcError::new(
-            StatusCode::FORBIDDEN,
-            "the account belongs to another organization as well: only a platform operator \
-             may clear its lockout",
-        ));
-    }
-    state.hardening.lockouts.clear(user).await?;
+    clear(&state, &admin, realm.org_id, user).await?;
     admin
         .audit(
             &state,
@@ -146,10 +171,7 @@ pub(super) async fn clear_all(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(&state, &realm).await?;
     for user in all_records(&state, realm.org_id).await? {
-        if !admin.operator && is_shared_account(&state, user.user_id).await? {
-            continue;
-        }
-        state.hardening.lockouts.clear(user.user_id).await?;
+        clear(&state, &admin, realm.org_id, user.user_id).await?;
     }
     admin
         .audit(

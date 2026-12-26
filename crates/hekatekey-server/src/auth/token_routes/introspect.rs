@@ -267,9 +267,12 @@ pub(super) async fn introspect_token(
             return Ok(inactive());
         };
         let family = &status.family;
-        if family.org_id != caller.org_id
-            || !is_refresh_token_active(family, &record, status.session_active, now)
-        {
+        if family.org_id != caller.org_id {
+            return Ok(inactive());
+        }
+        let own = lifetimes_of(auth, &family.client_id).await?;
+        let judged = refresh_use(auth, &status, &own).await?;
+        if !judged.is_active(&status, &record, now) {
             return Ok(inactive());
         }
         if disabled(auth, &family.client_id).await? {
@@ -307,12 +310,7 @@ pub(super) async fn introspect_token(
             active: true,
             scope: Some(scope_string(&family.scopes)),
             client_id: Some(published(&family.client_id).await?),
-            exp: Some(
-                record
-                    .idle_expires_at
-                    .min(family.absolute_expires_at)
-                    .timestamp(),
-            ),
+            exp: Some(judged.token_ends_at(family, &record).timestamp()),
             iat: Some(record.created_at.timestamp()),
             sub: Some(family.user_id.to_string()),
             iss: Some(config.issuer.clone()),

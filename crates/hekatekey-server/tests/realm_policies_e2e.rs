@@ -2,10 +2,13 @@
 //!
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set.
 
-use hekatekey_server::testing::oauth::add_member;
+use hekatekey_identity::password_reset::{
+    generate_password_reset_token, hash_password_reset_token,
+};
+use hekatekey_server::testing::oauth::{add_member, user_id};
 use hekatekey_server::testing::oidc::*;
-use hekatekey_server::testing::realm::{world, World};
-use hekatekey_server::testing::scim::send;
+use hekatekey_server::testing::realm::{world, world_with, World};
+use hekatekey_server::testing::scim::{bearer, send};
 use reqwest::Method;
 use serde_json::{json, Value};
 
@@ -37,8 +40,12 @@ async fn change_password(user: &reqwest::Client, world: &World, old: &str, new: 
 }
 
 async fn sign_in(world: &World, email: &str, password: &str) -> u16 {
+    sign_in_at(world, Value::Null, email, password).await
+}
+
+async fn sign_in_at(world: &World, org: Value, email: &str, password: &str) -> u16 {
     let request = reqwest::Client::new();
-    let body = json!({ "email": email, "password": password });
+    let body = json!({ "email": email, "password": password, "organizationId": org });
     let url = world.app.url("/auth/login");
     send(request.post(url).json(&body)).await.status
 }
@@ -164,6 +171,33 @@ async fn earlier_passwords_are_refused_and_old_ones_replaced_at_sign_in() {
     let (known, _) = world.authorize(&browser, "openid").await;
     assert!(known.page().has("#password-expired"));
 
+    // Only just after the password was used: `maxAuthAge`, 300 s if not said.
+    let signed_in = |seconds: i64, amr: &'static str| {
+        world.sql(format!(
+            "UPDATE hekatekey_sessions SET auth_time = now() - interval '{seconds} seconds', \
+             amr = '{{{amr}}}'"
+        ))
+    };
+    let expires = "forceExpiredPasswordChange(30) and passwordHistory(3)";
+    let within = async |rule: &str| {
+        let policy = format!("{expires}{rule}");
+        world.set(json!({ "passwordPolicy": policy })).await;
+        let (landing, _) = world.authorize(&browser, "openid").await;
+        landing
+    };
+    signed_in(400, "pwd").await;
+    let answer = browser.open(&quiet).await;
+    assert_eq!(answer.param("error").as_deref(), Some("login_required"));
+    assert!(within("").await.page().has("input[name=password]"));
+    let longer = within(" and maxAuthAge(1000)").await;
+    assert!(longer.page().has("#password-expired"));
+    signed_in(100, "pwd").await;
+    let shorter = within(" and maxAuthAge(60)").await;
+    assert!(shorter.page().has("input[name=password]"));
+    // Who signed in without a password keeps going.
+    signed_in(400, "hwk").await;
+    assert!(within("").await.param("code").is_some());
+
     let browser = Browser::new(&world.app);
     let (login, request) = world.authorize(&browser, "openid").await;
     let expired = browser
@@ -246,8 +280,14 @@ async fn a_realms_brute_force_settings_are_its_accounts_lockout() {
     }
     assert_eq!(sign_in(&world, "cat@example.com", PASSWORD).await, 200);
 
-    // Off.
-    world.set(json!({ "bruteForceProtected": false })).await;
+    // Off, its numbers are kept.
+    world
+        .set(json!({ "bruteForceProtected": false, "failureFactor": 3 }))
+        .await;
+    let realm = world.realm().await;
+    assert_eq!(realm["bruteForceProtected"], false);
+    assert_eq!(realm["failureFactor"], 3);
+    assert_eq!(realm["waitIncrementSeconds"], 600);
     for _ in 0..6 {
         assert_eq!(sign_in(&world, email, "wrong").await, 401);
     }
@@ -256,5 +296,224 @@ async fn a_realms_brute_force_settings_are_its_accounts_lockout() {
 
     let refused = world.admin(Method::PUT, "", json!({ "failureFactor": 0 }));
     assert_eq!(refused.await.status, 400);
+    world.done().await;
+}
+
+/// A second organization, `globex`, of a new member of the realm's.
+async fn member_of_two(world: &World) -> (String, Value) {
+    let (cat, me) = add_member(&world.app, &world.owner.api, "cat@example.com", "member").await;
+    let second = cat
+        .post(world.app.url("/organizations"))
+        .json(&json!({ "name": "Globex" }));
+    let second = send(second).await;
+    assert_eq!(second.status, 201, "{}", second.text);
+    let slug = cat
+        .put(world.app.url("/organizations/current/slug"))
+        .json(&json!({ "slug": "globex" }));
+    let slug = send(slug).await;
+    assert_eq!(slug.status, 200, "{}", slug.text);
+    let id = "SELECT org_id::text FROM hekatekey_organizations WHERE slug = 'globex'";
+    let org: String = sqlx::query_scalar(id).fetch_one(&world.pool).await.unwrap();
+    (user_id(&me), json!(org))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_realm_counts_and_locks_only_at_itself() {
+    let lockout =
+        json!({ "lockout": { "maxFailures": 4, "windowSeconds": 600, "lockSeconds": 600 } });
+    let Some(world) = world_with("rp_counts_apart", lockout).await else {
+        return;
+    };
+    world
+        .set(json!({
+            "bruteForceProtected": true, "failureFactor": 2, "waitIncrementSeconds": 600,
+            "quickLoginCheckMilliSeconds": 0
+        }))
+        .await;
+    let (cat, globex) = member_of_two(&world).await;
+    let acme = json!(world.owner.org);
+    let email = "cat@example.com";
+    let path = format!("/attack-detection/brute-force/users/{cat}");
+
+    for _ in 0..2 {
+        assert_eq!(sign_in_at(&world, acme.clone(), email, "wrong").await, 401);
+    }
+    let status = world.admin(Method::GET, &path, Value::Null).await.body;
+    assert_eq!(status["disabled"], true, "{status}");
+    assert_eq!(sign_in_at(&world, acme.clone(), email, PASSWORD).await, 401);
+    // Its page too, and there is no way around by another organization.
+    let browser = Browser::new(&world.app);
+    let (login, _) = world.authorize(&browser, "openid").await;
+    let refused = browser.login(&login.page(), email, PASSWORD).await.page();
+    assert!(refused.has("input[name=password]"));
+    assert_eq!(
+        sign_in_at(&world, globex.clone(), email, PASSWORD).await,
+        200
+    );
+
+    // The deployment's count is over all of them.
+    let cleared = world.admin(Method::DELETE, &path, Value::Null).await;
+    assert_eq!(cleared.status, 204);
+    assert_eq!(sign_in_at(&world, acme.clone(), email, PASSWORD).await, 200);
+    for org in [&acme, &globex, &globex, &globex] {
+        assert_eq!(sign_in_at(&world, org.clone(), email, "wrong").await, 401);
+    }
+    assert_eq!(sign_in_at(&world, globex, email, PASSWORD).await, 401);
+    assert_eq!(sign_in_at(&world, acme, email, PASSWORD).await, 401);
+    let status = world.admin(Method::GET, &path, Value::Null).await.body;
+    assert_eq!(status["numFailures"], 1, "the realm's own: {status}");
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_at_the_same_time_are_counted_one_by_one() {
+    let Some(world) = world("rp_parallel").await else {
+        return;
+    };
+    world
+        .set(json!({
+            "bruteForceProtected": true, "failureFactor": 3, "waitIncrementSeconds": 600,
+            "quickLoginCheckMilliSeconds": 0
+        }))
+        .await;
+    create_user(&world, "ann", PASSWORD).await;
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let body = json!({ "email": "ann@example.com", "password": "wrong" });
+        let request = reqwest::Client::new().post(world.app.url("/auth/login"));
+        requests.spawn(send(request.json(&body)));
+    }
+    requests.join_all().await;
+    let checked = "SELECT count(*) FROM hekatekey_audit_events WHERE event_type = 'login_failed' \
+                   AND metadata ->> 'reason' = 'invalid_password'";
+    assert_eq!(world.number(checked).await, 3);
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_link_follows_the_policy_and_ends_only_what_a_password_locked() {
+    let Some(world) = world("rp_reset_link").await else {
+        return;
+    };
+    let ann = create_user(&world, "ann", PASSWORD).await;
+    let email = "ann@example.com";
+    world
+        .set(json!({
+            "passwordPolicy": POLICY, "bruteForceProtected": true, "failureFactor": 2,
+            "waitIncrementSeconds": 600, "quickLoginCheckMilliSeconds": 0
+        }))
+        .await;
+    let link = async || {
+        let token = generate_password_reset_token();
+        let hash = hash_password_reset_token(&token);
+        let resets = &world.app.state.storage().password_resets;
+        let hour = chrono::Duration::hours(1);
+        let made = resets.create_password_reset(ann.parse().unwrap(), &hash, hour);
+        made.await.unwrap();
+        token
+    };
+    let reset = async |token: &str, password: &str| {
+        let body = json!({ "token": token, "newPassword": password });
+        let url = world.app.url("/auth/password/reset");
+        send(reqwest::Client::new().post(url).json(&body)).await
+    };
+    let lock = async || {
+        for _ in 0..2 {
+            assert_eq!(sign_in(&world, email, "wrong").await, 401);
+        }
+    };
+    lock().await;
+    world
+        .sql("UPDATE hekatekey_login_lockouts SET second_factor_failures = 4")
+        .await;
+    let token = link().await;
+    let weak = reset(&token, "copper lantern quiet harbor").await;
+    assert_eq!(weak.status, 400, "{}", weak.text);
+    assert_eq!(reset(&token, GOOD).await.status, 204);
+    assert_eq!(reset(&token, GOOD).await.status, 400, "once");
+    assert_eq!(sign_in(&world, email, GOOD).await, 200);
+    let second = "SELECT second_factor_failures::bigint FROM hekatekey_login_lockouts";
+    assert_eq!(world.number(second).await, 4);
+
+    // What an administrator has to end is still there.
+    world.set(json!({ "permanentLockout": true })).await;
+    lock().await;
+    assert_eq!(
+        reset(&link().await, "Saffron-meadow-1995").await.status,
+        204
+    );
+    assert_eq!(sign_in(&world, email, "Saffron-meadow-1995").await, 401);
+
+    // One link is good for a few tries.
+    let token = link().await;
+    for _ in 0..10 {
+        assert_eq!(reset(&token, "weak").await.status, 400);
+    }
+    let spent = reset(&token, GOOD).await;
+    assert_eq!(spent.status, 429, "{}", spent.text);
+    assert!(spent.header("retry-after").is_some());
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_no_password_meets_with_anothers_is_told() {
+    let Some(world) = world("rp_contradiction").await else {
+        return;
+    };
+    member_of_two(&world).await;
+    let token = send(world.owner.api.post(world.app.url("/auth/token"))).await;
+    let api = bearer(token.body["access_token"].as_str().unwrap());
+    let globex = json!({ "passwordPolicy": "maxLength(16)" });
+    let globex = api.put(world.app.url("/admin/realms/globex")).json(&globex);
+    let globex = send(globex).await;
+    assert_eq!(globex.status, 204, "{}", globex.text);
+    assert_eq!(globex.header("hekatekey-without-effect"), None);
+    let set = world.set(json!({ "passwordPolicy": "length(20)" })).await;
+    assert_eq!(
+        set.header("hekatekey-without-effect").as_deref(),
+        Some("passwordPolicy (no password also meets that of realm globex)")
+    );
+    let set = world.set(json!({ "passwordPolicy": "length(500)" })).await;
+    let told = set.header("hekatekey-without-effect").unwrap();
+    assert!(told.contains("the deployment's policy"), "{told}");
+    let set = world.set(json!({ "passwordPolicy": "length(14)" })).await;
+    assert_eq!(set.header("hekatekey-without-effect"), None);
+
+    // One kept before policies were in force is not shown as if it were.
+    world.set(json!({ "passwordPolicy": "" })).await;
+    world
+        .sql(
+            "INSERT INTO hekatekey_keycloak_realms (org_id, representation) \
+             SELECT org_id, '{\"passwordPolicy\": \"length(40)\"}' FROM hekatekey_organizations \
+             ON CONFLICT (org_id) DO UPDATE SET representation = excluded.representation",
+        )
+        .await;
+    assert_eq!(world.realm().await.get("passwordPolicy"), None);
+    world.done().await;
+}
+
+/// An organization that did not provision an account does not learn whether
+/// a password is the account's.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_password_of_a_shared_account_is_not_an_administrators() {
+    let Some(world) = world("rp_shared_password").await else {
+        return;
+    };
+    world
+        .set(json!({ "passwordPolicy": "passwordHistory(3)" }))
+        .await;
+    let (cat, _) = member_of_two(&world).await;
+    let mut answers = Vec::new();
+    for password in [PASSWORD, "velvet orchard distant tide", "x"] {
+        let body = json!({ "type": "password", "value": password });
+        let path = format!("/users/{cat}/reset-password");
+        let answer = world.admin(Method::PUT, &path, body).await;
+        answers.push((answer.status, answer.text));
+    }
+    assert_eq!(answers[0].0, 400, "{}", answers[0].1);
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[0], answers[2]);
+    let kept = "SELECT count(*) FROM hekatekey_previous_passwords";
+    assert_eq!(world.number(kept).await, 0);
     world.done().await;
 }

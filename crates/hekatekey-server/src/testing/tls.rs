@@ -57,6 +57,9 @@ impl Route {
 /// Every request a server received: path, header block, body.
 type Recorded = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
 
+/// Answers a request by its body.
+type Handler = Arc<dyn Fn(&[u8]) -> Route + Send + Sync>;
+
 /// A fresh private CA (DER) and a TLS listener side whose certificate it
 /// issued for `names` in the subjectAltName — or, with `cn_only`, only in
 /// the subject Common Name.
@@ -98,7 +101,7 @@ pub fn acceptor(names: &[&str], cn_only: bool) -> (Vec<u8>, tokio_rustls::TlsAcc
 pub struct TestHttps {
     pub port: u16,
     pub ca_der: Vec<u8>,
-    routes: Arc<Mutex<HashMap<String, Route>>>,
+    routes: Arc<Mutex<HashMap<String, Handler>>>,
     hits: Arc<Mutex<HashMap<String, usize>>>,
     /// Every request: path, header block, body.
     requests: Recorded,
@@ -115,7 +118,7 @@ impl TestHttps {
         let (ca_der, acceptor) = acceptor(names, cn_only);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let routes: Arc<Mutex<HashMap<String, Route>>> = Arc::default();
+        let routes: Arc<Mutex<HashMap<String, Handler>>> = Arc::default();
         let hits: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
         let requests: Recorded = Arc::default();
         let (r, h, q) = (routes.clone(), hits.clone(), requests.clone());
@@ -169,17 +172,15 @@ impl TestHttps {
                             Ok(n) => body.extend_from_slice(&chunk[..n]),
                         }
                     }
+                    let handler = routes.lock().unwrap().get(&path).cloned();
+                    let route = handler
+                        .map(|answer| answer(&body))
+                        .unwrap_or_else(|| Route::text("not found", "text/plain").status(404));
                     requests.lock().unwrap().push((
                         path.clone(),
                         String::from_utf8_lossy(&buf[..split]).to_string(),
                         body,
                     ));
-                    let route = routes.lock().unwrap().get(&path).cloned().unwrap_or(Route {
-                        status: 404,
-                        headers: vec![("content-type".into(), "text/plain".into())],
-                        body: b"not found".to_vec(),
-                        delay: Duration::ZERO,
-                    });
                     if !route.delay.is_zero() {
                         tokio::time::sleep(route.delay).await;
                     }
@@ -212,7 +213,13 @@ impl TestHttps {
     }
 
     pub fn set(&self, path: &str, route: Route) {
-        self.routes.lock().unwrap().insert(path.to_string(), route);
+        self.on(path, move |_| route.clone());
+    }
+
+    /// Answer requests at `path` with what `handler` makes of their body.
+    pub fn on(&self, path: &str, handler: impl Fn(&[u8]) -> Route + Send + Sync + 'static) {
+        let mut routes = self.routes.lock().unwrap();
+        routes.insert(path.to_string(), Arc::new(handler));
     }
 
     /// Every request received at `path`: its header block and body.

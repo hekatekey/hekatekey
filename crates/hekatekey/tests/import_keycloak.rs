@@ -23,6 +23,32 @@ fn fixture() -> PathBuf {
         .join("../hekatekey-postgres/tests/fixtures/keycloak/acme-realm.json")
 }
 
+/// `from` with a SAML client and a key to sign with, written to `to`.
+/// Returns the key's certificate, as the export has it.
+fn with_saml(from: &Path, to: &Path) -> String {
+    use base64::Engine as _;
+    let key = hekatekey_identity::saml::keys::generate_saml_signing_key(chrono_now()).unwrap();
+    let body = key.certificate_pem.lines();
+    let certificate: String = body.filter(|line| !line.starts_with("---")).collect();
+    let private = base64::engine::general_purpose::STANDARD.encode(key.private_pkcs8.as_slice());
+    let mut realm: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(from).unwrap()).unwrap();
+    realm["components"]["org.keycloak.keys.KeyProvider"] = serde_json::json!([{
+        "id": "rsa", "providerId": "rsa-generated",
+        "config": { "privateKey": [private], "certificate": [certificate], "priority": ["100"] },
+    }]);
+    realm["clients"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "clientId": "https://portal.example.test/saml", "protocol": "saml",
+            "adminUrl": "https://portal.example.test/acs",
+            "attributes": { "saml.client.signature": "false" },
+        }));
+    std::fs::write(to, realm.to_string()).unwrap();
+    certificate
+}
+
 struct Scratch {
     admin: PgConnectOptions,
     name: String,
@@ -131,8 +157,8 @@ issuer = "http://127.0.0.1:{port}"
     let (code, text) = run(&["init", "--seed", "seed.toml"], &dir);
     assert_eq!(code, 0, "{text}");
     let pool = sqlx::PgPool::connect(&db.url).await.unwrap();
-    let realm = fixture();
-    let realm = realm.to_str().unwrap();
+    let certificate = with_saml(&fixture(), &dir.join("realm.json"));
+    let realm = "realm.json";
 
     // The spa client's http://localhost:3000/* blocks the import.
     let (code, text) = run(&["import-keycloak", "--realm-file", realm], &dir);
@@ -167,7 +193,7 @@ issuer = "http://127.0.0.1:{port}"
     let report = json_of(&text);
     assert_eq!(report["summary"]["dry_run"], true);
     assert_eq!(report["summary"]["users_created"], 6);
-    assert_eq!(report["summary"]["clients_created"], 2);
+    assert_eq!(report["summary"]["clients_created"], 3);
     assert_eq!(
         count(
             &pool,
@@ -177,8 +203,12 @@ issuer = "http://127.0.0.1:{port}"
         0
     );
 
+    let findings = report["findings"].to_string();
+    assert!(findings.contains("--unseal-passphrase-file"), "{findings}");
+
     // The import, with the realm's deployment-wide settings.
     let mut real = import.to_vec();
+    real.extend(["--unseal-passphrase-file", "passphrase"]);
     real.push("--apply-global-settings");
     let (code, text) = run(&real, &dir);
     assert_eq!(code, 0, "{text}");
@@ -234,6 +264,15 @@ issuer = "http://127.0.0.1:{port}"
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(ready, "the server answered /healthz");
+
+    // Service providers find the certificate they already trust.
+    let descriptor = format!("{base}/realms/acme/protocol/saml/descriptor");
+    let metadata = http.get(descriptor).send().await.unwrap();
+    assert_eq!(metadata.status(), 200);
+    let metadata = metadata.text().await.unwrap();
+    // The first one signs; the deployment's own follows.
+    let first = metadata.split("<ds:X509Certificate>").nth(1).unwrap();
+    assert!(first.starts_with(&certificate), "{metadata}");
 
     let login = |email: &'static str, password: &'static str| {
         let http = http.clone();

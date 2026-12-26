@@ -43,14 +43,15 @@ use hekatekey_identity::password_reset::{
     generate_password_reset_token, hash_password_reset_token, is_well_formed_password_reset_token,
     may_request_password_reset, password_reset_path, password_reset_state,
     password_reset_token_matches, PasswordResetState, DEFAULT_MAX_PASSWORD_RESETS_PER_WINDOW,
-    PASSWORD_RESET_WINDOW_MINUTES,
+    DEFAULT_PASSWORD_RESET_TTL_MINUTES, PASSWORD_RESET_WINDOW_MINUTES,
 };
+use hekatekey_identity::rate_limit::RateLimitPolicy;
 use hekatekey_identity::scim::precis::user_name_key;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::login_hardening::{record, ClientContext};
+use super::login_hardening::{count_request, enforce_rate_limit, record, ClientContext};
 use super::new_password::{self, Holder};
 use super::routes::normalize_email;
 use super::{clear_session_cookie, is_same_origin, HekatekeyState};
@@ -62,6 +63,9 @@ pub const FORGOT_PASSWORD_MESSAGE: &str =
 
 /// Every way a reset token can be unusable gets this one answer.
 const INVALID_RESET_LINK: &str = "this password reset link is invalid or has expired";
+
+/// How many passwords one link may be tried with.
+const RESET_TRIES: u32 = 10;
 
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -129,9 +133,7 @@ pub async fn forgot_password(
     }
     // Each request can send an email: limited per address like sign-in,
     // failing closed.
-    if let Some(refused) =
-        super::login_hardening::enforce_rate_limit(&state, "password_forgot", &client).await
-    {
+    if let Some(refused) = enforce_rate_limit(&state, "password_forgot", &client).await {
         return Ok(refused);
     }
     let name = match body.organization_id {
@@ -153,12 +155,8 @@ pub async fn forgot_password(
         if let Ok(Some(user)) =
             super::sign_in_name::resolve(&auth, body.organization_id, &name).await
         {
-            let settings = match body.organization_id {
-                Some(org_id) => auth.org_settings(org_id).await,
-                None => auth.global_settings().await,
-            };
-            let sent = match settings {
-                Ok(settings) => issue_password_reset(&auth, &user, settings.user_link_ttl).await,
+            let sent = match link_ttl(&auth, body.organization_id, user.user_id).await {
+                Ok(ttl) => issue_password_reset(&auth, &user, ttl).await,
                 Err(e) => Err(e),
             };
             match sent {
@@ -185,6 +183,28 @@ pub async fn forgot_password(
         }),
     )
         .into_response())
+}
+
+/// How long a reset link `user_id` asks for is good: `org_id`'s own, or the
+/// shortest among the account's organizations when none is named.
+async fn link_ttl(
+    auth: &HekatekeyState,
+    org_id: Option<Uuid>,
+    user_id: Uuid,
+) -> Result<Duration, ApiError> {
+    if let Some(org_id) = org_id {
+        return Ok(auth.org_settings(org_id).await?.user_link_ttl);
+    }
+    let mut shortest: Option<Duration> = None;
+    for organization in super::routes::active_organizations(auth, user_id).await? {
+        let settings = auth.org_settings(organization.organization_id).await?;
+        let ttl = settings.user_link_ttl;
+        shortest = Some(shortest.map_or(ttl, |shortest| shortest.min(ttl)));
+    }
+    match shortest {
+        Some(ttl) => Ok(ttl),
+        None => Ok(auth.global_settings().await?.user_link_ttl),
+    }
 }
 
 /// Everything `forgot` does after answering: whether a link was sent. Each
@@ -251,6 +271,8 @@ pub(crate) async fn issue_password_reset(
         (status = 204, description = "Password changed; every session of the account is signed out"),
         (status = 400, description = "Invalid, expired or already used link, or an invalid new password", body = ErrorResponse),
         (status = 403, description = "Cross-site request", body = ErrorResponse),
+        (status = 429, description = "Too many requests from this address, or tries with this link; see Retry-After", body = ErrorResponse),
+        (status = 503, description = "The rate limiter is unavailable; nothing was checked", body = ErrorResponse),
     )
 )]
 pub async fn reset_password(
@@ -263,6 +285,9 @@ pub async fn reset_password(
         return Err(forbidden_cross_site());
     }
     let auth = &state;
+    if let Some(refused) = enforce_rate_limit(auth, "password_reset", &client).await {
+        return Ok(refused);
+    }
     let token = body.token.trim();
     if !is_well_formed_password_reset_token(token) {
         return Err(invalid_link());
@@ -281,6 +306,16 @@ pub async fn reset_password(
         || password_reset_state(&reset, Utc::now()) != PasswordResetState::Pending
     {
         return Err(invalid_link());
+    }
+    // One link is good for a few tries at a password the rules accept.
+    let tries = RateLimitPolicy {
+        max_requests: RESET_TRIES,
+        window: Duration::minutes(DEFAULT_PASSWORD_RESET_TTL_MINUTES),
+    };
+    let link = reset.reset_id.to_string();
+    let counted = count_request(auth, "password_reset_link", &link, &client, tries).await;
+    if let Err(refused) = counted {
+        return Ok(refused.into_response());
     }
     new_password::check(auth, Holder::Account(reset.user_id), &body.new_password).await?;
 

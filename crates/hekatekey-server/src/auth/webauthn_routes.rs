@@ -46,8 +46,8 @@ use uuid::Uuid;
 use hekatekey_identity::lockout::FailedFactor;
 
 use super::login_hardening::{
-    enforce_rate_limit, is_account_locked, record, record_credential_failure, record_sign_in,
-    ClientContext,
+    enforce_rate_limit, is_account_locked, is_locked_at, record, record_credential_failure,
+    record_sign_in, turn, ClientContext,
 };
 use super::routes::{
     active_organizations, me_response, require_same_origin, start_oidc_session, MeResponse,
@@ -677,7 +677,9 @@ pub async fn login_passkey_finish(
     }
 
     let user_id = credential.account_id;
-    if is_account_locked(auth, user_id).await? {
+    let wanted_org = body.organization_id.or(challenge.org_id);
+    let _turn = turn(auth, user_id).await;
+    if is_account_locked(auth, user_id, wanted_org).await? {
         record(
             auth,
             client
@@ -719,7 +721,8 @@ pub async fn login_passkey_finish(
                     })),
             )
             .await;
-            record_credential_failure(auth, user_id, None, FailedFactor::Password, &client).await;
+            record_credential_failure(auth, user_id, wanted_org, FailedFactor::Password, &client)
+                .await;
             record(
                 auth,
                 client
@@ -734,7 +737,8 @@ pub async fn login_passkey_finish(
             return Err(unauthorized("invalid passkey assertion"));
         }
         Err(_) => {
-            record_credential_failure(auth, user_id, None, FailedFactor::Password, &client).await;
+            record_credential_failure(auth, user_id, wanted_org, FailedFactor::Password, &client)
+                .await;
             record(
                 auth,
                 client
@@ -782,7 +786,6 @@ pub async fn login_passkey_finish(
     super::admin_routes::refuse_disabled_account(auth, user_id).await?;
 
     let organizations = active_organizations(auth, user_id).await?;
-    let wanted_org = body.organization_id.or(challenge.org_id);
     let chosen = wanted_org
         .and_then(|wanted| {
             organizations
@@ -797,6 +800,10 @@ pub async fn login_passkey_finish(
                 "this account does not belong to any organization".to_string(),
             )
         })?;
+
+    if is_locked_at(auth, user_id, chosen, &client).await? {
+        return Err(unauthorized("invalid passkey assertion"));
+    }
 
     // Without user verification the passkey is one factor, like a password.
     if !verified.user_verified {

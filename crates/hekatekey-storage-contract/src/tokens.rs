@@ -6,9 +6,9 @@ use hekatekey_identity::audit::{AuditEventType, AuditQuery, NewAuditEvent};
 use hekatekey_identity::client::ScopeSet;
 use hekatekey_identity::refresh::{
     generate_refresh_token, hash_refresh_token, FamilyRevocationReason, NewRefreshFamily,
-    RefreshExchange, RefreshPolicy, RefreshRejection,
+    RefreshExchange, RefreshPolicy, RefreshRejection, RefreshRule,
 };
-use hekatekey_identity::session::SessionLimits;
+use hekatekey_identity::session::{SessionLimits, SessionRule};
 use hekatekey_identity::signing_key::{
     generate_signing_key, generate_signing_key_for, publishable_jwks, KeyEncryptionKey,
     SigningAlgorithm, SigningKeyState,
@@ -62,6 +62,17 @@ fn family(account: &Account, client: &str, offline: bool) -> NewRefreshFamily {
     }
 }
 
+/// Limits longer than any here, with this idle timeout.
+fn rule(idle_timeout: Duration) -> RefreshRule {
+    RefreshRule {
+        policy: RefreshPolicy {
+            idle_timeout,
+            absolute_lifetime: Duration::days(30),
+        },
+        session: SessionRule::every(SessionLimits::lasting(Duration::days(30))),
+    }
+}
+
 /// A family and its first token.
 async fn start(stores: &Stores, account: &Account, client: &str, offline: bool) -> (Uuid, String) {
     let token = generate_refresh_token();
@@ -78,8 +89,8 @@ async fn start(stores: &Stores, account: &Account, client: &str, offline: bool) 
 async fn exchange(stores: &Stores, presented: &str) -> (RefreshExchange, String) {
     let next = generate_refresh_token();
     let (from, to) = (hash_refresh_token(presented), hash_refresh_token(&next));
-    let idle = RefreshPolicy::default().idle_timeout;
-    let outcome = stores.refresh_tokens.exchange(&from, &to, idle).await;
+    let rule = rule(Duration::days(14));
+    let outcome = stores.refresh_tokens.exchange(&from, &to, &rule).await;
     (outcome.unwrap(), next)
 }
 
@@ -158,25 +169,86 @@ pub async fn renewing_keeps_the_refresh_token(stores: &Stores) {
     let hash = hash_refresh_token(&token);
     let (_, before) = tokens.inspect(&hash).await.unwrap().unwrap();
     for _ in 0..2 {
-        let renewed = tokens.renew(&hash, Duration::days(3)).await.unwrap();
+        let renewed = tokens.renew(&hash, &rule(Duration::days(3))).await.unwrap();
         assert!(matches!(
             renewed,
             RefreshExchange::Rotated { generation: 1, .. }
         ));
     }
     let (status, after) = tokens.inspect(&hash).await.unwrap().unwrap();
-    assert!(status.session_active);
+    assert!(status.session.unwrap().is_open(Utc::now()));
+    assert!(after.renewed_at > before.renewed_at);
+    assert_eq!(after.created_at, before.created_at);
     assert!(after.idle_expires_at > before.idle_expires_at);
     assert_eq!(after.used_at, None);
     assert_eq!(after.generation, 1);
     assert!(tokens.inspect("unknown").await.unwrap().is_none());
 
     // Unused for too long.
-    let renewed = tokens.renew(&hash, Duration::seconds(-1)).await.unwrap();
-    assert!(matches!(renewed, RefreshExchange::Rotated { .. }));
-    let (outcome, _) = exchange(stores, &token).await;
+    let renewed = tokens.renew(&hash, &rule(Duration::zero())).await.unwrap();
+    assert_eq!(rejection(&renewed), Some(RefreshRejection::IdleExpired));
+}
+
+/// What a family and its session were given is judged again by the limits in
+/// force when a token is used.
+pub async fn a_limit_shortened_since_ends_what_was_issued_before(stores: &Stores) {
+    let account = account(stores).await;
+    let tokens = &stores.refresh_tokens;
+    let long = rule(Duration::days(14));
+    let none = SessionLimits::lasting(Duration::zero());
+    let (offline, token) = start(stores, &account, "app", true).await;
+    let hash = hash_refresh_token(&token);
+    let mut short = long;
+    short.policy.absolute_lifetime = Duration::zero();
+    // The session does not matter to offline access.
+    short.session = SessionRule::every(none);
+    let refused = tokens.exchange(&hash, "next", &short).await.unwrap();
+    let expired = Some(RefreshRejection::FamilyExpired);
+    assert_eq!(rejection(&refused), expired);
+    short.policy = rule(Duration::zero()).policy;
+    let refused = tokens.renew(&hash, &short).await.unwrap();
     let idle = Some(RefreshRejection::IdleExpired);
-    assert_eq!(rejection(&outcome), idle);
+    assert_eq!(rejection(&refused), idle);
+    assert_eq!(revoked_for(stores, offline).await, None);
+    let kept = tokens.renew(&hash, &long).await.unwrap();
+    assert!(matches!(kept, RefreshExchange::Rotated { .. }));
+
+    // The session's: its longest, and its idle limit.
+    let ended = Some(RefreshRejection::SessionEnded);
+    let idle = SessionLimits {
+        idle: Some(Duration::zero()),
+        ..long.session.regular
+    };
+    for limits in [none, idle] {
+        let (online, token) = start(stores, &account, "app", false).await;
+        let mut short = long;
+        short.session.regular = limits;
+        let hash = hash_refresh_token(&token);
+        let refused = tokens.exchange(&hash, "next", &short).await.unwrap();
+        assert_eq!(rejection(&refused), ended);
+        let revoked = revoked_for(stores, online).await;
+        assert_eq!(revoked, Some(FamilyRevocationReason::SessionEnded));
+    }
+    // A remembered session lasts only where people are remembered.
+    let limits = SessionLimits {
+        remember_me: true,
+        ..long.session.regular
+    };
+    let session = Uuid::new_v4();
+    let remembered =
+        stores
+            .sessions
+            .create_session(session, account.user, account.org, limits, None, None);
+    remembered.await.unwrap();
+    let account = Account { session, ..account };
+    let (_, token) = start(stores, &account, "app", false).await;
+    let hash = hash_refresh_token(&token);
+    let kept = tokens.renew(&hash, &long).await.unwrap();
+    assert!(matches!(kept, RefreshExchange::Rotated { .. }));
+    let mut forgotten = long;
+    forgotten.session.remembered = None;
+    let refused = tokens.renew(&hash, &forgotten).await.unwrap();
+    assert_eq!(rejection(&refused), ended);
 }
 
 pub async fn rotation_is_audited_with_the_rotation(stores: &Stores) {
@@ -185,7 +257,7 @@ pub async fn rotation_is_audited_with_the_rotation(stores: &Stores) {
     let tokens = &stores.refresh_tokens;
     let event = || Some(NewAuditEvent::new(AuditEventType::TokenIssued).org(account.org));
     let (first, second) = (hash_refresh_token(&token), "second");
-    let day = Duration::days(1);
+    let day = &rule(Duration::days(1));
     let recorded = || async {
         let query = AuditQuery {
             org_id: Some(account.org),
@@ -219,7 +291,7 @@ pub async fn ending_a_session_ends_its_families(stores: &Stores) {
         .await
         .unwrap();
     let status = tokens.family_status(online).await.unwrap().unwrap();
-    assert!(!status.session_active && status.family.revoked_at.is_none());
+    assert!(status.session.unwrap().revoked_at.is_some() && status.family.revoked_at.is_none());
     let (outcome, _) = exchange(stores, &token).await;
     let ended = Some(FamilyRevocationReason::SessionEnded);
     assert_eq!(rejection(&outcome), Some(RefreshRejection::SessionEnded));

@@ -56,13 +56,15 @@ async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult
         !org.suspended,
     );
     if let Value::Object(stored) = state.keycloak().realm_document(org.org_id).await? {
-        for (key, value) in stored {
+        // One kept before it was a setting is not in force.
+        let kept = stored.into_iter().filter(|(key, _)| !is_setting(key));
+        for (key, value) in kept {
             realm[key] = value;
         }
     }
     realm["notBefore"] = json!(org.tokens_not_before.map_or(0, |at| at.timestamp()));
     let settings = state.org_settings(org.org_id).await?;
-    let own = own_settings(state, org.org_id).await?;
+    let (own, _) = own_settings(state, org.org_id).await?;
     let deployment = state.global_settings().await?;
     lifetimes(&mut realm, &settings, &own, &deployment);
     sign_in(&mut realm, &settings);
@@ -143,14 +145,17 @@ const SIGN_IN: [&str; 3] = [
     "duplicateEmailsAllowed",
 ];
 
-/// The organization's own settings, as stored.
-async fn own_settings(state: &HekatekeyState, org_id: Uuid) -> KcResult<OrganizationSettings> {
+/// The organization's own settings, as stored, and their version.
+async fn own_settings(
+    state: &HekatekeyState,
+    org_id: Uuid,
+) -> KcResult<(OrganizationSettings, Option<i64>)> {
     let scope = SettingsScope::Organization(org_id);
     let Some(row) = state.settings.store.get(scope).await? else {
-        return Ok(OrganizationSettings::default());
+        return Ok((OrganizationSettings::default(), None));
     };
     load_stored(&row.document)
-        .map(|(settings, _)| settings)
+        .map(|(settings, _)| (settings, Some(row.version)))
         .map_err(|e| KcError::internal("reading organization settings", e))
 }
 
@@ -216,7 +221,7 @@ fn set_policies(
             return Err(KcError::bad_request(format!("{PASSWORD_POLICY}: a string")));
         }
     }
-    let current = BruteForce::of(in_force.hardening.lockout.as_ref());
+    let current = brute_force(in_force);
     let wanted = current.with(body).map_err(KcError::bad_request)?;
     if wanted != current {
         own.brute_force = Some(wanted);
@@ -224,10 +229,50 @@ fn set_policies(
     Ok(())
 }
 
+/// The brute-force settings in force: with the protection off, its numbers
+/// are still the realm's.
+fn brute_force(settings: &EffectiveSettings) -> BruteForce {
+    let own = settings.brute_force.clone();
+    own.unwrap_or_else(|| BruteForce::of(settings.hardening.lockout.as_ref()))
+}
+
+/// What a new `passwordPolicy` of `org_id` cannot be met together with: an
+/// account has one password, which follows the deployment's policy and the
+/// rules of every organization it belongs to.
+async fn contradictions(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    body: &Map<String, Value>,
+) -> KcResult<Vec<String>> {
+    if !body.get(PASSWORD_POLICY).is_some_and(Value::is_string) {
+        return Ok(Vec::new());
+    }
+    let snapshot = state.settings().await?;
+    let settings = snapshot.for_org(org_id);
+    let rules = &settings.password_rules;
+    let told = |with: &str| format!("{PASSWORD_POLICY} (no password also meets {with})");
+    let mut found = Vec::new();
+    let deployment = &snapshot.global().password_policy;
+    if rules.contradicts(&PasswordRules::between(
+        deployment.min_length,
+        deployment.max_length,
+    )) {
+        found.push(told("the deployment's policy"));
+    }
+    for (other, settings) in snapshot.organizations() {
+        if other == org_id || !rules.contradicts(&settings.password_rules) {
+            continue;
+        }
+        let slug = state.keycloak().realm(other).await?.and_then(|o| o.slug);
+        found.push(told(&format!("that of realm {}", realm_name(other, slug))));
+    }
+    found.sort();
+    Ok(found)
+}
+
 /// The realm's password rules and brute-force settings.
 fn policies(realm: &mut Value, settings: &EffectiveSettings, own: &OrganizationSettings) {
-    let shown = BruteForce::of(settings.hardening.lockout.as_ref());
-    for (field, value) in shown.fields() {
+    for (field, value) in brute_force(settings).fields() {
         realm[field] = value;
     }
     if let Some(policy) = &own.password_policy {
@@ -288,9 +333,34 @@ async fn apply_settings(
     org_id: Uuid,
     body: &Map<String, Value>,
 ) -> KcResult<()> {
-    let in_force = state.org_settings(org_id).await?;
-    let deployment = state.global_settings().await?;
-    let before = own_settings(state, org_id).await?;
+    // Another change in between is read again, not overwritten.
+    for _ in 0..5 {
+        if try_settings(state, admin, org_id, body).await? {
+            return Ok(());
+        }
+    }
+    Err(KcError::conflict(
+        "the realm's settings are being changed by someone else: try again",
+    ))
+}
+
+/// [`apply_settings`], unless the settings changed while it was deciding:
+/// then `false`, and nothing is written.
+async fn try_settings(
+    state: &HekatekeyState,
+    admin: &Admin,
+    org_id: Uuid,
+    body: &Map<String, Value>,
+) -> KcResult<bool> {
+    // What `body` changes is judged by what is stored, not by a copy.
+    let deployment = state
+        .settings
+        .reload()
+        .await
+        .map_err(|e| KcError::internal("reading settings", e))?
+        .global();
+    let (before, version) = own_settings(state, org_id).await?;
+    let in_force = before.apply(&deployment);
     let mut settings = before.clone();
     set_lifetimes(body, &mut settings, &in_force, &deployment)?;
     set_policies(body, &mut settings, &in_force)?;
@@ -332,7 +402,7 @@ async fn apply_settings(
         settings.registration_email_as_username = Some(email);
     }
     if settings == before {
-        return Ok(());
+        return Ok(true);
     }
     if !admin.operator {
         return Err(KcError::forbidden());
@@ -347,13 +417,20 @@ async fn apply_settings(
         _ => None,
     };
     let scope = SettingsScope::Organization(org_id);
-    state.settings.store.put(scope, &document, by).await?;
+    let store = &state.settings.store;
+    if store
+        .replace(scope, &document, version, by)
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
     state
         .settings
         .reload()
         .await
         .map_err(|e| KcError::internal("reloading settings", e))?;
-    Ok(())
+    Ok(true)
 }
 
 struct SignInSwitches {
@@ -408,15 +485,13 @@ async fn keep_fields(
 ) -> KcResult<()> {
     let mut document = state.keycloak().realm_document(org_id).await?;
     if let Some(obj) = document.as_object_mut() {
-        obj.remove(SIGNING_ALGORITHM);
+        obj.retain(|key, _| !is_setting(key));
     }
     for (key, value) in body {
         let key = key.as_str();
         if value.is_null()
-            || key == SIGNING_ALGORITHM
             || LIVE.contains(&key)
-            || in_settings(key)
-            || SIGN_IN.contains(&key)
+            || is_setting(key)
             || key == mail::FIELD
             || REALM_COLLECTIONS.contains(&key)
         {
@@ -431,9 +506,12 @@ async fn keep_fields(
     Ok(())
 }
 
-/// Whether `field` is one of [`lifetimes`], [`policies`] or [`pages`].
-fn in_settings(field: &str) -> bool {
+/// Whether `field` is a setting of the organization's: one of
+/// [`lifetimes`], [`policies`], [`pages`] or [`sign_in`], or its signing algorithm.
+fn is_setting(field: &str) -> bool {
     field == ACCESS_TOKEN_LIFESPAN
+        || field == SIGNING_ALGORITHM
+        || SIGN_IN.contains(&field)
         || field == PASSWORD_POLICY
         || field == SECURITY_HEADERS
         || languages::FIELDS.contains(&field)
@@ -661,6 +739,7 @@ pub(super) async fn create(
     // endpoints, and `hekatekey import`.
     let mut inert = keycloak_realm::realm_without_effect(&body);
     inert.extend(keycloak_realm::realm_contents(&body));
+    inert.extend(contradictions(&state, org.org_id, &body).await?);
     log_without_effect("realm", &name, &inert);
     let response = created(&state, &format!("/admin/realms/{name}")).await;
     Ok(without_effect(response, &inert))
@@ -784,7 +863,8 @@ pub(super) async fn update(
             json!({ "changes": changes }),
         )
         .await;
-    let inert = keycloak_realm::realm_without_effect(&body);
+    let mut inert = keycloak_realm::realm_without_effect(&body);
+    inert.extend(contradictions(&state, realm.org_id, &body).await?);
     log_without_effect("realm", &realm.name, &inert);
     let response = StatusCode::NO_CONTENT.into_response();
     Ok(without_effect(response, &inert))

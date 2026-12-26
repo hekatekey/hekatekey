@@ -203,8 +203,14 @@ async fn serve(
             };
         }
         if tail == "/protocol/saml" {
-            return crate::saml::idp_routes::serve_realm_idp_sso(&state, &realm, &issuer, request)
+            return crate::saml::idp_routes::serve_realm_idp(&state, &realm, &issuer, request)
                 .await;
+        }
+        if let Some(name) = tail.strip_prefix("/protocol/saml/clients/") {
+            return crate::saml::idp_routes::serve_realm_idp_initiated(
+                &state, &realm, &issuer, name, request,
+            )
+            .await;
         }
         if let Some(page) = tail.strip_prefix("/protocol/openid-connect/3p-cookies/") {
             if !matches!(*request.method(), Method::GET | Method::HEAD) {
@@ -640,8 +646,16 @@ async fn wrap_refresh_token(
         .refresh_store()
         .inspect_bound(&hekatekey_identity::refresh::hash_refresh_token(opaque))
         .await?;
-    // Until its idle limit, which is never past the family's end.
-    let lifetime = stored.map_or(0, |found| found.token.idle_expires_at.timestamp() - now);
+    let sessions = &config.settings.sessions;
+    // Until its idle limit, or its session's end.
+    let ends_at = stored.as_ref().map(|found| {
+        let session = found.status.session.as_ref();
+        let idle = found.token.idle_expires_at;
+        session
+            .filter(|_| !found.status.family.offline)
+            .map_or(idle, |session| idle.min(session.ends_at(&sessions.rule())))
+    });
+    let lifetime = ends_at.map_or(0, |at| at.timestamp() - now);
     let mut claims = Map::new();
     claims.insert("exp".into(), json!(now + lifetime));
     claims.insert("iat".into(), json!(now));

@@ -21,11 +21,16 @@ pub struct World {
 }
 
 pub async fn world(label: &str) -> Option<World> {
+    world_with(label, json!({})).await
+}
+
+/// [`world`] in a deployment with `settings`.
+pub async fn world_with(label: &str, settings: Value) -> Option<World> {
     let Some((pool, db)) = isolated_pool(label).await else {
         eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
         return None;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&pool, settings).await;
     Some(world_on(app, pool, db).await)
 }
 
@@ -137,8 +142,8 @@ impl World {
     }
 
     /// Run `sql`: tests move time by editing what is stored.
-    pub async fn sql(&self, sql: &str) {
-        sqlx::query(sql).execute(&self.pool).await.unwrap();
+    pub async fn sql(&self, sql: impl AsRef<str>) {
+        sqlx::query(sql.as_ref()).execute(&self.pool).await.unwrap();
     }
 
     pub async fn number(&self, sql: &str) -> i64 {

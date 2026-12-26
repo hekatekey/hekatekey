@@ -182,7 +182,7 @@ normalized: trimmed, without a trailing slash.
 | `secureCookies` | bool | `false` | global | Add `Secure` to the session cookie. Turn on whenever the server is reached over HTTPS. |
 | `sessionTtlHours` | integer 1–8760 | `168` | global | Lifetime of a sign-in session. An organization has `sessions.maxSeconds` instead. |
 | `sessionIdleTimeoutSeconds` | integer 60–31536000 or `null` | `null` | global | A session unused this long ends. `null`: only its lifetime ends it. An organization has `sessions.idleSeconds`. |
-| `userLinkTtlSeconds` | integer 60–86400 | `3600` | **organization** only | How long the link of a password reset asked for on the organization's own pages is good. |
+| `userLinkTtlSeconds` | integer 60–86400 | `3600` | **organization** only | How long the link of a password reset asked for on the organization's own pages is good. On the deployment's pages, the shortest among the account's organizations. |
 | `adminLinkTtlSeconds` | integer 60–86400 | `3600` | **organization** only | The same for one an administrator sent (`execute-actions-email`, whose `lifespan` wins). |
 | `loginWithEmailAllowed` | bool | `true` | **organization** only | Whether members may sign in to this organization with their email besides their user name. `false`: the user name only (a member who was never given one keeps signing in with the email, which is then the user name). Only where the organization is known: its realm endpoints and its own clients. Also changed by the realm's Admin API. |
 | `registrationEmailAsUsername` | bool | `false` | **organization** only | The realm Admin and Account APIs take the email as the user name: a `username` sent is not used, and a user without an email is refused. The name changes only together with the email of the account itself, so not for an account the organization did not create or shares with another one. |
@@ -209,12 +209,28 @@ The deployment's refresh tokens have `tokens.refreshIdleTimeoutSeconds` and
 lifetimes of its own: `lifetimes` in its policy (`accessTokenSeconds`,
 `sessionIdleSeconds`, `sessionMaxSeconds`, `offlineSessionIdleSeconds`,
 `offlineSessionMaxSeconds`), or Keycloak's `access.token.lifespan` and
-`client.session.*` attributes. No online refresh token outlives its session.
+`client.session.*` attributes, where `-1` or `0` sets none and an
+`access.token.lifespan` of `-1` is the longest the deployment gives. Its session
+limits cannot be set above its realm's; its access tokens may last longer than
+its realm's, never longer than the deployment's. No access token nor online
+refresh token outlives its session.
 
 Using a session is stored at most every 5 minutes or tenth of its idle limit,
-whichever is shorter, so one can end that much before the limit. A changed idle
-limit holds from the session's next use, a changed lifetime from the next
-sign-in.
+whichever is shorter, so one can end that much before the limit. A shorter limit
+holds at once for sessions and refresh tokens that are already running, and a
+session that was to be remembered ends when its organization stops allowing it.
+A longer one is for the next sign-in.
+
+A session that runs out tells no client: that is no logout. Signing out of it, or
+signing in again in its place, still reaches the clients it signed the user in to.
+
+A session that enters another organization counts that organization's lifetime
+from when the person signed in: once it is over, they sign in again.
+
+Over the Admin API a value equal to the deployment's is not stored as the
+organization's own (a representation read and written back would otherwise fix
+all of them), so it follows the deployment when that changes. Set it here to fix
+it.
 
 A sign-in that names no organization (`POST /auth/login`, passkeys, a client
 of every organization outside a realm) takes the email only: user names belong
@@ -228,15 +244,23 @@ organization is known.
 | `lockout.maxFailures` | integer 1–100 | `5` | global | Failed sign-ins (password or second factor) within the window that lock the account. A locked account answers exactly like a wrong password. |
 | `lockout.windowSeconds` | integer 60–86400 | `1800` | global | How far back failures are counted. |
 | `lockout.lockSeconds` | integer 60–86400 | `900` | global | How long a lock lasts. |
-| `rateLimit.maxRequests` | integer 1–100000 | `30` | global | Requests per client address per window on each sign-in endpoint (sign-up, login, MFA verification, unseal). Over the limit: 429 with `Retry-After`. If the limiter's storage fails, requests are refused (503), never let through. |
-| `rateLimit.windowSeconds` | integer 1–86400 | `300` | global | The window. The same limit applies to `POST /auth/password/forgot`. |
+| `rateLimit.maxRequests` | integer 1–100000 | `30` | global | Requests per client address per window on each sign-in endpoint (sign-up, login, MFA verification, password change and reset, unseal), and, for the password grant, per user name of each confidential client or per address of a public one. Over the limit: 429 with `Retry-After`. If the limiter's storage fails, requests are refused (503), never let through. |
+| `rateLimit.windowSeconds` | integer 1–86400 | `300` | global | The window. The same limit applies to `POST /auth/password/forgot`. One reset link is good for 10 tries. |
+| `passwordGrantRateLimit.maxRequests` / `.windowSeconds` | integers 1–1000000 / 1–86400 | `600` / `60` | global | Password grants of one confidential client per window, whoever they are for. Over it, or over `rateLimit` for one user name: 429 `temporarily_unavailable` with `Retry-After`. |
 | `trustedProxies` | list of CIDR / addresses | `[]` | global | This deployment's own reverse proxies. Empty: the TCP peer address is always the client. When the peer is in this list, `X-Forwarded-For` is read from the right, skipping trusted hops; the first untrusted entry is the client. Never list networks untrusted parties can connect from. |
 
 An organization can have its own rule: `bruteForce` in its settings, set with
-the realm's Admin API or by a platform operator. It replaces `lockout` for the
-accounts that belong to that organization only. An account of several
-organizations always has the deployment's `lockout`, so that the weakest of
-them does not decide for all. Rate limiting is global.
+the realm's Admin API or by a platform operator. Failures at
+the organization are then counted apart, under its rule, and lock the account
+there only. The organization's administrators see and clear that count. An
+account of several organizations is also under `lockout`, counted over all of
+them, and a sign-in needs both to allow it; one of a single organization is
+under that organization's rule only. A sign-in that names no organization is
+checked at the one it lands in. Rate limiting is global.
+
+Requests for the same account are checked one after the other within a server
+process, so `failureFactor` is exact there; with several, each of the others
+may check one more password at the same time.
 
 | `bruteForce` field | Keycloak | Default | Meaning |
 |---|---|---|---|
@@ -277,12 +301,16 @@ signing up with a new organization has the deployment's only.
 | `regexPattern(p)` | The whole password matches. No look-around or back-references. |
 | `passwordHistory(n)` | Not the current password nor the ones before it, `n` in all, up to 24. |
 | `passwordAge(days)` | Not a password set in the last days, up to 24 of them. |
-| `forceExpiredPasswordChange(days)` | An older password is changed at the next authorization request. Signing in through an identity provider or with a passkey is not affected. |
-| `maxAuthAge(seconds)` | How recent the sign-in must be to change the password on the hosted page. |
+| `forceExpiredPasswordChange(days)` | An older password is changed at the next authorization request, by someone who used it less than `maxAuthAge` ago; otherwise they sign in again first. A session started through an identity provider or with a passkey is not affected. |
+| `maxAuthAge(seconds)` | How recent the sign-in must be to change the password on the hosted page. `300` if not said. |
 | `passwordBlacklist(file)` | The built-in list of common passwords. The file is not read. |
 | `hashAlgorithm`, `hashIterations`, `recoveryCodesWarningThreshold` | Accepted, without effect. |
 
 Earlier passwords are kept, hashed, only while a rule looks back at them.
+
+Rules no password can meet together with the deployment's policy or with
+another organization that has members in common are stored, and reported in the
+`Hekatekey-Without-Effect` header and the log.
 
 ### Pages of an organization
 
@@ -453,6 +481,13 @@ Each change is an audit event of the administrator's organization:
 `saml_signing_key_retired`. For a key that must stop signing now, take the three
 steps in a row; Service Providers refuse sign-ins until they have the new
 certificate.
+
+A realm imported from Keycloak with `--unseal-passphrase-file` has a key of its
+own, and the steps above do not change what it signs with. Its metadata has the
+certificate of that key first and the deployment's after it. When every Service
+Provider of the organization trusts the deployment's certificate, an owner or
+administrator gives the imported key up with
+`DELETE /organizations/current/saml/signing-key`; `GET` shows its certificate.
 
 In the other direction, a SAML identity provider of an organization
 (`/organizations/current/saml/providers`) has a list of certificates,

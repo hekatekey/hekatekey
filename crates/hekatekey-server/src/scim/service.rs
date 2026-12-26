@@ -17,7 +17,7 @@ use hekatekey_identity::scim::resource::{check_schemas, normalize};
 use hekatekey_identity::scim::schema::ResourceKind;
 use hekatekey_identity::scim::store::{
     AccountEmail, GroupWrite, ScimGroupRecord, ScimStoreError, ScimUserRecord, UserUpdate,
-    UserWrite,
+    UserWrite, PASSWORD_NOT_PROVISIONED,
 };
 use hekatekey_identity::scim::{ScimError, ENTERPRISE_USER_SCHEMA};
 use hekatekey_identity::security_event::{CredentialChangeType, CredentialType, InitiatingEntity};
@@ -327,6 +327,7 @@ impl UserInput {
             role: self.role,
             active: self.active,
             password_hash,
+            keep_passwords: 0,
             account_email,
             account_display_name: account_display_name(self),
         }
@@ -570,6 +571,13 @@ async fn update_user(
             }
         }
         if let Some(password) = next.password.clone() {
+            // First, and the same whatever the password is.
+            let may = ctx.store().may_set_password(ctx.caller.org_id, id).await;
+            if !may.map_err(|e| internal("reading who may set a password", e))? {
+                return Err(store_error(ScimStoreError::Mutability(
+                    PASSWORD_NOT_PROVISIONED.into(),
+                )));
+            }
             if is_current_password(ctx, id, &password).await? {
                 next.password = None;
             }
@@ -602,9 +610,6 @@ async fn update_user(
                 Some((plain, hash)) if plain == password => Some(hash.clone()),
                 _ => {
                     let hash = hash_new_password(ctx, Holder::Account(id), password).await?;
-                    new_password::retire_current(&ctx.state, id)
-                        .await
-                        .map_err(|e| internal("keeping the previous password", e.message()))?;
                     hashed = Some((password.clone(), hash.clone()));
                     Some(hash)
                 }
@@ -614,7 +619,12 @@ async fn update_user(
         let attributes_changed = next.user_name != now.user_name
             || next.document != now.document
             || next.external_id != now.external_id;
-        let write = next.write(&ctx.caller, password_hash, email);
+        let mut write = next.write(&ctx.caller, password_hash, email);
+        if write.password_hash.is_some() {
+            write.keep_passwords = new_password::keeps(&ctx.state, id)
+                .await
+                .map_err(|e| internal("reading the password rules", e.message()))?;
+        }
         match ctx
             .store()
             .update_user(ctx.caller.org_id, id, record.revision, &write)

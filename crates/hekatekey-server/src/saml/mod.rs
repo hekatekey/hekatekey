@@ -4,22 +4,25 @@
 //! - Phase 1 — Service Provider (SP) endpoints: metadata, login, ACS ([`sp_routes`])
 //! - Phase 2 — Identity Provider (IdP) endpoints: metadata, SSO, SLO ([`idp_routes`])
 //!   with the sign-in between a request and its response ([`sign_in`])
-//!   and Keycloak realm aliases (`/realms/{realm}/protocol/saml[/descriptor]`)
+//!   and Keycloak's realm endpoint (`/realms/{realm}/protocol/saml`)
+//! - Single logout, by the browser and from server to server ([`logout`])
 //! - The signing key and its rollover (`/auth/saml-signing-keys`) ([`signing_keys`])
 
 pub mod admin;
 pub mod idp_routes;
+pub mod logout;
 pub(crate) mod sign_in;
 pub mod signing_keys;
 pub mod sp_routes;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
 use chrono::Utc;
 use hekatekey_identity::audit::{AuditEventType, NewAuditEvent};
 use hekatekey_identity::saml::keys::{
-    generate_saml_signing_key, published, NewSamlSigningKey, SamlSigningKey,
+    generate_saml_signing_key, published, seal_label, NewSamlSigningKey, SamlSigningKey,
 };
 use hekatekey_identity::saml::store::SamlStorage;
 use hekatekey_identity::saml::xmldsig::{SamlSigningAlgorithm, SamlXmlSigner};
@@ -33,15 +36,13 @@ use crate::{internal_error, ApiError};
 /// SAML 2.0 service shared across routes via [`HekatekeyState`].
 pub struct SamlService {
     pub(crate) store: Arc<dyn SamlStorage>,
-    /// The signer opened last. Which key is active is read every time, so an
-    /// activation on one instance takes effect on all of them at once.
-    signer: Mutex<Option<(String, Arc<SamlXmlSigner>)>>,
+    /// The signers opened so far, by key. Which key signs is read every time,
+    /// so an activation on one instance takes effect on all of them at once.
+    signers: Mutex<HashMap<String, Arc<SamlXmlSigner>>>,
 }
 
-/// The label a SAML signing key's private half is sealed under.
-fn key_label(kid: &str) -> String {
-    format!("saml-signing-key:{kid}")
-}
+/// Signers kept open; past it, all are opened again.
+const MAX_OPEN_SIGNERS: usize = 64;
 
 fn sealed() -> ApiError {
     ApiError::new(
@@ -59,7 +60,7 @@ async fn new_key(state: &HekatekeyState) -> Result<NewSamlSigningKey, ApiError> 
         .map_err(|e| failed(&e))?;
     let sealed_private = state
         .tokens
-        .seal_secret(&key_label(&key.kid), &key.private_pkcs8)
+        .seal_secret(&seal_label(&key.kid), &key.private_pkcs8)
         .map_err(|e| failed(&e))?;
     Ok(NewSamlSigningKey {
         kid: key.kid,
@@ -73,7 +74,7 @@ impl SamlService {
     pub fn with_storage(storage: &Storage) -> Self {
         Self {
             store: storage.saml.clone(),
-            signer: Mutex::new(None),
+            signers: Mutex::new(HashMap::new()),
         }
     }
 
@@ -107,49 +108,83 @@ impl SamlService {
         })
     }
 
-    /// The XMLDSig signer of the active SAML signing key. Fails with 503 if
-    /// sealed.
+    /// The XMLDSig signer of organization `org_id`: its own key when it
+    /// brought one, else the deployment's active key. Fails with 503 if sealed.
     pub(crate) async fn signer(
         &self,
         state: &HekatekeyState,
+        org_id: Uuid,
     ) -> Result<Arc<SamlXmlSigner>, ApiError> {
-        let (key, sealed) = self.active_key(state).await?;
-        if let Some((kid, signer)) = &*self.signer.lock().expect("saml signer lock") {
-            if *kid == key.kid {
+        if state.is_sealed() {
+            return Err(sealed());
+        }
+        let own = self
+            .store
+            .realm_saml_key(org_id)
+            .await
+            .map_err(|e| internal_error("loading the realm's SAML signing key", e))?;
+        let (kid, certificate_pem, sealed) = match own {
+            Some((key, sealed)) => (key.kid, key.certificate_pem, sealed),
+            None => {
+                let (key, sealed) = self.active_key(state).await?;
+                (key.kid, key.certificate_pem, sealed)
+            }
+        };
+        if let Some(signer) = self.signers.lock().expect("saml signer lock").get(&kid) {
+            // An imported key's id is not enough: its certificate may be
+            // another one of the same key.
+            if signer.cert_pem() == certificate_pem {
                 return Ok(signer.clone());
             }
         }
         let pkcs8 = state
             .tokens
-            .open_secret(&key_label(&key.kid), &sealed)
+            .open_secret(&seal_label(&kid), &sealed)
             .map_err(|e| internal_error("opening the SAML signing key", e))?;
         let signer = Arc::new(
             SamlXmlSigner::from_pkcs8_and_cert(
                 SamlSigningAlgorithm::RsaSha256,
                 &pkcs8,
-                &key.certificate_pem,
+                &certificate_pem,
             )
             .map_err(|e| internal_error("initializing SAML XML signer", e))?,
         );
-        *self.signer.lock().expect("saml signer lock") = Some((key.kid, signer.clone()));
+        let mut signers = self.signers.lock().expect("saml signer lock");
+        if signers.len() >= MAX_OPEN_SIGNERS {
+            signers.clear();
+        }
+        signers.insert(kid, signer.clone());
         Ok(signer)
     }
 
-    /// The certificates the identity provider metadata publishes, the one that
-    /// signs first. Fails with 503 if sealed.
+    /// The certificates organization `org_id`'s identity provider metadata
+    /// publishes, the one that signs first. The deployment's follow a key of
+    /// the organization's own, which can so be given up. Fails with 503 if
+    /// sealed.
     pub(crate) async fn published_certificates(
         &self,
         state: &HekatekeyState,
+        org_id: Uuid,
     ) -> Result<Vec<String>, ApiError> {
         self.active_key(state).await?;
+        let own = self
+            .store
+            .realm_saml_key(org_id)
+            .await
+            .map_err(|e| internal_error("loading the realm's SAML signing key", e))?;
         let keys = self
             .store
             .list_saml_keys()
             .await
             .map_err(|e| internal_error("listing the SAML signing keys", e))?;
-        Ok(published(&keys)
+        Ok(own
+            .map(|(key, _)| key.certificate_pem)
             .into_iter()
-            .map(|key| key.certificate_pem.clone())
+            .chain(
+                published(&keys)
+                    .into_iter()
+                    .map(|key| key.certificate_pem.clone()),
+            )
             .collect())
     }
 
