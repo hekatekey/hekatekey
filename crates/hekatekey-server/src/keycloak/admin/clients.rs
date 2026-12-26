@@ -39,7 +39,7 @@ use hekatekey_identity::keycloak_storage::MapperContainer;
 use hekatekey_identity::oauth_client::{
     generate_client_secret, ClientSource, NewOAuthClient, OAuthClient, TokenEndpointAuthMethod,
 };
-use hekatekey_identity::protocol_mapper::ProtocolMapper;
+use hekatekey_identity::protocol_mapper::{ProtocolMapper, OPENID_CONNECT};
 use hekatekey_identity::saml::keycloak::is_saml;
 use hekatekey_identity::storage::StoredClientPolicy;
 use serde::Deserialize;
@@ -752,9 +752,11 @@ pub(super) async fn list(
             out.push(full(&state, &admin, &realm, client, keycloak_id).await?);
         }
     }
+    let mut own = state.keycloak().all_protocol_mappers(realm.org_id).await?;
     for sp in saml_clients::all(&state, &realm).await? {
         if asked_for(&sp.entity_id) {
-            out.push(saml_clients::representation(&sp));
+            let own = own.remove(&saml_clients::container(&sp));
+            out.push(saml_clients::representation(&sp, &own.unwrap_or_default()));
         }
     }
     Ok(Json(Value::Array(page(out, q.first, q.max))))
@@ -767,7 +769,8 @@ pub(super) async fn get(
 ) -> KcResult<Json<Value>> {
     let realm = admin.realm(&state, &realm).await?;
     if let Some(sp) = saml_clients::find(&state, &realm, &id).await? {
-        return Ok(Json(saml_clients::representation(&sp)));
+        let own = saml_clients::mappers_of(&state, &sp).await?;
+        return Ok(Json(saml_clients::representation(&sp, &own)));
     }
     let client = client_by_uuid(&state, &realm, &id).await?;
     scopes::all(&state, &realm).await?;
@@ -827,7 +830,7 @@ pub(super) async fn create(
     {
         return Err(exists());
     }
-    let protocol_mappers = mappers::given(&body)?;
+    let protocol_mappers = mappers::given(OPENID_CONNECT, &body)?;
     admin.check_mappers(&[], protocol_mappers.as_deref().unwrap_or_default())?;
     let client_scopes = given_scopes(&state, &realm, &body).await?;
     if let Some(wanted) = &client_scopes {
@@ -984,7 +987,7 @@ pub(super) async fn update(
         }
     }
     let enabled = flag(&body, "enabled").unwrap_or(client.enabled);
-    let protocol_mappers = mappers::given(&body)?;
+    let protocol_mappers = mappers::given(OPENID_CONNECT, &body)?;
     if let Some(wanted) = &protocol_mappers {
         let current = state
             .keycloak()

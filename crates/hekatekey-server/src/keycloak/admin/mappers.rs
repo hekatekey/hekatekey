@@ -12,12 +12,13 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
 use hekatekey_identity::keycloak_storage::{MapperContainer, MapperWrite};
-use hekatekey_identity::protocol_mapper::{check_count, ProtocolMapper};
+use hekatekey_identity::protocol_mapper::{check_count, ProtocolMapper, OPENID_CONNECT};
+use hekatekey_identity::saml::keycloak as saml;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::clients::{client_by_uuid, client_to_change, client_uuid};
-use super::{created, scopes, Admin, KcError, KcResult, Realm};
+use super::{created, saml_clients, scopes, Admin, KcError, KcResult, Realm};
 use crate::HekatekeyState;
 
 /// The ProtocolMapperRepresentation of `mapper`.
@@ -30,14 +31,14 @@ fn taken() -> KcError {
 }
 
 /// The mappers of a list of representations, no two of one name.
-fn parse_all(body: &Value) -> KcResult<Vec<ProtocolMapper>> {
+fn parse_all(protocol: &str, body: &Value) -> KcResult<Vec<ProtocolMapper>> {
     let items = body
         .as_array()
         .ok_or_else(|| KcError::bad_request("the protocol mappers must be a list"))?;
     check_count(items.len()).map_err(KcError::bad_request)?;
     let mut mappers: Vec<ProtocolMapper> = Vec::new();
     for item in items {
-        let mapper = ProtocolMapper::parse(item).map_err(KcError::bad_request)?;
+        let mapper = ProtocolMapper::parse(protocol, item).map_err(KcError::bad_request)?;
         if mappers
             .iter()
             .any(|m| m.name == mapper.name && m.protocol == mapper.protocol)
@@ -50,10 +51,13 @@ fn parse_all(body: &Value) -> KcResult<Vec<ProtocolMapper>> {
 }
 
 /// The `protocolMappers` a client's or scope's representation gives.
-pub(super) fn given(body: &Map<String, Value>) -> KcResult<Option<Vec<ProtocolMapper>>> {
+pub(super) fn given(
+    protocol: &str,
+    body: &Map<String, Value>,
+) -> KcResult<Option<Vec<ProtocolMapper>>> {
     match body.get("protocolMappers") {
         None | Some(Value::Null) => Ok(None),
-        Some(mappers) => parse_all(mappers).map(Some),
+        Some(mappers) => parse_all(protocol, mappers).map(Some),
     }
 }
 
@@ -80,6 +84,7 @@ enum On {
 struct Target {
     realm: Realm,
     container: MapperContainer,
+    protocol: &'static str,
     /// Its path under the realm.
     path: String,
 }
@@ -94,9 +99,17 @@ async fn target(
 ) -> KcResult<Target> {
     let realm = admin.realm(state, realm).await?;
     admin.check_token_settings(change)?;
+    let mut protocol = OPENID_CONNECT;
     let (container, path) = match on {
         On::Client => {
-            let client = if change {
+            let client = if let Some(sp) = saml_clients::find(state, &realm, id).await? {
+                protocol = saml::PROTOCOL;
+                let client = saml_clients::as_client(&sp);
+                if change {
+                    admin.check_client(state, &realm, &client).await?;
+                }
+                client
+            } else if change {
                 client_to_change(state, admin, &realm, id).await?
             } else {
                 client_by_uuid(state, &realm, id).await?
@@ -113,6 +126,7 @@ async fn target(
     Ok(Target {
         realm,
         container,
+        protocol,
         path,
     })
 }
@@ -183,7 +197,7 @@ async fn create(
     body: Value,
 ) -> KcResult<Response> {
     let target = target(&state, &admin, on, true, &realm, &id).await?;
-    let mapper = ProtocolMapper::parse(&body).map_err(KcError::bad_request)?;
+    let mapper = ProtocolMapper::parse(target.protocol, &body).map_err(KcError::bad_request)?;
     target.add(&state, std::slice::from_ref(&mapper)).await?;
     Ok(created(
         &state,
@@ -203,7 +217,9 @@ async fn create_all(
     body: Value,
 ) -> KcResult<StatusCode> {
     let target = target(&state, &admin, on, true, &realm, &id).await?;
-    target.add(&state, &parse_all(&body)?).await?;
+    target
+        .add(&state, &parse_all(target.protocol, &body)?)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -235,7 +251,7 @@ async fn update(
     }
     let wanted = ProtocolMapper {
         id: current.id,
-        ..ProtocolMapper::parse(&body).map_err(KcError::bad_request)?
+        ..ProtocolMapper::parse(target.protocol, &body).map_err(KcError::bad_request)?
     };
     match state
         .keycloak()

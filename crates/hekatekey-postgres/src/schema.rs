@@ -1064,6 +1064,11 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         description: "Keycloak's SAML clients: settings, roles, sessions and a realm's own key",
         sql: crate::saml_store::CLIENT_MIGRATIONS,
     },
+    Migration {
+        version: "0020_saml_protocol_mappers",
+        description: "Protocol mappers of SAML clients",
+        sql: crate::keycloak_mapper_store::SAML_MIGRATIONS,
+    },
 ];
 
 /// Compute the lowercase hex SHA-256 digest of a migration SQL bundle.

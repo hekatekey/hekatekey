@@ -10,7 +10,7 @@ use hekatekey_identity::keycloak_storage::{
 use hekatekey_identity::oauth_client::{
     generate_client_id, ClientMetadata, ClientSource, NewOAuthClient,
 };
-use hekatekey_identity::protocol_mapper::ProtocolMapper;
+use hekatekey_identity::protocol_mapper::{ProtocolMapper, OPENID_CONNECT};
 use hekatekey_identity::role::{MemberStatus, Role};
 use serde_json::json;
 use uuid::Uuid;
@@ -49,20 +49,26 @@ async fn client(stores: &Stores, org_id: Uuid, name: &str) -> String {
 }
 
 fn mapper(name: &str, claim: &str) -> ProtocolMapper {
-    ProtocolMapper::parse(&json!({
-        "name": name, "protocol": "openid-connect",
-        "protocolMapper": "oidc-hardcoded-claim-mapper",
-        "config": { "claim.name": claim, "claim.value": "x", "jsonType.label": "String",
-                    "access.token.claim": "true" }
-    }))
+    ProtocolMapper::parse(
+        OPENID_CONNECT,
+        &json!({
+            "name": name, "protocol": "openid-connect",
+            "protocolMapper": "oidc-hardcoded-claim-mapper",
+            "config": { "claim.name": claim, "claim.value": "x", "jsonType.label": "String",
+                        "access.token.claim": "true" }
+        }),
+    )
     .unwrap()
 }
 
 fn audience(name: &str, client: &str) -> ProtocolMapper {
-    ProtocolMapper::parse(&json!({
-        "name": name, "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
-        "config": { "included.client.audience": client, "access.token.claim": "true" }
-    }))
+    ProtocolMapper::parse(
+        OPENID_CONNECT,
+        &json!({
+            "name": name, "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
+            "config": { "included.client.audience": client, "access.token.claim": "true" }
+        }),
+    )
     .unwrap()
 }
 

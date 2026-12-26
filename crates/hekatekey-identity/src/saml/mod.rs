@@ -16,6 +16,7 @@ pub mod keycloak;
 pub mod keycloak_key;
 pub mod keys;
 pub mod logout;
+pub mod mappers;
 pub mod metadata;
 pub mod models;
 pub mod name_id;
@@ -90,6 +91,9 @@ pub const STATUS_INVALID_NAME_ID_POLICY: &str =
 /// Second level: some participant's session may still be open.
 pub const STATUS_PARTIAL_LOGOUT: &str = "urn:oasis:names:tc:SAML:2.0:status:PartialLogout";
 pub const ATTRNAME_FORMAT_BASIC: &str = "urn:oasis:names:tc:SAML:2.0:attrname-format:basic";
+pub const ATTRNAME_FORMAT_URI: &str = "urn:oasis:names:tc:SAML:2.0:attrname-format:uri";
+pub const ATTRNAME_FORMAT_UNSPECIFIED: &str =
+    "urn:oasis:names:tc:SAML:2.0:attrname-format:unspecified";
 pub const AUTHN_CONTEXT_PASSWORD_PROTECTED: &str =
     "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport";
 /// Any method this list has no class for (passkeys, brokered sign-ins).

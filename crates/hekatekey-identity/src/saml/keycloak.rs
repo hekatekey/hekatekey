@@ -172,7 +172,7 @@ pub fn apply(
     };
     apply_members(body, &mut client, &mut unsupported)?;
     apply_attributes(body, &mut client, &mut unsupported)?;
-    apply_mappings(body, &mut client, &mut unsupported);
+    apply_scopes(body, &mut client, &mut unsupported);
     settle_urls(&mut client)?;
     if !client.sign_response && !client.sign_assertion {
         unsupported.push(format!(
@@ -376,9 +376,9 @@ fn apply_attributes(
     Ok(())
 }
 
-/// What the assertion says besides the `NameID`: Keycloak's default mapper,
-/// or nothing.
-fn apply_mappings(
+/// Whether the realm's default mapper applies: what the client's own say is
+/// [`super::mappers`]'.
+fn apply_scopes(
     body: &Map<String, Value>,
     client: &mut UpdateSamlServiceProvider,
     unsupported: &mut Vec<String>,
@@ -399,15 +399,6 @@ fn apply_mappings(
                 unsupported.push(format!("client scope {scope:?} adds nothing to assertions"));
             }
         }
-    }
-    for mapper in body
-        .get("protocolMappers")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let name = mapper.get("name").and_then(Value::as_str).unwrap_or("?");
-        unsupported.push(format!("protocol mapper {name:?} is not applied"));
     }
 }
 

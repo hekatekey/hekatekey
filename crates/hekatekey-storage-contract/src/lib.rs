@@ -220,6 +220,7 @@ macro_rules! saml_contract {
             saml::a_saml_key_is_rolled_over_one_step_at_a_time,
             saml::instances_agree_on_one_saml_key,
             saml::a_service_provider_keeps_its_settings,
+            saml::a_service_provider_takes_its_mappers_with_it,
             saml::an_ended_session_leaves_its_service_providers_to_be_told,
             saml::a_persistent_name_id_is_given_once,
             saml::a_realm_may_have_its_own_saml_key,

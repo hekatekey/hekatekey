@@ -4,6 +4,8 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, SubsecRound, Utc};
+use hekatekey_identity::keycloak_storage::MapperContainer;
+use hekatekey_identity::protocol_mapper::ProtocolMapper;
 use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::saml::keys::{generate_saml_signing_key, NewSamlSigningKey};
 use hekatekey_identity::saml::models::{
@@ -270,6 +272,37 @@ pub async fn a_service_provider_keeps_its_settings(SamlStores { saml, stores }: 
     assert_eq!(updated.unwrap().unwrap().settings, update.settings);
     let found = saml.get_service_provider_by_url_name(acme, "one").await;
     assert!(found.unwrap().is_none());
+}
+
+pub async fn a_service_provider_takes_its_mappers_with_it(
+    SamlStores { saml, stores }: &SamlStores,
+) {
+    let keycloak = stores.keycloak.clone().expect("Keycloak storage");
+    let acme = org(stores, "Acme").await;
+    let (mut containers, mut sps) = (Vec::new(), Vec::new());
+    for name in ["one.test", "two.test"] {
+        let sp = new_sp(acme, name, None);
+        let sp = saml.create_service_provider(&sp).await.unwrap();
+        let mapper = ProtocolMapper::parse(
+            "saml",
+            &serde_json::json!({
+                "name": name, "protocolMapper": "saml-hardcode-attribute-mapper",
+                "config": { "attribute.name": "a", "attribute.value": "1" }
+            }),
+        );
+        let mapper = [mapper.unwrap()];
+        let container = MapperContainer::Client(format!("saml:{}", sp.id));
+        let added = keycloak.add_protocol_mappers(acme, &container, &mapper);
+        assert!(added.await.unwrap());
+        let found = keycloak.protocol_mappers(acme, &container).await;
+        assert_eq!(found.unwrap(), mapper);
+        containers.push(container);
+        sps.push(sp);
+    }
+    let deleted = saml.delete_service_provider(acme, sps[0].id).await;
+    assert!(deleted.unwrap());
+    let left = keycloak.all_protocol_mappers(acme).await.unwrap();
+    assert_eq!(left.keys().collect::<Vec<_>>(), [&containers[1]]);
 }
 
 fn participant(sp: &SamlServiceProvider, user_id: Uuid, session_id: Uuid) -> NewSamlParticipant {

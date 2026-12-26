@@ -15,18 +15,20 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::keycloak_storage::MapperContainer;
 use hekatekey_identity::oauth_client::{ClientMetadata, ClientSource, OAuthClient};
+use hekatekey_identity::protocol_mapper::ProtocolMapper;
 use hekatekey_identity::saml::keycloak::{self as rules, SIGNING_CERTIFICATE};
 use hekatekey_identity::saml::keys::generate_saml_signing_key;
 use hekatekey_identity::saml::models::{
-    NewSamlServiceProvider, SamlServiceProvider, UpdateSamlServiceProvider,
+    AssertionAttributes, NewSamlServiceProvider, SamlServiceProvider, UpdateSamlServiceProvider,
 };
 use hekatekey_identity::saml::xmldsig::cert_pem_to_base64_body;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::clients::{actor, client_uuid, org_clients};
-use super::{Admin, KcError, KcResult, Realm};
+use super::{mappers, Admin, KcError, KcResult, Realm};
 use crate::auth::login_hardening::ClientContext;
 use crate::clients::registration::audit;
 use crate::saml::sign_in::client_id;
@@ -76,10 +78,40 @@ pub(super) fn as_client(sp: &SamlServiceProvider) -> OAuthClient {
     }
 }
 
-pub(super) fn representation(sp: &SamlServiceProvider) -> Value {
+pub(super) fn representation(sp: &SamlServiceProvider, own: &[ProtocolMapper]) -> Value {
     let mut map = rules::representation(sp);
     map.insert("id".into(), json!(client_uuid(&client_id(sp.id))));
-    Value::Object(map)
+    let mut value = Value::Object(map);
+    mappers::show(&mut value, own);
+    value
+}
+
+/// What the client's own mappers hang on.
+pub(super) fn container(sp: &SamlServiceProvider) -> MapperContainer {
+    MapperContainer::Client(client_id(sp.id))
+}
+
+pub(super) async fn mappers_of(
+    state: &HekatekeyState,
+    sp: &SamlServiceProvider,
+) -> KcResult<Vec<ProtocolMapper>> {
+    let store = state.keycloak();
+    Ok(store.protocol_mappers(sp.org_id, &container(sp)).await?)
+}
+
+/// Make `wanted`, when given, the client's own mappers.
+async fn replace_mappers(
+    state: &HekatekeyState,
+    sp: &SamlServiceProvider,
+    wanted: Option<Vec<ProtocolMapper>>,
+) -> KcResult<()> {
+    if let Some(wanted) = wanted {
+        let store = state.keycloak();
+        store
+            .replace_protocol_mappers(sp.org_id, &container(sp), &wanted)
+            .await?;
+    }
+    Ok(())
 }
 
 /// What `body` asks for, all of it applied, or a refusal that says why not.
@@ -160,6 +192,9 @@ pub(super) async fn create(
     body: &Map<String, Value>,
 ) -> KcResult<Uuid> {
     let wanted = wanted(body, None)?;
+    let own = mappers::given(rules::PROTOCOL, body)?;
+    admin.check_token_settings(wanted.settings.attributes != AssertionAttributes::Roles)?;
+    admin.check_mappers(&[], own.as_deref().unwrap_or_default())?;
     check_free(state, realm, &wanted, None).await?;
     let sp = state
         .saml
@@ -177,6 +212,7 @@ pub(super) async fn create(
             settings: wanted.settings,
         })
         .await?;
+    replace_mappers(state, &sp, own).await?;
     let event = AuditEventType::SamlClientCreated;
     audited(state, admin, realm, context, event, &sp).await;
     Ok(client_uuid(&client_id(sp.id)))
@@ -197,8 +233,14 @@ pub(super) async fn update(
         ));
     }
     let wanted = wanted(body, Some(sp))?;
+    let own = mappers::given(rules::PROTOCOL, body)?;
+    admin.check_token_settings(wanted.settings.attributes != sp.settings.attributes)?;
+    if let Some(own) = &own {
+        admin.check_mappers(&mappers_of(state, sp).await?, own)?;
+    }
     check_free(state, realm, &wanted, Some(sp.id)).await?;
-    save(state, admin, context, realm, sp, &wanted).await
+    save(state, admin, context, realm, sp, &wanted).await?;
+    replace_mappers(state, sp, own).await
 }
 
 async fn save(

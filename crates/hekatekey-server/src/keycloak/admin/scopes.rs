@@ -17,7 +17,7 @@ use axum::Json;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::client_scope;
 use hekatekey_identity::keycloak_storage::{ClientScopeRow, KeycloakStore, MapperContainer};
-use hekatekey_identity::protocol_mapper::ProtocolMapper;
+use hekatekey_identity::protocol_mapper::{ProtocolMapper, OPENID_CONNECT};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
@@ -91,7 +91,7 @@ fn summary(scope: &ClientScopeRow, with_description: bool) -> Value {
 /// The stored part of a representation, its name and the mappers it gives.
 fn parse(body: Value) -> KcResult<(String, Value, Option<Vec<ProtocolMapper>>)> {
     let mut body = object(body)?;
-    let given = mappers::given(&body)?;
+    let given = mappers::given(OPENID_CONNECT, &body)?;
     body.remove("protocolMappers");
     let (name, representation) = client_scope::parse(body).map_err(KcError::bad_request)?;
     Ok((name, representation, given))

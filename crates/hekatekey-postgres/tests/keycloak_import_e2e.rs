@@ -21,6 +21,7 @@ use hekatekey_identity::keycloak_import::ImportRun;
 use hekatekey_identity::keycloak_import::{
     parse_realm_export, plan_import, ImportOptions, ImportPlan, Severity,
 };
+use hekatekey_identity::keycloak_storage::MapperContainer;
 use hekatekey_identity::oauth_client::RegistrationPolicy;
 use hekatekey_identity::org_store::OrganizationStore;
 use hekatekey_identity::role::Role;
@@ -613,7 +614,13 @@ fn saml_plan(
             "saml_idp_initiated_sso_url_name": "portal",
             "saml_assertion_consumer_url_post": "https://portal.example.test/acs",
         },
-        "protocolMappers": [{ "name": "department" }],
+        "protocolMappers": [
+            { "name": "department", "protocol": "saml",
+              "protocolMapper": "saml-user-attribute-mapper",
+              "config": { "user.attribute": "department", "attribute.name": "dept" } },
+            { "name": "script", "protocol": "saml", "protocolMapper": "script-policy.js",
+              "config": { "attribute.name": "x" } },
+        ],
     }));
     clients.push(serde_json::json!({
         "clientId": "second", "protocol": "saml",
@@ -673,10 +680,11 @@ async fn saml_clients_come_with_their_roles_ids_and_signing_key() {
     };
     let (plan, key) = saml_plan(options());
     let portal = told(&plan.findings, &subject);
-    for reported in ["wildcard", "saml.encrypt", "\"department\""] {
+    for reported in ["wildcard", "saml.encrypt", "\"script\""] {
         assert!(portal.contains(reported), "{reported}: {portal}");
     }
     assert!(!portal.contains("ecp"), "off is what this server does");
+    assert!(!portal.contains("department"), "{portal}");
     let second = told(&plan.findings, "client:second");
     assert!(second.contains("Skipped"), "{second}");
 
@@ -707,6 +715,11 @@ async fn saml_clients_come_with_their_roles_ids_and_signing_key() {
     assert_eq!(sp.acs_url, "https://portal.example.test/acs");
     assert_eq!(sp.name_id_format, NAMEID_FORMAT_PERSISTENT);
     assert!(sp.sign_assertion && sp.sign_response);
+    let mappers = hekatekey_postgres::storage(pool.clone()).keycloak.unwrap();
+    let client = MapperContainer::Client(format!("saml:{}", sp.id));
+    let mappers = mappers.protocol_mappers(org, &client).await.unwrap();
+    assert_eq!(mappers.len(), 1);
+    assert_eq!(mappers[0].name, "department");
     assert_eq!(
         sp.settings.idp_initiated_url_name.as_deref(),
         Some("portal")

@@ -45,7 +45,7 @@ use crate::oauth_client::{
     ClientMetadata, RegistrationPolicy, CLIENT_ID_PREFIX, GRANT_AUTHORIZATION_CODE,
     GRANT_CLIENT_CREDENTIALS, GRANT_REFRESH_TOKEN,
 };
-use crate::protocol_mapper::{check_count, ProtocolMapper};
+use crate::protocol_mapper::{check_count, ProtocolMapper, OPENID_CONNECT};
 use crate::role::Role;
 use crate::saml::keycloak as saml_client;
 use crate::saml::keycloak_key::{active_key, ExportedKey, KEY_PROVIDER};
@@ -454,6 +454,8 @@ pub struct PlannedSamlClient {
     /// Keycloak's `clientId`: the Service Provider's entity id.
     pub keycloak_client_id: String,
     pub client: UpdateSamlServiceProvider,
+    /// Its own protocol mappers.
+    pub protocol_mappers: Vec<ProtocolMapper>,
 }
 
 /// A realm or client role, kept for the realm-compatibility layer
@@ -726,14 +728,19 @@ pub fn plan_import(
 // ── client scopes and protocol mappers ───────────────────────────────────
 
 /// The mappers of `subject` the server honours; the others are reported.
-fn plan_mappers(mappers: &[Value], subject: &str, report: &mut Report) -> Vec<ProtocolMapper> {
+fn plan_mappers(
+    protocol: &str,
+    mappers: &[Value],
+    subject: &str,
+    report: &mut Report,
+) -> Vec<ProtocolMapper> {
     let mut kept: Vec<ProtocolMapper> = Vec::new();
     for representation in mappers {
         let name = representation
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let refused = match ProtocolMapper::parse(representation) {
+        let refused = match ProtocolMapper::parse(protocol, representation) {
             Ok(mapper) if kept.iter().any(|m| m.name == mapper.name) => {
                 "another mapper has its name".to_string()
             }
@@ -780,7 +787,7 @@ fn plan_client_scopes(export: &RealmExport, report: &mut Report) -> Vec<PlannedC
             Ok((name, representation)) => planned.push(PlannedClientScope {
                 name,
                 representation,
-                mappers: plan_mappers(&mappers, &subject, report),
+                mappers: plan_mappers(OPENID_CONNECT, &mappers, &subject, report),
             }),
             Err(why) => report.push(Severity::Skipped, subject, why),
         }
@@ -1291,7 +1298,6 @@ fn plan_saml_client(
         "frontchannelLogout": client.frontchannel_logout,
         "redirectUris": redirect_uris,
         "attributes": client.attributes,
-        "protocolMappers": client.protocol_mappers,
     });
     if let Value::Object(known) = known {
         body.extend(known);
@@ -1309,7 +1315,9 @@ fn plan_saml_client(
             for unsupported in wanted.unsupported {
                 report.push(Severity::Changed, subject.clone(), unsupported);
             }
+            let mappers = &client.protocol_mappers;
             Some(PlannedSamlClient {
+                protocol_mappers: plan_mappers(saml_client::PROTOCOL, mappers, &subject, report),
                 keycloak_client_id: client.client_id.clone(),
                 client: wanted.client,
             })
@@ -1622,7 +1630,7 @@ fn plan_client(
         ),
         optional: client.optional_client_scopes.clone().unwrap_or_default(),
     });
-    let protocol_mappers = plan_mappers(&client.protocol_mappers, &subject, report);
+    let protocol_mappers = plan_mappers(OPENID_CONNECT, &client.protocol_mappers, &subject, report);
 
     // CORS.
     let redirect_origins: BTreeSet<String> = metadata

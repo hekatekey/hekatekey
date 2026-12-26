@@ -707,7 +707,15 @@ async fn write_saml_client(
             .id
         }
     };
-    Ok(Some(format!("saml:{id}")))
+    let client_id = format!("saml:{id}");
+    keycloak_mapper_store::replace_in(
+        tx,
+        org_id,
+        &MapperContainer::Client(client_id.clone()),
+        &client.protocol_mappers,
+    )
+    .await?;
+    Ok(Some(client_id))
 }
 
 async fn saml_client_id(

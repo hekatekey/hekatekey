@@ -28,6 +28,11 @@ macro_rules! realm {
 
 // ── the Admin API ────────────────────────────────────────────────────────
 
+/// A ProtocolMapperRepresentation.
+fn mapper(name: &str, kind: &str, config: Value) -> Value {
+    json!({ "name": name, "protocol": "saml", "protocolMapper": kind, "config": config })
+}
+
 #[tokio::test]
 async fn a_saml_client_is_managed_like_any_other() {
     let realm = realm!("saml_admin_crud");
@@ -132,6 +137,10 @@ async fn a_saml_setting_without_effect_is_refused() {
         body
     };
     let attribute = |name: &str, value: &str| json!({ "attributes": { name: value } });
+    let mappers = |mapper: Value| json!({ "protocolMappers": [mapper] });
+    let audience = mapper("aud", "saml-audience-mapper", json!({}));
+    let mut of_openid = mapper("openid", "oidc-sub-mapper", json!({}));
+    of_openid["protocol"] = "openid-connect".into();
     for (patch, about) in [
         (attribute("saml.encrypt", "true"), "saml.encrypt"),
         (attribute("saml.artifact.binding", "true"), "artifact"),
@@ -176,7 +185,9 @@ async fn a_saml_setting_without_effect_is_refused() {
         ),
         (json!({ "redirectUris": ["https://sp.test/*"] }), "wildcard"),
         (json!({ "consentRequired": true }), "consentRequired"),
-        (json!({ "protocolMappers": [{ "name": "phone" }] }), "phone"),
+        (mappers(json!({ "name": "phone" })), "protocolMapper"),
+        (mappers(audience), "saml-audience-mapper"),
+        (mappers(of_openid), "openid-connect"),
         (json!({ "clientId": " " }), "clientId"),
     ] {
         let answer = realm.call("POST", CLIENTS, refused(patch.clone())).await;
@@ -276,7 +287,7 @@ async fn a_saml_client_has_a_certificate_and_roles() {
     let of_client = &all["clientMappings"][&sp.entity_id];
     assert_eq!(of_client["mappings"][0]["name"], "editor", "{all}");
     let assertion = realm.sign_in(&Browser::new(&realm.app), &sp).await;
-    assert_eq!(assertion.attributes["Role"], ["auditor", "editor", "owner"]);
+    assert_eq!(assertion.attributes["Role"], ["auditor", "owner", "editor"]);
     // Without the scope whose mapper writes them, there are none.
     realm.put(&path, json!({ "defaultClientScopes": [] })).await;
     let assertion = realm.sign_in(&Browser::new(&realm.app), &sp).await;
@@ -318,9 +329,29 @@ async fn a_narrow_administrator_gets_no_private_key() {
     let viewer = caller("viewer@acme.test", "view-clients").await;
     let certificate = format!("{path}/certificates/saml.signing");
     let other = Sp::new("other").client(json!({}));
+    let models = format!("{path}/protocol-mappers/models");
+    let admin = json!({ "attribute.name": "Role", "attribute.value": "admin" });
+    let hardcoded = mapper("admin", "saml-hardcode-attribute-mapper", admin);
     for (method, url, body, by_manager, by_viewer) in [
         ("GET", path.clone(), json!({}), 200, 200),
         ("GET", certificate.clone(), json!({}), 200, 200),
+        ("GET", models.clone(), json!({}), 200, 200),
+        // What an assertion says is for who administers the realm.
+        ("POST", models, hardcoded.clone(), 403, 403),
+        (
+            "PUT",
+            path.clone(),
+            json!({ "protocolMappers": [hardcoded] }),
+            403,
+            403,
+        ),
+        (
+            "PUT",
+            path.clone(),
+            json!({ "defaultClientScopes": [] }),
+            403,
+            403,
+        ),
         ("PUT", path.clone(), json!({ "name": "SP" }), 204, 403),
         ("POST", CLIENTS.to_string(), other, 201, 403),
         (
@@ -430,6 +461,92 @@ async fn an_assertion_says_what_its_client_is_set_to() {
     let assertion = realm.sign_in(&browser, &sp).await;
     let left = assertion.not_on_or_after - Utc::now();
     assert!(left <= Duration::seconds(90), "{left}");
+    realm.finish().await;
+}
+
+#[tokio::test]
+async fn mappers_decide_what_an_assertion_says() {
+    let realm = realm!("saml_mappers");
+    let sp = Sp::new("sp");
+    let user = format!("/admin/realms/acme/users/{}", realm.owner.user_id);
+    let mut known = realm.call("GET", &user, json!({})).await.body;
+    known["attributes"] = json!({ "department": ["R&D", "<Ops>"] });
+    realm.put(&user, known).await;
+    let group = json!({ "name": "eng" });
+    let created = realm.call("POST", "/admin/realms/acme/groups", group).await;
+    let group = created.header("location").unwrap();
+    let group = group.rsplit('/').next().unwrap();
+    let member = format!("{user}/groups/{group}");
+    realm.put(&member, json!({})).await;
+
+    let mut client = sp.client(json!({}));
+    client["protocolMappers"] = json!([
+        mapper(
+            "department",
+            "saml-user-attribute-mapper",
+            json!({
+                "user.attribute": "department", "attribute.name": "urn:dept",
+                "attribute.nameformat": "URI Reference", "friendly.name": "Department",
+            })
+        ),
+        mapper(
+            "groups",
+            "saml-group-membership-mapper",
+            json!({ "attribute.name": "member", "full.path": "true" })
+        ),
+        mapper(
+            "rename",
+            "saml-role-name-mapper",
+            json!({ "role": "owner", "new.role.name": "boss" })
+        ),
+    ]);
+    let path = realm.client(client).await;
+    let browser = Browser::new(&realm.app);
+    let said = realm.sign_in(&browser, &sp).await.attributes;
+    assert_eq!(said["urn:dept"], ["R&D", "<Ops>"]);
+    assert_eq!(said["member"], ["/eng"]);
+    assert_eq!(said["Role"], ["boss"]);
+    let (_, request) = sp.authn(&realm.app, Utc::now(), NAMEID_FORMAT_UNSPECIFIED);
+    let url = sp.redirect(&realm.app, &request, None);
+    let xml = posted(&browser.open(&url).await.page(), "SAMLResponse");
+    assert!(xml.contains("attrname-format:uri") && xml.contains("Department"));
+
+    // By their own routes, and the next assertion follows.
+    let shown = realm.call("GET", &path, json!({})).await.body;
+    assert_eq!(shown["protocolMappers"].as_array().unwrap().len(), 3);
+    let models = format!("{path}/protocol-mappers/models");
+    let list = mapper(
+        "roles",
+        "saml-role-list-mapper",
+        json!({ "attribute.name": "roles", "single": "true" }),
+    );
+    let created = realm.call("POST", &models, list.clone()).await;
+    assert_eq!(created.status, 201, "{}", created.text);
+    let again = realm.call("POST", &models, list).await;
+    assert_eq!(again.status, 409, "{}", again.text);
+    let mut of_openid = mapper("x", "oidc-sub-mapper", json!({}));
+    of_openid["protocol"] = "openid-connect".into();
+    let refused = realm.call("POST", &models, of_openid).await;
+    assert_eq!(refused.status, 400, "{}", refused.text);
+    let by_protocol = format!("{path}/protocol-mappers/protocol/saml");
+    let all = realm.call("GET", &by_protocol, json!({})).await.body;
+    let all = all.as_array().unwrap();
+    assert_eq!(all.len(), 4);
+    let groups = all.iter().find(|m| m["name"] == "groups").unwrap();
+    let groups = format!("{models}/{}", groups["id"].as_str().unwrap());
+    let gone = realm.call("DELETE", &groups, json!({})).await;
+    assert_eq!(gone.status, 204, "{}", gone.text);
+    let said = realm.sign_in(&browser, &sp).await.attributes;
+    assert_eq!(said["roles"], ["boss"]);
+    assert!(!said.contains_key("Role") && !said.contains_key("member"));
+
+    // An update without mappers leaves them; an empty list takes them away.
+    realm.put(&path, json!({ "name": "SP" })).await;
+    assert_eq!(realm.sign_in(&browser, &sp).await.attributes, said);
+    realm.put(&path, json!({ "protocolMappers": [] })).await;
+    let said = realm.sign_in(&browser, &sp).await.attributes;
+    assert_eq!(said.keys().collect::<Vec<_>>(), ["Role"]);
+    assert_eq!(said["Role"], ["owner"]);
     realm.finish().await;
 }
 

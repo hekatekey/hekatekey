@@ -60,7 +60,7 @@ errors, nothing was written), `1` any other failure.
 | `serviceAccountsEnabled` | `client_credentials`, and a service account: a user of the realm that is no account of a person (it cannot sign in and is in no member list). |
 | Service-account user (`serviceAccountClientId`) | The client's service account, with the same id (its tokens' `sub`), its attributes, groups, realm and client roles, and `enabled`. |
 | `realm-management` roles of users, groups, roles and service accounts | The same roles in Hekatekey's `realm-management` client. The ones Hekatekey does not have (`create-client`, `impersonation`, `*-authorization`, `*-organizations`) are reported and left out. Manage-identity-providers edits and deletes a provider, but adding one, changing its endpoints, keys or client id, or linking by email takes realm-admin. |
-| SAML client (`protocol: saml`) | A service provider of the organization, with the client's attributes: signatures, certificate, NameID format, assertion consumer and logout URLs, IdP-initiated sign-in. Its `clientId` is the entity id it sends. An attribute without effect is in the report. |
+| SAML client (`protocol: saml`) | A service provider of the organization, with the client's attributes: signatures, certificate, NameID format, assertion consumer and logout URLs, IdP-initiated sign-in, and its attribute, group and role mappers. Its `clientId` is the entity id it sends. An attribute without effect is in the report. |
 | User attributes `saml.persistent.name.id.for.*` | The persistent NameID the user already has at a service provider. |
 | Active RS256 key of a realm with SAML clients | The key that realm signs SAML with, with its certificate, given `--unseal-passphrase-file`. Every other realm keeps the deployment's key. |
 | `redirectUris` | Exact `redirect_uris`; relative ones are resolved against an absolute `rootUrl`. |
@@ -162,7 +162,7 @@ import rows of the
   server relies on (`sub`, `iss`, `exp`, `scope`, `client_id`, `org_id`,
   `role`, …), mappers past the limits (a claim path of 16 segments and 256
   bytes, 1024 bytes for a configuration value, 64 mappers for a scope or a
-  client), client scopes of other protocols, and the mappers of SAML clients.
+  client), and client scopes of other protocols.
 - Identity providers, user federation, custom authentication flows, SMTP
   settings (SMTP lives in `hekatekey.toml`), user required actions and linked
   identity-provider accounts.

@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::keycloak_storage::RoleClaims;
 use crate::oidc::UserProfile;
+use crate::saml;
 
 pub const OPENID_CONNECT: &str = "openid-connect";
 
@@ -367,11 +368,11 @@ pub fn validate(mapper: &ProtocolMapper) -> Result<(), String> {
         return Err("a protocol mapper needs a name".into());
     }
     within_limits(mapper)?;
+    if mapper.protocol == saml::keycloak::PROTOCOL {
+        return saml::mappers::validate(mapper);
+    }
     if mapper.protocol != OPENID_CONNECT {
-        return Err(format!(
-            "protocol {:?} is not supported: only {OPENID_CONNECT} mappers have an effect",
-            mapper.protocol
-        ));
+        return Err(format!("protocol {:?} is not supported", mapper.protocol));
     }
     let Some(kind) = Kind::of(&mapper.protocol_mapper) else {
         return Err(unsupported(&mapper.protocol_mapper));
@@ -405,15 +406,7 @@ pub fn validate(mapper: &ProtocolMapper) -> Result<(), String> {
         Kind::UserAttribute => {
             required(USER_ATTRIBUTE)?;
         }
-        Kind::UserProperty => {
-            let property = property_name(&required(USER_ATTRIBUTE)?);
-            if !PROPERTIES.contains(&property.as_str()) {
-                return Err(format!(
-                    "{USER_ATTRIBUTE}: {property:?} is not a user property ({})",
-                    PROPERTIES.join(", ")
-                ));
-            }
-        }
+        Kind::UserProperty => mapper.check_property()?,
         Kind::HardcodedClaim => {
             let value = mapper
                 .config
@@ -523,8 +516,9 @@ pub enum Target {
 
 impl ProtocolMapper {
     /// A checked mapper from its ProtocolMapperRepresentation, with a new
-    /// id. `Err` says why it is refused.
-    pub fn parse(representation: &Value) -> Result<Self, String> {
+    /// id, for a client or client scope of `protocol`: one of another
+    /// protocol would have no effect. `Err` says why it is refused.
+    pub fn parse(protocol: &str, representation: &Value) -> Result<Self, String> {
         let body = representation
             .as_object()
             .ok_or("a protocol mapper must be an object")?;
@@ -532,7 +526,7 @@ impl ProtocolMapper {
         let mapper = Self {
             id: Uuid::now_v7(),
             name: text("name").unwrap_or_default().to_string(),
-            protocol: text("protocol").unwrap_or(OPENID_CONNECT).to_string(),
+            protocol: text("protocol").unwrap_or(protocol).to_string(),
             protocol_mapper: text("protocolMapper").unwrap_or_default().to_string(),
             config: body
                 .get("config")
@@ -547,21 +541,49 @@ impl ProtocolMapper {
                 })
                 .collect(),
         };
-        validate(&mapper).map_err(|e| format!("Invalid protocol mapper configuration: {e}"))?;
+        let checked = if mapper.protocol == protocol {
+            validate(&mapper)
+        } else {
+            Err(format!(
+                "protocol {:?}: only {protocol} mappers have an effect here",
+                mapper.protocol
+            ))
+        };
+        checked.map_err(|e| format!("Invalid protocol mapper configuration: {e}"))?;
         Ok(mapper)
     }
 
-    fn config(&self, key: &str) -> Option<&str> {
+    pub(crate) fn config(&self, key: &str) -> Option<&str> {
         self.config
             .get(key)
             .map(String::as_str)
             .filter(|v| !v.trim().is_empty())
     }
 
-    fn flag(&self, key: &str) -> bool {
+    pub(crate) fn flag(&self, key: &str) -> bool {
         self.config
             .get(key)
             .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    }
+
+    /// Whether the mapper names a property of the user.
+    pub(crate) fn check_property(&self) -> Result<(), String> {
+        let property = self
+            .config(USER_ATTRIBUTE)
+            .map(property_name)
+            .ok_or_else(|| format!("{USER_ATTRIBUTE} is required"))?;
+        if !PROPERTIES.contains(&property.as_str()) {
+            return Err(format!(
+                "{USER_ATTRIBUTE}: {property:?} is not a user property ({})",
+                PROPERTIES.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    /// The property of `subject` the mapper names.
+    pub(crate) fn property_of(&self, subject: &Subject) -> Option<String> {
+        subject.property(&property_name(self.config(USER_ATTRIBUTE)?))
     }
 
     /// The mapper with the flags older Keycloak versions did not write
@@ -820,8 +842,7 @@ impl Run<'_> {
                 self.write(kind, mapper, values);
             }
             Kind::UserProperty => {
-                let name = property_name(mapper.config(USER_ATTRIBUTE).unwrap_or_default());
-                let value = subject.property(&name);
+                let value = mapper.property_of(subject);
                 self.write(kind, mapper, value.into_iter().collect());
             }
             Kind::FullName => {
@@ -1251,7 +1272,7 @@ impl Subject {
     /// `KeycloakModelUtils.resolveAttribute`: the user's values, else the
     /// first group's that has any (its parents' when it has none itself);
     /// with `aggregate`, all of them together.
-    fn attribute(&self, name: &str, aggregate: bool) -> Vec<String> {
+    pub(crate) fn attribute(&self, name: &str, aggregate: bool) -> Vec<String> {
         let mut values = self.own_attribute(name);
         if !values.is_empty() && !aggregate {
             return values;

@@ -53,6 +53,23 @@ ALTER TABLE hekatekey_keycloak_client_scopes_seeded
     ADD COLUMN IF NOT EXISTS mappers BOOLEAN NOT NULL DEFAULT FALSE;
 "#;
 
+/// A mapper's client is an OAuth client or, as `saml:<id>`, a SAML client,
+/// and goes with either; like `hekatekey_keycloak_roles`.
+pub const SAML_MIGRATIONS: &str = r#"
+ALTER TABLE hekatekey_keycloak_protocol_mappers
+    DROP CONSTRAINT IF EXISTS hekatekey_keycloak_protocol_mappers_client_id_fkey;
+
+ALTER TABLE hekatekey_keycloak_protocol_mappers
+    ADD COLUMN IF NOT EXISTS oauth_client_id TEXT
+    GENERATED ALWAYS AS (CASE WHEN client_id LIKE 'saml:%' THEN NULL ELSE client_id END) STORED
+    REFERENCES hekatekey_oauth_clients (client_id) ON DELETE CASCADE;
+
+ALTER TABLE hekatekey_keycloak_protocol_mappers
+    ADD COLUMN IF NOT EXISTS saml_client_id UUID
+    GENERATED ALWAYS AS (CASE WHEN client_id LIKE 'saml:%' THEN substr(client_id, 6)::uuid END) STORED
+    REFERENCES hekatekey_saml_service_providers (id) ON DELETE CASCADE;
+"#;
+
 fn db_err(e: sqlx::Error) -> Error {
     Error::Internal(format!("keycloak protocol mappers: {e}"))
 }

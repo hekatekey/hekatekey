@@ -8,13 +8,12 @@
 //! assertion, and it never asks for consent (an administrator of the
 //! organization registered it).
 
-use std::collections::BTreeSet;
-
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
 use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::keycloak_storage::MapperContainer;
 use hekatekey_identity::oauth_client::{ClientMetadata, ClientSource, OAuthClient};
 use hekatekey_identity::org_store::User;
 use hekatekey_identity::saml::idp::{
@@ -22,12 +21,13 @@ use hekatekey_identity::saml::idp::{
     render_post_binding_html, SamlAttribute, SamlResponseBuildParams,
 };
 use hekatekey_identity::saml::logout::REPLAY_WINDOW;
+use hekatekey_identity::saml::mappers::evaluate;
 use hekatekey_identity::saml::models::{AssertionAttributes, SamlServiceProvider};
 use hekatekey_identity::saml::store::NewSamlParticipant;
 use hekatekey_identity::saml::{
-    name_id, ATTRNAME_FORMAT_BASIC, AUTHN_CONTEXT_PASSWORD_PROTECTED, AUTHN_CONTEXT_UNSPECIFIED,
-    NAMEID_FORMAT_EMAIL, NAMEID_FORMAT_PERSISTENT, NAMEID_FORMAT_TRANSIENT,
-    STATUS_INVALID_NAME_ID_POLICY, STATUS_NO_PASSIVE, STATUS_REQUEST_DENIED,
+    name_id, AUTHN_CONTEXT_PASSWORD_PROTECTED, AUTHN_CONTEXT_UNSPECIFIED, NAMEID_FORMAT_EMAIL,
+    NAMEID_FORMAT_PERSISTENT, NAMEID_FORMAT_TRANSIENT, STATUS_INVALID_NAME_ID_POLICY,
+    STATUS_NO_PASSIVE, STATUS_REQUEST_DENIED,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -338,33 +338,36 @@ async fn name_id(
     }
 }
 
-/// Keycloak's default mapper: one `Role` attribute per role the user has,
-/// the membership role among them, as in a realm's access tokens.
-async fn roles(
+/// The attributes the client's mappers, and the realm's default one, make of
+/// the user as stored now. Their roles include the membership role, as in a
+/// realm's access tokens.
+async fn mapped(
     state: &HekatekeyState,
-    org_id: Uuid,
+    sp: &SamlServiceProvider,
     user_id: Uuid,
+    auth_time: i64,
 ) -> Result<Vec<SamlAttribute>, ApiError> {
-    let failed = |e| internal_error("loading the user's roles", e);
-    let membership = state.orgs.get_membership(org_id, user_id).await;
-    let mut names = BTreeSet::from([membership.map_err(failed)?.role.as_str().to_string()]);
+    let failed = |e| internal_error("loading what the assertion says", e);
+    let defaults = sp.settings.attributes == AssertionAttributes::Roles;
+    let (mut mappers, mut known) = (Vec::new(), None);
     if let Some(keycloak) = &state.storage.keycloak {
-        let held = keycloak
-            .role_claims(org_id, user_id)
+        let client = MapperContainer::Client(client_id(sp.id));
+        mappers = keycloak
+            .protocol_mappers(sp.org_id, &client)
             .await
             .map_err(failed)?;
-        names.extend(held.realm);
-        names.extend(held.clients.into_values().flatten());
+        if defaults || !mappers.is_empty() {
+            let subject = keycloak.token_subject(sp.org_id, user_id).await;
+            known = subject.map_err(failed)?;
+        }
     }
-    Ok(names
-        .into_iter()
-        .map(|name| SamlAttribute {
-            name: "Role".into(),
-            name_format: Some(ATTRNAME_FORMAT_BASIC.into()),
-            friendly_name: None,
-            values: vec![name],
-        })
-        .collect())
+    let (subject, mut roles) = known.unwrap_or_default();
+    let membership = state.orgs.get_membership(sp.org_id, user_id).await;
+    roles
+        .realm
+        .push(membership.map_err(failed)?.role.as_str().to_string());
+    roles.realm.sort();
+    Ok(evaluate(&mappers, defaults, &subject, &roles, auth_time))
 }
 
 async fn assertion(
@@ -417,13 +420,11 @@ async fn assertion(
         one_time_use: settings.one_time_use,
         ..SamlResponseBuildParams::default()
     };
-    let (profile, groups, roles);
+    let mapped = mapped(state, sp, user_id, auth_time.timestamp()).await?;
+    params.attributes = &mapped;
+    let (profile, groups);
     match settings.attributes {
-        AssertionAttributes::None => {}
-        AssertionAttributes::Roles => {
-            roles = self::roles(state, org_id, user_id).await?;
-            params.attributes = &roles;
-        }
+        AssertionAttributes::None | AssertionAttributes::Roles => {}
         AssertionAttributes::Profile => {
             profile = state
                 .provider
