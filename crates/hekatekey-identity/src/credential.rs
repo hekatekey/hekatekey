@@ -51,6 +51,7 @@
 use async_trait::async_trait;
 use hekatekey_core::Error;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::org_store::{OrganizationStore, User};
@@ -86,6 +87,59 @@ pub fn verify_password(plaintext_password: &str, password_hash: &str) -> bool {
     secret_hash::verify(plaintext_password, password_hash)
 }
 
+/// Outcome of [`verify_password_equalized`]: whether the password matched,
+/// and how long the caller should wait before answering so an imported or
+/// malformed hash does not return faster than a native Argon2id check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PasswordVerification {
+    pub matched: bool,
+    pub pad_for: Duration,
+}
+
+/// Compare `plaintext_password` against `stored_hash` (or a dummy native
+/// Argon2id hash when `None`), returning the remaining delay needed to match
+/// the process's measured native Argon2id verification time.
+///
+/// - `None` or a native Argon2id hash (`!password_needs_rehash`) runs one
+///   measured native Argon2id verification and returns `pad_for = Duration::ZERO`.
+/// - An imported (PBKDF2 or foreign-parameter Argon2) or malformed hash runs
+///   [`verify_password`] without updating the native baseline and reports the
+///   remaining delay up to the native baseline in `pad_for`.
+///
+/// Blocking callers sleep with `std::thread::sleep(res.pad_for)`; async
+/// callers (such as `hekatekey-server`'s `argon2_pool`) release their blocking
+/// thread and hash permit first, then sleep with `tokio::time::sleep(res.pad_for)`
+/// so probes against imported accounts neither return early nor starve native
+/// sign-ins.
+pub fn verify_password_equalized(
+    plaintext_password: &str,
+    stored_hash: Option<&str>,
+) -> PasswordVerification {
+    match stored_hash {
+        None => {
+            let _ = secret_hash::verify_measured(plaintext_password, secret_hash::dummy_hash());
+            PasswordVerification {
+                matched: false,
+                pad_for: Duration::ZERO,
+            }
+        }
+        Some(hash) if !password_needs_rehash(hash) => {
+            let matched = secret_hash::verify_measured(plaintext_password, hash);
+            PasswordVerification {
+                matched,
+                pad_for: Duration::ZERO,
+            }
+        }
+        Some(hash) => {
+            let target = secret_hash::native_verify_duration();
+            let started = Instant::now();
+            let matched = verify_password(plaintext_password, hash);
+            let pad_for = target.saturating_sub(started.elapsed());
+            PasswordVerification { matched, pad_for }
+        }
+    }
+}
+
 /// Whether `password_hash` is anything other than an Argon2id hash with
 /// [`hash_password`]'s current parameters: an imported PBKDF2 hash, an
 /// Argon2i/Argon2d hash, or Argon2id with other costs. After a successful
@@ -96,7 +150,7 @@ pub fn password_needs_rehash(password_hash: &str) -> bool {
     let Ok(parsed) = PasswordHash::new(password_hash) else {
         return true;
     };
-    if parsed.algorithm.as_str() != "argon2id" {
+    if parsed.algorithm.as_str() != "argon2id" || parsed.salt.is_none() || parsed.hash.is_none() {
         return true;
     }
     let Ok(params) = argon2::Params::try_from(&parsed) else {
@@ -288,19 +342,14 @@ where
     /// [`CredentialStore::get_password_hash`] — both traits' doc comments
     /// point back here as the sanctioned caller.
     ///
-    /// **Constant-time with respect to account existence.** Whether
-    /// `email` matches no user at all, matches a user with no password
-    /// credential row, or matches a user whose password is simply wrong,
-    /// this function does the SAME amount of work on every path — including
-    /// always running one Argon2 verification (against a fixed, precomputed
-    /// dummy hash when there was no real hash to compare against) — before
-    /// returning the SAME
-    /// [`AuthError::InvalidCredentials`]. Argon2 is deliberately slow
-    /// (that's the point, for brute-force resistance), so skipping that
-    /// step on the "no such user" path would make the two cases
-    /// distinguishable by response latency alone, even with an identical
-    /// error message. Do not "optimize" this by early-returning before the
-    /// verify call.
+    /// **Constant-time with respect to account existence and migration state.**
+    /// Whether `email` matches no user at all, matches a user with no password
+    /// credential row, matches a user with an imported PBKDF2/foreign-Argon2
+    /// hash, or matches a user with a native Argon2id hash whose password is
+    /// wrong, this function takes at least the native Argon2id verification
+    /// duration before returning the SAME [`AuthError::InvalidCredentials`].
+    /// Do not "optimize" this by early-returning before the verify call or by
+    /// skipping the equalization wait.
     async fn authenticate(&self, email: &str, password: &str) -> Result<User, AuthError> {
         let user = self.org_store.get_user_by_email(email).await;
 
@@ -313,15 +362,11 @@ where
             Err(_) => None,
         };
 
-        let verified = match &hash {
-            Some(hash) => verify_password(password, hash),
-            None => {
-                // No real user and/or no real credential row: still pay the
-                // Argon2 cost, against a fixed dummy hash, so this branch
-                // takes the same wall-clock time as the real-hash branch.
-                verify_password(password, secret_hash::dummy_hash())
-            }
-        };
+        let check = verify_password_equalized(password, hash.as_deref());
+        if !check.pad_for.is_zero() {
+            std::thread::sleep(check.pad_for);
+        }
+        let verified = check.matched;
 
         match (user, verified) {
             (Ok(user), true) => {
@@ -430,6 +475,46 @@ mod tests {
         assert!(verify_password("pw", &keycloak));
         assert!(password_needs_rehash(&keycloak));
         assert!(password_needs_rehash("garbage"));
+    }
+
+    #[test]
+    fn imported_and_malformed_hashes_request_padding_up_to_native_baseline() {
+        let native = hash_password("hunter2").unwrap();
+        let none_check = verify_password_equalized("wrong", None);
+        assert!(!none_check.matched);
+        assert!(none_check.pad_for.is_zero());
+
+        let native_ok = verify_password_equalized("hunter2", Some(&native));
+        assert!(native_ok.matched);
+        assert!(native_ok.pad_for.is_zero());
+
+        let fast_pbkdf2 = pbkdf2_phc(
+            aws_lc_rs::pbkdf2::PBKDF2_HMAC_SHA256,
+            "pbkdf2-sha256",
+            1000,
+            "s3cret pass",
+        );
+        let imported_ok = verify_password_equalized("s3cret pass", Some(&fast_pbkdf2));
+        assert!(imported_ok.matched);
+        assert!(
+            !imported_ok.pad_for.is_zero(),
+            "fast PBKDF2 should be padded up to the native Argon2id baseline"
+        );
+        let imported_wrong = verify_password_equalized("wrong", Some(&fast_pbkdf2));
+        assert!(!imported_wrong.matched);
+        assert!(!imported_wrong.pad_for.is_zero());
+
+        // Malformed hashes and Argon2 PHC strings missing their digest must
+        // never short-circuit faster than a native verification.
+        let garbage = verify_password_equalized("pw", Some("garbage"));
+        assert!(!garbage.matched);
+        assert!(!garbage.pad_for.is_zero());
+
+        let truncated_native = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0";
+        assert!(password_needs_rehash(truncated_native));
+        let truncated = verify_password_equalized("pw", Some(truncated_native));
+        assert!(!truncated.matched);
+        assert!(!truncated.pad_for.is_zero());
     }
 
     #[test]

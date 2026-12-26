@@ -39,7 +39,9 @@ use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use hekatekey_core::Error;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 /// Counts Argon2id calls in progress; see the module doc comment.
 struct Permits {
@@ -114,6 +116,31 @@ pub(crate) fn verify(plaintext: &str, stored_hash: &str) -> bool {
     }
 }
 
+/// Like [`verify`], and records the in-permit Argon2id verification time in
+/// the process's baseline. Call only with a native (`!password_needs_rehash`)
+/// hash or [`dummy_hash`].
+#[tracing::instrument(skip_all, name = "identity.argon2.verify")]
+pub(crate) fn verify_measured(plaintext: &str, stored_hash: &str) -> bool {
+    match PasswordHash::new(stored_hash) {
+        Ok(parsed) if parsed.salt.is_some() && parsed.hash.is_some() => {
+            let (matched, elapsed) = bounded(|| {
+                let started = Instant::now();
+                let ok = Argon2::default()
+                    .verify_password(plaintext.as_bytes(), &parsed)
+                    .is_ok();
+                (ok, started.elapsed())
+            });
+            record_native_verify(elapsed);
+            matched
+        }
+        _ => false,
+    }
+}
+
+/// Measured native Argon2id verification duration in microseconds (EWMA),
+/// initialized once per process alongside [`DUMMY_HASH`].
+static NATIVE_VERIFY_US: AtomicU64 = AtomicU64::new(0);
+
 /// A hash of a fixed, never-secret plaintext, computed once per process.
 /// Used to burn the same Argon2 CPU cost a real lookup+verify would take,
 /// on the path where there was no real row to compare against at all (no
@@ -123,12 +150,49 @@ pub(crate) fn verify(plaintext: &str, stored_hash: &str) -> bool {
 /// intentionally not a secret (it is never validated against anything) —
 /// only its cost profile matters.
 static DUMMY_HASH: LazyLock<String> = LazyLock::new(|| {
-    hash("hekatekey-identity-dummy-hash-constant-time-padding")
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = Argon2::default()
+        .hash_password(
+            b"hekatekey-identity-dummy-hash-constant-time-padding",
+            &salt,
+        )
         .expect("hashing a fixed literal never fails")
+        .to_string();
+    // Calibrate the native verification time on this host CPU without
+    // acquiring `PERMITS`, so initialization can never deadlock from any
+    // call site.
+    let parsed = PasswordHash::new(&hash).expect("freshly hashed PHC string is valid");
+    let started = Instant::now();
+    let _ = Argon2::default().verify_password(b"hekatekey-dummy-calibration", &parsed);
+    let measured = u64::try_from(started.elapsed().as_micros())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    NATIVE_VERIFY_US.store(measured, Ordering::Relaxed);
+    hash
 });
+
+fn record_native_verify(elapsed: Duration) {
+    let sample = u64::try_from(elapsed.as_micros())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let _ = &*DUMMY_HASH;
+    // Two at once may lose a sample, which a moving average can spare.
+    let prev = NATIVE_VERIFY_US.load(Ordering::Relaxed);
+    // Outliers (a paused thread) count as at most four times off.
+    let clamped = sample.clamp((prev / 4).max(1), prev.saturating_mul(4).max(1));
+    let next = prev.saturating_mul(7).saturating_add(clamped) / 8;
+    NATIVE_VERIFY_US.store(next.max(1), Ordering::Relaxed);
+}
 
 pub(crate) fn dummy_hash() -> &'static str {
     &DUMMY_HASH
+}
+
+/// Current target duration for equalizing imported or malformed password
+/// verifications against native Argon2id checks.
+pub(crate) fn native_verify_duration() -> Duration {
+    let _ = &*DUMMY_HASH;
+    Duration::from_micros(NATIVE_VERIFY_US.load(Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -177,5 +241,16 @@ mod tests {
     fn dummy_hash_is_stable_and_never_verifies_a_real_password() {
         assert_eq!(dummy_hash(), dummy_hash());
         assert!(!verify("whatever a caller might type", dummy_hash()));
+    }
+
+    #[test]
+    fn native_verify_baseline_is_calibrated_and_measured_verify_checks_hashes() {
+        let baseline = native_verify_duration();
+        assert!(!baseline.is_zero());
+        let h = hash("correct horse battery staple").unwrap();
+        assert!(verify_measured("correct horse battery staple", &h));
+        assert!(!verify_measured("wrong password", &h));
+        assert!(!verify_measured("anything", "not-a-real-phc-string"));
+        assert!(!native_verify_duration().is_zero());
     }
 }

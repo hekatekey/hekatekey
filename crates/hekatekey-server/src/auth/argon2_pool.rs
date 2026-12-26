@@ -20,10 +20,11 @@ use hekatekey_identity::client::{
 };
 use hekatekey_identity::credential::{
     hash_password as sync_hash_password, password_needs_rehash,
-    verify_password as sync_verify_password, AuthError, CredentialStore,
+    verify_password as sync_verify_password, verify_password_equalized, AuthError, CredentialStore,
 };
 use hekatekey_identity::org_store::{OrganizationStore, User};
 use tokio::sync::Semaphore;
+use zeroize::Zeroizing;
 
 /// Maximum concurrent Argon2id evaluations allowed in this process.
 pub fn max_concurrency() -> usize {
@@ -34,12 +35,6 @@ pub fn max_concurrency() -> usize {
 
 static ARGON2_SEMAPHORE: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(max_concurrency())));
-
-/// Precomputed dummy hash used to burn the same Argon2id cost when an account
-/// does not exist or has no password credential row.
-static DUMMY_PASSWORD_HASH: LazyLock<String> = LazyLock::new(|| {
-    sync_hash_password("hekatekey-server-dummy-hash-constant-time-padding").unwrap_or_default()
-});
 
 /// Number of Argon2id concurrency permits currently available.
 pub fn available_permits() -> usize {
@@ -110,10 +105,26 @@ pub async fn verify_client_secret_or_dummy(
     .await
 }
 
+/// Verify `plaintext` against `stored` (or a dummy native Argon2id hash when
+/// `None`) off the async executor, then sleep asynchronously for any
+/// equalization padding after releasing the Argon2 concurrency permit so a
+/// burst of probes against imported accounts cannot starve native sign-ins.
+async fn verify_password_equalized_async(
+    plaintext: Zeroizing<String>,
+    stored: Option<String>,
+) -> Result<bool, Error> {
+    let check =
+        run_bounded(move || verify_password_equalized(&plaintext, stored.as_deref())).await?;
+    if !check.pad_for.is_zero() {
+        tokio::time::sleep(check.pad_for).await;
+    }
+    Ok(check.matched)
+}
+
 /// Authenticate `(email, password)` with constant-time account-existence
-/// padding and automatic rehash of imported/outdated hashes, running all
-/// Argon2id/PBKDF2 work through the bounded async pool so Tokio worker threads
-/// are never blocked.
+/// padding, equalized imported-hash verification timing, and automatic rehash
+/// of imported/outdated hashes, running all Argon2id/PBKDF2 work through the
+/// bounded async pool so Tokio worker threads are never blocked.
 pub async fn authenticate_password<O, C>(
     orgs: &Arc<O>,
     credentials: &Arc<C>,
@@ -130,17 +141,10 @@ where
         Err(_) => None,
     };
 
-    let plaintext = password.to_string();
-    let stored = hash.clone();
-    let verified = run_bounded(move || match stored {
-        Some(hash) => sync_verify_password(&plaintext, &hash),
-        None => {
-            let _ = sync_verify_password(&plaintext, &DUMMY_PASSWORD_HASH);
-            false
-        }
-    })
-    .await
-    .unwrap_or(false);
+    let verified =
+        verify_password_equalized_async(Zeroizing::new(password.to_string()), hash.clone())
+            .await
+            .unwrap_or(false);
 
     match (user, verified) {
         (Ok(user), true) => {
@@ -176,9 +180,32 @@ where
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
+
+    static TEST_DUMMY_CLIENT_HASH: LazyLock<String> = LazyLock::new(|| {
+        sync_hash_client_secret("hekatekey-server-test-dummy-client-secret").unwrap_or_default()
+    });
+
+    fn fast_pbkdf2_hash(password: &str) -> String {
+        use base64::engine::general_purpose::STANDARD_NO_PAD;
+        use base64::Engine;
+        let salt = b"0123456789abcdef";
+        let mut out = [0u8; 32];
+        aws_lc_rs::pbkdf2::derive(
+            aws_lc_rs::pbkdf2::PBKDF2_HMAC_SHA256,
+            std::num::NonZeroU32::new(1000).expect("non-zero"),
+            salt,
+            password.as_bytes(),
+            &mut out,
+        );
+        format!(
+            "$pbkdf2-sha256$i=1000${}${}",
+            STANDARD_NO_PAD.encode(salt),
+            STANDARD_NO_PAD.encode(out)
+        )
+    }
 
     #[test]
     fn max_concurrency_is_clamped_between_2_and_16() {
@@ -211,10 +238,59 @@ mod tests {
         assert!(!verify_client_secret_or_dummy(
             None,
             "client-secret-value".to_string(),
-            &DUMMY_PASSWORD_HASH,
+            &TEST_DUMMY_CLIENT_HASH,
         )
         .await
         .expect("dummy verify"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn imported_pbkdf2_verification_is_padded_asynchronously() {
+        let imported = fast_pbkdf2_hash("imported-secret");
+        // Warm the baseline and sample the expected padding for a fast hash.
+        let sample = verify_password_equalized("wrong", Some(&imported));
+        assert!(!sample.matched);
+        assert!(!sample.pad_for.is_zero());
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_bg = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                ticks_bg.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let started = Instant::now();
+        let wrong = verify_password_equalized_async(
+            Zeroizing::new("wrong".to_string()),
+            Some(imported.clone()),
+        )
+        .await
+        .expect("equalized wrong verify");
+        let elapsed = started.elapsed();
+        assert!(!wrong);
+        // Allow generous margin below the sampled baseline to avoid CI jitter
+        // while still failing if padding is skipped (PBKDF2-1000 is sub-ms).
+        assert!(
+            elapsed >= sample.pad_for / 2,
+            "imported PBKDF2 verify finished too quickly: {elapsed:?} vs pad {:?}",
+            sample.pad_for
+        );
+
+        let right = verify_password_equalized_async(
+            Zeroizing::new("imported-secret".to_string()),
+            Some(imported),
+        )
+        .await
+        .expect("equalized right verify");
+        assert!(right);
+
+        tokio::time::timeout(Duration::from_secs(5), ticker)
+            .await
+            .expect("async ticker must not be starved by equalization sleep")
+            .expect("ticker panicked");
+        assert_eq!(ticks.load(Ordering::Relaxed), 3);
     }
 
     /// On a single-threaded Tokio runtime (`current_thread`), if Argon2id ran
