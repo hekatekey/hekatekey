@@ -10930,14 +10930,6 @@
         "type": "object",
         "description": "Back-channel logout delivery.",
         "properties": {
-          "allowedPrivateHosts": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Host names (exact, lower case) whose logout endpoints may resolve\nto private, loopback or other special-use addresses. Empty: none may.",
-            "default": []
-          },
           "maxAttempts": {
             "type": "integer",
             "format": "int64",
@@ -10955,14 +10947,6 @@
             "format": "int64",
             "description": "Lifetime of a Logout Token (30 to 600 seconds).",
             "default": 120
-          },
-          "trustedCertificates": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Extra certificate authorities (PEM) RPs' logout endpoints may chain\nto, besides the public Web PKI.",
-            "default": []
           }
         },
         "additionalProperties": false
@@ -11032,27 +11016,11 @@
         "type": "object",
         "description": "Ping and push callbacks to clients (CIBA Core §10.2, §10.3).",
         "properties": {
-          "allowedPrivateHosts": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Host names (exact, lower case) whose notification endpoints may\nresolve to private, loopback or other special-use addresses. Empty:\nnone may — a client cannot point this server at its own network.",
-            "default": []
-          },
           "timeoutMs": {
             "type": "integer",
             "format": "int64",
             "description": "Timeout of one callback (100 to 30000 ms).",
             "default": 5000
-          },
-          "trustedCertificates": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Extra certificate authorities (PEM) endpoints may chain to, besides\nthe public Web PKI.",
-            "default": []
           }
         },
         "additionalProperties": false
@@ -11092,9 +11060,7 @@
               }
             ],
             "default": {
-              "allowedPrivateHosts": [],
-              "timeoutMs": 5000,
-              "trustedCertificates": []
+              "timeoutMs": 5000
             }
           },
           "notifyByEmail": {
@@ -12130,9 +12096,7 @@
               "intervalSeconds": 5,
               "maxExpirySeconds": 1800,
               "notification": {
-                "allowedPrivateHosts": [],
-                "timeoutMs": 5000,
-                "trustedCertificates": []
+                "timeoutMs": 5000
               },
               "notifyByEmail": true
             }
@@ -12276,11 +12240,9 @@
             ],
             "default": {
               "backchannel": {
-                "allowedPrivateHosts": [],
                 "maxAttempts": 5,
                 "timeoutMs": 5000,
-                "tokenTtlSeconds": 120,
-                "trustedCertificates": []
+                "tokenTtlSeconds": 120
               },
               "requestTtlSeconds": 600,
               "revokeOfflineTokens": false,
@@ -12459,10 +12421,8 @@
                 "maxWaitSeconds": 20
               },
               "push": {
-                "allowedPrivateHosts": [],
                 "maxAttempts": 10,
-                "timeoutMs": 10000,
-                "trustedCertificates": []
+                "timeoutMs": 10000
               },
               "subjectFormat": "iss_sub"
             }
@@ -13153,11 +13113,9 @@
               }
             ],
             "default": {
-              "allowedPrivateHosts": [],
               "maxAttempts": 5,
               "timeoutMs": 5000,
-              "tokenTtlSeconds": 120,
-              "trustedCertificates": []
+              "tokenTtlSeconds": 120
             }
           },
           "requestTtlSeconds": {
@@ -15241,14 +15199,6 @@
         "type": "object",
         "description": "Push delivery (RFC 8935).",
         "properties": {
-          "allowedPrivateHosts": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Host names (exact, lower case) whose endpoints may resolve to\nprivate, loopback or other special-use addresses. Empty: none may —\na receiver cannot point this server at its own network.",
-            "default": []
-          },
           "maxAttempts": {
             "type": "integer",
             "format": "int64",
@@ -15260,14 +15210,6 @@
             "format": "int64",
             "description": "Timeout of one delivery attempt, response included (100 to 60000\nms).",
             "default": 10000
-          },
-          "trustedCertificates": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Extra certificate authorities (PEM) receivers' endpoints may chain\nto, besides the public Web PKI — for receivers behind a private CA.",
-            "default": []
           }
         },
         "additionalProperties": false
@@ -15316,10 +15258,8 @@
               }
             ],
             "default": {
-              "allowedPrivateHosts": [],
               "maxAttempts": 10,
-              "timeoutMs": 10000,
-              "trustedCertificates": []
+              "timeoutMs": 10000
             }
           },
           "subjectFormat": {

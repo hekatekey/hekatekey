@@ -1,6 +1,7 @@
 //! The `hekatekey` binary end to end: `serve` refuses an uninitialized
 //! database, `init --seed` initializes it once and exits 2 the second time,
-//! and `serve --unseal-passphrase-file` starts unsealed and answers.
+//! and `serve --unseal-passphrase-file` starts unsealed and answers; the
+//! `[outbound]` section reaches the database and the outbound requests.
 //! Skipped when `HEKATEKEY_TEST_DATABASE_URL` is not set (only this test
 //! reads it; the binary is given the URL with `--database-url`).
 
@@ -9,6 +10,7 @@ use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::time::Duration;
 
+use hekatekey_server::testing::tls::{acceptor, TestProxy};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions;
 use uuid::Uuid;
@@ -202,6 +204,151 @@ issuer = "http://127.0.0.1:{port}"
         .await
         .unwrap();
     assert_eq!(token.status(), 200, "unsealed at start");
+
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    db.drop().await;
+}
+
+/// The database at `url` behind TLS with a certificate for `localhost`
+/// from a private CA (DER, returned with the new URL, `verify-full`).
+async fn behind_private_tls(url: &str) -> (Vec<u8>, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (ca_der, acceptor) = acceptor(&["localhost"], false);
+    let mut url = url::Url::parse(url).unwrap();
+    let database = (
+        url.host_str().unwrap_or("127.0.0.1").to_string(),
+        url.port().unwrap_or(5432),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    url.set_host(Some("localhost")).unwrap();
+    url.set_port(Some(listener.local_addr().unwrap().port()))
+        .unwrap();
+    url.set_query(Some("sslmode=verify-full"));
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let (acceptor, database) = (acceptor.clone(), database.clone());
+            tokio::spawn(async move {
+                // SSLRequest, answered with "yes".
+                let mut request = [0u8; 8];
+                client.read_exact(&mut request).await.unwrap();
+                client.write_all(b"S").await.unwrap();
+                let Ok(mut client) = acceptor.accept(client).await else {
+                    return;
+                };
+                let mut server = tokio::net::TcpStream::connect(database).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    (ca_der, url.into())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_outbound_section_reaches_the_database_and_the_proxy_the_environment_does_not() {
+    let Some(db) = Scratch::create().await else {
+        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("hekatekey-out-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(dir.join("ca.d")).unwrap();
+    let (ca_der, url) = behind_private_tls(&db.url).await;
+    let (configured, environment) = (TestProxy::start(None).await, TestProxy::start(None).await);
+    let port = free_port();
+    std::fs::write(
+        dir.join("ca.d/corporate.crt"),
+        hekatekey_server::outbound::to_pem(&[ca_der.into()]),
+    )
+    .unwrap();
+    std::fs::write(dir.join("passphrase"), "correct horse battery staple\n").unwrap();
+    std::fs::write(dir.join("password"), "operator password 1\n").unwrap();
+    std::fs::write(
+        dir.join("seed.toml"),
+        format!(
+            r#"
+unseal_passphrase_file = "passphrase"
+
+[operator]
+email = "ops@example.com"
+password_file = "password"
+
+[organization]
+name = "Example"
+
+[settings]
+issuer = "http://127.0.0.1:{port}"
+signup = "open"
+
+[settings.passwordPolicy]
+hibpCheckEnabled = true
+"#
+        ),
+    )
+    .unwrap();
+
+    // The database's certificate comes from a CA nobody told us about.
+    let config = dir.join("hekatekey.toml");
+    std::fs::write(&config, format!("database_url = \"{url}\"\n")).unwrap();
+    let (code, text) = run(&["init", "--seed", "seed.toml"], &dir);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("connecting to the database"), "{text}");
+
+    std::fs::write(
+        &config,
+        format!(
+            "database_url = \"{url}\"\n\n[outbound]\ntrusted_ca_paths = [\"ca.d\"]\n\
+             proxy_mappings = ['api\\.pwnedpasswords\\.com;http://127.0.0.1:{}']\n",
+            configured.port
+        ),
+    )
+    .unwrap();
+    let (code, text) = run(&["init", "--seed", "seed.toml"], &dir);
+    assert_eq!(code, 0, "{text}");
+
+    let elsewhere = format!("http://127.0.0.1:{}", environment.port);
+    let bind = format!("127.0.0.1:{port}");
+    let mut server = Command::new(BIN)
+        .args(["serve", "--bind", &bind])
+        .args(["--unseal-passphrase-file", "passphrase"])
+        .current_dir(&dir)
+        .env_clear()
+        .envs(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "https_proxy"].map(|k| (k, &elsewhere)))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start serve");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut ready = false;
+    for _ in 0..100 {
+        if let Ok(response) = client.get(format!("http://{bind}/readyz")).send().await {
+            if response.status() == 200 {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready, "the server answered /readyz");
+
+    // Choosing a password asks the breached-password service, which the
+    // proxy refuses here: the check fails open.
+    let signup = client
+        .post(format!("http://{bind}/auth/signup"))
+        .json(&serde_json::json!({ "email": "ada@example.com",
+            "password": "an unusual passphrase 7", "organizationName": "Acme" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signup.status(), 201);
+    let heads = configured.heads();
+    assert_eq!(heads.len(), 1);
+    assert!(
+        heads[0].starts_with("CONNECT api.pwnedpasswords.com:443 "),
+        "{}",
+        heads[0]
+    );
+    assert!(environment.heads().is_empty(), "the environment is ignored");
 
     let _ = server.kill();
     let _ = server.wait();

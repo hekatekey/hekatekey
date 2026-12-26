@@ -16,7 +16,7 @@
 //!
 //! The rules themselves (what goes on which stream, what a SET contains)
 //! are `hekatekey_identity::ssf`; storage is
-//! `hekatekey_postgres::PgSsfStore`.
+//! `hekatekey_identity::ssf::store::SsfStore`.
 //!
 //! # Receivers
 //!
@@ -46,7 +46,6 @@ use hekatekey_identity::ssf::keys::{generate_set_signing_key, open_set_signing_k
 use hekatekey_identity::ssf::store::SsfStore;
 use hekatekey_identity::ssf::Transmitter;
 use hekatekey_identity::storage::Storage;
-use hekatekey_postgres::PgPool;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
@@ -94,7 +93,6 @@ pub struct SsfService {
     /// delivers at once instead of at the next tick.
     pub(crate) wake: Notify,
     signer: Mutex<Option<(Arc<SetSigner>, Instant)>>,
-    pub(crate) push: push::PushClients,
     pub(crate) last_prune: Mutex<Option<Instant>>,
 }
 
@@ -109,10 +107,6 @@ pub(crate) fn push_authorization_label(stream_id: &str) -> String {
 }
 
 impl SsfService {
-    pub fn new(pool: PgPool) -> Self {
-        Self::with_storage(&hekatekey_postgres::storage(pool))
-    }
-
     /// The same over any backend.
     pub fn with_storage(storage: &Storage) -> Self {
         SsfService {
@@ -120,7 +114,6 @@ impl SsfService {
             outbox: storage.security_events.clone(),
             wake: Notify::new(),
             signer: Mutex::new(None),
-            push: push::PushClients::default(),
             last_prune: Mutex::new(None),
         }
     }

@@ -1,6 +1,6 @@
 //! `hekatekey.toml`: process-level connection configuration.
 //!
-//! Every identity setting lives in PostgreSQL. The file holds only what
+//! Every identity setting lives in the database. The file holds only what
 //! cannot live in the database:
 //!
 //! ```toml
@@ -14,6 +14,11 @@
 //! password_file = "smtp-password.txt"
 //! tls = "starttls"                    # starttls | tls | none
 //!
+//! [outbound]                          # optional: connections to other servers
+//! trusted_ca_paths = ["corporate-ca.pem", "ca.d"]
+//! allowed_private_hosts = ["idp.corp.example", "10.20.0.0/16"]
+//! proxy_mappings = [".*\\.corp\\.example;NO_PROXY", ".*;http://proxy.corp.example:3128"]
+//!
 //! [telemetry]                         # optional OpenTelemetry & Prometheus
 //! otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
 //! service_name = "hekatekey"
@@ -23,6 +28,9 @@
 
 use std::path::{Path, PathBuf};
 
+use hekatekey_identity::ssrf::PrivateHosts;
+use hekatekey_server::outbound::{load_trusted_cas, Outbound, OutboundConfig, ProxyMappings};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 /// The default local configuration file.
@@ -44,6 +52,8 @@ pub struct ConfigFile {
     pub smtp: Option<SmtpSection>,
     #[serde(default)]
     pub telemetry: Option<TelemetrySection>,
+    #[serde(default)]
+    pub outbound: OutboundSection,
 }
 
 impl std::fmt::Debug for ConfigFile {
@@ -53,7 +63,58 @@ impl std::fmt::Debug for ConfigFile {
             .field("database_url", &self.database_url.as_ref().map(|_| ".."))
             .field("smtp", &self.smtp)
             .field("telemetry", &self.telemetry)
+            .field("outbound", &self.outbound)
             .finish()
+    }
+}
+
+/// `[outbound]`: connections to other servers (see
+/// `hekatekey_server::outbound`). Here and not in the database because the
+/// connection to the database needs it too, and because no administrator of
+/// a running server may widen it.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct OutboundSection {
+    /// PEM files, or directories of them, with certificate authorities
+    /// trusted besides the public roots (relative to `hekatekey.toml`).
+    pub trusted_ca_paths: Vec<PathBuf>,
+    /// Host names, addresses and networks (CIDR) that URLs chosen by other
+    /// parties may reach although they are not public. Empty: none.
+    pub allowed_private_hosts: Vec<String>,
+    /// `<host pattern>;<proxy URL>` or `<host pattern>;NO_PROXY`; the first
+    /// match wins. Empty: every connection is direct.
+    pub proxy_mappings: Vec<String>,
+}
+
+impl std::fmt::Debug for OutboundSection {
+    // A proxy URL may carry a password.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboundSection")
+            .field("trusted_ca_paths", &self.trusted_ca_paths)
+            .field("allowed_private_hosts", &self.allowed_private_hosts)
+            .field("proxy_mappings", &self.proxy_mappings.len())
+            .finish()
+    }
+}
+
+impl OutboundSection {
+    /// The outbound connections of this process. `base` is the
+    /// configuration file.
+    pub fn build(&self, base: Option<&Path>) -> Result<Outbound, String> {
+        let paths: Vec<PathBuf> = self
+            .trusted_ca_paths
+            .iter()
+            .map(|path| relative_to_config(base, path))
+            .collect();
+        Outbound::new(OutboundConfig {
+            trusted_cas: load_trusted_cas(&paths)
+                .map_err(|e| format!("`outbound.trusted_ca_paths`: {e}"))?,
+            private_hosts: PrivateHosts::parse(&self.allowed_private_hosts)
+                .map_err(|e| format!("`outbound.allowed_private_hosts`: {e}"))?,
+            proxies: ProxyMappings::parse(&self.proxy_mappings)
+                .map_err(|e| format!("`outbound.proxy_mappings`: {e}"))?,
+        })
+        .map_err(|e| format!("`[outbound]`: {e}"))
     }
 }
 
@@ -142,11 +203,77 @@ pub struct SmtpSection {
     pub timeout_seconds: Option<u64>,
 }
 
+/// Parse TOML that may hold secrets: an error says where the problem is and
+/// what was expected, never the line or the value found there.
+pub fn parse_toml<T: DeserializeOwned>(raw: &str) -> Result<T, String> {
+    serde_path_to_error::deserialize(toml::Deserializer::new(raw)).map_err(|error| {
+        let path = error.path().to_string();
+        let error = error.into_inner();
+        let place = error.span().map_or(String::new(), |span| {
+            let before = raw.get(..span.start).unwrap_or(raw);
+            let line = before.matches('\n').count() + 1;
+            let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+            format!("line {line}, column {column}: ")
+        });
+        format!("{place}{}", describe(&path, error.message()))
+    })
+}
+
+/// The same for JSON.
+pub fn parse_json<T: DeserializeOwned>(raw: &str) -> Result<T, String> {
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let place =
+        |error: &serde_json::Error| format!("line {}, column {}: ", error.line(), error.column());
+    let parsed = serde_path_to_error::deserialize(&mut deserializer).map_err(|error| {
+        let path = error.path().to_string();
+        let error = error.into_inner();
+        let problem = if error.is_data() {
+            describe(&path, &error.to_string())
+        } else {
+            "not valid JSON".to_string()
+        };
+        place(&error) + &problem
+    })?;
+    // Nothing may follow the document.
+    deserializer
+        .end()
+        .map_err(|error| place(&error) + "not valid JSON")?;
+    Ok(parsed)
+}
+
+/// What a deserializer's `message` says about the key at `path`, without
+/// the value it repeats ("invalid type: string \"...\", expected ...").
+/// Only the messages known to be safe are kept.
+fn describe(path: &str, message: &str) -> String {
+    let message = message.lines().next().unwrap_or("");
+    let expected = message
+        .rsplit_once(", expected ")
+        .map_or(String::new(), |(_, expected)| {
+            let expected = expected.split(" at line ").next().unwrap_or(expected);
+            format!(", expected {expected}")
+        });
+    if message.starts_with("unknown field ") {
+        format!("unknown key `{path}`{expected}")
+    } else if let Some(rest) = message.strip_prefix("missing field `") {
+        let field = rest.split('`').next().unwrap_or("");
+        match path {
+            "." => format!("`{field}` is missing"),
+            section => format!("`{field}` is missing in `{section}`"),
+        }
+    } else if message.starts_with("invalid ") && !expected.is_empty() && path != "." {
+        format!("`{path}` has the wrong type or value{expected}")
+    } else if path != "." {
+        format!("`{path}` is not valid")
+    } else {
+        "not valid".to_string()
+    }
+}
+
 pub fn parse_config_file(raw: &str) -> Result<ConfigFile, String> {
-    let config: ConfigFile = toml::from_str(raw).map_err(|e| {
+    let config: ConfigFile = parse_toml(raw).map_err(|e| {
         format!(
-            "{e}(the configuration file may only contain `database_url`, `[smtp]` and \
-             `[telemetry]`; every other setting lives in the database)"
+            "{e} (the configuration file may only contain `database_url`, `[smtp]`, \
+             `[outbound]` and `[telemetry]`; every other setting lives in the database)"
         )
     })?;
     if let Some(telemetry) = &config.telemetry {
@@ -202,14 +329,6 @@ pub fn read_secret_file(path: &Path, what: &str) -> Result<String, String> {
     Ok(raw.trim_end_matches(['\n', '\r']).to_string())
 }
 
-pub async fn connect(url: &str, max_connections: u32) -> Result<sqlx::PgPool, String> {
-    sqlx::postgres::PgPoolOptions::new()
-        .max_connections(max_connections)
-        .connect(url)
-        .await
-        .map_err(|e| format!("connecting to the database: {e}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +352,100 @@ tls = "none"
 
         let bad = parse_config_file("issuer = \"https://id.example.com\"\n");
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn the_outbound_section_is_validated_and_closed_by_default() {
+        let build = |raw: &str| parse_config_file(raw).unwrap().outbound.build(None);
+        assert!(build("").unwrap().trusted_cas().is_empty());
+        assert!(build(
+            "[outbound]\nallowed_private_hosts = [\"idp.corp\", \"10.0.0.0/8\"]\n\
+             proxy_mappings = ['.*\\.corp;NO_PROXY', '.*;http://proxy.corp:3128']\n"
+        )
+        .is_ok());
+        for (bad, field) in [
+            ("trusted_ca_paths = [\"/nowhere.pem\"]", "trusted_ca_paths"),
+            (
+                "allowed_private_hosts = [\"*.corp\"]",
+                "allowed_private_hosts",
+            ),
+            ("proxy_mappings = [\"http://proxy:3128\"]", "proxy_mappings"),
+        ] {
+            let error = build(&format!("[outbound]\n{bad}\n")).unwrap_err();
+            assert!(error.contains(field), "{error}");
+        }
+        assert!(parse_config_file("[outbound]\nproxy = \"x\"\n").is_err());
+        let config = parse_config_file(
+            "[outbound]\nproxy_mappings = [\".*;http://u:hunter2@proxy:3128\"]\n",
+        )
+        .unwrap();
+        assert!(!format!("{config:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn parse_errors_say_where_and_what_but_never_the_value() {
+        let error = |raw: &str| parse_config_file(raw).expect_err("refused");
+        let proxy = ".*;http://u:hunter2@proxy:3128";
+        for (raw, parts) in [
+            (
+                format!("[outbound]\nproxy_mapping = [\"{proxy}\"]\n"),
+                vec![
+                    "line 2, column 1: ",
+                    "`outbound.proxy_mapping`",
+                    "`proxy_mappings`",
+                ],
+            ),
+            (
+                format!("[outbound]\nproxy_mappings = \"{proxy}\"\n"),
+                vec![
+                    "line 2, column 18: ",
+                    "`outbound.proxy_mappings`",
+                    "expected a sequence",
+                ],
+            ),
+            (
+                format!("[outbound]\nproxy_mappings = \"{proxy}, expected x\"\n"),
+                vec!["line 2, column 18: ", "expected a sequence"],
+            ),
+            (
+                "database_url = [\"postgres://u:hunter2@db/x\"]\n".to_string(),
+                vec!["line 1, column 16: ", "`database_url`", "expected a string"],
+            ),
+            (
+                "\ndatabase_urll = \"postgres://u:hunter2@db/x\"\n".to_string(),
+                vec!["line 2, column 1: ", "`database_urll`", "`database_url`"],
+            ),
+            (
+                "database_url = postgres://u:hunter2@db/x\n".to_string(),
+                vec!["line 1, ", "not valid"],
+            ),
+            (
+                "database_url = \"postgres://u:hunter2@db/x\n".to_string(),
+                vec!["line 1, ", "not valid"],
+            ),
+            (
+                "[smtp]\nfrom = \"hunter2\"\n".to_string(),
+                vec!["`host` is missing in `smtp`"],
+            ),
+        ] {
+            let error = error(&raw);
+            assert!(!error.contains("hunter2"), "{error}");
+            assert!(!error.contains('\n'), "{error}");
+            for part in parts {
+                assert!(error.contains(part), "{part}: {error}");
+            }
+        }
+        let error = parse_json::<ConfigFile>("{\"database_url\": [\"hunter2\"]}")
+            .err()
+            .unwrap();
+        assert!(error.starts_with("line 1, column "), "{error}");
+        assert!(
+            error.contains("`database_url` has the wrong type"),
+            "{error}"
+        );
+        assert!(!error.contains("hunter2"), "{error}");
+        assert!(parse_json::<ConfigFile>("{}").is_ok());
+        assert!(parse_json::<ConfigFile>("{} x").is_err());
     }
 
     #[test]

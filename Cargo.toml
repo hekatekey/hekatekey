@@ -55,6 +55,7 @@ tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_path_to_error = "0.1"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
@@ -113,6 +114,8 @@ ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "pkcs
 shake = { version = "0.1", default-features = false }
 ml-kem = { version = "0.3", default-features = false, features = ["getrandom", "zeroize"] }
 url = "2"
+# Host patterns of the outbound proxy mappings (linear-time matching).
+regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 # SCIM: Unicode normalization for user-name and filter comparisons (RFC 7644 §5, §7.8).
 unicode-normalization = "0.1"
 # Mutual TLS (RFC 8705): X.509 parsing of client certificates (subject DN,

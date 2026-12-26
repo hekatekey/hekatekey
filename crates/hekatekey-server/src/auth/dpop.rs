@@ -43,14 +43,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::storage::ClientTokenSettings;
 use hekatekey_identity::storage::{Storage, TokenBindingStore};
-use hekatekey_postgres::ClientTokenSettings;
 use hekatekey_resource::dpop::{
     check_bound_key, normalize_htu, proof_from_headers, DpopError, DpopPolicy, DpopVerifier,
     NonceIssuer, ProofRequest, ReplayCache, VerifiedProof,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
 use utoipa::ToSchema;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -93,10 +92,6 @@ pub(crate) enum ProofSite {
 }
 
 impl DpopService {
-    pub fn new(pool: PgPool) -> Self {
-        Self::with_storage(&hekatekey_postgres::storage(pool))
-    }
-
     /// The same over any backend.
     pub fn with_storage(storage: &Storage) -> Self {
         DpopService {

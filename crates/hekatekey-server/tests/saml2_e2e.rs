@@ -1223,7 +1223,7 @@ async fn a_sealed_server_leaves_the_sign_in_open() {
     let browser = Browser::new(&acme.app);
     let (id, login) = acme.open(&browser, &[]).await;
 
-    let sealed = HekatekeyState::new(pool.clone());
+    let sealed = HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {

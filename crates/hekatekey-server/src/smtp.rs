@@ -12,8 +12,9 @@ use hekatekey_core::Error;
 use hekatekey_identity::mailer::{EmailMessage, Mailer};
 use lettre::message::{header::ContentType, Mailbox, MultiPart};
 use lettre::transport::smtp::authentication::Credentials;
-use lettre::transport::smtp::client::{Tls, TlsParameters};
+use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use rustls::pki_types::CertificateDer;
 
 /// Transport security mode for [`SmtpMailer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,6 +59,9 @@ pub struct SmtpConfig {
     pub password: Option<String>,
     pub tls: SmtpTls,
     pub timeout: Duration,
+    /// Certificate authorities trusted besides the public Web PKI roots
+    /// (see `crate::outbound`).
+    pub trusted_cas: Vec<CertificateDer<'static>>,
 }
 
 impl std::fmt::Debug for SmtpConfig {
@@ -70,6 +74,7 @@ impl std::fmt::Debug for SmtpConfig {
             .field("password", &self.password.as_ref().map(|_| ".."))
             .field("tls", &self.tls)
             .field("timeout", &self.timeout)
+            .field("trusted_cas", &self.trusted_cas.len())
             .finish()
     }
 }
@@ -93,17 +98,20 @@ impl SmtpMailer {
             .parse()
             .map_err(|e| format!("invalid SMTP `from` address `{}`: {e}", config.from))?;
 
+        let tls_parameters = || {
+            let mut parameters = TlsParameters::builder(config.host.clone());
+            for certificate in &config.trusted_cas {
+                let certificate = Certificate::from_der(certificate.to_vec())
+                    .map_err(|e| format!("SMTP certificate authority: {e}"))?;
+                parameters = parameters.add_root_certificate(certificate);
+            }
+            parameters
+                .build()
+                .map_err(|e| format!("SMTP TLS parameters: {e}"))
+        };
         let tls = match config.tls {
-            SmtpTls::StartTls => {
-                let params = TlsParameters::new(config.host.clone())
-                    .map_err(|e| format!("SMTP TLS parameters: {e}"))?;
-                Tls::Required(params)
-            }
-            SmtpTls::Wrapper => {
-                let params = TlsParameters::new(config.host.clone())
-                    .map_err(|e| format!("SMTP TLS parameters: {e}"))?;
-                Tls::Wrapper(params)
-            }
+            SmtpTls::StartTls => Tls::Required(tls_parameters()?),
+            SmtpTls::Wrapper => Tls::Wrapper(tls_parameters()?),
             SmtpTls::None => Tls::None,
         };
 
@@ -190,6 +198,7 @@ mod tests {
             password: None,
             tls: SmtpTls::None,
             timeout: Duration::from_secs(10),
+            trusted_cas: Vec::new(),
         });
         assert!(ok.is_ok());
 
@@ -201,6 +210,7 @@ mod tests {
             password: None,
             tls: SmtpTls::None,
             timeout: Duration::from_secs(10),
+            trusted_cas: Vec::new(),
         });
         assert!(bad_from.is_err());
 
@@ -212,6 +222,7 @@ mod tests {
             password: None,
             tls: SmtpTls::None,
             timeout: Duration::from_secs(10),
+            trusted_cas: Vec::new(),
         });
         assert!(half_creds.is_err());
     }

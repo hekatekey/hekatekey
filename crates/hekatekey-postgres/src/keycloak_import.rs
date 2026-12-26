@@ -19,14 +19,13 @@
 //!   organization, but its password, MFA and profile are left alone.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use hekatekey_core::Error;
 use hekatekey_identity::client::{hash_client_secret, verify_client_secret_hash};
 use hekatekey_identity::keycloak_admin_roles::{realm_management_client_id, REALM_MANAGEMENT};
 use hekatekey_identity::keycloak_import::{
-    Finding, ImportPlan, PlannedClient, PlannedSamlClient, PlannedServiceAccount, PlannedUser,
-    Severity,
+    Finding, GeneratedSecret, ImportPlan, ImportRun, ImportSummary, PlannedClient,
+    PlannedSamlClient, PlannedServiceAccount, PlannedUser, Severity,
 };
 use hekatekey_identity::keycloak_storage::{service_account_username, ServiceAccount};
 use hekatekey_identity::oauth_client::{
@@ -36,8 +35,7 @@ use hekatekey_identity::oauth_client::{
 use hekatekey_identity::saml::keycloak_key::ExportedKey;
 use hekatekey_identity::saml::keys::{seal_label, NewSamlSigningKey};
 use hekatekey_identity::saml::NewSamlServiceProvider;
-use hekatekey_identity::signing_key::{seal_private_key, KeyEncryptionKey};
-use serde::Serialize;
+use hekatekey_identity::signing_key::seal_private_key;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::types::Json;
@@ -54,60 +52,6 @@ const MEMBERSHIP_ROLES: [&str; 4] = ["owner", "admin", "member", "viewer"];
 
 fn db_err(e: sqlx::Error) -> Error {
     Error::Internal(format!("keycloak import: {e}"))
-}
-
-/// What [`import`] did (or, in a dry run, would do).
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct ImportSummary {
-    pub org_id: Uuid,
-    pub organization_created: bool,
-    pub clients_created: usize,
-    pub clients_updated: usize,
-    pub users_created: usize,
-    pub users_updated: usize,
-    /// Accounts that existed (same email) and only joined.
-    pub users_linked: usize,
-    pub passwords_imported: usize,
-    /// Passwords left alone because they changed since the last import.
-    pub passwords_kept: usize,
-    pub totp_imported: usize,
-    pub service_accounts: usize,
-    pub groups: usize,
-    pub roles: usize,
-    /// Secrets generated for clients the export masked. Shown once.
-    #[serde(skip)]
-    pub generated_secrets: Vec<GeneratedSecret>,
-    /// Findings only the database could tell (validation, existing data).
-    pub findings: Vec<Finding>,
-    pub dry_run: bool,
-}
-
-#[derive(Clone)]
-pub struct GeneratedSecret {
-    pub keycloak_client_id: String,
-    pub client_id: String,
-    pub secret: String,
-}
-
-impl std::fmt::Debug for GeneratedSecret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GeneratedSecret")
-            .field("client_id", &self.client_id)
-            .finish_non_exhaustive()
-    }
-}
-
-/// How [`import`] runs.
-#[derive(Clone, Debug, Default)]
-pub struct ImportRun {
-    /// Roll back at the end.
-    pub dry_run: bool,
-    /// Also write the deployment-wide settings (lockout, signup, secure
-    /// cookies), which affect every organization.
-    pub apply_global_settings: bool,
-    /// What the realm's SAML signing key is sealed with. Without it the key
-    /// is reported and left out.
-    pub kek: Option<Arc<KeyEncryptionKey>>,
 }
 
 fn fingerprint(hash: &str) -> String {
@@ -1228,9 +1172,4 @@ async fn write_groups<'p>(
     }
     summary.groups = plan.groups.len();
     Ok(group_ids)
-}
-
-/// A random secret for clients whose export masked theirs.
-pub fn generate_secret() -> String {
-    hekatekey_identity::oauth_client::generate_client_secret()
 }

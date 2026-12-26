@@ -44,8 +44,10 @@ The ones that matter most:
 |---|---|---|
 | `ssf.defaultSubjects` | `ALL` | `NONE` makes a stream carry nothing until the receiver adds subjects. |
 | `ssf.subjectFormat` | `iss_sub` | `email` for receivers that key accounts by email; `complex` to name the session and the organization too. |
-| `ssf.push.allowedPrivateHosts` | `[]` | A receiver on your own network (the push client refuses private and loopback addresses otherwise). |
-| `ssf.push.trustedCertificates` | `[]` | A receiver whose TLS certificate is issued by a private CA. |
+
+A receiver on your own network, or one whose certificate a private CA
+issued, is allowed in `hekatekey.toml`: see
+[Outbound connections](configuration.md#outbound-connections).
 
 The delivery worker runs inside every `hekatekey serve` process; several
 instances share the work safely. SETs are signed with the transmitter's own
@@ -321,9 +323,11 @@ backlog from before.
 - A receiver only ever gets events about its own organization, and only on
   its own streams; stream ids cannot be probed (404, never 403).
 - The push client verifies the receiver's TLS certificate (no setting turns
-  that off), follows no redirects, uses no proxy, and never connects to a
-  private, loopback, link-local or metadata address unless the operator
-  named that host in `ssf.push.allowedPrivateHosts`.
+  that off), follows no redirects, and never connects to a private, loopback,
+  link-local or metadata address the operator did not allow in
+  `[outbound]` (see
+  [Outbound connections](configuration.md#outbound-connections), also for
+  what a proxy changes).
 - The push `authorization_header` is sealed at rest under the
   key-encryption key and never returned by the API or logged.
 - No SET carries a credential: sessions are named by their public
