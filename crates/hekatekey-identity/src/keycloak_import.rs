@@ -1900,22 +1900,55 @@ fn plan_required_actions(export: &RealmExport, report: &mut Report) -> Vec<Realm
     actions
 }
 
+/// Whether `action` is one a user of `directory` can never do here: the
+/// directory keeps their credentials, and their name and email.
+fn is_directorys(
+    action: RequiredAction,
+    user: &UserExport,
+    email: Option<&str>,
+    directory: &PlannedDirectory,
+) -> bool {
+    if action.changes_credentials() {
+        return action != RequiredAction::UpdatePassword || !directory.takes_passwords;
+    }
+    let has = |text: Option<&str>| text.is_some_and(|text| !text.trim().is_empty());
+    let complete = has(email) && has(user.first_name.as_deref()) && has(user.last_name.as_deref());
+    action == RequiredAction::UpdateProfile && !directory.unsynced && !complete
+}
+
 /// What `user` must do before signing in; what is left out is reported.
 fn required_actions(
     user: &UserExport,
     subject: &str,
     actions: &RealmActions,
+    email: Option<&str>,
+    directory: Option<&PlannedDirectory>,
     report: &mut Report,
 ) -> Vec<RequiredAction> {
     let mut demanded = Vec::new();
     let (mut left_out, mut disabled) = (Vec::new(), Vec::new());
+    let (mut impossible, mut waiting) = (Vec::new(), Vec::new());
+    let theirs = |action| directory.is_some_and(|from| is_directorys(action, user, email, from));
+    let gives_email = user.required_actions.iter().any(|alias| {
+        RequiredAction::parse(alias) == Some(RequiredAction::UpdateProfile)
+            && !theirs(RequiredAction::UpdateProfile)
+    });
+    let no_credentials = directory.is_none()
+        && !user.federated_identities.is_empty()
+        && user.credentials.iter().all(|own| own.kind != "password");
     for alias in &user.required_actions {
         match RequiredAction::parse(alias).filter(|action| action.can_be_demanded()) {
             None => left_out.push(alias.as_str()),
             Some(action) if demanded.contains(&action) => {}
+            Some(RequiredAction::VerifyEmail) if email.is_none() && !gives_email => {
+                impossible.push(alias.as_str())
+            }
+            Some(action) if theirs(action) => impossible.push(alias.as_str()),
             Some(action) => {
                 if !actions.get(action).enabled {
                     disabled.push(alias.as_str());
+                } else if no_credentials && action.changes_credentials() {
+                    waiting.push(alias.as_str());
                 }
                 demanded.push(action);
             }
@@ -1928,9 +1961,20 @@ fn required_actions(
             "required actions not carried over",
         ),
         (
+            Severity::Unmapped,
+            impossible,
+            "required actions not carried over, which the user could never do: their directory \
+             keeps what they change, or there is no email to verify",
+        ),
+        (
             Severity::Changed,
             disabled,
             "required actions the realm has disabled, asked only if it enables them",
+        ),
+        (
+            Severity::Changed,
+            waiting,
+            "required actions asked once the user has a password or passkey here",
         ),
     ] {
         if !aliases.is_empty() {
@@ -1984,7 +2028,6 @@ fn plan_users(
                 ),
             );
         }
-        let required_actions = required_actions(user, &subject, actions, report);
         if !user.federated_identities.is_empty() {
             report.push(
                 Severity::Unmapped,
@@ -2004,6 +2047,9 @@ fn plan_users(
                 &user.client_roles,
             )
         });
+        let from = directory.filter(|_| link.is_some());
+        let required_actions =
+            required_actions(user, &subject, actions, email.as_deref(), from, report);
         let mut password_hash = None;
         let mut totp_secret_base32 = None;
         if federated.is_some() && link.is_none() {
@@ -2504,6 +2550,70 @@ mod tests {
         assert_eq!(plan.directories.len(), 1);
         assert!(!plan.directories[0].component.flag("trustEmail"));
         assert!(said("trustEmail") > 0);
+    }
+
+    #[test]
+    fn what_a_user_could_never_do_is_not_demanded() {
+        let user = |name: &str, more: serde_json::Value| {
+            let mut user = serde_json::json!({
+                "username": name, "email": format!("{name}@x.test"),
+                "firstName": "A", "lastName": "B",
+                "requiredActions": ["UPDATE_PASSWORD", "UPDATE_PROFILE", "VERIFY_EMAIL"],
+                "attributes": { "LDAP_ID": [name], "LDAP_ENTRY_DN": ["uid=x,dc=test"] },
+            });
+            for (key, value) in more.as_object().unwrap() {
+                user[key] = value.clone();
+            }
+            user
+        };
+        let corp = |mode: &str| {
+            serde_json::json!({ "id": mode, "name": mode, "providerId": "ldap", "config": {
+                "connectionUrl": ["ldaps://ldap.test"], "usersDn": ["dc=test"],
+                "authType": ["none"], "editMode": [mode],
+            }})
+        };
+        let provider = serde_json::json!([{ "identityProvider": "x", "userId": "1" }]);
+        let e = export(serde_json::json!({
+            "realm": "test",
+            "users": [
+                user("own", serde_json::json!({})),
+                user("read", serde_json::json!({ "federationLink": "READ_ONLY" })),
+                user("written", serde_json::json!({
+                    "federationLink": "WRITABLE", "lastName": null
+                })),
+                user("nowhere", serde_json::json!({
+                    "email": null, "requiredActions": ["VERIFY_EMAIL"]
+                })),
+                user("asked", serde_json::json!({ "email": null })),
+                user("linked", serde_json::json!({ "federatedIdentities": provider })),
+            ],
+            "components": { "org.keycloak.storage.UserStorageProvider":
+                [corp("READ_ONLY"), corp("WRITABLE")] },
+        }));
+        let plan = plan_import(&e, &ImportOptions::default(), &mut || "x".to_string());
+        use RequiredAction::{UpdatePassword, UpdateProfile, VerifyEmail};
+        let all = [UpdatePassword, UpdateProfile, VerifyEmail];
+        let demanded: Vec<_> = plan
+            .users
+            .iter()
+            .map(|u| u.required_actions.clone())
+            .collect();
+        assert_eq!(demanded[0], all);
+        assert_eq!(demanded[1], [UpdateProfile, VerifyEmail]);
+        assert_eq!(demanded[2], [UpdatePassword, VerifyEmail]);
+        assert!(demanded[3].is_empty());
+        assert_eq!(demanded[4], all);
+        assert_eq!(demanded[5], all);
+        let said = |name: &str, what: &str| {
+            let subject = format!("user:{name}");
+            let mut findings = plan.findings.iter().filter(|f| f.subject == subject);
+            findings.any(|f| f.message.contains(what))
+        };
+        for name in ["read", "written", "nowhere"] {
+            assert!(said(name, "could never do"), "{name}: {:?}", plan.findings);
+        }
+        assert!(said("linked", "once the user has a password"));
+        assert!(!said("own", "required actions"));
     }
 
     #[test]

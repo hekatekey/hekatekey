@@ -4,17 +4,21 @@
 //! Enforced where a session starts (`super::routes::start_oidc_session`), so
 //! that no way in goes around it, and by each grant that needs no session of
 //! its own. The pages that carry an action out are
-//! `crate::ui::required_action`. A session or a refresh token from before an
+//! `crate::ui::required_action`. What the account cannot do ([`barriers`]) is
+//! kept and not asked until it can, which the audit log says. A session or a refresh token from before an
 //! action was demanded goes on, as in Keycloak: the next authorization asks.
 
 use axum::http::StatusCode;
 use hekatekey_core::Error;
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::ldap::config::EditMode;
 use hekatekey_identity::required_actions::{RealmActions, RequiredAction};
 use uuid::Uuid;
 
 use super::login_hardening::{record, ClientContext};
 use super::HekatekeyState;
+use crate::keycloak::account;
+use crate::ldap::password::{edit_mode, keeper, link_of, Keeper};
 use crate::{internal_error, ApiError};
 
 /// What Keycloak's token endpoint says of a user with required actions.
@@ -32,46 +36,215 @@ pub(crate) async fn realm_actions(
     Ok(RealmActions::new(changed))
 }
 
-/// What `user_id` must do before signing in to `org_id`, in order. An action
-/// the organization has disabled waits until it is enabled.
+/// Why an account cannot do an action, as it is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Barrier {
+    /// A directory keeps what the action changes, and takes no change.
+    Directory,
+    /// Its user signs in with an identity provider only.
+    NoCredentials,
+    /// It has no email to verify.
+    NoEmail,
+}
+
+impl Barrier {
+    pub fn why(self) -> &'static str {
+        match self {
+            Barrier::Directory => "the user's directory keeps what it changes",
+            Barrier::NoCredentials => "the user has no password or passkey here",
+            Barrier::NoEmail => "the user has no email",
+        }
+    }
+}
+
+/// Those of `actions` that `user_id` cannot do in `org_id`, and why.
+pub(crate) async fn barriers(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+    actions: &[RequiredAction],
+) -> Result<Vec<(RequiredAction, Barrier)>, ApiError> {
+    let failed = |e| internal_error("reading what an account can do", e);
+    let mut found = Vec::new();
+    let link = link_of(state, user_id).await.map_err(failed)?;
+    if actions.iter().any(|action| action.changes_credentials()) {
+        let own = link.is_some() || has_credentials(state, user_id).await.map_err(failed)?;
+        // One directory's password opens no other organization.
+        let takes_passwords = match &link {
+            Some(link) if link.org_id == org_id => {
+                !matches!(keeper(state, user_id).await?, Keeper::ReadOnly)
+            }
+            _ => false,
+        };
+        for action in actions.iter().filter(|action| action.changes_credentials()) {
+            if link.is_some() {
+                if *action != RequiredAction::UpdatePassword || !takes_passwords {
+                    found.push((*action, Barrier::Directory));
+                }
+            } else if !own {
+                found.push((*action, Barrier::NoCredentials));
+            }
+        }
+    }
+    let of_profile = [RequiredAction::UpdateProfile, RequiredAction::VerifyEmail];
+    if !actions.iter().any(|action| of_profile.contains(action)) {
+        return Ok(found);
+    }
+    let profile = account::profile_fields(&account::member(state, org_id, user_id).await?);
+    let has = |field: &str| profile[field].as_str().is_some_and(|text| !text.is_empty());
+    let mut may_complete = true;
+    if link.is_some() && !["email", "firstName", "lastName"].into_iter().all(has) {
+        let mode = edit_mode(state, user_id).await.map_err(failed)?;
+        may_complete = matches!(mode, None | Some(EditMode::Unsynced));
+    }
+    let profile_first = may_complete && actions.contains(&RequiredAction::UpdateProfile);
+    for action in actions {
+        match action {
+            RequiredAction::UpdateProfile if !may_complete => {
+                found.push((*action, Barrier::Directory))
+            }
+            // The profile's page asks for one.
+            RequiredAction::VerifyEmail if !has("email") && !profile_first => {
+                found.push((*action, Barrier::NoEmail))
+            }
+            _ => {}
+        }
+    }
+    Ok(found)
+}
+
+/// Whether `user_id` can sign in by themselves.
+async fn has_credentials(state: &HekatekeyState, user_id: Uuid) -> Result<bool, Error> {
+    match state.credentials.get_password_hash(user_id).await {
+        Ok(_) => return Ok(true),
+        Err(e) if e.is_not_found() => {}
+        Err(e) => return Err(e),
+    }
+    let passkeys = state.storage.webauthn.list_credentials_for_account(user_id);
+    Ok(!passkeys.await?.is_empty())
+}
+
+/// What an organization demands of a member.
+pub(crate) struct Demands {
+    /// To do before signing in, in order.
+    pub asked: Vec<RequiredAction>,
+    /// Not asked while the account cannot do it.
+    pub not_asked: Vec<(RequiredAction, Barrier)>,
+}
+
+/// What `org_id` demands of `user_id`. An action the organization has
+/// disabled waits until it is enabled.
+pub(crate) async fn demands(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Demands, ApiError> {
+    let failed = |e| internal_error("reading required actions", e);
+    let mut demands = Demands {
+        asked: Vec::new(),
+        not_asked: Vec::new(),
+    };
+    let Some(store) = &state.storage.required_actions else {
+        return Ok(demands);
+    };
+    let demanded = store.demanded(org_id, &[user_id]).await.map_err(failed)?;
+    if let Some(demanded) = demanded.get(&user_id) {
+        let actions = realm_actions(state, org_id).await.map_err(failed)?;
+        demands.asked = actions.asked(demanded);
+    }
+    if demands.asked.is_empty() {
+        return Ok(demands);
+    }
+    demands.not_asked = barriers(state, org_id, user_id, &demands.asked).await?;
+    let not_asked = &demands.not_asked;
+    demands
+        .asked
+        .retain(|action| not_asked.iter().all(|(other, _)| other != action));
+    // An email to verify comes with the profile, whatever their order.
+    if let Some(at) = position(&demands.asked, RequiredAction::VerifyEmail) {
+        let profile = position(&demands.asked, RequiredAction::UpdateProfile);
+        if profile.is_some_and(|profile| at < profile)
+            && lacks_email(state, org_id, user_id).await?
+        {
+            let verify = demands.asked.remove(at);
+            demands.asked.push(verify);
+        }
+    }
+    Ok(demands)
+}
+
+fn position(actions: &[RequiredAction], wanted: RequiredAction) -> Option<usize> {
+    actions.iter().position(|action| *action == wanted)
+}
+
+async fn lacks_email(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, ApiError> {
+    let member = account::member(state, org_id, user_id).await?;
+    Ok(account::email(&member).is_none())
+}
+
+/// What `user_id` must do before signing in to `org_id`, in order.
 pub(crate) async fn outstanding(
     state: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
 ) -> Result<Vec<RequiredAction>, ApiError> {
-    let failed = |e| internal_error("reading required actions", e);
-    let Some(store) = &state.storage.required_actions else {
-        return Ok(Vec::new());
-    };
-    let demanded = store.demanded(org_id, &[user_id]).await.map_err(failed)?;
-    match demanded.get(&user_id) {
-        None => Ok(Vec::new()),
-        Some(demanded) => Ok(realm_actions(state, org_id)
-            .await
-            .map_err(failed)?
-            .asked(demanded)),
-    }
+    Ok(demands(state, org_id, user_id).await?.asked)
 }
 
-/// 403 while something is [`outstanding`].
+/// 403 while something is [`outstanding`]; else what is not asked, for
+/// [`record_not_asked`].
 pub(crate) async fn require_none(
     state: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
-) -> Result<(), ApiError> {
-    let outstanding = outstanding(state, org_id, user_id).await?;
-    if outstanding.is_empty() {
-        return Ok(());
+) -> Result<Vec<(RequiredAction, Barrier)>, ApiError> {
+    let demands = demands(state, org_id, user_id).await?;
+    if demands.asked.is_empty() {
+        return Ok(demands.not_asked);
     }
-    let aliases: Vec<&str> = outstanding.iter().map(|action| action.alias()).collect();
     Err(ApiError::new(
         StatusCode::FORBIDDEN,
         format!(
             "account_action_required: this organization asks you to complete {} first: sign in \
              through one of its applications",
-            aliases.join(", ")
+            aliases(&demands.asked)
         ),
     ))
+}
+
+pub(crate) fn aliases(actions: &[RequiredAction]) -> String {
+    let aliases: Vec<&str> = actions.iter().map(|action| action.alias()).collect();
+    aliases.join(", ")
+}
+
+/// A session of `user_id` started without `not_asked`: who demands it learns
+/// so from the audit log.
+pub(crate) async fn record_not_asked(
+    state: &HekatekeyState,
+    client: &ClientContext,
+    org_id: Uuid,
+    user_id: Uuid,
+    not_asked: &[(RequiredAction, Barrier)],
+) {
+    if not_asked.is_empty() {
+        return;
+    }
+    let actions: serde_json::Map<String, serde_json::Value> = not_asked
+        .iter()
+        .map(|(action, barrier)| (action.alias().to_string(), barrier.why().into()))
+        .collect();
+    tracing::warn!(%org_id, %user_id, ?not_asked, "signed in without required actions the account cannot do");
+    let event = client
+        .event(AuditEventType::RequiredActionsNotAsked)
+        .org(org_id)
+        .actor_user(user_id)
+        .target_user(user_id)
+        .metadata(serde_json::json!({ "actions": actions }));
+    record(state, event).await;
 }
 
 /// The user did `action` in `org_id`: what other organizations demand stays.
@@ -104,23 +277,30 @@ pub(crate) async fn completed(
     Ok(())
 }
 
-/// The user chose a password with a link, which is of no organization: it
-/// counts for the only one the account is in, and for none of several.
-pub(crate) async fn password_reset(
+/// [`completed`], where a failure must not undo what the user is told: they
+/// are only asked again.
+pub(crate) async fn completed_or_log(
     state: &HekatekeyState,
     client: &ClientContext,
+    org_id: Uuid,
     user_id: Uuid,
-) -> Result<(), ApiError> {
-    let organizations = state
-        .orgs
-        .list_organizations_for_user(user_id)
-        .await
-        .map_err(|e| internal_error("listing organizations", e))?;
-    match organizations.as_slice() {
-        [only] => {
-            let action = RequiredAction::UpdatePassword;
-            completed(state, client, only.org_id, user_id, action).await
+    action: RequiredAction,
+) {
+    if let Err(e) = completed(state, client, org_id, user_id, action).await {
+        tracing::warn!(error = %e.message(), %user_id, "a required action is still demanded");
+    }
+}
+
+/// The user chose a password with a link, which is of no organization: it
+/// counts for the only one the account is in, and for none of several.
+pub(crate) async fn password_reset(state: &HekatekeyState, client: &ClientContext, user_id: Uuid) {
+    match state.orgs.list_organizations_for_user(user_id).await {
+        Ok(organizations) => {
+            if let [only] = organizations.as_slice() {
+                let action = RequiredAction::UpdatePassword;
+                completed_or_log(state, client, only.org_id, user_id, action).await
+            }
         }
-        _ => Ok(()),
+        Err(e) => tracing::warn!(error = %e, %user_id, "a password change may be asked again"),
     }
 }

@@ -395,15 +395,10 @@ async fn email_page(
     mut at: At,
 ) -> Response {
     let address = match email_code::unverified_address(state, at.org_id, at.user_id).await {
-        Ok(Unverified::Address(address)) => address,
+        Ok(Unverified::Address { address, .. }) => address,
         Ok(Unverified::Nothing) => return done(state, headers, client_ctx, at).await,
-        Ok(Unverified::NoAddress) if !at.is_enforced() => {
-            return finish(state, headers, client_ctx, at, "error").await
-        }
-        Ok(Unverified::NoAddress) => {
-            at.interaction.state.flash = Some("action.error.email_missing".to_string());
-            return render(state, headers, at, json!({ "verify": { "address": null } })).await;
-        }
+        // Asked for by the client: nobody demands it of who has none.
+        Ok(Unverified::NoAddress) => return finish(state, headers, client_ctx, at, "error").await,
         Err(e) => return e.into_response(),
     };
     if !email_code::is_waiting(&at.interaction, &address) {
@@ -427,10 +422,14 @@ async fn verify_email(
     again: bool,
 ) -> Result<Done, ApiError> {
     let (org_id, user_id) = (at.org_id, at.user_id);
-    let address = match email_code::unverified_address(state, org_id, user_id).await? {
-        Unverified::Address(address) => address,
+    let unverified = email_code::unverified_address(state, org_id, user_id).await?;
+    let (address, of_account) = match unverified {
+        Unverified::Address {
+            address,
+            of_account,
+        } => (address, of_account),
         Unverified::Nothing => return Ok(Done::Success),
-        Unverified::NoAddress => return Ok(Done::Again("action.error.email_missing")),
+        Unverified::NoAddress => return Ok(Done::Again("action.error.email_code")),
     };
     let interaction = &mut at.interaction;
     if again {
@@ -440,7 +439,10 @@ async fn verify_email(
     if let Some(problem) = email_code::check(state, client_ctx, interaction, &address, code).await {
         return Ok(Done::Again(problem));
     }
-    email_code::verified(state, user_id, &address).await?;
+    if of_account && !email_code::verified(state, user_id, &address).await? {
+        // Changed meanwhile: the page sends a code to the new one.
+        return Ok(Done::Again("action.error.email_code"));
+    }
     Ok(Done::Success)
 }
 
@@ -564,7 +566,7 @@ async fn webauthn_page(
 /// Submit the required action's form.
 #[utoipa::path(post, path = "/login/action", security(()), tag = "oauth",
     request_body(content = String, content_type = "application/x-www-form-urlencoded",
-                 description = "interaction, csrf, the action's fields, or cancel-aia"),
+                 description = "interaction, csrf, execution (the alias of the action), its fields, or cancel-aia"),
     responses((status = 303, description = "To the client, or back to the form with an error"),
               (status = 200, description = "The account was deleted", content_type = "text/html", body = String)))]
 pub async fn action_submit(
@@ -583,6 +585,13 @@ pub async fn action_submit(
         Err(response) => return response,
     };
     let (action, user_id, org_id) = (at.action, at.user_id, at.org_id);
+    // A form of another action, sent twice or from an earlier page, says
+    // nothing about this one.
+    let of = params.get("execution").ok().flatten();
+    if of != Some(action.alias()) {
+        let next = pages::to_step(&state, &at.interaction, PATH).await;
+        return interaction::with_cookies(next, cookies);
+    }
     let field = |name: &str| {
         params
             .get(name)
@@ -657,8 +666,15 @@ pub async fn action_submit(
                 )
                 .await
             }
-            RequiredAction::TermsAndConditions => {
-                terms(&state, org_id, user_id, !present("cancel")).await
+            RequiredAction::TermsAndConditions if present("cancel") => {
+                terms(&state, org_id, user_id, false).await
+            }
+            RequiredAction::TermsAndConditions if present("accept") => {
+                terms(&state, org_id, user_id, true).await
+            }
+            RequiredAction::TermsAndConditions => Ok(Done::Again("action.error.choose")),
+            RequiredAction::DeleteAccount if !present("confirm") => {
+                Ok(Done::Again("action.error.choose"))
             }
             RequiredAction::DeleteAccount => {
                 delete_account(&state, &client_ctx, &at.interaction, user_id, org_id).await

@@ -94,6 +94,7 @@ async fn open_required_actions() -> Option<(RequiredActionStores, TestDb)> {
         provisioner: storage.provisioner,
         scim: storage.scim,
         required_actions: storage.required_actions.expect("PostgreSQL has them"),
+        oidc: storage.oidc,
     };
     Some((stores, db))
 }

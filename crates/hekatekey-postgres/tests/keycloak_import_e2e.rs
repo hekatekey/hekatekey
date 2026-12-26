@@ -871,6 +871,7 @@ async fn an_import_leaves_a_member_who_only_has_the_same_name() {
         keep_passwords: 0,
         account_email: AccountEmail::Set(Some(email.into())),
         account_display_name: None,
+        required_actions: Vec::new(),
     };
     let alice = member("alice", "someone@else.test");
     let alice = scim.create_user(org, &alice).await.unwrap().user_id;

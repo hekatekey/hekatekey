@@ -5708,7 +5708,7 @@
             }
           },
           "403": {
-            "description": "Signed in as a different email, or the existing account is disabled",
+            "description": "Signed in as a different email, or the existing account is disabled; with `joined_action_required`, joined, and the organization asks for something before the first sign-in to it",
             "content": {
               "application/json": {
                 "schema": {
@@ -5834,7 +5834,7 @@
         "summary": "Submit the required action's form.",
         "operationId": "action_submit",
         "requestBody": {
-          "description": "interaction, csrf, the action's fields, or cancel-aia",
+          "description": "interaction, csrf, execution (the alias of the action), its fields, or cancel-aia",
           "content": {
             "application/x-www-form-urlencoded": {
               "schema": {

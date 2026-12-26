@@ -63,10 +63,21 @@ pub async fn a_realm_keeps_what_it_changed_of_its_actions(stores: &Stores) {
         ..RealmAction::initial(UpdatePassword)
     };
     let both = [terms.clone(), password.clone()];
-    store.set_realm_actions(acme, &both).await.unwrap();
+    assert!(store.set_realm_actions(acme, &[], &both).await.unwrap());
+    // Whoever did not see that changes nothing.
+    let late = [RealmAction::initial(VerifyEmail), terms.clone()];
+    assert!(!store.set_realm_actions(acme, &[], &late).await.unwrap());
+    assert!(!store
+        .set_realm_actions(acme, &both[..1], &late)
+        .await
+        .unwrap());
     terms.default_action = false;
     let again = std::slice::from_ref(&terms);
-    store.set_realm_actions(acme, again).await.unwrap();
+    let seen = store.realm_actions(acme).await.unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(store.set_realm_actions(acme, &seen, again).await.unwrap());
+    let old = store.set_realm_actions(acme, &seen, &late);
+    assert!(!old.await.unwrap());
     let stored = RealmActions::new(store.realm_actions(acme).await.unwrap());
     assert_eq!(stored.get(TermsAndConditions), &terms);
     assert_eq!(stored.get(UpdatePassword), &password);
@@ -128,12 +139,12 @@ pub async fn new_members_have_the_default_actions(stores: &Stores) {
         ..default(VerifyEmail)
     };
     let actions = [default(TermsAndConditions), disabled];
-    store.set_realm_actions(acme, &actions).await.unwrap();
+    assert!(store.set_realm_actions(acme, &[], &actions).await.unwrap());
 
     let ada = user(stores, "ada@example.com").await;
     join(stores, acme, ada).await;
     join(stores, globex, ada).await;
-    let write = UserWrite {
+    let mut write = UserWrite {
         user_name: "bob".into(),
         user_name_key: user_name_key("bob").unwrap(),
         document: serde_json::Map::new(),
@@ -145,11 +156,38 @@ pub async fn new_members_have_the_default_actions(stores: &Stores) {
         keep_passwords: 0,
         account_email: AccountEmail::Set(None),
         account_display_name: None,
+        required_actions: Vec::new(),
     };
     let bob = stores.scim.create_user(acme, &write).await.unwrap();
     for member in [ada, bob.user_id] {
         assert_eq!(demanded(stores, acme, member).await, [TermsAndConditions]);
     }
+    // And what comes with them.
+    write.user_name = "eve".into();
+    write.user_name_key = user_name_key("eve").unwrap();
+    write.required_actions = vec![UpdatePassword, TermsAndConditions];
+    let eve = stores.scim.create_user(acme, &write).await.unwrap();
+    assert_eq!(
+        demanded(stores, acme, eve.user_id).await,
+        [TermsAndConditions, UpdatePassword]
+    );
     assert!(demanded(stores, globex, ada).await.is_empty());
     assert!(demanded(stores, acme, before).await.is_empty());
+}
+
+pub async fn an_email_is_verified_only_while_it_is_the_accounts(stores: &Stores) {
+    let ada = user(stores, "ada@example.com").await;
+    let bob = user(stores, "bob@example.com").await;
+    let is_verified = async |user: Uuid| {
+        let profile = stores.oidc.user_profile(user).await.unwrap().unwrap();
+        profile.email_verified == Some(true)
+    };
+    let other = stores.oidc.verify_email(ada, "bob@example.com").await;
+    assert!(!other.unwrap());
+    assert!(!is_verified(ada).await && !is_verified(bob).await);
+    let own = stores.oidc.verify_email(ada, "Ada@Example.com").await;
+    assert!(own.unwrap());
+    assert!(is_verified(ada).await && !is_verified(bob).await);
+    let nobody = stores.oidc.verify_email(Uuid::now_v7(), "ada@example.com");
+    assert!(!nobody.await.unwrap());
 }

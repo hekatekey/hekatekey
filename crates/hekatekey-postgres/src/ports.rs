@@ -190,6 +190,10 @@ impl OidcStore for PgOidcStore {
         PgOidcStore::set_email_verified(self, user_id, verified).await
     }
 
+    async fn verify_email(&self, user_id: Uuid, address: &str) -> Result<bool, Error> {
+        PgOidcStore::verify_email(self, user_id, address).await
+    }
+
     async fn organization_by_slug(&self, slug: &str) -> Result<Option<(Uuid, String)>, Error> {
         PgOidcStore::organization_by_slug(self, slug).await
     }

@@ -616,7 +616,8 @@ async fn kc_action_runs_a_required_action_and_reports_its_status() {
     .await;
     let page = landing.page();
     assert!(page.has("#delete-warning"));
-    let refused = other.submit(&page, &[], None).await.page();
+    let confirm = Some(("confirm", "on"));
+    let refused = other.submit(&page, &[], confirm).await.page();
     assert!(refused.has("#action-error"), "{}", refused.body);
 
     // …a member's account is gone, the page says so, no redirect.
@@ -648,7 +649,7 @@ async fn kc_action_runs_a_required_action_and_reports_its_status() {
     )
     .await;
     let page = landing.page();
-    let done = other.submit(&page, &[], None).await.page();
+    let done = other.submit(&page, &[], confirm).await.page();
     assert!(done.has("#account-deleted"), "{}", done.body);
     let (status, _) = get_json(&account(&app, "acme", "/"), &access).await;
     assert_eq!(status, 401, "the deleted member's tokens stop working");

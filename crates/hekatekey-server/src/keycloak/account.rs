@@ -306,11 +306,16 @@ fn document_text<'a>(record: &'a ScimUserRecord, path: &[&str]) -> Option<&'a st
     value.as_str()
 }
 
+/// The member's email in the realm.
+pub(crate) fn email(record: &ScimUserRecord) -> Option<String> {
+    super::admin::users::email(record)
+}
+
 /// The editable profile: `email`, `firstName`, `lastName` (what the
 /// `UPDATE_PROFILE` page shows).
 pub(crate) fn profile_fields(record: &ScimUserRecord) -> Value {
     json!({
-        "email": super::admin::users::email(record),
+        "email": email(record),
         "firstName": document_text(record, &["name", "givenName"]),
         "lastName": document_text(record, &["name", "familyName"]),
     })
@@ -494,6 +499,14 @@ pub(crate) async fn update_profile(
     let email = email.to_ascii_lowercase();
     let renames =
         settings.registration_email_as_username && record.email.as_deref() != Some(email.as_str());
+    // Confirmed as it is: a directory that keeps it takes no change, not even
+    // of the letter case.
+    let same = document_text(&record, &["name", "givenName"]) == Some(first.as_str())
+        && document_text(&record, &["name", "familyName"]) == Some(last.as_str())
+        && self::email(&record).is_some_and(|own| own.eq_ignore_ascii_case(&email));
+    if same && !renames {
+        return Ok(Ok(()));
+    }
     if renames {
         operations.push(replace("userName", Value::String(email.clone())));
     } else if record.provisioned.is_none() {

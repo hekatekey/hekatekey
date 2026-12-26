@@ -1362,6 +1362,70 @@ async fn active_directory_makes_a_user_choose_a_new_password() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_directorys_user_is_not_asked_for_what_they_cannot_do() {
+    let world = world!("ldap_impossible");
+    world.ldap.add_person("ana", SECRET);
+    world
+        .ldap
+        .set(&dn("ana"), "mail", &["Ana@Directory.example"]);
+    world.connect(&[]).await;
+    let actions = "/authentication/required-actions";
+    for action in ["CONFIGURE_TOTP", "UPDATE_PASSWORD", "UPDATE_PROFILE"] {
+        let path = format!("{actions}/{action}");
+        let default = world.admin(Method::PUT, &path, json!({ "defaultAction": true }));
+        let default = default.await;
+        assert_eq!(default.status, 204, "{}", default.text);
+    }
+    // Everything the profile needs is there: the page has nothing to change.
+    let browser = Browser::new(&world.app);
+    let (login, _) = world.login_page(&browser).await;
+    let page = browser.login(&login, "ana", SECRET).await.page();
+    assert_eq!(
+        page.attr("#kc-action", "data-action").as_deref(),
+        Some("UPDATE_PROFILE"),
+        "{}",
+        page.body
+    );
+    let landing = browser
+        .submit(
+            &page,
+            &[
+                ("email", "ana@directory.example"),
+                ("firstName", "ana"),
+                ("lastName", "Silva"),
+            ],
+            None,
+        )
+        .await;
+    match landing {
+        Landing::Page(page) => assert!(page.has("button#consent-approve"), "{}", page.body),
+        landing => assert!(landing.param("code").is_some()),
+    }
+    let not_asked = "SELECT count(*) FROM hekatekey_audit_events \
+                     WHERE event_type = 'required_actions_not_asked'";
+    let count: i64 = sqlx::query_scalar(not_asked)
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+
+    // Something is missing, and the directory takes no change.
+    let id = world.id_of("ana").await;
+    let without = "UPDATE hekatekey_scim_users SET document = document #- '{name,familyName}'";
+    sqlx::query(without).execute(&world.pool).await.unwrap();
+    let path = format!("/users/{id}");
+    let lifted = json!({ "requiredActions": [] });
+    let lifted = world.admin(Method::PUT, &path, lifted).await;
+    assert_eq!(lifted.status, 204, "{}", lifted.text);
+    for action in ["UPDATE_PROFILE", "CONFIGURE_TOTP", "UPDATE_PASSWORD"] {
+        let body = json!({ "requiredActions": [action] });
+        let refused = world.admin(Method::PUT, &path, body).await;
+        assert_eq!(refused.status, 400, "{}", refused.text);
+    }
+    world.done().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_admin_api_keeps_the_bind_password_and_asks_for_it_again() {
     let world = world!("ldap_admin");
     let directory = world.connect(&[]).await;

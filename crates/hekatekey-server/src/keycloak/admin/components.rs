@@ -906,6 +906,7 @@ pub(super) async fn release_name(
         keep_passwords: 0,
         account_email: AccountEmail::Set(None),
         account_display_name: None,
+        required_actions: Vec::new(),
     };
     let written = scim.update_user(org_id, user, current.revision, &write);
     written.await.map_err(|e| match e {

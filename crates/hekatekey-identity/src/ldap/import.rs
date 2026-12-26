@@ -21,6 +21,8 @@ pub struct PlannedDirectory {
     pub mappers: Vec<Component>,
     /// Users of the realm may have a password of their own.
     pub unsynced: bool,
+    /// They may choose a new one, here or there.
+    pub takes_passwords: bool,
     /// What it decides about: paths groups are under, and the clients
     /// (`None`: the realm) roles are of.
     group_paths: Vec<String>,
@@ -217,6 +219,7 @@ fn directory(exported: &Exported, notes: &mut Notes) -> Option<PlannedDirectory>
         component,
         mappers,
         unsynced: opened.edit_mode == EditMode::Unsynced,
+        takes_passwords: opened.edit_mode != EditMode::ReadOnly,
         group_paths,
         role_clients,
     })

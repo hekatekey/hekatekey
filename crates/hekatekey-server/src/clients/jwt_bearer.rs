@@ -269,7 +269,7 @@ pub(crate) async fn oauth_client_grant(
         (_, Some(_)) => Err(unauthorized_client(
             "an agent obtains tokens with client_credentials and token exchange only",
         )),
-        (_, None) => jwt_bearer(state, &client, request, proof).await,
+        (_, None) => jwt_bearer(state, client_ctx, &client, request, proof).await,
     }
 }
 
@@ -416,6 +416,7 @@ fn grant_error(e: AssertionError) -> OAuthError {
 
 async fn jwt_bearer(
     state: &HekatekeyState,
+    client_ctx: &crate::auth::login_hardening::ClientContext,
     client: &AuthenticatedClient,
     request: &TokenRequest,
     proof: Option<&VerifiedProof>,
@@ -592,10 +593,10 @@ async fn jwt_bearer(
             "the user may not act in this organization",
         ));
     }
-    let asked = required_actions::outstanding(state, org_id, user_id)
+    let demands = required_actions::demands(state, org_id, user_id)
         .await
         .map_err(|_| OAuthError::server("reading required actions", "lookup failed"))?;
-    if !asked.is_empty() {
+    if !demands.asked.is_empty() {
         return Err(OAuthError::invalid_grant(required_actions::NOT_SET_UP));
     }
 
@@ -658,6 +659,8 @@ async fn jwt_bearer(
         .set_session_authentication(session.session_id, now, &[AMR_FEDERATED.to_string()])
         .await
         .map_err(|e| OAuthError::server("recording the session's authentication", e))?;
+    required_actions::record_not_asked(state, client_ctx, org_id, user_id, &demands.not_asked)
+        .await;
     let policy = config
         .settings
         .sessions

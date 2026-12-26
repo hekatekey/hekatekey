@@ -286,6 +286,10 @@ pub trait OidcStore: Send + Sync {
     /// Mark `user_id`'s email address verified (or not).
     async fn set_email_verified(&self, user_id: Uuid, verified: bool) -> Result<(), Error>;
 
+    /// Mark `user_id`'s email address verified if it is still `address`,
+    /// whatever the case. Whether it was.
+    async fn verify_email(&self, user_id: Uuid, address: &str) -> Result<bool, Error>;
+
     /// The organization whose slug is `slug`, whatever the case, and its
     /// slug as it was written.
     async fn organization_by_slug(&self, slug: &str) -> Result<Option<(Uuid, String)>, Error>;

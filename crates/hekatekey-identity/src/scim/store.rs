@@ -52,6 +52,7 @@
 //! SCIM write) against the one the caller read: a caller does
 //! read-modify-write and retries on [`ScimStoreError::RevisionMismatch`].
 
+use crate::required_actions::RequiredAction;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hekatekey_core::Error;
@@ -212,6 +213,9 @@ pub struct UserWrite {
     pub keep_passwords: usize,
     pub account_email: AccountEmail,
     pub account_display_name: Option<String>,
+    /// What a create demands of the member, over the organization's default
+    /// actions. An update demands nothing.
+    pub required_actions: Vec<RequiredAction>,
 }
 
 /// What a create did.

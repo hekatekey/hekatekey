@@ -208,6 +208,21 @@ impl PgOidcStore {
         Ok(())
     }
 
+    /// Mark `user_id`'s email verified if it is still `address`.
+    #[tracing::instrument(skip(self, address))]
+    pub async fn verify_email(&self, user_id: Uuid, address: &str) -> Result<bool, Error> {
+        let done = sqlx::query(
+            "UPDATE hekatekey_users SET email_verified = true \
+             WHERE user_id = $1 AND lower(email) = lower($2)",
+        )
+        .bind(user_id)
+        .bind(address)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(done.rows_affected() == 1)
+    }
+
     // ── organizations ───────────────────────────────────────────────────
 
     /// The organization whose slug is `slug` (case-insensitive).

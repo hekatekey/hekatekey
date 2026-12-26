@@ -17,8 +17,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::{object, Admin, KcError, KcResult, Realm};
-use crate::auth::required_actions::realm_actions;
-use crate::ldap::password::{keeper, Keeper};
+use crate::auth::required_actions::{barriers, realm_actions, Barrier};
 use crate::HekatekeyState;
 
 pub(super) fn store(state: &HekatekeyState) -> KcResult<&dyn RequiredActionStore> {
@@ -121,23 +120,39 @@ fn changed(own: &RealmAction, body: &Map<String, Value>) -> KcResult<RealmAction
     Ok(own)
 }
 
+/// How many times a change is tried again over another one made meanwhile.
+const WRITE_ATTEMPTS: u32 = 5;
+
+/// Write what `change` makes of the realm's actions, over what they are at
+/// that time.
 async fn write(
     state: &HekatekeyState,
     admin: &Admin,
     realm: &Realm,
     action: RequiredAction,
-    actions: &[RealmAction],
+    change: impl Fn(&RealmActions) -> KcResult<Vec<RealmAction>>,
 ) -> KcResult<StatusCode> {
-    if actions.is_empty() {
+    let store = store(state)?;
+    for _ in 0..WRITE_ATTEMPTS {
+        let seen = store.realm_actions(realm.org_id).await?;
+        let changed = change(&RealmActions::new(seen.clone()))?;
+        if changed.is_empty() {
+            return Ok(StatusCode::NO_CONTENT);
+        }
+        let written = store.set_realm_actions(realm.org_id, &seen, &changed);
+        if !written.await? {
+            continue;
+        }
+        let written: Vec<Value> = changed.iter().map(representation).collect();
+        let event = AuditEventType::RequiredActionConfigured;
+        let what = json!({ "alias": action.alias(), "actions": written });
+        admin.audit(state, realm.org_id, event, None, what).await;
         return Ok(StatusCode::NO_CONTENT);
     }
-    let store = store(state)?;
-    store.set_realm_actions(realm.org_id, actions).await?;
-    let written: Vec<Value> = actions.iter().map(representation).collect();
-    let event = AuditEventType::RequiredActionConfigured;
-    let what = json!({ "alias": action.alias(), "actions": written });
-    admin.audit(state, realm.org_id, event, None, what).await;
-    Ok(StatusCode::NO_CONTENT)
+    Err(KcError::new(
+        StatusCode::CONFLICT,
+        "the realm's required actions keep changing; try again",
+    ))
 }
 
 pub(super) async fn update(
@@ -149,11 +164,12 @@ pub(super) async fn update(
     let realm = admin.realm(&state, &realm).await?;
     let action = named(&alias)?;
     let body = object(body)?;
-    let actions = realm_actions(&state, realm.org_id).await?;
-    let own = actions.get(action);
-    let wanted = changed(own, &body)?;
-    let write_it = if &wanted == own { vec![] } else { vec![wanted] };
-    write(&state, &admin, &realm, action, &write_it).await
+    write(&state, &admin, &realm, action, |actions| {
+        let own = actions.get(action);
+        let wanted = changed(own, &body)?;
+        Ok(if &wanted == own { vec![] } else { vec![wanted] })
+    })
+    .await
 }
 
 async fn reorder(
@@ -165,9 +181,8 @@ async fn reorder(
 ) -> KcResult<StatusCode> {
     let realm = admin.realm(state, realm).await?;
     let action = named(alias)?;
-    let actions = realm_actions(state, realm.org_id).await?;
-    let changed = actions.moved(action, earlier);
-    write(state, admin, &realm, action, &changed).await
+    let moved = |actions: &RealmActions| Ok(actions.moved(action, earlier));
+    write(state, admin, &realm, action, moved).await
 }
 
 pub(super) async fn raise(
@@ -233,38 +248,61 @@ pub(super) fn demandable(
     Ok(wanted)
 }
 
-/// Refuse a credential change `user_id` (`None`: a new user) could never do,
-/// which would only keep them out.
-pub(super) async fn check_possible(
+/// Refuse to demand of any user what this server cannot do for them.
+pub(super) async fn check_offered(
     state: &HekatekeyState,
-    org_id: Uuid,
-    user_id: Option<Uuid>,
     actions: &[RequiredAction],
 ) -> KcResult<()> {
     if actions.contains(&RequiredAction::WebAuthnRegister) {
         crate::auth::webauthn_routes::resolve_relying_party(state).await?;
     }
-    let Some(user_id) = user_id else {
-        return Ok(());
-    };
-    let from_directory = match &state.storage.directories {
-        Some(directories) => directories.link_of(org_id, user_id).await?.is_some(),
-        None => false,
-    };
-    if !from_directory {
-        return Ok(());
-    }
-    for action in actions.iter().filter(|action| action.changes_credentials()) {
-        let own_password = *action == RequiredAction::UpdatePassword
-            && !matches!(keeper(state, user_id).await?, Keeper::ReadOnly);
-        if !own_password {
-            return Err(KcError::bad_request(format!(
-                "{}: the user signs in with a directory, which keeps their credentials",
-                action.alias()
-            )));
-        }
+    if !actions.is_empty() {
+        store(state)?;
     }
     Ok(())
+}
+
+/// Refuse `new` actions `user_id` could never do, besides those of `kept`.
+/// One who has no password yet is asked once they have.
+pub(super) async fn check_possible(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    user_id: Uuid,
+    new: &[RequiredAction],
+    kept: &[RequiredAction],
+) -> KcResult<()> {
+    check_offered(state, new).await?;
+    let all = [new, kept].concat();
+    let barriers = barriers(state, org_id, user_id, &all).await?;
+    for (action, barrier) in barriers.iter().filter(|(action, _)| new.contains(action)) {
+        if *barrier == Barrier::NoCredentials {
+            let links = &state.storage.broker_identities;
+            if links.list_for_account(org_id, user_id).await?.is_empty() {
+                continue;
+            }
+        }
+        return Err(KcError::bad_request(format!(
+            "{}: {}",
+            action.alias(),
+            barrier.why()
+        )));
+    }
+    Ok(())
+}
+
+/// An operator of the deployment answers to operators only.
+pub(super) async fn check_operator(
+    state: &HekatekeyState,
+    admin: &Admin,
+    user_id: Uuid,
+) -> KcResult<()> {
+    if admin.operator || !state.storage.admin.is_platform_admin(user_id).await? {
+        return Ok(());
+    }
+    Err(KcError::new(
+        StatusCode::FORBIDDEN,
+        "only an operator demands an action of an operator, or lifts one",
+    ))
 }
 
 /// Demand `add` of a member and lift `lift`; those of `add` that are new.
@@ -281,15 +319,28 @@ pub(super) async fn demand(
     }
     let changed = store(state)?.change_demanded(org_id, user_id, add, lift);
     let added = changed.await?;
-    if !added.is_empty() || !lift.is_empty() {
-        let aliases = |actions: &[RequiredAction]| -> Vec<&'static str> {
-            actions.iter().map(|action| action.alias()).collect()
-        };
-        let what = json!({ "demanded": aliases(&added), "lifted": aliases(lift) });
-        let event = AuditEventType::RequiredActionsDemanded;
-        admin.audit(state, org_id, event, Some(user_id), what).await;
-    }
+    audit(state, admin, org_id, user_id, &added, lift).await;
     Ok(added)
+}
+
+/// Record that `added` were demanded of a member and `lifted` lifted.
+pub(super) async fn audit(
+    state: &HekatekeyState,
+    admin: &Admin,
+    org_id: Uuid,
+    user_id: Uuid,
+    added: &[RequiredAction],
+    lifted: &[RequiredAction],
+) {
+    if added.is_empty() && lifted.is_empty() {
+        return;
+    }
+    let aliases = |actions: &[RequiredAction]| -> Vec<&'static str> {
+        actions.iter().map(|action| action.alias()).collect()
+    };
+    let what = json!({ "demanded": aliases(added), "lifted": aliases(lifted) });
+    let event = AuditEventType::RequiredActionsDemanded;
+    admin.audit(state, org_id, event, Some(user_id), what).await;
 }
 
 #[cfg(test)]

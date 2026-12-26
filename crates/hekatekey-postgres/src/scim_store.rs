@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use crate::credential_store::replace_password;
 use crate::member_names;
-use crate::required_action_store::demand_defaults;
+use crate::required_action_store::{demand, demand_defaults};
 
 pub struct PgScimStore {
     pool: PgPool,
@@ -613,6 +613,9 @@ impl ScimStore for PgScimStore {
                 }
             }
         };
+        demand(&mut tx, org_id, created.user_id, &write.required_actions)
+            .await
+            .map_err(store_err)?;
         upsert_external_id(
             &mut tx,
             "hekatekey_scim_user_external_ids",

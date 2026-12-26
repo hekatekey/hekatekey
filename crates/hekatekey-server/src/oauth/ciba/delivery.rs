@@ -5,7 +5,7 @@ use hekatekey_identity::cimd::CimdError;
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use tracing::Instrument;
 
-use crate::auth::required_actions::outstanding;
+use crate::auth::required_actions::{outstanding, NOT_SET_UP};
 
 /// Maximum interval between background CIBA delivery passes.
 pub const CIBA_DELIVERY_TICK: StdDuration = StdDuration::from_secs(2);
@@ -834,6 +834,13 @@ pub(super) async fn issue(
         proof,
         push_auth_req_id,
     } = input;
+    // The organization may have demanded something since the approval.
+    let asked = outstanding(state, grant.org_id, grant.user_id)
+        .await
+        .map_err(|_| OAuthError::server("reading required actions", "lookup failed"))?;
+    if !asked.is_empty() {
+        return Err(OAuthError::invalid_grant(NOT_SET_UP));
+    }
     let offline = grant.scopes.iter().any(|s| s == "offline_access");
     super::super::code_grant::issue_user_grant(
         state,

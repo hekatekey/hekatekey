@@ -11,7 +11,7 @@ use axum::Json;
 use hekatekey_identity::admin::session_ref;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::keycloak_storage::RoleHolder;
-use hekatekey_identity::mailer::required_actions_email;
+use hekatekey_identity::mailer::{password_reset_email, required_actions_email};
 use hekatekey_identity::org_store::User;
 use hekatekey_identity::refresh::FamilyRevocationReason;
 use hekatekey_identity::required_actions::RequiredAction;
@@ -572,12 +572,13 @@ pub(super) async fn create(
     }
     let actions = realm_actions(&state, realm.org_id).await?;
     let demanded = required_actions::demandable(&actions, &aliases, &[])?;
-    required_actions::check_possible(&state, realm.org_id, None, &demanded).await?;
-    if !demanded.is_empty() {
-        required_actions::store(&state)?;
+    required_actions::check_offered(&state, &demanded).await?;
+    let asks_email = demanded.contains(&RequiredAction::UpdateProfile);
+    if email.is_none() && !asks_email && demanded.contains(&RequiredAction::VerifyEmail) {
+        return Err(KcError::bad_request("VERIFY_EMAIL: the user has no email"));
     }
     let ctx = admin.scim(&state, &realm, client).await?;
-    let outcome = service::create_user(&ctx, &scim)
+    let outcome = service::create_user_who_must(&ctx, &scim, &demanded)
         .await
         .map_err(|e| conflict(e.into()))?;
     let user_id = outcome
@@ -586,12 +587,7 @@ pub(super) async fn create(
         .and_then(Value::as_str)
         .and_then(|id| Uuid::parse_str(id).ok())
         .ok_or_else(|| KcError::internal("creating a user", "no id in the result"))?;
-    let asked = required_actions::demand(&state, &admin, realm.org_id, user_id, &demanded, &[]);
-    if let Err(e) = asked.await {
-        // Not to be left able to sign in without them.
-        service::delete_user(&ctx, &user_id.to_string(), None).await?;
-        return Err(e);
-    }
+    required_actions::audit(&state, &admin, realm.org_id, user_id, &demanded, &[]).await;
     apply_extras(&state, &realm, user_id, &body).await?;
     for group in groups {
         state
@@ -731,7 +727,15 @@ pub(super) async fn update(
         None => Vec::new(),
     };
     wanted.retain(|action| !now.contains(action));
-    required_actions::check_possible(&state, org_id, Some(user_id), &wanted).await?;
+    if !wanted.is_empty() || !lifted.is_empty() {
+        required_actions::check_operator(&state, &admin, user_id).await?;
+        let kept: Vec<_> = now
+            .iter()
+            .filter(|a| !lifted.contains(a))
+            .copied()
+            .collect();
+        required_actions::check_possible(&state, org_id, user_id, &wanted, &kept).await?;
+    }
     let ctx = admin.scim(&state, &realm, client).await?;
     if current.provisioned.is_none() && !operations.is_empty() {
         // A member no identity provider wrote yet: the SCIM view starts
@@ -809,21 +813,24 @@ pub(super) async fn reset_password(
     let (org_id, user_id) = (realm.org_id, current.user_id);
     let change = [RequiredAction::UpdatePassword];
     let mut added = Vec::new();
+    let extras = extras(&state, org_id, &[user_id]).await?;
+    let lifts =
+        credential.temporary != Some(true) && extras.demanded(user_id).contains(&UPDATE_PASSWORD);
+    if lifts || credential.temporary == Some(true) {
+        required_actions::check_operator(&state, &admin, user_id).await?;
+    }
     if credential.temporary == Some(true) {
         let actions = realm_actions(&state, org_id).await?;
         required_actions::demandable(&actions, &[UPDATE_PASSWORD.to_string()], &[])?;
-        required_actions::check_possible(&state, org_id, Some(user_id), &change).await?;
+        required_actions::check_possible(&state, org_id, user_id, &change, &[]).await?;
         added = required_actions::demand(&state, &admin, org_id, user_id, &change, &[]).await?;
     }
     if let Err(e) = patch(&ctx, user_id, operations, None).await {
         required_actions::demand(&state, &admin, org_id, user_id, &[], &added).await?;
         return Err(e);
     }
-    if credential.temporary != Some(true) {
-        let extras = extras(&state, org_id, &[user_id]).await?;
-        if extras.demanded(user_id).contains(&UPDATE_PASSWORD) {
-            required_actions::demand(&state, &admin, org_id, user_id, &[], &change).await?;
-        }
+    if lifts {
+        required_actions::demand(&state, &admin, org_id, user_id, &[], &change).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -864,7 +871,10 @@ async fn ask_by_email(
     let org_id = realm.org_id;
     let actions = realm_actions(state, org_id).await?;
     let mut asked = required_actions::demandable(&actions, aliases, &[])?;
-    required_actions::check_possible(state, org_id, Some(user_id), &asked).await?;
+    required_actions::check_operator(state, admin, user_id).await?;
+    let now = extras(state, org_id, &[user_id]).await?;
+    let now = now.required.get(&user_id).cloned().unwrap_or_default();
+    required_actions::check_possible(state, org_id, user_id, &asked, &now).await?;
     let account = state.orgs.get_user(user_id).await?;
     let address = address_of(state, org_id, &account).await?;
     let settings = state.org_settings(org_id).await?;
@@ -877,47 +887,56 @@ async fn ask_by_email(
             ))
         }
     };
-    // Before the others, for it may be refused.
-    if asked.contains(&RequiredAction::UpdatePassword) {
-        match issue_password_reset(state, &account, lasting).await? {
-            ResetMail::Sent => {
-                let event = AuditEventType::PasswordResetRequested;
-                admin
-                    .audit(state, org_id, event, Some(user_id), json!({}))
-                    .await;
-            }
-            ResetMail::TooMany => {
-                return Err(KcError::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "The account was sent as many password reset emails as it may within an hour",
-                ));
-            }
-            ResetMail::Pointless => {}
-        }
-        asked.retain(|action| *action != RequiredAction::UpdatePassword);
-    }
-    if asked.is_empty() {
-        return Ok(StatusCode::NO_CONTENT);
-    }
+    let new_password = asked.contains(&RequiredAction::UpdatePassword);
+    asked.retain(|action| *action != RequiredAction::UpdatePassword);
     let added = required_actions::demand(state, admin, org_id, user_id, &asked, &[]).await?;
     let names: Vec<&str> = actions
         .iter()
         .filter(|own| asked.contains(&own.action))
         .map(|own| own.name.as_str())
         .collect();
+    // One message for all of them, so that they are asked together or not at
+    // all.
     let sent = async {
         let organization = state.orgs.get_organization(org_id).await?.name;
-        let message = required_actions_email(&address, &organization, &names);
+        if new_password {
+            let with_link = |to: &str, link: &str, minutes| match names.is_empty() {
+                true => password_reset_email(to, link, minutes),
+                false => required_actions_email(to, &organization, &names, Some((link, minutes))),
+            };
+            return match issue_password_reset(state, &account, lasting, &with_link).await? {
+                ResetMail::Sent => Ok(()),
+                ResetMail::TooMany => Err(KcError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "The account was sent as many password reset emails as it may within an hour",
+                )),
+                ResetMail::Pointless => Err(KcError::bad_request(
+                    "UPDATE_PASSWORD: the user has no password a link could reset, or the \
+                     server has no public address to link to",
+                )),
+            };
+        }
         let mailer = mailer_of(state, org_id, &settings).await?;
-        mailer.send(&message).await
+        let message = required_actions_email(&address, &organization, &names, None);
+        mailer.send(&message).await?;
+        Ok(())
     };
     if let Err(e) = sent.await {
         required_actions::demand(state, admin, org_id, user_id, &[], &added).await?;
-        tracing::warn!(error = %e, %user_id, "a required actions email was not sent");
-        return Err(KcError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to send execute actions email",
-        ));
+        tracing::warn!(%user_id, status = %e.status(), "a required actions email was not sent");
+        return Err(match e.status().is_server_error() {
+            true => KcError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to send execute actions email",
+            ),
+            false => e,
+        });
+    }
+    if new_password {
+        let event = AuditEventType::PasswordResetRequested;
+        admin
+            .audit(state, org_id, event, Some(user_id), json!({}))
+            .await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

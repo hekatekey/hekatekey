@@ -728,6 +728,15 @@ pub(crate) async fn back_to(
     if let Err(e) = interaction::save(state, interaction).await {
         return e.into_response();
     }
+    to_step(state, interaction, path).await
+}
+
+/// To the page at `path` of `interaction`.
+pub(crate) async fn to_step(
+    state: &HekatekeyState,
+    interaction: &Interaction,
+    path: &str,
+) -> Response {
     let base = render::base_path(state).await;
     super::see_other(&format!("{base}{path}?interaction={}", interaction.id))
 }

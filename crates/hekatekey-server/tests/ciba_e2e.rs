@@ -1733,5 +1733,16 @@ async fn nobody_approves_before_doing_what_the_organization_demands() {
     assert!(!again.has("#result"), "{}", again.body);
     let (_, body) = poll(&world, &client, auth_req_id).await;
     assert_eq!(body["error"], "authorization_pending");
+
+    // And after it, before the client asks for the tokens.
+    let lift = "DELETE FROM hekatekey_member_required_actions";
+    sqlx::query(lift).execute(&world.pool).await.unwrap();
+    let requests = pending(&world).await;
+    let approval = requests[0]["id"].as_str().unwrap();
+    let (status, approved) = inbox_decide(&world, approval, "approve").await;
+    assert_eq!(status, 200, "{approved}");
+    demand().await.unwrap();
+    let (_, body) = poll(&world, &client, auth_req_id).await;
+    assert_eq!(body["error"], "invalid_grant", "{body}");
     world.db.cleanup().await;
 }

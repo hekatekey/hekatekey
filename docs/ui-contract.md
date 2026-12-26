@@ -25,6 +25,7 @@ Rules the pages follow:
 - Server-rendered HTML, no JavaScript required to complete any flow, but for registering a passkey.
 - Strict CSP (`default-src 'self'`), `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`. The front-channel logout page alone adds `frame-src` for exactly the origins it frames. It, the `form_post` page and the one that registers a passkey run one nonce'd script; the second also has a button that does the same.
 - What the organization demands of the user (`requiredActions`) comes after the sign-in and before any session: the browser gets its cookie once all of it is done.
+- The form of a required action carries its alias (`input[name=execution]`): sent for another action than the one the user is at, it changes nothing and leads to the page of that one. The terms are accepted only by `button#kc-accept`, an account deleted only by `button#kc-submit` with `confirm`.
 - CSRF token on every POST form, bound to the interaction.
 - `prompt=none` never renders a page: it answers the client directly with `login_required`, `consent_required` or `interaction_required`.
 - Locales: `pt-BR` and `en`, chosen from `ui_locales`, then `Accept-Language`.

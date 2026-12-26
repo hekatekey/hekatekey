@@ -121,36 +121,60 @@ pub(crate) async fn write_realm_actions(
     Ok(())
 }
 
+async fn read_realm_actions(
+    conn: &mut PgConnection,
+    org_id: Uuid,
+) -> Result<Vec<RealmAction>, Error> {
+    let rows = sqlx::query(
+        "SELECT action, name, enabled, default_action, priority \
+         FROM hekatekey_realm_required_actions WHERE org_id = $1",
+    )
+    .bind(org_id)
+    .fetch_all(conn)
+    .await
+    .map_err(db_err)?;
+    rows.iter()
+        .map(|row| {
+            Ok(RealmAction {
+                action: parse(row.try_get("action").map_err(db_err)?)?,
+                name: row.try_get("name").map_err(db_err)?,
+                enabled: row.try_get("enabled").map_err(db_err)?,
+                default_action: row.try_get("default_action").map_err(db_err)?,
+                priority: row.try_get("priority").map_err(db_err)?,
+            })
+        })
+        .collect()
+}
+
 #[async_trait]
 impl RequiredActionStore for PgRequiredActionStore {
     async fn realm_actions(&self, org_id: Uuid) -> Result<Vec<RealmAction>, Error> {
-        let rows = sqlx::query(
-            "SELECT action, name, enabled, default_action, priority \
-             FROM hekatekey_realm_required_actions WHERE org_id = $1",
-        )
-        .bind(org_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
-        rows.iter()
-            .map(|row| {
-                Ok(RealmAction {
-                    action: parse(row.try_get("action").map_err(db_err)?)?,
-                    name: row.try_get("name").map_err(db_err)?,
-                    enabled: row.try_get("enabled").map_err(db_err)?,
-                    default_action: row.try_get("default_action").map_err(db_err)?,
-                    priority: row.try_get("priority").map_err(db_err)?,
-                })
-            })
-            .collect()
+        let mut conn = self.pool.acquire().await.map_err(db_err)?;
+        read_realm_actions(&mut conn, org_id).await
     }
 
-    async fn set_realm_actions(&self, org_id: Uuid, actions: &[RealmAction]) -> Result<(), Error> {
+    async fn set_realm_actions(
+        &self,
+        org_id: Uuid,
+        seen: &[RealmAction],
+        actions: &[RealmAction],
+    ) -> Result<bool, Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // One writer at a time, also of a first row.
+        sqlx::query("SELECT 1 FROM hekatekey_organizations WHERE org_id = $1 FOR UPDATE")
+            .bind(org_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        let now = read_realm_actions(&mut tx, org_id).await?;
+        if now.len() != seen.len() || now.iter().any(|own| !seen.contains(own)) {
+            return Ok(false);
+        }
         write_realm_actions(&mut tx, org_id, actions)
             .await
             .map_err(db_err)?;
-        tx.commit().await.map_err(db_err)
+        tx.commit().await.map_err(db_err)?;
+        Ok(true)
     }
 
     async fn demanded(

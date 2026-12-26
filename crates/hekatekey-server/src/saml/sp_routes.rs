@@ -35,6 +35,7 @@ use crate::auth::login_hardening::ClientContext;
 use crate::auth::sign_in_name;
 use crate::oauth::no_store;
 use crate::state::HekatekeyState;
+use crate::ui::render;
 use crate::{internal_error, ApiError, ErrorResponse};
 
 const AUTHN_REQUEST_TTL_MINUTES: i64 = 10;
@@ -578,7 +579,7 @@ pub async fn sp_acs(
     }
 
     // 7. Create session, record authentication AMR, emit audit event, and set HttpOnly SameSite=Lax cookie.
-    let session = crate::auth::routes::start_oidc_session(
+    let started = crate::auth::routes::start_oidc_session(
         &state,
         user_id,
         org_id,
@@ -587,7 +588,31 @@ pub async fn sp_acs(
         &[AMR_FEDERATED.to_string(), "saml".to_string()],
         false,
     )
-    .await?;
+    .await;
+    let session = match started {
+        Ok(session) => session,
+        // The user is in a browser, with nothing here to go on to.
+        Err(e) if e.status() == StatusCode::FORBIDDEN => {
+            let what = json!({
+                "providerId": provider.id,
+                "alias": provider.alias,
+                "reason": e.message(),
+            });
+            let event = AuditEventType::SamlLoginFailed;
+            audit_saml(&state, event, org_id, None, Some(user_id), &ctx, what).await;
+            let locale = render::locale_for(&headers, &[], None);
+            let key = "error.sign_in_elsewhere";
+            let page =
+                render::error_page(&state, &headers, Some(org_id), locale, "access_denied", key);
+            let mut response = page.await;
+            response.headers_mut().append(
+                header::SET_COOKIE,
+                federated::clear_binding_cookie(FederatedFlow::Saml, in_response_to, secure),
+            );
+            return Ok(response);
+        }
+        Err(e) => return Err(e),
+    };
 
     audit_saml(
         &state,

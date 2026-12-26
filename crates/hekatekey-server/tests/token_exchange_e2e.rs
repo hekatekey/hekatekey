@@ -68,7 +68,6 @@ async fn user_access_token(world: &World) -> String {
     pair["access_token"].as_str().unwrap().to_string()
 }
 
-// req: rfc8693-2.1-e, rfc8693-2.1-f, rfc8693-2.1-g, rfc8693-2.1-h, rfc8693-2.2.2-a, rfc8693-2.2.2-b, rfc8693-2.2.2-d, rfc8693-2.1-i
 /// As in Keycloak: a required action is for the next sign-in, and what was
 /// issued before is ended by ending the session.
 #[tokio::test]
@@ -99,6 +98,7 @@ async fn a_required_action_does_not_reach_back_to_a_token_already_issued() {
     world.db.cleanup().await;
 }
 
+// req: rfc8693-2.1-e, rfc8693-2.1-f, rfc8693-2.1-g, rfc8693-2.1-h, rfc8693-2.2.2-a, rfc8693-2.2.2-b, rfc8693-2.2.2-d, rfc8693-2.1-i
 #[tokio::test]
 async fn malformed_requests_and_invalid_tokens_are_invalid_request() {
     let Some(world) = setup("tx_errors", json!({})).await else {

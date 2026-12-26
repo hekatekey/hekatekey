@@ -9,7 +9,8 @@ use rand_core::{OsRng, RngCore};
 use uuid::Uuid;
 
 use crate::auth::login_hardening::{count_request, ClientContext};
-use crate::auth::{sign_in_name, HekatekeyState};
+use crate::auth::HekatekeyState;
+use crate::keycloak::account;
 use crate::keycloak::mail::mailer_of_account;
 use crate::oauth::interaction::{self, sha256_hex, EmailCode, Interaction};
 use crate::{internal_error, ApiError};
@@ -24,34 +25,40 @@ const SENDS: u32 = 5;
 /// Tries at the codes of one interaction in an hour.
 const TRIES: u32 = 10;
 
+/// The email a member has in an organization.
 pub(crate) enum Unverified {
-    Address(String),
-    /// The address the member has is verified.
+    /// To be verified. `of_account`: the account keeps the mark, which is of
+    /// its own address only.
+    Address {
+        address: String,
+        of_account: bool,
+    },
     Nothing,
     NoAddress,
 }
 
-/// The address of `user_id` in `org_id` still to be verified: the account's,
-/// or the one its directory gives a member without.
+/// The address `org_id` shows for `user_id`, still to be verified.
 pub(crate) async fn unverified_address(
     state: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
 ) -> Result<Unverified, ApiError> {
-    let failed = |e| internal_error("reading the email", e);
-    let account = state.orgs.get_user(user_id).await.map_err(failed)?;
-    if let Some(address) = account.email {
+    let member = account::member(state, org_id, user_id).await?;
+    let Some(address) = account::email(&member) else {
+        return Ok(Unverified::NoAddress);
+    };
+    let own = member.email.as_deref();
+    let of_account = own.is_some_and(|own| own.eq_ignore_ascii_case(&address));
+    if of_account {
         let profile = state.storage.oidc.user_profile(user_id).await;
-        let verified = profile.map_err(failed)?.and_then(|p| p.email_verified);
-        return Ok(match verified {
-            Some(true) => Unverified::Nothing,
-            _ => Unverified::Address(address),
-        });
+        let profile = profile.map_err(|e| internal_error("reading the email", e))?;
+        if profile.and_then(|p| p.email_verified) == Some(true) {
+            return Ok(Unverified::Nothing);
+        }
     }
-    let address = sign_in_name::directory_email(&state.storage, Some(org_id), user_id).await;
-    Ok(match address.map_err(failed)? {
-        Some(address) => Unverified::Address(address),
-        None => Unverified::NoAddress,
+    Ok(Unverified::Address {
+        address,
+        of_account,
     })
 }
 
@@ -135,20 +142,12 @@ pub(crate) async fn check(
     (!right).then_some("action.error.email_code")
 }
 
-/// Mark `address` verified, if it is still the account's own: an account
-/// keeps no mark for an address only its directory gives.
+/// Mark the account's own `address` verified. Whether it still is that.
 pub(crate) async fn verified(
     state: &HekatekeyState,
     user_id: Uuid,
     address: &str,
-) -> Result<(), ApiError> {
-    let failed = |e| internal_error("marking the email verified", e);
-    let account = state.orgs.get_user(user_id).await.map_err(failed)?;
-    if account.email.as_deref() == Some(address) {
-        let oidc = &state.storage.oidc;
-        oidc.set_email_verified(user_id, true)
-            .await
-            .map_err(failed)?;
-    }
-    Ok(())
+) -> Result<bool, ApiError> {
+    let marked = state.storage.oidc.verify_email(user_id, address).await;
+    marked.map_err(|e| internal_error("marking the email verified", e))
 }

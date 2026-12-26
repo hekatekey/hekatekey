@@ -29,8 +29,8 @@ use hekatekey_identity::session::SessionStore;
 use hekatekey_identity::signing_key::SigningKeyStore;
 use hekatekey_identity::storage::{
     AdminStorage, AuthorizationStorage, FederatedIdentityStore, InitialAccessTokenStore,
-    JwtReplayStore, MfaChallengeStorage, OAuthClientStorage, Provisioner, RefreshTokenStorage,
-    Storage, SubjectSaltStore, TokenBindingStore,
+    JwtReplayStore, MfaChallengeStorage, OAuthClientStorage, OidcStore, Provisioner,
+    RefreshTokenStorage, Storage, SubjectSaltStore, TokenBindingStore,
 };
 
 pub mod administration;
@@ -270,6 +270,7 @@ pub struct RequiredActionStores {
     pub provisioner: Arc<dyn Provisioner>,
     pub scim: Arc<dyn ScimStore>,
     pub required_actions: Arc<dyn RequiredActionStore>,
+    pub oidc: Arc<dyn OidcStore>,
 }
 
 /// [`identity_contract!`] for a backend that has a `RequiredActionStore`;
@@ -281,6 +282,7 @@ macro_rules! required_action_contract {
             required_actions::a_realm_keeps_what_it_changed_of_its_actions,
             required_actions::an_action_is_demanded_and_done_in_one_realm,
             required_actions::new_members_have_the_default_actions,
+            required_actions::an_email_is_verified_only_while_it_is_the_accounts,
         }
     };
 }

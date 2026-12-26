@@ -224,6 +224,11 @@ pub const KEYS: &[(&str, &str, &str)] = &[
         "This authorization request has expired, was already used, or belongs to another application. Go back to the application and start again.",
         "Esta solicitação de autorização expirou, já foi usada ou pertence a outro aplicativo. Volte ao aplicativo e comece novamente.",
     ),
+    (
+        "error.sign_in_elsewhere",
+        "Your organization asks you for something first. Sign in from one of its applications.",
+        "Sua organização pede algo antes. Entre por um dos aplicativos dela.",
+    ),
     ("error.access_denied", "Access was denied.", "O acesso foi negado."),
     ("error.server_error", "An unexpected error occurred.", "Ocorreu um erro inesperado."),
     ("form_post.title", "Continue", "Continuar"),
@@ -364,11 +369,6 @@ pub const KEYS: &[(&str, &str, &str)] = &[
         "The code could not be sent. Try again later.",
         "Não foi possível enviar o código. Tente de novo mais tarde.",
     ),
-    (
-        "action.error.email_missing",
-        "Your account has no email address. Ask your organization's administrator.",
-        "Sua conta não tem e-mail. Fale com o administrador da sua organização.",
-    ),
     ("action.CONFIGURE_TOTP.heading", "Mobile authenticator setup", "Configurar autenticador"),
     (
         "action.totp_help",
@@ -395,6 +395,7 @@ pub const KEYS: &[(&str, &str, &str)] = &[
         "You must accept the terms and conditions to continue.",
         "Você precisa aceitar os termos e condições para continuar.",
     ),
+    ("action.error.choose", "Choose an answer to continue.", "Escolha uma resposta para continuar."),
     ("action.accept", "Accept", "Aceitar"),
     ("action.decline", "Decline", "Recusar"),
     ("action.delete_account.heading", "Delete Account", "Excluir conta"),

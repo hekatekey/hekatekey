@@ -972,18 +972,28 @@ pub(crate) async fn operator_password_grant(
         .into());
     }
     let organizations = crate::auth::routes::active_organizations(auth, user.user_id).await?;
-    let Some(org_id) = organizations.first().map(|o| o.organization_id) else {
+    if organizations.is_empty() {
         return Err(OAuthError::invalid_grant("this account belongs to no organization").into());
+    }
+    // The first that asks nothing of them: what one organization demands does
+    // not keep an operator out of the deployment.
+    let mut open = None;
+    for organization in &organizations {
+        let org_id = organization.organization_id;
+        let asked = required_actions::outstanding(auth, org_id, user.user_id).await?;
+        if asked.is_empty() {
+            open = Some(org_id);
+            break;
+        }
+    }
+    let Some(org_id) = open else {
+        return Err(OAuthError::invalid_grant(required_actions::NOT_SET_UP).into());
     };
     let membership = auth
         .orgs
         .get_membership(org_id, user.user_id)
         .await
         .map_err(|e| internal_error("reading a membership", e))?;
-    let asked = required_actions::outstanding(auth, org_id, user.user_id).await?;
-    if !asked.is_empty() {
-        return Err(OAuthError::invalid_grant(required_actions::NOT_SET_UP).into());
-    }
     let config = unsealed(auth, Some(org_id)).await?;
     let session = crate::auth::routes::start_session(
         auth,

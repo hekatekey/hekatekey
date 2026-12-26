@@ -596,7 +596,7 @@ pub(crate) async fn start_oidc_session(
     let limits = lifetimes
         .session_since(remember_me, auth_time, Utc::now())
         .ok_or_else(sign_in_again)?;
-    required_actions::require_none(auth, org_id, user_id).await?;
+    let not_asked = required_actions::require_none(auth, org_id, user_id).await?;
     // The address comes from `ClientContext`, which only believes a
     // forwarded-for header when the TCP peer is a trusted proxy — see
     // `super::client_ip`.
@@ -618,6 +618,7 @@ pub(crate) async fn start_oidc_session(
         .set_session_authentication(session.session_id, auth_time, amr)
         .await
         .map_err(|e| platform("recording the session's authentication", e))?;
+    required_actions::record_not_asked(auth, client, org_id, user_id, &not_asked).await;
     Ok(OidcSession {
         session_id: session.session_id,
         cookie: session_cookie(
@@ -1158,9 +1159,6 @@ pub async fn change_password(
         ));
     }
     crate::ldap::password::set(auth, user.user_id, body.new_password).await?;
-    let done = RequiredAction::UpdatePassword;
-    required_actions::completed(auth, &client, user.org_id, user.user_id, done).await?;
-
     // The password has changed; a failure from here on is a 500 rather than
     // a silent success, because other sessions might still be alive.
     auth.tokens
@@ -1199,6 +1197,8 @@ pub async fn change_password(
             }
         }
     }
+    let done = RequiredAction::UpdatePassword;
+    required_actions::completed_or_log(auth, &client, user.org_id, user.user_id, done).await;
     tracing::info!(
         user_id = %user.user_id,
         revoked_sessions = revoked,
@@ -1583,20 +1583,20 @@ pub async fn leave_organization(
     } else {
         active_organizations(auth, user.user_id).await?
     };
-    // Signed out when nothing is left, or what is left wants a new sign-in.
+    // Signed out when nothing is left, or all that is left wants something of
+    // them first.
     let mut next = None;
-    if let Some(first) = remaining.first() {
-        let asked = required_actions::outstanding(auth, first.organization_id, user.user_id);
-        let asked = asked.await?;
-        let lifetimes = &auth
-            .org_settings(first.organization_id)
-            .await?
-            .tokens
-            .sessions;
-        if asked.is_empty()
-            && require_recent_sign_in(lifetimes, &authentication, remembered).is_ok()
+    for organization in &remaining {
+        let org_id = organization.organization_id;
+        let settings = auth.org_settings(org_id).await?;
+        let lifetimes = &settings.tokens.sessions;
+        if require_recent_sign_in(lifetimes, &authentication, remembered).is_ok()
+            && required_actions::outstanding(auth, org_id, user.user_id)
+                .await?
+                .is_empty()
         {
-            next = Some(first);
+            next = Some(organization);
+            break;
         }
     }
     let Some(next) = next else {
@@ -1896,8 +1896,9 @@ async fn joined(
 }
 
 /// Opening an invitation's link proved that the address receives mail.
-async fn email_proved(auth: &HekatekeyState, user_id: Uuid) {
-    if let Err(e) = auth.provider.oidc.set_email_verified(user_id, true).await {
+async fn email_proved(auth: &HekatekeyState, user_id: Uuid, invitation: &Invitation) {
+    let oidc = &auth.provider.oidc;
+    if let Err(e) = oidc.verify_email(user_id, &invitation.email).await {
         tracing::warn!(error = %e, "could not mark the email verified");
     }
 }
@@ -1918,7 +1919,7 @@ async fn email_proved(auth: &HekatekeyState, user_id: Uuid) {
         (status = 202, description = "Joined; a second factor is required to sign in", body = super::mfa_routes::MfaChallengeResponse),
         (status = 400, description = "Invalid, expired or already used invitation", body = ErrorResponse),
         (status = 401, description = "Wrong password for the existing account", body = ErrorResponse),
-        (status = 403, description = "Signed in as a different email, or the existing account is disabled", body = ErrorResponse),
+        (status = 403, description = "Signed in as a different email, or the existing account is disabled; with `joined_action_required`, joined, and the organization asks for something before the first sign-in to it", body = ErrorResponse),
     )
 )]
 pub async fn accept_invitation(
@@ -2004,7 +2005,7 @@ pub async fn accept_invitation(
                 super::mfa_routes::begin_mfa_challenge(auth, account_id, invitation.org_id, &client)
                     .await?
             {
-                email_proved(auth, account_id).await;
+                email_proved(auth, account_id, &invitation).await;
                 return Ok(challenge);
             }
             login_hardening::clear_failures(auth, account_id, org_id, Cleared::Password).await;
@@ -2041,10 +2042,14 @@ pub async fn accept_invitation(
 
     // They joined; a session waits for what the organization asks first, and
     // the one they have stays.
-    let waiting = required_actions::require_none(auth, invitation.org_id, user_id).await;
-    if let Err(first) = waiting {
-        email_proved(auth, user_id).await;
-        return Err(first);
+    let asked = required_actions::outstanding(auth, invitation.org_id, user_id).await?;
+    if !asked.is_empty() {
+        email_proved(auth, user_id, &invitation).await;
+        return Err(forbidden(format!(
+            "joined_action_required: you joined the organization. Before you sign in to it, it \
+             asks you to complete {}: sign in through one of its applications",
+            required_actions::aliases(&asked)
+        )));
     }
     if let Some(current) = signed_in {
         let next = crate::saml::logout::Replacement {
@@ -2068,7 +2073,7 @@ pub async fn accept_invitation(
             .await;
         }
     }
-    email_proved(auth, user_id).await;
+    email_proved(auth, user_id, &invitation).await;
     let session = start_session(
         auth,
         user_id,

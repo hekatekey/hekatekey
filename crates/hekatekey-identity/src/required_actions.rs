@@ -177,11 +177,18 @@ impl RealmActions {
 /// enabled default actions demanded in the same transaction.
 #[async_trait]
 pub trait RequiredActionStore: Send + Sync {
-    /// What `org_id` changed, for [`RealmActions::new`].
+    /// What `org_id` changed, for [`RealmActions::new`], in no order.
     async fn realm_actions(&self, org_id: Uuid) -> Result<Vec<RealmAction>, Error>;
 
-    /// Write `actions` of `org_id`, all or none.
-    async fn set_realm_actions(&self, org_id: Uuid, actions: &[RealmAction]) -> Result<(), Error>;
+    /// Write `actions` of `org_id`, all or none, if what it changed is still
+    /// `seen` ([`RequiredActionStore::realm_actions`]). Whether it was: with
+    /// `false` nothing is written.
+    async fn set_realm_actions(
+        &self,
+        org_id: Uuid,
+        seen: &[RealmAction],
+        actions: &[RealmAction],
+    ) -> Result<bool, Error>;
 
     /// What is demanded of each of `users` in `org_id`, whether or not it is
     /// enabled. Without an entry, nothing is.

@@ -452,6 +452,40 @@ async fn a_sign_in_provisions_links_and_syncs_groups() {
     db.cleanup().await;
 }
 
+/// Nobody without credentials here is asked to change them, and who has
+/// something to do is told so on a page.
+#[tokio::test]
+async fn the_actions_of_a_realm_meet_a_provider_sign_in() {
+    let Some((pool, db)) = isolated_pool("saml_actions").await else {
+        return;
+    };
+    let corp = Corp::new(&pool).await;
+    let default = async |action: &str| {
+        let path = format!(
+            "/admin/realms/{}/authentication/required-actions/{action}",
+            corp.owner.org
+        );
+        let body = json!({ "enabled": true, "defaultAction": true });
+        let request = corp.owner.api.put(corp.app.url(&path)).json(&body);
+        let (status, _, body) = call(request).await;
+        assert_eq!(status, 204, "{body}");
+    };
+    default("CONFIGURE_TOTP").await;
+    let (browser, page) = corp.sign_in(&Says::email("ada@acme.test")).await;
+    assert_eq!(page.status, 303, "{}", page.body);
+    assert_eq!(browser.get("/auth/me").await.status, 200);
+    assert_audited(&corp.app, &corp.owner, &["required_actions_not_asked"]).await;
+
+    default("TERMS_AND_CONDITIONS").await;
+    let (browser, page) = corp.sign_in(&Says::email("bob@acme.test")).await;
+    assert_eq!(page.status, 400, "{}", page.body);
+    assert!(page.has("#error"), "{}", page.body);
+    assert_eq!(browser.get("/auth/me").await.status, 401);
+    assert_audited(&corp.app, &corp.owner, &["saml_login_failed"]).await;
+    pool.close().await;
+    db.cleanup().await;
+}
+
 #[tokio::test]
 async fn an_identity_provider_changing_keys_signs_with_either() {
     let Some((pool, db)) = isolated_pool("saml_acs_two_certs").await else {
