@@ -329,6 +329,7 @@ pub(super) async fn needs_fresh_login(
     state: &HekatekeyState,
     client: &OAuthClient,
     request: &AuthorizationRequest,
+    interaction: Option<&Interaction>,
     session: &BrowserSession,
 ) -> Result<bool, ApiError> {
     // `max_age=0` is `prompt=login` (OpenID Connect Core §3.1.2.1); any
@@ -340,13 +341,9 @@ pub(super) async fn needs_fresh_login(
     if client.needs_reauthentication(session.auth_time, request.max_age, Utc::now()) {
         return Ok(true);
     }
-    // Keycloak's `maxAuthAge` of an application-initiated action
-    // (`RequiredActionProvider.getMaxAuthAge`, 300 s by default).
-    if let Some(action) = crate::ui::required_action::RequiredAction::requested(request) {
-        if action
-            .needs_login(state, session.org_id, session.auth_time)
-            .await?
-        {
+    let done = interaction.is_some_and(|i| i.state.kc_action_status.is_some());
+    if let Some(action) = RequiredAction::requested(request).filter(|_| !done) {
+        if !may_run(state, action, session.org_id, interaction, session).await? {
             return Ok(true);
         }
     }
@@ -388,6 +385,27 @@ pub(super) async fn needs_fresh_login(
         }
     }
     Ok(false)
+}
+
+/// Whether the user of `session` may run `action` without signing in again:
+/// they did a short while ago (Keycloak's `maxAuthAge` of an action,
+/// `RequiredActionProvider.getMaxAuthAge`, 300 s by default) when its page was
+/// opened, and nothing ended their sign-ins since.
+async fn may_run(
+    state: &HekatekeyState,
+    action: RequiredAction,
+    org_id: Uuid,
+    interaction: Option<&Interaction>,
+    session: &BrowserSession,
+) -> Result<bool, ApiError> {
+    let opened = interaction.and_then(|i| i.state.action_opened);
+    if opened != Some((action, session.session_id))
+        && action.needs_login(state, org_id, session.auth_time).await?
+    {
+        return Ok(false);
+    }
+    let evidence = Evidence::by_session(state, session.user_id, session.session_id);
+    Ok(evidence.await?.is_some())
 }
 
 /// Decide the next step, doing everything that needs no user input on the
@@ -444,7 +462,16 @@ pub(crate) async fn advance(
             .as_ref()
             .is_some_and(|i| i.state.signs_in_again);
         let usable = match flow.browser.as_ref().filter(|_| !again) {
-            Some(session) if !needs_fresh_login(state, &flow.client, &request, session).await? => {
+            Some(session)
+                if !needs_fresh_login(
+                    state,
+                    &flow.client,
+                    &request,
+                    flow.interaction.as_ref(),
+                    session,
+                )
+                .await? =>
+            {
                 Some(session.clone())
             }
             _ => None,
@@ -624,11 +651,13 @@ pub(crate) async fn advance(
     let expired = used_password
         && crate::auth::new_password::expired(state, org_id, identity.user_id).await?;
     if expired && !identity.fresh {
-        let change = crate::ui::required_action::RequiredAction::UpdatePassword;
-        if change
-            .needs_login(state, org_id, identity.auth_time)
-            .await?
-        {
+        let change = RequiredAction::UpdatePassword;
+        let interaction = flow.interaction.as_ref();
+        let may = match &flow.browser {
+            Some(session) => may_run(state, change, org_id, interaction, session).await?,
+            None => false,
+        };
+        if !may {
             if prompt_none {
                 return Err(error(
                     flow,

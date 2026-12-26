@@ -251,11 +251,22 @@ async fn require_recent_sign_in(
                 >= chrono::Utc::now()
         });
     if !recent {
-        return Err(ApiError::sign_in_again(
-            "sign in again to change your passkeys",
-        ));
+        return Err(sign_in_again());
     }
-    Ok(())
+    require_lasting_sign_in(state, user).await
+}
+
+/// And nothing may have ended the account's sign-ins since.
+async fn require_lasting_sign_in(
+    state: &HekatekeyState,
+    user: &CurrentUser,
+) -> Result<(), ApiError> {
+    let evidence = Evidence::by_session(state, user.user_id, user.session_id).await?;
+    evidence.map(|_| ()).ok_or_else(sign_in_again)
+}
+
+fn sign_in_again() -> ApiError {
+    ApiError::sign_in_again("sign in again to change your passkeys")
 }
 
 /// Start registering a new passkey for the signed-in account.
@@ -337,6 +348,7 @@ pub async fn register_passkey_start(
         (status = 201, description = "Passkey registered", body = PasskeyView),
         (status = 400, description = "Invalid attestation, duplicate credential, or expired challenge", body = ErrorResponse),
         (status = 401, description = "Not signed in", body = ErrorResponse),
+        (status = 403, description = "Not a direct sign-in, or with the code `sign_in_again` its sign-ins were ended", body = ErrorResponse),
     )
 )]
 pub async fn register_passkey_finish(
@@ -346,6 +358,7 @@ pub async fn register_passkey_finish(
     Json(body): Json<PasskeyRegisterFinishRequest>,
 ) -> Result<(StatusCode, Json<PasskeyView>), ApiError> {
     super::federated::require_direct_sign_in(&state, &user).await?;
+    require_lasting_sign_in(&state, &user).await?;
     let (rp, _cfg) = resolve_relying_party(&state).await?;
     let label = normalize_label(body.label.as_deref())
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;

@@ -29,7 +29,7 @@ use uuid::Uuid;
 use crate::credential_store::replace_password;
 use crate::member_names;
 use crate::password_reset_store::end_links_to_other_addresses;
-use crate::session_store::NEXT_EVENT;
+use crate::session_store::{SignInsOf, NEXT_EVENT};
 
 pub struct PgScimStore {
     pool: PgPool,
@@ -773,7 +773,10 @@ impl ScimStore for PgScimStore {
     ) -> Result<DeletedUser, ScimStoreError> {
         let mut tx = self.pool.begin().await.map_err(store_err)?;
         member_names::lock_org(&mut tx, org_id).await?;
-        member_names::lock_account(&mut tx, user_id).await?;
+        // It may go too, which waits for the sessions being started: before
+        // the membership, as they do.
+        let account = SignInsOf::Account(user_id).lock(&mut tx).await;
+        account.map_err(store_err)?;
         let found: Option<(String, Option<bool>)> = sqlx::query_as(
             "SELECT m.role, s.owns_account FROM hekatekey_memberships m \
              LEFT JOIN hekatekey_scim_users s ON s.org_id = m.org_id AND s.user_id = m.user_id \

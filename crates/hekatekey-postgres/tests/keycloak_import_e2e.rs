@@ -536,14 +536,32 @@ async fn an_import_ends_the_sign_ins_of_whom_it_disables() {
     let alice = id("alice@acme.example.test").await;
     let bob = id("bob@acme.example.test").await;
     let admin = hekatekey_postgres::storage(pool.clone()).admin;
-    let began = admin.access_state(Some(alice), org_id).await.unwrap();
 
     for user in &mut plan.users {
         user.enabled &= user.username != "alice";
     }
-    import(&pool, &plan, &policy, &ImportRun::default())
+    // A sign-in made while the import is still writing saw her enabled, so
+    // the event is after it: when the import ends.
+    let mut gate = pool.begin().await.unwrap();
+    let last = plan.users.iter().rev().find_map(|user| user.email.clone());
+    sqlx::query("SELECT 1 FROM hekatekey_users WHERE email = $1 FOR UPDATE")
+        .bind(last.unwrap())
+        .execute(&mut *gate)
         .await
         .unwrap();
+    let importer = pool.clone();
+    let importing = tokio::spawn(async move {
+        let run = ImportRun::default();
+        import(&importer, &plan, &policy, &run).await
+    });
+    let blocked = "SELECT count(*) FROM pg_stat_activity \
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    while count(&pool, blocked).await == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let began = admin.access_state(Some(alice), org_id).await.unwrap();
+    gate.rollback().await.unwrap();
+    importing.await.unwrap().unwrap();
     admin.set_user_disabled(alice, false).await.unwrap();
     for (user, ended) in [(alice, true), (bob, false)] {
         let now = admin.access_state(Some(user), org_id).await.unwrap();

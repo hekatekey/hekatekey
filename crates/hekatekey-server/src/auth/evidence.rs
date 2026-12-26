@@ -94,6 +94,28 @@ impl Evidence {
         })
     }
 
+    /// What the open session `session_id` of `user_id` still proves; `None`
+    /// once something ended the sign-ins its own is one of. The session goes
+    /// on, but how the account signs in is not changed from it.
+    pub(crate) async fn by_session(
+        state: &HekatekeyState,
+        user_id: Uuid,
+        session_id: Uuid,
+    ) -> Result<Option<Self>, ApiError> {
+        let session = state.sessions.get_session(session_id).await;
+        let session = session.map_err(|e| internal_error("reading the session", e))?;
+        // Read first: one set after that is an event the check below finds.
+        let password_set_at = password_set_at(state, user_id).await?;
+        let proof = Proof::by_session(&session);
+        let access = access(state, user_id, Some(session.org_id)).await?;
+        Ok(proof.holds(&access, password_set_at).then_some(Self {
+            began_at: proof.began_at,
+            password_set_at,
+            provider: None,
+            own_event_at: None,
+        }))
+    }
+
     /// What a reset link stands for.
     pub(crate) fn of_reset(reset: &PasswordReset) -> Self {
         Self {

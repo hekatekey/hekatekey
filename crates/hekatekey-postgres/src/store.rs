@@ -21,6 +21,7 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::password_reset_store::end_links_to_other_addresses;
+use crate::session_store::SignInsOf;
 use crate::{member_names, owners};
 
 pub struct PgOrganizationStore {
@@ -407,7 +408,10 @@ impl OrganizationStore for PgOrganizationStore {
     async fn remove_member(&self, org_id: Uuid, user_id: Uuid) -> Result<(), Error> {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         owners::check_change(&mut tx, org_id, user_id, |_| None).await?;
-        member_names::lock_account(&mut tx, user_id).await?;
+        // It may go too, which waits for the sessions being started: before
+        // the membership, as they do.
+        let account = SignInsOf::Account(user_id).lock(&mut tx).await;
+        account.map_err(db_err)?;
         crate::session_store::end_former_member_sign_ins(&mut tx, org_id, user_id)
             .await
             .map_err(db_err)?;

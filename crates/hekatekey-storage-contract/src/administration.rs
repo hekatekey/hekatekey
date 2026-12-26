@@ -337,6 +337,32 @@ pub async fn sign_ins_in_progress_end_where_the_event_was(stores: &Stores) {
         .unwrap();
 }
 
+/// Of an enrollment that began before the account's sign-ins were ended only
+/// its secret is left: whoever has it cannot confirm it any more.
+pub async fn a_second_factor_is_confirmed_by_the_sign_in_that_began_it(stores: &Stores) {
+    let (org, [_, _, member, _]) = seeded_org(&stores.orgs, "Acme").await;
+    let user = member.user_id;
+    let mfa = &stores.mfa;
+    let begin = async || {
+        let enrolled = mfa.enroll_totp(org.org_id, user).await.unwrap();
+        generate_current_totp_code(&enrolled.secret_base32, Utc::now()).unwrap()
+    };
+    for event in 0..2 {
+        let code = begin().await;
+        let ended = stores.sessions.end_sign_ins(user, None).await;
+        ended.unwrap();
+        let refused = mfa.confirm_totp_enrollment(user, &code).await;
+        assert!(refused.unwrap_err().is_not_found(), "{event}");
+        assert!(!mfa.is_totp_enabled(user).await.unwrap(), "{event}");
+    }
+    // One begun after it counts, and what ends elsewhere leaves it alone.
+    let code = begin().await;
+    let ended = stores.sessions.end_sign_ins(user, Some(org.org_id)).await;
+    ended.unwrap();
+    mfa.confirm_totp_enrollment(user, &code).await.unwrap();
+    assert!(mfa.is_totp_enabled(user).await.unwrap());
+}
+
 /// Whether a sign-in that began at `began` was ended by what `access` tells.
 fn has_ended(access: &AccessState, began: DateTime<Utc>) -> bool {
     let last = access.account_sign_ins_since.max(access.sign_ins_since);

@@ -196,6 +196,7 @@ pub async fn import(
             );
         }
     }
+    let mut ended = Ended::default();
     for user in &plan.users {
         write_user(
             &mut tx,
@@ -204,6 +205,7 @@ pub async fn import(
             &group_ids,
             &roles,
             &clients,
+            &mut ended,
             &mut summary,
         )
         .await?;
@@ -300,9 +302,49 @@ pub async fn import(
     if run.dry_run {
         tx.rollback().await.map_err(db_err)?;
     } else {
+        ended.record(&mut tx).await?;
         tx.commit().await.map_err(db_err)?;
     }
     Ok(summary)
+}
+
+/// Whose sign-ins in progress an import ends. It writes for as long as it
+/// takes, and what it changes holds from its end: a sign-in made meanwhile saw
+/// the account as it was before, so the times are of the last moment.
+#[derive(Default)]
+struct Ended {
+    disabled: Vec<Uuid>,
+    passwords: Vec<Uuid>,
+}
+
+impl Ended {
+    async fn record(self, tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
+        let everyone = [&self.disabled[..], &self.passwords[..]].concat();
+        sqlx::query(
+            "SELECT 1 FROM hekatekey_users WHERE user_id = ANY($1) ORDER BY user_id FOR UPDATE",
+        )
+        .bind(everyone)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+        for (update, accounts) in [
+            (
+                format!("hekatekey_users SET sign_ins_since = {NEXT_EVENT}"),
+                self.disabled,
+            ),
+            (
+                format!("hekatekey_credentials SET updated_at = {NEXT_PASSWORD}"),
+                self.passwords,
+            ),
+        ] {
+            sqlx::query(&format!("UPDATE {update} WHERE user_id = ANY($1)"))
+                .bind(accounts)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_err)?;
+        }
+        Ok(())
+    }
 }
 
 async fn write_settings(
@@ -704,6 +746,7 @@ async fn write_user(
     group_ids: &BTreeMap<&str, Uuid>,
     roles: &RoleIds,
     clients: &BTreeMap<&str, String>,
+    ended: &mut Ended,
     summary: &mut ImportSummary,
 ) -> Result<(), Error> {
     let subject = format!("user:{}", user.username);
@@ -828,14 +871,13 @@ async fn write_user(
     let created = owned && known_member.is_none();
     let mut new_fingerprint = last_hash.clone();
     if owned {
-        sqlx::query(&format!(
+        sqlx::query(
             "UPDATE hekatekey_users SET email = coalesce($2, email), display_name = $3, \
                  email_verified = CASE WHEN $2 IS NULL THEN email_verified ELSE $5 END, \
                  updated_at = now(), \
-                 disabled_at = CASE WHEN $4 THEN NULL ELSE coalesce(disabled_at, now()) END, \
-                 sign_ins_since = CASE WHEN $4 THEN sign_ins_since ELSE {NEXT_EVENT} END \
-             WHERE user_id = $1"
-        ))
+                 disabled_at = CASE WHEN $4 THEN NULL ELSE coalesce(disabled_at, now()) END \
+             WHERE user_id = $1",
+        )
         .bind(user_id)
         .bind(account_email)
         .bind(&user.display_name)
@@ -844,6 +886,10 @@ async fn write_user(
         .execute(&mut **tx)
         .await
         .map_err(db_err)?;
+
+        if !user.enabled {
+            ended.disabled.push(user_id);
+        }
 
         if let Some(hash) = &user.password_hash {
             let current: Option<String> = sqlx::query_scalar(
@@ -860,17 +906,19 @@ async fn write_user(
             };
             if replace {
                 // The same one again is not a password set today.
-                sqlx::query(&format!(
+                let set = sqlx::query(
                     "INSERT INTO hekatekey_credentials (user_id, password_hash) VALUES ($1, $2) \
-                     ON CONFLICT (user_id) DO UPDATE SET password_hash = EXCLUDED.password_hash, \
-                         updated_at = {NEXT_PASSWORD} \
-                     WHERE hekatekey_credentials.password_hash <> EXCLUDED.password_hash"
-                ))
+                     ON CONFLICT (user_id) DO UPDATE SET password_hash = EXCLUDED.password_hash \
+                     WHERE hekatekey_credentials.password_hash <> EXCLUDED.password_hash",
+                )
                 .bind(user_id)
                 .bind(hash)
                 .execute(&mut **tx)
                 .await
                 .map_err(db_err)?;
+                if set.rows_affected() > 0 {
+                    ended.passwords.push(user_id);
+                }
                 new_fingerprint = Some(fingerprint(hash));
                 summary.passwords_imported += 1;
             } else {

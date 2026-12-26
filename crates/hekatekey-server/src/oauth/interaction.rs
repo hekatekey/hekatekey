@@ -32,6 +32,7 @@ use super::authorize::AuthorizationRequest;
 use crate::auth::evidence::Evidence;
 use crate::auth::routes::SignedIn;
 use crate::auth::{cookie_session_id, cookie_value, HekatekeyState};
+use crate::ui::required_action::RequiredAction;
 use crate::ApiError;
 
 /// The browser-binding cookie.
@@ -129,6 +130,10 @@ pub struct InteractionState {
     /// `error`), returned to the client as `kc_action_status`.
     #[serde(default)]
     pub kc_action_status: Option<String>,
+    /// The action whose page was opened from a session, and that session: it
+    /// was recent enough then, and is for as long as the page takes.
+    #[serde(default)]
+    pub action_opened: Option<(RequiredAction, Uuid)>,
 }
 
 impl InteractionState {
@@ -198,6 +203,7 @@ pub(crate) async fn create(
         remember_me: false,
         flash: None,
         kc_action_status: None,
+        action_opened: None,
     };
     let expires_at = Utc::now() + ttl;
     let document = serde_json::to_value(&interaction_state)

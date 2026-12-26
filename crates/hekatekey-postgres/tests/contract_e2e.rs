@@ -328,6 +328,59 @@ async fn a_factor_goes_while_its_account_is_deleted() {
     db.cleanup().await;
 }
 
+/// A member goes, and the account with them, while a session of theirs is
+/// being started: whoever comes second waits before it holds the membership.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_goes_with_the_account_while_signing_in() {
+    let Some((pool, db)) = scratch_pool().await else {
+        return;
+    };
+    let storage = hekatekey_postgres::storage(pool.clone());
+    let org = storage.orgs.create_organization("Acme").await;
+    let org = org.unwrap().org_id;
+    for by in ["an administrator", "provisioning"] {
+        let user = Uuid::now_v7();
+        let created = storage.orgs.upsert_user(user, None, None).await;
+        created.unwrap();
+        let (role, active) = (Role::Member, MemberStatus::Active);
+        let joined = storage.orgs.add_member(org, user, role, active).await;
+        joined.unwrap();
+        let named = "INSERT INTO hekatekey_scim_users \
+                     (org_id, user_id, user_name, user_name_key, owns_account) \
+                     VALUES ($1, $2, $2::text, $2::text, true)";
+        let named = sqlx::query(named).bind(org).bind(user);
+        named.execute(&pool).await.unwrap();
+
+        // A session's own locks, in its order.
+        let mut starting = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM hekatekey_users WHERE user_id = $1 FOR KEY SHARE")
+            .bind(user)
+            .execute(&mut *starting)
+            .await
+            .unwrap();
+        let stores = storage.clone();
+        let removing = tokio::spawn(async move {
+            match by {
+                "an administrator" => stores.orgs.remove_member(org, user).await.is_ok(),
+                _ => stores.scim.delete_user(org, user).await.is_ok(),
+            }
+        });
+        while waiting(&pool).await == 0 {
+            assert!(!removing.is_finished(), "{by}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        sqlx::query("SELECT 1 FROM hekatekey_memberships WHERE user_id = $1 FOR KEY SHARE")
+            .bind(user)
+            .execute(&mut *starting)
+            .await
+            .expect(by);
+        starting.commit().await.unwrap();
+        assert!(removing.await.unwrap(), "{by}");
+        assert!(storage.orgs.get_user(user).await.is_err(), "{by}");
+    }
+    db.cleanup().await;
+}
+
 /// Whatever ends sign-ins waits for the sessions that are being started, and
 /// so finds them.
 #[tokio::test(flavor = "multi_thread")]

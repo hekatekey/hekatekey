@@ -1283,7 +1283,18 @@ pub async fn create_organization(
         return Err(platform("adding the organization owner", e));
     }
     let org_id = organization.org_id;
-    let session = start_session(auth, user.user_id, org_id, &client, &signed_in).await?;
+    let started = try_start_session(auth, user.user_id, org_id, &client, &signed_in);
+    let session = match started.await {
+        Ok(Some(session)) => session,
+        // The sign-in ended just now: made again after another one, there
+        // would be two.
+        refused => {
+            if let Err(e) = auth.orgs.delete_organization(org_id).await {
+                tracing::warn!(%org_id, error = %e, "could not undo a new organization");
+            }
+            return Err(refused.err().unwrap_or_else(evidence::ended));
+        }
+    };
     let next = crate::saml::logout::Replacement {
         user_id: user.user_id,
         org_id: organization.org_id,
@@ -1942,16 +1953,6 @@ pub async fn accept_invitation(
     let (user_id, signed_in_by) = match (signed_in, existing) {
         (Some(current), _) => {
             let by_session = SignedIn::by_session(auth, current.session_id).await?;
-            let usable = by_session.require_usable(
-                auth,
-                current.user_id,
-                Some(invitation.org_id),
-                lifetimes,
-            );
-            usable.await.map_err(|e| match e.code {
-                Some(_) => ApiError::sign_in_again(INVITED_SIGN_IN_AGAIN),
-                None => e,
-            })?;
             let profile = auth
                 .orgs
                 .get_user(current.user_id)
@@ -1964,6 +1965,16 @@ pub async fn accept_invitation(
                     invitation.email
                 )));
             }
+            let usable = by_session.require_usable(
+                auth,
+                current.user_id,
+                Some(invitation.org_id),
+                lifetimes,
+            );
+            usable.await.map_err(|e| match e.code {
+                Some(_) => ApiError::sign_in_again(INVITED_SIGN_IN_AGAIN),
+                None => e,
+            })?;
             auth.provisioner
                 .join_organization_from_invitation(current.user_id, &invitation)
                 .await

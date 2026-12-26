@@ -110,8 +110,8 @@ pub(super) fn next_event(
 }
 
 /// End the sign-ins in progress `at` has the mark of, part of a transaction
-/// ([`SessionStore::end_sign_ins`]). `None` if the item does not exist. The transaction fails if another event is first: try
-/// again.
+/// ([`SessionStore::end_sign_ins`]). `None` if the item does not exist. The
+/// transaction fails if another event is first: try again.
 pub(super) async fn end_sign_ins(
     table: &Table,
     tx: &mut Tx,
@@ -445,7 +445,7 @@ impl SessionStore for DynamoSessionStore {
             };
             match self.table.commit(tx).await {
                 Ok(()) => return Ok(ended),
-                // Another event was first, or the session to keep changed.
+                // Another event was first.
                 Err(TxError::Condition(_)) => backoff(attempt).await,
                 Err(e) => return Err(e.unexpected("end sign-ins")),
             }

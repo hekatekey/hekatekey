@@ -47,6 +47,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::Realm;
+use crate::auth::evidence::{self, Evidence};
 use crate::auth::login_hardening::ClientContext;
 use crate::auth::Principal;
 use crate::scim::auth::{Actor, Caller};
@@ -116,7 +117,10 @@ pub(crate) async fn handle(
             };
             match serde_json::from_slice::<Value>(&bytes) {
                 Ok(Value::Object(body)) => {
-                    match update_profile(state, realm.org_id, user.user_id, client, &body).await {
+                    let session = Some(user.session_id);
+                    let updated =
+                        update_profile(state, realm.org_id, user.user_id, session, client, &body);
+                    match updated.await {
                         Ok(Ok(())) => Ok(StatusCode::NO_CONTENT.into_response()),
                         Ok(Err(errors)) => Ok(
                             (StatusCode::BAD_REQUEST, Json(errors_body(errors))).into_response()
@@ -460,11 +464,13 @@ pub(crate) fn scim_error(e: hekatekey_identity::scim::ScimError) -> ApiError {
 /// Keycloak's default user profile validates them (all three required, the
 /// email well-formed); the user name is read-only (it follows the email with
 /// `registrationEmailAsUsername`) and other attributes are unmanaged, so both
-/// are ignored. `Ok(Err(…))` is a validation failure.
+/// are ignored. `Ok(Err(…))` is a validation failure. The account's email is
+/// not changed from a `session_id` whose sign-in something ended.
 pub(crate) async fn update_profile(
     state: &HekatekeyState,
     org_id: Uuid,
     user_id: Uuid,
+    session_id: Option<Uuid>,
     client: ClientContext,
     body: &Map<String, Value>,
 ) -> Result<Result<(), Vec<FieldError>>, ApiError> {
@@ -518,6 +524,11 @@ pub(crate) async fn update_profile(
     let renames =
         settings.registration_email_as_username && record.email.as_deref() != Some(email.as_str());
     if renames {
+        // Links to reset the password go to the account's email.
+        if let Some(session_id) = session_id {
+            let evidence = Evidence::by_session(state, user_id, session_id).await?;
+            evidence.ok_or_else(evidence::ended)?;
+        }
         operations.push(replace("userName", Value::String(email.clone())));
     } else if record.provisioned.is_none() {
         operations.push(replace("userName", Value::String(record.user_name())));

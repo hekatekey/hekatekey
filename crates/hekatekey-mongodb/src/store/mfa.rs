@@ -17,6 +17,7 @@ use super::org::{end_sign_ins, no_org, no_user};
 use super::{in_live_org, MFA, ORGANIZATIONS, USERS};
 use crate::db::{db_error, micros, Db};
 use crate::transaction;
+use crate::tx::{Tx, TxError};
 use crate::value::{now, uuid, Fields};
 
 #[derive(Debug)]
@@ -34,6 +35,13 @@ fn invalid(message: &str) -> Error {
         field: "mfa".to_string(),
         message: message.to_string(),
     }
+}
+
+/// When the account's sign-ins in progress were ended last, as it is stored.
+async fn since(tx: &mut Tx, user_id: Uuid) -> Result<Bson, TxError> {
+    let user = tx.find(USERS, doc! { "_id": uuid(user_id) }).await?;
+    let since = user.and_then(|user| user.get("sign_ins_since").cloned());
+    Ok(since.unwrap_or(Bson::Null))
 }
 
 fn is_confirmed(enrollment: &Document) -> Result<bool, Error> {
@@ -114,7 +122,7 @@ impl MfaStore for MongoMfaStore {
     #[tracing::instrument(skip(self), fields(%org_id, %user_id))]
     async fn enroll_totp(&self, org_id: Uuid, user_id: Uuid) -> Result<TotpEnrollment, Error> {
         let enrollment = generate_totp_enrollment(&user_id.to_string())?;
-        let pending = doc! {
+        let mut pending = doc! {
             "_id": uuid(user_id),
             "org_id": uuid(org_id),
             "secret_base32": self.seeds.seal(user_id, &enrollment.secret_base32)?,
@@ -132,6 +140,7 @@ impl MfaStore for MongoMfaStore {
             if !tx.touch(USERS, uuid(user_id)).await? {
                 return Err(no_user(user_id).into());
             }
+            pending.insert("sign_ins_since", since(tx, user_id).await?);
             if let Some(found) = tx.find(MFA, doc! { "_id": uuid(user_id) }).await? {
                 let enrolled_in = doc! { "_id": uuid(found.uuid("org_id")?) };
                 // Or it is left over from a deleted organization.
@@ -151,9 +160,8 @@ impl MfaStore for MongoMfaStore {
     #[tracing::instrument(skip(self, code), fields(%user_id))]
     async fn confirm_totp_enrollment(&self, user_id: Uuid, code: &str) -> Result<(), Error> {
         let pending = self.enrollment(user_id, false).await?;
-        let secret = pending
-            .ok_or_else(|| no_mfa(user_id))?
-            .text("secret_base32")?;
+        let pending = pending.ok_or_else(|| no_mfa(user_id))?;
+        let secret = pending.text("secret_base32")?;
         let seed = self.seeds.open(user_id, &secret)?;
         let accepted = check_totp_code(&seed, code, Utc::now())?
             .ok_or_else(|| Error::Forbidden("invalid TOTP code".to_string()))?;
@@ -161,17 +169,25 @@ impl MfaStore for MongoMfaStore {
         let unchanged = doc! {
             "_id": uuid(user_id), "confirmed_at": null, "secret_base32": secret,
         };
+        let begun_since = pending.get("sign_ins_since").cloned().unwrap_or(Bson::Null);
         let confirmed = doc! {
             "$set": {
                 "confirmed_at": micros(now()),
                 "last_accepted_counter": counter(accepted)?,
             },
         };
-        if self.update(unchanged, confirmed).await? {
+        transaction!(&self.db, |tx| {
+            // An event that ends sign-ins is before this or after it.
+            tx.touch(USERS, uuid(user_id)).await?;
+            // Begun by a sign-in that has not ended since.
+            if since(tx, user_id).await? != begun_since
+                || tx.find(MFA, unchanged.clone()).await?.is_none()
+            {
+                return Err(no_mfa(user_id).into());
+            }
+            tx.update(MFA, uuid(user_id), confirmed.clone()).await?;
             Ok(())
-        } else {
-            Err(no_mfa(user_id))
-        }
+        })
     }
 
     #[tracing::instrument(skip(self, code), fields(%user_id))]
@@ -198,7 +214,6 @@ impl MfaStore for MongoMfaStore {
 
     #[tracing::instrument(skip(self), fields(%user_id))]
     async fn disable_totp(&self, user_id: Uuid) -> Result<(), Error> {
-        // `_keep` is for when sessions are stored here too.
         transaction!(&self.db, |tx| {
             tx.delete(MFA, doc! { "_id": uuid(user_id) }).await?;
             end_sign_ins(tx, user_id).await?;
