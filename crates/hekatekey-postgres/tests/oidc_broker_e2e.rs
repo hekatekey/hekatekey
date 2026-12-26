@@ -29,6 +29,7 @@ use axum::{Json, Router};
 use chrono::Utc;
 use hekatekey_identity::authorization::s256_challenge;
 use hekatekey_identity::jose::{JwsAlgorithm, JwsSigningKey};
+use hekatekey_identity::role::{MemberStatus, Role};
 use hekatekey_identity::seal::RootKey;
 use hekatekey_server::outbound::Outbound;
 use hekatekey_server::testing::{merged_settings, store_settings};
@@ -1884,6 +1885,9 @@ async fn a_provider_of_an_earlier_version_keeps_its_links() {
     let (user, provider) = (Uuid::now_v7(), Uuid::now_v7());
     let email = Some("ada@acme.test");
     storage.orgs.upsert_user(user, email, None).await.unwrap();
+    let (role, active) = (Role::Member, MemberStatus::Active);
+    let joined = storage.orgs.add_member(org, user, role, active).await;
+    joined.unwrap();
     sqlx::query(
         "INSERT INTO hekatekey_identity_providers \
              (id, org_id, alias, display_name, provider_preset, issuer_url, \

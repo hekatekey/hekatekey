@@ -221,7 +221,7 @@ one (4.8 KB against 0.5 KB), which matters for cookies, headers
 
 ## Quickstart
 
-You need PostgreSQL and a recent stable Rust toolchain (or prebuilt release binaries from [GitHub Releases](https://github.com/hekatekey/hekatekey/releases)).
+You need PostgreSQL and a recent stable Rust toolchain (or prebuilt release binaries from [GitHub Releases](https://github.com/hekatekey/hekatekey/releases); Linux `x86_64` and `aarch64` archives require **glibc 2.34 or newer**, compatible with Amazon Linux 2023, RHEL 9, Debian 12, and Ubuntu 22.04+).
 
 ```sh
 # Install from crates.io (installs the `hekatekey` binary):
@@ -270,7 +270,7 @@ or `POST /admin/unseal`.
 | [`hekatekey-identity`](https://crates.io/crates/hekatekey-identity) | Pure identity domain: types, rules, OAuth/OIDC/FAPI/SCIM/SSF logic, `aws-lc-rs` (JWS incl. `ML-DSA-65/87`) + RustCrypto `ml-kem` (`ML-KEM-768`) cryptography, storage traits (zero I/O). |
 | [`hekatekey-postgres`](https://crates.io/crates/hekatekey-postgres) | PostgreSQL storage implementations, schema migrations, settings, seal, and initialization. |
 | [`hekatekey-dynamodb`](https://github.com/hekatekey/hekatekey/tree/main/crates/hekatekey-dynamodb) | DynamoDB storage of the token path (optional). |
-| [`hekatekey-mongodb`](https://github.com/hekatekey/hekatekey/tree/main/crates/hekatekey-mongodb) | MongoDB storage: only its foundation so far, not usable yet. |
+| [`hekatekey-mongodb`](https://github.com/hekatekey/hekatekey/tree/main/crates/hekatekey-mongodb) | MongoDB storage: only its first stores so far, not usable yet. |
 | [`hekatekey-storage-contract`](https://github.com/hekatekey/hekatekey/tree/main/crates/hekatekey-storage-contract) | The tests every storage implementation passes. |
 | [`hekatekey-resource`](https://crates.io/crates/hekatekey-resource) | Resource-server SDK (axum layer, JWT/introspection verification, DPoP, mTLS binding, RFC 9728 metadata). |
 | [`hekatekey-server`](https://crates.io/crates/hekatekey-server) | Embeddable HTTP server (`router`, `HekatekeyState`, Hekatekey hosted UI, Admin Console at `/console`, SMTP mailer). |

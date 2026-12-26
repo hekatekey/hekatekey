@@ -132,6 +132,8 @@ macro_rules! identity_contract {
             identity::transfer_ownership_guard,
             identity::create_group_hierarchy_and_list_members,
             identity::group_parent_must_belong_to_the_same_org,
+            identity::groups_end_with_the_membership,
+            identity::links_end_with_the_membership,
             identity::authenticate_with_correct_wrong_and_unknown_credentials,
             identity::previous_passwords_are_kept_newest_first,
             identity::session_created_then_revoked_is_no_longer_active,
@@ -198,6 +200,7 @@ macro_rules! identity_contract {
             tokens::ending_a_session_ends_its_families,
             tokens::a_clients_families_are_revoked_together,
             tokens::a_users_families_are_revoked_together,
+            tokens::a_kept_session_is_kept_by_each_of_several_calls,
             tokens::an_organizations_families_are_revoked_together,
             tokens::a_family_goes_with_its_organization,
             tokens::a_family_is_bound_to_one_key_and_certificate,
@@ -314,6 +317,7 @@ macro_rules! broker_contract {
             broker::a_sign_in_under_way_writes_nothing_to_a_changed_provider,
             broker::a_token_is_replaced_by_who_read_it,
             broker::a_link_takes_a_new_subject_once,
+            broker::a_broker_link_goes_with_the_membership,
             broker::one_refreshes_a_token_at_a_time,
         }
     };

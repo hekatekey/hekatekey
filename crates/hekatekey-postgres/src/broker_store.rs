@@ -26,6 +26,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::keycloak_store::lock_names;
+use crate::memberships;
 
 /// DDL for Identity Brokering tables, executed by `crate::schema::migrate`.
 pub const MIGRATIONS: &str = r#"
@@ -684,7 +685,7 @@ impl FederatedIdentityStore for PgBrokerFederatedIdentityStore {
             .bind(provider.updated_at)
             .fetch_optional(&self.pool)
             .await
-            .map_err(db_err)?;
+            .map_err(|e| memberships::required(e, account_id))?;
         row.as_ref().map(link_from_row).transpose()
     }
 

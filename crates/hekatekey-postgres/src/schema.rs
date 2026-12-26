@@ -1098,7 +1098,12 @@ pub const ALL_MIGRATIONS: &[Migration] = &[
         sql: saml_store::PROVIDER_MIGRATIONS,
     },
     Migration {
-        version: "0026_identity_providers",
+        version: "0026_memberships",
+        description: "Group memberships and provider links that end with the membership",
+        sql: crate::memberships::MIGRATIONS,
+    },
+    Migration {
+        version: "0027_identity_providers",
         description: "Identity providers: settings, one default, and the tokens they issue",
         sql: crate::broker_store::SETTINGS_MIGRATIONS,
     },

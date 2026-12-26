@@ -169,6 +169,28 @@ pub async fn an_organization_has_one_default_provider(
     providers.update(acme, "two", chosen).await.unwrap();
 }
 
+/// Only a member is linked, and the link ends with the membership.
+pub async fn a_broker_link_goes_with_the_membership(
+    BrokerStores {
+        providers,
+        links,
+        stores,
+        ..
+    }: &BrokerStores,
+) {
+    let org = org(stores, "Acme").await;
+    let ada = member(stores, org, "ada@acme.test").await;
+    let created = provider(org, "one", ProviderSettings::default());
+    let one = providers.create(created).await.unwrap().version();
+    let link = |account| links.link(account, org, one, "1", None);
+    let nobody = link(Uuid::now_v7()).await;
+    assert!(nobody.unwrap_err().is_not_found());
+    link(ada).await.unwrap().unwrap();
+    stores.orgs.remove_member(org, ada).await.unwrap();
+    assert!(links.find_by_subject(one.id, "1").await.unwrap().is_none());
+    assert!(link(ada).await.unwrap_err().is_not_found());
+}
+
 /// A link follows its user to another name for them, and nobody gets two.
 pub async fn a_link_takes_a_new_subject_once(
     BrokerStores {
