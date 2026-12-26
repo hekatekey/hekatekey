@@ -25,6 +25,7 @@ pub mod oidc;
 pub mod realm;
 pub mod saml;
 pub mod scim;
+pub mod smtp;
 pub mod tls;
 
 use std::str::FromStr;

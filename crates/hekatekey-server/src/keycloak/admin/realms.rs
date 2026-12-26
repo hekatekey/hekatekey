@@ -16,27 +16,26 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use hekatekey_identity::audit::AuditEventType;
+use hekatekey_identity::browser_headers::BrowserHeaders;
 use hekatekey_identity::brute_force::{is_brute_force, BruteForce};
 use hekatekey_identity::keycloak_realm::{self, REALM_COLLECTIONS};
 use hekatekey_identity::keycloak_storage::KeycloakRealm;
+use hekatekey_identity::languages;
 use hekatekey_identity::password_rules::PasswordRules;
 use hekatekey_identity::signing_key::SigningAlgorithm;
+use hekatekey_identity::slug::{is_valid_slug, SLUG_RULE};
 use hekatekey_identity::storage::SettingsScope;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use super::identity_providers::MASKED_SECRET;
 use super::{
     created, db, find_realm, log_without_effect, object, realm_name, without_effect, Admin,
     KcError, KcResult, Realm, MASTER_REALM,
 };
 use crate::auth::admin_routes::sign_out_organization;
-use crate::oauth::resources::is_valid_slug;
+use crate::keycloak::mail;
 use crate::settings::{load_stored, EffectiveSettings, OrganizationSettings};
 use crate::{HekatekeyState, Principal};
-
-/// The members of `smtpServer` that are never read back.
-const SMTP_SECRETS: [&str; 2] = ["password", "authTokenClientSecret"];
 
 async fn load(state: &HekatekeyState, org_id: Uuid) -> KcResult<KeycloakRealm> {
     state
@@ -57,16 +56,14 @@ async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult
         !org.suspended,
     );
     if let Value::Object(stored) = state.keycloak().realm_document(org.org_id).await? {
-        // One kept before it was a setting is not in force.
+        // One kept before it had a place of its own is not in force.
         let kept = stored.into_iter().filter(|(key, _)| !is_setting(key));
         for (key, value) in kept {
             realm[key] = value;
         }
     }
-    for secret in SMTP_SECRETS {
-        if let Some(value) = realm.pointer_mut(&format!("/smtpServer/{secret}")) {
-            *value = json!(MASKED_SECRET);
-        }
+    if let Some(server) = state.keycloak().realm_mail_server(org.org_id).await? {
+        realm[mail::FIELD] = Value::Object(server.fields);
     }
     realm["notBefore"] = json!(org.tokens_not_before.map_or(0, |at| at.timestamp()));
     let settings = state.org_settings(org.org_id).await?;
@@ -75,6 +72,7 @@ async fn representation(state: &HekatekeyState, org: &KeycloakRealm) -> KcResult
     lifetimes(&mut realm, &settings, &own, &deployment);
     sign_in(&mut realm, &settings);
     policies(&mut realm, &settings, &own);
+    pages(&mut realm, &settings);
     if let Some(obj) = realm.as_object_mut() {
         obj.remove(SIGNING_ALGORITHM);
     }
@@ -285,9 +283,70 @@ fn policies(realm: &mut Value, settings: &EffectiveSettings, own: &OrganizationS
     }
 }
 
+const SECURITY_HEADERS: &str = "browserSecurityHeaders";
+
+/// `own` with the security headers and languages of pages `body` changes.
+fn set_pages(
+    body: &Map<String, Value>,
+    own: &mut OrganizationSettings,
+    in_force: &EffectiveSettings,
+) -> KcResult<()> {
+    match body.get(SECURITY_HEADERS) {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(given)) => {
+            let wanted = in_force
+                .security_headers
+                .with(given)
+                .map_err(|e| KcError::bad_request(format!("{SECURITY_HEADERS}.{e}")))?;
+            if wanted != in_force.security_headers {
+                own.security_headers =
+                    Some(wanted).filter(|wanted| *wanted != BrowserHeaders::default());
+            }
+        }
+        Some(_) => {
+            return Err(KcError::bad_request(format!(
+                "{SECURITY_HEADERS}: an object"
+            )));
+        }
+    }
+    let current = &in_force.languages;
+    let wanted = current.with(body).map_err(KcError::bad_request)?;
+    if wanted != *current {
+        own.languages = Some(wanted);
+    }
+    Ok(())
+}
+
+/// The `xFrameOptions` of `body`, when the policy in force for `org_id`
+/// leaves it without effect.
+async fn idle_framing(
+    state: &HekatekeyState,
+    org_id: Uuid,
+    body: &Map<String, Value>,
+) -> KcResult<Option<String>> {
+    let named = body
+        .get(SECURITY_HEADERS)
+        .and_then(|h| h.get("xFrameOptions"));
+    if named.is_none_or(Value::is_null) {
+        return Ok(None);
+    }
+    let settings = state.org_settings(org_id).await?;
+    let idle = settings.security_headers.framing_is_idle();
+    Ok(idle.then(|| format!("{SECURITY_HEADERS}.xFrameOptions")))
+}
+
+/// The security headers and languages of the realm's pages.
+fn pages(realm: &mut Value, settings: &EffectiveSettings) {
+    realm[SECURITY_HEADERS] = Value::Object(settings.security_headers.fields());
+    for (field, value) in settings.languages.fields() {
+        realm[field] = value;
+    }
+}
+
 /// Set the per-organization settings `body` changes: the lifetimes (see
 /// [`set_lifetimes`]), the password rules and brute-force settings (see
-/// [`set_policies`]), `defaultSignatureAlgorithm` (`ML-DSA-65`,
+/// [`set_policies`]), the headers and languages of pages (see
+/// [`set_pages`]), `defaultSignatureAlgorithm` (`ML-DSA-65`,
 /// `ML-DSA-87`, `ES256`, `RS256` or `PS256`) and the sign-in switches (see
 /// [`sign_in_switches`]). Changing settings is a platform operator's act, as
 /// at `PUT /admin/organizations/{id}/settings`.
@@ -328,6 +387,7 @@ async fn try_settings(
     let mut settings = before.clone();
     set_lifetimes(body, &mut settings, &in_force, &deployment)?;
     set_policies(body, &mut settings, &in_force)?;
+    set_pages(body, &mut settings, &in_force)?;
     let algorithm = body
         .get(SIGNING_ALGORITHM)
         .filter(|v| !v.is_null() && v.as_str().is_none_or(|raw| !raw.trim().is_empty()));
@@ -459,16 +519,7 @@ async fn keep_fields(
         {
             continue;
         }
-        let mut value = value.clone();
-        if key == "smtpServer" {
-            // A masked secret sent back is the one kept.
-            for secret in SMTP_SECRETS {
-                if value.get(secret).is_some_and(|v| v == MASKED_SECRET) {
-                    value[secret] = document[key][secret].clone();
-                }
-            }
-        }
-        document[key] = value;
+        document[key] = value.clone();
     }
     state
         .keycloak()
@@ -477,13 +528,17 @@ async fn keep_fields(
     Ok(())
 }
 
-/// Whether `field` is a setting of the organization's: one of
-/// [`lifetimes`], [`policies`] or [`sign_in`], or its signing algorithm.
+/// Whether `field` has a place of its own: the mail server, or a setting of
+/// the organization's: one of [`lifetimes`], [`policies`], [`pages`] or
+/// [`sign_in`], or its signing algorithm.
 fn is_setting(field: &str) -> bool {
-    field == ACCESS_TOKEN_LIFESPAN
+    field == mail::FIELD
+        || field == ACCESS_TOKEN_LIFESPAN
         || field == SIGNING_ALGORITHM
         || SIGN_IN.contains(&field)
         || field == PASSWORD_POLICY
+        || field == SECURITY_HEADERS
+        || languages::FIELDS.contains(&field)
         || is_brute_force(field)
         || LIFETIMES.iter().any(|own| own.field == field)
         || keycloak_realm::is_lifetime(field)
@@ -580,6 +635,7 @@ pub(super) async fn get(
             let own = OrganizationSettings::default();
             lifetimes(&mut realm, &settings, &own, &settings);
             policies(&mut realm, &settings, &own);
+            pages(&mut realm, &settings);
             Ok(Json(realm).into_response())
         } else {
             Err(KcError::not_found("Realm not found."))
@@ -605,14 +661,11 @@ pub(super) async fn get(
 
 fn checked_name(raw: &str) -> KcResult<String> {
     let name = raw.trim();
-    if name == MASTER_REALM {
+    if name.eq_ignore_ascii_case(MASTER_REALM) {
         return Err(KcError::conflict("Conflict detected. See logs for details"));
     }
     if !is_valid_slug(name) {
-        return Err(KcError::bad_request(
-            "a realm name is the organization's slug: 2 to 63 characters of a-z, 0-9 and -, \
-             not starting or ending with -",
-        ));
+        return Err(KcError::bad_request(format!("a realm's name: {SLUG_RULE}")));
     }
     Ok(name.to_string())
 }
@@ -660,6 +713,7 @@ pub(super) async fn create(
         .to_string();
     // Before anything is created.
     sign_in_switches(&body)?;
+    let mail = mail::change(&body, None).map_err(KcError::bad_request)?;
     let org = state.orgs.create_organization(&display).await?;
     if let Err(e) = state
         .storage
@@ -692,7 +746,18 @@ pub(super) async fn create(
     if body.get("enabled") == Some(&Value::Bool(false)) {
         set_enabled(&state, &admin, org.org_id, false).await?;
     }
-    if let Err(e) = apply_settings(&state, &admin, org.org_id, &body).await {
+    let applied = async {
+        let mail = mail.map(|mail| mail.seal(&state, org.org_id)).transpose()?;
+        apply_settings(&state, &admin, org.org_id, &body).await?;
+        if let Some(Some(server)) = &mail {
+            let store = state.keycloak();
+            store
+                .set_realm_mail_server(org.org_id, Some(server))
+                .await?;
+        }
+        Ok(())
+    };
+    if let Err(e) = applied.await {
         let _ = state.orgs.delete_organization(org.org_id).await;
         return Err(e);
     }
@@ -702,6 +767,7 @@ pub(super) async fn create(
     // endpoints, and `hekatekey import`.
     let mut inert = keycloak_realm::realm_without_effect(&body);
     inert.extend(keycloak_realm::realm_contents(&body));
+    inert.extend(idle_framing(&state, org.org_id, &body).await?);
     inert.extend(contradictions(&state, org.org_id, &body).await?);
     log_without_effect("realm", &name, &inert);
     let response = created(&state, &format!("/admin/realms/{name}")).await;
@@ -744,7 +810,7 @@ async fn set_enabled(
 /// Update a realm: `displayName` renames the organization, `realm` changes
 /// its slug, `enabled` suspends or reactivates it (operators), the
 /// lifetimes and sign-in switches change its settings (see
-/// [`apply_settings`]), `notBefore` refuses what was issued earlier, and
+/// [`apply_settings`]), `smtpServer` its mail server (operators), `notBefore` refuses what was issued earlier, and
 /// every other field is kept (see [`keep_fields`]).
 pub(super) async fn update(
     State(state): State<HekatekeyState>,
@@ -763,7 +829,25 @@ pub(super) async fn update(
     let current = load(&state, realm.org_id).await?;
     let before = representation(&state, &current).await?;
     let not_before = not_before(&body)?;
+    let store = state.keycloak();
+    let server = store.realm_mail_server(realm.org_id).await?;
+    let mail = mail::change(&body, server).map_err(KcError::bad_request)?;
+    // Whose words reach people's inboxes is the platform's business, as the
+    // settings are.
+    if mail.is_some() && !admin.operator {
+        return Err(KcError::forbidden());
+    }
+    let told = mail.as_ref().map(mail::Change::told).unwrap_or_default();
+    // What can fail comes before anything is changed.
+    let mail = mail
+        .map(|mail| mail.seal(&state, realm.org_id))
+        .transpose()?;
     apply_settings(&state, &admin, realm.org_id, &body).await?;
+    if let Some(server) = &mail {
+        store
+            .set_realm_mail_server(realm.org_id, server.as_ref())
+            .await?;
+    }
     if let Some(at) = not_before.filter(|at| *at != current.tokens_not_before) {
         state
             .storage
@@ -800,13 +884,16 @@ pub(super) async fn update(
     }
     keep_fields(&state, realm.org_id, &body).await?;
     let after = representation(&state, &load(&state, realm.org_id).await?).await?;
-    let changes: Vec<&String> = after
+    let mut changes: Vec<&String> = after
         .as_object()
         .into_iter()
         .flatten()
         .filter(|(key, value)| before.get(key.as_str()) != Some(*value))
         .map(|(key, _)| key)
         .collect();
+    // A password reads the same before and after.
+    changes.retain(|key| *key != mail::FIELD);
+    changes.extend(&told);
     admin
         .audit(
             &state,
@@ -817,6 +904,7 @@ pub(super) async fn update(
         )
         .await;
     let mut inert = keycloak_realm::realm_without_effect(&body);
+    inert.extend(idle_framing(&state, realm.org_id, &body).await?);
     inert.extend(contradictions(&state, realm.org_id, &body).await?);
     log_without_effect("realm", &realm.name, &inert);
     let response = StatusCode::NO_CONTENT.into_response();
