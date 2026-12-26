@@ -243,15 +243,23 @@ organization is known.
 | `lockout.maxFailures` | integer 1–100 | `5` | global | Failed sign-ins (password or second factor) within the window that lock the account. A locked account answers exactly like a wrong password. |
 | `lockout.windowSeconds` | integer 60–86400 | `1800` | global | How far back failures are counted. |
 | `lockout.lockSeconds` | integer 60–86400 | `900` | global | How long a lock lasts. |
-| `rateLimit.maxRequests` | integer 1–100000 | `30` | global | Requests per client address per window on each sign-in endpoint (sign-up, login, MFA verification, unseal). Over the limit: 429 with `Retry-After`. If the limiter's storage fails, requests are refused (503), never let through. |
-| `rateLimit.windowSeconds` | integer 1–86400 | `300` | global | The window. The same limit applies to `POST /auth/password/forgot`. |
+| `rateLimit.maxRequests` | integer 1–100000 | `30` | global | Requests per client address per window on each sign-in endpoint (sign-up, login, MFA verification, password change and reset, unseal), and, for the password grant, per user name of each confidential client or per address of a public one. Over the limit: 429 with `Retry-After`. If the limiter's storage fails, requests are refused (503), never let through. |
+| `rateLimit.windowSeconds` | integer 1–86400 | `300` | global | The window. The same limit applies to `POST /auth/password/forgot`. One reset link is good for 10 tries. |
+| `passwordGrantRateLimit.maxRequests` / `.windowSeconds` | integers 1–1000000 / 1–86400 | `600` / `60` | global | Password grants of one confidential client per window, whoever they are for. Over it, or over `rateLimit` for one user name: 429 `temporarily_unavailable` with `Retry-After`. |
 | `trustedProxies` | list of CIDR / addresses | `[]` | global | This deployment's own reverse proxies. Empty: the TCP peer address is always the client. When the peer is in this list, `X-Forwarded-For` is read from the right, skipping trusted hops; the first untrusted entry is the client. Never list networks untrusted parties can connect from. |
 
 An organization can have its own rule: `bruteForce` in its settings, set with
-the realm's Admin API or by a platform operator. It replaces `lockout` for the
-accounts that belong to that organization only. An account of several
-organizations always has the deployment's `lockout`, so that the weakest of
-them does not decide for all. Rate limiting is global.
+the realm's Admin API or by a platform operator. Failures at
+the organization are then counted apart, under its rule, and lock the account
+there only. The organization's administrators see and clear that count. An
+account of several organizations is also under `lockout`, counted over all of
+them, and a sign-in needs both to allow it; one of a single organization is
+under that organization's rule only. A sign-in that names no organization is
+checked at the one it lands in. Rate limiting is global.
+
+Requests for the same account are checked one after the other within a server
+process, so `failureFactor` is exact there; with several, each of the others
+may check one more password at the same time.
 
 | `bruteForce` field | Keycloak | Default | Meaning |
 |---|---|---|---|
@@ -292,12 +300,16 @@ signing up with a new organization has the deployment's only.
 | `regexPattern(p)` | The whole password matches. No look-around or back-references. |
 | `passwordHistory(n)` | Not the current password nor the ones before it, `n` in all, up to 24. |
 | `passwordAge(days)` | Not a password set in the last days, up to 24 of them. |
-| `forceExpiredPasswordChange(days)` | An older password is changed at the next authorization request. Signing in through an identity provider or with a passkey is not affected. |
-| `maxAuthAge(seconds)` | How recent the sign-in must be to change the password on the hosted page. |
+| `forceExpiredPasswordChange(days)` | An older password is changed at the next authorization request, by someone who used it less than `maxAuthAge` ago; otherwise they sign in again first. A session started through an identity provider or with a passkey is not affected. |
+| `maxAuthAge(seconds)` | How recent the sign-in must be to change the password on the hosted page. `300` if not said. |
 | `passwordBlacklist(file)` | The built-in list of common passwords. The file is not read. |
 | `hashAlgorithm`, `hashIterations`, `recoveryCodesWarningThreshold` | Accepted, without effect. |
 
 Earlier passwords are kept, hashed, only while a rule looks back at them.
+
+Rules no password can meet together with the deployment's policy or with
+another organization that has members in common are stored, and reported in the
+`Hekatekey-Without-Effect` header and the log.
 
 ### Passkeys (WebAuthn)
 

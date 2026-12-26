@@ -36,8 +36,9 @@ pub use cache::{EffectiveSettings, SettingsCache, SettingsSnapshot, SETTINGS_REF
 pub(crate) use stored::load_stored;
 pub use types::{
     DpopSettings, GlobalSettings, LockoutSettings, MfaSettings, OAuthRateLimitSettings,
-    OAuthSettings, OrganizationSettings, PasswordPolicySettings, RateLimitSettings,
-    TokenExchangeSettings, TokenSettingsDocument, WebAuthnConfig, WebAuthnSettings,
+    OAuthSettings, OrganizationSettings, PasswordGrantRateLimitSettings, PasswordPolicySettings,
+    RateLimitSettings, TokenExchangeSettings, TokenSettingsDocument, WebAuthnConfig,
+    WebAuthnSettings,
 };
 #[allow(unused_imports)]
 pub(crate) use validate::is_secure_issuer;

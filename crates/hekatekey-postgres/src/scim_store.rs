@@ -18,7 +18,7 @@ use hekatekey_identity::scim::precis::user_name_key;
 use hekatekey_identity::scim::store::{
     AccountEmail, CreatedUser, DeletedUser, GroupMember, GroupWrite, ProvisionedUser,
     ScimGroupRecord, ScimStore, ScimStoreError, ScimTokenStore, ScimUserRecord, UserUpdate,
-    UserWrite,
+    UserWrite, PASSWORD_NOT_PROVISIONED,
 };
 use hekatekey_identity::scim::token::{NewScimToken, ScimToken};
 use serde_json::{Map, Value};
@@ -675,11 +675,7 @@ impl ScimStore for PgScimStore {
             ));
         }
         if write.password_hash.is_some() && !exclusive {
-            return Err(ScimStoreError::Mutability(
-                "the password can only be set for an account this organization provisioned and \
-                 that nothing outside it relies on"
-                    .into(),
-            ));
+            return Err(ScimStoreError::Mutability(PASSWORD_NOT_PROVISIONED.into()));
         }
         sqlx::query(
             "INSERT INTO hekatekey_scim_users \

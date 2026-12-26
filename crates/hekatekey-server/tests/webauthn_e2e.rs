@@ -630,7 +630,12 @@ async fn passkey_login_rejects_rollback_wrong_origin_replay_and_locked_accounts(
     let policy = LockoutPolicy::default();
     for _ in 0..policy.max_failed_attempts {
         lockouts
-            .record_failed_attempt(alice_id, &policy, FailedFactor::Password, Utc::now())
+            .record_failed_attempt(
+                hekatekey_identity::lockout::LockoutKey::deployment(alice_id),
+                &policy,
+                FailedFactor::Password,
+                Utc::now(),
+            )
             .await
             .unwrap();
     }

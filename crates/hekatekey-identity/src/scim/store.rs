@@ -62,6 +62,11 @@ use super::error::ScimError;
 use super::token::{NewScimToken, ScimToken};
 use crate::role::{MemberStatus, Role};
 
+/// Why a password that is not the organization's to set is refused.
+pub const PASSWORD_NOT_PROVISIONED: &str =
+    "the password can only be set for an account this organization provisioned and that nothing \
+     outside it relies on";
+
 /// Why a SCIM write failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ScimStoreError {

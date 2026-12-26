@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
-use crate::auth::login_hardening::ClientContext;
+use crate::auth::login_hardening::{self, ClientContext};
 use crate::auth::new_password::{self, Holder};
 use crate::auth::HekatekeyState;
 use crate::keycloak::account;
@@ -179,24 +179,20 @@ pub(crate) fn pending(
 /// The step for a password the organization's rules say has expired: its
 /// change, which nobody asked for and nobody can put off
 /// (`UpdatePassword.evaluateTriggers`).
-pub(crate) async fn password_expired(
-    state: &HekatekeyState,
+pub(crate) fn password_expired(
     flow: &Flow,
     user_id: Uuid,
     org_id: Uuid,
     session_id: Option<Uuid>,
-) -> Result<Option<Step>, ApiError> {
-    if !crate::auth::new_password::expired(state, org_id, user_id).await? {
-        return Ok(None);
-    }
+) -> Step {
     if !flow.in_browser || session_id.is_none() {
-        return Ok(Some(Step::Resume));
+        return Step::Resume;
     }
-    Ok(Some(Step::RequiredAction {
+    Step::RequiredAction {
         action: RequiredAction::UpdatePassword,
         user_id,
         org_id,
-    }))
+    }
 }
 
 /// Whether the client asked for `action`, rather than this server.
@@ -692,6 +688,12 @@ async fn update_password(
     if new != confirm {
         return Ok(Done::Again("action.error.password_mismatch"));
     }
+    if login_hardening::enforce_rate_limit(state, "password", client_ctx)
+        .await
+        .is_some()
+    {
+        return Ok(Done::Again("login.error.rate_limited"));
+    }
     match new_password::check(state, Holder::Account(user_id), new).await {
         Ok(()) => {}
         Err(e) if e.status() == StatusCode::BAD_REQUEST => {
@@ -703,7 +705,7 @@ async fn update_password(
         .await
         .map_err(|e| crate::internal_error("hashing a password", e))?;
     new_password::store(state, user_id, &hash).await?;
-    crate::auth::login_hardening::record(
+    login_hardening::record(
         state,
         client_ctx
             .event(AuditEventType::PasswordChanged)
@@ -832,7 +834,7 @@ async fn register_webauthn(
         Err(e) if e.status_code() == 400 => return Ok(Done::Again("action.error.webauthn")),
         Err(e) => return Err(crate::internal_error("storing passkey", e)),
     };
-    crate::auth::login_hardening::record(
+    login_hardening::record(
         state,
         client_ctx
             .event(AuditEventType::PasskeyRegistered)

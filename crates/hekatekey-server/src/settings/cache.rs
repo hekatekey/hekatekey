@@ -6,6 +6,7 @@ use std::time::{Duration as StdDuration, Instant};
 
 use chrono::Duration;
 use hekatekey_core::Error;
+use hekatekey_identity::brute_force::BruteForce;
 use hekatekey_identity::client::{ScopeCatalog, ScopeSet};
 use hekatekey_identity::lockout::LockoutPolicy;
 use hekatekey_identity::password_policy::PasswordPolicy;
@@ -45,6 +46,10 @@ impl GlobalSettings {
             max_requests: self.oauth_rate_limit.max_requests,
             window: Duration::seconds(self.oauth_rate_limit.window_seconds),
         };
+        let password_grant_rate_limit = RateLimitPolicy {
+            max_requests: self.password_grant_rate_limit.max_requests,
+            window: Duration::seconds(self.password_grant_rate_limit.window_seconds),
+        };
         let (scope_catalog, role_scopes) = self.to_scope_catalog_and_roles();
         let issuer = self
             .issuer
@@ -56,6 +61,7 @@ impl GlobalSettings {
             hardening,
             tokens,
             oauth_rate_limit,
+            password_grant_rate_limit,
             issuer,
             scope_catalog,
             role_scopes,
@@ -85,6 +91,7 @@ impl GlobalSettings {
             admin_link_ttl: Duration::minutes(DEFAULT_PASSWORD_RESET_TTL_MINUTES),
             login_with_email_allowed: true,
             password_rules: PasswordRules::default(),
+            brute_force: None,
             registration_email_as_username: false,
             logout: self.logout.to_effective(),
             password_policy: PasswordPolicy {
@@ -223,12 +230,12 @@ impl OrganizationSettings {
         if let Some(own) = &self.sessions {
             effective.tokens.sessions = own.apply(&global.tokens.sessions);
         }
-        if let Some(own) = &self.brute_force {
-            effective.hardening.lockout = own.policy();
-        }
-        // Checked when it was written.
-        if let Some(Ok(rules)) = self.password_policy.as_deref().map(PasswordRules::parse) {
-            effective.password_rules = rules;
+        effective.brute_force = self.brute_force.clone();
+        if let Some(policy) = &self.password_policy {
+            // Checked when it was written: one that another version wrote and
+            // this one cannot read allows no new password.
+            let rules = PasswordRules::parse(policy);
+            effective.password_rules = rules.unwrap_or_else(|_| PasswordRules::unreadable());
         }
         let code = self.authorization_code_ttl_seconds;
         for (value, own) in [
@@ -328,9 +335,14 @@ pub struct EffectiveSettings {
     /// An organization's own password rules (none for the deployment, whose
     /// policy applies anyway).
     pub password_rules: PasswordRules,
+    /// An organization's own lockout, which counts at itself; the
+    /// deployment's is `hardening.lockout`.
+    pub brute_force: Option<BruteForce>,
     pub tokens: TokenSettings,
     /// Per-address limit on the OAuth endpoints.
     pub oauth_rate_limit: RateLimitPolicy,
+    /// Per confidential client on the password grant.
+    pub password_grant_rate_limit: RateLimitPolicy,
     /// `None`: tokens are not configured (no `issuer` and no `publicUrl`).
     pub issuer: Option<String>,
     pub scope_catalog: ScopeCatalog,
@@ -466,6 +478,11 @@ impl SettingsSnapshot {
                     ))
                 })?;
             ignore(Some(*org_id), paths);
+            let policy = overrides.password_policy.as_deref();
+            if let Some(Err(e)) = policy.map(PasswordRules::parse) {
+                tracing::error!(%org_id, error = %e, "the organization's password policy cannot be \
+                     read: its members cannot set a password until an operator corrects it");
+            }
             by_org.insert(*org_id, Arc::new(overrides.apply(&global)));
         }
         Ok(SettingsSnapshot {
@@ -494,6 +511,12 @@ impl SettingsSnapshot {
             .filter(|(_, settings)| settings.custom_domain.as_deref() == Some(host.as_str()))
             .map(|(org_id, _)| *org_id)
             .min()
+    }
+
+    /// Every organization with settings of its own.
+    pub fn organizations(&self) -> impl Iterator<Item = (Uuid, &EffectiveSettings)> {
+        let organizations = self.organizations.iter();
+        organizations.map(|(org_id, settings)| (*org_id, settings.as_ref()))
     }
 
     /// The settings in force for `org_id`: its overrides over the global

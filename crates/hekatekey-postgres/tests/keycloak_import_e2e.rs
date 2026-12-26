@@ -687,7 +687,7 @@ async fn saml_clients_come_with_their_roles_ids_and_signing_key() {
     let second = told(&plan.findings, "client:second");
     assert!(second.contains("Skipped"), "{second}");
 
-    let policy = RegistrationPolicy::default();
+    let policy = administrator_policy();
     let kek = Arc::new(KeyEncryptionKey::from_bytes(&[7; 32]).unwrap());
     let without = import(&pool, &plan, &policy, &ImportRun::default())
         .await

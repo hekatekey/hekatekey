@@ -365,6 +365,18 @@ impl GlobalSettings {
             1,
             86_400,
         );
+        errors.range(
+            "passwordGrantRateLimit.maxRequests",
+            i64::from(self.password_grant_rate_limit.max_requests),
+            1,
+            1_000_000,
+        );
+        errors.range(
+            "passwordGrantRateLimit.windowSeconds",
+            self.password_grant_rate_limit.window_seconds,
+            1,
+            86_400,
+        );
     }
 
     fn validate_scopes(&self, errors: &mut SettingsErrors) {

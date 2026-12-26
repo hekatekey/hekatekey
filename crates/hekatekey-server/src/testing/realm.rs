@@ -137,8 +137,8 @@ impl World {
     }
 
     /// Run `sql`: tests move time by editing what is stored.
-    pub async fn sql(&self, sql: &str) {
-        sqlx::query(sql).execute(&self.pool).await.unwrap();
+    pub async fn sql(&self, sql: impl AsRef<str>) {
+        sqlx::query(sql.as_ref()).execute(&self.pool).await.unwrap();
     }
 
     pub async fn number(&self, sql: &str) -> i64 {

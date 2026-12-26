@@ -5,21 +5,26 @@
 //! Only on a realm's token endpoint and for a client an administrator
 //! enabled it for (`directAccessGrantsEnabled`): OAuth 2.1 drops this grant,
 //! so nothing else offers it. The password is checked as the sign-in page
-//! checks it: the same names, lockout, rate limit and work whoever is named,
-//! and one answer for whatever was wrong.
+//! checks it: the same names, lockout and work whoever is named, and one
+//! answer for whatever was wrong. Its rate limits are its own: a backend sends
+//! every user's request from one address, so a confidential client is limited
+//! per user name and, higher, as a whole.
 
 use axum::http::StatusCode;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
+use hekatekey_core::Error;
 use hekatekey_identity::audit::AuditEventType;
 use hekatekey_identity::lockout::FailedFactor;
 use hekatekey_identity::mfa::SecondFactorCode;
-use hekatekey_identity::oauth_client::GRANT_PASSWORD;
+use hekatekey_identity::oauth_client::{TokenEndpointAuthMethod, GRANT_PASSWORD};
 use hekatekey_identity::org_store::User;
+use hekatekey_identity::role::MemberStatus;
 use hekatekey_resource::dpop::VerifiedProof;
 use uuid::Uuid;
 
 use super::code_grant::{issue_user_grant, UserGrant};
-use crate::auth::login_hardening::{self, ClientContext};
+use super::interaction::sha256_hex;
+use crate::auth::login_hardening::{self, ClientContext, OverLimit};
 use crate::auth::token_routes::{OAuthError, TokenRequest};
 use crate::auth::{mfa_routes, new_password, routes, sign_in_name};
 use crate::clients::authenticator::AuthenticatedClient;
@@ -71,8 +76,12 @@ pub(crate) async fn password_grant(
                 "Missing parameter: username",
             )
         })?;
-    if let Some(refused) = login_hardening::enforce_rate_limit(state, "login", client_ctx).await {
-        return Ok(refused);
+    if let Err(refused) = limit(state, client_ctx, authenticated, name).await? {
+        let status = refused.status;
+        let error = OAuthError::new(status, "temporarily_unavailable", refused.message);
+        let mut response = error.into_response();
+        response.headers_mut().extend(refused.headers);
+        return Ok(response);
     }
 
     let org_id = realm.org_id;
@@ -80,29 +89,66 @@ pub(crate) async fn password_grant(
         .await
         .map_err(failed)?;
     let password = request.password.as_deref().unwrap_or_default();
-    let user = login_hardening::check_password(state, known, password, client_ctx)
+    let at = Some(org_id);
+    let user = login_hardening::check_password(state, name, known, at, password, client_ctx)
         .await
         .map_err(failed)?
         .ok_or_else(wrong_credentials)?;
-    let method = second_factor(state, client_ctx, &user, org_id, request).await?;
+    let refused = async |reason: &str, error: OAuthError| {
+        let event = client_ctx
+            .event(AuditEventType::LoginFailed)
+            .target_user(user.user_id)
+            .metadata(serde_json::json!({
+                "reason": reason,
+                "method": GRANT_PASSWORD,
+                "clientId": client.client_id,
+                "credentialsMatched": true,
+            }));
+        // Who is not a member is not the realm's to know.
+        let event = event.maybe_org(at.filter(|_| reason != "not_a_member"));
+        login_hardening::record(state, event).await;
+        error
+    };
+    // Before anything about the account: to a realm it is not in, its password
+    // is wrong.
+    let member = match state.orgs.get_membership(org_id, user.user_id).await {
+        Ok(membership) => membership.status == MemberStatus::Active,
+        Err(Error::NotFound { .. }) => false,
+        Err(e) => return Err(OAuthError::server("reading the membership", e)),
+    };
+    if !member {
+        return Err(refused("not_a_member", wrong_credentials()).await);
+    }
+    let method = match second_factor(state, client_ctx, &user, org_id, request).await? {
+        Second::None => None,
+        Second::Right(method) => Some(method),
+        Second::Missing => {
+            return Err(refused("second_factor_missing", wrong_credentials()).await);
+        }
+        Second::Locked => return Err(refused("locked", wrong_credentials()).await),
+        // Recorded as a wrong code.
+        Second::Wrong => return Err(wrong_credentials()),
+    };
     // Said only to someone with the right credentials, as Keycloak does.
     if crate::auth::admin_routes::user_disabled(state, user.user_id)
         .await
         .map_err(failed)?
     {
-        return Err(OAuthError::invalid_grant("Account disabled"));
+        let error = OAuthError::invalid_grant("Account disabled");
+        return Err(refused("account_disabled", error).await);
     }
-    let member = super::authorize::eligible_organizations(state, user.user_id, Some(org_id))
+    let open = super::authorize::eligible_organizations(state, user.user_id, at)
         .await
         .map_err(failed)?;
-    if member.is_empty() {
-        return Err(wrong_credentials());
+    if open.is_empty() {
+        return Err(refused("organization_suspended", wrong_credentials()).await);
     }
     if new_password::expired(state, org_id, user.user_id)
         .await
         .map_err(failed)?
     {
-        return Err(OAuthError::invalid_grant("Account is not fully set up"));
+        let error = OAuthError::invalid_grant("Account is not fully set up");
+        return Err(refused("password_expired", error).await);
     }
 
     let authentication = routes::password_authentication(method);
@@ -154,30 +200,75 @@ pub(crate) async fn password_grant(
     issued.map(|(response, _, _)| response)
 }
 
+/// Count this request: a confidential client's per user name and as a whole, a
+/// public client's by address, as anyone can be one.
+async fn limit(
+    state: &HekatekeyState,
+    client_ctx: &ClientContext,
+    authenticated: &AuthenticatedClient,
+    name: &str,
+) -> Result<Result<(), OverLimit>, OAuthError> {
+    let settings = state.global_settings().await.map_err(failed)?;
+    let per_source = settings.hardening.rate_limit;
+    let client_id = &authenticated.client.client_id;
+    let count = async |scope, bucket: &str, policy| {
+        login_hardening::count_request(state, scope, bucket, client_ctx, policy).await
+    };
+    if authenticated.method == TokenEndpointAuthMethod::None {
+        let address = login_hardening::rate_limit_bucket(client_ctx.ip);
+        return Ok(count("password-grant", &address, per_source).await);
+    }
+    let name = sha256_hex(&name.to_lowercase());
+    let user = format!("{client_id}:{name}");
+    let counted = count("password-grant-user", &user, per_source).await;
+    if counted.is_err() {
+        return Ok(counted);
+    }
+    let whole = settings.password_grant_rate_limit;
+    Ok(count("password-grant-client", client_id, whole).await)
+}
+
+/// What became of a user's second factor.
+enum Second {
+    /// They have none.
+    None,
+    Right(&'static str),
+    Wrong,
+    /// Answered as a wrong password (`ValidateOTP`), as the others are.
+    Missing,
+    /// Another request locked the account meanwhile.
+    Locked,
+}
+
 /// Check the one-time code (`totp`, or `otp`) of a user who has a second
-/// factor: its method, or `None` for a user who has none. A missing code is
-/// answered as a wrong password (`ValidateOTP`).
+/// factor.
 async fn second_factor(
     state: &HekatekeyState,
     client_ctx: &ClientContext,
     user: &User,
     org_id: Uuid,
     request: &TokenRequest,
-) -> Result<Option<&'static str>, OAuthError> {
+) -> Result<Second, OAuthError> {
     let user_id = user.user_id;
     let enrolled = state.hardening.mfa.is_totp_enabled(user_id).await;
     if !enrolled.map_err(|e| OAuthError::server("reading MFA status", e))? {
-        return Ok(None);
+        return Ok(Second::None);
     }
-    let code = request.otp.as_deref().or(request.totp.as_deref());
-    let code = code.ok_or_else(wrong_credentials)?;
+    let Some(code) = request.otp.as_deref().or(request.totp.as_deref()) else {
+        return Ok(Second::Missing);
+    };
+    let _turn = login_hardening::turn(state, user_id).await;
+    let locked = login_hardening::is_account_locked(state, user_id, Some(org_id)).await;
+    if locked.map_err(failed)? {
+        return Ok(Second::Locked);
+    }
     // Backup codes are for the page.
     if matches!(SecondFactorCode::classify(code), SecondFactorCode::Totp(_)) {
         let method = mfa_routes::check_second_factor(state, user_id, code)
             .await
             .map_err(failed)?;
-        if method.is_some() {
-            return Ok(method);
+        if let Some(method) = method {
+            return Ok(Second::Right(method));
         }
     }
     let second = FailedFactor::Second;
@@ -192,5 +283,5 @@ async fn second_factor(
             .metadata(serde_json::json!({ "method": "totp" })),
     )
     .await;
-    Err(wrong_credentials())
+    Ok(Second::Wrong)
 }

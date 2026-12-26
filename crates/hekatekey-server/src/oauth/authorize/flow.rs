@@ -575,31 +575,64 @@ pub(crate) async fn advance(
         }
     }
 
+    // An expired password is changed before anything is granted, by someone
+    // who has just used it (`UpdatePassword.evaluateTriggers`): a sign-in
+    // that is too old happens again. Whoever signed in without a password, by
+    // an identity provider or a passkey, did not use it.
+    let used_password =
+        identity.federated_org.is_none() && identity.amr.iter().any(|amr| amr == "pwd");
+    let expired = used_password
+        && crate::auth::new_password::expired(state, org_id, identity.user_id).await?;
+    if expired && !identity.fresh {
+        let change = crate::ui::required_action::RequiredAction::UpdatePassword;
+        if change
+            .needs_login(state, org_id, identity.auth_time)
+            .await?
+        {
+            if prompt_none {
+                return Err(error(
+                    flow,
+                    "login_required",
+                    "the user must sign in again to change their password",
+                ));
+            }
+            return Ok(Step::Login);
+        }
+    }
+    if identity.fresh
+        && identity.federated_org.is_none()
+        && flow
+            .interaction
+            .as_ref()
+            .is_some_and(|i| i.state.session_id.is_none())
+        && login_hardening::is_locked_at(state, identity.user_id, org_id, client_ctx).await?
+    {
+        return Err(error(
+            flow,
+            "access_denied",
+            "the user cannot sign in to this organization now",
+        ));
+    }
+
     // 3. The session this authorization belongs to (`None` on the headless
     // API, which cannot set the cookie: the browser establishes it when it
     // resumes, after consent).
     let session_id = establish_session(state, client_ctx, flow, &identity, org_id).await?;
 
-    // An expired password is changed before anything is granted. Someone an
-    // identity provider signed in did not use it.
-    if identity.federated_org.is_none() {
-        let expired = crate::ui::required_action::password_expired(
-            state,
+    if expired {
+        if prompt_none {
+            return Err(error(
+                flow,
+                "interaction_required",
+                "the user must change their password",
+            ));
+        }
+        return Ok(crate::ui::required_action::password_expired(
             flow,
             identity.user_id,
             org_id,
             session_id,
-        );
-        if let Some(step) = expired.await? {
-            if prompt_none {
-                return Err(error(
-                    flow,
-                    "interaction_required",
-                    "the user must change their password",
-                ));
-            }
-            return Ok(step);
-        }
+        ));
     }
 
     // A sign-in for a backchannel approval ends here: the approval page
