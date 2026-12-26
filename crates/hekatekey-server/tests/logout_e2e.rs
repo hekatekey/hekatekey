@@ -20,8 +20,8 @@ use hekatekey_server::HekatekeyState;
 use serde_json::{json, Value};
 use testing::oidc::*;
 use testing::{
-    default_test_settings, isolated_pool, serve, spawn, spawn_with, spawn_with_outbound,
-    store_settings, App,
+    database, default_test_settings, serve, spawn, spawn_with, spawn_with_outbound, store_settings,
+    App, Record, Stored as _, TestDb,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -311,10 +311,10 @@ async fn sign_as_server(
 }
 
 /// Spawn with a root key the test keeps.
-async fn spawn_keeping_root(pool: &sqlx::PgPool, patch: Value) -> (App, RootKey) {
+async fn spawn_keeping_root(db: &TestDb, patch: Value) -> (App, RootKey) {
     let root = RootKey::generate();
     let copy = RootKey::from_bytes(root.as_bytes()).unwrap();
-    (spawn_with(pool, patch, None, Some(root)).await, copy)
+    (spawn_with(db, patch, None, Some(root)).await, copy)
 }
 
 fn b64json(part: &str) -> Value {
@@ -328,10 +328,10 @@ fn b64json(part: &str) -> Value {
 // req: oidc-frontchannel-logout-3-b, oidc-frontchannel-logout-3-c, oidc-frontchannel-logout-3-d
 #[tokio::test(flavor = "multi_thread")]
 async fn discovery_advertises_logout_and_id_tokens_carry_the_session() {
-    let Some((pool, db)) = isolated_pool("logout_discovery").await else {
+    let Some(db) = database("logout_discovery").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let metadata: Value = reqwest::get(app.url("/.well-known/openid-configuration"))
         .await
         .unwrap()
@@ -411,7 +411,7 @@ impl SecurityEventSink for Events {
 // req: oidc-rp-initiated-logout-2-d, oidc-backchannel-logout-2.7-a, oidc-backchannel-logout-2.7-b
 #[tokio::test(flavor = "multi_thread")]
 async fn logout_asks_ends_the_session_and_returns_to_the_rp_with_state() {
-    let Some((pool, db)) = isolated_pool("logout_happy").await else {
+    let Some(db) = database("logout_happy").await else {
         return;
     };
     // A server whose security events are captured.
@@ -419,10 +419,9 @@ async fn logout_asks_ends_the_session_and_returns_to_the_rp_with_state() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let mut settings = default_test_settings();
     settings["issuer"] = json!(base);
-    store_settings(&pool, &settings).await;
+    store_settings(&db, &settings).await;
     let events = Arc::new(Events::default());
-    let state = HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone()))
-        .with_event_sink(events.clone());
+    let state = HekatekeyState::with_storage(db.storage()).with_event_sink(events.clone());
     state.install_root_key(&RootKey::generate());
     let app = serve(state, listener, base);
 
@@ -549,10 +548,10 @@ async fn logout_asks_ends_the_session_and_returns_to_the_rp_with_state() {
 // req: oidc-rp-initiated-logout-2-d
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cross_site_post_is_picked_up_by_the_browser_that_follows_it() {
-    let Some((pool, db)) = isolated_pool("logout_post").await else {
+    let Some(db) = database("logout_post").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let (client_id, secret) = register(&app, &user, logout_client(json!({}))).await;
     let browser = Browser::new(&app);
@@ -614,10 +613,10 @@ async fn a_cross_site_post_is_picked_up_by_the_browser_that_follows_it() {
 // req: oidc-rp-initiated-logout-2-i
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_that_cannot_be_verified_sign_out_but_never_redirect() {
-    let Some((pool, db)) = isolated_pool("logout_unverified").await else {
+    let Some(db) = database("logout_unverified").await else {
         return;
     };
-    let (app, root) = spawn_keeping_root(&pool, json!({})).await;
+    let (app, root) = spawn_keeping_root(&db, json!({})).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let (client_id, secret) = register(&app, &user, logout_client(json!({}))).await;
     let (other_id, _) = register(&app, &user, logout_client(json!({}))).await;
@@ -791,10 +790,10 @@ async fn requests_that_cannot_be_verified_sign_out_but_never_redirect() {
 // req: oidc-rp-initiated-logout-2-k
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_session_there_is_nothing_to_confirm() {
-    let Some((pool, db)) = isolated_pool("logout_nosession").await else {
+    let Some(db) = database("logout_nosession").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let (client_id, secret) = register(&app, &user, logout_client(json!({}))).await;
     let tokens = {
@@ -847,10 +846,10 @@ async fn without_a_session_there_is_nothing_to_confirm() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_confirmation_is_bound_to_its_browser_single_use_and_cancellable() {
-    let Some((pool, db)) = isolated_pool("logout_binding").await else {
+    let Some(db) = database("logout_binding").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let (client_id, secret) = register(&app, &user, logout_client(json!({}))).await;
     let secret = secret.unwrap();
@@ -922,11 +921,11 @@ async fn the_confirmation_is_bound_to_its_browser_single_use_and_cancellable() {
 // req: oidc-rp-initiated-logout-2-g, oidc-rp-initiated-logout-2-i
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_hint_for_this_very_session_may_skip_the_question_and_only_by_policy() {
-    let Some((pool, db)) = isolated_pool("logout_skip").await else {
+    let Some(db) = database("logout_skip").await else {
         return;
     };
     let app = spawn(
-        &pool,
+        &db,
         json!({ "logout": { "skipConfirmationWithIdTokenHint": true } }),
     )
     .await;
@@ -991,10 +990,10 @@ async fn only_a_hint_for_this_very_session_may_skip_the_question_and_only_by_pol
 /// Keycloak; anything else is asked there too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_realm_signs_out_at_once_for_a_hint_of_this_very_session() {
-    let Some((pool, db)) = isolated_pool("logout_realm_hint").await else {
+    let Some(db) = database("logout_realm_hint").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let slug = user.api.put(app.url("/organizations/current/slug"));
     let slug = slug.json(&json!({ "slug": "acme" })).send().await.unwrap();
@@ -1071,10 +1070,10 @@ async fn a_realm_signs_out_at_once_for_a_hint_of_this_very_session() {
 // req: oidc-frontchannel-logout-2-c, oidc-frontchannel-logout-2-e, oidc-rp-initiated-logout-2-j
 #[tokio::test(flavor = "multi_thread")]
 async fn front_channel_logout_frames_every_rp_of_the_session_then_returns() {
-    let Some((pool, db)) = isolated_pool("logout_frontchannel").await else {
+    let Some(db) = database("logout_frontchannel").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let (a, a_secret) = register(
         &app,
@@ -1203,11 +1202,11 @@ async fn front_channel_logout_frames_every_rp_of_the_session_then_returns() {
 // req: oidc-backchannel-logout-2.2-e, oidc-backchannel-logout-2.1-c, oidc-rp-initiated-logout-2-j
 #[tokio::test(flavor = "multi_thread")]
 async fn back_channel_logout_tokens_reach_every_rp_of_the_session_once() {
-    let Some((pool, db)) = isolated_pool("logout_backchannel").await else {
+    let Some(db) = database("logout_backchannel").await else {
         return;
     };
     let rp = Rp::start().await;
-    let app = spawn_with_outbound(&pool, json!({}), reaching(&rp)).await;
+    let app = spawn_with_outbound(&db, json!({}), reaching(&rp)).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let (a, a_secret) = register(
         &app,
@@ -1311,11 +1310,11 @@ async fn back_channel_logout_tokens_reach_every_rp_of_the_session_once() {
 /// process sends it later.
 #[tokio::test]
 async fn a_realm_client_gets_logout_tokens_with_the_realms_names() {
-    let Some((pool, db)) = isolated_pool("logout_realm").await else {
+    let Some(db) = database("logout_realm").await else {
         return;
     };
     let rp = Rp::start().await;
-    let app = spawn_with_outbound(&pool, json!({}), reaching(&rp)).await;
+    let app = spawn_with_outbound(&db, json!({}), reaching(&rp)).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let slug = user.api.put(app.url("/organizations/current/slug"));
     let response = slug.json(&json!({ "slug": "acme" })).send().await.unwrap();
@@ -1399,11 +1398,11 @@ async fn a_realm_client_gets_logout_tokens_with_the_realms_names() {
 // req: oidc-backchannel-logout-2.5-b, oidc-backchannel-logout-2.5-c, oidc-backchannel-logout-2.8-a
 #[tokio::test(flavor = "multi_thread")]
 async fn back_channel_logout_retries_only_recoverable_failures_with_backoff() {
-    let Some((pool, db)) = isolated_pool("logout_retry").await else {
+    let Some(db) = database("logout_retry").await else {
         return;
     };
     let rp = Rp::start().await;
-    let app = spawn_with_outbound(&pool, json!({}), reaching(&rp)).await;
+    let app = spawn_with_outbound(&db, json!({}), reaching(&rp)).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let (a, a_secret) = register(
         &app,
@@ -1412,40 +1411,40 @@ async fn back_channel_logout_retries_only_recoverable_failures_with_backoff() {
     )
     .await;
     let a_secret = a_secret.unwrap();
-    let due_now = |pool: sqlx::PgPool| async move {
-        sqlx::query("UPDATE hekatekey_backchannel_logouts SET next_attempt_at = now()")
-            .execute(&pool)
-            .await
-            .unwrap();
+    let store = db.storage();
+    let store = &store;
+    let open_session = || async {
+        let sessions = &store.sessions;
+        let user = user.user_id.parse().unwrap();
+        let open = sessions.list_active_sessions_for_user(user).await.unwrap();
+        let newest = open.into_iter().max_by_key(|open| open.created_at);
+        newest.unwrap().session_id
     };
-    let status_of = |pool: sqlx::PgPool| async move {
-        sqlx::query_as::<_, (String, i32, chrono::DateTime<chrono::Utc>)>(
-            "SELECT status, attempts, next_attempt_at FROM hekatekey_backchannel_logouts \
-             ORDER BY created_at DESC LIMIT 1",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap()
+    let status_of = |session| async move {
+        let logout = &store.logout;
+        let sent = logout.backchannel_for_session(session).await.unwrap();
+        assert_eq!(sent.len(), 1);
+        (sent[0].status.clone(), sent[0].attempts)
     };
 
     // 503 then 204: retried later, then delivered (204 is success).
     let browser = Browser::new(&app);
     sign_in(&app, &browser, &user, &a, &a_secret, "openid").await;
+    let session = open_session().await;
     browser.post_form("/auth/logout", &[]).await;
     rp.answer(503);
     rp.answer(204);
     let first = app.state.run_logout_worker_once().await.unwrap();
     assert_eq!((first.delivered, first.failures), (0, 1));
-    let (status, attempts, next) = status_of(pool.clone()).await;
-    assert_eq!((status.as_str(), attempts), ("pending", 1));
-    assert!(next > chrono::Utc::now(), "backed off");
-    // Not due yet: nothing sent.
+    assert_eq!(status_of(session).await, ("pending".to_string(), 1));
+    // Backed off, not due yet: nothing sent.
     app.state.run_logout_worker_once().await.unwrap();
     assert_eq!(rp.received().len(), 1);
-    due_now(pool.clone()).await;
+    db.age(Record::LogoutDeliveries, chrono::Duration::days(1))
+        .await;
     let second = app.state.run_logout_worker_once().await.unwrap();
     assert_eq!(second.delivered, 1);
-    assert_eq!(status_of(pool.clone()).await.0, "delivered");
+    assert_eq!(status_of(session).await.0, "delivered");
     let jtis: Vec<String> = rp
         .received()
         .iter()
@@ -1461,12 +1460,13 @@ async fn back_channel_logout_retries_only_recoverable_failures_with_backoff() {
     // 400: the RP's logout failed; resending will not help.
     let browser = Browser::new(&app);
     sign_in(&app, &browser, &user, &a, &a_secret, "openid").await;
+    let session = open_session().await;
     browser.post_form("/auth/logout", &[]).await;
     rp.answer(400);
     app.state.run_logout_worker_once().await.unwrap();
-    let (status, attempts, _) = status_of(pool.clone()).await;
-    assert_eq!((status.as_str(), attempts), ("failed", 1));
-    due_now(pool.clone()).await;
+    assert_eq!(status_of(session).await, ("failed".to_string(), 1));
+    db.age(Record::LogoutDeliveries, chrono::Duration::days(1))
+        .await;
     app.state.run_logout_worker_once().await.unwrap();
     assert_eq!(rp.received().len(), 3, "not retransmitted");
     db.cleanup().await;
@@ -1475,10 +1475,10 @@ async fn back_channel_logout_retries_only_recoverable_failures_with_backoff() {
 // req: oidc-backchannel-logout-2.7-b
 #[tokio::test(flavor = "multi_thread")]
 async fn offline_refresh_tokens_are_revoked_on_logout_only_by_policy() {
-    let Some((pool, db)) = isolated_pool("logout_offline").await else {
+    let Some(db) = database("logout_offline").await else {
         return;
     };
-    let app = spawn(&pool, json!({ "logout": { "revokeOfflineTokens": true } })).await;
+    let app = spawn(&db, json!({ "logout": { "revokeOfflineTokens": true } })).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let (client_id, secret) = register(&app, &user, logout_client(json!({}))).await;
     let secret = secret.unwrap();
@@ -1540,11 +1540,11 @@ async fn member(app: &App, owner: &User, email: &str) -> User {
 // req: oidc-backchannel-logout-2.5-a
 #[tokio::test(flavor = "multi_thread")]
 async fn every_way_a_session_ends_sends_back_channel_logout() {
-    let Some((pool, db)) = isolated_pool("logout_triggers").await else {
+    let Some(db) = database("logout_triggers").await else {
         return;
     };
     let rp = Rp::start().await;
-    let app = spawn_with_outbound(&pool, json!({}), reaching(&rp)).await;
+    let app = spawn_with_outbound(&db, json!({}), reaching(&rp)).await;
     let owner = signup(&app, "owner@example.com", "Acme").await;
     make_operator(&app, &owner).await;
     let (client_id, secret) = register(
@@ -1666,10 +1666,10 @@ async fn every_way_a_session_ends_sends_back_channel_logout() {
 // req: oidc-rp-initiated-logout-3.1-a
 #[tokio::test(flavor = "multi_thread")]
 async fn registration_validates_and_returns_the_logout_metadata() {
-    let Some((pool, db)) = isolated_pool("logout_registration").await else {
+    let Some(db) = database("logout_registration").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     for bad in [
         json!({ "backchannel_logout_uri": "https://rp.example/bc#fragment" }),
@@ -1737,10 +1737,10 @@ fn set_cookie_value(page: &Page, name: &str) -> Option<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn authentication_responses_carry_a_session_state_that_follows_the_session() {
     use hekatekey_identity::session_management::{check_session, OP_BROWSER_STATE_COOKIE};
-    let Some((pool, db)) = isolated_pool("logout_session_state").await else {
+    let Some(db) = database("logout_session_state").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let (client_id, secret) = register(&app, &user, logout_client(json!({}))).await;
     let secret = secret.unwrap();
@@ -1849,10 +1849,10 @@ async fn authentication_responses_carry_a_session_state_that_follows_the_session
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_password_ends_offline_access_granted_before() {
-    let Some((pool, db)) = isolated_pool("logout_password").await else {
+    let Some(db) = database("logout_password").await else {
         return;
     };
-    let app = spawn(&pool, json!({})).await;
+    let app = spawn(&db, json!({})).await;
     let user = signup(&app, "ada@example.com", "Acme").await;
     let (client_id, secret) = register(&app, &user, logout_client(json!({}))).await;
     let secret = secret.unwrap();

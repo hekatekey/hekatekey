@@ -8,13 +8,15 @@
 
 use hekatekey_server::testing;
 
+use hekatekey_core::Error;
+use hekatekey_identity::role::Role;
 use hekatekey_identity::seal::{PassphraseKdfParams, PassphraseKeyProvider, SealError};
+use hekatekey_identity::storage::{NewAccount, SettingsScope};
 use hekatekey_server::setup::{self, InitRequest, InitResult, NotReady};
 use hekatekey_server::{HekatekeyState, UnsealError};
 use reqwest::header::HeaderMap;
 use serde_json::{json, Value};
-use sqlx::Row;
-use testing::{empty_database, serve, App};
+use testing::{empty_database, serve, App, Stored as _, TestDb};
 
 const OPERATOR_PASSWORD: &str = "operator password 1";
 const PASSPHRASE: &str = "correct horse battery staple";
@@ -45,22 +47,10 @@ async fn call(request: reqwest::RequestBuilder) -> (u16, HeaderMap, Value) {
     )
 }
 
-async fn count(pool: &sqlx::PgPool, table: &str) -> i64 {
-    sqlx::query(&format!("SELECT count(*) AS n FROM {table}"))
-        .fetch_one(pool)
-        .await
-        .unwrap()
-        .get("n")
-}
-
-async fn start(pool: &sqlx::PgPool) -> App {
+async fn start(db: &TestDb) -> App {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    serve(
-        HekatekeyState::with_storage(hekatekey_postgres::storage(pool.clone())),
-        listener,
-        base,
-    )
+    serve(HekatekeyState::with_storage(db.storage()), listener, base)
 }
 
 async fn operator_session(app: &App) -> reqwest::Client {
@@ -79,49 +69,28 @@ async fn operator_session(app: &App) -> reqwest::Client {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn serve_refuses_an_uninitialized_database_without_touching_it() {
-    let Some((opts, db)) = empty_database("uninit").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = empty_database("uninit").await else {
         return;
     };
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(opts)
-        .await
-        .unwrap();
-    let refused = setup::ensure_initialized(&hekatekey_postgres::storage(pool.clone()))
-        .await
-        .unwrap_err();
+    let refused = setup::ensure_initialized(&db.storage()).await.unwrap_err();
     assert!(matches!(refused, NotReady::NotInitialized));
     assert!(refused.to_string().contains("hekatekey init"), "{refused}");
-    let tables: i64 =
-        sqlx::query("SELECT count(*) AS n FROM pg_tables WHERE tablename LIKE 'hekatekey_%'")
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-            .get("n");
-    assert_eq!(tables, 0, "nothing was created");
+    assert!(db.is_untouched().await, "nothing was created");
 
     // Migrated but never initialized is still uninitialized.
-    hekatekey_postgres::schema::migrate(&pool).await.unwrap();
+    db.storage().installer.migrate().await.unwrap();
     assert!(matches!(
-        setup::ensure_initialized(&hekatekey_postgres::storage(pool.clone())).await,
+        setup::ensure_initialized(&db.storage()).await,
         Err(NotReady::NotInitialized)
     ));
-    pool.close().await;
     db.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn init_writes_everything_once_and_refuses_a_second_run() {
-    let Some((opts, db)) = empty_database("init").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = empty_database("init").await else {
         return;
     };
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(5)
-        .connect_with(opts)
-        .await
-        .unwrap();
 
     // Invalid input writes nothing.
     for (bad, why) in [
@@ -152,18 +121,14 @@ async fn init_writes_everything_once_and_refuses_a_second_run() {
             "bad email",
         ),
     ] {
-        let error = setup::initialize(&hekatekey_postgres::storage(pool.clone()), bad)
-            .await
-            .unwrap_err();
+        let error = setup::initialize(&db.storage(), bad).await.unwrap_err();
         assert_eq!(error.status_code(), 400, "{why}: {error}");
-        assert_eq!(count(&pool, "hekatekey_users").await, 0, "{why}");
+        assert!(db.is_untouched().await, "{why}");
     }
-    assert!(!hekatekey_postgres::install::is_initialized(&pool)
-        .await
-        .unwrap());
+    assert!(!db.storage().installer.is_initialized().await.unwrap());
 
     let outcome = setup::initialize(
-        &hekatekey_postgres::storage(pool.clone()),
+        &db.storage(),
         request(json!({ "issuer": "https://id.example.test/", "scopeCatalog": ["a:b"] })),
     )
     .await
@@ -176,48 +141,29 @@ async fn init_writes_everything_once_and_refuses_a_second_run() {
     else {
         panic!("expected Initialized, got {outcome:?}");
     };
-    assert!(hekatekey_postgres::install::is_initialized(&pool)
-        .await
-        .unwrap());
-    setup::ensure_initialized(&hekatekey_postgres::storage(pool.clone()))
-        .await
-        .unwrap();
-    assert_eq!(count(&pool, "hekatekey_users").await, 1);
-    assert_eq!(count(&pool, "hekatekey_platform_admins").await, 1);
-    assert_eq!(count(&pool, "hekatekey_seal").await, 1);
-    let membership =
-        sqlx::query("SELECT role FROM hekatekey_memberships WHERE org_id = $1 AND user_id = $2")
-            .bind(org_id)
-            .bind(operator_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(membership.get::<String, _>("role"), "owner");
-    let settings: Value =
-        sqlx::query("SELECT document FROM hekatekey_settings WHERE id = 'global'")
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-            .get("document");
+    assert!(db.storage().installer.is_initialized().await.unwrap());
+    setup::ensure_initialized(&db.storage()).await.unwrap();
+    let storage = db.storage();
+    let members = async || storage.orgs.list_members(org_id).await.unwrap();
+    let of_organization = members().await;
+    assert_eq!(of_organization.len(), 1);
+    assert_eq!(of_organization[0].user_id, operator_id);
+    assert_eq!(of_organization[0].role, Role::Owner);
+    assert!(storage.admin.is_platform_admin(operator_id).await.unwrap());
+    let settings = storage.settings.get(SettingsScope::Global).await;
+    let settings = settings.unwrap().unwrap().document;
     assert_eq!(settings["issuer"], "https://id.example.test");
     assert_eq!(settings["scopeCatalog"], json!(["a:b"]));
     // The root key is stored only wrapped: no column holds 32 raw bytes
     // that could be it, and the verifier is not the key.
-    let seal = sqlx::query("SELECT provider, wrapped_key, salt FROM hekatekey_seal")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(seal.get::<String, _>("provider"), "passphrase");
-    assert_eq!(
-        seal.get::<Vec<u8>, _>("wrapped_key").len(),
-        32 + 16,
-        "ciphertext + GCM tag"
-    );
-    assert_eq!(seal.get::<Vec<u8>, _>("salt").len(), 16);
+    let seal = storage.seal.get().await.unwrap().unwrap();
+    assert_eq!(seal.provider, "passphrase");
+    assert_eq!(seal.wrapped_key.len(), 32 + 16, "ciphertext + GCM tag");
+    assert_eq!(seal.salt.len(), 16);
 
     // A second run, even with other input, changes nothing.
     let again = setup::initialize(
-        &hekatekey_postgres::storage(pool.clone()),
+        &db.storage(),
         InitRequest {
             operator_email: "someone-else@example.com".to_string(),
             ..request(json!({ "issuer": "https://other.example.test" }))
@@ -226,34 +172,26 @@ async fn init_writes_everything_once_and_refuses_a_second_run() {
     .await
     .unwrap();
     assert_eq!(again, InitResult::AlreadyInitialized);
-    assert_eq!(count(&pool, "hekatekey_users").await, 1);
-    let settings: Value =
-        sqlx::query("SELECT document FROM hekatekey_settings WHERE id = 'global'")
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-            .get("document");
+    assert_eq!(members().await.len(), 1);
+    let other = storage.orgs.get_user_by_email("someone-else@example.com");
+    assert!(matches!(other.await, Err(Error::NotFound { .. })));
+    let settings = storage.settings.get(SettingsScope::Global).await;
+    let settings = settings.unwrap().unwrap().document;
     assert_eq!(settings["issuer"], "https://id.example.test");
 
-    pool.close().await;
     db.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_database_with_accounts_but_no_installation_is_refused() {
-    let Some((opts, db)) = empty_database("dirty").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = empty_database("dirty").await else {
         return;
     };
-    let pool = hekatekey_postgres::connect_and_migrate_with_options(
-        hekatekey_postgres::PgPoolOptions::new().max_connections(5),
-        opts,
-    )
-    .await
-    .unwrap();
-    hekatekey_postgres::PgProvisioner::new(pool.clone())
+    db.storage().installer.migrate().await.unwrap();
+    db.storage()
+        .provisioner
         .create_account_with_organization(
-            hekatekey_postgres::NewAccount {
+            NewAccount {
                 email: "existing@example.com",
                 display_name: None,
                 password_hash: "not-a-real-hash",
@@ -264,33 +202,24 @@ async fn a_database_with_accounts_but_no_installation_is_refused() {
         .await
         .unwrap();
     let error = setup::initialize(
-        &hekatekey_postgres::storage(pool.clone()),
+        &db.storage(),
         request(json!({ "issuer": "https://id.example.test" })),
     )
     .await
     .unwrap_err();
     assert_eq!(error.status_code(), 400, "{error}");
-    assert!(!hekatekey_postgres::install::is_initialized(&pool)
-        .await
-        .unwrap());
-    assert_eq!(count(&pool, "hekatekey_seal").await, 0);
-    pool.close().await;
+    assert!(!db.storage().installer.is_initialized().await.unwrap());
+    assert!(db.storage().seal.get().await.unwrap().is_none());
     db.cleanup().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sealed_server_refuses_to_mint_until_unsealed_and_a_restart_needs_the_passphrase_again() {
-    let Some((opts, db)) = empty_database("sealed").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = empty_database("sealed").await else {
         return;
     };
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(20)
-        .connect_with(opts)
-        .await
-        .unwrap();
     setup::initialize(
-        &hekatekey_postgres::storage(pool.clone()),
+        &db.storage(),
         request(json!({
             "issuer": "https://id.example.test",
             "scopeCatalog": ["reports:read"],
@@ -300,7 +229,7 @@ async fn a_sealed_server_refuses_to_mint_until_unsealed_and_a_restart_needs_the_
     .await
     .unwrap();
 
-    let app = start(&pool).await;
+    let app = start(&db).await;
     assert!(app.state.is_sealed());
     let anon = reqwest::Client::new();
     let ops = operator_session(&app).await;
@@ -373,7 +302,7 @@ async fn a_sealed_server_refuses_to_mint_until_unsealed_and_a_restart_needs_the_
 
     // A restart starts sealed again. Verification needs no private key, so
     // the earlier token still works; minting waits for the passphrase.
-    let restarted = start(&pool).await;
+    let restarted = start(&db).await;
     assert!(restarted.state.is_sealed());
     assert_eq!(
         call(bearer(&before).get(restarted.url("/whoami"))).await.0,
@@ -409,16 +338,10 @@ async fn a_sealed_server_refuses_to_mint_until_unsealed_and_a_restart_needs_the_
     let confirm = json!({ "code": code(chrono::Utc::now()) });
     let confirm = ops.post(restarted.url("/auth/mfa/confirm")).json(&confirm);
     assert_eq!(call(confirm).await.0, 200);
-    let stored = || async {
-        sqlx::query_scalar::<_, String>("SELECT secret_base32 FROM hekatekey_mfa")
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-    };
-    assert!(!stored().await.contains(seed));
+    assert!(!db.holds_text(seed).await);
 
     // One stored before seeds were encrypted is encrypted by an unseal.
-    let again = start(&pool).await;
+    let again = start(&db).await;
     let login = json!({ "email": "ops@example.com", "password": OPERATOR_PASSWORD });
     let verify = |at| {
         let (login, code, again, anon) = (&login, code(at), &again, &anon);
@@ -434,17 +357,16 @@ async fn a_sealed_server_refuses_to_mint_until_unsealed_and_a_restart_needs_the_
     };
     let next = || chrono::Utc::now() + chrono::Duration::seconds(30);
     assert_eq!(verify(next()).await, 503, "sealed");
-    sqlx::query("UPDATE hekatekey_mfa SET secret_base32 = $1")
-        .bind(seed)
-        .execute(&pool)
-        .await
-        .unwrap();
+    let ops_id = db.storage().orgs.get_user_by_email("ops@example.com").await;
+    let ops_id = ops_id.unwrap().user_id;
+    if db.store_plain_totp_seed(ops_id, seed).await {
+        assert!(db.holds_text(seed).await);
+    }
     let provider = PassphraseKeyProvider::new(PASSPHRASE).unwrap();
     again.state.unseal(&provider).await.unwrap();
-    assert!(!stored().await.contains(seed));
+    assert!(!db.holds_text(seed).await);
     assert_eq!(verify(next()).await, 200);
 
-    pool.close().await;
     db.cleanup().await;
 }
 
@@ -504,15 +426,9 @@ fn provisioning() -> setup::Provisioning {
 // req: rfc8707-2-e, rfc9068-2.2-e
 #[tokio::test(flavor = "multi_thread")]
 async fn a_seed_provisions_accounts_organizations_resources_and_working_clients() {
-    let Some((opts, db)) = empty_database("seeded").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = empty_database("seeded").await else {
         return;
     };
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(20)
-        .connect_with(opts)
-        .await
-        .unwrap();
     let settings = json!({ "issuer": "https://id.example.test", "scopeCatalog": ["read", "run"] });
 
     // Any mistake in what the seed provisions writes nothing at all.
@@ -570,7 +486,7 @@ async fn a_seed_provisions_accounts_organizations_resources_and_working_clients(
         let mut seeded = provisioning();
         breaks(&mut seeded);
         let error = setup::initialize(
-            &hekatekey_postgres::storage(pool.clone()),
+            &db.storage(),
             InitRequest {
                 provisioning: seeded,
                 ..request(settings.clone())
@@ -579,12 +495,11 @@ async fn a_seed_provisions_accounts_organizations_resources_and_working_clients(
         .await
         .expect_err(why);
         assert_eq!(error.status_code(), 400, "{why}: {error}");
-        assert_eq!(count(&pool, "hekatekey_users").await, 0, "{why}");
-        assert_eq!(count(&pool, "hekatekey_oauth_clients").await, 0, "{why}");
+        assert!(db.is_untouched().await, "{why}");
     }
 
     let outcome = setup::initialize(
-        &hekatekey_postgres::storage(pool.clone()),
+        &db.storage(),
         InitRequest {
             provisioning: provisioning(),
             ..request(settings)
@@ -599,16 +514,18 @@ async fn a_seed_provisions_accounts_organizations_resources_and_working_clients(
         panic!("expected Initialized, got {outcome:?}");
     };
     assert_eq!(clients, vec![CLIENT_ID.to_string()]);
-    assert_eq!(count(&pool, "hekatekey_users").await, 2);
-    assert_eq!(count(&pool, "hekatekey_organizations").await, 2);
-    assert_eq!(count(&pool, "hekatekey_memberships").await, 4);
-    let secret_hash: String =
-        sqlx::query("SELECT secret_hash FROM hekatekey_oauth_client_secrets WHERE client_id = $1")
-            .bind(CLIENT_ID)
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-            .get("secret_hash");
+    let storage = db.storage();
+    let operator = storage.orgs.get_user_by_email("ops@example.com").await;
+    let operator = operator.unwrap().user_id;
+    let organizations = storage.orgs.list_organizations_for_user(operator).await;
+    let organizations = organizations.unwrap();
+    assert_eq!(organizations.len(), 2);
+    for organization in organizations {
+        let members = storage.orgs.list_members(organization.org_id).await;
+        assert_eq!(members.unwrap().len(), 2, "{}", organization.name);
+    }
+    let secret_hash = storage.oauth_clients.secret_hash(CLIENT_ID).await;
+    let secret_hash = secret_hash.unwrap().unwrap();
     assert!(
         !secret_hash.contains(CLIENT_SECRET),
         "only the hash is kept"
@@ -616,7 +533,7 @@ async fn a_seed_provisions_accounts_organizations_resources_and_working_clients(
 
     // The seeded client works: its secret authenticates it and the seeded
     // resource becomes the audience of its tokens.
-    let app = start(&pool).await;
+    let app = start(&db).await;
     app.state
         .unseal(&PassphraseKeyProvider::new(PASSPHRASE).unwrap())
         .await
@@ -676,6 +593,5 @@ async fn a_seed_provisions_accounts_organizations_resources_and_working_clients(
     .await;
     assert_eq!(status, 200);
 
-    pool.close().await;
     db.cleanup().await;
 }

@@ -753,7 +753,7 @@ mod tests {
     #[test]
     fn none_mac_and_unlisted_algorithms_are_refused() {
         let key = EcKey::generate();
-        for alg in ["none", "HS256", "ES512", "es256"] {
+        for alg in ["none", "HS256", "ES256K", "es256"] {
             let mut h = header(&key);
             h["alg"] = json!(alg);
             assert_eq!(
