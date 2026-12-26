@@ -73,6 +73,11 @@ pub enum ScimStoreError {
     /// No such resource in this organization.
     #[error("not found")]
     NotFound,
+    /// SCIM does not demote, deactivate or remove an owner.
+    #[error(
+        "owners cannot be demoted, deactivated or removed through SCIM; transfer ownership first"
+    )]
+    OwnerProtected,
     /// The resource changed since the caller read it.
     #[error("the resource changed concurrently")]
     RevisionMismatch,
@@ -103,6 +108,7 @@ impl From<ScimStoreError> for ScimError {
             ScimStoreError::Mutability(m) => ScimError::mutability(m),
             ScimStoreError::Conflict(m) => ScimError::conflict(m),
             ScimStoreError::Forbidden(m) => ScimError::forbidden(m),
+            ScimStoreError::OwnerProtected => ScimError::forbidden(error.to_string()),
             ScimStoreError::Storage(_) => ScimError::internal(),
         }
     }

@@ -40,6 +40,10 @@ async fn open() -> Option<(Stores, Guard)> {
         provisioner: Arc::new(MongoProvisioner::new(db())),
         mfa,
         mfa_challenges: Arc::new(MongoMfaChallengeStore::new(db())),
+        clients: Arc::new(MongoClientStore::new(db())),
+        oauth_clients: Arc::new(MongoOAuthClientStore::new(db())),
+        agents: Arc::new(MongoAgentStore::new(db())),
+        initial_access_tokens: Arc::new(MongoInitialAccessTokenStore::new(db())),
         ..hekatekey_postgres::storage(nowhere).into()
     };
     Some((stores, Guard(test)))
@@ -49,10 +53,11 @@ hekatekey_storage_contract::contract_tests! { open;
     identity::create_org_and_add_members_with_different_roles,
     identity::organization_timezone_defaults_to_utc_and_can_be_updated,
     identity::add_member_rejects_super_admin,
-    identity::last_active_owner_guard_blocks_removal_and_demotion,
-    identity::pending_owner_invite_does_not_count_as_an_active_owner,
+    identity::the_last_owner_is_neither_removed_nor_demoted,
+    identity::owners_going_at_once_leave_one,
+    identity::ownership_goes_to_one_who_is_still_there,
     identity::invite_lifecycle_guards,
-    identity::transfer_ownership_guard,
+    identity::ownership_goes_from_an_owner_to_an_active_member,
     identity::create_group_hierarchy_and_list_members,
     identity::group_parent_must_belong_to_the_same_org,
     identity::authenticate_with_correct_wrong_and_unknown_credentials,
@@ -65,6 +70,7 @@ hekatekey_storage_contract::contract_tests! { open;
     identity::totp_disable_deactivates_mfa_and_backup_codes,
     identity::deleting_an_organization_deletes_the_second_factors_enrolled_in_it,
     identity::groups_end_with_the_membership,
+    identity::the_last_owner_keeps_their_groups,
     identity::an_account_without_an_email_belongs_to_one_organization,
     identity::an_empty_email_is_refused,
     identity::deleting_an_organization_deletes_its_accounts_without_an_email,
@@ -88,4 +94,9 @@ hekatekey_storage_contract::contract_tests! { open;
     provision::an_invitation_is_redeemed_once_by_a_new_user,
     provision::an_existing_user_joins_and_a_failed_join_keeps_the_invitation_open,
     provision::an_expired_invitation_cannot_be_redeemed,
+    clients::api_key_secret_rotation_and_revocation,
+    clients::oauth_clients_round_trip_and_deletion_removes_every_credential,
+    clients::abandoned_registrations_are_swept,
+    clients::initial_access_tokens_are_counted_atomically,
+    clients::agents_are_disabled_once_and_go_with_their_client,
 }
