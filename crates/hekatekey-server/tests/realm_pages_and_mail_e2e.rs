@@ -11,7 +11,7 @@ use hekatekey_server::testing::realm::{world, world_on, World, REDIRECT};
 use hekatekey_server::testing::scim::{send, Resp};
 use hekatekey_server::testing::smtp::{Relay, SmtpRelay};
 use hekatekey_server::testing::tls::outbound;
-use hekatekey_server::testing::{isolated_pool, serve, spawn_with_routes};
+use hekatekey_server::testing::{database, serve, spawn_with_routes, Stored as _};
 use hekatekey_server::HekatekeyState;
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -23,20 +23,19 @@ const PASSWORD: &str = "relay-hunter2";
 /// The realm `acme`, reaching `relay` at `localhost`, and what the deployment
 /// itself sends.
 async fn world_mailing(
-    pool: sqlx::PgPool,
     db: hekatekey_server::testing::TestDb,
     relay: &SmtpRelay,
 ) -> (World, Arc<CapturingMailer>) {
     let deployment = Arc::new(CapturingMailer::default());
     let (mailer, trusted) = (deployment.clone(), outbound(&relay.ca_der, &["localhost"]));
     let app = spawn_with_routes(
-        &pool,
+        &db,
         json!({ "publicUrl": "https://id.example.test" }),
         |state| state.with_outbound(trusted).with_mailer(mailer),
         Default::default(),
     )
     .await;
-    (world_on(app, pool, db).await, deployment)
+    (world_on(app, db.pool(), db).await, deployment)
 }
 
 /// The password reset emails the deployment itself sent. Invitations, which
@@ -70,12 +69,11 @@ async fn mail(world: &World, user: &str) -> Resp {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_realms_mail_goes_through_its_own_server() {
-    let Some((pool, db)) = isolated_pool("rpm_mail").await else {
-        eprintln!("skipping: HEKATEKEY_TEST_DATABASE_URL not set");
+    let Some(db) = database("rpm_mail").await else {
         return;
     };
     let relay = SmtpRelay::start().await;
-    let (world, deployment) = world_mailing(pool, db, &relay).await;
+    let (world, deployment) = world_mailing(db, &relay).await;
     let ada = member(&world, "ada@example.com").await;
 
     // Without a server of its own, the deployment's.
@@ -100,18 +98,7 @@ async fn a_realms_mail_goes_through_its_own_server() {
         (&read["auth"], &read["user"]),
         (&json!("true"), &json!("acme"))
     );
-    let in_clear = world
-        .number(
-            "SELECT (SELECT count(*) FROM hekatekey_keycloak_realms \
-                     WHERE representation::text LIKE '%relay-hunter2%') \
-                  + (SELECT count(*) FROM hekatekey_keycloak_realm_mail_servers \
-                     WHERE fields::text LIKE '%relay-hunter2%' \
-                        OR position('relay-hunter2'::bytea in ciphertext) > 0) \
-                  + (SELECT count(*) FROM hekatekey_audit_events \
-                     WHERE metadata::text LIKE '%relay-hunter2%')",
-        )
-        .await;
-    assert_eq!(in_clear, 0);
+    assert!(!world.db.holds_text(PASSWORD).await);
 
     let sent = mail(&world, &ada).await;
     assert_eq!(sent.status, 204, "{}", sent.text);
@@ -205,9 +192,10 @@ async fn a_realms_mail_goes_through_its_own_server() {
     assert_eq!(near.connections().0, 0, "nobody knocked");
     assert_eq!(resets(&deployment), theirs);
     // Nor did it use up the emails the account may have.
-    let count = "SELECT count(*) FROM hekatekey_password_resets r \
-                 JOIN hekatekey_users u USING (user_id) WHERE u.email = 'eli@example.com'";
-    assert_eq!(world.number(count).await, 0);
+    let resets_of_eli = world.db.storage().password_resets;
+    let since = chrono::Utc::now() - chrono::Duration::hours(2);
+    let used = resets_of_eli.count_password_resets_since(eli.parse().unwrap(), since);
+    assert_eq!(used.await.unwrap(), 0);
 
     // The login goes when it is turned off, even with the mask sent back.
     let mut open = world.realm().await["smtpServer"].clone();
@@ -219,10 +207,9 @@ async fn a_realms_mail_goes_through_its_own_server() {
     // Taken away, with its password.
     world.set(json!({ "smtpServer": {} })).await;
     assert!(world.realm().await.get("smtpServer").is_none());
-    let left = world
-        .number("SELECT count(*) FROM hekatekey_keycloak_realm_mail_servers")
-        .await;
-    assert_eq!(left, 0);
+    let realms = world.db.storage().keycloak.unwrap();
+    let org = world.owner.org.parse().unwrap();
+    assert!(realms.realm_mail_server(org).await.unwrap().is_none());
     world.done().await;
 }
 
@@ -249,11 +236,11 @@ async fn a_realms_mail_needs_the_protection_it_asks_for() {
         // Nothing was asked for.
         (Relay::Clear, "localhost", "", true),
     ] {
-        let Some((pool, db)) = isolated_pool("rpm_protection").await else {
+        let Some(db) = database("rpm_protection").await else {
             return;
         };
         let relay = SmtpRelay::start_as(relay, &[name]).await;
-        let (world, deployment) = world_mailing(pool, db, &relay).await;
+        let (world, deployment) = world_mailing(db, &relay).await;
         let ada = member(&world, "ada@example.com").await;
         world
             .set(json!({ "smtpServer": server_of(&relay, protection) }))
@@ -274,18 +261,18 @@ async fn a_realms_mail_needs_the_protection_it_asks_for() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sealed_server_neither_takes_nor_uses_a_mail_password() {
-    let Some((pool, db)) = isolated_pool("rpm_sealed").await else {
+    let Some(db) = database("rpm_sealed").await else {
         return;
     };
     let relay = SmtpRelay::start().await;
-    let (world, _) = world_mailing(pool, db, &relay).await;
+    let (world, _) = world_mailing(db, &relay).await;
     let ada = member(&world, "ada@example.com").await;
     let smtp = server_of(&relay, "ssl");
     world.set(json!({ "smtpServer": smtp })).await;
     let before = world.realm().await;
 
     let deployment = Arc::new(CapturingMailer::default());
-    let state = HekatekeyState::with_storage(hekatekey_postgres::storage(world.pool.clone()))
+    let state = HekatekeyState::with_storage(world.db.storage())
         .with_outbound(outbound(&relay.ca_der, &["localhost"]))
         .with_mailer(deployment.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -323,7 +310,9 @@ async fn only_an_operator_changes_what_a_realm_sends_and_shows() {
         }))
         .await;
     let read = world.realm().await;
-    world.sql("DELETE FROM hekatekey_platform_admins").await;
+    let owner = world.owner.user_id.parse().unwrap();
+    let admin = world.db.storage().admin;
+    admin.revoke_platform_admin(owner).await.unwrap();
     for (body, status) in [
         // Repeating what there is changes nothing.
         (json!({ "smtpServer": read["smtpServer"] }), 204),

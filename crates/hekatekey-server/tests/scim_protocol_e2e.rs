@@ -6,6 +6,7 @@
 
 use hekatekey_server::testing;
 
+use hekatekey_server::testing::Record;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde_json::{json, Value};
 use testing::scim::*;
@@ -201,11 +202,7 @@ async fn unauthenticated_expired_and_revoked_credentials_get_401_with_a_challeng
     .await;
     let short = bearer(minted["token"].as_str().unwrap());
     assert_eq!(send(short.get(scim.url("/Users"))).await.status, 200);
-    sqlx::query("UPDATE hekatekey_scim_tokens SET expires_at = now() - interval '1 second' WHERE token_id = $1::uuid")
-        .bind(minted["tokenId"].as_str().unwrap())
-        .execute(&scim.pool)
-        .await
-        .unwrap();
+    db.age(Record::ScimTokens, chrono::Duration::days(2)).await;
     send(short.get(scim.url("/Users")))
         .await
         .assert_error(401, None);
