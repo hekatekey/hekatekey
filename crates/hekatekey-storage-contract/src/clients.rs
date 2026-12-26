@@ -420,6 +420,9 @@ pub async fn deleting_an_organization_deletes_its_clients(stores: &Stores) {
     let initial = &stores.initial_access_tokens;
     let token = initial.create(acme, "initial", expires, None, None).await;
     token.unwrap();
+    let member = (Role::Member, MemberStatus::Active);
+    let join = stores.orgs.add_member(acme, ada, member.0, member.1);
+    join.await.unwrap();
     let links = &stores.federated_identities;
     links.link(acme, "https://idp", "s1", ada).await.unwrap();
 

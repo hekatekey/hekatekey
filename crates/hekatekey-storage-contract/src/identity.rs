@@ -1306,23 +1306,40 @@ pub async fn deleting_an_organization_deletes_its_accounts_without_an_email(stor
     orgs.get_user(reachable).await.unwrap();
 }
 
-/// Groups carry roles: who leaves and returns must not find the old ones.
-pub async fn a_member_who_returns_does_not_have_the_old_groups(stores: &Stores) {
-    let (orgs, groups) = (&stores.orgs, &stores.groups);
+pub async fn groups_and_links_end_with_the_membership(stores: &Stores) {
+    let (orgs, groups, links) = (&stores.orgs, &stores.groups, &stores.federated_identities);
     let org = orgs.create_organization("Acme").await.unwrap().org_id;
-    let ada = Uuid::now_v7();
-    let email = Some("ada@acme.test");
-    orgs.upsert_user(ada, email, None).await.unwrap();
-    let join = || orgs.add_member(org, ada, Role::Member, MemberStatus::Active);
-    join().await.unwrap();
-    let group = groups.create_group(org, "Admins", None).await.unwrap();
-    let group = group.group_id;
-    groups.add_group_member(org, group, ada).await.unwrap();
+    let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
+    let join = |user| orgs.add_member(org, user, Role::Member, MemberStatus::Active);
+    // More than one DynamoDB transaction can hold.
+    let mut all = Vec::new();
+    for n in 0..60 {
+        let group = groups.create_group(org, &format!("Group {n}"), None).await;
+        all.push(group.unwrap().group_id);
+    }
+    for (user, email) in [(ada, "ada@acme.test"), (bob, "bob@acme.test")] {
+        orgs.upsert_user(user, Some(email), None).await.unwrap();
+        let refused = links.link(org, "https://idp", email, user).await;
+        assert!(refused.unwrap_err().is_not_found(), "not a member yet");
+        join(user).await.unwrap();
+        let linked = links.link(org, "https://idp", email, user).await;
+        assert_eq!(linked.unwrap(), user);
+        for group in &all {
+            groups.add_group_member(org, *group, user).await.unwrap();
+        }
+    }
 
     orgs.remove_member(org, ada).await.unwrap();
-    join().await.unwrap();
-    let theirs = groups.list_groups_for_user(org, ada).await.unwrap();
-    assert!(theirs.is_empty());
-    let members = groups.list_group_members(org, group).await.unwrap();
-    assert!(members.is_empty());
+    join(ada).await.unwrap();
+
+    let of = |user| groups.list_groups_for_user(org, user);
+    assert!(of(ada).await.unwrap().is_empty());
+    assert_eq!(of(bob).await.unwrap().len(), all.len());
+    for group in [all[0], all[59]] {
+        let members = groups.list_group_members(org, group).await.unwrap();
+        assert_eq!(members, [bob]);
+    }
+    let holder = |email| links.find(org, "https://idp", email);
+    assert_eq!(holder("ada@acme.test").await.unwrap(), None);
+    assert_eq!(holder("bob@acme.test").await.unwrap(), Some(bob));
 }
