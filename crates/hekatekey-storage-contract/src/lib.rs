@@ -45,6 +45,7 @@ pub mod grants;
 pub mod identity;
 pub mod installation;
 pub mod keycloak;
+pub mod keycloak_sessions;
 pub mod login_hardening;
 pub mod logout;
 pub mod member_names;
@@ -170,6 +171,7 @@ macro_rules! identity_contract {
             identity::create_org_and_add_members_with_different_roles,
             identity::organization_timezone_defaults_to_utc_and_can_be_updated,
             identity::add_member_rejects_super_admin,
+            identity::change_member_role_rejects_super_admin,
             identity::the_last_owner_is_neither_removed_nor_demoted,
             identity::owners_going_at_once_leave_one,
             identity::owners_suspended_at_once_leave_one,
@@ -374,17 +376,37 @@ macro_rules! saml_contract {
             saml::a_saml_key_is_rolled_over_one_step_at_a_time,
             saml::instances_agree_on_one_saml_key,
             saml::a_service_provider_keeps_its_settings,
-            saml::an_ended_session_leaves_its_service_providers_to_be_told,
-            saml::a_replaced_session_is_no_logout,
-            saml::a_client_name_is_one_clients,
-            saml::a_saml_clients_roles_are_of_its_realm,
-            saml::a_persistent_name_id_is_given_once,
             saml::a_realm_may_have_its_own_saml_key,
             saml::an_identity_provider_keeps_its_settings,
             saml::provider_metadata_is_refreshed_once_and_not_over_a_change,
             saml::a_link_goes_with_its_provider,
             saml::an_alias_is_one_providers,
             saml::a_saml_request_is_answered_once_for_its_interaction,
+        }
+    };
+}
+
+/// [`saml_contract!`] for what SAML shares with Keycloak realms; `$open`
+/// returns `Option<(SamlStores, Guard)>`.
+#[macro_export]
+macro_rules! saml_keycloak_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            saml::a_client_name_is_one_clients,
+            saml::a_saml_clients_roles_are_of_its_realm,
+            saml::a_persistent_name_id_is_given_once,
+        }
+    };
+}
+
+/// [`saml_contract!`] for who is signed in to a service provider; `$open`
+/// returns `Option<(SamlSessionStores, Guard)>`.
+#[macro_export]
+macro_rules! saml_session_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            saml::an_ended_session_leaves_its_service_providers_to_be_told,
+            saml::a_replaced_session_is_no_logout,
         }
     };
 }
@@ -460,6 +482,18 @@ macro_rules! logout_contract {
             logout::ending_offline_access_ends_the_sessions_offline_families_only,
             logout::a_confirmation_is_of_one_browser_and_answered_once,
             logout::housekeeping_drops_only_what_is_finished,
+        }
+    };
+}
+
+/// [`identity_contract!`] for the sessions of a Keycloak realm; `$open`
+/// returns [`KeycloakSessionStores`](keycloak_sessions::KeycloakSessionStores).
+#[macro_export]
+macro_rules! keycloak_session_contract {
+    ($open:path) => {
+        $crate::contract_tests! { $open;
+            keycloak_sessions::the_sessions_listed_are_the_active_ones,
+            keycloak_sessions::the_offline_sessions_listed_are_the_usable_ones,
         }
     };
 }

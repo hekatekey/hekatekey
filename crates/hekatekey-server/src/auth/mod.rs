@@ -293,7 +293,7 @@ pub async fn middleware(
             Err(rejection) => return rejection.into_response(),
         };
     request.extensions_mut().insert(certificate.clone());
-    let mut token_client = None;
+    let mut verified_client = None;
     match resolve_principal(
         &state,
         request.method(),
@@ -309,7 +309,7 @@ pub async fn middleware(
                 request.extensions_mut().insert(delegated);
             }
             if let Some(claims) = resolved.claims {
-                token_client = Some(crate::cors::TokenClient {
+                verified_client = Some(crate::cors::VerifiedClient {
                     realm: resolved.realm,
                     client_id: claims.client_id.clone(),
                 });
@@ -330,7 +330,7 @@ pub async fn middleware(
         }
     }
     let mut response = next.run(request).await;
-    if let Some(client) = token_client {
+    if let Some(client) = verified_client {
         response.extensions_mut().insert(client);
     }
     response

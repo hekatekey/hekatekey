@@ -449,6 +449,11 @@ impl OrganizationStore for PgOrganizationStore {
         user_id: Uuid,
         new_role: Role,
     ) -> Result<Membership, Error> {
+        if new_role == Role::SuperAdmin {
+            return Err(Error::bad_request(
+                "SuperAdmin cannot be persisted as an organization member",
+            ));
+        }
         let mut tx = self.pool.begin().await.map_err(db_err)?;
         let change = |now| {
             Some(MemberStanding {

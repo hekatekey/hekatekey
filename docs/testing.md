@@ -15,9 +15,10 @@ backend fails the run instead
 Scenarios that every storage backend must pass are in
 `crates/hekatekey-storage-contract`, written against the storage traits. Each
 backend runs them from its own `tests/contract_e2e.rs`, or `tests/e2e/contract.rs`
-in `hekatekey-mongodb`; those of
-`saml_contract!` only on a backend that stores SAML. A test that needs SQL, or
-is about how DynamoDB is used, stays with its backend.
+in `hekatekey-mongodb`; those of `saml_contract!` only on a backend that stores
+SAML, `saml_keycloak_contract!` with Keycloak realms, and
+`saml_session_contract!` only with its sessions. A test that needs SQL,
+or is about how DynamoDB is used, stays with its backend.
 
 ### The server's tests on a backend
 

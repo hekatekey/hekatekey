@@ -542,6 +542,11 @@ impl OrganizationStore for DynamoOrganizationStore {
         user_id: Uuid,
         new_role: Role,
     ) -> Result<Membership, Error> {
+        if new_role == Role::SuperAdmin {
+            return Err(Error::bad_request(
+                "SuperAdmin cannot be persisted as an organization member",
+            ));
+        }
         let next = |now| MemberStanding {
             role: new_role,
             ..now

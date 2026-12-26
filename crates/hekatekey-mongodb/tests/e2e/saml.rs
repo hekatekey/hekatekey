@@ -1,5 +1,4 @@
-//! SAML without sessions. The storage contract takes a whole `SamlStorage`,
-//! which comes with them; these are also what it cannot see.
+//! What the storage contract does not see of SAML.
 
 use chrono::{DateTime, Duration, SubsecRound, Utc};
 use futures_util::future::join_all;
