@@ -586,6 +586,7 @@ pub async fn login_page(
         Some(org_id) => match crate::broker::offered(&state, org_id).await {
             Ok(offered) => offered
                 .into_iter()
+                .filter(|p| !p.hidden)
                 .map(|p| {
                     json!({
                         "alias": p.alias,

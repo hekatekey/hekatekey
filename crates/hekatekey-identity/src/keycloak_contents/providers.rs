@@ -2,6 +2,7 @@
 //! route; here is what that mapping has no place for.
 
 use super::*;
+use crate::keycloak_representation::identity_provider::{self, MASKED_SECRET};
 
 const KNOWN: [&str; 9] = [
     "alias",
@@ -16,35 +17,20 @@ const KNOWN: [&str; 9] = [
     "types",
 ];
 
-const DROPPED: [&str; 6] = [
-    "internalId",
+const DROPPED: [&str; 2] = ["internalId", "updateProfileFirstLoginMode"];
+
+/// Only OpenID Connect and OAuth 2.0 providers have these here.
+const NOT_OF_SAML: [&str; 4] = [
     "storeToken",
     "addReadTokenRoleOnCreate",
     "authenticateByDefault",
     "hideOnLogin",
-    "updateProfileFirstLoginMode",
 ];
 
 /// Every realm's own flow for who comes for the first time.
 const FIRST_LOGIN: &str = "first broker login";
 
-/// `config` of an OpenID Connect or social provider.
-const OIDC: [&str; 13] = [
-    "clientId",
-    "clientSecret",
-    "authorizationUrl",
-    "tokenUrl",
-    "userInfoUrl",
-    "jwksUrl",
-    "useJwksUrl",
-    "issuer",
-    "defaultScope",
-    "validateSignature",
-    "discover",
-    "jitProvisioning",
-    "linkByVerifiedEmail",
-];
-
+/// `config` of a SAML provider.
 const SAML: [&str; 8] = [
     "idpEntityId",
     "singleSignOnServiceUrl",
@@ -58,7 +44,7 @@ const SAML: [&str; 8] = [
 
 /// Keycloak's settings without effect here that let nobody in who would not
 /// be there. Any other setting is refused.
-const REPORTED: [&str; 34] = [
+const REPORTED: [&str; 36] = [
     "acceptsPromptNoneForwardFromClient",
     "addExtensionsElementWithKeyInfo",
     "allowCreate",
@@ -92,13 +78,9 @@ const REPORTED: [&str; 34] = [
     "syncMode",
     "tokenIntrospectionUrl",
     "uiLocales",
+    "useJwksUrl",
+    "validateSignature",
     "xmlSigKeyInfoKeyNameTransformer",
-];
-
-/// Settings with one value that asks for what happens anyway.
-const SAME: [(&str, &str); 2] = [
-    ("clientAuthMethod", "client_secret_post"),
-    ("principalType", "SUBJECT"),
 ];
 
 /// What the mapping of an identity provider has no place for: what cannot be
@@ -118,39 +100,52 @@ pub fn unmapped(body: &Map<String, Value>) -> Unmapped {
         let message = "a flow of its own for the first sign-in";
         found.unsupported.push(message.into());
     }
-    let saml = string(body, "providerId") == Some(saml_client::PROTOCOL);
-    if saml && flag(body, "trustEmail") == Some(true) {
-        found.left_out.push("trustEmail".into());
-    }
-    let mapped: &[&str] = if saml { &SAML } else { &OIDC };
     let config = body.get("config").and_then(Value::as_object);
-    for (field, value) in config.into_iter().flatten() {
-        let name = field.as_str();
-        let on = not_supported::holds(value);
-        let same = SAME
-            .iter()
-            .any(|(same, what)| *same == name && value == what);
-        if name == "validateSignature" && !on {
-            // Signatures are always checked here.
-            found.left_out.push("config.validateSignature".into());
-        } else if same || mapped.contains(&name) || !on {
-            continue;
-        } else if REPORTED.contains(&name) {
-            found.left_out.push(format!("config.{name}"));
-        } else {
-            found.unsupported.push(format!("config.{name}"));
+    let unread = if string(body, "providerId") == Some(saml_client::PROTOCOL) {
+        if flag(body, "trustEmail") == Some(true) {
+            found.left_out.push("trustEmail".into());
         }
+        unread_of_saml(config)
+    } else {
+        // Its route says what is wrong with one that cannot be read.
+        let read = identity_provider::read(body, None);
+        read.map(|(_, unread)| unread).unwrap_or_default()
+    };
+    for field in unread {
+        // The other members are for `known_fields`.
+        let Some(name) = field.strip_prefix("config.") else {
+            continue;
+        };
+        let reported = REPORTED.contains(&name);
+        let into = if reported {
+            &mut found.left_out
+        } else {
+            &mut found.unsupported
+        };
+        into.push(field);
     }
     let secret = config.and_then(|config| string(config, "clientSecret"));
     if secret == Some(MASKED_SECRET) {
         let message = "clientSecret (masked: set it again)";
         found.left_out.push(message.into());
+    } else if string(body, "providerId") == Some("twitter") {
+        let message = "clientSecret (X takes OAuth 2.0 credentials here, not a consumer key)";
+        found.left_out.push(message.into());
     }
     found
 }
 
-/// What an export has in place of a secret.
-const MASKED_SECRET: &str = "**********";
+/// The settings that ask a SAML provider for something it does not do here.
+fn unread_of_saml(config: Option<&Map<String, Value>>) -> Vec<String> {
+    let config = config.into_iter().flatten();
+    let unread = config.filter(|(name, value)| match name.as_str() {
+        // Signatures are always checked here.
+        "validateSignature" => !not_supported::holds(value),
+        "principalType" if *value == "SUBJECT" => false,
+        name => !SAML.contains(&name) && not_supported::holds(value),
+    });
+    unread.map(|(name, _)| format!("config.{name}")).collect()
+}
 
 impl Reader<'_> {
     pub(super) fn identity_providers(&mut self) {
@@ -168,7 +163,10 @@ impl Reader<'_> {
                 continue;
             }
             let class = "IdentityProviderRepresentation";
-            self.known_fields(Of::Provider, class, &subject, body, &KNOWN, &DROPPED);
+            let saml = string(body, "providerId") == Some(saml_client::PROTOCOL);
+            let (mut known, mut dropped) = (KNOWN.to_vec(), DROPPED.to_vec());
+            if saml { &mut dropped } else { &mut known }.extend(NOT_OF_SAML);
+            self.known_fields(Of::Provider, class, &subject, body, &known, &dropped);
             let config = body.get("config").filter(|value| !value.is_null());
             if config.is_some_and(|config| !config.is_object()) {
                 self.refused.invalid(&subject, "config: an object");

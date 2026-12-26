@@ -72,6 +72,7 @@ impl<'w> Admin<'w> {
 fn hub() -> Value {
     json!({ "alias": "hub", "providerId": "oidc", "enabled": true, "trustEmail": true,
         "displayName": "Hub", "firstBrokerLoginFlowAlias": "first broker login",
+        "storeToken": true,
         "config": { "clientId": "bakery", "clientSecret": "hub-secret", "syncMode": "IMPORT",
             "issuer": "https://hub.test", "authorizationUrl": "https://hub.test/auth",
             "tokenUrl": "https://hub.test/token", "jwksUrl": "https://hub.test/keys",
@@ -289,21 +290,21 @@ async fn a_realm_with_one_item_refused_is_not_created() {
     };
     let admin = Admin::of(&world).await;
     let before = rows(&world).await;
-    let refusals: [Refusal; 22] = [
+    let refusals: [Refusal; 23] = [
         (501, "clients shop: fullScopeAllowed", |realm| {
             client(realm, "shop")["fullScopeAllowed"] = json!(false);
         }),
         (501, "identityProviderMappers", |realm| {
             realm["identityProviderMappers"] = json!([{ "name": "x" }]);
         }),
-        (
-            501,
-            "identityProviders hub: config.filteredByClaim",
-            |realm| {
-                realm["identityProviders"] = json!([hub()]);
-                realm["identityProviders"][0]["config"]["filteredByClaim"] = json!("true");
-            },
-        ),
+        (501, "identityProviders hub: config.somethingNew", |realm| {
+            realm["identityProviders"] = json!([hub()]);
+            realm["identityProviders"][0]["config"]["somethingNew"] = json!("true");
+        }),
+        (400, "identityProviders hub", |realm| {
+            realm["identityProviders"] = json!([hub()]);
+            realm["identityProviders"][0]["config"]["hostedDomains"] = json!("hidden.test");
+        }),
         (400, "identityProviders corp: x509CertsPem", |realm| {
             realm["identityProviders"] = json!([hub(), { "alias": "corp", "providerId": "saml",
                 "config": { "idpEntityId": "https://corp.test",
@@ -449,6 +450,7 @@ async fn a_new_realm_has_its_identity_providers() {
     let read = admin.read(&format!("{instances}/hub")).await;
     assert_eq!(read["displayName"], "Hub");
     assert_eq!(read["trustEmail"], true);
+    assert_eq!(read["storeToken"], true);
     assert_eq!(read["config"]["tokenUrl"], "https://hub.test/token");
     assert_eq!(read["config"]["clientSecret"], "**********");
     let sealed = "SELECT count(*) FROM hekatekey_identity_providers p \
